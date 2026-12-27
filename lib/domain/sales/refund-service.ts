@@ -5687,11 +5687,11 @@ export async function createSalesOrderRefund(
         postedInvoiceCodes: postedInvoiceCodes,
       })
       if ('error' in reversal) return { error: reversal.error } as const
-      if (reversal.parts.length > 0) {
-        const alreadyRefunded = (await tx.salesOrderRefundLine.count({ where: { refund: { orderId: input.orderId, deletedAt: null }, salesOrderLineId: { not: null } } })) > 0
-        const refusal = giftCardDiscountRefusal({ reversalParts: reversal.parts.length, refundedNetByLine, lines: so.lines, giftCardLineIds: postedInvoiceCodes?.giftCardLineIds, alreadyRefunded })
-        if (refusal) return { error: refusal } as const
-      }
+      const cardRule = { reversalParts: reversal.parts.length, refundedNetByLine, lines: so.lines, giftCardLineIds: postedInvoiceCodes?.giftCardLineIds }
+      let cardRefusal = giftCardDiscountRefusal({ ...cardRule, alreadyRefunded: false })
+      // Where an earlier refund already took part of a line, the advice to refund every line at once is dropped.
+      if (cardRefusal && await tx.salesOrderRefundLine.findFirst({ where: { refund: { orderId: input.orderId, deletedAt: null }, salesOrderLineId: { not: null } }, select: { id: true } })) cardRefusal = giftCardDiscountRefusal({ ...cardRule, alreadyRefunded: true })
+      if (cardRefusal) return { error: cardRefusal } as const
       // Each share posts on the code the INVOICE posted that rate's discount part on (discountSplitEntryTaxType, the one derivation): the group's own code, else the order default rate's (the same
       // active-rate-by-name lookup the invoice and the snapshot below make), so a group with no code of its own (the no-rate lines) is reversed on the code its sale was discounted on.
       for (const part of reversal.parts) {
