@@ -106,6 +106,25 @@ function linePayable(line: SupplierCreditBillLine, currency: string) {
   return line.reverseCharge ? roundMoney(line.net, currency) : addMoney(roundMoney(line.net, currency), roundMoney(multiplyMoney(line.net, line.rate), currency))
 }
 
+/**
+ * The lines a credit for part of a bill is planned on: each of `lines` at the net of it that is being credited (`nets`, same order), so the
+ * split follows the units themselves and not the whole bill. An amount a little above what those nets come to (the supplier's own
+ * rounding) lifts them all alike.
+ */
+export function creditedPortionLines(params: {
+  lines: ReadonlyArray<SupplierCreditBillLine>
+  nets: ReadonlyArray<number>
+  amount: number
+  currency: string
+}): SupplierCreditBillLine[] {
+  const portion = params.lines.map((line, i) => ({ ...line, net: params.nets[i]! }))
+  const payable = billNetPayable(portion, params.currency)
+  if (!(payable > 0) || params.amount <= payable) return portion
+  const minor = toDecimal(1).div(toDecimal(10).pow(roundMoney(1.23456789, params.currency).decimalPlaces())).toNumber()
+  const lift = (params.amount + minor * portion.length) / payable
+  return portion.map((line) => ({ ...line, net: line.net * lift }))
+}
+
 /** The bill's NET PAYABLE: the sum of what each line obliges the buyer to pay the supplier. */
 export function billNetPayable(lines: ReadonlyArray<SupplierCreditBillLine>, currency: string): number {
   return lines.reduce((sum, l) => addMoney(sum, linePayable(l, currency)), toDecimal(0)).toNumber()

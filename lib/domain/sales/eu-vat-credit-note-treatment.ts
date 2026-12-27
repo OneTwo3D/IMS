@@ -21,10 +21,12 @@ import type { GiftCardCutIn } from '@/lib/domain/accounting/eu-vat-settings'
 import { predictedUntaxedTotal, storedLineKindOf } from '@/lib/domain/accounting/eu-vat-treatment'
 import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import type { AccountingEnqueueOutcome } from '@/lib/accounting'
+import { invoicedGiftCardVerdict } from '@/lib/domain/sales/invoiced-gift-card-lines'
+import { readImportedInvoiceEvidence } from '@/lib/domain/sales/imported-order-invoice-evidence'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
 import { decideRefund182Hold } from '@/lib/domain/sales/refund-182-hold'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
-import { applyEuVatCreditNoteTreatment, eas182RefundFigures, persistedSchemeUntreatableRefusal, refund182HeldRefusal, noFrozenBasisRefusal, noInvoicedTypeRefusal, noStampRefusal, creditNoteTypedPositions, refundTaxAndTotal, reversalNotProvenRefusal, wholeOrderReversalFigures, invoiceToReverse, reversalAccountsDifference, EU_VAT_TREATMENT_PAYLOAD_KEY, type CreditNoteLineKind, type EuVatCreditNotePlan } from '@/lib/domain/accounting/eu-vat-credit-note'
+import { applyEuVatCreditNoteTreatment, creditNoteTypedPositions, eas182RefundFigures, persistedSchemeUntreatableRefusal, refund182HeldRefusal, noFrozenBasisRefusal, noInvoicedTypeRefusal, noStampRefusal, unmatchedGiftCardRefusal, refundTaxAndTotal, reversalNotProvenRefusal, wholeOrderReversalFigures, invoiceToReverse, reversalAccountsDifference, EU_VAT_TREATMENT_PAYLOAD_KEY, type CreditNoteLineKind, type EuVatCreditNotePlan } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { storedSchemePostingTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
 
 export type EuVatCreditNoteAccounts = { ioss: string | null; ddp: string | null; fee: string | null; rounding: string | null }
@@ -91,13 +93,13 @@ export async function treatCreditNotePayload(params: {
     db.salesOrder.findUnique({
       where: { id: params.orderId },
       select: {
-        currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, euVatRegimeBasis: true,
-        lines: { select: { id: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
+        currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, euVatRegimeBasis: true, accountingInvoiceId: true,
+        lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
       },
     }),
     db.salesOrderRefund.findUnique({
       where: { id: params.refundId },
-      select: { creditNoteNumber: true, source: true, statedGrossForeign: true, eas182StatedTaxForeign: true, lines: { select: { id: true, salesOrderLineId: true, postingTaxType: true, schemeTaxRateValue: true } } },
+      select: { creditNoteNumber: true, source: true, statedGrossForeign: true, eas182StatedTaxForeign: true, lines: { select: { id: true, salesOrderLineId: true, lineKind: true, postingTaxType: true, schemeTaxRateValue: true } } },
     }),
   ])
   if (!order || !refund) return { kind: 'refused', reason: 'the order or the refund could not be found to build its credit note' }
@@ -128,15 +130,24 @@ export async function treatCreditNotePayload(params: {
   try { baseCurrency = await getBaseCurrencyCode() } catch { baseCurrency = null }
   const policy = regimePolicyOf({ mode, cutIn, ioss: params.accounts.ioss, ddp: params.accounts.ddp, fee: params.accounts.fee, rounding: params.accounts.rounding, baseCurrency })
 
+  // A gift card is what the POSTED invoice says it is. No invoice IMS can read: no line is taken for one.
+  const invoice = order.accountingInvoiceId ? (await readImportedInvoiceEvidence(db, params.orderId, order.accountingInvoiceId)).original : null
+
   const orderLineById = new Map(order.lines.map((line) => [line.id, line]))
   const refundLineById = new Map(refund.lines.map((line) => [line.id, line]))
   const lineKinds: CreditNoteLineKind[] = []
   const linePostingTypes: Array<string | null> = []
-  for (const id of params.refundLineIds) {
+  // An amount with no order line is a gift card's where the payload marks it one, or where every line of the order is one.
+  const everyLineIsGiftCard = order.lines.length > 0 && order.lines.every((line) => isStampedGiftCardLine(order.euVatRegimeBasis, line) || invoicedGiftCardVerdict(invoice, line) === 'gift-card')
+  for (const [position, id] of params.refundLineIds.entries()) {
     const refundLine = refundLineById.get(id)
     if (!refundLine) return { kind: 'refused', reason: `Credit note ${number}: a refund line could not be found to read its posting type. Nothing was queued.` }
     const orderLine = refundLine.salesOrderLineId === null ? undefined : orderLineById.get(refundLine.salesOrderLineId)
-    lineKinds.push(orderLine === undefined ? 'goods' : isStampedGiftCardLine(order.euVatRegimeBasis, orderLine) ? 'gift-card' : storedLineKindOf(orderLine))
+    // A webshop order's gift card is known from its own stamp, whatever rate its line names; any other order's from the invoice it posted.
+    const giftCard = orderLine === undefined ? 'other' : isStampedGiftCardLine(order.euVatRegimeBasis, orderLine) ? 'gift-card' : invoicedGiftCardVerdict(invoice, orderLine)
+    if (giftCard === 'uncertain') return { kind: 'refused', reason: unmatchedGiftCardRefusal(number), code: 'hand_post' }
+    const unlinkedCard = lines[position]!.noTaxKind === 'gift-card-no-tax' || ((refundLine.lineKind ?? 'sale') === 'sale' && everyLineIsGiftCard)
+    lineKinds.push(orderLine === undefined ? (unlinkedCard ? 'gift-card' : 'goods') : giftCard === 'gift-card' ? 'gift-card' : storedLineKindOf(orderLine))
     linePostingTypes.push(refundLine.postingTaxType)
   }
 

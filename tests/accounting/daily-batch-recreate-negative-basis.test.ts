@@ -43,6 +43,7 @@ mock.module('@/lib/db', {
       setting: { findUnique: async () => null },
       accountingToken: { findUnique: async () => ({ tenantId: 'tenant-A' }) },
       salesOrder: { findMany: async () => [] },
+      salesOrderRefundDeletion: { findMany: async () => [] },
       shipment: { findMany: async () => shipmentRows },
       accountingSyncLog: {
         count: async () => syncLogs.length,

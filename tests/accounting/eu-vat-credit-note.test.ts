@@ -559,3 +559,36 @@ test('[credit note] a gift card is on No VAT on its own account, and names no pa
   assert.equal(alone.applied.schemePostingTaxType, null)
   assert.deepEqual(alone.payload.lines.map((l) => [l.taxType, l.noTaxKind]), [['NONE', 'gift-card-no-tax']])
 })
+
+test('[credit note] beside a gift card, goods and a marked fee still need their posting type', () => {
+  const card = { description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE' }
+  for (const [kind, type] of [['goods', null], ['goods', ' '], ['marked-fee', null]] as const) {
+    const result = applyEuVatCreditNoteTreatment(payload({ lines: [payload().lines[0]!, card] }), plan({ lineKinds: [kind, 'gift-card'], linePostingTypes: [type, 'TAX131'], vatAmount: '0', refundTotal: '150.00' }))
+    assert.equal(result.ok, false, `${kind} ${String(type)}`)
+    if (!result.ok) assert.match(result.reason, /no scheme posting type snapshot/)
+  }
+})
+
+test('[credit note] an untaxed fee beside a gift card: both on No VAT, no line is on a scheme type, so none is asked of the fee\'s snapshot and none is named', () => {
+  const card = { description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE' }
+  const fee = { description: 'Packing', quantity: 1, unitAmount: 5, accountCode: '200', taxType: 'NONE' }
+  const input = payload({ lines: [fee, card] })
+  for (const snapshot of ['TAX131', null]) {
+    const result = applyEuVatCreditNoteTreatment(input, plan({ lineKinds: ['untaxed-fee', 'gift-card'], linePostingTypes: [snapshot, null], vatAmount: '0', refundTotal: '30.00' }))
+    assert.equal(result.ok, true, JSON.stringify(result))
+    if (!result.ok) return
+    assert.equal(result.applied.schemePostingTaxType, null)
+    assert.deepEqual(result.payload.lines.map((l) => [l.taxType, l.noTaxKind]), [['NONE', 'fee-no-tax'], ['NONE', 'gift-card-no-tax']])
+  }
+  // A penny of VAT would need a VAT line, which a document with nothing on a scheme type cannot carry.
+  assert.equal(applyEuVatCreditNoteTreatment(input, plan({ lineKinds: ['untaxed-fee', 'gift-card'], linePostingTypes: [null, null], vatAmount: '0.01', refundTotal: '30.01' })).ok, false)
+})
+
+test('[credit note] gift cards only: a VAT or rounding line refuses', () => {
+  const card = { description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE' }
+  for (const extra of [{ vatAmount: '1.00', refundTotal: '26.00' }, { vatAmount: '0.01', refundTotal: '25.01' }, { vatAmount: '0', refundTotal: '25.01', roundingReversal: { amount: '0.01', accountCode: '860' } }]) {
+    const result = applyEuVatCreditNoteTreatment(payload({ lines: [card] }), plan({ lineKinds: ['gift-card'], linePostingTypes: [null], ...extra }))
+    assert.equal(result.ok, false)
+    if (!result.ok) assert.match(result.reason, /gift cards (and untaxed fees )?only/)
+  }
+})

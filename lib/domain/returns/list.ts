@@ -176,7 +176,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
     const named = [...items].map(([name, qty]) => `${qty} x ${name}`)
     const back = facts.arrivedUnits > 0 ? ` (${facts.arrivedUnits} back)` : ''
     const money = returnCaseMoney(
-      row.lines.map((line, index) => ({ units: units[index]!, agreedNet: line.agreedNet, orderLine: line.salesOrderLine })),
+      row.lines.map((line, index) => ({ units: units[index]!, agreedNet: line.agreedNet, isPart: line.componentProductId !== null, orderLine: line.salesOrderLine })),
       row.rejectedAt ? [] : row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
       { ...row.order, linesTaxForeign: taxOfOrder.get(row.order.id) ?? 0 },
     )

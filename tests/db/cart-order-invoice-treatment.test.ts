@@ -671,6 +671,51 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     await postable(payload)
   })
 
+  // A credit note of cards alone has no line on a scheme type. On an order with goods too its marker names none, which the poster accepts only under narrow
+  // conditions; an order of nothing but cards has no scheme VAT, so it is not stamped with a regime and its credit note carries no marker at all.
+  await t.test('a credit note of gift cards alone, from a webshop order with or without goods, passes the poster', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_credit_note' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'draft' }, update: { value: 'draft' } })
+    t.after(async () => {
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } })
+      const refunds = await db.salesOrderRefund.findMany({ where: { orderId: { in: await world.orderIds() } }, select: { id: true } })
+      const ids = refunds.map((r) => r.id)
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: ids } } })
+      await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: ids } } })
+      await db.salesOrderRefund.deleteMany({ where: { id: { in: ids } } })
+    })
+    const { createRefund } = await import('@/app/actions/sales')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    for (const [country, price, goods] of [['DE', '25.00', false], ['DE', '200.00', false], ['NO', '25.00', false], ['DE', '10.00', true], ['DE', '200.00', true], ['NO', '10.00', true]] as const) {
+      for (const which of ['part', 'whole', 'amount'] as const) {
+        // An amount with no order line is a card's only where every line of the order is one.
+        if (goods && which === 'amount') continue
+        const name = `${country} ${price} ${goods ? 'with goods, ' : ''}${which}`
+        const card = { price: goods ? '25.00' : price, product: { taxCategory: 'ZERO' }, virtual: true, quantity: 2 }
+        const { order, products } = await ordered({ country, items: goods ? [{ price }, card] : [card] })
+        if (!goods) assert.equal(order.lines.length, 1, name)
+        const line = order.lines.find((l) => l.productId === products.at(-1)!.id)!
+        const share = which === 'whole' ? 1 : 0.5
+        const total = which === 'amount' ? 10 : Number(line.totalForeign) * share
+        const base = which === 'amount' ? 10 : Number(line.totalBase) * share
+        const result = await createRefund(order.id, [which === 'amount'
+          ? { lineId: null, productId: null, description: 'Amount refund', qty: 0, totalForeign: total, totalBase: base, lineKind: 'sale' as const }
+          : { lineId: line.id, productId: line.productId, description: line.description, qty: Number(line.qty) * share, totalForeign: total, totalBase: base, lineKind: 'sale' as const },
+        ], name, undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+        assert.ok(result.success, `${name}: ${result.error}`)
+        const refund = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: order.id } })
+        const queued = await db.accountingSyncLog.findMany({ where: { referenceId: refund.id, type: 'CREDIT_NOTE' } })
+        assert.deepEqual(queued.map((r) => [r.status, r.errorMessage]), [['PENDING', null]], name)
+        const note = queued[0]!.payload as unknown as Payload & { _euVatTreatment?: { document: string; route: string; schemePostingTaxType: string | null } }
+        assert.deepEqual([note._euVatTreatment?.document, note._euVatTreatment?.route, note._euVatTreatment?.schemePostingTaxType], goods ? ['credit-note', 'scheme', null] : [undefined, undefined, undefined], name)
+        assert.deepEqual(note.lines.map((l) => [l.taxType, l.noTaxKind]), [['NONE', 'gift-card-no-tax']], name)
+        assert.equal(await euCreditNoteSchemePostingRefusal(note), null, name)
+        assert.deepEqual(await finalSchemeAndPolicyCheck(note, 'create')({} as never), { ok: true }, name)
+      }
+    }
+  })
+
   await t.test('a gift card on an EU business order is given no VAT rate', async () => {
     const { order, products } = await ordered({ country: 'DE', ...business('DE123456789'), items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] })
     assert.equal(order.lines.find((l) => l.productId === products[1]!.id)!.taxRateId, null)

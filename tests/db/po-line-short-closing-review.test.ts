@@ -9,7 +9,7 @@ import { shortClosingFixtures, type ShortOrder } from '../helpers/po-short-closi
  * no longer matches what the close would do, what a repeat answers, and requests that arrive broken. GATED on RUN_DB_RETENTION_TESTS.
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
-const NOTHING = { billedQty: 0, bills: [], drafts: [], writeOff: null }
+const NOTHING = { billedQty: 0, bills: [], drafts: [], writeOff: null, receivesOrder: false }
 
 test('closing missing units from the order page: the edges', { skip }, async (t) => {
   const f = await shortClosingFixtures()
@@ -146,7 +146,7 @@ test('closing missing units from the order page: the edges', { skip }, async (t)
     const again = ok(await actions.closePoShortUnits(sent))
     assert.deepEqual(again.warnings, first.warnings)
     const view = await actions.getPoShortClosingView(po.id)
-    assert.deepEqual(view.closings.map((row) => [row.credit, row.draftCredits, row.notDrafted]), [['none', 0, [{ billNumber: await billNumber(billId), why: 'covered' }]]])
+    assert.deepEqual(view.closings.map((row) => [row.credit, row.draftCredits, row.notDrafted]), [['none', 0, [{ billNumber: await billNumber(billId), why: 'part_covered' }]]])
     ok(await actions.undoPoShortClosing({ requestId: randomUUID(), closingId: view.closings[0]!.id }))
     const after = ok(await actions.closePoShortUnits(sent))
     assert.match(after.notice, /has since been undone/)

@@ -24,6 +24,9 @@ import { readProposalGross } from '@/lib/domain/returns/proposal-gross'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
+import { parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
+import { orderDiscountReversal } from '@/lib/domain/sales/refund-line-net'
+import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
@@ -70,8 +73,10 @@ export type CaseRefundProposal = {
   rows: CaseRefundRow[]
   /** The order discount taken off, order currency. */
   discountForeign: number
-  /** The same per tax rate, for working out the VAT (proposal-gross.ts). Not part of what a request is checked against. */
+  /** The same per tax rate, for working out the VAT (proposal-gross.ts) and, where it was moved, what the request books. */
   discountParts: OrderDiscountPart[]
+  /** Set where the discount reversed is not the rows' plain share of it: the request then reverses exactly `discountParts`. */
+  discountMoved?: boolean
   totalForeign: number
   totalBase: number
   /** Why this refund cannot be requested as it stands. The rows are there so a person can change them. */
@@ -80,6 +85,9 @@ export type CaseRefundProposal = {
 
 const round = (value: number, places: number): number => Math.round((value + Number.EPSILON * Math.sign(value)) * 10 ** places) / 10 ** places
 const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
+import { spreadWithin, takenOfLines } from '@/lib/domain/returns/case-refund-money'
+import { claimedByOtherCases, claimedByOwnCase } from '@/lib/domain/returns/outside-refunds'
+import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
 
 /**
  * The share of `total` that the units after the first `before` have: rounded up to them less rounded up to the ones before, so
@@ -99,7 +107,7 @@ type OrderDiscountPart = Extract<Awaited<ReturnType<typeof orderDiscountReversal
 
 const UNKNOWN_CHOICE = 'This refund form is out of date. Close it and open it again.'
 const OTHER_CASE_NOT_STOPPED = 'This would refund the whole order while units of another return case are still to be confirmed as stopped. Confirm the stop in that case, or lower the amount.'
-const WHOLE_ORDER_WITH_GOODS = 'This would refund the whole order while goods are still to be sent. Lower the amount, or mark the remaining units as not to be sent in a case.'
+const WHOLE_ORDER_WITH_GOODS = 'This would refund the whole order while goods are still to be sent. Lower the amount, mark the remaining units as not to be sent in a case, or request this refund after they have been sent.'
 
 /** The refund a case can request now. Reads only; refuses with a plain sentence. */
 export async function proposeCaseRefund(client: Tx, caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal> {
@@ -113,10 +121,10 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const order = await client.salesOrder.findUniqueOrThrow({
     where: { id: found.orderId },
     select: {
-      status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalBase: true, taxBase: true, shippingForeign: true, accountingInvoiceId: true,
+      status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalForeign: true, taxForeign: true, totalBase: true, taxBase: true, shippingForeign: true, shippingBase: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
-      refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, totalBase: true } } } },
+      refunds: { where: { deletedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { returnCaseId: true, totalForeign: true, totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, discountTaxRateId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT, returnCaseLine: { select: { ...PAID_UNITS_SELECT.returnCaseLine.select, agreedNet: true } } } } } },
     },
   })
   if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
@@ -145,7 +153,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   for (const row of priorLines) {
     if (!row.salesOrderLineId || row.lineKind === 'shipping' || row.lineKind === 'discount') continue
     const entry = takenOf(row.salesOrderLineId)
-    entry.qty += number(row.qty) > 0 ? number(row.qty) : number(row.paidForQty)
+    entry.qty += number(row.qty) > 0 ? number(row.qty) : paidUnitsOf(row)
     entry.foreign += number(row.totalForeign)
     entry.base += number(row.totalBase)
   }
@@ -157,7 +165,37 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     entry.base += base
   }
 
+  const sum = <T,>(list: readonly T[], of: (entry: T) => number) => round(list.reduce((total, entry) => total + of(entry), 0), 4)
+  // Each line's share of the order discount: of its tax group's share where the discount is split.
+  const split = parseDiscountTaxSplit(order.discountTaxSplit)
+  const groupOfLine = (lineId: string | null) => (split ? orderLines.get(lineId ?? '')?.taxRateId ?? '' : '')
+  const listTotal = sum(order.lines, (line) => number(line.totalForeign))
+  const groups = split
+    ? split.map((entry) => ({ key: entry.taxRateId ?? '', net: entry.netForeign }))
+    : [{ key: '', net: orderDiscountReversal({
+        discountAmount: number(order.discountAmount), amountsIncludeVat: storedAmountsIncludeVat(order), vatRate: number(order.taxRatePercent),
+        orderSaleNet: listTotal, priorSaleNet: 0, priorDiscountForeign: 0, priorDiscountBase: 0, refundedSaleNet: listTotal, fxRateToBase: fx, minorUnits,
+      }).foreign }]
+  const shares = new Map(groups.flatMap((group) => [...spreadWithin(group.net,
+    order.lines.filter((line) => groupOfLine(line.id) === group.key).map((line) => ({ key: line.id, cap: number(line.totalForeign) })), minorUnits)]))
+  const lines = new Map(order.lines.map((line) => [line.id, { total: number(line.totalForeign), qty: number(line.qty), share: shares.get(line.id) ?? 0, group: groupOfLine(line.id) }]))
+  const had = takenOfLines({
+    lines,
+    refunds: order.refunds.map((refund) => refund.lines.map((row) => ({
+      lineId: row.salesOrderLineId, kind: row.lineKind, units: number(row.qty) > 0 ? number(row.qty) : paidUnitsOf(row), foreign: number(row.totalForeign),
+      discountGroup: split ? row.discountTaxRateId : '',
+      discountable: !refund.returnCaseId || Boolean(row.returnCaseLineId && row.returnCaseLine?.agreedNet == null),
+    }))),
+  })
+  /** What is left of the money paid for a line, and the part of a list amount of it that is money (the rest is its discount). */
+  const paidLeft = (id: string) => { const line = lines.get(id)!; return line.total - line.share - had.get(id)!.list + had.get(id)!.discount }
+  const moneyPart = (id: string) => { const line = lines.get(id)!; return line.total > 0 ? Math.max(0, 1 - line.share / line.total) : 1 }
+
   const rows: CaseRefundRow[] = []
+  // What an own-price row is priced at where less is left of its line (case-refund-money.ts).
+  const listPrices = new Map<string, number>()
+  // The rows that take the last units of their line.
+  const lastUnits = new Set<string>()
   const leftOut = new Set(options.leaveOut ?? [])
   /** The amount a person put on the row, within what is left; else the proposed one. */
   const amountFor = (key: string, proposed: number, max: number): number => {
@@ -166,7 +204,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     if (!Number.isFinite(stated) || stated < 0) refuse('An amount must be a number of 0 or more.')
     // The page shows whole minor units: typing what it shows means the figure behind it, also where that has more decimals.
     const shown = (value: number) => Number(toDecimal(value).toFixed(minorUnits))
-    if (stated !== proposed && Math.abs(stated - proposed) < 1 / 10 ** minorUnits - 1e-9) return proposed
+    if (stated !== proposed && stated === shown(proposed)) return proposed
     if (stated > max + 1e-9) {
       if (stated !== shown(max)) refuse(`Only ${toDecimal(max).toFixed(minorUnits)} is left to refund on one of these rows.`)
       return max
@@ -189,7 +227,9 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     const max = leftOf(orderLine.id)
     const ordered = number(orderLine.qty)
     // Units another refund already took are not paid again; a cancelled unit still comes off the order, for 0.
-    const payable = Math.max(0, Math.min(units, ordered - prior.qty))
+    // A single part of a kit is not a unit of the order line: it has no price of its own, only the amount agreed at approval.
+    const part = line.componentProductId !== null
+    const payable = part ? units : Math.max(0, Math.min(units, ordered - prior.qty))
     let proposed: number
     let proposedBase: number
     if (line.agreedNet !== null) {
@@ -198,21 +238,28 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       const paidUnits = before.reduce((sum, row) => sum + number(line.route === 'CANCEL' ? row.qty : row.paidForQty), 0)
       proposed = Math.min(max, Math.max(0, shareOf(number(line.agreedNet), paidUnits, units, approved, minorUnits)))
       proposedBase = toBase(proposed)
+    } else if (part) {
+      proposed = 0
+      proposedBase = 0
     } else {
-      proposed = Math.min(max, Math.max(0, shareOf(number(orderLine.totalForeign), prior.qty, payable, ordered, minorUnits)))
+      const listed = Math.max(0, shareOf(number(orderLine.totalForeign), prior.qty, payable, ordered, minorUnits))
+      listPrices.set(key, listed)
+      if (prior.qty + payable >= ordered - 1e-9) lastUnits.add(key)
+      proposed = Math.min(max, listed)
       // The rest of the line in one currency is the rest of it in the other.
       const baseLeft = Math.max(0, round(number(orderLine.totalBase) - prior.base, 4))
       proposedBase = proposed === 0 ? 0 : proposed >= max ? baseLeft : fx === 1 ? proposed : Math.min(baseLeft, shareOf(number(orderLine.totalBase), prior.qty, payable, ordered, baseMinorUnits))
     }
     const foreign = amountFor(key, proposed, max)
+    if (foreign !== proposed) listPrices.delete(key) // a typed amount is the price
     const base = foreign === proposed ? proposedBase : toBase(foreign)
     const cancel = line.route === 'CANCEL'
     rows.push({
       key, kind: cancel ? 'cancel' : 'return', caseLineId: line.id, amountId: null, salesOrderLineId: orderLine.id, productId: orderLine.productId,
       description: orderLine.description, qty: cancel ? payable : 0, paidForQty: cancel ? 0 : payable, amountForeign: foreign, amountBase: base,
-      maxForeign: max, discountable: line.agreedNet === null,
+      maxForeign: max, discountable: line.agreedNet === null && !part,
     })
-    take(orderLine.id, payable, foreign, base)
+    take(orderLine.id, part ? 0 : payable, foreign, base)
   }
 
   // Money without an item goes with the items; on its own it is payable once no goods are awaited (stage.ts).
@@ -258,23 +305,22 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       } else {
         // Goodwill for no item in particular: spread over the lines by what is left of each, by largest remainder, so that the
         // shares add up to what was agreed.
-        const open = order.lines.filter((line) => leftOf(line.id) > 0).sort((a, b) => a.id.localeCompare(b.id))
-        const total = round(open.reduce((sum, line) => sum + leftOf(line.id), 0), 4)
-        const want = Math.min(agreed, total)
-        const unit = 1 / 10 ** minorUnits
-        const shares = open.map((line) => {
-          const exact = (want * leftOf(line.id)) / total
-          const share = Math.floor(exact / unit + 1e-9) / 10 ** minorUnits
-          return { line, share, remainder: exact - share }
-        })
-        let rest = round(want - shares.reduce((sum, entry) => sum + entry.share, 0), 4)
-        for (const entry of [...shares].sort((a, b) => b.remainder - a.remainder || a.line.id.localeCompare(b.line.id))) {
-          const more = round(Math.min(unit, rest, leftOf(entry.line.id) - entry.share), 4)
-          if (more <= 0) continue
-          entry.share = round(entry.share + more, 4)
-          rest = round(rest - more, 4)
-        }
-        for (const { line, share } of shares) push(`${key}:${line.id}`, amount.kind, line.id, share, leftOf(line.id), `Goodwill: ${line.description}`)
+        // Money another open case claims on a line is left to that case, and money this case's own units still wait for is left to
+        // them, so that all units are paid as approved.
+        // All of it in money paid: a line was paid its price less its share of the order discount, and no more of it can go back.
+        const others = await claimedByOtherCases(client, found.orderId, caseId, moneyPart)
+        const own = await claimedByOwnCase(client, found.orderId, caseId, moneyPart)
+        const here = (lineId: string) => rows.filter((row) => row.salesOrderLineId === lineId)
+          .reduce((sum, row) => sum + row.amountForeign * (row.discountable ? moneyPart(lineId) : 1), 0)
+        const left = (lineId: string) => Math.max(0, Math.min(leftOf(lineId), round(paidLeft(lineId) - here(lineId), 4)))
+        const reserved = (lineId: string) => Math.max(0, (own.get(lineId) ?? 0) - here(lineId))
+        const withoutOwn = (lineId: string) => Math.max(0, round(left(lineId) - reserved(lineId), 4))
+        const unclaimed = (lineId: string) => Math.max(0, round(withoutOwn(lineId) - (others.get(lineId) ?? 0), 4))
+        const sumOf = (of: (lineId: string) => number) => round(order.lines.reduce((sum, line) => sum + of(line.id), 0), 4)
+        // With too little unclaimed (no case can be approved that way) it is spread over all that is left.
+        const free = [unclaimed, withoutOwn, left].find((of) => sumOf(of) + 1e-9 >= Math.min(agreed, sumOf(leftOf))) ?? leftOf
+        const shares = spreadWithin(agreed, order.lines.map((line) => ({ key: line.id, cap: free(line.id) })), minorUnits)
+        for (const [lineId, share] of shares) push(`${key}:${lineId}`, amount.kind, lineId, share, leftOf(lineId), `Goodwill: ${orderLines.get(lineId)!.description}`)
       }
     }
   }
@@ -288,20 +334,138 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   }
   if (kept.length === 0) refuse(goodsOutstanding && !itemsPayable ? 'Nothing can be refunded yet: the goods are not booked in.' : 'Nothing is left to refund on this case.')
 
-  const refundedNetByLine = new Map<string, number>()
-  for (const row of kept) if (row.discountable && row.salesOrderLineId) refundedNetByLine.set(row.salesOrderLineId, (refundedNetByLine.get(row.salesOrderLineId) ?? 0) + row.amountForeign)
-  const reversal = await orderDiscountReversalParts(client, {
-    orderId: found.orderId, order, fxRate: fx, refundedNetByLine,
-    postedInvoiceCodes: await readPostedInvoiceTaxCodes(client as never, found.orderId, order.accountingInvoiceId),
+  const postedInvoiceCodes = await readPostedInvoiceTaxCodes(client as never, found.orderId, order.accountingInvoiceId)
+  const netOf = (amountOf: (row: CaseRefundRow) => number) => {
+    const byLine = new Map<string, number>()
+    for (const row of kept) if (row.discountable && row.salesOrderLineId) byLine.set(row.salesOrderLineId, (byLine.get(row.salesOrderLineId) ?? 0) + amountOf(row))
+    return byLine
+  }
+  const discountOn = async (refundedNetByLine: ReadonlyMap<string, number>): Promise<OrderDiscountPart[]> => {
+    const reversal = await orderDiscountReversalParts(client, { orderId: found.orderId, order, fxRate: fx, refundedNetByLine, caseRefund: true, postedInvoiceCodes })
+    if ('error' in reversal) refuse(reversal.error)
+    return reversal.parts
+  }
+  let discountParts = await discountOn(netOf((row) => row.amountForeign))
+  let discountMoved = false
+  const limits = refundLimits(order, order.refunds)
+  const totals = () => ({
+    totalForeign: round(sum(kept, (row) => row.amountForeign) - sum(discountParts, (part) => part.foreign), 4),
+    totalBase: round(sum(kept, (row) => row.amountBase) - sum(discountParts, (part) => part.base), 4),
   })
-  if ('error' in reversal) refuse(reversal.error)
-  const discountForeign = round(reversal.parts.reduce((sum, part) => sum + part.foreign, 0), 4)
-  const discountBase = reversal.parts.reduce((sum, part) => sum + part.base, 0)
-  const totalForeign = round(kept.reduce((sum, row) => sum + row.amountForeign, 0) - discountForeign, 4)
-  const totalBase = round(kept.reduce((sum, row) => sum + row.amountBase, 0) - discountBase, 4)
+
+  // THE CASE'S OWN UNITS are paid their price, never more than what is left of the money paid for their line and for the items
+  // (case-refund-money.ts), and are not refused for money already given back. The shipping not yet refunded is not theirs; a refund
+  // without a line took the items' money. Shipping this refund itself pays comes on top.
+  const priorShipping = priorLines.filter((row) => row.lineKind === 'shipping')
+  const ownShipping = kept.filter((row) => row.kind === 'shipping')
+  const forItems = (left: number, charged: unknown, repaid: number, own: number) =>
+    Math.min(left, round(Math.max(0, left - Math.max(0, number(charged) - repaid)) + own, 4))
+  const fixed = sum(kept.filter((row) => !row.discountable), (row) => row.amountBase)
+  if (limits.stillRefundable >= 0.005 && fixed <= limits.stillRefundable + 0.005 && kept.some((row) => row.discountable)) {
+    const before = totals()
+    // Money somebody stated (goodwill, a fee, an agreed amount) is paid as stated: the units give way to it, not the reverse.
+    const capBase = Math.max(fixed, forItems(limits.stillRefundable, order.shippingBase, sum(priorShipping, (row) => number(row.totalBase)), sum(ownShipping, (row) => row.amountBase)))
+    // In the order currency: the money left on the order, from the refunds' own figures where the rate makes a conversion inexact.
+    const leftForeign = fx === 1 ? limits.stillRefundable
+      : limits.allNet
+        ? Math.max(0, round(number(order.totalForeign) - number(order.taxForeign) - sum(order.refunds, (refund) => number(refund.totalForeign)), 4))
+        : round(limits.stillRefundable * fx, minorUnits)
+    const fixedForeign = sum(kept.filter((row) => !row.discountable), (row) => row.amountForeign)
+    const capForeign = Math.max(fixedForeign,
+      forItems(leftForeign, order.shippingForeign, sum(priorShipping, (row) => number(row.totalForeign)), sum(ownShipping, (row) => row.amountForeign)))
+
+    const groupOfPart = (part: OrderDiscountPart) => part.entry?.taxRateId ?? ''
+    // What is left of the money paid for each line, less what this refund states on it; and of the line's share of the discount.
+    const room = new Map([...lines].map(([id, line]) => [id, round(paidLeft(id)
+      - sum(kept.filter((row) => !row.discountable && row.salesOrderLineId === id), (row) => row.amountForeign), 4)]))
+    const takenBase = new Map([...lines].map(([id]) => [id, sum(priorLines.filter((row) => row.salesOrderLineId === id && row.lineKind !== 'shipping' && row.lineKind !== 'discount'), (row) => number(row.totalBase))
+      + sum(kept.filter((row) => !row.discountable && row.salesOrderLineId === id), (row) => row.amountBase)]))
+    const unreversed = new Map([...lines].map(([id, line]) => [id, Math.max(0, round(line.share - had.get(id)!.discount, 4))]))
+    const listed = new Map([...lines].map(([id]) => [id, had.get(id)!.list + sum(kept.filter((row) => !row.discountable && row.salesOrderLineId === id), (row) => row.amountForeign)]))
+    let bound = false
+    const units = kept.filter((row) => row.discountable).map((row) => {
+      const id = row.salesOrderLineId!
+      const line = lines.get(id)!
+      const stated = !listPrices.has(row.key) // a typed amount
+      const price = stated ? row.amountForeign : listPrices.get(row.key)!
+      // The last units of the line take the rest of its discount, so no penny of the line is left behind.
+      const last = !stated && lastUnits.has(row.key)
+      const unit = 1 / 10 ** minorUnits + 1e-9
+      const share = (line.share * (row.qty || row.paidForQty)) / line.qty
+      // (More than a minor unit apart it is not rounding: an agreed amount before them took none of the discount.)
+      const part = stated ? (line.total > 0 ? (line.share * price) / line.total : 0) : last && Math.abs(unreversed.get(id)! - share) <= unit ? unreversed.get(id)! : share
+      const discount = Math.min(unreversed.get(id)!, round(part, minorUnits))
+      const after = Math.max(0, round(price - discount, 4))
+      const left = Math.max(0, room.get(id)!)
+      const rounding = last && Math.abs(left - after) <= unit
+      const money = rounding ? left : Math.min(after, left)
+      if (!rounding && money < after - 0.005) bound = true
+      // Where the line's money is used up, the row takes the rest of the line, so that its sale and discount are both given back.
+      const exhausted = !stated && money >= left - 0.005
+      // What the line still has at its own price, beside everything else this refund takes of it.
+      const free = Math.max(0, round(line.total - listed.get(id)!, 4))
+      const amount = exhausted ? free : Math.min(free, stated ? row.amountForeign : free, round(money + discount, 4))
+      room.set(id, round(left - money, 4))
+      listed.set(id, listed.get(id)! + amount)
+      unreversed.set(id, Math.max(0, round(unreversed.get(id)! - Math.max(0, amount - money), 4)))
+      return { row, money: Math.min(money, amount), amount }
+    })
+    const short = units.some(({ row }) => (listPrices.get(row.key) ?? 0) > row.amountForeign + 1e-9)
+    // The discount worked out per tax group may leave the units more than their lines have left.
+    const over = before.totalForeign - fixedForeign - sum(units, (unit) => unit.money) > 1 / 10 ** minorUnits + 1e-9
+    if (bound || over || short || before.totalBase > capBase + 0.005) {
+      const wanted = round(fixedForeign + sum(units, (unit) => unit.money), 4)
+      // Less than that left for the items: every row's money gives way in proportion, and its amount with it.
+      if (wanted > capForeign + 1e-9) {
+        const keep = spreadWithin(round(capForeign - fixedForeign, 4), units.map((unit) => ({ key: unit.row.key, cap: unit.money })), minorUnits)
+        for (const unit of units) {
+          const less = round(unit.money - (keep.get(unit.row.key) ?? 0), 4)
+          unit.money = round(unit.money - less, 4)
+          unit.amount = Math.max(unit.money, round(unit.amount - less, 4))
+        }
+      }
+      // All the discount not reversed yet, per group: what a refund of every unit would reverse.
+      const all = await discountOn(new Map(order.lines.map((line) => [line.id, number(line.totalForeign)])))
+      const parts: OrderDiscountPart[] = []
+      for (const group of new Set(units.map((unit) => groupOfLine(unit.row.salesOrderLineId)))) {
+        const mine = units.filter((unit) => groupOfLine(unit.row.salesOrderLineId) === group)
+        const rest = all.find((part) => groupOfPart(part) === group)
+        // No more discount than is left to reverse: the rows come down instead, for the same money.
+        let over = round(sum(mine, (unit) => unit.amount - unit.money) - (rest?.foreign ?? 0), 4)
+        for (const unit of mine) {
+          const less = Math.max(0, Math.min(over, round(unit.amount - unit.money, 4)))
+          unit.amount = round(unit.amount - less, 4)
+          over = round(over - less, 4)
+        }
+        const foreign = round(sum(mine, (unit) => unit.amount - unit.money), 4)
+        if (foreign > 0 && rest) parts.push({ foreign, base: fx === 1 ? foreign : foreign >= rest.foreign - 0.005 ? rest.base : Math.min(rest.base, toBase(foreign)), entry: rest.entry })
+      }
+      // The base figure left of each line, beside everything else this refund takes of it.
+      const baseFree = new Map<string, number>()
+      const endsLine = (id: string) => had.get(id)!.list + sum(kept.filter((row) => !row.discountable && row.salesOrderLineId === id), (row) => row.amountForeign)
+        + sum(units.filter((unit) => unit.row.salesOrderLineId === id), (unit) => unit.amount) >= lines.get(id)!.total - 1e-9
+      for (const { row, amount } of units) {
+        const id = row.salesOrderLineId!
+        const free = baseFree.get(id) ?? round(number(orderLines.get(id)!.totalBase) - takenBase.get(id)!, 4)
+        const whole = amount > 0 && endsLine(id)
+        const base = fx === 1 ? amount : Math.max(0, Math.min(free, whole && units.filter((unit) => unit.row.salesOrderLineId === id).at(-1)!.row === row ? free : toBase(amount)))
+        baseFree.set(id, round(free - base, 4))
+        Object.assign(row, { amountForeign: amount, amountBase: base })
+      }
+      discountParts = parts
+      discountMoved = true
+      // Where the money left decides, the base figure is that money's, to the last decimal.
+      if (fx !== 1 && wanted >= capForeign - 0.005) {
+        const off = round(capBase - totals().totalBase, 4)
+        const largest = units.reduce((found, unit) => (unit.amount > found.amount ? unit : found), units[0]!)
+        largest.row.amountBase = Math.max(0, round(largest.row.amountBase + off, 4))
+      }
+    }
+  }
+  const discountForeign = sum(discountParts, (part) => part.foreign)
+  const { totalForeign, totalBase } = totals()
 
   // An order already refunded in full by amount has no money left: units still come off it, for 0.
-  const limits = refundLimits(order, order.refunds)
   if (limits.stillRefundable < 0.005 && totalBase > 0) {
     const free = kept.filter((row) => row.qty > 0).map((row) => ({ ...row, amountForeign: 0, amountBase: 0, maxForeign: 0 }))
     if (free.length === 0) refuse('This order has already been refunded in full.')
@@ -340,7 +504,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       else if (toSend - stopped > 1e-9) warning ??= OTHER_CASE_NOT_STOPPED
     }
   }
-  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, discountParts: reversal.parts, totalForeign, totalBase, ...(warning ? { warning } : {}) }
+  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, discountParts, ...(discountMoved ? { discountMoved } : {}), totalForeign, totalBase, ...(warning ? { warning } : {}) }
 }
 
 /**
@@ -431,7 +595,14 @@ export type RequestCaseRefundResult = {
 const approvedPart = (proposal: CaseRefundProposal): string => JSON.stringify([
   proposal.rows.map((row) => [row.key, row.qty, row.paidForQty, row.amountForeign, row.amountBase]),
   proposal.discountForeign, proposal.totalForeign, proposal.totalBase,
+  // The discount's split between the VAT rates: it can move with every total as it was.
+  proposal.discountMoved ?? false, proposal.discountParts.map((part) => [part.entry?.taxRateId ?? null, part.foreign, part.base]),
 ])
+
+/** What a moved discount hands the refund service: exactly these parts. */
+const movedParts = (proposal: CaseRefundProposal): ReturnCaseRefundRequest['discountParts'] => (proposal.discountMoved
+  ? proposal.discountParts.map((part) => ({ taxRateId: part.entry?.taxRateId ?? null, entry: part.entry, foreign: part.foreign, base: part.base }))
+  : undefined)
 
 const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha256').update(JSON.stringify([
   input.caseId,
@@ -496,6 +667,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
   let underLock: string | null = null
   const request: ReturnCaseRefundRequest = {
     discountable: proposal.rows.map((row) => row.discountable),
+    discountParts: movedParts(proposal),
     check: async (tx) => {
       underLock = null
       try {
@@ -503,6 +675,8 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
         else {
           const again = await proposeCaseRefund(tx, input.caseId, input)
           underLock = again.warning ?? (approvedPart(again) !== asked ? CHANGED : null)
+          // Booked as worked out here, under the lock, never as worked out before it.
+          request.discountParts = movedParts(again)
         }
       } catch (error) {
         if (!(error instanceof ReturnCaseError)) throw error
