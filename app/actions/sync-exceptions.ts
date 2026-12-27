@@ -1,5 +1,6 @@
 'use server'
 
+import { giftCardAdvice } from '@/lib/domain/sales/gift-card-refund-rules'
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { feeRepaymentInstruction, isRefundParityHold, isVatOnlyRefundHold, settledOutsideImsNote } from '@/lib/domain/sales/refund-cn-parity'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from '@/lib/connectors/xero/credit-notes'
@@ -1927,6 +1928,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         reverseChargeSalesTaxType: postingTaxContext.reverseChargeSalesTaxType,
         rateByTaxType: withPostedCodeRates(postingTaxContext.rateByTaxType, postedCodesByOrderId.get(order.id) ?? null),
         label: line.description || `line ${line.id}`,
+        giftCardAdvice: giftCardAdvice({ accountingInvoiceId: order.accountingInvoiceId, postedCodes: postedCodesByOrderId.get(order.id), lines: [line], postedTaxTypeByLineId: postedTaxTypeByLineId([line], postedCodesByOrderId.get(order.id) ?? null) }),
       })
       // Unresolvable: show what the customer was charged — read off the line's OWN money (Codex r4 #1),
       // so the row still reads truthfully — and say why it cannot be allocated to.
@@ -3725,6 +3727,7 @@ export async function recordRefundParkManually(
         reverseChargeSalesTaxType: postingTaxContext.reverseChargeSalesTaxType,
         rateByTaxType: postedRateIndex,
         label: line ? (line.description || `line ${line.id}`) : 'The shipping charge',
+        giftCardAdvice: line ? giftCardAdvice({ accountingInvoiceId: order.accountingInvoiceId, postedCodes, lines: [line], postedTaxTypeByLineId: postedCodeByLineId }) : null,
       })
       if (!identity.ok) {
         return { success: false, error: identity.reason }

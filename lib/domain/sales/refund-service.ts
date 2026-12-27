@@ -8,6 +8,7 @@ import { ordersWithOrderLevelUnearnedReversal, reportAllocatedBelowZero } from '
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { giftCardAdvice, giftCardAdviceText, giftCardDiscountRefusal } from '@/lib/domain/sales/gift-card-refund-rules'
 import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
@@ -5696,6 +5697,11 @@ export async function createSalesOrderRefund(
           postedInvoiceCodes: postedInvoiceCodes,
         })
       if ('error' in reversal) return { error: reversal.error } as const
+      const cardRule = { reversalParts: reversal.parts.length, refundedNetByLine, lines: so.lines, giftCardLineIds: postedInvoiceCodes?.giftCardLineIds }
+      let cardRefusal = giftCardDiscountRefusal({ ...cardRule, alreadyRefunded: false })
+      // Where an earlier refund already took part of a line, the advice to refund every line at once is dropped.
+      if (cardRefusal && await tx.salesOrderRefundLine.findFirst({ where: { refund: { orderId: input.orderId, deletedAt: null }, salesOrderLineId: { not: null } }, select: { id: true } })) cardRefusal = giftCardDiscountRefusal({ ...cardRule, alreadyRefunded: true })
+      if (cardRefusal) return { error: cardRefusal } as const
       // Each share posts on the code the INVOICE posted that rate's discount part on (discountSplitEntryTaxType, the one derivation): the group's own code, else the order default rate's (the same
       // active-rate-by-name lookup the invoice and the snapshot below make), so a group with no code of its own (the no-rate lines) is reversed on the code its sale was discounted on.
       for (const part of reversal.parts) {
@@ -5727,6 +5733,8 @@ export async function createSalesOrderRefund(
     // mis-taxed deactivated-rate, reverse-charged and mixed-rate refunds.
     // (`orderDefaultTaxType`, read once above.)
     const salesLineTaxById = new Map(so.lines.map((line) => [line.id, line.taxRate]))
+    // What a refusal below may say about gift cards: nothing where the order cannot hold one.
+    const cardAdvice = giftCardAdvice({ accountingInvoiceId: so.accountingInvoiceId, postedCodes: postedInvoiceCodes, lines: so.lines, postedTaxTypeByLineId: postedCodeByLineId })
     const reverseChargeSalesTaxType = input.accountingSettings?.reverseChargeSalesTaxType
 
     // A public refund's credit note, GROSSED UP at the rate it posts under, must stay within what the customer paid for each line.
@@ -5756,7 +5764,10 @@ export async function createSalesOrderRefund(
         postedRate: findPostedRate,
       })
       if (overGross) {
-        return { error: `The credit note for ${overGross.label} would be ${overGross.refundedGross.toFixed(2)} including VAT, more than the ${overGross.paidGross.toFixed(2)} it was paid.` } as const
+        // A line charged no VAT, with no rate and no posted code, is priced at the order default's: for a gift card, say what works (never a VAT rate on the card).
+        const unrated = so.lines.some((l) => (l.description || `line ${l.id}`) === overGross.label && !l.taxRate && refundBoundaryNumber(l.taxForeign) === 0 && !postedCodeByLineId.has(l.id))
+        const advice = unrated && cardAdvice ? ` ${giftCardAdviceText(cardAdvice)}` : ''
+        return { error: `The credit note for ${overGross.label} would be ${overGross.refundedGross.toFixed(2)} including VAT, more than the ${overGross.paidGross.toFixed(2)} it was paid.${advice}` } as const
       }
       // The rate each row is grossed up at in the cumulative foreign check below: a sale row at the higher of its charged and posted rate;
       // shipping at the order default's posted rate, else the order's own rate.
@@ -5804,7 +5815,7 @@ export async function createSalesOrderRefund(
     const reverseChargedLineCount = so.lines.filter((line) => line.taxRate?.reverseCharge).length
     const orderHasReverseCharge = reverseChargedLineCount > 0
     const reverseChargeSwapUnavailable = orderHasReverseCharge && !reverseChargeSalesTaxType
-    const orderEffectiveTaxTypes = new Set(so.lines.map((line) => resolveSalesLineTaxType({
+    const orderEffectiveTaxTypes = new Set(so.lines.map((line) => postedInvoiceCodes?.giftCardLineIds?.has(line.id) ? 'NONE' : resolveSalesLineTaxType({
       baseTaxType: line.taxRate?.accountingTaxType ?? null,
       reverseCharge: line.taxRate?.reverseCharge,
       reverseChargeSalesTaxType,
@@ -5827,7 +5838,7 @@ export async function createSalesOrderRefund(
       if (lineKind === 'discount' && discountTaxIdentity) {
         return { accountingTaxType: discountTaxIdentity.accountingTaxType, reverseCharge: discountTaxIdentity.reverseCharge }
       }
-      // A fee the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
+      // A fee or a gift card the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
       if (lineKind === 'sale' && lineId && postedCodeByLineId.get(lineId) === 'NONE' && !salesLineTaxById.get(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       // A line-linked refund carries its OWN rate (read via the relation, so a rate deactivated after the
       // sale still resolves).
@@ -6674,6 +6685,7 @@ export async function createSalesOrderRefund(
           reverseChargeSalesTaxType,
           rateByTaxType: postingRates,
           label,
+          giftCardAdvice: cardAdvice,
         })
         // An identity that cannot be established or priced is refused whatever the money says: an
         // unmapped accounting tax code is not a 0% one, it is a code IMS cannot say the value of.
