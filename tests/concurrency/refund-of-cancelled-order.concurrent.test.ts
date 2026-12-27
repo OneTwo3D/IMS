@@ -1168,3 +1168,38 @@ for (const [what, facts] of [['a draft', { status: 'DRAFT' }], ['in another curr
     })
   })
 }
+
+// Before a cancel only a refund parity hold can be settled outside IMS, so that is where an unposted note can have been named.
+for (const [what, facts, counts] of [
+  ['a draft', { status: 'DRAFT', total: 20 }, true],
+  ['submitted for approval', { status: 'SUBMITTED', total: 20 }, true],
+  ['voided', { status: 'VOIDED', total: 20 }, false],
+  ['deleted', { status: 'DELETED', total: 20 }, false],
+] as const) {
+  test(`a credit note that was ${what} when it was named before the cancel ${counts ? 'still counts against Record manually, as it can be posted later' : 'counts for nothing: it can never be posted'}`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const first = await feeRepaymentPark(w, '5.00')
+      namedCreditNote(w, 'CN-LATER', facts.total, { status: facts.status })
+      const named = await settle(first.id, 'CN-LATER')
+      assert.equal(named.success, true, JSON.stringify(named))
+      const whole = await priced(w, PLAIN, 4)
+      await w.cancelByShop()
+      // The task stays cautious the other way: the note is not certainly a credit, so the whole invoice is still asked for.
+      const [open] = await task(w)
+      assert.equal(open?.status, 'OPEN')
+      assert.match(open!.queryText, /Still to credit: at most 40\.00 GBP/)
+      await whole.deliver()
+      const park = (await rowOf(w, whole)).id
+      const answer = await record(w, whole, park)
+      say(t, 'record', answer)
+      assert.equal(answer.success, !counts, JSON.stringify(answer))
+      if (!counts) return
+      const { error } = answer as { error: string }
+      assert.match(error, /Only 20\.00 GBP/)
+      assert.match(error, /credit note CN-LATER, which was not a posted one .*check it in Xero/)
+      // The way forward where that note turns out not to cover it: credit by hand and name the new note.
+      namedCreditNote(w, 'CN-HAND', 40)
+      assert.equal((await settle(park, 'CN-HAND')).success, true)
+    })
+  })
+}

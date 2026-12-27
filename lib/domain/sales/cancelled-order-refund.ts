@@ -119,7 +119,8 @@ export function parkPayloadWithSettlement(
  * The order's held refunds that a person closed as settled outside IMS against a credit note. `creditNoteNumber` null: a settlement made before the
  * number was stored, known only from its note. `gross` null: IMS does not know the amount. `total`: the named credit note's, null where not stored.
  * `posted`: false where the note named was not a posted credit note in the order's currency (only an order not yet cancelled lets one through), so it
- * counts for nothing. `parityHold`: the refund's own amount need not be what the note credited (a fee repayment credits nothing).
+ * may not be a credit at all. `dead`: it was VOIDED or DELETED, so it can never become one. `total` is null for a total in another currency.
+ * `parityHold`: the refund's own amount need not be what the note credited (a fee repayment credits nothing).
  */
 async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSyncLog'>, orderId: string, orderCurrency: string) {
   const rows = await tx.shoppingSyncLog.findMany({
@@ -136,10 +137,12 @@ async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSy
     if (creditNoteNumber === null && !note.includes('(settled with Xero credit note ')) return []
     const amount = readParkedRefundGross(row.payload)
     const gross = amount === null || !Number.isFinite(Number(amount)) ? null : Math.abs(Number(amount))
-    const posted = stored === undefined || ((stored.status === 'AUTHORISED' || stored.status === 'PAID') && stored.currency === orderCurrency.toUpperCase())
+    const sameCurrency = stored === undefined || stored.currency === orderCurrency.toUpperCase()
+    const posted = stored === undefined || ((stored.status === 'AUTHORISED' || stored.status === 'PAID') && sameCurrency)
+    const dead = stored?.status === 'VOIDED' || stored?.status === 'DELETED'
     // The hold's own text follows this marker in the note, after anything a person typed.
     const parityHold = typeof stored?.parityHold === 'boolean' ? stored.parityHold : isRefundParityHold(note.slice(note.lastIndexOf('The hold it closed: ')))
-    return [{ parkId: row.id, externalRefundId: row.externalId, creditNoteNumber, gross, total: posted ? total : null, posted, parityHold, note }]
+    return [{ parkId: row.id, externalRefundId: row.externalId, creditNoteNumber, gross, total: sameCurrency ? total : null, posted, dead, parityHold, note }]
   })
 }
 
@@ -176,29 +179,37 @@ export async function readCancelledInvoiceCredit(tx: Prisma.TransactionClient, o
   const settled = await readSettledRefunds(tx, orderId, order.currency)
   // EACH CREDIT NOTE COUNTS ONCE, however many refunds name it: at the total Xero stated, else at IMS's own figure for a note IMS raised, else (not
   // stored) at the refunds settled with it. A settlement known only from its note cannot be grouped and counts by its refund. A parity hold's own
-  // amount is never counted (it need not have been credited), nor is a note that was not posted: `left` is so never less than what is really left.
-  const creditedBy = (refund: (typeof settled)[number]) => (refund.parityHold || !refund.posted ? 0 : refund.gross ?? 0)
+  // amount is never counted (it need not have been credited).
   const key = (number: string) => number.trim().toLowerCase()
   const numbers = new Set([...recorded, ...settled].flatMap((credit) => (credit.creditNoteNumber === null ? [] : [key(credit.creditNoteNumber)])))
-  let unknown = settled.some((refund) => refund.creditNoteNumber === null)
-  let credited = settled.reduce((sum, refund) => sum + (refund.creditNoteNumber === null ? creditedBy(refund) : 0), 0)
-  const amounts = new Map<string, number>()
-  for (const number of numbers) {
-    const own = recorded.filter((refund) => key(refund.creditNoteNumber) === number)
-    const named = settled.filter((refund) => refund.creditNoteNumber !== null && key(refund.creditNoteNumber) === number)
-    const stated = named.flatMap((refund) => (refund.total === null ? [] : [refund.total]))
-    const amount = stated.length > 0 ? Math.max(...stated)
-      : own.length > 0 ? own.reduce((sum, refund) => sum + refund.gross, 0)
-        : named.reduce((sum, refund) => sum + creditedBy(refund), 0)
-    if (stated.length === 0 && own.length === 0) unknown = true
-    amounts.set(number, amount)
-    credited += amount
+  const count = (counts: (refund: (typeof settled)[number]) => boolean) => {
+    const creditedBy = (refund: (typeof settled)[number]) => (refund.parityHold || !counts(refund) ? 0 : refund.gross ?? 0)
+    let unknown = settled.some((refund) => refund.creditNoteNumber === null)
+    let credited = settled.reduce((sum, refund) => sum + (refund.creditNoteNumber === null ? creditedBy(refund) : 0), 0)
+    const amounts = new Map<string, number>()
+    for (const number of numbers) {
+      const own = recorded.filter((refund) => key(refund.creditNoteNumber) === number)
+      const named = settled.filter((refund) => refund.creditNoteNumber !== null && key(refund.creditNoteNumber) === number)
+      const stated = named.flatMap((refund) => (refund.total === null || !counts(refund) ? [] : [refund.total]))
+      const amount = stated.length > 0 ? Math.max(...stated)
+        : own.length > 0 ? own.reduce((sum, refund) => sum + refund.gross, 0)
+          : named.reduce((sum, refund) => sum + creditedBy(refund), 0)
+      if (stated.length === 0 && own.length === 0) unknown = true
+      amounts.set(number, amount)
+      credited += amount
+    }
+    return { credited, amounts, unknown }
   }
+  // Two cautious readings of a note that was not posted when it was named. To ask for the invoice to be credited it counts for nothing, so `left` is
+  // never less than what is really left. To refuse a second credit it counts as if posted since, unless it was voided or deleted.
+  const { credited, amounts, unknown } = count((refund) => refund.posted)
+  const leftIfPosted = total - count((refund) => !refund.dead).credited
   const left = total - credited
   return {
     label: order.orderNumber ?? order.externalOrderNumber ?? orderId,
     currency: order.currency,
     left: left < MONEY_EPSILON ? 0 : left,
+    leftIfPosted: leftIfPosted < MONEY_EPSILON ? 0 : leftIfPosted,
     recorded,
     settled,
     /** What the named credit note counts for, by its number. */
@@ -213,8 +224,12 @@ export async function overCreditRefusal(tx: Prisma.TransactionClient, orderId: s
   const credit = await readCancelledInvoiceCredit(tx, orderId)
   // Only where a refund was settled outside IMS: IMS's own refunds are held to the order by the refund ceilings. The margin is for rounding.
   // Where a figure is unknown, `left` is the most that can be left: more than it is still refused, and what fits it is let through though not certain.
-  if (credit.settled.length === 0 || wouldCredit <= credit.left + 0.015) return null
-  return withLedgerCheck(`Only ${credit.left.toFixed(2)} ${credit.currency} of this order's invoice is left to credit after the credit notes already raised or named, less than the ${wouldCredit.toFixed(2)} this refund would credit. Nothing was saved. If one of those credit notes already covers this refund, mark it as "Settled outside IMS" and name it.`)
+  if (credit.settled.length === 0 || wouldCredit <= credit.leftIfPosted + 0.015) return null
+  const unposted = [...new Set(credit.settled.flatMap((refund) => (refund.posted || refund.dead || refund.creditNoteNumber === null ? [] : [refund.creditNoteNumber])))]
+  const forward = unposted.length === 0
+    ? 'If one of those credit notes already covers this refund, mark it as "Settled outside IMS" and name it.'
+    : `This counts credit note ${unposted.join(', ')}, which was not a posted one in this order's currency when it was named: check it in Xero. If a credit note already covers this refund, mark it as "Settled outside IMS" and name it; otherwise credit this refund in Xero by hand and settle it with that credit note.`
+  return withLedgerCheck(`Only ${credit.leftIfPosted.toFixed(2)} ${credit.currency} of this order's invoice is left to credit after the credit notes already raised or named, less than the ${wouldCredit.toFixed(2)} this refund would credit. Nothing was saved. ${forward}`)
 }
 
 export function partlyCreditedTaskText(credit: Awaited<ReturnType<typeof readCancelledInvoiceCredit>>): string {
