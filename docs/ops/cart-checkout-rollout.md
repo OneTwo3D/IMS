@@ -1,6 +1,10 @@
 # Cart checkout: switching it on and off
 
-**Never switch the test payment provider (`dummy`) on where the accounting sync posts to the real ledger. It takes no money, and IMS would still book a sales invoice and a payment.** Before anything else, look which organisation is connected:
+**Never switch the test payment provider (`dummy`) on where the accounting sync posts to the real ledger. It takes no money, and IMS would still book a sales invoice and a payment.**
+
+**Commands** run on the IMS host, as `ims`, from a checkout at the running release, with the installation's environment (`set -a; . <env file>; set +a`).
+
+Before anything else, look which organisation is connected:
 
 ```bash
 psql "${DATABASE_URL%%\?*}" -c 'SELECT connector, "tenantName", "tenantIsDemo" FROM accounting_tokens'
@@ -21,8 +25,6 @@ This runbook tries the webshop checkout on a test installation, lists what has t
 
 **Marks.** **[writes IMS]** changes this system. **[books]** writes into the demo ledger. **[billed]** can send a request that Dutify charges for. **[outside]** asks a public service.
 
-**Commands** run on the IMS host, as `ims`, from a checkout at the running release, with the installation's environment (`set -a; . <env file>; set +a`).
-
 ## 1. Before you start
 
 | Needed | How to tell |
@@ -31,12 +33,22 @@ This runbook tries the webshop checkout on a test installation, lists what has t
 | It can use only a demo ledger: `XERO_REQUIRE_DEMO_ORG=true` in its environment | the query at the top shows `t` |
 | It may write to that demo ledger and to nothing else: `XERO_WRITE_ALLOWED_TENANT` holds the demo organisation's id; `WC_WRITEBACK_ALLOWED_ORIGIN` and `MINTSOFT_WRITE_ALLOWED` are unset | `npm run outbound:status`: WooCommerce and Mintsoft read **HELD (no grant)**, Xero reads **GRANTED to tenant** and the demo id. **Mintsoft must be held: a test order must never reach the warehouse** |
 | Xero is not held back on IMS's own side | the same command: no line under **Producer-side hold** says **HELD PHASE** for Xero. While one does, no invoice is sent |
-| The shop connection, the product links, the cart settings and the Calcurates and Dutify keys | Steps 2 and 3 of the [comparison rollout](cart-comparison-rollout.md), including what it says about [the test installation](cart-comparison-rollout.md#the-test-installation) |
-| Current exchange rates for EUR and NOK, and IMS VAT rates for the countries below | a quote of step 3 is complete |
+| The shop connection, the product links, the cart settings and the Calcurates and Dutify keys | Steps 2 and 3 of the [comparison rollout](cart-comparison-rollout.md) **[writes IMS]** (step 3 there already switches the engine on), including what it says about [the test installation](cart-comparison-rollout.md#the-test-installation) |
+| Current exchange rates for EUR and NOK, and IMS VAT rates for GB, DE and NO | a quote of step 3 is complete |
 | The EU VAT set-up of [section 4.2](#42-accounts-and-tax-types-for-sales-to-the-eu-and-norway) | that section |
 | A test product: in stock in a warehouse the webshop sells from, price below 100 GBP, with weight, sizes, HS code and country of origin, linked to the shop | the product page |
 | In Xero's screen (**Integrations**, Xero): tab **Sync**: **Enable Xero Sync** and **Sales Invoices** on; tab **Accounts**: all accounts set; tab **Tax**: the Xero tax rates read today | the screen |
 | **Settings → System**, tab **Scheduler**: **Accounting Sync Queue** on | the screen |
+
+**Note how these are set before you change them:** `XERO_WRITE_ALLOWED_TENANT`, **Enable Xero Sync**, **Sales Invoices** and the job **Accounting Sync Queue**. [Section 5](#put-the-test-installation-back) puts them back.
+
+**Look at the accounting queue before you grant the demo organisation or switch on the sync and the job.** Work already queued, or held back earlier for want of a grant, is then sent too: into the demo ledger, mixed with the walk-through. This only reads:
+
+```bash
+psql "${DATABASE_URL%%\?*}" -c "SELECT connector, type, status, count(*) FROM accounting_sync_logs WHERE status IN ('PENDING','PROCESSING') GROUP BY 1,2,3 ORDER BY 1,2"
+```
+
+`(0 rows)` means that nothing is waiting. Otherwise look at the entries first (Xero screen, tab **Sync**, **Sync Log**).
 
 **Use only made-up names, addresses and e-mail addresses.** Quotes send the address to Calcurates and, where duty is due, the goods to Dutify.
 
@@ -46,11 +58,11 @@ This runbook tries the webshop checkout on a test installation, lists what has t
 2. A shop credential. The token is shown once; this keeps it in the shell without showing it:
 
    ```bash
-   TOKEN=$(npm run --silent shop-api:credential -- create --name walk-through --by <name> --reason "checkout walk-through")
+   TOKEN=$(npm run --silent shop-api:credential -- create --name "walk-through-$(date +%F-%H%M)" --by <name> --reason "checkout walk-through")
    npm run --silent shop-api:credential -- list
    ```
 
-   You should see one line for `walk-through`, ending `active`.
+   You should see a line for `walk-through-<date>-<time>`, ending `active`. The date is in the name because a revoked credential keeps its name, and a name cannot be used twice.
 3. The test provider's signing secret (random; nobody needs to know it):
 
    ```bash
@@ -65,7 +77,7 @@ This runbook tries the webshop checkout on a test installation, lists what has t
    npm run settings:set -- --key cart_engine_enabled --value true --by <name> --reason "walk-through" --confirm-admin --yes
    ```
 
-   Each prints `Set ... Audit entry written; read back OK.` (without `--confirm-admin --yes` the command only shows what it would do).
+   The engine is on by then, from step 3 of the comparison rollout, so the second command prints `cart_engine_enabled is already true; nothing written, no audit entry added.` A command that changes a value prints `Set ... Audit entry written; read back OK.` (without `--confirm-admin --yes` the command only shows what it would do).
 5. **Settings → System**, tab **Scheduler**, group **Cart engine**: switch on **Checkout recovery** (`cart-checkout-recovery`) and **Basket expiry** (`cart-expiry`), press **Save & Apply**. Where the button reads **Save**, the server's crontab is kept by hand and has to get both jobs too.
 
 ## 3. One basket of each treatment [writes IMS] [books] [billed]
@@ -155,7 +167,7 @@ A checkout is refused, or an invoice or refund later fails, without them.
 
 | What | Set by |
 |---|---|
-| On the IMS VAT rate of each EU country, Monaco and Norway: the scheme posting type and the category (IOSS or VOEC) | `npm run eu-vat:seed` (shows its plan), then `npm run eu-vat:seed -- --apply --confirm <digest>`. It sets only these two, and only on rates a WooCommerce tax mapping already names |
+| On the IMS VAT rate of each EU country, Monaco and Norway: the scheme posting type and the category (IOSS or VOEC) | `npm run eu-vat:seed` (shows its plan), then `npm run eu-vat:seed -- --apply --confirm <digest>` **[writes IMS]**. It sets only these two, and only on rates a WooCommerce tax mapping already names |
 | **EU IOSS/VOEC VAT collected**, **EU DDP charges collected**, **EU landed-cost fees**, **Rounding Difference**, **Shipping Income**, **Discounts Given** | the Xero screen, tab **Accounts** |
 | The reverse-charge sales tax type | the Xero screen, tab **Accounts**, card **Reverse-charge tax types** |
 | The shop's IOSS number (without it orders are made, but carry no number) | **Integrations**, the Mintsoft screen, **IOSS number on order push**, field **Shop IOSS number** |
@@ -184,7 +196,7 @@ It must return no row. Give the rates of a returned type tax types of their own 
 
 ### 4.3 A VAT rate for every country sold to
 
-A basket for a country without a rate cannot be quoted. **Monaco needs a rate of its own**: on the French rate its baskets are refused. **Check:** quote one basket for each country the shop will offer.
+A rate is needed for the UK, each EU country, Monaco and Norway: a basket for one of the UK, the EU or Norway without a rate cannot be quoted. Exports are charged no VAT and need no rate. **Monaco needs a rate of its own**: without one it is quoted on the French rate, and then refused at checkout. **Check:** quote one basket for each country the shop will offer.
 
 ### 4.4 The payment account of the real provider
 
@@ -270,7 +282,7 @@ Dutify bills every call. For shop baskets there is **no daily cut-off**: adminis
    psql "${DATABASE_URL%%\?*}" -c "SELECT status, capture_state, last_error_code, count(*) FROM cart_checkouts WHERE status IN ('PAYMENT_PENDING','PAID') OR (status = 'COMPLETED' AND capture_state = 'pending') OR needs_attention_at IS NOT NULL GROUP BY 1,2,3"
    ```
 
-   You should see `(0 rows)`. A row means that money may be taken and something is not finished: deal with it on the page, or at the payment provider, first.
+   You should see `(0 rows)`. A row means that money may be taken and something is not finished: deal with it on the page, or at the payment provider, first. A row with `PAYMENT_PENDING` may not be on the page yet: it appears there 24 hours after its checkout was started (while the engine and the job are on), and **Payment dealt with** is not offered before. With the test provider, a restart of IMS leaves such a row for each payment not yet finished, and there is no provider to ask: on a test installation you may go on without waiting, and the checkout stays in the database as it is.
 3. **Switch the engine off.** Where the comparison is on, switch `cart_comparison_enabled` to `false` first.
 
    ```bash
@@ -293,6 +305,17 @@ Step 3 alone stops everything. What happens to checkouts already paid:
 - The recovery job does nothing while the engine is off.
 - **Webshop checkouts to check** still lists every flagged checkout, and every paid one without an order once it was paid 60 minutes ago. **Look again an hour after switching off.** **Try again** works with the engine off.
 - A payment still pending, or money of an order not yet taken, is not listed unless flagged: the query of step 2 shows it.
+
+### Put the test installation back
+
+Set each of these as you noted it in section 1:
+
+- `XERO_WRITE_ALLOWED_TENANT`: where you added the grant, remove it from the environment file and restart the installation. **Check:** `npm run outbound:status` reads **HELD (no grant)** for Xero.
+- **Enable Xero Sync** and **Sales Invoices** (Xero screen, tab **Sync**).
+- The job **Accounting Sync Queue** (**Settings → System**, tab **Scheduler**, **Save & Apply**).
+- The payment account row for `dummy`: Xero screen, tab **Accounts**, **Payment Account Mapping**, the bin button of the row, **Save Settings**.
+- The signing secret stays stored: no command removes it. It is random, and only the test provider uses it.
+- Where you followed the comparison rollout's part for [the test installation](cart-comparison-rollout.md#the-test-installation), do its **When it is finished with** too: it takes the live shop's webhook secret and the REST key away again.
 
 ### What remains
 

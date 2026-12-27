@@ -720,14 +720,14 @@ Known differences: an `eu_ioss`, `voec` or `eu_ddp` order with no tax at all is 
 | --- | --- | --- |
 | One of the four `cart_duty_*` rows or `cart_eu_fee_settings` (the live sources; every basket, domestic too) | No quote: `not_configured`, `details.setting` | The same answer names the setting |
 | The exchange rate of the basket's currency. For the EU and Norway also the rate of the limit's currency (EUR, NOK), where the basket is in another | Quote incomplete, `no_exchange_rate` | |
-| A tax rate for the destination (and for the product's tax category) | Quote incomplete, `tax_rate_missing` | |
+| A tax rate for the destination (and for the product's tax category): the UK, each EU country, Monaco and Norway. Exports are charged no VAT and need none | Quote incomplete, `tax_rate_missing` | |
 | A duty quote that is due and cannot be had | Quote incomplete, `duty_unavailable` | |
 | The scheme category and posting type on the destination's IMS rate (IOSS for the EU, VOEC for Norway); Monaco needs a rate of its own | `cross_border_not_supported` at the start | Activity entry `cart_checkout_not_started_vat` |
 | The IOSS or DDP VAT account (asked by the VAT rules, whether or not sales invoices are queued) | `cross_border_not_supported` at the start | The same entry, `invoice_setup_ioss` or `invoice_setup_ddp` |
 | The EU fee account, the rounding account, or a posting type the stored Xero tax list does not prove (only while sales invoices are queued) | `cross_border_not_supported` at the start | The same entry, `invoice_setup_*` |
 | The shop IOSS number (`shop_ioss_number`) | Nothing: the order is made | Activity entry `shop_ioss_number_missing` on the order |
 | An active 0% sales rate of the Xero type `ZERORATEDOUTPUT` | Nothing: the order is made | A credit note for an EU business order is refused until the rate is set on the order |
-| Two active sales rates of different percentages on one Xero tax type | Nothing: the sale goes through | A refund of it is refused. `npm run eu-vat:preflight` reports this as `XERO_TYPE_ON_TWO_IMS_RATES` for the types its declared rates carry: clear it before switching on |
+| Two sales rates of different percentages on one Xero tax type (inactive ones count too) | Nothing: the sale goes through | A refund of it is refused. `npm run eu-vat:preflight` reports this as `XERO_TYPE_ON_TWO_IMS_RATES` for active rates on the types its declared rates carry; [the query in the rollout runbook](ops/cart-checkout-rollout.md#42-accounts-and-tax-types-for-sales-to-the-eu-and-norway) finds all of them. Clear them before switching on |
 
 **What the warehouse is told** is what it is told of any order (`lib/domain/wms/order-push-sweep.ts`), and a webshop order needs no shopping link to be picked up. An IOSS order carries the shop's IOSS number where `mintsoft_send_ioss_number` is on; a VAT number held on the order is sent as `VATNumber`. **Not sent:** the EORI number, the delivery term (DDP or DDU) and the duty amounts. Whether the warehouse and its labels need them is a task of the webshop cut-over: settle, before a sale across a border is taken, how the warehouse learns that a parcel is to go duty paid (a courier service of its own, or a field), and how a business buyer's EORI reaches the customs documents.
 
