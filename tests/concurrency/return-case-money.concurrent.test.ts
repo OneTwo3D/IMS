@@ -326,7 +326,8 @@ type Claim = { line: number; units: number; goodwill: number; goodwillLine: numb
 
 /**
  * Lines of 2 and 3 units, all sent. Cases claim units, goodwill (for a line or for none) and shipping in any order, and are then paid in any
- * order. A case is refused exactly when it claims more than is left, an accepted one is paid what was approved, and the books come out right.
+ * order. A case is refused exactly when it claims more than is left, an accepted one is paid what was approved (its units no more than is left
+ * of the money paid for their line), and the books come out right.
  */
 async function claimsHistory(seed: number): Promise<string | null> {
   const r = random(seed)
@@ -374,6 +375,9 @@ async function claimsHistory(seed: number): Promise<string | null> {
         accepted.push({ ...claim, id: opened })
       }
       let paid = 0
+      // What was paid for each line and has not gone back: units take no more than that, so goodwill named on the line comes off them
+      // (a case may state goodwill up to the line's price, before the discount; it is paid as stated).
+      const room = lineQty.map((qty) => 10 * share * qty)
       const order = [...accepted]
       while (order.length > 0) {
         const [next] = order.splice(r.int(0, order.length - 1), 1)
@@ -382,7 +386,10 @@ async function claimsHistory(seed: number): Promise<string | null> {
         const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
         await markCaseRefundPaid({ caseId: next!.id, refundId: made.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null })
         await w.post()
-        const approved = r2(10 * share * next!.units + next!.goodwill + Math.min(next!.shipping, shipping))
+        if (next!.goodwillLine !== null) room[next!.goodwillLine]! -= next!.goodwill
+        const units = next!.units ? Math.max(0, Math.min(10 * share * next!.units, room[next!.line]!)) : 0
+        if (next!.units) room[next!.line]! -= units
+        const approved = r2(units + next!.goodwill + Math.min(next!.shipping, shipping))
         log.push(`paid ${got} of ${approved}`)
         assert.ok(Math.abs(got - approved) <= 0.011, `paid ${got}, approved ${approved}`)
         paid = r2(paid + got)
@@ -639,8 +646,8 @@ test('lines at different VAT rates: units after goodwill are paid to the cent, r
       await w.ship([5, 5])
       await w.batch()
       await refundOf(w, await w.open('CANCEL', 0, goodwill(20)))
-      // The first line's 5 units list at 50 with 20 off: 30, and the order has 40 left.
-      assert.equal(await refundOf(w, await w.open('RETURN', 5), early), 30)
+      // The first line's 5 units list at 50 with 20 off: 30 was paid for it, 10 of which the goodwill (half on each line) gave back.
+      assert.equal(await refundOf(w, await w.open('RETURN', 5), early), 20)
       const { openReturnCase, approveReturnCase } = await import('@/lib/domain/returns/service')
       const opened = await openReturnCase({ orderId: w.s.orderId, kind: 'UNKNOWN', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: w.lines[1]!, qty: 5 }] }, 'SUPPORT', new Date(), w.db)
       const row = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: opened.id }, select: { id: true } })
@@ -664,8 +671,8 @@ test('lines at different VAT rates: units after goodwill are paid to the cent, r
         ;(appDb as { $transaction: unknown }).$transaction = original
       }
       await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { discountTaxSplit: split(20) } })
-      assert.equal(await refundOf(w, opened.id, early), 10)
-      assert.equal(shown.totalForeign, 10)
+      assert.equal(await refundOf(w, opened.id, early), 20)
+      assert.equal(shown.totalForeign, 20)
       const refunds = await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId }, orderBy: { createdAt: 'asc' }, select: { totalForeign: true, lines: { select: { totalForeign: true, postedTaxRate: true } } } })
       assert.equal(r2(refunds.reduce((sum, refund) => sum + n(refund.totalForeign), 0)), 60)
       const gross = refunds.flatMap((refund) => refund.lines).reduce((sum, line) => sum + n(line.totalForeign) * (1 + n(line.postedTaxRate)), 0)
@@ -781,4 +788,229 @@ test('an order without VAT: the figure shown is the figure the request records, 
     assert.deepEqual(made.map((id) => recorded.get(id)!.toFixed(2)), ['8.43', '8.42'])
     assert.deepEqual(shown, ['8.43', '8.42'])
   })
+})
+
+// UNITS ARE NEVER PAID WITH ANOTHER LINE'S MONEY.
+
+/** Makes the second line's VAT rate 0 % and splits the discount per rate, in proportion to the lines; the first line and the shipping keep the order's own rate. */
+async function secondLineUntaxed(w: CaseRefundWorld, money: { nets: [number, number]; discount: number; shipping?: number; vat: number; fx?: number }) {
+  const { db, rig } = w
+  const D = (value: number) => new rig.Prisma.Decimal(value.toFixed(4))
+  const { nets, discount, shipping = 0, vat, fx = 1 } = money
+  const suffix = randomUUID().slice(0, 8)
+  const zero = await db.taxRate.create({ data: { name: `line zero ${suffix}`, rate: D(0), usedFor: 'SALES', accountingTaxType: `LINE0_${suffix}`, active: true } })
+  const first = await db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { taxRateId: true, taxRate: { select: { accountingTaxType: true } } } })
+  const cut = r2((discount * nets[0]) / (nets[0] + nets[1]))
+  const discounts = [cut, r2(discount - cut)] as const
+  for (const [index, id] of w.lines.entries()) {
+    const tax = index === 0 ? nets[0] * vat : 0
+    await db.salesOrderLine.update({
+      where: { id: id! },
+      data: { ...(index === 1 ? { taxRateId: zero.id } : {}), totalForeign: D(nets[index]!), totalBase: D(nets[index]! / fx), unitPriceForeign: D(nets[index]! / 5), unitPriceBase: D(nets[index]! / 5 / fx), taxForeign: D(tax), taxBase: D(tax / fx) },
+    })
+  }
+  const net = nets[0] + nets[1] - discount + shipping
+  const tax = (nets[0] - discounts[0] + shipping) * vat
+  const entry = (taxRateId: string, accountingTaxType: string, rate: number, value: number) =>
+    ({ taxRateId, accountingTaxType, reverseCharge: false, rate, netForeign: value, taxForeign: r2(value * rate), netBase: value / fx, taxBase: r2(value * rate) / fx })
+  await db.salesOrder.update({
+    where: { id: w.s.orderId },
+    data: {
+      subtotalForeign: D(nets[0] + nets[1]), subtotalBase: D((nets[0] + nets[1]) / fx), taxForeign: D(tax), taxBase: D(tax / fx), totalForeign: D(net + tax), totalBase: D((net + tax) / fx),
+      discountTaxSplit: [entry(first.taxRateId!, first.taxRate!.accountingTaxType!, vat, discounts[0]), entry(zero.id, zero.accountingTaxType!, 0, discounts[1])] as never,
+    },
+  })
+  return { paid: [r2(nets[0] - discounts[0]), r2(nets[1] - discounts[1])] as const, gross: net + tax, retire: async () => { await db.taxRate.update({ where: { id: zero.id }, data: { active: false } }) } }
+}
+
+/** A case for units of each line and for money, approved. */
+async function caseOn(w: CaseRefundWorld, units: number[], amounts?: Array<{ kind: 'GOODWILL' | 'SHIPPING'; agreedNet: number; salesOrderLineId?: string | null }>) {
+  const { openReturnCase, approveReturnCase } = await import('@/lib/domain/returns/service')
+  const opened = await openReturnCase({
+    orderId: w.s.orderId, kind: 'UNKNOWN', idempotencyKey: randomUUID(), amounts,
+    lines: units.flatMap((qty, index) => (qty > 0 ? [{ salesOrderLineId: w.lines[index]!, qty }] : [])),
+  }, 'SUPPORT', new Date(), w.db)
+  const rows = await w.db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true } })
+  await approveReturnCase(opened.id, { actorId: null, lines: rows.map((row) => ({ caseLineId: row.id, route: 'RETURN' as const })) }, new Date(), w.db)
+  return opened.id
+}
+
+/** Requests, posts and pays a case's refund; says what it came to without VAT. The figure shown first must be the one booked. */
+async function paidRefund(w: CaseRefundWorld, caseId: string) {
+  const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+  const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+  const shown = await previewCaseRefund(caseId, early)
+  const got = await refundOf(w, caseId, early)
+  assert.equal(got, r2(shown.totalForeign), 'shown')
+  const made = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId, returnCaseId: caseId, deletedAt: null }, select: { id: true } })
+  if (got > 0) await markCaseRefundPaid({ caseId, refundId: made.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null, paidIn: 'BANK' })
+  await w.post()
+  return got
+}
+
+async function rowTotals(w: CaseRefundWorld) {
+  const rows = (await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null }, select: { lines: { select: { lineKind: true, totalForeign: true } } } })).flatMap((refund) => refund.lines)
+  const of = (kind: string) => r2(rows.filter((row) => row.lineKind === kind).reduce((sum, row) => sum + n(row.totalForeign), 0))
+  return { sale: of('sale'), discount: of('discount'), shipping: of('shipping') }
+}
+
+// Lines of 50 and 50 with 50 off: 25 was paid for each.
+for (const [gift, vat, fx] of [[25, 0, 1], [5, 0, 1], [25, 0.2, 1], [5, 0.2, 1], [25, 0.2, 1.25], [5, 0, 1.25]] as const) {
+  test(`goodwill on a line comes off what its units bring, not off the other line's money (${gift}, VAT ${vat}, fx ${fx})`, { skip }, async () => {
+    await withCaseRefunds({ ...two, discount: 50, vat, fx, ...(fx === 1 ? {} : { currency: 'EUR' }) }, async (w) => {
+      const order = await secondLineUntaxed(w, { nets: [50, 50], discount: 50, vat, fx })
+      await w.batch()
+      await w.ship([5, 5])
+      await w.batch()
+      assert.equal(await paidRefund(w, await caseOn(w, [], [{ kind: 'GOODWILL', agreedNet: gift, salesOrderLineId: w.lines[0]! }])), gift)
+      assert.equal(await paidRefund(w, await caseOn(w, [5])), 25 - gift)
+      assert.equal(await paidRefund(w, await caseOn(w, [0, 5])), 25)
+      const all = await refunded(w)
+      assert.deepEqual([all.items, all.gross, all.base], [50, r2(order.gross), r2(50 / fx)])
+      assert.deepEqual(await rowTotals(w), { sale: 100, discount: -50, shipping: 0 })
+      // assertFinished nets a sale of 50 against every credit note.
+      await assertFinished(w, { sent: 10, kept: 0, fx }, 'finished')
+      await order.retire()
+    })
+  })
+}
+
+// 50 (20 % VAT) and 10 (none), 25 off (20.83 and 4.17), shipping 10 (20 %): 29.17 and 5.83 were paid for the lines.
+for (const fx of [1, 1.25]) {
+  test(`a small untaxed line beside a taxed one: each pays back what was paid for it (fx ${fx})`, { skip }, async () => {
+    await withCaseRefunds({ lines: [5, 5], layers: [{ wh: 'A', qty: 10, cost: 4 }], discount: 25, shipping: 10, vat: 0.2, fx, ...(fx === 1 ? {} : { currency: 'EUR' }) }, async (w) => {
+      const order = await secondLineUntaxed(w, { nets: [50, 10], discount: 25, shipping: 10, vat: 0.2, fx })
+      await w.batch()
+      await w.ship([5, 5])
+      await w.batch()
+      assert.equal(await paidRefund(w, await caseOn(w, [], [{ kind: 'GOODWILL', agreedNet: 10, salesOrderLineId: w.lines[0]! }])), 10)
+      assert.equal(await paidRefund(w, await caseOn(w, [5])), 19.17)
+      assert.equal(await paidRefund(w, await caseOn(w, [0, 5])), 5.83)
+      assert.equal(await paidRefund(w, await caseOn(w, [], [{ kind: 'SHIPPING', agreedNet: 10 }])), 10)
+      const all = await refunded(w)
+      assert.deepEqual([all.items, all.shipping, all.gross], [35, 10, r2(order.gross)])
+      assert.deepEqual(await rowTotals(w), { sale: 60, discount: -25, shipping: 10 })
+      await order.retire()
+    })
+  })
+}
+
+test('goodwill of 10 or of a penny less gives nearly the same figures', { skip }, async () => {
+  // Lines of 10 and 80, 20 off, shipping 10: 3 units of the first and 2 of the second after goodwill on a line or on none.
+  for (const line of [null, 0, 1]) {
+    const got: number[][] = []
+    for (const gift of [10, 9.99]) {
+      await withCaseRefunds({ ...two, discount: 20, shipping: 10 }, async (w) => {
+        const order = await secondLineUntaxed(w, { nets: [10, 80], discount: 20, shipping: 10, vat: 0 })
+        await w.batch()
+        await w.ship([5, 5])
+        await w.batch()
+        // (The first line was paid 7.78: goodwill on it is kept within that.)
+        const value = line === 0 ? r2(gift - 4) : gift
+        const figures = [await paidRefund(w, await caseOn(w, [], [{ kind: 'GOODWILL', agreedNet: value, salesOrderLineId: line === null ? null : w.lines[line]! }]))]
+        figures.push(await paidRefund(w, await caseOn(w, [3])), await paidRefund(w, await caseOn(w, [0, 2])))
+        figures.push(await paidRefund(w, await caseOn(w, [2, 3])))
+        assert.equal(r2(figures.reduce((sum, figure) => sum + figure, 0)), 70, `line ${line} gift ${gift} ${figures}`)
+        assert.deepEqual(await rowTotals(w), { sale: 90, discount: -20, shipping: 0 }, `line ${line} gift ${gift}`)
+        got.push(figures)
+        await order.retire()
+      })
+    }
+    for (const [index, figure] of got[0]!.entries()) assert.ok(Math.abs(figure - got[1]![index]!) <= 0.021, `line ${line}: ${got.join(' / ')}`)
+  }
+})
+
+/**
+ * Two lines (2 and 3 units) at different VAT rates with an order discount, all sent. Goodwill on a line, units of a line and shipping are
+ * claimed one after the other, each paid before the next is opened. Units are paid the least of their price after the discount, what is left
+ * for the items and what is left for their line.
+ *
+ * Goodwill stays within what is left for its line here: a case may state goodwill up to the line's price (before the discount), and it is
+ * then paid as stated. Goodwill for no particular line is spread by the lines' prices, not by what was paid for them. Both are older than
+ * this rule, which is about units.
+ */
+async function twoLineHistory(seed: number): Promise<string | null> {
+  const r = random(seed)
+  const discount = [5, 10, 25][r.int(0, 2)]!
+  const shipping = r.chance(0.5) ? 10 : 0
+  const fx = r.chance(0.3) ? 1.25 : 1
+  const log: string[] = []
+  try {
+    await withCaseRefunds({ lines: [2, 3], layers: [{ wh: 'A' as const, qty: 5, cost: 4 }], discount, shipping, vat: 0.2, fx, ...(fx === 1 ? {} : { currency: 'EUR' }) }, async (w) => {
+      const D = (value: number) => new w.rig.Prisma.Decimal(value.toFixed(4))
+      // secondLineUntaxed prices lines of 5: put the units' own prices back.
+      const order = await secondLineUntaxed(w, { nets: [20, 30], discount, shipping, vat: 0.2, fx })
+      for (const id of w.lines) await w.db.salesOrderLine.update({ where: { id: id! }, data: { unitPriceForeign: D(10), unitPriceBase: D(10 / fx) } })
+      await w.batch()
+      await w.ship([2, 3])
+      await w.batch()
+      const units = [2, 3]
+      const price = [order.paid[0] / 2, order.paid[1] / 3]
+      const room: number[] = [...order.paid]
+      let shippingLeft = shipping
+      let items = r2(50 - discount)
+      for (let attempt = 0; attempt < 8 && (items > 0.005 || shippingLeft > 0); attempt++) {
+        const line = r.int(0, 1)
+        const roll = r.int(1, 10)
+        if (roll <= 3 && room[line]! >= 1 && items >= 1) {
+          const value = r.int(1, Math.floor(Math.min(room[line]!, items)))
+          log.push(`goodwill ${value} on line ${line}`)
+          let caseId: string
+          try {
+            caseId = await caseOn(w, [], [{ kind: 'GOODWILL', agreedNet: value, salesOrderLineId: w.lines[line]! }])
+          } catch (error) {
+            log.push(`refused ${(error as Error).message.slice(0, 80)}`)
+            continue
+          }
+          assert.equal(await paidRefund(w, caseId), value)
+          room[line] = r2(room[line]! - value)
+          items = r2(items - value)
+        } else if (roll === 4 && shippingLeft > 0) {
+          log.push('shipping')
+          assert.equal(await paidRefund(w, await caseOn(w, [], [{ kind: 'SHIPPING', agreedNet: shippingLeft }])), shippingLeft)
+          shippingLeft = 0
+        } else if (units[line]! > 0 && room[line]! > 0.005) {
+          // (Returned units of a line with no money left have nothing to be paid with: no refund is requested for them.)
+          const qty = r.int(1, units[line]!)
+          const expected = Math.max(0, Math.min(price[line]! * qty, room[line]!, items))
+          log.push(`units ${qty} of line ${line}: ${r2(expected)}`)
+          const got = await paidRefund(w, await caseOn(w, line === 0 ? [qty] : [0, qty]))
+          assert.ok(Math.abs(got - expected) <= 0.011, `paid ${got}, expected ${expected}`)
+          units[line] = units[line]! - qty
+          room[line] = r2(room[line]! - got)
+          items = r2(items - got)
+        }
+        assert.ok(room.every((left) => left >= -0.011), `a line got back more than was paid for it: ${room}`)
+        const sofar = await refunded(w)
+        assert.ok(sofar.items <= 50 - discount + 0.005, `items ${sofar.items}`)
+        assert.ok(sofar.gross <= order.gross + 0.02, `gross ${sofar.gross} of ${order.gross}`)
+        const rows = await rowTotals(w)
+        assert.ok(rows.sale <= 50.0001 && -rows.discount <= discount + 0.0001 && r2(rows.sale + rows.discount) === sofar.items, JSON.stringify(rows))
+      }
+      // A case cannot be opened on an order with nothing left to refund.
+      for (const line of [0, 1]) if (units[line]! > 0 && room[line]! > 0.005 && (items > 0.005 || shippingLeft > 0)) {
+        const got = await paidRefund(w, await caseOn(w, line === 0 ? [units[0]!] : [0, units[1]!]))
+        items = r2(items - got)
+        room[line] = r2(room[line]! - got)
+        units[line] = 0
+      }
+      assert.ok(room.every((left) => Math.abs(left) <= 0.011) && Math.abs(items) <= 0.011, `left over: lines ${room}, items ${items}`)
+      const rows = await rowTotals(w)
+      if (units.every((left) => left === 0)) assert.deepEqual([rows.sale, rows.discount], [50, -discount], 'everything back')
+      await order.retire()
+    })
+    return null
+  } catch (error) {
+    return `seed ${seed} [discount ${discount} shipping ${shipping} fx ${fx}] ${log.join(' | ')}: ${(error as Error).message.slice(0, 600)}`
+  }
+}
+
+test('random claims on two lines at different VAT rates: no line gets back more than was paid for it, nor the order more VAT included', { skip, timeout: 3_600_000 }, async () => {
+  const [from, to] = process.env.RETURN_MONEY_SEEDS ? process.env.RETURN_MONEY_SEEDS.split('-').map(Number) : [1, 12]
+  const failures: string[] = []
+  for (let seed = from!; seed <= (to ?? from)!; seed++) {
+    const failure = await twoLineHistory(seed)
+    if (failure) failures.push(failure)
+  }
+  assert.deepEqual(failures, [])
 })

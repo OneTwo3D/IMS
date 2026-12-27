@@ -1,9 +1,8 @@
 /**
- * WHAT A CASE'S OWN UNITS ARE PAID where money already given back stands in their way: their price after the order discount, or the
- * money left for the items if that is less (not the shipping's). Item rows are at the lines' prices before the discount and never above what is left of a
- * line, so the difference is made up in the discount reversed: less of it where goodwill has used up line money, more of it (all that
- * is left of it, then less on the rows) where the items have less money left than the rows come to. Sales and discount stay within the
- * order's own either way. Pure.
+ * WHAT A CASE'S OWN UNITS ARE PAID where money already given back stands in their way: the least of their price after the order
+ * discount, the money left for the items, and what was paid for their line after its share of the discount less what has gone back on
+ * that line. Item rows stay at the lines' prices before the discount, so a row is that money plus the discount it reverses: the share of
+ * its units, or all that is left of the line's share where the row takes the rest of the line. Pure.
  */
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 
@@ -30,64 +29,56 @@ export function spreadWithin(want: number, caps: ReadonlyArray<{ key: string; ca
   return new Map(shares.map((entry) => [entry.key, entry.share]))
 }
 
-export type MoneyRow = { key: string; group: string; foreign: number; base: number }
-export type MoneyPart = { group: string; foreign: number; base: number }
+const EPS = 0.005
+
+export type RefundedRow = {
+  lineId: string | null
+  kind: string | null
+  /** Units of the line the row takes or pays for. */
+  units: number
+  foreign: number
+  /** The tax group of a discount row (where the discount is split per rate). */
+  discountGroup: string | null
+  /** Whether the order discount's share was reversed with this row: not on goodwill or an agreed amount of a case. */
+  discountable: boolean
+}
+export type LineTaken = { list: number; discount: number }
 
 /**
- * `rows` are the own-price item rows as proposed, `parts` the discount they reverse, `price` what each group of them is priced at
- * after the discount, `headroom` the discount of each group not reversed by these rows yet. `delta` is how much more (or, negative,
- * less) the refund has to come to, and `baseDelta` the same in the base currency. Returns the rows' and parts' new figures.
+ * What the refunds so far, oldest first, have taken of each line: at the line's prices (`list`) and of its share of the order discount
+ * (`discount`). A refund names the discount only per tax group, so it is given to its rows as case refunds write it: all that is left of
+ * the line's share to a row that takes the rest of the line, the units' share to another, and any difference in proportion.
  */
-export function moveToTarget(input: {
-  rows: readonly MoneyRow[]
-  parts: readonly MoneyPart[]
-  price: ReadonlyMap<string, number>
-  headroom: ReadonlyMap<string, number>
-  delta: number
-  baseDelta: number
-  currency: string
-}): { rows: MoneyRow[]; parts: MoneyPart[] } {
-  const minorUnits = currencyMinorUnits(input.currency)
-  const rows = input.rows.map((row) => ({ ...row }))
-  const parts = input.parts.map((part) => ({ ...part }))
-  const perBase = input.delta !== 0 ? input.baseDelta / input.delta : 0
-  const partOf = (group: string) => {
-    let part = parts.find((entry) => entry.group === group)
-    if (!part) parts.push((part = { group, foreign: 0, base: 0 }))
-    return part
-  }
-  if (input.delta > 0) {
-    // Less discount, first where the rows fall short of their price.
-    const short = [...input.price].map(([group, price]) => {
-      const now = rows.filter((row) => row.group === group).reduce((sum, row) => sum + row.foreign, 0) - partOf(group).foreign
-      return { key: group, cap: Math.max(0, Math.min(round4(price - now), partOf(group).foreign)) }
-    })
-    let left = input.delta
-    for (const caps of [short, parts.map((part) => ({ key: part.group, cap: part.foreign }))]) {
-      for (const [group, share] of spreadWithin(left, caps, minorUnits)) {
-        const part = partOf(group)
-        const cut = Math.min(part.base, round4(share * perBase))
-        part.foreign = round4(part.foreign - share)
-        part.base = round4(part.base - cut)
-        left = round4(left - share)
-      }
-      if (left <= 0) break
+export function takenOfLines(input: {
+  lines: ReadonlyMap<string, { total: number; qty: number; share: number; group: string }>
+  refunds: ReadonlyArray<ReadonlyArray<RefundedRow>>
+}): Map<string, LineTaken> {
+  const taken = new Map<string, LineTaken>([...input.lines.keys()].map((id) => [id, { list: 0, discount: 0 }]))
+  for (const rows of input.refunds) {
+    const reversed = new Map<string, number>()
+    for (const row of rows) if (row.kind === 'discount') reversed.set(row.discountGroup ?? '', (reversed.get(row.discountGroup ?? '') ?? 0) - row.foreign)
+    const due = new Map<string, Array<{ lineId: string; discount: number }>>()
+    const sold = rows.filter((row) => row.lineId && input.lines.has(row.lineId) && row.kind !== 'shipping' && row.kind !== 'discount')
+    // All of this refund's rows first: whether one takes the rest of its line also depends on what stands beside it.
+    for (const row of sold) taken.get(row.lineId!)!.list = round4(taken.get(row.lineId!)!.list + row.foreign)
+    for (const row of sold) {
+      const line = input.lines.get(row.lineId!)!
+      const entry = taken.get(row.lineId!)!
+      if (!row.discountable) continue
+      const left = Math.max(0, line.share - entry.discount)
+      const own = row.units > 0 ? (line.share * row.units) / line.qty : line.total > 0 ? (line.share * row.foreign) / line.total : 0
+      const group = due.get(line.group) ?? []
+      group.push({ lineId: row.lineId!, discount: entry.list >= line.total - EPS ? left : Math.min(left, own) })
+      due.set(line.group, group)
     }
-  } else if (input.delta < 0) {
-    let left = -input.delta
-    for (const [group, share] of spreadWithin(left, [...input.headroom].map(([key, cap]) => ({ key, cap })), minorUnits)) {
-      const part = partOf(group)
-      part.foreign = round4(part.foreign + share)
-      part.base = round4(part.base + share * perBase)
-      left = round4(left - share)
-    }
-    if (left > 0) {
-      for (const [key, share] of spreadWithin(left, rows.map((row) => ({ key: row.key, cap: row.foreign })), minorUnits)) {
-        const row = rows.find((entry) => entry.key === key)!
-        row.base = share >= row.foreign ? 0 : Math.max(0, round4(row.base - share * perBase))
-        row.foreign = round4(row.foreign - share)
+    for (const [group, entries] of due) {
+      const sum = entries.reduce((total, entry) => total + entry.discount, 0)
+      const given = reversed.get(group) ?? 0
+      for (const entry of entries) {
+        const of = taken.get(entry.lineId)!
+        of.discount = round4(of.discount + (sum > 0 ? (entry.discount * given) / sum : given / entries.length))
       }
     }
   }
-  return { rows, parts: parts.filter((part) => part.foreign > 0 || part.base > 0) }
+  return taken
 }

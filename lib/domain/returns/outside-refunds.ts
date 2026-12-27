@@ -235,25 +235,26 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
 }
 
 /**
- * The money of each order line, at the lines' own figures (before any order discount), that the OTHER open cases of the order claim: their
+ * The money of each order line, at the lines' own figures (before any order discount; `moneyPart` takes a unit's price down to what
+ * was paid for it), that the OTHER open cases of the order claim: their
  * units and the amounts they put on that line. Goodwill for no item in particular is paid from what is left beside it.
  */
-export async function claimedByOtherCases(tx: Tx, orderId: string, caseId: string): Promise<Map<string, number>> {
-  return claimedBy(tx, orderId, (id) => id !== caseId)
+export async function claimedByOtherCases(tx: Tx, orderId: string, caseId: string, moneyPart: (lineId: string) => number = () => 1): Promise<Map<string, number>> {
+  return claimedBy(tx, orderId, (id) => id !== caseId, { amounts: true, moneyPart })
 }
 
 /** The money of each order line that this case's own units still wait for: those not paid yet, at the lines' own figures. */
-export async function claimedByOwnCase(tx: Tx, orderId: string, caseId: string): Promise<Map<string, number>> {
-  return claimedBy(tx, orderId, (id) => id === caseId, { amounts: false })
+export async function claimedByOwnCase(tx: Tx, orderId: string, caseId: string, moneyPart: (lineId: string) => number = () => 1): Promise<Map<string, number>> {
+  return claimedBy(tx, orderId, (id) => id === caseId, { amounts: false, moneyPart })
 }
 
-async function claimedBy(tx: Tx, orderId: string, wanted: (caseId: string) => boolean, options: { amounts: boolean } = { amounts: true }): Promise<Map<string, number>> {
+async function claimedBy(tx: Tx, orderId: string, wanted: (caseId: string) => boolean, options: { amounts: boolean; moneyPart: (lineId: string) => number }): Promise<Map<string, number>> {
   const claimed = new Map<string, number>()
   const claims = await readClaims(tx, orderId, { undecided: true })
   const add = (lineId: string, money: number) => claimed.set(lineId, (claimed.get(lineId) ?? 0) + money)
   for (const entry of claims?.cases ?? []) {
     if (!wanted(entry.id)) continue
-    for (const unit of entry.units) add(unit.salesOrderLineId, unit.money)
+    for (const unit of entry.units) add(unit.salesOrderLineId, unit.money * (unit.discountable ? options.moneyPart(unit.salesOrderLineId) : 1))
     for (const amount of options.amounts ? entry.owedAmounts : []) if (amount.salesOrderLineId) add(amount.salesOrderLineId, number(amount.agreedNet))
   }
   return claimed
