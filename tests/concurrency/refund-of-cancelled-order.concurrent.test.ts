@@ -1,0 +1,259 @@
+import './scratch-database-setup'
+import assert from 'node:assert/strict'
+import test, { mock, type TestContext } from 'node:test'
+import { BATCH_TYPES, openShopRefundRig, shopRefundScenario, type ShopRefundScenario } from './shop-refund-fixtures'
+
+/**
+ * A REFUND OF A CANCELLED ORDER, against a real Postgres, through the app's own actions, the WooCommerce import and the automatic retry.
+ *
+ * The refund is refused ("Cannot refund a cancelled order"). A refusal must leave NOTHING behind: no refund, no lines, no credit note number
+ * that a later run could post from. A WooCommerce refund that is refused must stay visible to a person, not read as "already in IMS".
+ *
+ * Order: 4 units at 10.00, cost 4.00 each (no VAT). Every test prints what it measured.
+ */
+const session = { user: { id: '00000000-0000-4000-8000-0000000000ca', role: 'ADMIN', name: 'cancelled', email: 'cancelled@example.invalid' } }
+const permitted = async () => session
+mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: permitted, requireInternalUser: permitted, requireRole: permitted, requireFreshPermission: permitted, requireApiAuth: permitted, requireAuth: permitted } })
+mock.module('@/lib/auth', { namedExports: { auth: async () => session } })
+
+const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
+const r2 = (value: number) => Math.round(value * 100) / 100
+let nextExternalId = 800_000_000 + Math.floor(Math.random() * 100_000_000)
+
+test.after(async () => {
+  if (skip) return
+  const { db } = await import('@/lib/db')
+  await db.activityLog.deleteMany({ where: { userId: session.user.id } })
+  await db.user.deleteMany({ where: { id: session.user.id } })
+  await db.$disconnect()
+})
+
+type Line = { accountCode?: string; debit?: number; credit?: number }
+type World = Awaited<ReturnType<typeof world>>
+
+async function world(s: ShopRefundScenario, options: { invoicePosted: boolean }) {
+  const { db } = s
+  await db.user.upsert({ where: { id: session.user.id }, create: { id: session.user.id, email: session.user.email, name: 'cancelled', passwordHash: 'x' }, update: {} })
+  const zero = await db.taxRate.create({ data: { name: `zero ${s.orderId}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
+  await db.salesOrderLine.updateMany({ where: { orderId: s.orderId }, data: { taxRateId: zero.id } })
+  const externalOrderId = String(nextExternalId++)
+  await db.shoppingOrderLink.create({ data: { orderId: s.orderId, connector: 'woocommerce', externalOrderId } })
+  if (options.invoicePosted) {
+    await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: s.orderId, payload: { invoiceNumber: 'posted', lines: [] } } })
+  } else {
+    await db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
+  }
+
+  const actions = await import('@/app/actions/sales')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+  const { INTERNAL_STATUS_TRANSITION_BYPASS } = await import('@/lib/sales/status-transition-bypass')
+  const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+  const { retryWaitingRefundAccounting } = await import('@/lib/domain/sales/waiting-refund-retry')
+
+  const post = () => db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })
+  const nightly = async () => { await post(); await s.batch(); await post() }
+  /** As WooCommerce does it: the shop cancels, the webhook applies it with the status bypass. */
+  const cancelByShop = async () => {
+    const result = await actions.applySalesOrderStatusTransition(s.orderId, 'CANCELLED', undefined, { pushStatusToWooCommerce: false, internalBypassToken: INTERNAL_STATUS_TRANSITION_BYPASS })
+    assert.equal(result.success, true, `cancel: ${JSON.stringify(result)}`)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId } })).status, 'CANCELLED')
+  }
+  const refundLines = [{ lineId: s.lineId, productId: s.productId, description: 'sh', qty: 4, totalBase: 40, totalForeign: 40 }]
+  const operatorRefund = (externalRefundId?: number) => actions.createRefund(s.orderId, refundLines, 'Customer refund', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS, ...(externalRefundId ? { externalRefundId } : {}) })
+  const externalLineId = 501
+  await db.salesOrderLine.update({ where: { id: s.lineId }, data: { externalLineItemId: externalLineId } })
+  const shopRefundId = nextExternalId++
+  const shopRefund = {
+    id: shopRefundId, parent_id: Number(externalOrderId), date_created: '2026-11-17T10:00:00', date_created_gmt: '2026-11-17T10:00:00', amount: '40.00', reason: '', refunded_by: 1, refunded_payment: true,
+    meta_data: [], shipping_lines: [], fee_lines: [],
+    line_items: [{ id: 9001, name: 'sh', product_id: 1, variation_id: 0, quantity: -4, total: '-40.00', total_tax: '0.00', subtotal: '-40.00', subtotal_tax: '0.00', sku: '', price: 10, meta_data: [{ id: 1, key: '_refunded_item_id', value: String(externalLineId) }], taxes: [] }],
+  } as never
+  const deliverShopRefund = () => syncWcRefund(Number(externalOrderId), shopRefund)
+  const parks = () => db.shoppingSyncLog.findMany({ where: { entityId: s.orderId, externalId: String(shopRefundId) }, select: { status: true, errorMessage: true } })
+  /** The release job's automatic retry, run as if ten minutes had passed. */
+  const releaseJob = () => retryWaitingRefundAccounting(undefined, new Date(Date.now() + 10 * 60_000))
+
+  const measure = async () => {
+    const refunds = await db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, include: { lines: true } })
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId } })
+    const rows = await db.accountingSyncLog.findMany({ where: { status: { not: 'CANCELLED' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: [s.orderId, ...refunds.map((r) => r.id)] } }] }, select: { type: true, referenceId: true, payload: true } })
+    const journal = rows.filter((row) => row.type !== 'CREDIT_NOTE' && row.type !== 'SALES_INVOICE').flatMap((row) => (row.payload as { lines?: Line[] }).lines ?? [])
+    const net = (code: string) => r2(journal.filter((line) => line.accountCode === code).reduce((sum, line) => sum + (line.debit ?? 0) - (line.credit ?? 0), 0))
+    const creditNotes = rows.filter((row) => row.type === 'CREDIT_NOTE')
+    const credited = r2(creditNotes.flatMap((row) => (row.payload as { lines?: Array<{ quantity?: number; unitAmount?: number }> }).lines ?? []).reduce((sum, line) => sum + (line.quantity ?? 0) * (line.unitAmount ?? 0), 0))
+    const invoiced = options.invoicePosted ? 40 : 0
+    return {
+      orderStatus: order.status, refundStatus: order.refundStatus,
+      refunds: refunds.length, refundLines: refunds.reduce((sum, refund) => sum + refund.lines.length, 0),
+      numbers: refunds.filter((refund) => refund.creditNoteNumber).length,
+      retryRequired: refunds.filter((refund) => refund.accountingRetryRequired).length,
+      creditNotes: creditNotes.length, credited,
+      // DR - CR. Receivable: the invoice less the credit notes (the customer's payment and the money paid back net to nothing).
+      receivableDocuments: r2(invoiced - credited), sales: r2(-invoiced + credited + net('4000')), unearned: net('2100'), allocated: net('1210'), inventory: net('1200'),
+    }
+  }
+  return { s, db, actions, INTERNAL_ACTION_BYPASS, nightly, cancelByShop, operatorRefund, deliverShopRefund, shopRefundId, parks, releaseJob, measure, zeroId: zero.id }
+}
+
+async function withOrder(options: { invoicePosted: boolean }, body: (w: World) => Promise<void>) {
+  const rig = await openShopRefundRig()
+  const s = await shopRefundScenario(rig, { ordered: 4 })
+  const { db } = s
+  let failure: unknown
+  let zeroId: string | undefined
+  try {
+    const w = await world(s, options)
+    zeroId = w.zeroId
+    await body(w)
+  } catch (error) {
+    failure = error
+  }
+  try {
+    await db.shoppingSyncLog.deleteMany({ where: { entityId: s.orderId } })
+    await db.invoiceDocumentFetchState.deleteMany({ where: { orderId: s.orderId } })
+    await db.paymentRemovalReconciliation.deleteMany({ where: { orderId: s.orderId } })
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: s.orderId } })
+    await s.clean()
+    if (zeroId) await db.taxRate.deleteMany({ where: { id: zeroId } })
+  } catch (error) {
+    throw failure ?? error
+  }
+  if (failure) throw failure
+}
+
+const say = (t: TestContext, label: string, value: unknown) => t.diagnostic(`${label}: ${JSON.stringify(value)}`)
+const NOTHING_SAVED = { refunds: 0, refundLines: 0, numbers: 0, retryRequired: 0, creditNotes: 0 }
+function assertNothingSaved(measured: Awaited<ReturnType<World['measure']>>, why: string) {
+  const { refunds, refundLines, numbers, retryRequired, creditNotes } = measured
+  assert.deepEqual({ refunds, refundLines, numbers, retryRequired, creditNotes }, NOTHING_SAVED, why)
+}
+
+for (const deferred of [false, true]) {
+  const when = deferred ? 'after its nightly batch' : 'before its first nightly batch'
+
+  test(`an operator refund of an order cancelled ${when} is refused and saves nothing, and the release job posts nothing for it`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      if (deferred) await w.nightly()
+      await w.cancelByShop()
+      const before = await w.measure()
+      const refused = await w.operatorRefund()
+      const after = await w.measure()
+      const job = await w.releaseJob()
+      const later = await w.measure()
+      say(t, 'before', before); say(t, 'answer', refused); say(t, 'after', after); say(t, 'release job', job); say(t, 'after the release job', later)
+      assert.equal(refused.success, false)
+      assertNothingSaved(after, 'a refused refund is not saved')
+      assert.deepEqual(later, before, 'nothing is posted for a refund that was refused')
+    })
+  })
+
+  test(`a WooCommerce refund of an order cancelled ${when} is not half saved: it is parked for a person, and a second delivery changes nothing`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      if (deferred) await w.nightly()
+      await w.cancelByShop()
+      const before = await w.measure()
+      const first = await w.deliverShopRefund()
+      const after = await w.measure()
+      const parked = await w.parks()
+      const second = await w.deliverShopRefund()
+      const job = await w.releaseJob()
+      const later = await w.measure()
+      say(t, 'before', before); say(t, 'first delivery', first); say(t, 'parks', parked); say(t, 'after', after); say(t, 'second delivery', second); say(t, 'release job', job); say(t, 'after the release job', later)
+      assertNothingSaved(after, 'a refused refund is not saved')
+      assert.deepEqual(parked.map((park) => park.status), ['QUARANTINED'], 'the refund is visible to a person')
+      assert.equal(first.outcome, 'quarantined-refusal')
+      assert.equal(second.outcome, 'handled-unapplied-resolvable', 'a second delivery is held on the parked row, not reported as recorded')
+      assert.deepEqual(later, before, 'nothing is posted for a refund that was refused')
+    })
+  })
+}
+
+test('the writer asked twice with the same WooCommerce refund id does not answer success the second time', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.cancelByShop()
+    const first = await w.operatorRefund(w.shopRefundId)
+    const second = await w.operatorRefund(w.shopRefundId)
+    const after = await w.measure()
+    say(t, 'first', first); say(t, 'second', second); say(t, 'after', after)
+    assert.equal(first.success, false)
+    assert.equal(second.success, false, 'the same refund is refused again')
+    assertNothingSaved(after, 'neither attempt is saved')
+  })
+})
+
+test('a refund of a cancelled order whose invoice was never posted saves nothing and raises no credit note', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: false }, async (w) => {
+    await w.nightly()
+    await w.cancelByShop()
+    const before = await w.measure()
+    const refused = await w.operatorRefund()
+    const after = await w.measure()
+    const job = await w.releaseJob()
+    const later = await w.measure()
+    say(t, 'before', before); say(t, 'answer', refused); say(t, 'after', after); say(t, 'release job', job); say(t, 'after the release job', later)
+    assertNothingSaved(after, 'a refused refund is not saved')
+    assert.deepEqual(later, before, 'there is no invoice to credit')
+  })
+})
+
+test('a chargeback of a cancelled order saves nothing and is handed to a person', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.nightly()
+    await w.cancelByShop()
+    const ask = () => w.actions.raiseChargebackForReversedOrder(w.s.orderId, { internalBypassToken: w.INTERNAL_ACTION_BYPASS })
+    const first = await ask()
+    const after = await w.measure()
+    const second = await ask()
+    const job = await w.releaseJob()
+    const third = await ask()
+    const later = await w.measure()
+    say(t, 'first', first); say(t, 'after', after); say(t, 'second', second); say(t, 'release job', job); say(t, 'third', third); say(t, 'after the release job', later)
+    assertNothingSaved(after, 'a refused chargeback is not saved')
+    assert.equal(first.raised, false)
+    assert.equal(first.manualResolutionRequired, true, 'asking again cannot help, so the poller must not wait for it')
+  })
+})
+
+test('a removal credit note on a cancelled order saves nothing and the removal is left to a person', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const { db, s } = w
+    const { PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY } = await import('@/lib/domain/accounting/partial-payment-removal-credit-note')
+    const wanted: Array<[string, string]> = [[PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, 'true'], [PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, new Date(Date.now() - 3_600_000).toISOString()]]
+    const previous = await db.setting.findMany({ where: { key: { in: wanted.map(([key]) => key) } } })
+    try {
+      for (const [key, value] of wanted) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+      await w.nightly()
+      await w.cancelByShop()
+      await db.salesOrder.update({ where: { id: s.orderId }, data: { paymentRemovedForeign: '10', paymentRemovedAt: new Date() } })
+      const { accountingInvoiceId } = await db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId } })
+      const record = await db.paymentRemovalReconciliation.create({
+        data: { orderId: s.orderId, connector: 'xero', accountingInvoiceId: accountingInvoiceId!, kind: 'REMOVED', amountForeign: '10', recordedPaidForeign: '40', ledgerPaidForeign: '30', documentTotalForeign: '40', shortfallBeforeForeign: '0', shortfallAfterForeign: '10', currency: 'GBP' },
+        select: { id: true },
+      })
+      const answer = await w.actions.raisePartialPaymentRemovalCreditNote(s.orderId, record.id, { internalBypassToken: w.INTERNAL_ACTION_BYPASS })
+      const after = await w.measure()
+      const stored = await db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: record.id }, select: { refundId: true, ledgerAction: true } })
+      const job = await w.releaseJob()
+      const later = await w.measure()
+      say(t, 'answer', answer); say(t, 'after', after); say(t, 'record', stored); say(t, 'release job', job); say(t, 'after the release job', later)
+      assertNothingSaved(after, 'a refused credit note is not saved')
+      assert.deepEqual(stored, { refundId: null, ledgerAction: 'MANUAL_CREDIT_NOTE' })
+    } finally {
+      await db.setting.deleteMany({ where: { key: { in: wanted.map(([key]) => key) } } })
+      for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
+    }
+  })
+})
+
+test('for comparison: the same full refund recorded BEFORE the shop cancels leaves every account at nothing', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.nightly()
+    const made = await w.operatorRefund(w.shopRefundId)
+    assert.equal(made.success, true, JSON.stringify(made))
+    const after = await w.measure()
+    say(t, 'after', after)
+    const { refundStatus, receivableDocuments, sales, unearned, allocated, inventory } = after
+    assert.deepEqual({ refundStatus, receivableDocuments, sales, unearned, allocated, inventory }, { refundStatus: 'FULL', receivableDocuments: 0, sales: 0, unearned: 0, allocated: 0, inventory: 0 })
+  })
+})
