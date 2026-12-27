@@ -225,6 +225,57 @@ test('the check with VAT lets an order be refunded unit by unit in full, half pe
   })
 })
 
+/**
+ * One unit per line at these net prices, the VAT of each line (and of shipping) rounded by itself, as the shop rounds it. `lineTax` is
+ * for prices entered with VAT: 24.99 is 20.83 and 4.16.
+ */
+async function lineRounded(w: CaseRefundWorld, nets: number[], vat: number, digits: number, shippingNet = 0, lineTax?: number) {
+  const round = (value: number) => Number(value.toFixed(digits))
+  for (const [index, net] of nets.entries()) {
+    const tax = lineTax ?? round(net * vat)
+    await w.db.salesOrderLine.update({ where: { id: w.lines[index]! }, data: { unitPriceForeign: net, unitPriceBase: net, totalForeign: net, totalBase: net, taxForeign: tax, taxBase: tax } })
+  }
+  const net = round(nets.reduce((sum, value) => sum + value, 0))
+  const tax = round(nets.reduce((sum, value) => sum + (lineTax ?? round(value * vat)), 0) + round(shippingNet * vat))
+  const total = round(net + shippingNet + tax)
+  await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: {
+    subtotalForeign: net, subtotalBase: net, shippingForeign: shippingNet, shippingBase: shippingNet, taxForeign: tax, taxBase: tax, totalForeign: total, totalBase: total,
+  } })
+  await w.batch()
+  await w.ship(nets.map(() => 1))
+  await w.batch()
+  return total
+}
+
+for (const [label, nets, vat, shippingNet, currency, paidTotal, lineTax] of [
+  ['four lines at 24.99 with VAT', [20.83, 20.83, 20.83, 20.83], 0.2, 0, 'GBP', 99.96, 4.16],
+  ['five lines at 10.02 net', [10.02, 10.02, 10.02, 10.02, 10.02], 0.2, 0, 'GBP', 60.1, undefined],
+  ['three lines and shipping', [20.83, 20.83, 20.83], 0.2, 4.16, 'GBP', 79.96, 4.16],
+  ['five yen lines', [104, 104, 104, 104, 104], 0.1, 0, 'JPY', 570, undefined],
+] as const) {
+  test(`everything is refunded at once although the VAT was rounded line by line: ${label}`, { skip }, async () => {
+    await withCaseRefunds({ lines: nets.map(() => 1), layers: [{ wh: 'A', qty: nets.length, cost: 4 }], vat, currency, fx: currency === 'JPY' ? 190 : 1 }, async (w) => {
+      assert.equal(await lineRounded(w, [...nets], vat, currency === 'JPY' ? 0 : 2, shippingNet, lineTax), paidTotal)
+      const id = await caseOf(w, nets.map(() => 1), shippingNet ? [shipping(shippingNet)] : [])
+      assert.equal((await preview(w, id)).warning, undefined)
+      assert.ok((await w.request(id, early)).refundId)
+    })
+  })
+}
+
+test('the last of four units is refunded although the VAT was rounded line by line, and a penny more than the rounding can make is refused', { skip }, async () => {
+  await withCaseRefunds({ lines: [1, 1, 1, 1], layers: [{ wh: 'A', qty: 4, cost: 4 }], vat: 0.2 }, async (w) => {
+    await lineRounded(w, [20.83, 20.83, 20.83, 20.83], 0.2, 2, 0, 4.16)
+    const one = (index: number) => [0, 1, 2, 3].map((line) => (line === index ? 1 : 0))
+    for (let index = 0; index < 3; index += 1) assert.ok(await paid(w, await caseOf(w, one(index))) > 0)
+    const last = await caseOf(w, one(3))
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 99.95 } })
+    assert.match((await preview(w, last)).warning ?? '', /pay back 0\.03 more/)
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 99.96 } })
+    assert.equal(await paid(w, last), 20.83)
+  })
+})
+
 test('the "Refund in WooCommerce" task asks for the figure the case page shows, also on half pennies', { skip }, async () => {
   await withCaseRefunds(five, async (w) => {
     await sent(w)

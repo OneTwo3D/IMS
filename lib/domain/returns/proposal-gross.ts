@@ -80,7 +80,8 @@ export async function overpaidWithVat(tx: Prisma.TransactionClient, proposal: Ca
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: proposal.orderId },
     select: {
-      totalForeign: true, taxForeign: true,
+      totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true,
+      lines: { select: { totalForeign: true } },
       refunds: {
         where: { deletedAt: null, returnCaseId: null },
         select: {
@@ -110,6 +111,10 @@ export async function overpaidWithVat(tx: Prisma.TransactionClient, proposal: Ca
   }, toDecimal(0))
   const cases = (await readCaseRefundsPaidAtLeast(tx, proposal.orderId)).toDecimalPlaces(digits)
   const over = elsewhere.plus(cases).plus(own).minus(toDecimal(order.totalForeign))
-  if (over.lte(toDecimal(1).div(10 ** digits))) return null
+  // The order's total adds up VAT rounded line by line (and for shipping and the discount), the refund's is rounded once: half a minor
+  // unit per such part is rounding, not money the customer never paid.
+  const parts = [...order.lines.map((line) => line.totalForeign), order.shippingForeign, order.discountAmount].filter((value) => !toDecimal(value).isZero()).length
+  const rounding = noVat ? 1 : Math.max(1, parts / 2)
+  if (over.lte(toDecimal(rounding).div(10 ** digits))) return null
   return `With VAT this would pay back ${over.toFixed(digits)} more than the customer paid. Lower one of the amounts.`
 }
