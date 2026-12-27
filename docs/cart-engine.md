@@ -720,7 +720,7 @@ Known differences: an `eu_ioss`, `voec` or `eu_ddp` order with no tax at all is 
 | --- | --- | --- |
 | One of the four `cart_duty_*` rows or `cart_eu_fee_settings` (the live sources; every basket, domestic too) | No quote: `not_configured`, `details.setting` | The same answer names the setting |
 | The exchange rate of the basket's currency. For the EU and Norway also the rate of the limit's currency (EUR, NOK), where the basket is in another | Quote incomplete, `no_exchange_rate` | |
-| A tax rate for the destination (and for the product's tax category): the UK, each EU country, Monaco and Norway. Exports are charged no VAT and need none | Quote incomplete, `tax_rate_missing` | |
+| A tax rate for the destination (and for the product's tax category): the UK, each EU country and Norway (Monaco without one is quoted on the French rate, see below). Exports are charged no VAT and need none | Quote incomplete, `tax_rate_missing` | |
 | A duty quote that is due and cannot be had | Quote incomplete, `duty_unavailable` | |
 | The scheme category and posting type on the destination's IMS rate (IOSS for the EU, VOEC for Norway); Monaco needs a rate of its own | `cross_border_not_supported` at the start | Activity entry `cart_checkout_not_started_vat` |
 | The IOSS or DDP VAT account (asked by the VAT rules, whether or not sales invoices are queued) | `cross_border_not_supported` at the start | The same entry, `invoice_setup_ioss` or `invoice_setup_ddp` |
