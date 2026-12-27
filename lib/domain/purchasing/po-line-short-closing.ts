@@ -371,8 +371,13 @@ export function unpostedBillWarning(label: string, amount: Decimal, currency: st
   return `The bill ${label} was not posted by IMS, so IMS ${before ? 'writes' : 'wrote'} no journal. If it is in Xero, move ${roundQuantity(amount, 2).toFixed(2)} ${currency} from Stock in Transit by hand.`
 }
 
-export function postingOffWarning(amount: Decimal, currency: string, before = false): string {
+export function postingOffWarning(amount: Decimal, currency: string, before = false, held = false): string {
   const value = `${roundQuantity(amount, 2).toFixed(2)} ${currency}`
+  if (held) {
+    return before
+      ? `Writes to the accounting system are on hold, so no journal will be sent and ${value} will stay in Stock in Transit. To have it moved, close the units once the hold is lifted.`
+      : `Writes to the accounting system are on hold, so no journal was sent and ${value} stays in Stock in Transit. To move it once the hold is lifted: undo this closing, then close the units once more.`
+  }
   return before
     ? `Accounting posting is off or no accounting system is connected, so no journal will be written and ${value} will stay in Stock in Transit. To have it moved, turn posting on before closing.`
     : `Accounting posting is off or no accounting system is connected, so no journal was written and ${value} stays in Stock in Transit. To move it: turn posting on, undo this closing, then close the units once more.`
@@ -635,11 +640,11 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
         closingId: closing.id, poId: po.id, connector: chartOrThrow(input.chart).connector, accountCode: writeOff.accountCode,
         transitBase, reference: `Not delivered: ${po.reference}`, narration,
       })
-      if (!posted && roundQuantity(transitBase, 2).gt(0)) {
-        warnings.push(postingOffWarning(transitBase, baseCurrency))
+      if ((!posted || posted === 'held') && roundQuantity(transitBase, 2).gt(0)) {
+        warnings.push(postingOffWarning(transitBase, baseCurrency, false, posted === 'held'))
       }
-      shownWriteOff = { ...writeOff, amountBase: roundQuantity(transitBase, 2).toNumber(), posts: Boolean(posted) }
-      if (posted) {
+      shownWriteOff = { ...writeOff, amountBase: roundQuantity(transitBase, 2).toNumber(), posts: Boolean(posted) && posted !== 'held' }
+      if (posted && posted !== 'held') {
         journalledBase = posted.amount.toNumber()
         await tx.purchaseOrderLineShortClosing.update({
           where: { id: closing.id },

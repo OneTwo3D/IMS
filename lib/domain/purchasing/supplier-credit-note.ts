@@ -277,6 +277,19 @@ export const SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE = withLedgerCheck(
 )
 
 /**
+ * The same refusal for a credit a supplier return drafted, which cannot be discarded or split: why IMS cannot put one tax treatment on it.
+ */
+export const SUPPLIER_RETURN_CREDIT_MIXED_VAT_MESSAGE = (why: 'units_mixed' | 'not_own_vat' | 'no_units' | 'vat_not_recorded') => withLedgerCheck(
+  `This credit note was drafted by a supplier return against a bill that mixes VAT treatments, and IMS cannot send it: ${({
+    units_mixed: 'the returned units have more than one VAT treatment between them, and one credit amount cannot mirror that',
+    not_own_vat: 'its amount does not match the returned units with the VAT of their own bill lines (it may have been drafted at the bill\'s average rate)',
+    no_units: 'it does not record which returned units it is for',
+    vat_not_recorded: 'the bill does not record the VAT of the returned units\' lines',
+  })[why]}. Enter the credit in Xero by line, each returned line with the VAT it has on the bill, and check the amount against the supplier's credit note. `
+  + 'The credit note was not posted and is still a draft: leave it unposted.',
+)
+
+/**
  * THE TAX TREATMENT OF A SUPPLIER CREDIT NOTE COMES FROM THE BILL IT CREDITS, never from the supplier's current default and never from the order's current rate.
  *
  * `billLines` are the SELECTED bill's lines with the treatment each was BOOKED with (`billLineTaxTreatments`: the snapshot stored on the line, else a reconstruction the

@@ -42,8 +42,8 @@ function journalPayload(params: { date: string; reference: string; narration: st
 }
 
 /**
- * Null when nothing was queued and nothing is owed (no connector, the journal type off, a producer hold that shadowed it). Throws when the
- * posting is owed: the closing must then not be saved.
+ * Null when nothing was queued and nothing is owed (no connector, the journal type off), 'held' when a producer hold shadowed it. Throws when
+ * the posting is owed: the closing must then not be saved.
  */
 export async function postPoShortWriteOffJournalTx(
   tx: Prisma.TransactionClient,
@@ -57,7 +57,7 @@ export async function postPoShortWriteOffJournalTx(
     reference: string
     narration: string
   },
-): Promise<PostedWriteOffJournal | null> {
+): Promise<PostedWriteOffJournal | 'held' | null> {
   const amount = roundQuantity(input.transitBase, 2)
   if (!amount.gt(0) || !input.connector) return null
   await lockAccountingMappingSelection(tx, input.connector)
@@ -80,7 +80,7 @@ export async function postPoShortWriteOffJournalTx(
   })
   if (!outcome.queued || isShadowedOutcome(outcome)) {
     if (postingIsOwed(outcome)) throw new PoShortJournalRefused('The write-off journal could not be queued, so nothing was saved.')
-    return null
+    return isShadowedOutcome(outcome) ? 'held' : null
   }
   // Checked after the queue's own answer, so a ledger that takes no journal never needs the mapping. The throw rolls the row back.
   if (!transitAccount) throw new PoShortJournalRefused(PO_SHORT_TRANSIT_NOT_MAPPED)

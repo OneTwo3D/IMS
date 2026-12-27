@@ -65,6 +65,8 @@ export async function previewPoLineShortClosing(input: {
   transitAccount: string | null
   /** Whether a stock adjustment journal would be queued for the connected accounting system now. */
   journalPosts: boolean
+  /** Posting is on, but a producer hold keeps the journal back. */
+  journalHeld?: boolean
   /** Whether this person may link a credit note: without that none is offered. */
   canLink: boolean
 }): Promise<ShortClosingPreview> {
@@ -180,7 +182,7 @@ async function readPreview(
     const amount = roundQuantity(inTransit, 2)
     const posts = amount.gt(0) && input.journalPosts
     if (posts && !input.transitAccount) throw new PoShortClosingRefusal(PO_SHORT_TRANSIT_NOT_MAPPED)
-    if (amount.gt(0) && !posts) warnings.push(postingOffWarning(inTransit, baseCurrency, true))
+    if (amount.gt(0) && !posts) warnings.push(postingOffWarning(inTransit, baseCurrency, true, input.journalHeld))
     writeOff = { amountBase: amount.toNumber(), accountCode, posts }
   }
 
