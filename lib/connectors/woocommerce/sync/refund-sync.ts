@@ -31,7 +31,7 @@ import { matchRefundedFeeLines, refundedOrderLineId } from './refund-line-link'
 export { refundedOrderLineId }
 import type { WcMeta, WcRefund } from './types'
 import { isWcOrderHandLinked, noteHandLinkedSkip } from './hand-link'
-import { decideAmountGap, earlierFeeOwedMinor, PARITY_NO_MANUAL_RECORD, feeRepaymentHold, isRefundCnParityEnabled, parityRefundBreakdown, storeCreditAttemptOf, storeCreditUndatedVerdict, storeCreditVerdict, vatOnlyRefundHold, WCLC_FEE_MARKER_META, type EarlierRefundFacts, type ParityRefundItem, type ParityShippingLine, type RefundParityFactsInput, type StoreCreditCoupon } from '@/lib/domain/sales/refund-cn-parity'
+import { decideAmountGap, earlierFeeOwedMinor, PARITY_NO_MANUAL_RECORD, feeRepaymentHold, isRefundCnParityEnabled, parityRefundBreakdown, SETTLED_OUTSIDE_IMS_NOTE_PREFIX, storeCreditAttemptOf, storeCreditUndatedVerdict, storeCreditVerdict, vatOnlyRefundHold, WCLC_FEE_MARKER_META, type EarlierRefundFacts, type ParityRefundItem, type ParityShippingLine, type RefundParityFactsInput, type StoreCreditCoupon } from '@/lib/domain/sales/refund-cn-parity'
 import type { createRefund as createRefundAction } from '@/app/actions/sales'
 
 type CreateRefundAction = typeof createRefundAction
