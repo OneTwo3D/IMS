@@ -724,6 +724,18 @@ only content is such amounts (nothing else on it) is recorded as before, as one 
 
 Refunds synced from WooCommerce are deduplicated by `externalRefundId`. If a duplicate webhook fires (network retry, race condition), the second delivery is silently absorbed without creating a duplicate refund. A WooCommerce refund that a person made to pay an IMS refund (see below) has a new id, so it is matched by order, currency and amount instead of being imported as a second refund.
 
+### A refund of a cancelled order
+
+IMS records **no** refund of a cancelled order by itself, because it cannot know whether the invoice was already credited by hand (the task on a cancelled order with a posted invoice asks for exactly that). Refunding it in IMS is refused and nothing is saved.
+
+- **A refund made in WooCommerce** is held once on **Sync > Exceptions**, with its amount. Nothing is created or sent, and nothing is retried. You have two ways out:
+  - **Record manually**, when the invoice was posted to the accounting system and **nobody has credited it yet**. Tick the confirmation, then split the amount as for any held refund. IMS raises the credit note; no stock moves, because the goods never left. A full refund closes the "credit this invoice" task; a part refund rewords it with what is left. Without a posted invoice it is refused.
+  - **Settled outside IMS**, when the invoice was credited by hand (name the credit note), or when no invoice was ever posted (tick "No credit note is needed"). Nothing is created or sent, and the refund is not synced again.
+- **A part refund recorded by hand after the order's inventory allocation was journaled does not reverse that journal.** The allocation stays until further refunds complete the order; otherwise reverse it by hand.
+- **A payment taken back** (chargeback) on a cancelled order records nothing. Finance is told once; credit the invoice by hand. A removed part payment is left as a manual credit note.
+- A refund that was recorded **before** the order was cancelled is unaffected.
+- An earlier fault could save a refund of a cancelled order without any accounting. Such a record is not reported as recorded: the WooCommerce refund is held on Sync > Exceptions and can only be settled outside IMS. Do not use **Retry Accounting** on it if you credit the invoice by hand, or it would be credited twice.
+
 ### A refund you record in IMS on a WooCommerce order: Refund in WooCommerce
 
 When you record a refund in IMS on an order that came from WooCommerce, IMS books its own credit note and **writes nothing to WooCommerce**: no refund record, no order status change, no order note and no money movement. The customer is paid back by a person, in WooCommerce.

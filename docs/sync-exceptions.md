@@ -52,6 +52,10 @@ parts of the order the money came off and how much of each, in **GROSS (tax-incl
   (`unmatchedRefundedQty`) rather than refused — nobody, including the automatic route, can restock
   those.
 
+### A refund of a cancelled order
+
+The refund writer refuses a CANCELLED order under the order lock, before any write, so the shop refund parks once (QUARANTINED, `CANCELLED_ORDER_PARK_MARK`). **Record manually** passes `recordOnCancelledOrder`, accepted only when a posted sales invoice exists (`findPostedSalesInvoiceSync`, checked under the lock) and credit note posting is on; the action also needs the person's confirmation that the invoice was not already credited. It restocks nothing. The same transaction closes the `CANCELLED_POSTED_INVOICE` task (full refund) or rewords it (part refund). **Settled outside IMS** is offered for any held refund of a cancelled order (not a return-case question); it needs a credit note number unless no invoice was posted. A part refund after the A2 allocation journal does not reverse that journal, because the cancellation deleted the allocation rows it is computed from. A refund row saved on a cancelled order without books (`findUnfinishedCancelledRefund`) is parked, not answered as recorded.
+
 ### Why a target can be refused, and what fixes it
 
 Each gross amount is divided by the rate the credit note will actually be re-grossed at — the rate of
