@@ -44,7 +44,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         include: {
           lines: {
             select: {
-              id: true, qty: true, unitPriceForeign: true, discountAmount: true, totalForeign: true, taxForeign: true, taxRateId: true,
+              id: true, productId: true, qty: true, unitPriceForeign: true, discountAmount: true, totalForeign: true, taxForeign: true, taxRateId: true,
               taxRate: { select: { id: true, rate: true, accountingTaxType: true } },
             },
           },
