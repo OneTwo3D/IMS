@@ -282,6 +282,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       for (const [where, text] of Object.entries(await asked())) {
         assert.match(text, /hourly by the job Xero Tax Rate Drift Detection .*retry this row on \/sync/, where)
         assert.doesNotMatch(text, /make the tax type active|fix the Xero tax type/i, where)
+        assert.doesNotMatch(text, /scheme posting type on the IMS tax rate/, where)
       }
     } finally {
       await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ACTIVE' } })
@@ -294,6 +295,17 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const store = (status: 'ACTIVE' | 'ARCHIVED') => db.$transaction((tx) => replaceXeroTaxRateList(tx, {
       tenantId: stored.list.tenantId, fetchedAt: stored.list.fetchedAt, rows: stored.list.rows.map((r) => (r.taxType === 'ZERORATEDOUTPUT' ? { ...r, status } : r)),
     }))
+    // A list that is current and does not hold the type: waiting may help, and never does with a mistyped or removed type.
+    await db.$transaction((tx) => replaceXeroTaxRateList(tx, { tenantId: stored.list.tenantId, fetchedAt: stored.list.fetchedAt, rows: stored.list.rows.filter((r) => r.taxType !== 'ZERORATEDOUTPUT') }))
+    try {
+      for (const [where, text] of Object.entries(await asked())) {
+        assert.match(text, /not in the stored Xero tax-rate list/, where)
+        assert.match(text, /hourly by the job Xero Tax Rate Drift Detection .*retry this row on \/sync/, where)
+        assert.match(text, /check the scheme posting type on the IMS tax rate: waiting does not help with a mistyped or removed type/, where)
+      }
+    } finally {
+      await store('ACTIVE')
+    }
     await store('ARCHIVED')
     try {
       for (const [where, text] of Object.entries(await asked())) {
@@ -385,7 +397,12 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       // The order says that it has none and why: nothing builds one later.
       const told = await db.activityLog.findMany({ where: { entityId: result.orderId, action: 'sales_invoice_not_queued' } })
       assert.deepEqual(told.map((entry) => entry.level), ['WARNING'])
-      assert.match(told[0]!.description, /Sales Invoices is switched off.*fee/i)
+      assert.match(told[0]!.description, /^No sales invoice was queued for this order: Sales Invoices is switched off, .*fee/i)
+      // An update is named as one. Both go by the one switch on the settings screen, "Sales Invoices".
+      await db.salesOrder.update({ where: { id: result.orderId }, data: { accountingInvoiceId: `inv-${result.orderId}` } })
+      await updated({ id: result.orderId })
+      const later = await db.activityLog.findMany({ where: { entityId: result.orderId, action: 'sales_invoice_not_queued' }, orderBy: { createdAt: 'asc' } })
+      assert.match(later[1]!.description, /^No update of the sales invoice was queued for this order: updates of sales invoices are switched off with the Sales Invoices setting, .*fee/i)
     } finally {
       await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'submitted' } })
       await db.setting.update({ where: { key: 'xero_eu_fee_account' }, data: { value: '232' } })

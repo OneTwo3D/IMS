@@ -457,7 +457,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
             action: 'sales_invoice_not_queued',
             tag: 'sales',
             level: 'WARNING',
-            description: `${so.accountingInvoiceId ? 'No update of the sales invoice' : 'No sales invoice'} was queued for this order: Sales Invoices is switched off, and the document could not have been built anyway. ${treatment.kind === 'refused' ? treatment.reason : ''}`.trim(),
+            description: `${so.accountingInvoiceId ? 'No update of the sales invoice was queued for this order: updates of sales invoices are switched off with the Sales Invoices setting' : 'No sales invoice was queued for this order: Sales Invoices is switched off'}, and the document could not have been built anyway. ${treatment.kind === 'refused' ? treatment.reason : ''}`.trim(),
             metadata: { orderId: so.id },
           },
         })
