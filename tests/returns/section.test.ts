@@ -135,6 +135,10 @@ test('the approval form sends the only route that is possible, and says when it 
   assert.equal(build(2, 1, { l1: { route: '' } }).payload.ok, false)
   assert.equal(build(2, 1, { l1: { route: 'RETURN' } }).payload.ok, false, 'two cannot come back where one was sent')
   assert.deepEqual(build(0, 0).payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '0', route: null }] })
+  // Some of each: the number not to send goes along, and no single route.
+  assert.deepEqual(build(2, 1, { l1: { route: 'SPLIT', cancelQty: '1' } }).payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '2', route: null, cancelQty: '1' }] })
+  assert.equal(build(2, 1, { l1: { route: 'SPLIT' } }).payload.ok, false)
+  assert.equal(build(2, 1, { l1: { route: 'SPLIT', cancelQty: '0' } }).payload.ok, false, 'two cannot come back where one was sent')
 })
 
 test('the three late limits are registered settings with the defaults the reader uses', () => {
@@ -160,4 +164,81 @@ test('shipping on a case carries the VAT of the shipping, also where an order di
   // Shipping without VAT on an order with VAT on its goods, and an order without VAT at all.
   assert.equal(shippingGross({ taxForeign: '20', discountAmount: '0' }), '10.00')
   assert.equal(shippingGross({ taxForeign: '0', discountAmount: '12' }), '10.00')
+})
+
+test('a kit of which only part was sent is not waited for whole: only the parts that left can come back', async () => {
+  const { computeAvailability } = await import('../../lib/domain/returns/availability.ts')
+  const D = (value: number) => toDecimal(value)
+  // Two kits of one A and one B: both A and one B have left, so one kit is complete and one is half sent.
+  const line = {
+    salesOrderLineId: 'l1', productId: 'kit', sku: null, description: 'kit', ordered: D(2), shipped: D(2), shippedWhole: D(1),
+    despatched: new Map([['a', D(2)], ['b', D(1)]]), unreadable: false, neverShips: false,
+    requirements: [{ productId: 'a', factor: D(1) }, { productId: 'b', factor: D(1) }], refundedOutside: D(0), cancelledOutside: D(0),
+  }
+  const free = computeAvailability(line, [])
+  assert.deepEqual([free.unshipped.toFixed(), free.shipped.toFixed(), free.component('a').toFixed(), free.component('b').toFixed()], ['0', '1', '2', '1'])
+})
+
+test('units confirmed stopped take their part of what is left of a line, and the rest waits only while there is room', async () => {
+  const { unstoppedQty } = await import('../../lib/domain/returns/stage.ts')
+  const waiting = (stopped: number, unitsLeft: number) => unstoppedQty({ route: 'CANCEL', approvedQty: toDecimal(3), stoppedQty: toDecimal(stopped), refundedQty: toDecimal(0), unitsLeft: toDecimal(unitsLeft) } as never).toFixed()
+  assert.deepEqual([waiting(0, 1), waiting(1, 1), waiting(1, 5), waiting(3, 5)], ['1', '0', '2', '0'])
+})
+
+/** Kits of `factors` parts per kit, `ordered` of them, with `sent` units of each part despatched. */
+async function kitOf(ordered: number, factors: Record<string, number>, sent: Record<string, number>) {
+  const { computeAvailability } = await import('../../lib/domain/returns/availability.ts')
+  const D = (value: number) => toDecimal(value)
+  const parts = Object.keys(factors)
+  const units = (round: (value: number) => number) => parts.map((part) => round((sent[part] ?? 0) / factors[part]!))
+  const line = {
+    salesOrderLineId: 'l1', productId: 'kit', sku: null, description: 'kit', ordered: D(ordered),
+    shipped: D(Math.min(ordered, Math.max(...units(Math.ceil)))), shippedWhole: D(Math.min(ordered, ...units(Math.floor))),
+    despatched: new Map(parts.map((part) => [part, D(sent[part] ?? 0)])), unreadable: false, neverShips: false,
+    requirements: parts.map((part) => ({ productId: part, factor: D(factors[part]!) })), refundedOutside: D(0), cancelledOutside: D(0),
+  }
+  type Claim = ['kit' | string, number, ('CANCEL' | 'RETURN' | null)?]
+  return (claims: Claim[] = [], over: Partial<typeof line> = {}) => {
+    const free = computeAvailability({ ...line, ...over }, claims.map(([of, qty, route]) => (
+      { salesOrderLineId: 'l1', componentProductId: of === 'kit' ? null : of, route: route === undefined ? 'RETURN' as const : route, qty: D(qty) })))
+    return [free.unshipped.toNumber(), free.shipped.toNumber(), ...parts.map((part) => free.component(part).toNumber())]
+  }
+}
+
+// Each row reads [kits not to send, whole kits back, parts A back, parts B back].
+test('a part claimed from the half sent kit leaves the complete kit claimable whole', async () => {
+  const free = await kitOf(2, { a: 1, b: 1 }, { a: 2, b: 1 })
+  assert.deepEqual(free([['a', 1]]), [0, 1, 1, 1])
+  // The only other B is in the complete kit: claiming it breaks that kit.
+  assert.deepEqual(free([['b', 1]]), [0, 0, 2, 0])
+  assert.deepEqual(free([['a', 2]]), [0, 0, 0, 1])
+  assert.deepEqual(free([['kit', 1]]), [0, 0, 1, 0])
+  assert.deepEqual(free([['kit', 1], ['a', 1]]), [0, 0, 0, 0])
+  assert.deepEqual(free([['a', 1], ['kit', 1]]), [0, 0, 0, 0])
+})
+
+test('whole kits left are counted from the parts sent, whatever the factor', async () => {
+  // Two kits of two A and one B: three A and one B left.
+  const free = await kitOf(2, { a: 2, b: 1 }, { a: 3, b: 1 })
+  assert.deepEqual(free(), [0, 1, 3, 1])
+  assert.deepEqual(free([['a', 1]]), [0, 1, 2, 1])
+  assert.deepEqual(free([['a', 2]]), [0, 0, 1, 1])
+  assert.deepEqual(free([['b', 1]]), [0, 0, 3, 0])
+  assert.deepEqual(free([['kit', 1]]), [0, 0, 1, 0])
+})
+
+test('the half sent kit under undecided claims and refunds made elsewhere', async () => {
+  // Three ordered: one complete, one with its A only, one not sent.
+  const free = await kitOf(3, { a: 1, b: 1 }, { a: 2, b: 1 })
+  assert.deepEqual(free(), [1, 1, 2, 1])
+  assert.deepEqual(free([['a', 1]]), [1, 1, 1, 1])
+  // An undecided claim takes the unsent kit first, then a sent one.
+  assert.deepEqual(free([['kit', 1, null]]), [0, 1, 2, 1])
+  assert.deepEqual(free([['kit', 2, null]]), [0, 0, 1, 0])
+  assert.deepEqual(free([['kit', 1, null], ['a', 1]]), [0, 1, 1, 1])
+  const D = (value: number) => toDecimal(value)
+  // One cancelled by a refund made outside a case is the unsent one; one that came back is one of the sent.
+  assert.deepEqual(free([], { refundedOutside: D(1), cancelledOutside: D(1) }), [0, 1, 2, 1])
+  assert.deepEqual(free([['a', 1]], { refundedOutside: D(1), cancelledOutside: D(1) }), [0, 1, 1, 1])
+  assert.deepEqual(free([], { refundedOutside: D(2), cancelledOutside: D(1) }), [0, 0, 1, 0])
 })

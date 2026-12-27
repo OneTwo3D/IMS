@@ -3,6 +3,8 @@
  *
  * PAID_THIS     the shop refund is the payment of that case refund: corrected to what was paid where it differs, linked and recorded once.
  * REST_FOLLOWS  the same, and a second request for the difference (only when less was paid).
+ * ONLY_THIS     less was paid than the case's refund is recorded as paid with: the record was wrong. Linked, nothing booked; the
+ *               person is told to correct the credit note by the difference.
  * SEPARATE      the shop refund is imported as its own refund by the ordinary route; the case's refund keeps waiting.
  *
  * Each closes the parked row too, and each can be repeated without effect.
@@ -10,6 +12,7 @@
 import type { db as appDb } from '@/lib/db'
 import { businessDateYmd as businessDay } from '@/lib/business-date'
 import { logActivityInTransaction } from '@/lib/activity-log'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
@@ -25,10 +28,10 @@ import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import {
   finishSettledRefund, prepareRefundSettlement, queueSettledRefundAccounting, recordRefundSettlementTx, SettlementRefused, SETTLEMENT_TX_OPTIONS,
 } from '@/lib/domain/sales/refund-settlement'
-import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, STORE_CREDIT_PARK_MARK, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
+import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, STORE_CREDIT_PARK_MARK, readCaseShopState, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
 import { closeShopRefundTask, readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
 
-export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'SEPARATE'
+export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE'
 
 export type AnswerShopPaymentInput = {
   caseId: string
@@ -112,6 +115,7 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   const prepared = await prepareRefundSettlement()
 
   let unfinished: boolean
+  let correction: string | undefined
   try {
     unfinished = await client.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
@@ -137,7 +141,16 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
       if (!asked) throw new SettlementRefused('The amount including VAT cannot be worked out for this refund.')
       const amount = paid.amount.toDecimalPlaces(digits)
       const equal = amount.equals(asked)
-      if (!waiting && !equal) throw new SettlementRefused(`This refund is already recorded as paid with ${asked.toFixed(digits)} including VAT. Nothing was changed.`)
+      const overstated = input.answer === 'ONLY_THIS'
+      // Only a refund recorded as paid IN THE SHOP (still expecting its shop refund, as the page reads it): one paid from the bank
+      // was paid whatever the shop says it paid. Read under the order lock.
+      if (overstated && !(!waiting && amount.lt(asked) && (await readCaseShopState(tx, orderId))?.paidInShop.some((entry) => entry.refundId === refundId))) {
+        throw new SettlementRefused('This answer is for a refund recorded as paid in the shop with more than the shop paid.')
+      }
+      if (!waiting && !equal && !overstated) throw new SettlementRefused(`This refund is already recorded as paid with ${asked.toFixed(digits)} including VAT. Nothing was changed.`)
+      correction = overstated
+        ? withLedgerCheck(`The refund is recorded as paid with ${asked.toFixed(digits)} ${refund.order.currency} and only ${amount.toFixed(digits)} was paid: nothing was booked again. Correct the credit note and the payment in the accounting system by ${asked.sub(amount).toFixed(digits)} ${refund.order.currency}.`)
+        : undefined
       if (input.answer === 'REST_FOLLOWS' && !(waiting && amount.lt(asked))) throw new SettlementRefused('A rest follows only when less was paid than was requested.')
 
       const linked = await tx.salesOrderRefund.updateMany({ where: { id: refundId, externalRefundId: null, deletedAt: null }, data: { externalRefundId: wcRefundId } })
@@ -169,10 +182,11 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
         entityId: orderId,
         tag: 'sync',
         action: 'wc_refund_confirmed_settles_ims_refund',
-        level: 'INFO',
+        level: correction ? 'WARNING' : 'INFO',
         description: `WooCommerce refund ${wcRefundId} (${amount.toFixed(digits)} ${refund.order.currency}) was confirmed by a person on return case ${found.number} as the payment of its refund of ${asked.toFixed(digits)}.`
           + (input.answer === 'REST_FOLLOWS' ? ` A second request is made for the remaining ${asked.sub(amount).toFixed(digits)}.` : '')
-          + (waiting ? ' No second credit note was raised.' : ' Nothing was booked again.'),
+          + (waiting ? ' No second credit note was raised.' : ' Nothing was booked again.')
+          + (correction ? ` ${correction}` : ''),
         metadata: { shoppingSyncLogId: input.parkId, externalRefundId: wcRefundId, imsRefundId: refundId, returnCaseId: input.caseId },
       })
       return queue
@@ -187,7 +201,7 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
 
   const accounting = unfinished ? await (deps.queue ?? queueSettledRefundAccounting)(refundId) : undefined
   const rest = input.answer === 'REST_FOLLOWS' ? await requestOwedCaseRest(client, input.caseId, wcRefundId) : undefined
-  const warning = [accounting, rest].filter(Boolean).join(' ')
+  const warning = [accounting, rest, correction].filter(Boolean).join(' ')
   return { alreadyAnswered: false, ...(warning ? { warning } : {}) }
 }
 

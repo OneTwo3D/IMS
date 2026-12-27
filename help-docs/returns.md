@@ -41,7 +41,9 @@ The number of days can be changed with `npm run settings:set` (`return_case_late
 Use **New case** on the list, or **Open return or refund** on an order. Choose the order, what it is (return, withdrawal or refund only), the quantity and reason for each line, and any amount without an item (shipping, goodwill or a fee of the order, without VAT).
 
 - A case needs an order: a quote cannot have one and shows no button. Orders in any status can.
-- A line shows how many units can still be taken. Units that another open case already holds are not offered again.
+- A line shows how many units can still be taken. Units that another open case already holds are not offered again, and an order refunded in full (also by amount only) has none left.
+- A unit and its money are claimed once. While a case holds units or money (also before it is approved), a refund made on the order page cannot take them: the refusal names the case. All cases of an order together cannot claim more money than the order has left. A case of the kind "not known" holds nothing until it is decided.
+- Of a kit of which only part has been sent, only the parts that left can come back: choose the single parts. It cannot be cancelled or come back as a whole kit. The kits of the line that left complete can still come back whole, as long as no claim on a single part has used one of their parts.
 - A withdrawal is recorded as the customer made it, even above the quantity ordered. The case never claims more than the line has.
 - A line whose stock records cannot be read is shown with an explanation and cannot be chosen.
 
@@ -49,7 +51,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 The case page shows the next step, the items, the units still to be stopped, the amounts, the total with VAT, the refund, the text the customer reads and a timeline.
 
-- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. One case cannot split a line between the two: approve the one here and open a second case for the rest.
+- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. When some units of a line are still to be held back and the rest come back, choose **Some of each** and say how many are not to be sent; the case then has one line of each.
 - **Reject**: write why. The reason is for staff only and is added to the staff notes.
 - **Customer withdrew the request**: closes the case. Not offered once goods have been booked or a refund has been made. It is also refused when another case's refund has refunded the whole order and counted units of this case as not to be sent.
 - **Change amounts without an item**: before approval this needs permission to process sales orders; after approval it needs permission to refund.
@@ -57,7 +59,7 @@ The case page shows the next step, the items, the units still to be stopped, the
 
 **Copy instructions** puts the return instructions on the clipboard in English, German, French or Spanish, when the case is waiting for goods.
 
-If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why.
+If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to be withdrawn or end first.
 
 ## Stopping units before they ship
 
@@ -94,7 +96,7 @@ Then enter the day it was paid (not in the future and not before the request) an
 For a shop order, also say how it was paid:
 
 - **Refunded in WooCommerce**: IMS keeps expecting that WooCommerce refund and, when it arrives with the same amount, attaches it to this refund. Nothing is booked a second time.
-- **By bank transfer, not in WooCommerce**: the "Refund in WooCommerce" task is closed. A WooCommerce refund that arrives later is a separate refund.
+- **By bank transfer, not in WooCommerce**: the "Refund in WooCommerce" task is closed. A WooCommerce refund that arrives later for the same amount may be that payment or a second one, so IMS asks; one for another amount is a separate refund.
 
 The amount shown as paid, to staff and to the customer, is the amount with VAT that was entered or that WooCommerce sent.
 
@@ -109,7 +111,10 @@ Otherwise nothing is booked, the case shows the question, and the refund is also
 | **This paid it** (the amounts agree) | The WooCommerce refund is attached to the request and the payment is recorded. |
 | **45.00 is right** (the amounts differ) | The request is corrected to what was paid, then recorded as paid. |
 | **The rest follows** (less was paid) | The same, and a second request is made for the difference, waiting for its own payment. |
+| **Only 18.00 was paid** (the request is recorded as paid with more) | The record was wrong. The WooCommerce refund is attached and nothing is booked; correct the credit note and the payment in the accounting system by the difference shown. |
 | **This is a separate refund** | The WooCommerce refund is recorded on its own. The case's request keeps waiting. If it takes units or money the case claims, the case asks about that. |
+
+If a request is recorded as paid with more than WooCommerce paid, do not record a separate refund unless the money really was paid a second time: the page asks you to tick that first. A WooCommerce refund of 0.00 never asks a question on a case; while a refund asked for is still to be made in WooCommerce it can be held under **Sync > Exceptions**, like any other WooCommerce refund. A row that IMS is still reading, or whose amount it cannot read, is shown without answers: retry it under **Sync > Exceptions**.
 
 With more than one waiting request, pick the request first. More than was requested is accepted up to what the lines of the request can still refund; beyond that IMS refuses and the question stays. Store credit is not money paid back and pays no request.
 

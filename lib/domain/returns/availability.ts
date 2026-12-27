@@ -9,6 +9,7 @@ import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { neverShippingLineIds } from '@/lib/domain/returns/stage'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 
@@ -20,6 +21,8 @@ export type LineUnits = {
   ordered: Decimal
   /** Whole line units that have left, in part or in full. Always 0 for a line that never ships. */
   shipped: Decimal
+  /** Of `shipped`, units that left with every part: only those can come back whole. Absent: all of them. */
+  shippedWhole?: Decimal
   /** What has left of each thing the line is made of, in units of that thing. */
   despatched: ReadonlyMap<string, Decimal>
   /** A shipment of this line carries goods the line is not made of: nothing of it can be counted, and only it is blocked. */
@@ -51,6 +54,11 @@ const ZERO = toDecimal(0)
 const atLeastZero = (value: Decimal): Decimal => (value.gt(0) ? value : ZERO)
 const smaller = (a: Decimal, b: Decimal): Decimal => (a.lt(b) ? a : b)
 
+/** Said with a refusal when a kit of the line was sent only in part. */
+export function partSentHint(line: LineUnits): string {
+  return line.shippedWhole && line.shippedWhole.lt(line.shipped) ? ' A kit of which only part has been sent cannot come back whole: claim the single parts that left.' : ''
+}
+
 export function isKitLine(line: LineUnits): boolean {
   return line.requirements.length > 1 || line.requirements.some((requirement) => !requirement.factor.eq(1))
 }
@@ -79,12 +87,24 @@ export function computeAvailability(line: LineUnits, claims: readonly UnitClaim[
   }
   const free = split(brokenKits)
   const shippedBeforeParts = split(ZERO).shipped
+  // Whole units on their way back or paid back: what they take of each part is no longer there for another claim.
+  const takenWhole = atLeastZero(line.shipped.sub(shippedBeforeParts))
+  // A kit only part of which was sent cannot be waited for whole. The whole ones left are those every part of which left and
+  // is claimed by nobody: a part claimed on its own comes out of the half sent kit where that one has it.
+  let shipped = free.shipped
+  if (line.shippedWhole && line.despatched.size > 0) {
+    for (const requirement of line.requirements) {
+      if (!requirement.factor.gt(0)) continue
+      const loose = (line.despatched.get(requirement.productId) ?? ZERO).sub(takenWhole.mul(requirement.factor)).sub(partClaimed(requirement.productId))
+      shipped = smaller(shipped, atLeastZero(loose.div(requirement.factor).floor()))
+    }
+  }
   return {
-    ...free,
+    unshipped: free.unshipped,
+    shipped,
     component: (productId) => {
       const factor = line.requirements.find((requirement) => requirement.productId === productId)?.factor ?? ZERO
       // A part comes back only as far as that part was despatched, less what whole units on their way back already take.
-      const takenWhole = atLeastZero(line.shipped.sub(shippedBeforeParts))
       const despatched = atLeastZero((line.despatched.get(productId) ?? ZERO).sub(takenWhole.mul(factor)))
       return atLeastZero(smaller(shippedBeforeParts.mul(factor), despatched).sub(partClaimed(productId)))
     },
@@ -179,6 +199,11 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
       }
       shipped = smaller(shipped, ordered)
     }
+    let shippedWhole = shipped
+    for (const requirement of requirements) {
+      if (!requirement.factor.gt(0) || !despatched.size) continue
+      shippedWhole = smaller(shippedWhole, (despatched.get(requirement.productId) ?? ZERO).div(requirement.factor).floor())
+    }
     return [line.id, {
       salesOrderLineId: line.id,
       productId: line.productId,
@@ -186,6 +211,7 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
       description: line.description,
       ordered,
       shipped,
+      shippedWhole,
       despatched,
       unreadable,
       neverShips: neverShips.has(line.id),
@@ -232,6 +258,16 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
     })
 }
 
+/** An order that sold for money and has none of it left to give back. A free order (a warranty replacement) is not one. */
+export async function isRefundedInFull(client: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  const order = await client.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { totalBase: true, taxBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
+  })
+  const limits = refundLimits(order, order.refunds)
+  return limits.netOrderTotal > 0 && limits.stillRefundable < 0.005
+}
+
 export type ReturnableLine = {
   salesOrderLineId: string
   sku: string | null
@@ -249,8 +285,10 @@ export type ReturnableLine = {
 export async function readReturnableLines(client: Prisma.TransactionClient, orderId: string): Promise<ReturnableLine[]> {
   const units = await readOrderLineUnits(client, orderId)
   const claims = await readCaseClaims(client, orderId)
+  // Money refunded in full, by amount or by units: there is nothing left to claim.
+  const spent = await isRefundedInFull(client, orderId)
   return [...units.values()].map((line) => {
-    const free = computeAvailability(line, claims)
+    const free = spent ? { unshipped: ZERO, shipped: ZERO } : computeAvailability(line, claims)
     return {
       salesOrderLineId: line.salesOrderLineId,
       sku: line.sku,

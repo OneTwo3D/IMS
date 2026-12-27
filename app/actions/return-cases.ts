@@ -20,7 +20,7 @@ import { markCaseRefundPaid } from '@/lib/domain/returns/case-refund-payment'
 import { answerCaseShopPayment } from '@/lib/domain/returns/case-shop-payment'
 import { withdrawCaseRefund } from '@/lib/domain/returns/case-refund-withdraw'
 import { confirmStopped } from '@/lib/domain/returns/return-stop'
-import { currencyMinorUnits } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import { readReturnCaseDetail } from '@/lib/domain/returns/detail'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { bookReturnGoodsIn, markNotArrived, recordProofOfSending, resolveReturnCaseQuestion, reverseReturnReceipt } from '@/lib/domain/returns/goods-in'
@@ -159,7 +159,7 @@ const openSchema = z.object({
   staffNote: z.string().max(4000).optional(),
 })
 const approveSchema = z.object({
-  lines: z.array(z.object({ caseLineId: z.string().min(1), approvedQty: figure, route: z.enum(['CANCEL', 'RETURN']).nullable().optional() })).max(500),
+  lines: z.array(z.object({ caseLineId: z.string().min(1), approvedQty: figure, route: z.enum(['CANCEL', 'RETURN']).nullable().optional(), cancelQty: figure.optional() })).max(500),
 })
 
 const BAD_INPUT: ReturnCaseActionResult = { success: false, error: 'Some of what was entered cannot be read. Check the figures and try again.' }
@@ -405,20 +405,29 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
       payBeforeGoods: parsed.data.payBeforeGoods && { reason: parsed.data.payBeforeGoods.reason.trim() || 'not written yet' },
     })
     const digits = currencyMinorUnits(proposal.currency)
+    // Shown to whole minor units, rounded cumulatively, so that the rows shown add up to the total shown.
+    let sum = toDecimal(0)
+    const shown = proposal.rows.map((row) => {
+      const before = sum.toDecimalPlaces(digits)
+      sum = sum.plus(row.amountForeign)
+      return sum.toDecimalPlaces(digits).minus(before)
+    })
+    const total = toDecimal(proposal.totalForeign).toDecimalPlaces(digits)
+    const discount = shown.reduce((all, amount) => all.plus(amount), toDecimal(0)).minus(total)
     return {
       success: true,
       proposal: {
         version: proposalVersion(proposal),
         currency: proposal.currency,
-        rows: proposal.rows.map((row) => ({
+        rows: proposal.rows.map((row, index) => ({
           key: row.key, leaveKey: row.amountId ? `amount:${row.amountId}` : row.key, kind: row.kind, // The page names the kind itself.
           description: row.kind === 'goodwill' ? row.description.replace(/^Goodwill: /, '') : row.description, units: row.qty, paidForUnits: row.paidForQty,
-          amount: row.amountForeign.toFixed(digits), max: row.maxForeign.toFixed(digits),
+          amount: shown[index]!.toFixed(digits), max: toDecimal(row.maxForeign).toFixed(digits),
         })),
-        discount: proposal.discountForeign > 0 ? proposal.discountForeign.toFixed(digits) : null,
-        total: proposal.totalForeign.toFixed(digits),
+        discount: discount.gt(0) ? discount.toFixed(digits) : null,
+        total: total.toFixed(digits),
         totalWithVat: proposal.grossForeign,
-        vatOnTop: proposal.grossForeign !== null && Number(proposal.grossForeign) > proposal.totalForeign + 0.0001,
+        vatOnTop: proposal.grossForeign !== null && total.lt(proposal.grossForeign),
         warning: proposal.warning ?? null,
       },
     }
@@ -513,7 +522,7 @@ export async function withdrawCaseRefundAction(caseId: string, input: { refundId
 const shopPaymentSchema = z.object({
   parkId: z.string().min(1).max(100),
   refundId: z.string().max(100),
-  answer: z.enum(['PAID_THIS', 'REST_FOLLOWS', 'SEPARATE']),
+  answer: z.enum(['PAID_THIS', 'REST_FOLLOWS', 'ONLY_THIS', 'SEPARATE']),
 })
 
 export async function answerCaseShopPaymentAction(caseId: string, input: z.input<typeof shopPaymentSchema>): Promise<ReturnCaseActionResult> {

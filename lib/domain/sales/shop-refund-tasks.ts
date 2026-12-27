@@ -37,6 +37,7 @@ export function refundGrossForeign(
   lines: ReadonlyArray<{ totalForeign: Money; accountingTaxType?: string | null; reverseCharge?: boolean | null }>,
   rates: TaxTypeRateIndex,
   currency: string,
+  places: number = currencyMinorUnits(currency),
 ): Decimal | null {
   let gross = toDecimal(0)
   for (const line of lines) {
@@ -51,7 +52,7 @@ export function refundGrossForeign(
     if (!priced.ok) return null
     gross = gross.plus(net.times(toDecimal(1).plus(priced.rate)))
   }
-  return gross.toDecimalPlaces(currencyMinorUnits(currency))
+  return gross.toDecimalPlaces(places)
 }
 
 /**
@@ -62,17 +63,69 @@ export function refundGrossFromStoredRates(
   lines: ReadonlyArray<{ totalForeign: Money; postedTaxRate?: Money | null; reverseCharge?: boolean | null }>,
   currency: string,
 ): Decimal | null {
+  return storedGrossExact(lines)?.toDecimalPlaces(currencyMinorUnits(currency)) ?? null
+}
+
+function storedGrossExact(lines: ReadonlyArray<{ totalForeign: Money; postedTaxRate?: Money | null; reverseCharge?: boolean | null }>): Decimal | null {
   let gross = toDecimal(0)
   for (const line of lines) {
     const net = toDecimal(line.totalForeign)
-    if (line.reverseCharge === true) {
+    // A line without money adds nothing, whatever its rate: it needs none.
+    if (line.reverseCharge === true || net.isZero()) {
       gross = gross.plus(net)
       continue
     }
     if (line.postedTaxRate == null) return null
     gross = gross.plus(net.times(toDecimal(1).plus(toDecimal(line.postedTaxRate))))
   }
-  return gross.toDecimalPlaces(currencyMinorUnits(currency))
+  return gross
+}
+
+const CASE_GROSS_SELECT = {
+  id: true, orderId: true, returnCaseId: true, createdAt: true, deletedAt: true, order: { select: { currency: true, taxForeign: true } },
+  lines: { select: { totalForeign: true, reverseCharge: true, postedTaxRate: true } },
+} satisfies Prisma.SalesOrderRefundSelect
+
+type CaseGrossRow = Prisma.SalesOrderRefundGetPayload<{ select: typeof CASE_GROSS_SELECT }>
+
+/** An order without VAT charged none, whatever rate a line names: its figure is the net. */
+const caseExact = (refund: CaseGrossRow): Decimal | null => (refund.lines.length === 0 ? null
+  : toDecimal(refund.order.taxForeign).isZero() ? refund.lines.reduce((sum, line) => sum.plus(toDecimal(line.totalForeign)), toDecimal(0))
+    : storedGrossExact(refund.lines))
+
+/** What the case refunds standing on an order come to with VAT, unrounded. For what the next one will ask. */
+export async function readCaseRefundsGrossExact(client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, orderId: string): Promise<Decimal> {
+  const refunds = await client.salesOrderRefund.findMany({ where: { orderId, returnCaseId: { not: null }, deletedAt: null }, select: CASE_GROSS_SELECT })
+  return refunds.reduce((sum, refund) => sum.plus(caseExact(refund) ?? 0), toDecimal(0))
+}
+
+/**
+ * What return case refunds come to with VAT, from the rates stored on their lines. Rounded CUMULATIVELY over the case
+ * refunds of the order, oldest first, so that two half pennies do not ask for more than the order was: a refund's figure is
+ * the rounded total up to it less the rounded total before it. Only refunds still standing when it was made count before it,
+ * so a figure never changes afterwards.
+ */
+export async function readCaseRefundGross(client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, refundIds: readonly string[]): Promise<Map<string, Decimal>> {
+  const figures = new Map<string, Decimal>()
+  if (refundIds.length === 0) return figures
+  const wanted = await client.salesOrderRefund.findMany({ where: { id: { in: [...refundIds] } }, select: CASE_GROSS_SELECT })
+  if (wanted.length === 0) return figures
+  const all = await client.salesOrderRefund.findMany({
+    where: { orderId: { in: [...new Set(wanted.map((refund) => refund.orderId))] }, returnCaseId: { not: null } },
+    select: CASE_GROSS_SELECT, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  for (const refund of wanted) {
+    const own = caseExact(refund)
+    if (own === null) continue
+    const places = currencyMinorUnits(refund.order.currency)
+    const before = (refund.returnCaseId ? all : [])
+      .filter((other) => other.orderId === refund.orderId && other.id !== refund.id
+        && (other.createdAt < refund.createdAt || (other.createdAt.getTime() === refund.createdAt.getTime() && other.id < refund.id))
+        && (other.deletedAt === null || other.deletedAt > refund.createdAt))
+      .reduce((sum, other) => sum.plus(caseExact(other) ?? 0), toDecimal(0))
+    figures.set(refund.id, before.plus(own).toDecimalPlaces(places).minus(before.toDecimalPlaces(places)))
+  }
+  return figures
 }
 
 export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: string | null; currency: string; grossForeign: string | null; netForeign: string; reasonKind: 'GOODS_RETURNED' | 'AMOUNT_ONLY' }): string {
@@ -98,7 +151,7 @@ export async function readRefundGrossForeign(
     where: { id: refundId },
     select: { returnCaseId: true, order: { select: { currency: true } }, lines: { select: { totalForeign: true, accountingTaxType: true, reverseCharge: true, postedTaxRate: true } } },
   })
-  if (refund.returnCaseId) return refund.lines.length === 0 ? null : refundGrossFromStoredRates(refund.lines, refund.order.currency)
+  if (refund.returnCaseId) return (await readCaseRefundGross(tx, [refundId])).get(refundId) ?? null
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), postedCodes)
   return refundGrossForeign(refund.lines, rates, refund.order.currency)
 }

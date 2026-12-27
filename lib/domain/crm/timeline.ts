@@ -25,6 +25,7 @@ export type TimelineKind =
   | 'INVOICE'
   | 'PAYMENT'
   | 'CREDIT_NOTE'
+  | 'REFUND_REQUESTED'
   | 'REFUND_PAYMENT'
   | 'RETURN_EXPECTED'
   | 'WAREHOUSE_RETURN'
@@ -176,7 +177,7 @@ export async function loadTimeline(db: Reader, customerIds: string[], options: {
     }),
     db.salesOrderRefund.findMany({
       where: { order: inOrder, ...(upTo ? { createdAt: { lte: upTo } } : {}) },
-      select: { id: true, creditNoteNumber: true, totalForeign: true, createdAt: true, order: { select: { ...orderSelect, currency: true } } },
+      select: { id: true, creditNoteNumber: true, paymentState: true, totalForeign: true, createdAt: true, order: { select: { ...orderSelect, currency: true } } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take,
     }),
     db.returnExpectation.findMany({
@@ -196,7 +197,8 @@ export async function loadTimeline(db: Reader, customerIds: string[], options: {
   for (const o of cancelled) events.push({ key: `ORDER_CANCELLED:${o.id}`, kind: 'ORDER_CANCELLED', at: o.cancelledAt!.toISOString(), orderId: o.id, orderNumber: orderLabel(o), customerId: o.customerId, reference: null, amount: null, currency: null, status: o.status })
   for (const o of invoiced) events.push({ key: `INVOICE:${o.id}`, kind: 'INVOICE', at: invoiceEventInstant(o.invoicedAt!, o.createdAt).toISOString(), orderId: o.id, orderNumber: orderLabel(o), customerId: o.customerId, reference: o.invoiceNumber, amount: o.totalForeign.toString(), currency: o.currency, status: null })
   for (const p of payments) events.push({ key: `${p.refundId ? 'REFUND_PAYMENT' : 'PAYMENT'}:${p.id}`, kind: p.refundId ? 'REFUND_PAYMENT' : 'PAYMENT', at: p.paidAt.toISOString(), orderId: p.order.id, orderNumber: orderLabel(p.order), customerId: p.order.customerId, reference: p.method, amount: p.amount.toString(), currency: p.currency, status: null })
-  for (const r of refunds) events.push({ key: `CREDIT_NOTE:${r.id}`, kind: 'CREDIT_NOTE', at: r.createdAt.toISOString(), orderId: r.order.id, orderNumber: orderLabel(r.order), customerId: r.order.customerId, reference: r.creditNoteNumber, amount: r.totalForeign.toString(), currency: r.order.currency, status: null })
+  // A refund still to be paid has no credit note yet.
+  for (const r of refunds) events.push({ key: `CREDIT_NOTE:${r.id}`, kind: r.paymentState === 'WAITING' ? 'REFUND_REQUESTED' : 'CREDIT_NOTE', at: r.createdAt.toISOString(), orderId: r.order.id, orderNumber: orderLabel(r.order), customerId: r.order.customerId, reference: r.creditNoteNumber, amount: r.totalForeign.toString(), currency: r.order.currency, status: null })
   for (const r of expectations) events.push({ key: `RETURN_EXPECTED:${r.id}`, kind: 'RETURN_EXPECTED', at: r.createdAt.toISOString(), orderId: r.order.id, orderNumber: orderLabel(r.order), customerId: r.order.customerId, reference: r.reference, amount: null, currency: null, status: r.status })
   for (const r of returns) events.push({ key: `WAREHOUSE_RETURN:${r.id}`, kind: 'WAREHOUSE_RETURN', at: r.createdAt.toISOString(), orderId: r.order!.id, orderNumber: orderLabel(r.order!), customerId: r.order!.customerId, reference: r.reference, amount: null, currency: null, status: r.status })
   for (const m of emailRows) {

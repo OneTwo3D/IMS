@@ -274,8 +274,8 @@ test('the RMA section', { skip: !RUN }, async (t) => {
       assert.match(lines[0]!.note!, /Asked for: do not send/)
       const payload = approvalPayload(lines)
       assert.ok(payload.ok)
-      // What the page sent before: no route, which falls back to the request and is refused.
-      const unsent = await actions.approveReturnCaseAction(opened.id, { lines: payload.lines.map((line) => ({ ...line, route: null })) })
+      // No route sent at all falls back to the request and is refused. (`route: null` sets the request aside.)
+      const unsent = await actions.approveReturnCaseAction(opened.id, { lines: payload.lines.map(({ caseLineId, approvedQty }) => ({ caseLineId, approvedQty })) })
       assert.ok(!unsent.success, JSON.stringify(unsent))
       const approved = await actions.approveReturnCaseAction(opened.id, { lines: payload.lines })
       assert.ok(approved.success, JSON.stringify(approved))

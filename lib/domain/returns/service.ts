@@ -11,10 +11,11 @@ import { Prisma, type ReturnCaseAmountKind, type ReturnCaseKind, type ReturnCase
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { coverRows } from '@/lib/domain/returns/case-cover'
-import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
+import { computeAvailability, isKitLine, isRefundedInFull, partSentHint, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
+import { assertCasesWithinOrderMoney } from '@/lib/domain/returns/outside-refunds'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -204,7 +205,7 @@ function assertReadable(orderLine: LineUnits): void {
 function checkAvailable(orderLine: LineUnits, free: LineAvailability, line: NormalisedLine): void {
   assertReadable(orderLine)
   const refuse = (limit: Decimal, what: string) => {
-    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of ${lineName(orderLine)}`)
+    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of ${lineName(orderLine)}${line.componentProductId || line.requestedRoute === 'CANCEL' ? '' : partSentHint(orderLine)}`)
   }
   if (line.componentProductId) refuse(free.component(line.componentProductId), 'of that part can be returned')
   else if (line.requestedRoute === 'CANCEL') refuse(free.unshipped, 'units not yet shipped can be cancelled')
@@ -298,6 +299,11 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
     const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM return_reasons WHERE id IN (${Prisma.join(reasonIds)}) FOR KEY SHARE`
     if (locked.length !== reasonIds.length) invalid('unknown return reason')
   }
+  // A customer's own request is recorded whatever is left (approval decides), as are goods and shop messages that happened.
+  const asked = input.kind !== 'WITHDRAWAL' && (source === 'SUPPORT' || source === 'WEBSHOP' || source === 'SHOP_CANCEL')
+  if (asked && await isRefundedInFull(tx, order.id)) {
+    throw new ReturnCaseError('not_available', 'This order has already been refunded in full: nothing is left to claim on it.')
+  }
   if (request.lines.length > 0) {
     claimLines(await readOrderLineUnits(tx, order.id), await readCaseClaims(tx, order.id), request.lines, source, input.kind)
   }
@@ -339,6 +345,7 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
     },
     select: { id: true },
   })
+  if (asked) await assertCasesWithinOrderMoney(tx, order.id, created.id)
   await restageReturnCase(tx, created.id, {
     code: 'opened',
     now,
@@ -404,14 +411,15 @@ async function replaceAmounts(tx: Tx, found: LockedCase, amounts: NormalisedAmou
 
 export type ApproveReturnCaseInput = {
   /** Lines not named are approved as requested. */
-  lines?: ReadonlyArray<{ caseLineId: string; approvedQty?: DecimalInput; route?: ReturnCaseRoute | null; payBeforeGoods?: boolean; agreedNet?: DecimalInput | null }>
+  lines?: ReadonlyArray<{ caseLineId: string; approvedQty?: DecimalInput; route?: ReturnCaseRoute | null; cancelQty?: DecimalInput | null; payBeforeGoods?: boolean; agreedNet?: DecimalInput | null }>
   /** Given: replaces the amounts without an item. */
   amounts?: readonly ReturnCaseAmountInput[]
   actorId: string | null
 }
 
 /**
- * Approve a case. The route of an item is the one staff give, else the one the request gave, and is limited by what is free
+ * Approve a case. The route of an item is the one staff give (`route: null` sets aside what the request asked), else the one
+ * the request gave, `cancelQty` splits a line into that many "do not send" and the rest "comes back", and each is limited by what is free
  * on it NOW. Without either it is derived where there is no choice: only one route is possible, or every free unit is taken
  * (those not shipped are cancelled, the rest returned). Otherwise approval asks (`route_needed`) rather than guess. Lines
  * that never ship have only CANCEL.
@@ -431,6 +439,9 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   const decisions: Array<{ salesOrderLineId: string; componentProductId: string | null; route: string | null; qty: string }> = []
   let approvedUnits = toDecimal(0)
   let anyReturn = false
+  // For the money check below: whether this approval states money of its own, or takes units that are not already here.
+  let statedMoney = false
+  let unbookedUnits = false
   // Goods already booked in (a case where they came before the decision) can only be approved as coming back.
   const booked = new Set((await tx.returnCaseReceipt.findMany({ where: { reversedAt: null, caseLine: { caseId: found.id } }, select: { caseLineId: true } })).map((receipt) => receipt.caseLineId))
 
@@ -457,23 +468,36 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
       decisions.push({ salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, route: null, qty: '0' })
       continue
     }
+    if (agreed?.gt(0)) statedMoney = true
+    if (!booked.has(line.id)) unbookedUnits = true
     const orderLine = units.get(line.salesOrderLineId)
     if (!orderLine) invalid(`order line ${line.salesOrderLineId} is no longer on this order`)
     assertReadable(orderLine!)
-    const free = computeAvailability(orderLine!, claims)
-    const wanted = booked.has(line.id) && !line.componentProductId ? 'RETURN' : parseRoute(change?.route ?? line.requestedRoute, line.componentProductId)
+    // Goods already booked in are here, whatever the despatch records show.
+    const free = computeAvailability(booked.has(line.id) ? { ...orderLine!, shippedWhole: undefined } : orderLine!, claims)
+    const split = change?.cancelQty === undefined || change.cancelQty === null || line.componentProductId ? null : parseFigure(change.cancelQty, 'the quantity not to send', { zero: true, whole: true })
+    if (split?.gt(approved)) invalid(`more is not to be sent than is approved on case line ${line.id}`)
+    // Goods already booked in came back, whatever is typed here (refused above when "do not send" was chosen).
+    if (split?.gt(0) && booked.has(line.id)) throw new ReturnCaseError('goods_booked', `goods are already booked in on case line ${line.id}: approve them as a return`)
+    const chosen = change?.route === undefined ? line.requestedRoute : change.route
+    const wanted = booked.has(line.id) && !line.componentProductId ? 'RETURN' : split ? null : parseRoute(chosen, line.componentProductId)
     const limit = (available: Decimal) => {
       if (approved.lte(available)) return
       const name = lineName(orderLine!)
       // One case line is either not sent or sent back. When both are possible for some units, say how many of each.
       const message = wanted && !line.componentProductId && free.unshipped.gt(0) && free.shipped.gt(0)
-        ? `${name}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back". One case cannot split a line between the two: approve up to that number here and open a second case for the rest.`
+        ? `${name}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back". Say how many of each, or approve fewer.`
         : `${name} no longer has that many units available${wanted ? ` to ${wanted === 'CANCEL' ? 'not send' : 'come back'}` : ''}`
-      throw new ReturnCaseError('not_available', message)
+      throw new ReturnCaseError('not_available', `${message}${wanted === 'CANCEL' ? '' : partSentHint(orderLine!)}`)
     }
     let cancel = toDecimal(0)
     if (line.componentProductId) limit(free.component(line.componentProductId))
-    else if (wanted === 'CANCEL') {
+    else if (split) {
+      if (split.gt(free.unshipped) || approved.sub(split).gt(free.shipped)) {
+        throw new ReturnCaseError('not_available', `${lineName(orderLine!)}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back".`)
+      }
+      cancel = split
+    } else if (wanted === 'CANCEL') {
       limit(free.unshipped)
       cancel = approved
     } else if (wanted === 'RETURN') limit(free.shipped)
@@ -522,6 +546,9 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   if (approvedUnits.isZero() && (amounts ?? found.amounts).length === 0) throw new ReturnCaseError('nothing_approved', 'nothing is approved: reject the case instead')
 
   await tx.returnCase.update({ where: { id: found.id }, data: { decidedAt: now, decidedById: input.actorId, rmaIssuedAt: anyReturn ? now : null } })
+  // Goods already booked in are approved by their units whatever is left, as they are here. Money stated beside them or on
+  // them, and units not booked in, are held to what the order has left.
+  if (booked.size === 0 || unbookedUnits || statedMoney || (amounts ?? found.amounts).length > 0) await assertCasesWithinOrderMoney(tx, found.orderId, found.id)
   // Units of an order that was never sent to a warehouse need nobody's confirmation.
   await autoConfirmStoppedInTx(tx, found.orderId, found.id)
   return restageReturnCase(tx, found.id, {
@@ -601,6 +628,7 @@ export async function setReturnCaseAmounts(
     const hasItems = found.lines.some((line) => !toDecimal(found.decidedAt ? line.approvedQty ?? 0 : line.requestedQty).isZero())
     if (amounts.length === 0 && !hasItems) invalid('a case needs at least one item or amount')
     await replaceAmounts(tx, found, amounts)
+    if (amounts.length > 0) await assertCasesWithinOrderMoney(tx, found.orderId, caseId)
     return restageReturnCase(tx, caseId, { code: 'amounts_changed', now, actorId: input.actorId, data: { amounts: amounts.map(amountData) } })
   }, TX_OPTIONS)
 }

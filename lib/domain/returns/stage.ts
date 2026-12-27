@@ -56,10 +56,14 @@ const atLeastZero = (value: Decimal): Decimal => (value.gt(0) ? value : ZERO)
 const within = (line: StageLineFacts, value: Decimal): Decimal => (line.unitsLeft && line.unitsLeft.lt(value) ? line.unitsLeft : value)
 
 /** CANCEL units that may still ship: approved, not confirmed stopped, and not refunded (a refund of them proves they did not ship). */
-export function unstoppedQty(line: StageLineFacts): Decimal {
+export function unstoppedQty(line: Pick<StageLineFacts, 'route' | 'approvedQty' | 'stoppedQty' | 'refundedQty' | 'unitsLeft'>): Decimal {
   if (line.route !== 'CANCEL') return ZERO
   const settled = line.stoppedQty.gt(line.refundedQty) ? line.stoppedQty : line.refundedQty
-  return within(line, atLeastZero(line.approvedQty.sub(settled)))
+  const rest = atLeastZero(line.approvedQty.sub(settled))
+  if (!line.unitsLeft) return rest
+  // Units confirmed stopped and not refunded are still on the order: they take their part of what is left of the line.
+  const room = atLeastZero(line.unitsLeft.sub(atLeastZero(line.stoppedQty.sub(line.refundedQty))))
+  return room.lt(rest) ? room : rest
 }
 
 /** RETURN units neither arrived (booked in or scrapped) nor written off as never arrived. */
@@ -117,7 +121,7 @@ export const RETURN_CASE_FACTS_SELECT = {
   replacementOrderId: true,
   openQuestion: true,
   closedAt: true,
-  order: { select: { taxForeign: true, status: true, ...ORDER_ROOM_SELECT } },
+  order: { select: { taxForeign: true, status: true, noRefundClosedAt: true, ...ORDER_ROOM_SELECT } },
   lines: {
     select: {
       id: true, salesOrderLineId: true, componentProductId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
@@ -156,6 +160,8 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>, options: { ignoreRoom?: boolean } = {}): StageFacts {
   const cancelledOrder = row.order.status === 'CANCELLED'
+  // Closed without a refund (unpaid, its invoice gone): what had not shipped never will, and nothing is owed for it.
+  const closedUnpaid = row.order.noRefundClosedAt !== null
   const room = options.ignoreRoom ? null : orderRoom(row.order)
   const cover = coverOf(row.order.refunds)
   return {
@@ -170,7 +176,7 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
       return {
         route: line.route,
         approvedQty,
-        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : toDecimal(line.stoppedQty),
+        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) || (closedUnpaid && line.route === 'CANCEL') ? approvedQty : toDecimal(line.stoppedQty),
         refundedQty: cover.filter((part) => part.caseLineId === line.id).reduce(
           (sum, part) => sum.add(toDecimal(part.qty)),
           line.refundLines.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
@@ -182,8 +188,8 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
         notArrivedQty: toDecimal(line.notArrivedQty),
         payBeforeGoods: line.payBeforeGoods,
         // Units not to be sent come off the order only by a refund of them, also one of 0.
-        nothingToPay: toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero()
-          && !(line.route === 'CANCEL' && !cancelledOrder && !neverShips.has(line.salesOrderLineId)),
+        nothingToPay: (closedUnpaid && line.route === 'CANCEL') || (toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero()
+          && !(line.route === 'CANCEL' && !cancelledOrder && !neverShips.has(line.salesOrderLineId))),
       }
     }),
     amountsOutstanding: row.amounts.some((amount) => !row.refunds.some((refund) => refund.id === amount.refundId)

@@ -28,6 +28,8 @@ const SETTINGS: Record<string, string> = {
 export type CaseRefundWorld = World & {
   open: (kind: 'CANCEL' | 'RETURN', qty: number, extra?: { amounts?: Array<{ kind: 'SHIPPING' | 'FEE' | 'GOODWILL'; agreedNet: number; salesOrderLineId?: string | null }> }) => Promise<string>
   request: (caseId: string, how?: Record<string, unknown>) => Promise<{ refundId: string; replayed: boolean; warning?: string }>
+  /** Sets the goodwill of a case directly, past the cap on what all cases may claim. */
+  stated: (caseId: string, net: number) => Promise<void>
   refunds: () => Promise<Array<{ id: string; paymentState: string | null; settledAt: Date | null; totalForeign: unknown; lines: Array<{ qty: unknown; paidForQty: unknown; totalForeign: unknown; lineKind: string | null; returnCaseLineId: string | null }> }>>
   /** Journal lines of refunds and their reversals, by account. */
   refundNet: (code: string) => Promise<number>
@@ -82,6 +84,11 @@ export async function withCaseRefunds(options: WorldOptions & OrderMoney, body: 
         const rows = await db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true } })
         await service.approveReturnCase(opened.id, { actorId: null, lines: rows.map((row) => ({ caseLineId: row.id, route: kind })) }, new Date(), db)
         return opened.id
+      },
+      // Cases can no longer claim more money between them than the order has. Orders where they already do are set up here.
+      stated: async (caseId: string, net: number) => {
+        const changed = await db.returnCaseAmount.updateMany({ where: { caseId, kind: 'GOODWILL' }, data: { agreedNet: net } })
+        if (changed.count === 0) await db.returnCaseAmount.create({ data: { caseId, kind: 'GOODWILL', agreedNet: net } })
       },
       request: (caseId: string, how: Record<string, unknown> = {}) => refund.requestCaseRefund({ caseId, idempotencyKey: randomUUID(), actorId: null, ...how }),
       refunds: () => db.salesOrderRefund.findMany({

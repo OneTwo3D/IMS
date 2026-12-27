@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 
 type Payment = ReturnCaseDetail['shopPayments'][number]
-type Answer = 'PAID_THIS' | 'REST_FOLLOWS' | 'SEPARATE'
+type Answer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE'
 
 type Props = {
   view: ReturnCaseDetail
@@ -42,9 +42,13 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
   const choice = payment.choices.find((each) => each.refundId === picked) ?? (several ? null : payment.choices[0] ?? null)
   const where = `shop:${payment.parkId}`
   const equal = choice?.asked === payment.paid
+  // Recorded as paid with more than the shop paid: a separate refund books money on top of that record, so it is confirmed first.
+  const recordedMore = payment.choices.find((each) => each.paidLessThanRecorded)
+  const [extra, setExtra] = useState(false)
   const answer = (value: Answer, done: string) => run(where, () => answerCaseShopPaymentAction(view.id, { parkId: payment.parkId, refundId: choice?.refundId ?? '', answer: value }), done, undefined,
     { lost: 'No answer came back, so IMS cannot tell whether this was saved. Press the button again: an answer is applied once.' })
-  const title = payment.storeCredit
+  const paidText = payment.paid === null ? 'an amount IMS could not read' : money(payment.paid)
+  const title = payment.paid === null ? 'A WooCommerce refund without a readable amount' : payment.storeCredit
     ? `WooCommerce gave ${money(payment.paid)} as store credit`
     : choice?.asked ? `Paid ${money(payment.paid)}, requested ${money(choice.asked)}` : `Paid ${money(payment.paid)} in WooCommerce`
 
@@ -52,7 +56,9 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
     <section aria-label="Shop refund to answer" className="space-y-3 rounded-lg border border-amber-500 p-3">
       <h3 className="font-medium">{title}</h3>
       <p className="text-sm">
-        {payment.storeCredit
+        {payment.retrying ? `IMS has not finished reading WooCommerce refund ${payment.wcRefundId}. If this stays, retry it under Sync > Exceptions.`
+          : payment.paid === null ? `IMS could not read the amount of WooCommerce refund ${payment.wcRefundId}. Retry it under Sync > Exceptions.`
+          : payment.storeCredit
           ? 'Store credit is not money paid back, so it does not pay a refund of this case. Nothing has been booked.'
           : `IMS cannot tell by itself what WooCommerce refund ${payment.wcRefundId} is for, so nothing has been booked. Say what it is.`}
       </p>
@@ -71,11 +77,22 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
         </fieldset>
       )}
       {choice && !choice.waiting && !equal && <p className="text-sm">That request is already recorded as paid. If more money was paid back, it is a separate refund.</p>}
-      {mayAnswer ? (
+      {recordedMore?.asked && (
+        <div className="space-y-2 text-sm">
+          <p className="font-medium">A request is recorded as paid with {money(recordedMore.asked)}. If the shop paid only {paidText} in all, do not record it as a separate refund: that would give the customer credit twice. Answer &quot;Only {paidText} was paid&quot;, then check the credit note in the accounting system before changing it.</p>
+          {mayAnswer && (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" className="h-4 w-4 accent-primary" checked={extra} onChange={(event) => { clearProblem(where); setExtra(event.target.checked) }} />
+              {paidText} was paid in addition to what is already recorded
+            </label>
+          )}
+        </div>
+      )}
+      {payment.retrying || payment.paid === null ? null : mayAnswer ? (
         <div className="flex flex-wrap gap-2">
           {choice?.canPay && (
             <Button type="button" size="sm" disabled={pending} onClick={() => answer('PAID_THIS', 'Recorded as paid.')}>
-              {equal ? 'This paid it' : `${money(payment.paid)} is right`}
+              {equal ? 'This paid it' : `${paidText} is right`}
             </Button>
           )}
           {choice?.restFollows && (
@@ -83,7 +100,10 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
               The rest follows ({money(choice.restFollows)})
             </Button>
           )}
-          <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => answer('SEPARATE', 'Recorded as a separate refund.')}>This is a separate refund</Button>
+          {choice?.paidLessThanRecorded && (
+            <Button type="button" size="sm" disabled={pending} onClick={() => answer('ONLY_THIS', 'Linked. Nothing was booked.')}>Only {paidText} was paid</Button>
+          )}
+          <Button type="button" size="sm" variant="outline" disabled={pending || (Boolean(recordedMore) && !extra)} onClick={() => answer('SEPARATE', 'Recorded as a separate refund.')}>This is a separate refund</Button>
         </div>
       ) : <p className="text-sm text-muted-foreground">Somebody who may record refunds answers this.</p>}
       {errorOf(where) && <p role="alert" className="text-sm text-destructive">{errorOf(where)}</p>}

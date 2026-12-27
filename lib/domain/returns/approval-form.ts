@@ -13,7 +13,10 @@ export const ROUTE_TEXT: Readonly<Record<ApprovalRoute, string>> = { CANCEL: 'Do
 
 export type ApprovalItem = { caseLineId: string; description: string; asked: number; wanted: ApprovalRoute | null }
 
-export type ApprovalTyped = Readonly<Record<string, { qty?: string; route?: ApprovalRoute | '' } | undefined>>
+/** `SPLIT`: some units are not sent and the rest come back. */
+export type ApprovalChoice = ApprovalRoute | 'SPLIT' | ''
+
+export type ApprovalTyped = Readonly<Record<string, { qty?: string; route?: ApprovalChoice; cancelQty?: string } | undefined>>
 
 export type ApprovalFormLine<T extends ApprovalItem = ApprovalItem> = {
   item: T
@@ -23,8 +26,10 @@ export type ApprovalFormLine<T extends ApprovalItem = ApprovalItem> = {
   /** Both routes are possible: a person picks. */
   choice: boolean
   /** What is selected, or the only route possible; '' when nothing is. */
-  route: ApprovalRoute | ''
+  route: ApprovalChoice
   qty: string
+  /** Of `qty`, how many are not to be sent: used with `SPLIT`. */
+  cancelQty: string
   /** Set when what was asked for is no longer possible. */
   note: string | null
 }
@@ -43,12 +48,12 @@ export function approvalFormLines<T extends ApprovalItem>(items: readonly T[], o
         ? 'Asked for: do not send. That is no longer possible, only a return is: approving means the units come back.'
         : 'Asked for: comes back. That is not possible, only "do not send" is: approving means the units are not sent.'
       : null
-    return { item, max, maxCancel, maxReturn, choice, route, note, qty: typed[item.caseLineId]?.qty ?? String(Math.min(item.asked, max)) }
+    return { item, max, maxCancel, maxReturn, choice, route, note, qty: typed[item.caseLineId]?.qty ?? String(Math.min(item.asked, max)), cancelQty: typed[item.caseLineId]?.cancelQty ?? '' }
   })
 }
 
 export type ApprovalPayload =
-  | { ok: true; lines: Array<{ caseLineId: string; approvedQty: string; route: ApprovalRoute | null }> }
+  | { ok: true; lines: Array<{ caseLineId: string; approvedQty: string; route: ApprovalRoute | null; cancelQty?: string }> }
   | { ok: false; error: string }
 
 export function approvalPayload(lines: readonly ApprovalFormLine[]): ApprovalPayload {
@@ -56,8 +61,21 @@ export function approvalPayload(lines: readonly ApprovalFormLine[]): ApprovalPay
     const qty = Number(line.qty)
     if (!line.choice || !(qty > 0)) continue
     if (!line.route) return { ok: false, error: `${line.item.description}: say whether the units are not to be sent or come back.` }
+    if (line.route === 'SPLIT') {
+      const cancel = Number(line.cancelQty)
+      if (!line.cancelQty.trim() || !Number.isInteger(cancel) || cancel < 0 || cancel > qty) return { ok: false, error: `${line.item.description}: say how many of the ${qty} are not to be sent.` }
+      if (cancel > line.maxCancel || qty - cancel > line.maxReturn) return { ok: false, error: `${line.item.description}: only ${line.maxCancel} can be "do not send" and ${line.maxReturn} "comes back".` }
+      continue
+    }
     const most = line.route === 'CANCEL' ? line.maxCancel : line.maxReturn
     if (qty > most) return { ok: false, error: `${line.item.description}: only ${most} can be "${ROUTE_TEXT[line.route].toLowerCase()}". Approve up to that number here and open a second case for the rest.` }
   }
-  return { ok: true, lines: lines.map((line) => ({ caseLineId: line.item.caseLineId, approvedQty: line.qty.trim() || '0', route: line.route || null })) }
+  return {
+    ok: true,
+    lines: lines.map((line) => ({
+      caseLineId: line.item.caseLineId,
+      approvedQty: line.qty.trim() || '0',
+      ...(line.route === 'SPLIT' ? { route: null, cancelQty: line.cancelQty.trim() || '0' } : { route: line.route || null }),
+    })),
+  }
 }

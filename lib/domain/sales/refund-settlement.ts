@@ -250,7 +250,7 @@ async function openShopQuestionRefusal(
   const other = questions.find((question) => paidIn === 'BANK' || question.amount === null || recording === null
     || !toDecimal(question.amount).abs().toDecimalPlaces(digits).equals(recording.toDecimalPlaces(digits)))
   if (!other) return null
-  return `WooCommerce refund ${other.wcRefundId}${other.amount === null ? '' : ` of ${money(other.amount)}`} waits for an answer on this case. Answer that first.`
+  return `WooCommerce refund ${other.wcRefundId}${other.amount === null ? '' : ` of ${money(other.amount)}`} waits for an answer on a return case of this order. Answer it on that case first.`
 }
 
 async function referenceToKeep(tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0], orderId: string, reference: string): Promise<string | null> {
@@ -415,7 +415,7 @@ function unearnedDebit(sync: RefundAccountingSyncRequest): Decimal {
 }
 
 /**
- * Whether a unit of the order that ships is still neither shipped nor refunded. An order with nothing that ships counts as open until the
+ * Whether a unit of the order that ships is still neither shipped nor refunded, or shipped and not yet journaled. An order with nothing that ships counts as open until the
  * nightly batch has recorded its release (`releaseOnly`): that takes the deferred rest once, so a later difference would stay deferred.
  */
 async function anythingStillToShip(tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0], orderId: string): Promise<boolean> {
@@ -423,12 +423,15 @@ async function anythingStillToShip(tx: Parameters<Parameters<typeof appDb.$trans
     where: { id: orderId },
     select: {
       lines: { select: { id: true, productId: true, qty: true, fulfillmentRequirements: true } },
-      shipments: { where: { status: 'SHIPPED' }, select: { lines: { select: { lineId: true, productId: true, qty: true } } } },
+      shipments: { where: { status: 'SHIPPED' }, select: { releaseOnly: true, shipmentJournalDate: true, lines: { select: { lineId: true, productId: true, qty: true } } } },
       refunds: { where: { deletedAt: null }, select: { lines: { select: { salesOrderLineId: true, qty: true } } } },
     },
   })
   const graph = await loadFulfillmentProductGraph(tx, order.lines.flatMap((line) => (line.productId ? [line.productId] : [])))
   const shippable = order.lines.filter((line) => !!line.productId && graph.get(line.productId)?.type !== 'NON_INVENTORY')
+  // Goods that left and whose revenue the nightly batch has not recorded yet are still to be released: taking the open rest
+  // now would recognise them a day early.
+  if (order.shipments.some((shipment) => !shipment.releaseOnly && shipment.shipmentJournalDate === null)) return true
   if (shippable.length === 0) return (await tx.shipment.count({ where: { orderId, status: 'SHIPPED', releaseOnly: true } })) === 0
   const requirements = new Map(shippable.map((line) => [line.id, lineFulfillmentRequirements({ ...line, productId: line.productId!, qty: Number(line.qty) } as never, graph)
     .map((requirement) => ({ productId: requirement.productId, factor: requirement.factor.toNumber() }))]))

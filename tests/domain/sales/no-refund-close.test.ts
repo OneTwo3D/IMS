@@ -10,7 +10,7 @@ function link(over: Partial<NoRefundCloseWmsLink> = {}): NoRefundCloseWmsLink {
 }
 function facts(over: Partial<NoRefundCloseFacts> = {}): NoRefundCloseFacts {
   return {
-    status: 'ALLOCATED', archived: false, refundStatus: 'NONE', withdrawalUndecided: false, invoiceGone: true, wmsLink: null,
+    status: 'ALLOCATED', archived: false, refundStatus: 'NONE', withdrawalUndecided: false, returnCaseHold: false, invoiceGone: true, wmsLink: null,
     shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }, { status: 'PENDING', shipmentJournalDate: null }],
     ...over,
   }
@@ -126,4 +126,9 @@ test('warehouseScopeOpen: dirty counts only for a MIXED link; frozen, a live ame
   assert.equal(warehouseScopeOpen({ ...base, lineSnapshotUnsafeAt: now }, now), true)
   assert.equal(warehouseScopeOpen({ ...base, amendLeaseOwner: 'x', amendLeaseExpiresAt: new Date(now.getTime() + 1000) }, now), true)
   assert.equal(warehouseScopeOpen({ ...base, amendLeaseOwner: 'x', amendLeaseExpiresAt: new Date(now.getTime() - 1000) }, now), false, 'expired lease')
+})
+
+test('an order held for a return case is told to withdraw the case', () => {
+  const verdict = assessNoRefundClose(facts({ status: 'ON_HOLD', returnCaseHold: true }))
+  assert.match(verdict.eligible ? '' : verdict.reason, /on hold for a return case\. Withdraw the return case/)
 })
