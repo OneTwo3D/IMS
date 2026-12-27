@@ -226,10 +226,12 @@ export async function overCreditRefusal(tx: Prisma.TransactionClient, orderId: s
   // Where a figure is unknown, `left` is the most that can be left: more than it is still refused, and what fits it is let through though not certain.
   if (credit.settled.length === 0 || wouldCredit <= credit.leftIfPosted + 0.015) return null
   const unposted = [...new Set(credit.settled.flatMap((refund) => (refund.posted || refund.dead || refund.creditNoteNumber === null ? [] : [refund.creditNoteNumber])))]
-  const forward = unposted.length === 0
-    ? 'If one of those credit notes already covers this refund, mark it as "Settled outside IMS" and name it.'
-    : `This counts credit note ${unposted.join(', ')}, which was not a posted one in this order's currency when it was named: check it in Xero. If a credit note already covers this refund, mark it as "Settled outside IMS" and name it; otherwise credit this refund in Xero by hand and settle it with that credit note.`
-  return withLedgerCheck(`Only ${credit.leftIfPosted.toFixed(2)} ${credit.currency} of this order's invoice is left to credit after the credit notes already raised or named, less than the ${wouldCredit.toFixed(2)} this refund would credit. Nothing was saved. ${forward}`)
+  return withLedgerCheck(
+    `Only ${credit.leftIfPosted.toFixed(2)} ${credit.currency} of this order's invoice is left to credit after the credit notes already raised or named, less than the ${wouldCredit.toFixed(2)} this refund would credit. Nothing was saved. ` +
+    (unposted.length === 0
+      ? 'If one of those credit notes already covers this refund, mark it as "Settled outside IMS" and name it.'
+      : `This counts credit note ${unposted.join(', ')}, which was not a posted one in this order's currency when it was named: check it in Xero. If a credit note already covers this refund, mark it as "Settled outside IMS" and name it; otherwise credit this refund in Xero by hand and settle it with that credit note.`),
+  )
 }
 
 export function partlyCreditedTaskText(credit: Awaited<ReturnType<typeof readCancelledInvoiceCredit>>): string {
