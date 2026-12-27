@@ -158,9 +158,9 @@ export function finalSchemeAndPolicyCheck(payload: Record<string, unknown>, kind
   if ((payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { document?: unknown } | null | undefined)?.document === 'credit-note') return finalCreditNoteSchemeAndPolicyCheck(payload)
   return async () => {
     const number = String(payload.invoiceNumber ?? '(no number)')
-    const found = await schemeTypeProblem(payload)
-    if (found !== null) {
-      const { problem, listUnusable } = found
+    const typeProblem = await schemeTypeProblem(payload)
+    if (typeProblem !== null) {
+      const { problem, listUnusable } = typeProblem
       if (kind === 'update') return { ok: false, error: SALES_INVOICE_UPDATE_TYPE_REFUSAL(number, problem, true, listUnusable) }
       return { ok: false, error: `NOTHING WAS SENT. Sales invoice ${number} was refused immediately before it left: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. The dispatch for this row was already recorded, so check Xero for invoice ${number} first. If it is not there: ${listUnusable ? WAIT_FOR_THE_LIST : fixTheType('make')}` }
     }
