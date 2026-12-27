@@ -129,6 +129,7 @@ function project<T extends Record<string, unknown>>(row: T, select?: Record<stri
 function makeClient() {
   return {
     salesOrderPaidEvent: { create: async () => ({}) },
+    returnCase: { findMany: async () => [] },
     salesOrder: {
       findUnique: async ({ where, select }: { where: { id: string }; select?: Record<string, boolean> }) =>
         where.id === state.order.id ? project(state.order as unknown as Record<string, unknown>, select) : null,

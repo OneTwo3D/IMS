@@ -8,7 +8,7 @@ import { db } from '@/lib/db'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
-import { neverShippingLineIds, outstandingGoodsQty, payableQty, stageFactsOf, unstoppedQty, RETURN_CASE_FACTS_SELECT, type StageFacts } from '@/lib/domain/returns/stage'
+import { factsLineIds, neverShippingLineIds, outstandingGoodsQty, payableQty, stageFactsOf, unstoppedQty, RETURN_CASE_FACTS_SELECT, type StageFacts } from '@/lib/domain/returns/stage'
 import { returnStateLanguage, returnStateText, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
 import { DEFAULT_TIMEZONE } from '@/lib/format-datetime'
 
@@ -155,7 +155,7 @@ export async function customerReturnCases(
   const componentIds = [...new Set(rows.flatMap((row) => row.lines.flatMap((line) => (line.componentProductId ? [line.componentProductId] : []))))]
   const components = new Map((componentIds.length === 0 ? [] : await client.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true, name: true } }))
     .map((product) => [product.id, product]))
-  const neverShips = await neverShippingLineIds(client, rows.flatMap((row) => row.lines.map((line) => line.salesOrderLineId)))
+  const neverShips = await neverShippingLineIds(client, factsLineIds(rows))
 
   const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
 

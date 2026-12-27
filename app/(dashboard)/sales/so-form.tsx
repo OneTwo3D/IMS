@@ -31,6 +31,7 @@ import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field
 import { SHOP_DESYNC_WARNING } from '@/lib/domain/sales/order-edit-affordance'
 import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored, fxBlocksSubmit, isFxRateChangedError, usableRate, type MoneyAnchor } from '@/lib/currencies/form-fx-rate'
 import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
+import { discountTextAmount, openedAfterConversion, readDiscountText, savedDiscountText, storedDiscountField, unreadableDiscountMessage, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -62,6 +63,8 @@ type LineItem = {
   qty: number
   unitPrice: number
   discount: string
+  /** An edit: what the discount field was filled with, and the stored text behind it. */
+  openedDiscount?: OpenedDiscount
   productCategory: TaxCategory
   taxRateId: string | null
   taxRateValue: number
@@ -105,16 +108,9 @@ function resolveRateClientSide(
   return { taxRateId: resolved.taxRateId, taxRateValue: resolved.taxRateValue, taxRateName: resolved.taxRateName, warning: resolved.warning }
 }
 
-/** Parse a discount string: "10%" → percentage, "5" → absolute value */
+/** "10%" → percentage, "5" → absolute value. Unreadable text previews as 0: the field says so and saving is refused (handleSubmit). */
 function parseDiscount(input: string, lineTotal: number): number {
-  const s = input.trim()
-  if (!s) return 0
-  if (s.endsWith('%')) {
-    const pct = parseFloat(s.slice(0, -1))
-    return isNaN(pct) ? 0 : Math.round(lineTotal * pct / 100 * 10000) / 10000
-  }
-  const abs = parseFloat(s)
-  return isNaN(abs) ? 0 : abs
+  return discountTextAmount(input, lineTotal) ?? 0
 }
 
 function makeKey() { return Math.random().toString(36).slice(2) }
@@ -166,6 +162,7 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
     const changed = unstored && resolved.taxRateValue !== stored
       ? `No VAT rate is stored on this line: saving applies ${Number((resolved.taxRateValue * 100).toFixed(2))}% (it was ${Number((stored * 100).toFixed(2))}%).`
       : null
+    const discount = storedDiscountField({ text: l.discountStr, amount: l.discountAmount, base: l.qty * l.unitPriceForeign })
     return {
       key: makeKey(),
       orderLineId: l.id,
@@ -174,7 +171,8 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
       name: l.description,
       qty: l.qty,
       unitPrice: l.unitPriceForeign,
-      discount: l.discountStr ?? (l.discountAmount > 0 ? String(l.discountAmount) : ''),
+      discount,
+      openedDiscount: { field: discount, text: l.discountStr },
       productCategory: category,
       taxRateId: unstored ? resolved.taxRateId : l.taxRateId,
       taxRateValue: unstored ? resolved.taxRateValue : stored,
@@ -185,10 +183,19 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
   })
 }
 
-/** Shipping as the form shows it: the stored net figure, grossed up by the order's rate when prices include VAT. */
+/** The order discount field of a saved order. A percentage is of the lines' total after their own discounts, as the form recalculates it. */
+function editOrderDiscountFromOrder(order: SoDetail): OpenedDiscount {
+  const base = order.lines.reduce((sum, l) => sum + l.qty * l.unitPriceForeign - l.discountAmount, 0)
+  return { field: storedDiscountField({ text: order.discountStr, amount: order.discountAmount, base }), text: order.discountStr }
+}
+
+/**
+ * Shipping as the form shows it: the stored net figure, grossed up by the order's rate when the stored amounts include VAT.
+ * `amountsIncludeVat`, not `pricesIncludeVat`: a shop order's flag says how the shop displays prices, while its stored prices are net.
+ */
 function editShippingFromOrder(order: SoDetail): number {
   const vat = order.taxRatePercent ?? 0
-  const gross = order.pricesIncludeVat && vat > 0 ? order.shippingForeign * (1 + vat) : order.shippingForeign
+  const gross = order.amountsIncludeVat && vat > 0 ? order.shippingForeign * (1 + vat) : order.shippingForeign
   return Math.round(gross * 100) / 100
 }
 
@@ -242,7 +249,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const [taxRateId, setTaxRateId] = useState(order ? editSelectedRateId(order.taxRateName, taxRates) : '')
   // Whether the VAT Rate box was used in this session: "From the products" picked is not the same as nothing picked when the stored rate is gone.
   const [ratePicked, setRatePicked] = useState(false)
-  const [pricesIncludeVat, setPricesIncludeVat] = useState(order ? order.pricesIncludeVat : true)
+  const [pricesIncludeVat, setPricesIncludeVat] = useState(order ? order.amountsIncludeVat : true)
 
   // Lines
   const [lines, setLines] = useState<LineItem[]>(() => (order ? editLinesFromOrder(order, lineProducts, taxRates, companyHomeCountry ?? null) : []))
@@ -258,7 +265,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const [shippingAmount, setShippingAmount] = useState(() => (order ? editShippingFromOrder(order) : 0))
   const [shippingService, setShippingService] = useState(order?.shippingService ?? '')
   const [fees, setFees] = useState<FeeLine[]>([])
-  const [orderDiscount, setOrderDiscount] = useState(order ? (order.discountStr ?? (order.discountAmount > 0 ? String(order.discountAmount) : '')) : '')
+  const [openedOrderDiscount, setOpenedOrderDiscount] = useState(() => (order ? editOrderDiscountFromOrder(order) : undefined))
+  const [orderDiscount, setOrderDiscount] = useState(openedOrderDiscount?.field ?? '')
   useEffect(() => { latest.current = { lines, orderDiscount, shippingAmount, fees } }, [lines, orderDiscount, shippingAmount, fees])
   // Editing: read the table rate of the order's foreign currency once. The lines stay as saved; the rate guards the write.
   useEffect(() => {
@@ -311,12 +319,18 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
         return r.value
       }
       const disc = (key: string, v: string) => {
+        if (!readDiscountText(v)) return v // unreadable text is left for the operator to correct, not turned into its leading digits
         const r = convertDiscountAnchored(v, anchors.get(key), from, next)
         if (r.anchor) anchors.set(key, r.anchor)
         return r.value
       }
-      setLines(cur.lines.map((l) => ({ ...l, unitPrice: num(`p:${l.key}`, l.unitPrice), discount: disc(`d:${l.key}`, l.discount) })))
-      setOrderDiscount(disc('orderDisc', cur.orderDiscount))
+      setLines(cur.lines.map((l) => {
+        const discount = disc(`d:${l.key}`, l.discount)
+        return { ...l, unitPrice: num(`p:${l.key}`, l.unitPrice), discount, openedDiscount: openedAfterConversion(l.openedDiscount, l.discount, discount) }
+      }))
+      const orderDisc = disc('orderDisc', cur.orderDiscount)
+      setOrderDiscount(orderDisc)
+      setOpenedOrderDiscount((opened) => openedAfterConversion(opened, cur.orderDiscount, orderDisc))
       setShippingAmount(num('ship', cur.shippingAmount))
       setFees(cur.fees.map((f) => ({ ...f, amount: num(`f:${f.key}`, f.amount) })))
     })
@@ -534,6 +548,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const linesSubtotalBeforeOrderDisc = lines.reduce((s, l) => s + getLineNet(l), 0)
   const linesGrossBeforeOrderDisc = lines.reduce((s, l) => s + getLineGross(l), 0)
   const orderDiscountAmount = parseDiscount(orderDiscount, linesGrossBeforeOrderDisc)
+  const unreadableDiscount = [orderDiscount, ...lines.map((l) => l.discount)].find((text) => !readDiscountText(text))
   // Shipping (+ fees) with no VAT Rate chosen: the rate saving will give it, or why saving will refuse.
   const feesTotal = fees.reduce((s, f) => s + f.amount, 0)
   // `fromProducts` is what choosing no rate would give; it decides the figures only while none is chosen.
@@ -545,7 +560,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   // The rate the order's shipping, fees and discount are priced at: the chosen one, else the products' one.
   const headerRate = selectedTaxRate ? vatRate : (goodsRate?.rate ?? 0)
   // The rate the typed shipping and fee figures contain when prices include VAT (not the header rate while an order's stored rate is gone and unpicked).
-  const amountRate = shippingAmountRate({ opened: order, rates: taxRates, ratePicked, headerRate })
+  const amountRate = shippingAmountRate({ opened: order && { ...order, pricesIncludeVat: order.amountsIncludeVat }, rates: taxRates, ratePicked, headerRate })
   const exportCovered = fromProducts?.kind === 'not-needed' && fromProducts.exportCovered === true
   // The order's stored rate is no longer available and nothing has been picked yet, on an order that charges shipping.
   const goneRateName = order && isManualOrder(order) && !ratePicked && order.taxRateName && !editSelectedRateId(order.taxRateName, taxRates) && shippingAmount + feesTotal > 0 ? order.taxRateName : null
@@ -586,6 +601,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
     if (!customerId && !customerName.trim()) { setError('Select or enter a customer'); return }
     if (!lines.length) { setError('Add at least one product'); return }
     if (fxBlocksSubmit(fx)) { setError(fx?.state === 'missing' ? fx.message : 'The exchange rate is still loading'); return }
+    if (unreadableDiscount !== undefined) { setError(unreadableDiscountMessage(unreadableDiscount)); return }
     // The server refuses this too, with the same text. An order with a posted invoice is left to the server: it asks the export rule of the posted tax codes, which the form does not hold.
     if (shippingRefusal && !order?.accountingInvoiceId) { setError(shippingRefusal); return }
     // The server refuses this too; saying so here saves the round trip (see lib/domain/sales/sales-order-vat-basis.ts).
@@ -620,7 +636,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
         pricesIncludeVat,
         fees: fees.filter((f) => f.amount > 0).map((f) => ({ description: f.description, amount: f.amount })),
         orderDiscountForeign: orderDiscountAmount,
-        orderDiscountStr: orderDiscount || undefined,
+        orderDiscountStr: savedDiscountText(orderDiscount, openedOrderDiscount),
         isDraft,
         ...(asQuote ? { isQuote: true, quoteValidUntil } : {}),
         lines: lines.map((l) => {
@@ -633,7 +649,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
             description: l.name,
             qty: l.qty,
             unitPriceForeign: l.unitPrice, // original price, NOT discounted
-            discountStr: l.discount || undefined,
+            discountStr: savedDiscountText(l.discount, l.openedDiscount),
             discountAmount: disc,
             taxRateId: l.taxRateAutoResolved ? null : l.taxRateId, // only send explicit overrides
           }
@@ -829,6 +845,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                         </TableCell>
                         <TableCell>
                           <Input
+                            aria-invalid={!readDiscountText(line.discount)}
+                            title={readDiscountText(line.discount) ? undefined : unreadableDiscountMessage(line.discount)}
                             value={line.discount}
                             onChange={(e) => setLines((p) => p.map((l) => l.key === line.key ? { ...l, discount: e.target.value } : l))}
                             placeholder={`${sym} or %`}
@@ -980,6 +998,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                     <span>Order Discount</span>
                     <div className="flex items-center gap-1.5">
                       <Input
+                        aria-invalid={!readDiscountText(orderDiscount)}
                         value={orderDiscount}
                         onChange={(e) => setOrderDiscount(e.target.value)}
                         placeholder={`${sym} or %`}
@@ -990,6 +1009,9 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                       )}
                     </div>
                   </div>
+                  {unreadableDiscount !== undefined && (
+                    <p className="text-xs text-destructive max-w-72 sm:ml-auto" data-testid="discount-unreadable">{unreadableDiscountMessage(unreadableDiscount)}</p>
+                  )}
                   {totalAllDiscounts > 0 && (
                     <div className="flex justify-between text-destructive text-xs">
                       <span>Total Discount{totalLineDiscounts > 0 && orderDiscountAmount > 0 ? ` (lines: ${money(totalLineDiscounts)} + order: ${money(orderDiscountAmount)})` : ''}</span>

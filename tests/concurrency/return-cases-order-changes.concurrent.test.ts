@@ -107,7 +107,8 @@ test('return cases when the order or the reason changes', { skip: !RUN }, async 
     assert.equal((await service.approveReturnCase(opened.id, { actorId: null }, now)).stage, 'REFUND_DUE') // (no warehouse system: nothing to stop by hand)
     const cancelled = await updateSalesOrderStatus(order.id, 'CANCELLED')
     assert.equal(cancelled.success, true, cancelled.error)
-    assert.equal((await stageOf(opened.id)).stage, 'REFUND_DUE')
+    // Never paid and never invoiced, so nothing is owed: the case ends.
+    assert.deepEqual(await stageOf(opened.id), { stage: 'CLOSED', outcome: 'NOT_CHARGED' })
     assert.ok((await codes(opened.id)).includes('order_cancelled'))
   })
 

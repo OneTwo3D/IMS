@@ -27,6 +27,7 @@ function statusMatches(where: { OR?: Array<{ status?: unknown }>; status?: unkno
 }
 
 const tx = {
+  returnCase: { findMany: async () => [] },
   // The order lock and the counter read ignore their rows; the count of other orders holding a number (lower() on both sides) is answered.
   $queryRaw: async (query: TemplateStringsArray | { strings: string[] }, ...values: unknown[]) => ((Array.isArray(query) ? query : (query as { strings: string[] }).strings).join('').includes('lower("invoiceNumber")')
     ? [{ n: otherOrderNumbers.filter((held) => held.toLowerCase() === String(values[0]).toLowerCase()).length }]
