@@ -874,6 +874,25 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.equal(await db.salesOrderRefund.count({ where: { orderId: order.id } }), 0)
   })
 
+  await t.test('a refund of a cancelled webshop order is refused and nothing is saved', async () => {
+    const { order } = await ordered({ country: 'GB' })
+    assert.equal(await db.shoppingOrderLink.count({ where: { orderId: order.id } }), 0)
+    await db.salesOrder.update({ where: { id: order.id }, data: { status: 'CANCELLED' } })
+    const line = order.lines[0]!
+    const lines = [{ lineId: line.id, productId: line.productId, description: line.description, qty: Number(line.qty), totalForeign: Number(line.totalForeign), totalBase: Number(line.totalBase), lineKind: 'sale' as const }]
+    const { createRefund } = await import('@/app/actions/sales')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const { CANCELLED_ORDER_REFUND_REFUSAL } = await import('@/lib/domain/sales/cancelled-order-refund')
+    // As staff refund it, as an internal caller does, and naming a held refund: only an internal caller's name for one is read.
+    for (const options of [undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS }, { recordOnCancelledOrder: { parkId: 'none' } }]) {
+      const result = await createRefund(order.id, lines, 'back', undefined, options)
+      assert.deepEqual([result.success, result.error], [false, CANCELLED_ORDER_REFUND_REFUSAL])
+    }
+    assert.equal(await db.salesOrderRefund.count({ where: { orderId: order.id } }), 0)
+    assert.equal(await db.salesOrderRefundLine.count({ where: { salesOrderLineId: line.id } }), 0)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).refundStatus, 'NONE')
+  })
+
   await t.test('the poster refuses a webshop invoice whose regime settings changed, and offers no re-import', async () => {
     const { holdInvoiceOnRegimePolicyChange } = await import('@/lib/connectors/woocommerce/sync/regime-policy-hold')
     const { order, payload } = await ordered({ country: 'DE' })
