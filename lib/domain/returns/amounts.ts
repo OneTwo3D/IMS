@@ -5,7 +5,7 @@
  * Items: the agreed amount, else the line's own total for the units, at the line's VAT. Shipping: at the VAT the order
  * charged on shipping. A fee: at its fee line's VAT. Goodwill: at the order's average VAT.
  */
-import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 export type MoneyLine = {
   /** Units that count: approved, or asked for while undecided (never more than the line has). */
@@ -14,6 +14,8 @@ export type MoneyLine = {
   /** A single part of a kit: without an agreed amount it has no price. */
   isPart?: boolean
   orderLine: { qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput }
+  /** The line's share of the order discount (case-refund-money.ts `lineDiscountShares`): an item at its own price pays its units' part of it less. */
+  discountShare?: number
 }
 
 export type MoneyAmount = {
@@ -31,6 +33,7 @@ export type MoneyOrder = {
   linesTaxForeign: DecimalInput
   /** The order-level discount. Its VAT is inside `taxForeign`, so with one the rest after the lines is not shipping VAT. */
   discountAmount: DecimalInput
+  currency: string
 }
 
 export type CaseMoney = { lines: Decimal[]; amounts: Decimal[]; total: Decimal }
@@ -40,7 +43,6 @@ const rateOf = (tax: DecimalInput, net: DecimalInput): Decimal => {
   const base = toDecimal(net)
   return base.gt(0) ? toDecimal(tax).div(base) : ZERO
 }
-const gross = (net: Decimal, rate: Decimal): Decimal => net.mul(rate.add(1)).toDecimalPlaces(2)
 
 export function lineUnitsThatCount(line: { approvedQty: DecimalInput | null; requestedQty: DecimalInput }, orderedQty: DecimalInput, decided: boolean): Decimal {
   if (decided) return toDecimal(line.approvedQty ?? 0)
@@ -50,11 +52,17 @@ export function lineUnitsThatCount(line: { approvedQty: DecimalInput | null; req
 }
 
 export function returnCaseMoney(lines: readonly MoneyLine[], amounts: readonly MoneyAmount[], order: MoneyOrder): CaseMoney {
+  const digits = currencyMinorUnits(order.currency)
+  const gross = (net: Decimal, rate: Decimal): Decimal => net.mul(rate.add(1)).toDecimalPlaces(digits)
   const itemGross = lines.map((line) => {
     const qty = toDecimal(line.orderLine.qty)
     const units = toDecimal(line.units)
     if (units.isZero()) return ZERO
-    const net = line.agreedNet !== null ? toDecimal(line.agreedNet) : line.isPart ? ZERO : qty.gt(0) ? toDecimal(line.orderLine.totalForeign).mul(units).div(qty) : ZERO
+    const ofUnits = (value: DecimalInput) => (qty.gt(0) ? toDecimal(value).mul(units).div(qty) : ZERO)
+    const listed = ofUnits(line.orderLine.totalForeign)
+    // Rounded as the refund rounds its row and the discount taken off it.
+    const own = line.discountShare ? listed.toDecimalPlaces(digits).sub(ofUnits(line.discountShare).toDecimalPlaces(digits)) : listed
+    const net = line.agreedNet !== null ? toDecimal(line.agreedNet) : line.isPart ? ZERO : own
     return gross(net, rateOf(line.orderLine.taxForeign, line.orderLine.totalForeign))
   })
   const shipping = toDecimal(order.shippingForeign)

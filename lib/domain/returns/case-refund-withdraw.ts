@@ -72,8 +72,8 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     // Withdrawn before. What had to follow it may still be owed (a crash, a failed write): the retry does it.
     if (refund.deletedAt) {
       const record = await tx.salesOrderRefundDeletion.findUnique({ where: { refundId: refund.id }, select: { followUpsDoneAt: true, reversal: true } })
-      const lines = (record?.reversal as { lines?: Array<{ productId: string | null }> } | null)?.lines ?? []
-      return { withdrawnBefore: true, owed: record !== null && record.followUpsDoneAt === null, orderId, productIds: productIdsOf(lines) }
+      const lines = (record?.reversal as { lines?: WithdrawnLine[] } | null)?.lines ?? []
+      return { withdrawnBefore: true, owed: record !== null && record.followUpsDoneAt === null, orderId, productIds: productIdsOf(lines), units: tookUnits(lines) }
     }
     if (refund.paymentState !== REFUND_PAYMENT_WAITING || refund.externalRefundId !== null || refund.storeCreditRefund || refund.payments.length > 0) {
       refuse('This refund has been paid, so it cannot be withdrawn.')
@@ -188,11 +188,11 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
         metadata: { refundId: refund.id, returnCaseId: input.caseId },
       },
     })
-    return { withdrawnBefore: false, owed: true, orderId, productIds: productIdsOf(refund.lines) }
+    return { withdrawnBefore: false, owed: true, orderId, productIds: productIdsOf(refund.lines), units: tookUnits(refund.lines) }
   }, { maxWait: 30_000, timeout: 60_000 })
 
   if (!done.owed) return { alreadyWithdrawn: done.withdrawnBefore }
-  const { warning, retry } = await reserveAgain(done.orderId, done.productIds)
+  const { warning, retry } = await reserveAgain(done.orderId, done.productIds, done.units)
   // Marked done only when nothing is left that asking again could do.
   if (!retry) await markFollowUpsDone(input.refundId)
   else await warnFollowUpOwed(done.orderId, input.refundId, warning ?? '').catch((error: unknown) => console.error('[return-cases] could not record an owed withdrawal follow-up', error))
@@ -296,8 +296,8 @@ export async function completeOwedWithdrawalFollowUps(options: { olderThanMs?: n
       // Nothing to follow up (the refund has gone): closed, so it does not take a place in every run.
       if (withdrawn === 0) await markFollowUpsDone(row.refundId)
       else {
-        const lines = (row.reversal as { lines?: Array<{ productId: string | null }> } | null)?.lines ?? []
-        const { warning, retry } = await reserveAgain(row.orderId, productIdsOf(lines))
+        const lines = (row.reversal as { lines?: WithdrawnLine[] } | null)?.lines ?? []
+        const { warning, retry } = await reserveAgain(row.orderId, productIdsOf(lines), tookUnits(lines))
         if (retry) failure = warning ?? ''
         else {
           await markFollowUpsDone(row.refundId)
@@ -329,7 +329,14 @@ const productIdsOf = (lines: ReadonlyArray<{ productId: string | null }>): strin
  * sent. A step that failed is tried again by the sweep, and when the withdrawal is asked again (`retry`). Stock that has gone is not a
  * failure: the order waits for it like any other back order.
  */
-async function reserveAgain(orderId: string, productIds: string[]): Promise<{ warning?: string; retry: boolean }> {
+type WithdrawnLine = { productId: string | null; qty?: unknown }
+
+/** Whether the withdrawn request had cancelled units, which the order now owes again. */
+const tookUnits = (lines: ReadonlyArray<WithdrawnLine>): boolean => lines.some((line) => Number(line.qty) > 0)
+
+const SHIPPED_STATUSES: readonly string[] = ['SHIPPED', 'COMPLETED', 'DELIVERED']
+
+async function reserveAgain(orderId: string, productIds: string[], units: boolean): Promise<{ warning?: string; retry: boolean }> {
   let warning: string | undefined
   let retry = false
   const notReserved = 'The order\'s stock could not be reserved again. Allocate it from the order page.'
@@ -339,6 +346,9 @@ async function reserveAgain(orderId: string, productIds: string[]): Promise<{ wa
     if (!allocated.success && (allocated.failed || allocated.waitingForRefund)) {
       warning = notReserved
       retry = true
+    } else if (units && allocated.skipped && SHIPPED_STATUSES.includes(allocated.skippedStatus ?? '')) {
+      // Nothing to retry: a shipped order is not allocated again.
+      warning = 'The order is already marked as shipped, so these units were not reserved again. Send them by hand, or cancel them in a new case.'
     } else if ((allocated.unallocatedQty ?? 0) > 0) warning = 'Some units could not be reserved again: the order waits for stock.'
   } catch {
     warning = notReserved

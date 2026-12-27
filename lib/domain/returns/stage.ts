@@ -9,6 +9,7 @@ import type { Prisma, ReturnCaseOutcome, ReturnCaseSource, ReturnCaseStage, Retu
 import { NEVER_SHIPS_LINE } from '@/lib/domain/accounting/no-shipment-release'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
+import { owedRests, REST_EVENT_CODES } from '@/lib/domain/returns/owed-rest'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { syncReturnHold } from '@/lib/domain/returns/return-hold'
 
@@ -46,6 +47,8 @@ export type StageFacts = {
   amountsOutstanding: boolean
   /** One entry per refund of the case that is not deleted. */
   refunds: ReadonlyArray<{ paid: boolean }>
+  /** A second request for the rest of a payment is still to be made (owed-rest.ts). */
+  restOwed?: boolean
 }
 
 export type DerivedStage = { stage: ReturnCaseStage; outcome: ReturnCaseOutcome | null }
@@ -94,7 +97,7 @@ export function deriveReturnCaseStage(facts: StageFacts): DerivedStage {
   if (lines.some((line) => unstoppedQty(line).gt(0))) return open('STOPPING')
   const goodsOutstanding = lines.some((line) => outstandingGoodsQty(line).gt(0))
   const nothingMorePayable = ended || facts.replaced || facts.notCharged
-  if (facts.refunds.some((refund) => !refund.paid)) return open('REFUND_DUE')
+  if (facts.restOwed || facts.refunds.some((refund) => !refund.paid)) return open('REFUND_DUE')
   if (!nothingMorePayable) {
     if (lines.some((line) => payableQty(line).gt(0))) return open('REFUND_DUE')
     // Money without an item is paid with the items; on its own it is payable once no goods are awaited.
@@ -132,6 +135,7 @@ export const RETURN_CASE_FACTS_SELECT = {
     },
   },
   amounts: { select: { id: true, refundId: true, kind: true, salesOrderLineId: true } },
+  events: { where: { code: { in: [...REST_EVENT_CODES] } }, orderBy: [{ at: 'asc' }, { id: 'asc' }], select: { code: true, data: true } },
   refunds: {
     where: { deletedAt: null },
     select: {
@@ -193,7 +197,8 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
       }
     }),
     amountsOutstanding: row.amounts.some((amount) => !row.refunds.some((refund) => refund.id === amount.refundId)
-      && (!room || (amount.kind === 'SHIPPING' ? room.shipping() : room.money(amount.salesOrderLineId)))),
+      && (!room || (amount.kind === 'SHIPPING' ? room.shipping() : room.itemMoney(amount.salesOrderLineId)))),
+    restOwed: owedRests(row.events).length > 0,
     refunds: row.refunds.map((refund) => ({ paid: readRefundPayment(refund, row.order).paid })),
   }
 }
@@ -222,7 +227,9 @@ export async function restageReturnCase(
   change: ReturnCaseChange,
   options: { opening?: boolean; onlyIfChanged?: boolean } = {},
 ): Promise<DerivedStage> {
-  const row = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: RETURN_CASE_FACTS_SELECT })
+  const stored = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: RETURN_CASE_FACTS_SELECT })
+  // The change being made is a fact too, and its timeline row is written below.
+  const row = { ...stored, events: [...stored.events, { code: change.code, data: (change.data ?? null) as Prisma.JsonValue }] }
   const neverShips = await neverShippingLineIds(tx, row.lines.map((line) => line.salesOrderLineId))
   // Every change to a case passes here, so its hold on the order can never be left behind.
   await syncReturnHold(tx, row, neverShips, change.now)

@@ -100,6 +100,18 @@ export async function readCaseRefundsGrossExact(client: Pick<Prisma.TransactionC
 }
 
 /**
+ * AT LEAST what the case refunds standing on an order have paid or will pay back, VAT included: the recorded payment, else the figure
+ * from the stored rates, else the net. A refund that cannot be priced is never counted as nothing. For the check that the refunds
+ * together stay within what the customer paid.
+ */
+export async function readCaseRefundsPaidAtLeast(client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, orderId: string): Promise<Decimal> {
+  const refunds = await client.salesOrderRefund.findMany({
+    where: { orderId, returnCaseId: { not: null }, deletedAt: null }, select: { ...CASE_GROSS_SELECT, paidGrossForeign: true, totalForeign: true },
+  })
+  return refunds.reduce((sum, refund) => sum.plus(toDecimal(refund.paidGrossForeign ?? caseExact(refund) ?? refund.totalForeign)), toDecimal(0))
+}
+
+/**
  * What return case refunds come to with VAT, from the rates stored on their lines. Rounded CUMULATIVELY over the case
  * refunds of the order, oldest first, so that two half pennies do not ask for more than the order was: a refund's figure is
  * the rounded total up to it less the rounded total before it. Only refunds still standing when it was made count before it,
@@ -201,8 +213,10 @@ export async function closeShopRefundTask(
  * Returns true when a new task was written.
  */
 export async function raiseShopRefundTask(
-  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'taxRate'>,
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'taxRate' | 'salesOrderRefund'>,
   input: {
+    /** A return case's refund (already marked as one): priced as the case page shows it, rounded over the order's case refunds. */
+    caseRefund?: boolean
     orderId: string
     orderNumber: string
     refundId: string
@@ -214,7 +228,8 @@ export async function raiseShopRefundTask(
   },
 ): Promise<boolean> {
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), input.postedCodes ?? null)
-  const gross = refundGrossForeign(input.lines, rates, input.currency)
+  const gross = (input.caseRefund ? (await readCaseRefundGross(tx, [input.refundId])).get(input.refundId) : null)
+    ?? refundGrossForeign(input.lines, rates, input.currency)
   const net = input.lines.reduce((sum, line) => sum.plus(toDecimal(line.totalForeign)), toDecimal(0)).toDecimalPlaces(currencyMinorUnits(input.currency))
   const reasonKind: 'GOODS_RETURNED' | 'AMOUNT_ONLY' = input.lines.some((line) => line.qty > 0) ? 'GOODS_RETURNED' : 'AMOUNT_ONLY'
   const shopRefund = {

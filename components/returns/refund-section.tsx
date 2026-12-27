@@ -48,7 +48,7 @@ export function RefundSection(props: Props) {
 
   return (
     <div className="space-y-3">
-      <ShopPaymentQuestions {...props} mayAnswer={actions.includes('mark_paid')} />
+      <ShopPaymentQuestions {...props} mayAnswer={actions.includes('mark_paid')} mayDropRest={actions.includes('drop_rest')} />
       {unpaid.map((refund) => <WaitingRefund key={refund.id} {...props} refund={refund} />)}
       {view.stopBlocksRefund && (
         <p className="text-sm">A refund can be requested once the units are confirmed as stopped. Confirm them under Stop before they ship.</p>
@@ -296,6 +296,8 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
       {current?.success && (
         <div className="space-y-1 text-sm" data-testid="refund-total">
           {current.proposal.discount && <p className="flex justify-between gap-2"><span>Order discount taken off</span><span>-{money(current.proposal.discount)}</span></p>}
+          {current.proposal.reduced && <p>Less than the item price, because part of the money was already paid back or claimed.</p>}
+          {current.proposal.goodwillReduced && <p>Less goodwill than agreed, because part of the money was already paid back or claimed.</p>}
           <p className="flex justify-between gap-2 font-medium"><span>Refund, without VAT</span><span>{money(current.proposal.total)}</span></p>
           {current.proposal.totalWithVat === null
             ? <p className="text-muted-foreground">IMS cannot work out the figure with VAT for this refund.</p>

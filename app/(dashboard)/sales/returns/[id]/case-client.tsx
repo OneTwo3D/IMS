@@ -54,6 +54,8 @@ const EVENT_TEXT: Record<string, string> = {
   nothing_left_to_refund: 'Nothing left on the order to refund',
   shop_refund_linked: 'A WooCommerce refund was matched to a refund of this case',
   shop_payment_rest: 'The rest of a payment is to be requested',
+  shop_refund_rest_paid: 'A WooCommerce refund was the rest of a refund: nothing was booked',
+  shop_refund_rest_dropped: 'The rest of a payment will not be requested',
 }
 
 const LANGUAGES = [['en', 'EN', 'English'], ['de', 'DE', 'German'], ['fr', 'FR', 'French'], ['es', 'ES', 'Spanish']] as const

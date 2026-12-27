@@ -138,6 +138,7 @@ export const REFUND_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 export { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
+import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { raiseWmsOperatorTask, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
 import { returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
@@ -5919,6 +5920,10 @@ export async function createSalesOrderRefund(
           newStatus: so.refundStatus === 'FULL' ? 'REFUNDED' as const : 'PARTIALLY_REFUNDED' as const,
         }
       }
+      // A person settled this shop refund's parked row (under the same per-refund lock): it is never recorded after that.
+      if (await isShopRefundSettledOutside(tx, input.orderId, String(input.externalRefundId))) {
+        return { error: `WooCommerce refund ${input.externalRefundId} has already been settled outside IMS, so nothing is recorded for it.` } as const
+      }
     }
 
     // -----------------------------------------------------------------------------------------------
@@ -7159,6 +7164,7 @@ export async function createSalesOrderRefund(
     if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)
       && !(input.returnCaseRequest && createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) === 0)) {
       await raiseShopRefundTask(tx, {
+        caseRefund: Boolean(input.returnCaseRequest),
         orderId: input.orderId,
         orderNumber: so.orderNumber ?? input.orderId,
         refundId: createdRefund.id,

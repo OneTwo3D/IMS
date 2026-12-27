@@ -4,7 +4,10 @@
  * that line. Item rows stay at the lines' prices before the discount, so a row is that money plus the discount it reverses: the share of
  * its units, or all that is left of the line's share where the row takes the rest of the line. Pure.
  */
-import { currencyMinorUnits } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import { parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
+import { orderDiscountReversal } from '@/lib/domain/sales/refund-line-net'
+import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 
 const round4 = (value: number) => Math.round((value + Number.EPSILON * Math.sign(value)) * 1e4) / 1e4
 
@@ -30,6 +33,34 @@ export function spreadWithin(want: number, caps: ReadonlyArray<{ key: string; ca
 }
 
 const EPS = 0.005
+
+/**
+ * Each line's share of the order discount: of its tax group's share where the discount is split per rate. Used for what a case refund
+ * pays (case-refund.ts) and for what the screens show before it is requested (amounts.ts).
+ */
+export function lineDiscountShares(
+  order: {
+    discountAmount: unknown; discountTaxSplit: unknown; taxRatePercent: unknown; pricesIncludeVat: boolean | null
+    lines: ReadonlyArray<{ id: string; totalForeign: unknown; taxRateId: string | null }>
+  },
+  minorUnits: number,
+  fxRateToBase = 1,
+) {
+  const number = (value: unknown) => toDecimal((value ?? 0) as never).toNumber()
+  const split = parseDiscountTaxSplit(order.discountTaxSplit)
+  const byId = new Map(order.lines.map((line) => [line.id, line]))
+  const groupOfLine = (lineId: string | null) => (split ? byId.get(lineId ?? '')?.taxRateId ?? '' : '')
+  const listTotal = round4(order.lines.reduce((total, line) => total + number(line.totalForeign), 0))
+  const groups = split
+    ? split.map((entry) => ({ key: entry.taxRateId ?? '', net: entry.netForeign }))
+    : [{ key: '', net: orderDiscountReversal({
+        discountAmount: number(order.discountAmount), amountsIncludeVat: storedAmountsIncludeVat({ pricesIncludeVat: order.pricesIncludeVat }), vatRate: number(order.taxRatePercent),
+        orderSaleNet: listTotal, priorSaleNet: 0, priorDiscountForeign: 0, priorDiscountBase: 0, refundedSaleNet: listTotal, fxRateToBase, minorUnits,
+      }).foreign }]
+  const shares = new Map(groups.flatMap((group) => [...spreadWithin(group.net,
+    order.lines.filter((line) => groupOfLine(line.id) === group.key).map((line) => ({ key: line.id, cap: number(line.totalForeign) })), minorUnits)]))
+  return { split, groupOfLine, shares }
+}
 
 export type RefundedRow = {
   lineId: string | null

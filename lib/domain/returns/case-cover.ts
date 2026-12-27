@@ -35,12 +35,13 @@ export const ORDER_ROOM_SELECT = {
   totalBase: true,
   taxBase: true,
   shippingForeign: true,
+  shippingBase: true,
   lines: { select: { id: true, qty: true, totalForeign: true } },
   refunds: {
     where: { deletedAt: null },
     select: {
       totalBase: true, totalsBasis: true, returnCaseCover: true,
-      lines: { select: { salesOrderLineId: true, lineKind: true, qty: true, totalForeign: true, ...PAID_UNITS_SELECT } },
+      lines: { select: { salesOrderLineId: true, lineKind: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT } },
     },
   },
 } satisfies Prisma.SalesOrderSelect
@@ -52,13 +53,20 @@ export type OrderRoom = {
   units(lineId: string): Decimal
   /** Money of one order line, or of any line when none is named, that no refund has given back. */
   money(lineId: string | null): boolean
+  /** The same for goodwill and fees, which are paid out of what the items were paid: the shipping not yet refunded is not theirs. */
+  itemMoney(lineId: string | null): boolean
   shipping(): boolean
 }
 
 export function orderRoom(order: OrderRoomRow): OrderRoom {
   const rows = order.refunds.flatMap((refund) => refund.lines)
   const itemRows = rows.filter((row) => row.lineKind !== 'shipping' && row.lineKind !== 'discount')
-  const orderHasMoney = refundLimits(order, order.refunds).stillRefundable > 0.005
+  const { stillRefundable } = refundLimits(order, order.refunds)
+  const orderHasMoney = stillRefundable > 0.005
+  const shippingLeftBase = rows.filter((row) => row.lineKind === 'shipping')
+    .reduce((left, row) => left.sub(toDecimal(row.totalBase)), toDecimal(order.shippingBase))
+  const itemsHaveMoney = orderHasMoney && toDecimal(stillRefundable).sub(shippingLeftBase.gt(0) ? shippingLeftBase : toDecimal(0)).gt(0.005)
+  const money = (lineId: string | null) => orderHasMoney && (lineId ? lineMoney(lineId) : order.lines.some((line) => lineMoney(line.id)))
   const lines = new Map(order.lines.map((line) => [line.id, line]))
   const lineMoney = (lineId: string) => {
     const line = lines.get(lineId)
@@ -73,7 +81,8 @@ export function orderRoom(order: OrderRoomRow): OrderRoom {
       )
       return left.gt(0) ? left : toDecimal(0)
     },
-    money: (lineId) => orderHasMoney && (lineId ? lineMoney(lineId) : order.lines.some((line) => lineMoney(line.id))),
+    money,
+    itemMoney: (lineId) => itemsHaveMoney && money(lineId),
     shipping: () => orderHasMoney && rows.filter((row) => row.lineKind === 'shipping')
       .reduce((left, row) => left.sub(toDecimal(row.totalForeign ?? 0)), toDecimal(order.shippingForeign)).gt(0.005),
   }

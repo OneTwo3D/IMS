@@ -24,6 +24,7 @@ import { importCaseShopRefund } from '@/lib/domain/sales/shop-refund-case-link'
 import { CASE_PARK_MARK } from '@/lib/domain/sales/shop-refund-question'
 import { findOpenShopRefunds, shopRefundParkMessage } from '@/lib/domain/sales/shop-refund-tasks'
 import { activeRefundParkWhere, WC_REFUND_PARK_RECORD_KIND } from '@/lib/domain/sales/refund-park-recovery'
+import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 // o3d-w00 (Codex r7 #3): shared with the exception inbox's hand-recording path — see refund-line-link.
 import { easRefundRefusal, refundStatedTax, refundTaxOnEasRate } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { matchRefundedFeeLines, refundedOrderLineId } from './refund-line-link'
@@ -715,6 +716,8 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
   // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
   const landed = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: Number(input.externalId) }, select: { id: true } })
   if (landed && !input.overUnfinishedRefund) return
+  // Settled by a person meanwhile (under this lock): no new park, or the question would be asked again.
+  if (await isShopRefundSettledOutside(tx, input.soId, input.externalId)) return
 
   const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
   if (rows.length === 0) return
@@ -1068,13 +1071,8 @@ export async function syncWcRefund(
     // o3d-pnc8p: A PARITY HOLD AN OPERATOR ACKNOWLEDGED AS SETTLED OUTSIDE IMS (in Xero, with the accountant). Its park is resolved, so the active-park guard
     // below no longer sees it, and the refund is still in WooCommerce: without this every sweep would hold it again, or raise the credit note the hold exists to
     // prevent. Terminal: nothing in IMS will ever apply it.
-    const settledOutside = await client.shoppingSyncLog.findFirst({
-      where: { recordKind: WC_REFUND_PARK_RECORD_KIND, entityId: so.id, externalId: String(wcRefund.id), status: 'SYNCED', errorMessage: { startsWith: SETTLED_OUTSIDE_IMS_NOTE_PREFIX } },
-      select: { errorMessage: true },
-    })
-    if (typeof settledOutside?.errorMessage === 'string' && settledOutside.errorMessage.startsWith(SETTLED_OUTSIDE_IMS_NOTE_PREFIX)) {
-      return { outcome: 'handled-unapplied-terminal', error: `WooCommerce refund ${wcRefund.id} was acknowledged as settled outside IMS; nothing is recorded for it.` }
-    }
+    const settledOutside = () => ({ outcome: 'handled-unapplied-terminal' as const, error: `WooCommerce refund ${wcRefund.id} was acknowledged as settled outside IMS; nothing is recorded for it.` })
+    if (await isShopRefundSettledOutside(client, so.id, String(wcRefund.id))) return settledOutside()
 
     // o3d-iup: a refund we deliberately PARKED (a monetary-only refund the order can't tax uniformly)
     // creates no SalesOrderRefund, so without this guard the sweep would re-import and re-refuse it every
@@ -1157,6 +1155,8 @@ export async function syncWcRefund(
         ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
         park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
       })
+      // Settled by a person after the look above, under the lock the import takes.
+      if (forCase.kind === 'settled') return settledOutside()
       if (forCase.kind === 'already') {
         await finishCaseShopRefund(client as typeof db, wcRefund.id)
         return { outcome: 'already-applied' }
