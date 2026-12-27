@@ -123,7 +123,7 @@ export class SalesInvoicePostedCodesAmbiguousError extends Error {
  * money. Named so the message says which mapping is missing; still a reconciliation refusal, so every caller that refuses a mismatch refuses this.
  */
 export class SalesInvoiceExtraNotMappedError extends SalesInvoiceDoesNotReconcileError {
-  constructor(which: 'shipping' | 'discount', amount: number, currency: string) {
+  constructor(public readonly which: 'shipping' | 'discount', amount: number, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
     this.message = which === 'shipping'
       ? `This order has shipping of ${amount.toFixed(2)} ${currency}, but the shipping account is not set in the accounting settings, so the invoice would leave the shipping out and total less than the order. It was not queued and the order was not moved or saved. The shipping account is set under Settings, Accounting.`
@@ -175,7 +175,7 @@ export class SalesInvoiceNotQueuedError extends Error {
  * never queued without it. A subclass of the not-queued refusal, so every caller that refuses a declined invoice refuses this. `missing` names the setting where one is the cause.
  */
 export class SalesInvoiceTreatmentRefusedError extends SalesInvoiceNotQueuedError {
-  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding' | 'posting_type') {
+  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding' | 'posting_type' | 'connector' | 'taxed_fee') {
     super(reason)
     this.message = `The sales invoice of this order needs its EU VAT treatment and cannot be built with it: ${reason}. Nothing was saved.`
     this.name = 'SalesInvoiceTreatmentRefusedError'

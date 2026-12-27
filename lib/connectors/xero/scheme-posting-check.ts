@@ -52,7 +52,7 @@ export async function storedReverseChargeSalesTypeCheck(taxType: string, now: Da
  * `beforeTheSocket` is the pre-socket variant: this attempt's dispatch marker is already minted, so the row is not provably unsent.
  */
 export const SALES_INVOICE_UPDATE_POLICY_REFUSAL = (invoiceNumber: string, problem: string, beforeTheSocket = false): string =>
-  withLedgerCheck(`NOTHING WAS SENT. The update of sales invoice ${invoiceNumber} was refused${beforeTheSocket ? ' immediately before it left' : ''}: ${problem}. The invoice is already in Xero, so there is no held invoice to rebuild, and re-importing the order does not retry this row. An earlier attempt on this row may have reached Xero before its response was lost, so check Xero for the current version of invoice ${invoiceNumber} first and compare it with this update. If this update already landed there, record it on this row with the settle action on /sync. Otherwise either restore the previous EU VAT settings (Settings > Accounting) and retry this row on /sync, or make the change by hand in Xero (edit the invoice, or credit it with a credit note and raise a replacement) and record it on this row with the settle action on /sync.`)
+  withLedgerCheck(`NOTHING WAS SENT. The update of sales invoice ${invoiceNumber} was refused${beforeTheSocket ? ' immediately before it left' : ''}: ${problem}. The invoice is already in Xero, so IMS does not build it again. An earlier attempt on this row may have reached Xero before its response was lost, so check Xero for the current version of invoice ${invoiceNumber} first and compare it with this update. If this update already landed there, record it on this row with the settle action on /sync. Otherwise either restore the previous EU VAT settings (Settings > Accounting) and retry this row on /sync, or make the change by hand in Xero (edit the invoice, or credit it with a credit note and raise a replacement) and record it on this row with the settle action on /sync.`)
 
 /**
  * The scheme posting-type refusal of a queued sales-invoice UPDATE. This gate can run after an earlier update already reached Xero and its response was lost, so the instruction is: check the invoice's current version in Xero first; if this update already landed, record it on the row
@@ -75,8 +75,8 @@ export async function euSchemePostingRefusal(payload: Record<string, unknown>, n
   if (policyProblem !== null) {
     const number = String(payload.invoiceNumber ?? '(no number)')
     if (kind === 'update') return SALES_INVOICE_UPDATE_POLICY_REFUSAL(number, policyProblem)
-    // A create that could not be parked as a held invoice (an order with no WooCommerce link, so a re-import cannot reach it): the remedy that works is not a re-import.
-    return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused: ${policyProblem}. It could not be moved back to a held invoice, so re-importing the order will not rebuild it. Either restore the previous EU VAT settings (Settings > Accounting) and retry this row on /sync, or post the invoice by hand in Xero and record it on this row with the settle action on /sync. This row is refused, not posted.`)
+    // A create that was not parked as a held invoice (an order that was not imported from WooCommerce, which has nothing to import again): no re-import is named.
+    return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused: ${policyProblem}. It was not moved back to a held invoice, so IMS does not rebuild it by itself. Either restore the previous EU VAT settings and retry this row on /sync; or, where this row offers Build again, use it; or post the invoice by hand in Xero and record it on this row with the settle action on /sync. This row is refused, not posted.`)
   }
   if (m.route !== 'scheme') return null
   const type = typeof m.schemePostingTaxType === 'string' ? m.schemePostingTaxType.trim() : ''

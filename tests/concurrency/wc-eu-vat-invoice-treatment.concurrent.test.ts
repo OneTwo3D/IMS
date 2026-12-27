@@ -2056,7 +2056,7 @@ test('[eu vat] the poster refuses a treated payload whose recorded regime policy
   // The cut-in is changed while the row waits.
   await db.setting.upsert({ where: { key: 'eu_vat_gift_card_flag_cut_in' }, create: { key: 'eu_vat_gift_card_flag_cut_in', value: '2026-12-01' }, update: { value: '2026-12-01' } })
   const refused = (await euSchemePostingRefusal(treated())) ?? ''
-  assert.match(refused, /NOTHING WAS SENT\. Sales invoice INV-P was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)\.[\s\S]*re-importing the order will not rebuild it[\s\S]*post the invoice by hand in Xero and record it on this row with the settle action/)
+  assert.match(refused, /NOTHING WAS SENT\. Sales invoice INV-P was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)\.[\s\S]*It was not moved back to a held invoice[\s\S]*post the invoice by hand in Xero and record it on this row with the settle action/)
   assert.doesNotMatch(refused, /; re-import the order/, 'the dead remedy is not named')
   const refusedUpdate = (await euSchemePostingRefusal(treated(), new Date(), 'update')) ?? ''
   assert.match(refusedUpdate, /NOTHING WAS SENT\. The update of sales invoice INV-P was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)\.[\s\S]*check Xero for the current version of invoice INV-P first[\s\S]*settle action[\s\S]*retry this row on \/sync/)

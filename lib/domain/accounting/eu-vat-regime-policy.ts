@@ -6,6 +6,7 @@
  *   - the Xero poster, immediately before a treated payload is sent, because a queued payload can wait and a setting can change meanwhile.
  * A treated payload with no recorded policy is refused too: nothing is guessed.
  */
+import type { AccountingSettings } from '@/lib/accounting'
 import { EU_VAT_GIFT_CARD_CUT_IN_SETTING, EU_VAT_REGIME_MODE_SETTING, parseGiftCardCutIn, parseRegimeMode, type GiftCardCutIn } from '@/lib/domain/accounting/eu-vat-settings'
 import { getSettingValues } from '@/lib/settings-store'
 
@@ -28,15 +29,24 @@ export function regimePolicyOf(parts: { mode: string | null; cutIn: GiftCardCutI
 /** The policy fields that are ACCOUNTS: changing one changes the posted accounts and, for IOSS and DDP, the regime stamp's account, which is write-once, so a re-import cannot adopt it. */
 export const REGIME_POLICY_ACCOUNT_KEYS = ['ioss', 'ddp', 'fee', 'rounding'] as const
 
-/** The policy in force now: the settings are read here and nowhere else on the compare side. An unreadable setting is an unreadable policy, which never equals a recorded one. */
-export async function currentRegimePolicy(): Promise<RegimePolicy> {
+type PolicyReadClient = NonNullable<Parameters<typeof getSettingValues>[1]> & Parameters<typeof import('@/lib/base-currency').resolveBaseCurrencyCode>[0]
+
+/**
+ * The policy in force now: the settings are read here and nowhere else on the compare side. An unreadable setting is an unreadable policy, which never equals a recorded one.
+ * A caller inside a transaction passes its `client`, so that no second connection is taken while it holds its locks, and the accounting settings it has already read.
+ */
+export async function currentRegimePolicy(options: { client?: PolicyReadClient; settings?: AccountingSettings } = {}): Promise<RegimePolicy> {
   const { getAccountingSettings } = await import('@/lib/accounting')
-  const { getBaseCurrencyCode } = await import('@/lib/base-currency')
-  const [values, settings, baseCurrency] = await Promise.all([
-    getSettingValues([EU_VAT_REGIME_MODE_SETTING, EU_VAT_GIFT_CARD_CUT_IN_SETTING]).catch(() => null),
-    getAccountingSettings(),
-    getBaseCurrencyCode().catch(() => null),
-  ])
+  const { getBaseCurrencyCode, resolveBaseCurrencyCode } = await import('@/lib/base-currency')
+  const { client } = options
+  const keys = [EU_VAT_REGIME_MODE_SETTING, EU_VAT_GIFT_CARD_CUT_IN_SETTING]
+  const readValues = () => getSettingValues(keys, client).catch(() => null)
+  const readSettings = () => (options.settings ? Promise.resolve(options.settings) : getAccountingSettings())
+  const readBase = () => (client ? resolveBaseCurrencyCode(client) : getBaseCurrencyCode()).catch(() => null)
+  // One after the other on a transaction's client: it has one connection.
+  const [values, settings, baseCurrency] = client
+    ? [await readValues(), await readSettings(), await readBase()] as const
+    : await Promise.all([readValues(), readSettings(), readBase()])
   const mode = values === null ? null : parseRegimeMode(values.get(EU_VAT_REGIME_MODE_SETTING))
   const cutIn: GiftCardCutIn = values === null ? { state: 'invalid', raw: 'setting could not be read' } : parseGiftCardCutIn(values.get(EU_VAT_GIFT_CARD_CUT_IN_SETTING))
   return regimePolicyOf({ mode, cutIn, ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null, baseCurrency })

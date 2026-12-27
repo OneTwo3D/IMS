@@ -16,7 +16,7 @@ import { mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { allocateNewOrder, createSalesOrderInTx, ORDER_TX_OPTIONS } from '@/lib/domain/sales/order-creation'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
@@ -154,6 +154,8 @@ async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote,
   return {
     ...quote,
     lines: quote.lines.map((line) => {
+      // A gift card is not a sale of goods: it keeps no rate.
+      if (line.voucher) return line
       const rate = rates.get(line.productId)
       const zero = rate && rate.taxRateValue === 0 && !rate.reverseCharge
       return line.taxRateId === null && zero && requireDecimal(line.tax!).isZero() ? { ...line, taxRateId: rate.taxRateId } : line
@@ -171,7 +173,8 @@ async function onBusinessZeroRate(tx: Prisma.TransactionClient, quote: CompleteQ
   if (!zero) return quote
   const onZero = <T extends { taxRateId: string | null; tax: string | null }>(item: T): T =>
     item.taxRateId === null && requireDecimal(item.tax!).isZero() ? { ...item, taxRateId: zero.id } : item
-  return { ...quote, lines: quote.lines.map(onZero), shipping: quote.shipping ? onZero(quote.shipping) : quote.shipping }
+  // A gift card is not a sale of goods: it keeps no rate.
+  return { ...quote, lines: quote.lines.map((line) => (line.voucher ? line : onZero(line))), shipping: quote.shipping ? onZero(quote.shipping) : quote.shipping }
 }
 
 /**
@@ -402,19 +405,25 @@ class UnreadableInput extends Error {
   override readonly name = 'UnreadableInput'
 }
 
-/** A code for staff, never the error's text: it may name the person. */
 /** The setting an order's invoice was refused for, as staff are told of it. */
 const SETUP_CODES: Record<NonNullable<SalesInvoiceTreatmentRefusedError['missing']>, CheckoutCode> = {
   ioss: 'invoice_vat_account_missing', ddp: 'invoice_vat_account_missing', fee: 'invoice_fee_account_missing', rounding: 'invoice_rounding_account_missing',
-  posting_type: 'invoice_tax_type_unproven',
+  posting_type: 'invoice_tax_type_unproven', connector: 'invoice_connector_unsupported', taxed_fee: 'invoice_fee_taxed_outside_scheme',
 }
 
+/** The refusals of the VAT rules that are a setting. */
+const RULE_CODES: Record<string, CheckoutCode> = { vat_account_not_configured: 'invoice_vat_account_missing', scheme_misconfigured: 'invoice_rate_scheme_incomplete' }
+
+/** A code for staff, never the error's text: it may name the person. */
 function failureCode(error: unknown): CheckoutCode {
   if (error instanceof UnreadableInput) return 'frozen_input_unreadable'
-  if (error instanceof RegimeDisagrees) return 'regime_disagrees'
+  if (error instanceof RegimeDisagrees) return RULE_CODES[error.code] ?? 'regime_disagrees'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceTreatmentRefusedError && error.missing) return SETUP_CODES[error.missing]
-  if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceExtraNotMappedError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
+  // Before the reconciliation refusal: both are kinds of it.
+  if (error instanceof SalesInvoiceExtraNotMappedError) return error.which === 'shipping' ? 'invoice_shipping_account_missing' : 'invoice_discount_account_missing'
+  if (error instanceof SalesInvoiceReverseChargeSwapNotSetError) return 'invoice_reverse_charge_type_missing'
+  if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
   return 'completion_failed'
 }
 
@@ -430,7 +439,9 @@ export function errorKind(error: unknown): string {
 const FLAGGED_AT_ONCE: readonly string[] = [
   'frozen_input_unreadable', 'customer_erased', 'regime_disagrees',
   // No try heals a setting that is not there; a stale Xero tax-rate list can heal, so that one is left to the recovery job.
-  'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing',
+  'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_shipping_account_missing',
+  'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported',
+  'invoice_fee_taxed_outside_scheme',
 ] satisfies CheckoutCode[]
 
 /**

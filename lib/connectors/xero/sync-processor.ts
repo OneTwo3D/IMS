@@ -6,7 +6,7 @@
 import { businessDateYmd, LONDON_POSTED_DAY_CONVENTION, POSTED_DAY_CONVENTION_FIELD } from '@/lib/business-date'
 import { refusedCreditNoteError as refusedCreditNoteErrorOf } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal } from './scheme-posting-check'
-import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
+import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_MADE_HERE_REFUSAL, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { resolveSalesPostContact } from '@/lib/domain/erasure/accounting-contact'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { getRateLimitBackoffMs, isRateLimitError, localBudgetDeferMs, rateLimitDeferralsOf } from './deferral'
@@ -8014,7 +8014,7 @@ export async function processClaimedEntry(
       if (policyHold.kind === 'held' || policyHold.kind === 'draft_retired' || policyHold.kind === 'lost') return { success: true, skipped: true }
       // A parallel-phase DRAFT is a comparison document: its refusal carries no instruction to post anything by hand or retry it as the order's invoice.
       if ((policyHold.kind === 'account_changed' || policyHold.kind === 'blocked') && isParallelDraftSyncRow({ payload })) return { success: false, error: `Parallel-phase draft ${String(payload.invoiceNumber ?? '(no number)')} was not sent: the EU VAT regime settings changed since it was prepared. It is a comparison draft only (Xeroom's invoice is the real one); nothing needs to be posted by hand.` }
-      if (policyHold.kind === 'account_changed') return { success: false, error: REGIME_ACCOUNT_CHANGED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.accounts) }
+      if (policyHold.kind === 'account_changed') return { success: false, error: (policyHold.madeHere ? REGIME_ACCOUNT_CHANGED_MADE_HERE_REFUSAL : REGIME_ACCOUNT_CHANGED_REFUSAL)(String(payload.invoiceNumber ?? '(no number)'), policyHold.accounts) }
       if (policyHold.kind === 'blocked') return { success: false, error: REGIME_POLICY_BLOCKED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.problem) }
       const schemeRefusal = await euSchemePostingRefusal(payload as Record<string, unknown>)
       if (schemeRefusal) return { success: false, error: schemeRefusal }

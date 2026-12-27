@@ -23,7 +23,7 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import type { StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
-import { treatStampedOrderInvoice, treatmentSetupProblem } from '@/lib/domain/sales/stamped-order-treatment'
+import { treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands } from '@/lib/domain/sales/stamped-order-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
@@ -405,27 +405,28 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // treated by the importer, which hands its payload to the queue itself.
   let document = payload
   let retyped = false
-  if (so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)) {
-    const basis = so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null
+  const stampedHere = so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)
+    ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign) }
+    : null
+  // A domestic sale with no landed-cost fee is queued as it was built, and nothing more is read for it.
+  if (stampedHere && !stampedInvoiceIsBuiltAsItStands(stampedHere)) {
+    const { basis } = stampedHere
     const postingType = so.euVatRegime ? basis?.scheme?.schemePostingTaxType : undefined
     const { storedSchemePostingTypeProblem } = await import('@/lib/connectors/xero/scheme-posting-check')
     const treatment = treatStampedOrderInvoice({
+      ...stampedHere,
       payload: payload as unknown as TreatablePayload,
-      stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt },
-      basis,
-      lines: so.lines,
+      connector: settings.connector,
       accounts: { ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null },
       // The document states the full goods value: store credit used on the order is settled against it, not taken off it.
       orderTotal: toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0)).toString(),
-      orderTax: String(so.taxForeign),
+      headerRateId: orderDefaultRate?.id ?? null,
       orderRatePercent: so.taxRatePercent === null ? null : String(so.taxRatePercent),
       schemePostingTypeProblem: postingType ? await storedSchemePostingTypeProblem(postingType, new Date(), reader) : null,
-      regimePolicy: await currentRegimePolicy(),
+      // Through the caller's transaction where there is one, from the settings already read.
+      regimePolicy: await currentRegimePolicy(options?.client ? { client: options.client, settings } : { settings }),
     })
-    const wrongConnector = treatment.kind === 'untouched' ? null
-      : treatmentSetupProblem({ connector: settings.connector, scheme: null, markedFees: false, rounding: false, accounts: { ioss: null, ddp: null, fee: null, rounding: null }, postingTypeProblem: null })
-    const problem = wrongConnector ?? (treatment.kind === 'refused' ? treatment : null)
-    const refusal = problem ? new SalesInvoiceTreatmentRefusedError(problem.reason, problem.missing) : null
+    const refusal = treatment.kind === 'refused' ? new SalesInvoiceTreatmentRefusedError(treatment.reason, treatment.missing) : null
     if (refusal) {
       // Refused only where an invoice would be queued: with the type switched off nothing is queued and nothing is refused.
       if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw refusal

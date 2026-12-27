@@ -12,6 +12,7 @@ import { computeQuote } from '../quote/compute-quote'
 import { gatherQuoteFacts, type QuoteDeps } from '../quote/gather-facts'
 import { quoteHash } from '../quote/quote-hash'
 import type { CompleteQuote, Money, Quote, QuoteFacts } from '../quote/types'
+import { requireDecimal } from '../quote/money'
 import { STOCK_HOLD_MINUTES } from '../settings'
 import { availableForBaskets, checkoutInQuestion, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts } from './holds'
 import { acceptedBusinessId } from '../quote/displayed-subtotal'
@@ -138,7 +139,7 @@ async function invoiceSetup(priced: CompleteQuote, decision: Extract<EuVatRegime
   if (!retyped && !markedFees) return null
   if (!settings.syncEnabled || !settings.connector || !(await isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))) return null
   return treatmentSetupProblem({
-    connector: settings.connector, scheme, markedFees, rounding: retyped,
+    connector: settings.connector, scheme, markedFees, taxedFee: scheme === null && priced.fees.some((fee) => !requireDecimal(fee.tax!).isZero()), rounding: retyped,
     accounts: { ioss: settings.euVatIossAccount || null, ddp: settings.euVatDdpAccount || null, fee: settings.euFeeAccount || null, rounding: settings.roundingDifferenceAccount || null },
     postingTypeProblem: decision.kind === 'SCHEME' ? await storedSchemePostingTypeProblem(decision.schemePostingTaxType, new Date()) : null,
   })
@@ -156,7 +157,10 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   // The agreement check answers a refusal of the VAT rules, so an agreed one is a scheme or a skip.
   const problem = agreement.ok ? await invoiceSetup(priced, decision as Extract<EuVatRegimeDecision, { kind: 'SCHEME' | 'SKIP' }>, settings) : null
   if (agreement.ok && !problem) return null
-  const { code, reason } = agreement.ok ? { code: `invoice_setup_${problem!.missing ?? 'connector'}`, reason: problem!.reason } : agreement
+  const { code, reason } = agreement.ok
+    ? { code: `invoice_setup_${problem!.missing ?? 'other'}`, reason: problem!.reason }
+    // A VAT account that is not set is a refusal of the VAT rules here: it is named as the invoice setting it is.
+    : { code: agreement.code === 'vat_account_not_configured' ? `invoice_setup_${treatment.scheme === 'eu_ddp' ? 'ddp' : 'ioss'}` : agreement.code, reason: agreement.reason }
   console.warn(`[cart] a checkout was not started: ${agreement.ok ? 'its invoice could not be built' : 'the VAT rules do not agree with its quote'} (${code})`)
   await recordStartRefusal(priced, code, reason)
   return {

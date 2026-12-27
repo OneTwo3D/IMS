@@ -101,3 +101,4 @@
 - A webshop order records its EU VAT scheme, IOSS number, delivery term, duty parts and the accepted VAT or EORI number (new, expand-only column); the order page shows the two numbers.
 - Goods or paid shipping on a 0% tax rate stop a checkout in every EU scheme sale, also when other goods of the basket are taxed (gift cards excepted).
 - A webshop order's sales invoice and credit notes take the EU VAT treatment (IOSS, VOEC, DDP, EU business) that an imported order's do; a checkout whose invoice could not be built is refused before payment, and the missing setting is named.
+- A setting that is missing when a paid webshop checkout is completed is now named on the checkout for every case (VAT accounts, shipping, discount, reverse charge, rate set-up, accounting connector), and a gift card on an EU business order keeps no VAT rate.

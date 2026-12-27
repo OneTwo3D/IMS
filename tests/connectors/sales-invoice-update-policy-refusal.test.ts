@@ -29,7 +29,8 @@ function assertNamesRealRemedy(text: string) {
   assert.match(text, /restore the previous EU VAT settings .* retry this row on \/sync/)
   assert.match(text, /by hand in Xero .*credit note.* settle action on \/sync/)
   assert.doesNotMatch(text, /then re-import|; re-import the order/, 'must not name the dead remedy as the fix')
-  assert.match(text, /re-importing the order does not retry this row/)
+  assert.match(text, /IMS does not build it again/)
+  assert.doesNotMatch(text, /re-import/i)
   // An earlier attempt may have landed before its response was lost: never claim Xero is unchanged, and offer the settle-if-landed path.
   assert.doesNotMatch(text, /was not changed/)
   assert.match(text, /earlier attempt on this row may have reached Xero.*compare it with this update/)
@@ -53,11 +54,12 @@ test('the pre-socket policy refusal of an UPDATE names the same remedy and says 
   assert.match(result.error, /check Xero for the current version of invoice INV-0042 first/)
 })
 
-test('a CREATE that could not be parked (no WooCommerce link) no longer tells the operator to re-import either', async () => {
+test('a CREATE of an order that was not imported is never told to re-import', async () => {
   const { euSchemePostingRefusal } = await load()
   const text = await euSchemePostingRefusal(payload)
   assert.ok(text)
-  assert.match(text, /re-importing the order will not rebuild it/)
+  assert.doesNotMatch(text, /re-import/i)
+  assert.match(text, /restore the previous EU VAT settings and retry this row/)
   assert.match(text, /post the invoice by hand in Xero and record it on this row with the settle action/)
   assert.doesNotMatch(text, /; re-import the order/)
 })

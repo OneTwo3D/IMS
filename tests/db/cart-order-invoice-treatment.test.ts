@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
 import type { BusinessIdFact } from '@/lib/domain/cart/quote/types'
-import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
 
 /**
@@ -29,6 +29,18 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   const world = await completionShop()
   const { shop, item } = world
   const { db, basket, deps } = shop
+  // Every read of the regime settings made while an invoice is built, and whether it went through the caller's transaction. Mocked before the queue is first imported.
+  const policy = await import('@/lib/domain/accounting/eu-vat-regime-policy')
+  const policyReads: boolean[] = []
+  mock.module('@/lib/domain/accounting/eu-vat-regime-policy', {
+    namedExports: {
+      ...policy,
+      currentRegimePolicy: (options?: Parameters<typeof policy.currentRegimePolicy>[0]) => {
+        policyReads.push(options?.client !== undefined)
+        return policy.currentRegimePolicy(options)
+      },
+    },
+  })
   const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
   const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
@@ -195,7 +207,9 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   await t.test('a setting that went after payment: the order is rolled back, the checkout stays paid under a code that names it, and the next try heals it', async () => {
     const cases: Array<[Spec, string, string, boolean]> = [
       [{ country: 'DE', items: [{ price: '200.00' }] }, 'xero_eu_fee_account', 'invoice_fee_account_missing', true],
-      [{ country: 'DE' }, 'xero_eu_vat_ioss_account', 'regime_disagrees', true],
+      [{ country: 'DE' }, 'xero_eu_vat_ioss_account', 'invoice_vat_account_missing', true],
+      [{ country: 'DE', items: [{ price: '200.00' }] }, 'xero_eu_vat_ddp_account', 'invoice_vat_account_missing', true],
+      [{ country: 'GB' }, 'xero_shipping_account', 'invoice_shipping_account_missing', true],
     ]
     for (const [spec, key, code, flagged] of cases) {
       const out = await completedWithout(spec, key, null)
@@ -252,6 +266,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       ['DDP without the fee account', { country: 'DE', items: [{ price: '200.00' }] }, without('xero_eu_fee_account'), 'invoice_setup_fee'],
       ['IOSS without the rounding account', { country: 'DE' }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
       ['a business sale without the rounding account', { country: 'DE', ...business('DE123456789') }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
+      ['IOSS without its VAT account', { country: 'DE' }, without('xero_eu_vat_ioss_account'), 'invoice_setup_ioss'],
+      ['DDP without its VAT account', { country: 'DE', items: [{ price: '200.00' }] }, without('xero_eu_vat_ddp_account'), 'invoice_setup_ddp'],
       ['IOSS on a type Xero has archived', { country: 'DE' }, archivedType, 'invoice_setup_posting_type'],
     ]
     for (const [name, spec, change, code] of cases) {
@@ -402,6 +418,117 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     await db.salesOrder.update({ where: { id: order.id }, data: { taxForeign: order.taxForeign.add('1.00') } })
     await assert.rejects(updated(order), { name: 'SalesInvoiceTreatmentRefusedError' })
     assert.equal(await db.accountingSyncLog.count({ where: { referenceId: order.id, type: 'SALES_INVOICE_UPDATE' } }), 0)
+  })
+
+  /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */
+  async function requeuedWithLink(orderId: string, handLinked: boolean) {
+    const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
+    const link = await db.shoppingOrderLink.create({ data: { orderId, connector: 'woocommerce', externalOrderId: `x-${orderId}`, handLinked } })
+    try {
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' } })
+      policyReads.length = 0
+      await queueSalesInvoiceForOrder(orderId)
+      const queued = await invoices(orderId)
+      assert.equal(queued.length, 1)
+      return queued[0]!.payload as unknown as Payload
+    } finally {
+      await db.shoppingOrderLink.delete({ where: { id: link.id } })
+    }
+  }
+
+  await t.test('a stamped order with an imported link is left to the importer; one joined by hand is treated', async () => {
+    const { order } = await ordered({ country: 'DE' })
+    const imported = await requeuedWithLink(order.id, false)
+    assert.equal(imported._euVatTreatment, undefined)
+    assert.deepEqual(imported.lines.filter((l) => l.noTaxKind !== undefined), [])
+    assert.deepEqual(policyReads, [])
+    const byHand = await requeuedWithLink(order.id, true)
+    assert.equal(byHand._euVatTreatment?.route, 'scheme')
+    treatedOn(byHand, order, 'ZERORATEDOUTPUT')
+  })
+
+  await t.test('the regime settings are read only for a treated invoice, once, through the transaction that makes the order', async () => {
+    for (const [spec, reads] of [[{ country: 'GB' }, []], [{ country: 'DE' }, [true]], [{ country: 'DE', ...business('DE123456789') }, [true]]] as const) {
+      const checkout = await paid(spec as Spec)
+      policyReads.length = 0
+      const result = await completeCheckout(checkout.id, new Date(), { provider: checkout.provider })
+      assert.ok(result.ok, JSON.stringify(result))
+      assert.deepEqual(policyReads, reads, JSON.stringify(spec))
+    }
+  })
+
+  await t.test('a coupon basket across a border is treated and totals its order', async () => {
+    const { order, payload } = await ordered({ country: 'DE', items: [{ price: '33.33', quantity: 3 }], patch: { codes: ['TEN'] }, deps: { coupons: [couponFact(0, 'percent', '10')] } })
+    assert.ok(Number(order.discountAmount ?? 0) > 0 || order.lines.some((l) => Number(l.couponDiscountAmount ?? 0) > 0), 'the coupon took something off')
+    assert.equal(payload._euVatTreatment?.regime, 'IOSS')
+    treatedOn(payload, order, 'ZERORATEDOUTPUT')
+    await postable(payload)
+  })
+
+  await t.test('a gift card on an EU business order is given no VAT rate', async () => {
+    const { order, products } = await ordered({ country: 'DE', ...business('DE123456789'), items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] })
+    assert.equal(order.lines.find((l) => l.productId === products[1]!.id)!.taxRateId, null)
+  })
+
+  await t.test('the poster refuses a webshop invoice whose regime settings changed, and offers no re-import', async () => {
+    const { holdInvoiceOnRegimePolicyChange } = await import('@/lib/connectors/woocommerce/sync/regime-policy-hold')
+    const { order, payload } = await ordered({ country: 'DE' })
+    const [queued] = await invoices(order.id)
+    const ask = () => holdInvoiceOnRegimePolicyChange({
+      attempt: { id: queued!.id, attemptRevision: 1 }, held: { heldFrom: () => new Date() }, referenceType: 'SalesOrder', referenceId: order.id, payload: payload as unknown as Record<string, unknown>,
+    } as never)
+    const mode = 'eu_vat_regime_mode'
+    const was = await db.setting.findUnique({ where: { key: mode } })
+    const other = was?.value === 'compute' ? 'adopt' : 'compute'
+    await db.setting.upsert({ where: { key: mode }, create: { key: mode, value: other }, update: { value: other } })
+    const link = await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `x-${order.id}`, handLinked: true } })
+    try {
+      assert.equal((await ask()).kind, 'refuse', 'joined by hand')
+      await db.shoppingOrderLink.delete({ where: { id: link.id } })
+      assert.equal((await ask()).kind, 'refuse', 'no link at all')
+      assert.equal((await invoices(order.id))[0]!.status, queued!.status, 'the row is left as it was')
+    } finally {
+      await db.shoppingOrderLink.deleteMany({ where: { id: link.id } })
+      if (was) await db.setting.update({ where: { key: mode }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: mode } })
+    }
+    await db.setting.update({ where: { key: 'xero_eu_fee_account' }, data: { value: '999' } })
+    try {
+      const out = await ask()
+      assert.deepEqual([out.kind, out.kind === 'account_changed' && out.madeHere], ['account_changed', true])
+    } finally {
+      await db.setting.update({ where: { key: 'xero_eu_fee_account' }, data: { value: '232' } })
+    }
+  })
+
+  await t.test('an update whose invoice date cannot be read is treated all the same', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })
+    // The write hold enforced, with Xeroom still the writer of invoice updates: the update is only recorded, so an unreadable date does not refuse it.
+    const { PRODUCER_HOLD_ENFORCED_ENV, PRODUCER_CUTOFF_ENV } = await import('@/lib/security/producer-disposition-constants')
+    const { OUTBOUND_GRANT_ENV } = await import('@/lib/security/outbound-write-hold-constants')
+    const held = { [PRODUCER_HOLD_ENFORCED_ENV]: 'xero', [OUTBOUND_GRANT_ENV.xero]: 'tenant-1', [PRODUCER_CUTOFF_ENV.xero]: '2026-01-01T00:00:00Z' }
+    const env = Object.keys(held).map((key) => [key, process.env[key]] as const)
+    Object.assign(process.env, held)
+    t.after(async () => {
+      for (const [key, value] of env) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_sales_invoice_update' } })
+    })
+    const { order, payload } = await posted({ country: 'DE' })
+    const [created] = await invoices(order.id)
+    const { date: _date, ...undated } = created!.payload as Record<string, unknown>
+    void _date
+    await db.accountingSyncLog.update({ where: { id: created!.id }, data: { payload: undated as never } })
+    await db.salesOrder.update({ where: { id: order.id }, data: { externalCreatedAt: null, invoicedAt: null } })
+    const { rows } = await updated(order)
+    assert.equal(rows.length, 1, 'recorded as a shadow')
+    const update = rows[0]!.payload as unknown as Payload
+    assert.deepEqual([rows[0]!.status, update.dateUnknown, update._euVatTreatment?.route], ['CANCELLED', true, payload._euVatTreatment?.route])
+    treatedOn(update, order, 'ZERORATEDOUTPUT')
   })
 
 })
