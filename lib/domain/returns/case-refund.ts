@@ -124,7 +124,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalForeign: true, taxForeign: true, totalBase: true, taxBase: true, shippingForeign: true, shippingBase: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
-      refunds: { where: { deletedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { returnCaseId: true, totalForeign: true, totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, returnCaseLine: { select: { agreedNet: true } }, discountTaxRateId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT } } } },
+      refunds: { where: { deletedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { returnCaseId: true, totalForeign: true, totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, discountTaxRateId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT, returnCaseLine: { select: { ...PAID_UNITS_SELECT.returnCaseLine.select, agreedNet: true } } } } } },
     },
   })
   if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
@@ -390,11 +390,14 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       const price = stated ? row.amountForeign : listPrices.get(row.key)!
       // The last units of the line take the rest of its discount, so no penny of the line is left behind.
       const last = !stated && lastUnits.has(row.key)
-      const part = stated ? (line.total > 0 ? (line.share * price) / line.total : 0) : last ? unreversed.get(id)! : (line.share * (row.qty || row.paidForQty)) / line.qty
+      const unit = 1 / 10 ** minorUnits + 1e-9
+      const share = (line.share * (row.qty || row.paidForQty)) / line.qty
+      // (More than a minor unit apart it is not rounding: an agreed amount before them took none of the discount.)
+      const part = stated ? (line.total > 0 ? (line.share * price) / line.total : 0) : last && Math.abs(unreversed.get(id)! - share) <= unit ? unreversed.get(id)! : share
       const discount = Math.min(unreversed.get(id)!, round(part, minorUnits))
       const after = Math.max(0, round(price - discount, 4))
       const left = Math.max(0, room.get(id)!)
-      const rounding = last && Math.abs(left - after) <= 1 / 10 ** minorUnits + 1e-9
+      const rounding = last && Math.abs(left - after) <= unit
       const money = rounding ? left : Math.min(after, left)
       if (!rounding && money < after - 0.005) bound = true
       // Where the line's money is used up, the row takes the rest of the line, so that its sale and discount are both given back.
@@ -408,7 +411,9 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       return { row, money: Math.min(money, amount), amount }
     })
     const short = units.some(({ row }) => (listPrices.get(row.key) ?? 0) > row.amountForeign + 1e-9)
-    if (bound || short || before.totalBase > capBase + 0.005) {
+    // The discount worked out per tax group may leave the units more than their lines have left.
+    const over = before.totalForeign - fixedForeign - sum(units, (unit) => unit.money) > 1 / 10 ** minorUnits + 1e-9
+    if (bound || over || short || before.totalBase > capBase + 0.005) {
       const wanted = round(fixedForeign + sum(units, (unit) => unit.money), 4)
       // Less than that left for the items: every row's money gives way in proportion, and its amount with it.
       if (wanted > capForeign + 1e-9) {

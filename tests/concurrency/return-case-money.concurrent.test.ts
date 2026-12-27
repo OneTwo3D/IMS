@@ -895,6 +895,25 @@ for (const fx of [1, 1.25]) {
   })
 }
 
+test('an agreed amount refunded beside another line\'s units takes no part of the discount reversed with them', { skip }, async () => {
+  // Lines of 50 and 50 with 50 off. One case: 10 agreed for 2 units of the first line, and 2 units of the second (20 less their 10 off).
+  await withCaseRefunds({ ...two, discount: 50 }, async (w) => {
+    await w.batch()
+    await w.ship([5, 5])
+    await w.batch()
+    const { openReturnCase, approveReturnCase } = await import('@/lib/domain/returns/service')
+    const opened = await openReturnCase({ orderId: w.s.orderId, kind: 'UNKNOWN', idempotencyKey: randomUUID(), lines: w.lines.map((id) => ({ salesOrderLineId: id!, qty: 2 })) }, 'SUPPORT', new Date(), w.db)
+    const rows = await w.db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true, salesOrderLineId: true } })
+    await approveReturnCase(opened.id, { actorId: null, lines: rows.map((row) => ({ caseLineId: row.id, route: 'RETURN' as const, ...(row.salesOrderLineId === w.lines[0] ? { agreedNet: 10 } : {}) })) }, new Date(), w.db)
+    assert.equal(await paidRefund(w, opened.id), 20)
+    // 25 was paid for each line: 15 is left of the first and of the second. Goodwill takes 10 of the first's.
+    assert.equal(await paidRefund(w, await caseOn(w, [], [{ kind: 'GOODWILL', agreedNet: 10, salesOrderLineId: w.lines[0]! }])), 10)
+    assert.equal(await paidRefund(w, await caseOn(w, [3])), 5)
+    assert.equal(await paidRefund(w, await caseOn(w, [0, 3])), 15)
+    assert.equal((await refunded(w)).items, 50)
+  })
+})
+
 test('goodwill of 10 or of a penny less gives nearly the same figures', { skip }, async () => {
   // Lines of 10 and 80, 20 off, shipping 10: 3 units of the first and 2 of the second after goodwill on a line or on none.
   for (const line of [null, 0, 1]) {
