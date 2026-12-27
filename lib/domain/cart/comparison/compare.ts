@@ -29,6 +29,14 @@ export function allEqual(parts: PartDiff[]): boolean {
   return parts.length === COMPARED_PARTS.length && parts.every((part) => part.ims !== null && part.diff !== null && toDecimal(part.diff).isZero())
 }
 
+/**
+ * Whether a quote matches an order: complete, all seven parts equal and, where the order's treatment can be told (`wooTreatment`) and the quote
+ * has one, the same scheme. Equal amounts on another scheme are no match: it decides how the sale is declared.
+ */
+export function quoteMatches(woo: WooParts, quote: Quote, wooTreatment: TaxTreatment['scheme'] | null): boolean {
+  return allEqual(comparePartsOf(woo, quote)) && (wooTreatment === null || !quote.treatment || quote.treatment.scheme === wooTreatment)
+}
+
 /** An eBay order's prices are set by eBay: the engine has nothing to match. */
 export function channelSkip(createdVia: unknown): 'other_channel' | null {
   return createdVia === 'ebay' ? 'other_channel' : null

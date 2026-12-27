@@ -155,6 +155,21 @@ test('the schemes differ: FAIL, tax_treatment, also when only VAT and total diff
   assert.deepEqual(said({ live: { ...quoteOf({ duty: '4.00' }), treatment: null } }), ['FAIL', 'duty_quote'])
 })
 
+test('equal amounts do not hide another tax scheme', () => {
+  // All seven parts equal, the order on IOSS and the quote delivered duty paid.
+  const other = quoteOf({ scheme: 'eu_ddp' })
+  assert.deepEqual(said({ live: other }), ['FAIL', 'tax_treatment'])
+  // A changed price can move an order over the 150 EUR limit: a replay of the order's own prices, on the right scheme and with price evidence, proves it.
+  const changed = evidence({ priceChangedSince: true })
+  assert.deepEqual(said({ live: other, replays: MATCHING, evidence: changed }), ['PASS_INPUT_CHANGED', 'price_changed'])
+  assert.deepEqual(said({ live: other, replays: { recorded_prices: quoteOf({ scheme: 'eu_ddp' }) }, evidence: changed }), ['FAIL', 'tax_treatment'])
+  assert.deepEqual(said({ live: other, replays: { sale_as_shop: quoteOf({ scheme: 'eu_ddp' }) } }), ['FAIL', 'tax_treatment'])
+  assert.deepEqual(said({ live: other, replays: { sale_as_shop: quoteOf() } }), ['PASS_INPUT_CHANGED', 'sale_price_kept'])
+  // A scheme that is not known on one side is not compared.
+  assert.deepEqual(said({ live: other, wooTreatment: null }), ['MATCH', null])
+  assert.deepEqual(said({ live: { ...quoteOf(), treatment: null } }), ['MATCH', null])
+})
+
 test('only vat, discounts or total differ, each by at most 0.02, schemes equal: FAIL, rounding', () => {
   assert.deepEqual(said({ live: quoteOf({ vat: '3.62', total: '21.62' }) }), ['FAIL', 'rounding'])
   assert.deepEqual(said({ live: quoteOf({ vat: '3.58', total: '21.58' }), wooTreatment: null }), ['FAIL', 'rounding'])

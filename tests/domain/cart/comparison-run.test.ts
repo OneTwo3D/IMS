@@ -1438,6 +1438,12 @@ test('the replay of the shop behaviour is asked only for a sale line kept from a
   assert.equal(asked, 0)
   assert.equal((await shopSaleReplay(theOldWay, onSale, ask(onSale.quote))).replay, onSale.quote)
   assert.equal(asked, 1)
+  // Equal amounts on another tax scheme are no match: the replay is gone on to, and here the shop's way gives other goods.
+  const exact = quotePartsOf(onSale.quote as CompleteQuote)
+  const other = await shopSaleReplay(exact, onSale, ask(onSale.quote), 'eu_ioss')
+  assert.deepEqual([other.replay, other.shopLike.quote.lines[0]!.net], [undefined, '90.00'])
+  assert.deepEqual(await shopSaleReplay(exact, onSale, ask(onSale.quote), (onSale.quote as CompleteQuote).treatment!.scheme), { shopLike: onSale })
+  assert.equal(asked, 1)
 })
 
 test('a recorded-price replay of an order with a sale line is priced the shop way and keeps its own cause', async () => {

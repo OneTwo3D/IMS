@@ -1,6 +1,6 @@
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { IncompleteReason, Quote, TaxTreatment } from '../quote/types'
-import { allEqual, comparePartsOf, type PartDiff } from './compare'
+import { comparePartsOf, quoteMatches, type PartDiff } from './compare'
 import { BASE_CURRENCY, type ReplayMode, type SkipReason, type WooParts } from './from-wc-order'
 
 /**
@@ -79,7 +79,9 @@ function sameUnitPrices(live: Quote, replay: Quote): boolean {
 }
 
 /**
- * First match wins: skipped; incomplete live quote; all parts equal; the shop's way with a sale item matches; a replay that matches and has its own
+ * A quote MATCHES where all parts are equal and its tax scheme is the order's (`quoteMatches`).
+ *
+ * First match wins: skipped; incomplete live quote; the live quote matches; the shop's way with a sale item matches; a replay that matches and has its own
  * evidence; else the cause of what differs, in the last replay the evidence names that there is, else in the complete quote of the shop's way with a
  * sale item, else in the live quote. `parts` is always the live quote against the order (none of an order without readable amounts).
  *
@@ -92,8 +94,9 @@ export function classify({ woo, live, replays, evidence, wooTreatment, skip, cur
   const verdict = (status: ComparisonStatus, cause: ComparisonCause | null = null): Verdict => ({ status, cause, parts, skipReason: null })
   if (skip !== null || live === null || woo === null) return { ...verdict('SKIPPED'), skipReason: skip }
   if (live.status === 'incomplete') return verdict('FAIL', causeOf(live, woo, wooTreatment))
-  if (allEqual(parts)) return verdict('MATCH')
-  if (replays.sale_as_shop && allEqual(comparePartsOf(woo, replays.sale_as_shop))) return verdict('PASS_INPUT_CHANGED', 'sale_price_kept')
+  const matches = (quote: Quote) => quoteMatches(woo, quote, wooTreatment)
+  if (matches(live)) return verdict('MATCH')
+  if (replays.sale_as_shop && matches(replays.sale_as_shop)) return verdict('PASS_INPUT_CHANGED', 'sale_price_kept')
 
   const fixed = evidence.fixedCurrencyPrice && currency !== BASE_CURRENCY
   const priceEvidence = fixed || evidence.manualEdit || evidence.priceChangedSince
@@ -103,12 +106,12 @@ export function classify({ woo, live, replays, evidence, wooTreatment, skip, cur
 
   for (const { mode, cause } of attempts) {
     const replay = replays[mode]
-    if (replay && allEqual(comparePartsOf(woo, replay)) && (priceEvidence || sameUnitPrices(live, replay))) return verdict('PASS_INPUT_CHANGED', cause)
+    if (replay && matches(replay) && (priceEvidence || sameUnitPrices(live, replay))) return verdict('PASS_INPUT_CHANGED', cause)
   }
 
   const judged = attempts.flatMap(({ mode }) => replays[mode] ?? []).at(-1)
   // A replay that matches and was not let pass says nothing about what differs.
   const fallback = replays.sale_as_shop?.status === 'complete' ? replays.sale_as_shop : live
-  const basis = judged && !allEqual(comparePartsOf(woo, judged)) ? judged : fallback
+  const basis = judged && !matches(judged) ? judged : fallback
   return verdict('FAIL', causeOf(basis, woo, wooTreatment))
 }
