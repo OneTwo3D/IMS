@@ -50,7 +50,7 @@ import { roundDecimalNumber } from '@/lib/domain/sales/sales-order-write-model'
  * invoice id, IMS cannot mutate that accounting document through this create
  * queue; attempts are logged so post-push changes are not silently dropped.
  */
-export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boolean; client?: typeof db; enqueueInTx?: boolean; updateInTx?: boolean; onUpdateOutcome?: (outcome: { queued: boolean; reason?: string }) => void }): Promise<void> {
+export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boolean; client?: typeof db; enqueueInTx?: boolean; updateInTx?: boolean; onUpdateOutcome?: (outcome: { queued: boolean; reason?: string }) => void; /** Staff had the invoice built again (invoice-rebuild.ts): a first invoice under a posting key of its own, keeping the number and date of the row it replaces. */ rebuild?: { keySuffix: string; invoiceNumber: string | null; date: string | null } }): Promise<void> {
   // `client` is the creating transaction when the order is not committed yet (the pre-commit reconciliation of a live order).
   const reader = options?.client ?? db
   const so = await reader.salesOrder.findUnique({
@@ -231,11 +231,14 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // o3d-k26m.1: prefer the number already recorded on the order over one derived here. See
   // lib/domain/accounting/sales-invoice-number.ts — the create is an upsert on InvoiceNumber, so
   // two routes deriving two numbers for one order post two documents.
-  const { invoiceNumber: accountingInvoiceNumber } = resolveSalesInvoiceNumberForPost({
-    persistedInvoiceNumber: so.invoiceNumber,
-    fallbackPrefix: manualPrefix,
-    orderReference: orderNumber,
-  })
+  // A rebuilt invoice keeps the number of the row it replaces, whatever the settings would derive today.
+  const { invoiceNumber: accountingInvoiceNumber } = options?.rebuild?.invoiceNumber
+    ? { invoiceNumber: options.rebuild.invoiceNumber }
+    : resolveSalesInvoiceNumberForPost({
+        persistedInvoiceNumber: so.invoiceNumber,
+        fallbackPrefix: manualPrefix,
+        orderReference: orderNumber,
+      })
 
   // A first post is dated today; an UPDATE of a posted invoice keeps the date the invoice already has: the date in the payload of the row that posted it, else the storefront creation day, else the stored stamp.
   // None readable: the update is refused (never today's date, which would move the invoice into the period of the edit).
@@ -304,7 +307,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     contactName: so.customerName ?? 'Unknown',
     contactEmail: so.customerEmail ?? undefined,
     // An UPDATE of a posted invoice keeps the ORIGINAL document date (an edit or a return-exchange on 2 Oct must not move a 30 Sep invoice into the next VAT period); see originalSalesInvoiceDay.
-    date: paidDay ?? documentDay ?? today,
+    date: paidDay ?? options?.rebuild?.date ?? documentDay ?? today,
     ...(dateUnknown ? { dateUnknown: true } : {}),
     currency: so.currency,
     // Stamp IMS's FX rate on the document so Xero doesn't apply
@@ -518,7 +521,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       referenceType: 'SalesOrder',
       referenceId: so.id,
       payload: document,
-      idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, document),
+      idempotencyKey: accountingPayloadKey(options.rebuild ? `sales-invoice:${so.id}:${options.rebuild.keySuffix}` : `sales-invoice:${so.id}`, document),
       chartConnector: settings.connector,
     })
     // A refusal (the chart was retired, the connector moved, ...) rolls the whole transaction back; a shadow recorded by the producer-side hold, and a

@@ -1,0 +1,255 @@
+import '../helpers/xero-attested.ts'
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+
+import { completionShop } from '../helpers/cart-completion-world'
+import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+
+/**
+ * "BUILD AGAIN" FOR A WEBSHOP INVOICE, against a real database and the real Xero poster; only the Xero transport is faked. A setting changes after an invoice was
+ * queued, the poster refuses it before anything leaves, staff correct the setting and have the invoice built from the order again. And the other side: a row whose post
+ * may have landed is never built again. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-invoice-rebuild.test.ts would have been skipped')
+}
+process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
+process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = 'false'
+
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
+mock.module('@/lib/domain/cart/checkout/cross-border', { namedExports: { CROSS_BORDER_INVOICING_READY: true } })
+let actor: string | null = null
+const session = async () => ({ user: { id: actor, role: 'ADMIN' } })
+const permissions: string[] = []
+
+const DUTY_CONFIG = { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }
+const DUTY = { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } }
+
+/** What the fake Xero does with a sales invoice POST, and what the row held at the instant the POST left. */
+const ledger = { mode: 'accept' as 'accept' | 'timeout', holds: null as string | null, posts: [] as Array<{ number: string; stampedOnRow: string | null; lines: Array<{ AccountCode: string }> }> }
+
+type Payload = Record<string, unknown> & { invoiceNumber: string; date: string; _idempotencyKey: string; lines: Array<{ accountCode: string; noTaxKind?: string }> }
+
+test('build a webshop invoice again', { skip }, async (t) => {
+  const world = await completionShop()
+  const { shop, item } = world
+  const { db, basket, deps } = shop
+  const auth = await import('@/lib/auth/server')
+  mock.module('@/lib/auth/server', {
+    namedExports: { ...auth, requirePermission: async (name: string) => { permissions.push(name); return session() }, requireInternalUser: session },
+  })
+  const api = await import('@/lib/connectors/xero/api')
+  const egress = await import('@/lib/connectors/accounting-egress-authorization')
+  mock.module('@/lib/connectors/xero/api', {
+    namedExports: {
+      ...api,
+      xeroGet: async (path: string) => path.startsWith('Contacts')
+        ? { ok: true, status: 200, data: { Contacts: [{ ContactID: 'contact-1', Name: 'x', ContactStatus: 'ACTIVE' }] } }
+        : { ok: false, status: 404, error: `not served by the test ledger: ${path}` },
+      xeroPost: async (path: string, body: { InvoiceNumber?: string; LineItems?: Array<{ AccountCode: string }> }) => {
+        const refusal = await egress.accountingEgressRefusal('xero', { tenantId: 'tenant-cart-test' })
+        if (refusal) return { ok: false, status: 0, error: refusal }
+        if (path !== 'Invoices') return { ok: false, status: 400, error: `not taken by the test ledger: ${path}` }
+        const row = await db.accountingSyncLog.findFirst({ where: { attemptedInvoiceNumber: body.InvoiceNumber!, status: 'PROCESSING' }, select: { attemptedInvoiceNumber: true } })
+        ledger.posts.push({ number: body.InvoiceNumber!, stampedOnRow: row?.attemptedInvoiceNumber ?? null, lines: body.LineItems! })
+        if (ledger.mode === 'timeout') throw new Error('The operation was aborted due to timeout')
+        return { ok: true, status: 200, data: { Invoices: [{ InvoiceID: `xi-${body.InvoiceNumber}`, InvoiceNumber: body.InvoiceNumber, Status: 'AUTHORISED' }] } }
+      },
+    },
+  })
+  const claim = await import('@/lib/connectors/xero/invoice-number-claim')
+  mock.module('@/lib/connectors/xero/invoice-number-claim', {
+    namedExports: { ...claim, lookupXeroInvoiceNumberClaim: async () => ({ ok: true, tenantId: 'tenant-cart-test', claims: ledger.holds ? [{ invoiceId: 'xi-someone-elses', invoiceNumber: ledger.holds, status: 'AUTHORISED', contactName: 'x' }] : [] }) },
+  })
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
+  const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
+  const processor = await import('@/lib/connectors/xero/sync-processor')
+  const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
+  const actions = await import('@/app/actions/accounting-sync')
+  const xeroActions = await import('@/app/actions/xero-sync')
+  await (await import('../helpers/xero-orphan-jobs.ts')).clearOrphanedXeroJobs(db)
+
+  actor = (await db.user.create({ data: { email: `staff-${shop.RUN.toLowerCase()}@example.test`, name: 'Staff Member', passwordHash: 'x', role: 'ADMIN' } as never, select: { id: true } })).id
+  const bankAccount = `bank-${shop.RUN.toLowerCase()}`
+  await db.accountingAccount.create({ data: { connector: 'xero', externalAccountId: bankAccount, code: bankAccount, name: 'Webshop bank', type: 'BANK' } as never })
+  // What a receipt's registration needs, so that the invoice's follow-up really queues one.
+  const paymentSettings: [string, string][] = [['xero_sync_invoice_payment', 'true'], ['accounting_payment_account_map', JSON.stringify({ 'fake:GBP': bankAccount })]]
+  for (const [key, value] of paymentSettings) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  t.after(async () => {
+    await db.setting.deleteMany({ where: { key: { in: paymentSettings.map(([key]) => key) } } })
+    await db.accountingAccount.deleteMany({ where: { externalAccountId: bankAccount } })
+    await db.user.deleteMany({ where: { id: actor! } })
+    await world.cleanUp()
+  })
+
+  const BUYER = { name: 'Zebediah Quillfeather', phone: null }
+  /** A paid DDP order to Germany (goods over the IOSS threshold, with its duty fee on the fee account) and its queued invoice. */
+  async function ordered() {
+    const bought = await item('200.00')
+    const email = world.email()
+    const address = { country: 'DE', postcode: '10115', city: 'Town', line1: '1 Test Street' }
+    const cart = await basket([{ productId: bought.id, quantity: 1 }], { shipTo: address, contact: { ...BUYER, email } })
+    const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
+    const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
+    const now = new Date()
+    const using = deps({ overrides: { dutyConfig: DUTY_CONFIG, euFeeConfig: {}, duty: DUTY } } as Partial<DepsOptions>)
+    const priced = await quote(cartToQuoteInput(cart.view, now), using)
+    assert.equal(priced.status, 'complete', JSON.stringify(priced))
+    const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    assert.ok(started.ok, JSON.stringify(started))
+    const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
+    const paid = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
+    assert.ok(paid.ok && paid.status === 'PAID', JSON.stringify(paid))
+    const done = await completeCheckout(started.checkout.id, new Date(), { provider })
+    assert.ok(done.ok, JSON.stringify(done))
+    const [row] = await invoices(done.orderId)
+    return { orderId: done.orderId, row: row!, email }
+  }
+  const invoices = (orderId: string) => db.accountingSyncLog.findMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
+  const payloadOf = (row: { payload: unknown }) => row.payload as Payload
+  const feeAccounts = (row: { payload: unknown }) => payloadOf(row).lines.filter((l) => l.noTaxKind === 'fee-no-tax').map((l) => l.accountCode)
+  const feeAccountSetting = (value: string) => db.setting.update({ where: { key: 'xero_eu_fee_account' }, data: { value } })
+  /** Send one row on its last attempt, so that a failure settles it FAILED. */
+  async function send(syncLogId: string) {
+    await db.accountingSyncLog.update({ where: { id: syncLogId }, data: { retryCount: 4 } })
+    await processor.processPendingXeroSync()
+    return db.accountingSyncLog.findUniqueOrThrow({ where: { id: syncLogId } })
+  }
+  const snapshot = async (orderId: string) => ({
+    rows: (await invoices(orderId)).map((r) => [r.id, r.status, r.attemptRevision, r.errorMessage, r.abandonedBeforeRemoteCall]),
+    events: (await db.accountingEvent.findMany({ where: { sourceEntityId: orderId }, orderBy: { id: 'asc' }, select: { status: true } })).map((e) => e.status),
+    log: await db.activityLog.count({ where: { entityId: orderId, action: 'sales_invoice_built_again' } }),
+  })
+  const listed = async (syncLogId: string) => (await xeroActions.getXeroSyncLogs(200)).find((r) => r.id === syncLogId)?.canBuildAgain ?? false
+  const press = (row: { id: string; attemptRevision: number }) => actions.buildSalesInvoiceAgain(row.id, row.attemptRevision)
+
+  await t.test('a fee account changed after queueing: refused before anything left, corrected, built again and posted', async () => {
+    const { orderId, row: queued, email } = await ordered()
+    assert.deepEqual(feeAccounts(queued), ['232'])
+    await feeAccountSetting('233')
+    const before = ledger.posts.length
+    const failed = await send(queued.id)
+    assert.equal(failed.status, 'FAILED', String(failed.errorMessage))
+    assert.match(String(failed.errorMessage), /Build again/)
+    assert.equal(ledger.posts.length, before, 'nothing was sent')
+    assert.equal(failed.attemptedInvoiceNumber, null, 'a refusal before the number stamp leaves the number empty')
+    // The real poster claimed it (and its lease renewal dropped the custody stamp, as it does on every entry).
+    assert.deepEqual([failed.attemptRevision, failed.attemptStampingCustodyAt], [1, null])
+    assert.equal(await listed(failed.id), true, 'the button is shown')
+
+    permissions.length = 0
+    const result = await press(failed)
+    assert.deepEqual(permissions, ['sync'], 'the permission Retry asks for')
+    assert.equal(result.success, true, result.error)
+
+    const [old, fresh, ...rest] = await invoices(orderId)
+    assert.equal(rest.length, 0)
+    assert.deepEqual([old!.status, old!.abandonedBeforeRemoteCall], ['CANCELLED', true])
+    assert.match(String(old!.errorMessage), /built again[\s\S]*Prior error:/)
+    assert.equal(fresh!.status, 'PENDING')
+    assert.deepEqual(feeAccounts(fresh!), ['233'], 'built under the settings now in force')
+    assert.equal(payloadOf(fresh!).invoiceNumber, payloadOf(queued).invoiceNumber)
+    assert.equal(result.invoiceNumber, payloadOf(queued).invoiceNumber)
+    assert.equal(payloadOf(fresh!).date, payloadOf(queued).date)
+    assert.notEqual(payloadOf(fresh!)._idempotencyKey, payloadOf(queued)._idempotencyKey)
+
+    const entry = await db.activityLog.findFirstOrThrow({ where: { entityId: orderId, action: 'sales_invoice_built_again' } })
+    assert.equal(entry.userId, actor)
+    const text = `${entry.description} ${JSON.stringify(entry.metadata)}`
+    for (const secret of ['Zebediah', 'Quillfeather', email, 'Test Street']) assert.ok(!text.includes(secret), `no buyer data: ${secret}`)
+
+    assert.equal((await press(failed)).success, false, 'a second press finds the row changed')
+    assert.equal((await invoices(orderId)).length, 2)
+
+    ledger.mode = 'accept'
+    await processor.processPendingXeroSync()
+    const posted = ledger.posts.slice(before)
+    assert.deepEqual(posted.map((p) => [p.number, p.stampedOnRow]), [[payloadOf(queued).invoiceNumber, payloadOf(queued).invoiceNumber]], 'one POST, with the number already on the row')
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })
+    assert.equal(order.accountingInvoiceId, `xi-${payloadOf(queued).invoiceNumber}`)
+    assert.equal(order.invoicingState, 'FULLY_INVOICED')
+    // The receipt that waits for the invoice is keyed by the order: the new row's follow-up queues it.
+    const payments = await db.accountingSyncLog.findMany({ where: { referenceId: orderId, type: { in: ['INVOICE_PAYMENT'] as never } } })
+    assert.equal(await db.payment.count({ where: { orderId } }), 1, 'PRECONDITION: the webshop receipt is recorded')
+    assert.equal(payments.length, 1, JSON.stringify(await db.activityLog.findMany({ where: { entityId: orderId }, select: { action: true, description: true } })))
+    assert.equal(await listed(old!.id), false)
+  })
+
+  await t.test('a setting still wrong refuses with the staff sentence and changes nothing', async () => {
+    await feeAccountSetting('232')
+    const { orderId, row: queued } = await ordered()
+    await feeAccountSetting('233')
+    const failed = await send(queued.id)
+    assert.equal(failed.status, 'FAILED')
+    await feeAccountSetting('')
+    const before = await snapshot(orderId)
+    const result = await press(failed)
+    assert.equal(result.success, false)
+    assert.match(result.error!, /"EU landed-cost fees" account is not set/)
+    assert.deepEqual(await snapshot(orderId), before)
+  })
+
+  await t.test('a post that timed out keeps the number on the row: refused, also after Retry', async () => {
+    await feeAccountSetting('232')
+    const { orderId, row: queued } = await ordered()
+    ledger.mode = 'timeout'
+    const failed = await send(queued.id)
+    ledger.mode = 'accept'
+    assert.equal(failed.status, 'FAILED', String(failed.errorMessage))
+    assert.equal(failed.attemptedInvoiceNumber, payloadOf(queued).invoiceNumber)
+    assert.equal(await listed(failed.id), false, 'no button')
+    const refused = await press(failed)
+    assert.equal(refused.success, false)
+    assert.match(refused.error!, new RegExp(`Look in Xero for invoice ${payloadOf(queued).invoiceNumber}`))
+    assert.match(refused.error!, /settle the row/)
+
+    const retried = await actions.retryFailedAccountingSync(failed.id, failed.attemptRevision)
+    assert.equal(retried.success, true, retried.error)
+    const pending = await db.accountingSyncLog.findUniqueOrThrow({ where: { id: failed.id } })
+    assert.deepEqual([pending.status, pending.attemptedInvoiceNumber], ['PENDING', payloadOf(queued).invoiceNumber])
+    const after = await rebuildOrderInvoice({ orderId, userId: actor })
+    assert.equal(after.ok, false)
+    assert.match((after as { error: string }).error, /Look in Xero/)
+    assert.equal((await invoices(orderId)).length, 1)
+    await db.accountingSyncLog.update({ where: { id: failed.id }, data: { status: 'FAILED' } })
+  })
+
+  await t.test('after a rebuild, Xero already holds the number and IMS has no invoice id: the poster refuses and sends nothing', async () => {
+    await feeAccountSetting('232')
+    const { orderId, row: queued } = await ordered()
+    const rebuilt = await rebuildOrderInvoice({ orderId, userId: actor })
+    assert.ok(rebuilt.ok, JSON.stringify(rebuilt))
+    const before = ledger.posts.length
+    ledger.holds = payloadOf(queued).invoiceNumber
+    const refused = await send(rebuilt.syncLogId)
+    ledger.holds = null
+    assert.equal(refused.status, 'FAILED', String(refused.errorMessage))
+    assert.match(String(refused.errorMessage), /ALREADY HOLDS that number/)
+    assert.equal(ledger.posts.length, before)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })).accountingInvoiceId, null)
+  })
+
+  await t.test('no row at all, and a row never claimed', async () => {
+    const { orderId, row: queued } = await ordered()
+    const replaced = await rebuildOrderInvoice({ orderId, userId: actor })
+    assert.equal(replaced.ok, true, JSON.stringify(replaced))
+    assert.deepEqual((await invoices(orderId)).map((r) => [r.id === queued.id, r.status]), [[true, 'CANCELLED'], [false, 'PENDING']])
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' } })
+    const made = await rebuildOrderInvoice({ orderId, userId: actor })
+    assert.equal(made.ok, true, JSON.stringify(made))
+    assert.deepEqual((await invoices(orderId)).map((r) => r.status), ['PENDING'])
+  })
+
+  await t.test('with sales invoice posting switched off nothing is changed', async () => {
+    const { orderId } = await ordered()
+    await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'off' } })
+    const before = await snapshot(orderId)
+    const result = await rebuildOrderInvoice({ orderId, userId: actor })
+    assert.equal(result.ok, false)
+    assert.deepEqual(await snapshot(orderId), before)
+    await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'submitted' } })
+  })
+})

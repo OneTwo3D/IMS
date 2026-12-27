@@ -2341,8 +2341,20 @@ An order made by the IMS's own webshop checkout (not open yet) has no link to Wo
 
 - **An invoice that cannot be treated is not queued.** A missing account (IOSS/VOEC, DDP, fees or rounding), a zero-rated type the stored Xero list does not prove, or an order whose VAT no longer matches what was recorded refuses the whole step, and nothing is saved. There is no held invoice and nothing to import again. At checkout the missing setting stops the basket before payment. The accounts are set under Integrations, Xero, Accounts. If it goes missing after payment, the checkout stays paid and is listed on Sync > Exceptions with the setting named; "Try again" completes it once the setting is back.
 - **Editing the order.** An update of a posted invoice is treated again. An edit that changes the order's VAT total is refused, because the recorded VAT no longer matches. An untreated update never replaces a treated invoice.
-- **Credit notes** are raised as for other orders, with the scheme's VAT reversed. A DDP duty fee bears no VAT and carries no VAT rate, so a refund of the fee line itself is refused, as on an imported order.
-- **A setting changed between queueing and posting.** The posting is refused (the regime settings changed). Restoring the setting and retrying the row on Sync posts it. IMS has no action that rebuilds a queued webshop invoice with the new setting: where the new value is the right one, the invoice has to be raised in Xero by hand and the row settled on Sync.
+- **Credit notes** are raised as for other orders, with the scheme's VAT reversed. A DDP duty fee bears no VAT and carries no VAT rate; a refund of the fee line is credited with No VAT on the account the invoice used (see *Fees the invoice posted with no VAT* under Refund Handling).
+- **A setting changed between queueing and posting.** The posting is refused (the regime settings changed). **Retry** re-sends the stored document, so it posts once the previous setting is restored. Where the new value is the right one, use **Build again** on the failed row (below).
+
+**Build again.** After a wrong setting is corrected, **Build again**, next to **Retry** on a failed sales invoice row on /sync, builds the invoice from the order with the settings as they are now, keeps its invoice number and date, and queues it to be sent. It needs the same permission as Retry. The failed row becomes Cancelled, and the activity log records who did it.
+
+It is offered only for an order made in IMS or in its webshop, with no imported WooCommerce link, and only when nothing of the order's invoice can have reached Xero. It is not offered, or it refuses with the reason, when:
+
+- an invoice of the order is recorded as posted, or is being sent now;
+- the row carries the number stamp, which the poster writes just before it sends: the request may have reached Xero, also after **Retry** was pressed. Look in Xero for that invoice number first, then settle the row on /sync;
+- an earlier invoice row of the order was cancelled without proof that nothing was sent, or IMS cannot tell what happened to it;
+- a queued row is waiting to be sent again by itself (wait until it shows Failed);
+- a setting is still wrong. The message names it and nothing changes.
+
+If Xero turns out to hold the invoice number already, the posting refuses it as for any other invoice and sends nothing.
 
 ### EU IOSS / VOEC / DDP go-live: shadow comparison and cut-over runbook
 

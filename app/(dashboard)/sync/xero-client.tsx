@@ -57,6 +57,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { describeSyncRowSettleability, isOperatorAssertedSettlement } from '@/lib/domain/accounting/sync-row-settlement'
 import { describeDocumentIdClaim, describeLedgerStanding, documentIdText } from '@/lib/domain/accounting/ledger-standing-display'
 import { SettleSyncRowControl } from './settle-sync-row-control'
+import { BuildInvoiceAgainControl } from './build-invoice-again-control'
 import { LedgerCheckControl } from './ledger-check-control'
 import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-control'
 import { ResolveReliefControl } from './resolve-relief-control'
@@ -1349,6 +1350,9 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                                 >
                                   {retryingId === log.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
                                 </Button>
+                                {log.canBuildAgain && (
+                                  <BuildInvoiceAgainControl syncLogId={log.id} attemptRevision={log.attemptRevision ?? 0} onDone={(message) => { setRetryMsg(message); router.refresh() }} />
+                                )}
                                 {/*
                                   o3d-0m56: the way out of a payment that reached the ledger but lost
                                   its response. Retrying it is refused for ever (the ledger holds it),

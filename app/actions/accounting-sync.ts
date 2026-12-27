@@ -109,6 +109,8 @@ export type AccountingSyncLogRow = {
   abandonedBeforeRemoteCall: boolean | null
   syncedAt: string | null
   createdAt: string
+  /** A FAILED sales invoice row whose invoice may be built again from its order (buildSalesInvoiceAgain). */
+  canBuildAgain?: boolean
 }
 
 export type AccountingConnectorSettings = Record<string, string>
@@ -755,6 +757,23 @@ export async function retryFailedAccountingSync(
   // The bulk confirmation is enforced inside the connector's retry, which every caller reaches.
   const connector = await getActiveAccountingConnector()
   return (connector ?? getAccountingConnector('xero')).retryFailedSync(entryId, expectedAttemptRevision, bulkConfirmation)
+}
+
+/**
+ * Have the sales invoice of a FAILED row built again from its order (orders made in IMS or in its webshop). The same permission as Retry. Which rows allow it, and why,
+ * is lib/domain/sales/invoice-rebuild-rule.ts.
+ */
+export async function buildSalesInvoiceAgain(
+  entryId: string,
+  expectedAttemptRevision: number,
+): Promise<{ success: boolean; invoiceNumber?: string | null; error?: string }> {
+  const session = await requirePermission('sync')
+  const row = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { type: true, referenceType: true, referenceId: true } })
+  if (!row || row.type !== 'SALES_INVOICE' || row.referenceType !== 'SalesOrder') return { success: false, error: 'That row is not a sales invoice of an order. Reload the page.' }
+  const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
+  const result = await rebuildOrderInvoice({ orderId: row.referenceId, clicked: { syncLogId: entryId, attemptRevision: expectedAttemptRevision }, userId: session.user.id ?? null })
+  revalidatePath('/sync')
+  return result.ok ? { success: true, invoiceNumber: result.invoiceNumber } : { success: false, error: result.error }
 }
 
 /**

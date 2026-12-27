@@ -15,6 +15,16 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/sales/invoice-rebuild-rule.ts::rowRefusal::id-read#1", class: "GUARD",
+    reason: "Build again REFUSES a row that names a document id (the invoice may exist): the id is read to refuse, never to count a row as posted." },
+  { key: "lib/domain/sales/invoice-rebuild-rule.ts::rowRefusal::cmp-synced#1", class: "GUARD",
+    reason: "Build again REFUSES over a SYNCED row, posted or asserted alike; read to refuse, nothing is counted as posted." },
+  { key: "lib/domain/sales/invoice-rebuild-rule.ts::rowRefusal::cmp-cancelled#1", class: "GUARD",
+    reason: "Build again asks ledgerStanding of every CANCELLED row and passes only PROVEN_NOT_POSTED or ASSERTED_NOT_POSTED (the number check of the poster stays behind the second); a shadow or an unproven cancellation refuses." },
+  { key: "lib/domain/sales/invoice-rebuild.ts::rebuildOrderInvoice::cmp-cancelled#1", class: "GUARD",
+    reason: "Picks the rows still to be retired, after invoiceRebuildRefusal has already judged every row; a CANCELLED row is left as it is." },
+  { key: "lib/domain/sales/invoice-rebuild.ts::rebuildOrderInvoice::where-admits-synced#1", class: "GUARD",
+    reason: "The compare-and-swap that retires a row: it writes only while the row is still in the status and attempt just read under its lock, with no document id and no number stamp. The rule has refused a SYNCED row before this." },
   { key: "lib/domain/accounting/journal-verified-in-ledger.ts::confirmJournalVerifiedInLedger::where-admits-synced#1", class: "GUARD",
     reason: "The audited verified-in-ledger action's compare-and-swap: the write lands only while the row is STILL in the exact status, attempt, document id and basis the operator was shown (the status is the row's own value read a moment earlier, so the clause is not a literal). It narrows the write to the shown row; the row's shape was already judged by ledgerStanding and workSlotStanding." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::closeOne::cmp-synced#1", class: "GUARD",
