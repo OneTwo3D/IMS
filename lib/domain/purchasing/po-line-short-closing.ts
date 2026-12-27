@@ -50,6 +50,8 @@ import { lockLandedCostRevaluationScope } from '@/lib/domain/wms/transfer-asn-lo
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { assertNoLiveAsnForRetirement, PoLiveAsnRefusedError, settleCloseShortRevaluation } from '@/lib/domain/purchasing/po-close-short'
 import { postPoShortWriteOffJournalTx, postPoShortWriteOffUndoJournalTx } from '@/lib/domain/purchasing/po-short-write-off-journal'
+import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
+import { linkExistingCreditNote, postedNoteTransitWarning, readLinkablePieces } from '@/lib/domain/purchasing/po-short-credit-link'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
 import { isShortClosingCredit, SHORT_CLOSING_CREDIT_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
 import { billCreditRate, billIsFxManaged } from '@/lib/domain/purchasing/purchase-bill-fx'
@@ -88,12 +90,7 @@ async function inFreshTransaction<T>(work: (tx: Prisma.TransactionClient) => Pro
   }
 }
 
-export class PoShortClosingRefusal extends Error {
-  constructor(message: string, readonly status: 404 | 409 | 422 = 422) {
-    super(message)
-    this.name = 'PoShortClosingRefusal'
-  }
-}
+export { PoShortClosingRefusal }
 
 export type PoShortResolutionValue = 'SUPPLIER_REFUND' | 'WRITTEN_OFF'
 
@@ -130,6 +127,8 @@ export type ClosePoLineShortInput = {
   userId: string
   /** The chart, read BEFORE the transaction (`tryReadLandedCostChartBeforeTx`): it names the connector the write-off posts to. */
   chart: LandedCostChartRead
+  /** Supplier refund: credit notes already on the order that are for these units, at most one per bill. Each is linked instead of drafting. */
+  linkCreditNoteIds?: string[]
   /** What the person was shown as missing when they chose the quantity; a different number now refuses. Not part of what a repeat must match. */
   expectedMissing?: number
   /** What the preview said; the page sends it. Not part of what a repeat must match. */
@@ -353,12 +352,12 @@ export function postingOffWarning(amount: Decimal, currency: string, before = fa
 /** One DRAFT supplier credit note per bill with a piece, linked from the piece. Returns what it could not draft as warnings. */
 async function draftShortCredits(
   tx: Prisma.TransactionClient,
-  input: { po: LockedPo; closingId: string; sku: string; userId: string },
+  input: { po: LockedPo; closingId: string; sku: string; userId: string; pieceIds?: readonly string[] },
 ): Promise<{ drafts: ShortClosingCreditDraft[]; warnings: string[] }> {
   const drafts: ShortClosingCreditDraft[] = []
   const warnings: string[] = []
   const pieces = await tx.purchaseOrderLineShortClosingBill.findMany({
-    where: { closingId: input.closingId },
+    where: { closingId: input.closingId, creditNoteId: null, ...(input.pieceIds ? { id: { in: [...input.pieceIds] } } : {}) },
     include: { purchaseInvoice: { include: { lines: true, supplierCreditNotes: { select: { amountForeign: true } } } } },
     orderBy: { purchaseInvoiceId: 'asc' },
   })
@@ -391,26 +390,57 @@ async function draftShortCredits(
       },
       select: { id: true },
     })
-    await tx.purchaseOrderLineShortClosingBill.update({ where: { id: piece.id }, data: { creditNoteId: note.id } })
+    await tx.purchaseOrderLineShortClosingBill.update({ where: { id: piece.id }, data: { creditNoteId: note.id, creditNoteByHand: false } })
     drafts.push({ id: note.id, reference, amountForeign: amount.toNumber(), currency: input.po.currency, purchaseInvoiceId: bill.id })
   }
   return { drafts, warnings }
 }
 
+/** Each chosen note takes the closing's piece on its own bill. */
+async function linkChosenNotes(tx: Prisma.TransactionClient, input: { poId: string; closingId: string; noteIds: readonly string[] }): Promise<string[]> {
+  const warnings: string[] = []
+  const used = new Set<string>()
+  for (const noteId of [...input.noteIds].sort()) {
+    const note = await tx.supplierCreditNote.findFirst({ where: { id: noteId, poId: input.poId }, select: { purchaseInvoiceId: true } })
+    const piece = note?.purchaseInvoiceId
+      ? await tx.purchaseOrderLineShortClosingBill.findFirst({ where: { closingId: input.closingId, purchaseInvoiceId: note.purchaseInvoiceId }, select: { id: true } })
+      : null
+    if (!note?.purchaseInvoiceId || !piece) throw new PoShortClosingRefusal('That credit note is against another bill than these units.')
+    if (used.has(piece.id)) throw new PoShortClosingRefusal('Choose one credit note for each bill.')
+    used.add(piece.id)
+    const pieces = await readLinkablePieces(tx, { poId: input.poId, billId: note.purchaseInvoiceId, pieceIds: [piece.id] })
+    const warning = await linkExistingCreditNote(tx, { poId: input.poId, creditNoteId: noteId, pieces, whileClosing: true })
+    if (warning) warnings.push(warning)
+  }
+  return warnings
+}
+
 /** A supplier credit entered by hand may already pay for the missing units; nothing links it to them, so the operator is asked. */
-export async function handEnteredCreditWarnings(tx: Prisma.TransactionClient, po: LockedPo, before = false): Promise<string[]> {
+export async function handEnteredCreditWarnings(
+  tx: Prisma.TransactionClient,
+  po: LockedPo,
+  before = false,
+  /** Notes the preview offers to link, and whether each is of these units' value: said to be chosen, not to be a reason against a refund. */
+  offered: ReadonlyMap<string, boolean> = new Map(),
+): Promise<string[]> {
   const notes = await tx.supplierCreditNote.findMany({
     where: { poId: po.id, isReturnGenerated: false },
-    select: { reference: true, creditNoteNumber: true, amountForeign: true, currency: true, status: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT },
+    select: { id: true, reference: true, creditNoteNumber: true, amountForeign: true, currency: true, status: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   })
   const byHand = notes.filter((note) => !isShortClosingCredit(note))
-  if (byHand.length === 0) return []
-  const list = byHand
+  const sentence = (list: typeof byHand, advice: string) => (list.length === 0 ? [] : [`${po.reference} already has a supplier credit note: ${list
     .map((note) => `${note.creditNoteNumber ?? note.reference} (${toDecimal(note.amountForeign).toFixed(2)} ${note.currency}, ${note.status.toLowerCase()})`)
-    .join(', ')
-  return [`${po.reference} already has a supplier credit note: ${list}. Check first that it does not already pay for these units; if it does, ${before ? 'do not close them as a supplier refund' : 'undo this closing'}.`]
+    .join(', ')}. ${advice}`])
+  return [
+    ...sentence(byHand.filter((note) => offered.get(note.id) === true), 'If it is for these units, choose it below.'),
+    // Of another amount it cannot be linked to all of them, and it may pay for them among other things.
+    ...sentence(byHand.filter((note) => offered.get(note.id) === false), 'If it is for these units, choose it below. If it pays for them and something else, do not close them as a supplier refund.'),
+    ...sentence(byHand.filter((note) => !offered.has(note.id)), `Check first that it does not already pay for these units; if it does, ${before ? 'do not close them as a supplier refund' : 'undo this closing'}.`),
+  ]
 }
+
+const closingLinkFingerprint = (ids: readonly string[] | undefined) => (ids?.length ? JSON.stringify([...ids].sort()) : '')
 
 async function readSavedClosing(
   tx: Prisma.TransactionClient,
@@ -426,7 +456,10 @@ async function readSavedClosing(
   if (!saved) return null
   const same = saved.poLineId === input.poLineId && saved.resolution === input.resolution
     && toDecimal(saved.qty).eq(toDecimal(input.qty)) && (saved.note ?? '') === (input.note?.trim() ?? '')
-  if (!same) throw new PoShortClosingRefusal(new RequestIdClaimedError().message, 409)
+  const asked = await tx.poShortCreditRequest.findUnique({ where: { requestId: input.requestId }, select: { fingerprint: true } })
+  if (!same || (asked?.fingerprint ?? '') !== closingLinkFingerprint(input.linkCreditNoteIds)) {
+    throw new PoShortClosingRefusal(new RequestIdClaimedError().message, 409)
+  }
   return {
     closingId: saved.id,
     poId: saved.poLine.po.id,
@@ -486,6 +519,9 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
   if (!input.requestId) throw new PoShortClosingRefusal('A request id is required.')
   if (!qty.gt(0) || !qty.eq(roundQuantity(qty, 4))) throw new PoShortClosingRefusal('Enter a quantity above zero, with at most 4 decimal places.')
   const note = input.note?.trim() || null
+
+  const links = input.linkCreditNoteIds ?? []
+  if (links.length > 0 && input.resolution !== 'SUPPLIER_REFUND') throw new PoShortClosingRefusal('A credit note can only be linked to units closed as a supplier refund.')
 
   await claimRequestId(tx, input.requestId, 'short_closing')
   const saved = await readSavedClosing(tx, input)
@@ -574,15 +610,26 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
       }
     }
   } else if (input.resolution === 'SUPPLIER_REFUND') {
+    warnings.push(...await linkChosenNotes(tx, { poId: po.id, closingId: closing.id, noteIds: input.linkCreditNoteIds ?? [] }))
     const drafted = await draftShortCredits(tx, { po, closingId: closing.id, sku, userId: input.userId })
     creditNotes = drafted.drafts
     warnings.push(...drafted.warnings)
   }
 
+  if (links.length > 0) {
+    await tx.poShortCreditRequest.create({
+      data: { requestId: input.requestId, kind: 'short_closing', fingerprint: closingLinkFingerprint(links), createdById: input.userId },
+    })
+  }
+
   if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po))
 
   // Compared with what was done, under the locks, before anything is committed: a throw takes all of it back.
-  if (input.shown && !sameAsShown(input.shown, {
+  // A bill whose units were linked to a note a person entered gets no draft, whatever the preview said it would draft.
+  const linkedBills = links.length === 0 ? new Set<string>() : new Set((await tx.purchaseOrderLineShortClosingBill.findMany({
+    where: { closingId: closing.id, creditNoteByHand: true }, select: { purchaseInvoiceId: true },
+  })).map((piece) => piece.purchaseInvoiceId))
+  if (input.shown && !sameAsShown({ ...input.shown, drafts: input.shown.drafts.filter((d) => !linkedBills.has(d.purchaseInvoiceId)) }, {
     billedQty: num(billedQty),
     bills: pieces.map((piece) => ({ purchaseInvoiceId: piece.bill.id, qty: num(piece.qty) })),
     drafts: creditNotes.map((note) => ({ purchaseInvoiceId: note.purchaseInvoiceId, amountForeign: note.amountForeign })),
@@ -663,8 +710,13 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
     await tx.$queryRaw`SELECT id FROM supplier_credit_notes WHERE id IN (${PrismaRuntime.join(noteIds)}) ORDER BY id FOR UPDATE`
     const posted = await tx.supplierCreditNote.findFirst({ where: { id: { in: noteIds }, status: 'POSTED' }, select: { id: true } })
     if (posted) throw new PoShortClosingRefusal(POSTED_SHORT_CREDIT_REFUSAL)
-    // Drafted by the closing, so it goes with it (the piece's link clears itself).
-    await tx.supplierCreditNote.deleteMany({ where: { id: { in: noteIds }, status: 'DRAFT' } })
+    const byHand = [...new Set(closing.bills.flatMap((piece) => (piece.creditNoteId && piece.creditNoteByHand ? [piece.creditNoteId] : [])))]
+    // A note a person entered is kept and unlinked from EVERY piece it covers: its amount is their sum, so none of them can keep it.
+    if (byHand.length > 0) {
+      await tx.purchaseOrderLineShortClosingBill.updateMany({ where: { creditNoteId: { in: byHand } }, data: { creditNoteId: null, creditNoteByHand: false } })
+    }
+    // Drafted by IMS for the closing, so it goes with it (the piece's link clears itself).
+    await tx.supplierCreditNote.deleteMany({ where: { id: { in: noteIds.filter((id) => !byHand.includes(id)) }, status: 'DRAFT' } })
   }
 
   const qty = toDecimal(closing.qty)
@@ -746,3 +798,83 @@ export async function undoPoLineShortClosing(input: UndoPoLineShortClosingInput)
   })
   return result
 }
+
+export type LinkOrDraftShortCreditInput = {
+  requestId: string
+  poId: string
+  billId: string
+  pieceIds: string[]
+  /** A note on the order to link; null drafts one per piece. */
+  creditNoteId: string | null
+  userId: string
+}
+
+export type LinkOrDraftShortCreditResult = { replayed: boolean; drafts: ShortClosingCreditDraft[]; warnings: string[] }
+
+/** For closed units waiting with no note (or with only IMS's draft): link a note a person entered, or draft them now. */
+export async function linkOrDraftShortCredit(input: LinkOrDraftShortCreditInput): Promise<LinkOrDraftShortCreditResult> {
+  if (!input.requestId) throw new PoShortClosingRefusal('A request id is required.')
+  if (input.pieceIds.length === 0) throw new PoShortClosingRefusal('Tick the closed units the credit note is for.')
+  const fingerprint = JSON.stringify([input.poId, input.billId, [...input.pieceIds].sort(), input.creditNoteId])
+  const result = await inFreshTransaction(async (tx) => {
+    await claimRequestId(tx, input.requestId, 'short_credit')
+    const saved = await tx.poShortCreditRequest.findUnique({ where: { requestId: input.requestId } })
+    if (saved) {
+      if (saved.fingerprint !== fingerprint) throw new PoShortClosingRefusal(new RequestIdClaimedError().message, 409)
+      const again = saved.creditNoteId ? await postedNoteTransitWarning(tx, saved.creditNoteId) : null
+      return { replayed: true, drafts: [], warnings: again ? [again] : [], po: null }
+    }
+    await lockOrderAndLinkedFreight(tx, input.poId)
+    await lockBillForCredit(tx, input.billId)
+    const po = await readPo(tx, input.poId)
+    const pieces = await readLinkablePieces(tx, { poId: input.poId, billId: input.billId, pieceIds: input.pieceIds })
+    const drafts: ShortClosingCreditDraft[] = []
+    const warnings: string[] = []
+    if (input.creditNoteId) {
+      const warning = await linkExistingCreditNote(tx, { poId: input.poId, creditNoteId: input.creditNoteId, pieces })
+      if (warning) warnings.push(warning)
+    } else {
+      if (pieces.some((p) => p.creditNoteId !== null)) throw new PoShortClosingRefusal('A draft credit note is already there for these units. Reload the page.', 409)
+      for (const piece of pieces) {
+        const drafted = await draftShortCredits(tx, { po, closingId: piece.closing.id, sku: piece.closing.poLine.product.sku, userId: input.userId, pieceIds: [piece.id] })
+        // No room on the bill: nothing is saved, so the person can clear the bill's credit notes and try again.
+        if (drafted.warnings.length > 0) throw new PoShortClosingRefusal(drafted.warnings.join(' '))
+        if (drafted.drafts.length === 0) {
+          throw new PoShortClosingRefusal(`The closed units of ${piece.closing.poLine.product.sku} have no value on their bill, so there is nothing to credit. Nothing was saved.`)
+        }
+        drafts.push(...drafted.drafts)
+      }
+    }
+    await tx.poShortCreditRequest.create({
+      data: { requestId: input.requestId, kind: 'short_credit', fingerprint, creditNoteId: input.creditNoteId, createdById: input.userId },
+    })
+    return { replayed: false, drafts, warnings, po }
+  })
+  if (result.po) {
+    await logActivity({
+      entityType: 'PURCHASE_ORDER',
+      entityId: input.poId,
+      action: input.creditNoteId ? 'po_short_credit_linked' : 'po_short_credit_drafted',
+      tag: 'purchase',
+      level: 'INFO',
+      description: input.creditNoteId
+        ? `Linked a supplier credit note to closed missing units on ${result.po.reference}`
+        : `Drafted the supplier credit note for closed missing units on ${result.po.reference}`,
+      metadata: { reference: result.po.reference, billId: input.billId, pieceIds: input.pieceIds, creditNoteId: input.creditNoteId, draftIds: result.drafts.map((d) => d.id) },
+    })
+  }
+  return { replayed: result.replayed, drafts: result.drafts, warnings: result.warnings }
+}
+
+/** The bill, held as closing holds it, and refused while its delete is pending. */
+export async function lockBillForCredit(tx: Prisma.TransactionClient, billId: string): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM purchase_invoices WHERE id = ${billId} FOR UPDATE`
+  try {
+    await assertNoPendingDeletion(billId, tx)
+  } catch (error) {
+    if (error instanceof PendingDocumentDeletionError) throw new PoShortClosingRefusal(error.message)
+    throw error
+  }
+}
+
+export { lockOrderAndLinkedFreight, inFreshTransaction }

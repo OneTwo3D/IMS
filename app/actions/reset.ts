@@ -171,6 +171,8 @@ async function clearTransactionScope(guards: ResetGuards) {
   // Before the bills, the credit notes and the order lines they reference.
   await db.purchaseOrderLineShortClosingBill.deleteMany({})
   await db.purchaseOrderLineShortClosing.deleteMany({})
+  // No foreign key to them, but a first load requires it empty as well.
+  await db.poShortCreditRequest.deleteMany({})
   await db.purchaseInvoiceLine.deleteMany({})
   await db.purchaseInvoice.deleteMany({})
   await db.purchaseReceiptLine.deleteMany({})

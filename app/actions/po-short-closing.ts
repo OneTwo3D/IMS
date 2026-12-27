@@ -4,25 +4,34 @@
  * The order page's actions for closing missing units of a purchase order line. The service in
  * lib/domain/purchasing/po-line-short-closing.ts checks no permission, so each action here does.
  *
+ * Linking or drafting a supplier credit note asks for `purchasing.invoice`, as the other credit note actions do.
+ *
  * `requirePermission`, not `requireFreshPermission`: closing the whole order short, cancelling it and recording or discarding a supplier
  * credit note ask for the permission alone, and closing some of its units moves no more than those do.
  */
 import { revalidatePath } from 'next/cache'
+import { z } from 'zod'
+import type { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal } from '@/lib/domain/math/decimal'
 import { accountingPostingVerdictForChart, readStockReceiptAccountsTx } from '@/lib/accounting'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
 import { isAuthorizationDenial } from '@/lib/auth/session-gates'
 import { db } from '@/lib/db'
+import { hasPermission } from '@/lib/permissions'
 import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
 import { chartOrThrow, tryReadLandedCostChartBeforeTx, type LandedCostChartRead } from '@/lib/domain/purchasing/landed-cost-service'
 import {
   closePoLineShort,
+  linkOrDraftShortCredit,
   LinkedFreightChangedError,
   PoShortClosingRefusal,
   undoPoLineShortClosing,
   type PoShortResolutionValue,
   type ShortClosingShown,
+  shortCreditAmount,
 } from '@/lib/domain/purchasing/po-line-short-closing'
+import { readWaitingPieces, shortPieceGross } from '@/lib/domain/purchasing/po-short-credit-link'
 import { previewPoLineShortClosing, type ShortClosingPreview } from '@/lib/domain/purchasing/po-line-short-preview'
 import { PoShortJournalRefused } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import {
@@ -63,6 +72,11 @@ function unusable(input: { qty: number | null; resolution: PoShortResolutionValu
   return null
 }
 
+const ID = z.string().min(1).max(100)
+const LINK_NOTE_IDS = z.array(ID).max(100).optional()
+const LINK_OR_DRAFT = z.object({ requestId: ID, poId: ID, billId: ID, pieceIds: z.array(ID).min(1).max(500), creditNoteId: ID.nullable() })
+const INCOMPLETE = 'The request did not arrive complete, so nothing was saved. Reload the page and try again.'
+
 function revalidateOrder(poId: string) {
   revalidatePath('/purchase-orders')
   revalidatePath(`/purchase-orders/${poId}`)
@@ -74,14 +88,14 @@ export async function previewPoShortClosing(input: {
   resolution: PoShortResolutionValue
 }): Promise<{ success: true; preview: ShortClosingPreview } | Failure> {
   try {
-    await requirePermission('purchasing.create')
+    const session = await requirePermission('purchasing.create')
     const bad = unusable(input, false)
     if (bad) return { success: false, error: bad }
     const chart = await tryReadLandedCostChartBeforeTx()
     const transitAccount = await transitAccountOf(chart)
     const connector = chartOrThrow(chart).connector
     const journalPosts = connector ? (await accountingPostingVerdictForChart(connector, 'INVENTORY_ADJUSTMENT')).verdict === 'post' : false
-    return { success: true, preview: await previewPoLineShortClosing({ ...input, transitAccount, journalPosts }) }
+    return { success: true, preview: await previewPoLineShortClosing({ ...input, transitAccount, journalPosts, canLink: hasPermission(session.user.role, 'purchasing.invoice') }) }
   } catch (error) {
     return failure(error)
   }
@@ -96,12 +110,17 @@ export async function closePoShortUnits(input: {
   note?: string | null
   /** The preview's `shown`: the close is refused if it would now do something else. */
   shown: ShortClosingShown
+  linkCreditNoteIds?: string[]
 }): Promise<{ success: true; notice: string; warnings: string[] } | Failure> {
   try {
     const session = await requirePermission('purchasing.create')
     const bad = unusable(input, true)
       ?? (input.shown && Array.isArray(input.shown.bills) && Array.isArray(input.shown.drafts) ? null : 'What you were shown did not arrive, so nothing was saved. Reload the page and try again.')
     if (bad) return { success: false, error: bad }
+    const links = LINK_NOTE_IDS.safeParse(input.linkCreditNoteIds)
+    if (!links.success) return { success: false, error: INCOMPLETE }
+    // Linking a supplier credit note is invoicing work, as recording, posting and discarding one are.
+    if (links.data?.length) await requirePermission('purchasing.invoice')
     const result = await closePoLineShort({
       requestId: input.requestId,
       poLineId: input.poLineId,
@@ -110,6 +129,7 @@ export async function closePoShortUnits(input: {
       shown: input.shown,
       resolution: input.resolution,
       note: input.note,
+      linkCreditNoteIds: links.data,
       source: 'PAGE',
       userId: session.user.id,
       chart: await tryReadLandedCostChartBeforeTx(),
@@ -146,6 +166,27 @@ export async function undoPoShortClosing(input: {
   }
 }
 
+/** For closed units waiting with no note of their own: link a credit note a person entered, or draft IMS's. */
+export async function linkOrDraftPoShortCredit(input: {
+  requestId: string
+  poId: string
+  billId: string
+  pieceIds: string[]
+  creditNoteId: string | null
+}): Promise<{ success: true; notice: string; warnings: string[] } | Failure> {
+  try {
+    const session = await requirePermission('purchasing.invoice')
+    const parsed = LINK_OR_DRAFT.safeParse(input)
+    if (!parsed.success) return { success: false, error: INCOMPLETE }
+    const result = await linkOrDraftShortCredit({ ...parsed.data, userId: session.user.id })
+    revalidateOrder(parsed.data.poId)
+    const done = parsed.data.creditNoteId ? 'The credit note is linked to the closed units.' : 'A draft credit note is created for the closed units.'
+    return { success: true, notice: result.replayed ? `${done} This had already been saved.` : done, warnings: result.warnings }
+  } catch (error) {
+    return failure(error)
+  }
+}
+
 export type PoShortClosingRow = {
   id: string
   poLineId: string
@@ -157,28 +198,85 @@ export type PoShortClosingRow = {
   canUndo: boolean
   /** Draft credit notes of this closing. */
   draftCredits: number
-  /** Bills whose billed units have no credit note: none could be drafted, and why. */
+  /** A note a person entered is linked to some of the units. */
+  noteByHand: boolean
+  /** Products of other closings that share a note entered for this one: undoing this one unlinks them too. */
+  sharedWith: string[]
+  /** Some billed units have no credit note and one is still expected. */
+  waitingForNote: boolean
+  /** Bills whose billed units have no credit note and none can be drafted, and why. */
   notDrafted: Array<{ billNumber: string; why: 'covered' | 'no_value' }>
 }
+
+/** Closed units a supplier credit note can still be entered for. */
+export type PoShortWaitingPiece = { id: string; closingId: string; billId: string; billNumber: string; sku: string; qty: number; gross: number; hasDraft: boolean }
+
+/** A credit note on the order that is linked to nothing and could be for closed units. */
+export type PoShortLinkableNote = { id: string; billId: string; label: string; amount: number; status: 'DRAFT' | 'POSTED' }
 
 export type PoShortClosingView = {
   /** Live closings only, oldest first. */
   closings: PoShortClosingRow[]
+  /** Both empty for a role that may not see purchase money. */
+  waiting: PoShortWaitingPiece[]
+  notes: PoShortLinkableNote[]
   /** Null when units can be written off; otherwise why they cannot. */
   writeOffProblem: string | null
   /** The reason itself is what is missing or unusable, so Settings is where to fix it. */
   writeOffReasonMissing: boolean
 }
 
+async function readLinkableNotes(poId: string): Promise<PoShortLinkableNote[]> {
+  const notes = await db.supplierCreditNote.findMany({
+    where: { poId, isReturnGenerated: false, purchaseInvoiceId: { not: null }, shortClosingBills: { none: { closing: { undoneAt: null } } } },
+    select: { id: true, purchaseInvoiceId: true, creditNoteNumber: true, reference: true, amountForeign: true, status: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  return notes.map((note) => ({
+    id: note.id, billId: note.purchaseInvoiceId!, label: note.creditNoteNumber ?? note.reference ?? 'Credit note',
+    amount: Number(note.amountForeign), status: note.status,
+  }))
+}
+
+/** The billed units with no credit note: those one can still be expected for, and those none can be drafted for, with the reason. */
+function uncredited(
+  closing: {
+    resolution: PoShortResolutionValue
+    bills: ReadonlyArray<{
+      netForeign: Prisma.Decimal
+      creditNote: unknown
+      purchaseInvoice: (Parameters<typeof shortCreditAmount>[0] & { id: string; invoiceNumber: string | null }) | null
+    }>
+  },
+  currency: string,
+): Pick<PoShortClosingRow, 'waitingForNote' | 'notDrafted'> {
+  const notDrafted: PoShortClosingRow['notDrafted'] = []
+  let waitingForNote = false
+  if (closing.resolution === 'SUPPLIER_REFUND') {
+    for (const piece of closing.bills) {
+      if (piece.creditNote) continue
+      const bill = piece.purchaseInvoice
+      const draft = bill ? shortCreditAmount(bill, toDecimal(piece.netForeign), currency) : null
+      const why = draft && !draft.gross.gt(0) ? 'no_value' : draft && draft.amount === null ? 'covered' : null
+      if (why) notDrafted.push({ billNumber: bill!.invoiceNumber ?? bill!.id, why })
+      else waitingForNote = true
+    }
+  }
+  return { waitingForNote, notDrafted }
+}
+
 export async function getPoShortClosingView(poId: string): Promise<PoShortClosingView> {
-  await requirePermission('purchasing')
+  const session = await requirePermission('purchasing')
+  const money = hasPermission(session.user.role, 'inventory.prices')
+  const [waiting, notes] = money ? await Promise.all([readWaitingPieces(db, poId), readLinkableNotes(poId)]) : [[], []]
   const [order, closings, writeOff] = await Promise.all([
-    db.purchaseOrder.findUnique({ where: { id: poId }, select: { status: true } }),
+    db.purchaseOrder.findUnique({ where: { id: poId }, select: { status: true, currency: true } }),
     db.purchaseOrderLineShortClosing.findMany({
       where: { poLine: { poId }, undoneAt: null },
       select: {
         id: true, poLineId: true, qty: true, billedQty: true, resolution: true,
-        bills: { select: { netForeign: true, purchaseInvoice: { select: { id: true, invoiceNumber: true } }, creditNote: { select: { status: true } } } },
+        poLine: { select: { product: { select: { sku: true } } } },
+        bills: { select: { netForeign: true, creditNoteByHand: true, creditNoteId: true, purchaseInvoice: { include: { lines: true, supplierCreditNotes: { select: { amountForeign: true } } } }, creditNote: { select: { status: true } } } },
       },
       orderBy: { seq: 'asc' },
     }),
@@ -190,6 +288,17 @@ export async function getPoShortClosingView(poId: string): Promise<PoShortClosin
   const reopens = order ? validateShortClosingUndoReopen(order.status).success : false
   const latest = new Map(closings.map((closing) => [closing.poLineId, closing.id]))
   return {
+    waiting: waiting.map((piece) => ({
+      id: piece.id,
+      closingId: piece.closing.id,
+      billId: piece.purchaseInvoiceId!,
+      billNumber: piece.purchaseInvoice!.invoiceNumber ?? piece.purchaseInvoiceId!,
+      sku: piece.closing.poLine.product.sku,
+      qty: Number(piece.qty),
+      gross: shortPieceGross(piece).toNumber(),
+      hasDraft: piece.creditNoteId !== null,
+    })),
+    notes,
     writeOffProblem: writeOff.ok ? null : writeOff.message,
     writeOffReasonMissing: !writeOff.ok && !('unread' in writeOff) && writeOff.message !== PO_SHORT_WRITE_OFF_IS_TRANSIT,
     closings: closings.map((closing) => {
@@ -201,11 +310,13 @@ export async function getPoShortClosingView(poId: string): Promise<PoShortClosin
         billedQty: Number(closing.billedQty),
         resolution: closing.resolution,
         credit: notes.length === 0 ? 'none' : notes.every((status) => status === 'POSTED') ? 'posted' : 'draft',
-        draftCredits: notes.filter((status) => status === 'DRAFT').length,
-        notDrafted: closing.resolution !== 'SUPPLIER_REFUND' ? [] : closing.bills.flatMap((piece) => (piece.creditNote ? [] : [{
-          billNumber: piece.purchaseInvoice?.invoiceNumber ?? piece.purchaseInvoice?.id ?? '(no number)',
-          why: Number(piece.netForeign) > 0 ? 'covered' as const : 'no_value' as const,
-        }])),
+        // Drafts that undo deletes: a note a person entered is kept.
+        draftCredits: closing.bills.filter((piece) => piece.creditNote?.status === 'DRAFT' && !piece.creditNoteByHand).length,
+        noteByHand: closing.bills.some((piece) => piece.creditNoteByHand && piece.creditNote),
+        sharedWith: closings
+          .filter((other) => other.id !== closing.id && other.bills.some((theirs) => closing.bills.some((own) => own.creditNoteByHand && own.creditNoteId !== null && own.creditNoteId === theirs.creditNoteId)))
+          .map((other) => other.poLine.product.sku),
+        ...uncredited(closing, order?.currency ?? ''),
         canUndo: reopens && latest.get(closing.poLineId) === closing.id && !notes.includes('POSTED'),
       }
     }),

@@ -1885,6 +1885,20 @@ model PurchaseOrderLineShortClosing {
   @@map("po_line_short_closings")
 }
 
+/// One request that wrote a supplier credit for closed missing units, so that sending it again writes nothing.
+model PoShortCreditRequest {
+  requestId    String   @id
+  /// 'short_credit' (recorded or linked afterwards) | 'short_closing' (notes chosen while closing)
+  kind         String
+  /// What was asked: the same id with anything else is refused.
+  fingerprint  String
+  creditNoteId String?
+  createdById  String
+  createdAt    DateTime @default(now())
+
+  @@map("po_short_credit_requests")
+}
+
 /// The billed units of one closing on one supplier bill, with the values the closing settled them at. Database check: qty > 0.
 model PurchaseOrderLineShortClosingBill {
   id                String  @id @default(cuid())
@@ -1898,6 +1912,8 @@ model PurchaseOrderLineShortClosingBill {
   /// IMS posted the bill (it has a PURCHASE_BILL row in the transit sub-ledger), so a write-off may post against Stock in Transit.
   inTransit         Boolean
   creditNoteId      String?
+  /// A note a person entered and linked: kept (unlinked) when the closing is undone. False: IMS drafted it, and it goes with the closing.
+  creditNoteByHand  Boolean @default(false)
 
   closing         PurchaseOrderLineShortClosing @relation(fields: [closingId], references: [id], onDelete: Cascade)
   purchaseInvoice PurchaseInvoice?               @relation(fields: [purchaseInvoiceId], references: [id], onDelete: SetNull)

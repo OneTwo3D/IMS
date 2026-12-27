@@ -27,6 +27,7 @@ import {
   type PoShortResolutionValue,
   type ShortClosingShown,
 } from '@/lib/domain/purchasing/po-line-short-closing'
+import { postedBeforeLinkWarning, SHORT_CREDIT_TOLERANCE } from '@/lib/domain/purchasing/po-short-credit-link'
 import { PO_SHORT_TRANSIT_NOT_MAPPED } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
 
@@ -40,7 +41,7 @@ export type ShortClosingPreview = {
   /** Units of the line the supplier may still bill once these are closed (only said when none of them was billed). */
   stillToBill: number
   /** Supplier refund: the draft credit notes that would be made. */
-  drafts: Array<{ billNumber: string; amountForeign: number; currency: string }>
+  drafts: Array<{ billId: string; billNumber: string; amountForeign: number; currency: string }>
   /** Written off: the value of the posted bills' units in Stock in Transit, the account, and whether a journal would move it. */
   writeOff: { amountBase: number; accountCode: string; posts: boolean } | null
   /** Closing these makes the order Received. */
@@ -48,6 +49,8 @@ export type ShortClosingPreview = {
   /** Sent back with the confirmation. */
   shown: ShortClosingShown
   warnings: string[]
+  /** Supplier refund: per bill, the unlinked credit notes already on the order that may be for these units, and what the units come to. */
+  linkable: Array<{ billId: string; billNumber: string; gross: number; notes: Array<{ id: string; label: string; amount: number; posted: boolean; warning: string | null }> }>
   trackingNumber: string | null
   /** The order carries freight or other costs, which stay on the units that arrived. */
   hasFreight: boolean
@@ -62,6 +65,8 @@ export async function previewPoLineShortClosing(input: {
   transitAccount: string | null
   /** Whether a stock adjustment journal would be queued for the connected accounting system now. */
   journalPosts: boolean
+  /** Whether this person may link a credit note: without that none is offered. */
+  canLink: boolean
 }): Promise<ShortClosingPreview> {
   const qtyWanted = input.qty === null ? null : toDecimal(input.qty)
   if (qtyWanted && (!qtyWanted.gt(0) || !qtyWanted.eq(roundQuantity(qtyWanted, 4)))) {
@@ -125,12 +130,42 @@ async function readPreview(
       if (!gross.gt(0)) continue
       if (amount === null) warnings.push(noRoomWarning(label(piece.bill), gross, po.currency, true))
       else {
-        drafts.push({ billNumber: label(piece.bill), amountForeign: amount.toNumber(), currency: po.currency })
+        drafts.push({ billId: piece.bill.id, billNumber: label(piece.bill), amountForeign: amount.toNumber(), currency: po.currency })
         shownDrafts.push({ purchaseInvoiceId: piece.bill.id, amountForeign: amount.toNumber() })
       }
     }
   }
-  if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po, true))
+  const linkable: ShortClosingPreview['linkable'] = []
+  if (input.canLink && input.resolution === 'SUPPLIER_REFUND' && pieces.length > 0) {
+    const notes = await tx.supplierCreditNote.findMany({
+      where: { poId: po.id, isReturnGenerated: false, purchaseInvoiceId: { in: pieces.map((p) => p.bill.id) }, shortClosingBills: { none: { closing: { undoneAt: null } } } },
+      select: { id: true, purchaseInvoiceId: true, creditNoteNumber: true, reference: true, amountForeign: true, status: true, ppvBase: true, fxRateToBase: true, fxEventRateToBase: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    })
+    for (const piece of [...pieces].reverse()) {
+      const own = notes.filter((note) => note.purchaseInvoiceId === piece.bill.id)
+      if (own.length === 0) continue
+      linkable.push({
+        billId: piece.bill.id,
+        billNumber: label(piece.bill),
+        gross: shortCreditAmount({ ...piece.bill, supplierCreditNotes: [] }, piece.netForeign, po.currency).gross.toNumber(),
+        notes: own.map((note) => {
+          const name = note.creditNoteNumber ?? note.reference ?? 'Credit note'
+          return {
+            id: note.id, label: name, amount: Number(note.amountForeign), posted: note.status === 'POSTED',
+            warning: note.status === 'POSTED'
+              ? postedBeforeLinkWarning({ label: name, note, bill: piece.bill, allocation: new Map([[line.id, piece.qty]]), currency: po.currency, baseCurrency, before: true })
+              : null,
+          }
+        }),
+      })
+    }
+  }
+
+  if (billedQty.gt(0)) {
+    const offered = new Map(linkable.flatMap((bill) => bill.notes.map((note) => [note.id, toDecimal(note.amount).sub(bill.gross).abs().lte(SHORT_CREDIT_TOLERANCE)] as const)))
+    warnings.push(...await handEnteredCreditWarnings(tx, po, true, offered))
+  }
 
   const inTransit = pieces.filter((p) => p.inTransit).reduce((sum, p) => sum.add(p.transitBase), toDecimal(0))
   const notPosted = input.resolution === 'WRITTEN_OFF' ? pieces.filter((p) => !p.inTransit) : []
@@ -182,6 +217,7 @@ async function readPreview(
       writeOff: writeOff && reasonId ? { reasonId, ...writeOff } : null,
     },
     warnings,
+    linkable,
     trackingNumber: order.trackingNumber,
     hasFreight,
   }

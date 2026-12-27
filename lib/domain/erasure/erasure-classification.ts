@@ -379,6 +379,14 @@ ERASURE_CLASSIFICATION.PurchaseOrderLineShortClosingBill = {
   retained: {},
 }
 
+ERASURE_CLASSIFICATION.PoShortCreditRequest = {
+  erased: [],
+  notPersonal: ['requestId', 'kind', 'creditNoteId', 'createdById'],
+  retained: {
+    fingerprint: 'the figures, credit note number and operator-typed reason of one supplier credit request, kept so that a repeat saves nothing twice. That it holds no customer detail is a convention, NOT something IMS checks',
+  },
+}
+
 ERASURE_CLASSIFICATION.PurchaseOrderLineShortNote = {
   erased: [],
   notPersonal: ['requestId', 'poLineId', 'createdById'],
