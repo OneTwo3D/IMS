@@ -516,6 +516,8 @@ export type ReturnExchangeHook = {
   apply(tx: Prisma.TransactionClient, context: { refundId: string; creditNoteNumber: string }): Promise<{ addedNetBase: number }>
 }
 
+export const STORE_CREDIT_SHOP_ORDER_REFUSAL = 'Store credit for a WooCommerce order is given in WooCommerce, not in IMS.'
+
 /** Thrown inside the refund transaction to roll it back when a cancelled order's refund is refused after its rows were written. */
 class CancelledOrderRefundError extends Error {}
 
@@ -5289,7 +5291,7 @@ export async function createSalesOrderRefund(
      * `settleRefund`. Only for a refund that is money and cancelled units: no returned stock, no storefront, chargeback, exchange or removal refund.
      */
     waitForPayment?: boolean
-    /** The customer is paid by store credit, made with this refund: nothing waits, and the refund is marked paid in the transaction that creates it. */
+    /** The customer is paid by store credit, made with this refund: nothing waits, the refund is marked paid and never allocated or paid out. Refused for a WooCommerce order. */
     paidByStoreCredit?: boolean
     /**
      * scjz.70: revenue-only chargeback. The credit note still reverses recognised
@@ -5590,6 +5592,9 @@ export async function createSalesOrderRefund(
     // A rate the posted record gives two different codes is REFUSED, not read on its current code (that would be a guess): the refund lines' rates here, the split's rates where the discount is cut.
     const ambiguousPosted = postedCodesAmbiguityRefusal(postedInvoiceCodes, refundLines.map((l) => (l.lineId ? so.lines.find((x) => x.id === l.lineId)?.taxRateId : null)))
     if (ambiguousPosted) return { error: ambiguousPosted } as const
+
+    // The store credit of a WooCommerce order is given in WooCommerce: its import would book a second credit beside this one.
+    if (input.paidByStoreCredit && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)) return { error: STORE_CREDIT_SHOP_ORDER_REFUSAL } as const
 
     // A refund asked for from a return case is decided again here, on what the case and the order say under the lock.
     if (input.returnCaseRequest) {
@@ -6930,7 +6935,7 @@ export async function createSalesOrderRefund(
         externalRefundId: input.externalRefundId ?? null,
         refundedViaGateway: input.externalRefundId != null && typeof input.refundedViaGateway === 'boolean' ? input.refundedViaGateway : null,
         // o3d-k26m.17: written only from a storefront refund the parity switch examined; every other refund keeps the defaults.
-        ...(parity?.storeCreditRefund === true ? { storeCreditRefund: true } : {}),
+        ...(parity?.storeCreditRefund === true || input.paidByStoreCredit ? { storeCreditRefund: true } : {}),
         ...(parity?.easFeeGapForeign != null && Number.isFinite(parity.easFeeGapForeign) && parity.easFeeGapForeign > 0 ? { easFeeGapForeign: parity.easFeeGapForeign } : {}),
         ...(parity?.storefrontAmountForeign != null && Number.isFinite(parity.storefrontAmountForeign) && parity.easFeeGapForeign != null && parity.easFeeGapForeign > 0 ? { storefrontAmountForeign: parity.storefrontAmountForeign } : {}),
         // A storefront refund that returns quantity owes the storefront a stock correction (it raised its own stock first).

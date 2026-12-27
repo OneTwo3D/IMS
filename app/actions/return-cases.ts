@@ -526,14 +526,15 @@ export async function withdrawCaseRefundAction(caseId: string, input: { refundId
   }, MAYBE_SAVED)
 }
 
-export async function dropCaseRestAction(caseId: string, input: { wcRefundId: number }): Promise<ReturnCaseActionResult> {
+export async function dropCaseRestAction(caseId: string, input: { wcRefundId?: number; ref?: string }): Promise<ReturnCaseActionResult> {
   const { session, failure } = await freshMoneySession('drop_rest')
   if (failure) return failure
-  const wcRefundId = Number(input?.wcRefundId)
-  if (!Number.isSafeInteger(wcRefundId)) return BAD_INPUT
+  const ref = typeof input?.ref === 'string' && input.ref.length > 0 && input.ref.length <= 100 ? input.ref : undefined
+  const wcRefundId = ref === undefined ? Number(input?.wcRefundId) : undefined
+  if (wcRefundId !== undefined && !Number.isSafeInteger(wcRefundId)) return BAD_INPUT
   return write(async () => {
     const found = await caseRef(caseId)
-    const result = await dropOwedCaseRest({ caseId, wcRefundId, actorId: session.user.id })
+    const result = await dropOwedCaseRest({ caseId, ...(ref === undefined ? { wcRefundId } : { ref }), actorId: session.user.id })
     return { caseId, orderId: found.orderId, log: result === 'already' ? '' : 'return_case_rest_dropped', done: `Dropped the rest of a payment on return case ${found.number}` }
   }, MAYBE_SAVED)
 }

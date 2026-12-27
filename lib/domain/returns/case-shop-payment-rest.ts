@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import type { db as appDb } from '@/lib/db'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
-import { owedRests, REST_DROPPED_EVENT, REST_EVENT_CODES, REST_OWED_EVENT, restKey } from '@/lib/domain/returns/owed-rest'
+import { owedRests, REST_DROPPED_EVENT, REST_EVENT_CODES, REST_OWED_EVENT, restKey, restName, type RestName } from '@/lib/domain/returns/owed-rest'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -30,7 +30,7 @@ export type RestLine = {
   totalBase: number
 }
 /** `discount`: the share of the order discount the rest reverses, per tax rate where it was taxed per rate. */
-export type RestIntent = { wcRefundId: number; fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }> }
+export type RestIntent = RestName & { fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }> }
 
 async function readRestEvents(client: Pick<Client, 'returnCaseEvent'>, caseId: string) {
   return client.returnCaseEvent.findMany({
@@ -49,7 +49,7 @@ export async function readOwedCaseRests(client: Pick<Client, 'returnCaseEvent'>,
  * A PERSON DECIDES THAT THE REST IS NOT PAID. Nothing is booked. Under the refund writer's own locks, so it cannot cross a request
  * being made; a repeat changes nothing. The caller has checked `sales.refund`.
  */
-export async function dropOwedCaseRest(input: { caseId: string; wcRefundId: number; actorId: string | null }, client?: Client): Promise<'dropped' | 'already'> {
+export async function dropOwedCaseRest(input: RestName & { caseId: string; actorId: string | null }, client?: Client): Promise<'dropped' | 'already'> {
   const db = client ?? (await import('@/lib/db')).db
   if (!(await readReturnCasesEnabled(db))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
   const found = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
@@ -58,19 +58,20 @@ export async function dropOwedCaseRest(input: { caseId: string; wcRefundId: numb
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
     await lockSalesOrder(tx, found.orderId)
     const events = await readRestEvents(tx, input.caseId)
-    if (events.some((event) => event.code === REST_DROPPED_EVENT && (event.data as { wcRefundId?: number } | null)?.wcRefundId === input.wcRefundId)) return 'already'
-    if (!owedRests<RestIntent>(events).some((intent) => intent.wcRefundId === input.wcRefundId)) {
-      const made = events.some((event) => event.code === 'refund_requested' && (event.data as { key?: string } | null)?.key === restKey(input.wcRefundId))
+    const name = restName(input)
+    if (events.some((event) => event.code === REST_DROPPED_EVENT && restName(event.data as RestName | null) === name)) return 'already'
+    if (!owedRests<RestIntent>(events).some((intent) => restName(intent) === name)) {
+      const made = events.some((event) => event.code === 'refund_requested' && (event.data as { key?: string } | null)?.key === restKey(name))
       throw new ReturnCaseError('refund_refused', made ? 'The rest has already been requested. Withdraw that request instead.' : 'This case has changed. Reload the page.')
     }
-    await restageReturnCase(tx, input.caseId, { code: REST_DROPPED_EVENT, now: new Date(), actorId: input.actorId, data: { wcRefundId: input.wcRefundId } })
+    await restageReturnCase(tx, input.caseId, { code: REST_DROPPED_EVENT, now: new Date(), actorId: input.actorId, data: input.wcRefundId === undefined ? { ref: name } : { wcRefundId: input.wcRefundId } })
     return 'dropped'
   }, { maxWait: 10_000, timeout: 30_000 })
 }
 
 /** Make them. Returns why one could not be made yet, or undefined. */
-export async function requestOwedCaseRest(client: Client, caseId: string, wcRefundId?: number): Promise<string | undefined> {
-  const owed = (await readOwedCaseRests(client, caseId)).filter((intent) => wcRefundId === undefined || intent.wcRefundId === wcRefundId)
+export async function requestOwedCaseRest(client: Client, caseId: string, name?: number | string): Promise<string | undefined> {
+  const owed = (await readOwedCaseRests(client, caseId)).filter((intent) => name === undefined || restName(intent) === String(name))
   let problem: string | undefined
   for (const intent of owed) problem = await requestRest(client, caseId, intent) ?? problem
   return problem
@@ -87,11 +88,11 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
     totalBase: line.totalBase,
     lineKind: line.shipping ? 'shipping' : 'sale',
   }))
-  const key = restKey(intent.wcRefundId)
+  const key = restKey(restName(intent))
   const request: ReturnCaseRefundRequest = {
     discountable: lines.map(() => false),
     discountParts: intent.discount ?? [],
-    check: async (tx) => ((await readOwedCaseRests(tx, caseId)).some((owed) => owed.wcRefundId === intent.wcRefundId) ? null : 'This refund has already been requested.'),
+    check: async (tx) => ((await readOwedCaseRests(tx, caseId)).some((owed) => restName(owed) === restName(intent)) ? null : 'This refund has already been requested.'),
     apply: async (tx, created) => {
       await tx.salesOrderRefund.update({ where: { id: created.refundId }, data: { returnCaseId: caseId } })
       for (const [index, line] of intent.lines.entries()) {
@@ -113,7 +114,7 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
     returnCaseRequest: request,
   })
   if (result.success) return undefined
-  if (!(await readOwedCaseRests(client, caseId)).some((owed) => owed.wcRefundId === intent.wcRefundId)) return undefined
+  if (!(await readOwedCaseRests(client, caseId)).some((owed) => restName(owed) === restName(intent))) return undefined
   return `The request for the rest is not made yet: ${result.error ?? 'the refund was not created'}`
 }
 

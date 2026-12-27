@@ -126,6 +126,7 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { creditNoteLineFacts } from '@/lib/domain/sales/credit-note-display'
 import { refundSafeguards } from '@/lib/domain/sales/refund-target-balances'
+import { readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
 import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
 import { decimalToNumber } from '@/lib/decimal'
 import { addMoney, compareDecimal, currencyMinorUnits, ledgerAmountEpsilon, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -151,6 +152,7 @@ import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/t
 import {
   buildChargebackRefundLines,
   createSalesOrderRefund,
+  type CreateSalesOrderRefundResult,
   type ReturnExchangeHook,
   recordRefundCogsReversalFromSync,
   recordRefundTransitFromSync,
@@ -4514,32 +4516,7 @@ export async function createRefund(
       else if (!isInternal) return { success: false, error: 'That return reason does not exist or is inactive.' }
     }
 
-    const { getNumberingFormats } = await import('./company')
-    const [numbering, accountingSettings] = await Promise.all([
-      // scjz.71: internal callers (the payment-poller chargeback) have no session, so
-      // pass the bypass through to skip getNumberingFormats' requireAuth (NEXT_REDIRECT).
-      getNumberingFormats(options?.internalBypassToken ? { internalBypassToken: options.internalBypassToken } : undefined),
-      getAccountingSettings().catch(() => null),
-    ])
-
-    // o3d-w00 (Codex r8 #6): the posted-VAT fence is gated on a credit note ACTUALLY being posted,
-    // which is not the same as an accounting plugin being enabled — both connector queues no-op when
-    // the connector's sync is off or its CREDIT_NOTE type is set to `off`. Gating on plugin
-    // activation refused (and quarantined) refunds on stores that had deliberately turned
-    // credit-note posting off, over a ledger entry nobody was going to write.
-    // o3d-j625: asked of the CHART'S connector, not of whichever is active by now —
-    // `isAccountingSyncTypeEnabled` resolves the connector for itself, which is the same second
-    // resolution one layer down, and this verdict gates the posted-VAT fence on a document whose
-    // account codes are already fixed.
-    const creditNotePostingEnabled = accountingSettings
-      ? (accountingSettings.connector
-          ? await isAccountingSyncTypeEnabledFor(accountingSettings.connector, 'CREDIT_NOTE')
-          : false)
-      // The chart read above FAILED (`.catch(() => null)`), and "we could not find out" is not
-      // evidence that nothing posts — this boolean ARMS a money fence, so it stays armed. o3d-j625 is
-      // about removing a second resolution, not about relaxing this gate, and `false` here would have
-      // disarmed the posted-VAT fence on exactly the runs where least is known.
-      : true
+    const { creditNotePrefix, accountingSettings, creditNotePostingEnabled, euVatSchemeSnapshot } = await readRefundWriterInputs(options?.internalBypassToken)
     const refundResult = await createSalesOrderRefund(db, {
       orderId,
       // o3d-w00 (Codex r7 #1/#4): `chargedTaxForeign` is what the SOURCE OF THE REFUND states this line
@@ -4556,7 +4533,7 @@ export async function createRefund(
       returnReasonId,
       returnWarehouseId,
       externalRefundId: options?.externalRefundId,
-      creditNotePrefix: numbering.cn_prefix,
+      creditNotePrefix,
       accountingSettings,
       // scjz.70: revenue-only chargeback (credit note reverses recognised revenue,
       // COGS + restock suppressed). Used by the payment-poller on a payment reversal.
@@ -4583,13 +4560,81 @@ export async function createRefund(
       // list from a public caller would switch the fence off for the hand-recording path, so it is read
       // only from an internal caller.
       expectedTaxIdentities: isInternal ? options?.expectedTaxIdentities : undefined,
-      // IOSS credit notes: asked of the chart's connector once, here. Off (the default) the writer snapshots nothing and the refund is written exactly as before.
-      ...(accountingSettings?.connector === 'xero' && await isAccountingSyncTypeEnabledFor('xero', 'SALES_INVOICE')
+      ...(euVatSchemeSnapshot
         ? { euVatSchemeSnapshot: true, ...(isInternal && options?.statedGrossForeign != null ? { statedGrossForeign: options.statedGrossForeign } : {}), ...(isInternal && options?.eas182StatedTaxForeign != null ? { eas182StatedTaxForeign: options.eas182StatedTaxForeign } : {}) }
         : {}),
       ...(exchangeHook ? { exchange: exchangeHook } : {}),
     })
     if (!refundResult.success) return refundResult
+
+    return await runRefundFollowUps(INTERNAL_ACTION_BYPASS, {
+      orderId, reason, returnWarehouseId, externalRefundId: options?.externalRefundId, refundResult,
+      accountingSettings, creditNotePostingEnabled, conditionCheck, returnCondition, appliedExchange: appliedExchange as AppliedExchange | null,
+    })
+  } catch (e) {
+    if (e instanceof CustomerAnonymisedError) return { success: false, error: e.message }
+    if (e instanceof SalesInvoiceOriginalDateUnknownError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
+    if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
+    if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {
+      // o3d-7yf: externalRefundId is globally unique, so this conflict may be a CROSS-ORDER race — the
+      // winning refund could belong to a different order. Only report idempotent success when the existing
+      // refund is on THIS order; otherwise the loser would be marked synced while its refund lives elsewhere.
+      // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
+      const winner = await db.salesOrderRefund.findFirst({ where: { externalRefundId: options.externalRefundId }, select: { orderId: true } })
+      if (winner && winner.orderId !== orderId) {
+        return { success: false, error: `A refund with external id ${options.externalRefundId} already exists on a different order; refusing to dedupe it here.` }
+      }
+      await logActivity({
+        entityType: 'SALES_ORDER',
+        entityId: orderId,
+        action: 'refund_create_deduped',
+        tag: 'sales',
+        level: 'INFO',
+        description: `Refund creation deduped on external refund id ${options.externalRefundId}`,
+        metadata: { externalRefundId: options.externalRefundId },
+        resolveUser: false,
+      })
+      return { success: true }
+    }
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      action: 'refunded',
+      tag: 'sales',
+      level: 'ERROR',
+      description: `Failed to create refund: ${String(e)}`,
+      metadata: null,
+    })
+    return { success: false, error: String(e), transient: true }
+  }
+}
+
+/**
+ * EVERYTHING AFTER A REFUND HAS COMMITTED: the activity entries, the reservation release, the accounting hand-off and the discharge of the
+ * refund's obligation, the exchange and returned-stock follow-ups. `createRefund` ends here; so does a caller that ran the refund writer in a
+ * transaction of its own (lib/domain/returns/case-refund-steps.ts). Internal only.
+ */
+export async function runRefundFollowUps(
+  internalBypassToken: symbol,
+  input: {
+    orderId: string
+    reason: string
+    returnWarehouseId?: string
+    externalRefundId?: number
+    refundResult: Extract<CreateSalesOrderRefundResult, { success: true }>
+    accountingSettings: Awaited<ReturnType<typeof getAccountingSettings>> | null
+    creditNotePostingEnabled: boolean
+    conditionCheck?: boolean
+    returnCondition?: ReturnCondition | null
+    appliedExchange?: AppliedExchange | null
+  },
+): Promise<Awaited<ReturnType<typeof createRefund>>> {
+    if (internalBypassToken !== INTERNAL_ACTION_BYPASS) return { success: false, error: 'Not allowed' }
+    const { orderId, reason, returnWarehouseId, externalRefundId, refundResult, accountingSettings, creditNotePostingEnabled, conditionCheck = false, returnCondition = null, appliedExchange = null } = input
 
     revalidatePath('/sales')
     revalidatePath(`/sales/${orderId}`)
@@ -4639,7 +4684,7 @@ export async function createRefund(
 
     // THE EXCHANGE'S FOLLOW-UPS (after the commit): reserve stock for the replacement lines (the allocator also gives back the returned units' reservation in the same pass) and push the storefront stock of every product it touched.
     // A reservation that does not complete leaves the replacement on backorder, which is reported (never silent) and picked up by the reallocation sweep; the exchange itself is committed.
-    const exchangeDone = appliedExchange as AppliedExchange | null
+    const exchangeDone = appliedExchange
     const exchangeWarnings: string[] = []
     if (exchangeDone) {
       let syncProductIds: string[] = [...exchangeDone.productIds]
@@ -4837,7 +4882,7 @@ export async function createRefund(
         quantities: refundResult.returnedRows.reduce((acc, row) => acc.set(row.productId, (acc.get(row.productId) ?? 0) + Number(row.qty)), new Map<string, number>()),
         refundId: refundResult.createdRefund.id,
         referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
-        automaticBooking: options?.externalRefundId != null,
+        automaticBooking: externalRefundId != null,
       })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')
@@ -4865,46 +4910,6 @@ export async function createRefund(
       recordedNetForeign: Math.round(refundResult.createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) * 10000) / 10000,
       ...(exchangeDone ? { exchange: { lineCount: exchangeDone.lineCount, replacementGrossForeign: exchangeDone.replacementGross } } : {}),
     }
-  } catch (e) {
-    if (e instanceof CustomerAnonymisedError) return { success: false, error: e.message }
-    if (e instanceof SalesInvoiceOriginalDateUnknownError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
-    if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
-    if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
-    if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
-    if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
-    if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
-    if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {
-      // o3d-7yf: externalRefundId is globally unique, so this conflict may be a CROSS-ORDER race — the
-      // winning refund could belong to a different order. Only report idempotent success when the existing
-      // refund is on THIS order; otherwise the loser would be marked synced while its refund lives elsewhere.
-      // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
-      const winner = await db.salesOrderRefund.findFirst({ where: { externalRefundId: options.externalRefundId }, select: { orderId: true } })
-      if (winner && winner.orderId !== orderId) {
-        return { success: false, error: `A refund with external id ${options.externalRefundId} already exists on a different order; refusing to dedupe it here.` }
-      }
-      await logActivity({
-        entityType: 'SALES_ORDER',
-        entityId: orderId,
-        action: 'refund_create_deduped',
-        tag: 'sales',
-        level: 'INFO',
-        description: `Refund creation deduped on external refund id ${options.externalRefundId}`,
-        metadata: { externalRefundId: options.externalRefundId },
-        resolveUser: false,
-      })
-      return { success: true }
-    }
-    await logActivity({
-      entityType: 'SALES_ORDER',
-      entityId: orderId,
-      action: 'refunded',
-      tag: 'sales',
-      level: 'ERROR',
-      description: `Failed to create refund: ${String(e)}`,
-      metadata: null,
-    })
-    return { success: false, error: String(e), transient: true }
-  }
 }
 
 /**

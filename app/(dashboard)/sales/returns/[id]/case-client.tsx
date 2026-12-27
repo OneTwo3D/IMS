@@ -52,6 +52,7 @@ const EVENT_TEXT: Record<string, string> = {
   dispatched_while_stopping: 'Some units left before they were stopped: they now come back',
   shipped_after_refund: 'Units left although they were refunded',
   refund_requested: 'Refund requested',
+  cancel_with_refund: 'Cancelled with a refund',
   refund_paid: 'Refund recorded as paid',
   refund_withdrawn: 'Refund request withdrawn',
   order_refunded: 'The order was refunded',

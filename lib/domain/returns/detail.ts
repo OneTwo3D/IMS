@@ -152,8 +152,8 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   const digits = currencyMinorUnits(row.order.currency)
   const shopPayments = await readCaseShopPayments(client, row.orderId, row.id)
-  const restsOwed = (await readOwedCaseRests(client as never, row.id)).map((intent) => ({
-    wcRefundId: intent.wcRefundId,
+  const restsOwed = (await readOwedCaseRests(client as never, row.id)).map((intent): { wcRefundId?: number; ref?: string; amount: string } => ({
+    ...(intent.wcRefundId === undefined ? { ref: intent.ref! } : { wcRefundId: intent.wcRefundId }),
     // What the second request will ask for, without VAT: its rows less the order discount they reverse.
     amount: intent.lines.reduce((sum, line) => sum.add(toDecimal(line.totalForeign)), toDecimal(0))
       .sub((intent.discount ?? []).reduce((sum, part) => sum.add(toDecimal(part.foreign)), toDecimal(0))).toFixed(digits),
