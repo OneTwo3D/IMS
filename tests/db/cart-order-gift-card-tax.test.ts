@@ -226,6 +226,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const made = await ordered({ country: 'GB' })
     await post(made)
     const reverseCharged = await db.taxRate.create({ data: { name: `RC ${made.order.id}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: true, usedFor: 'SALES' } })
+    shop.made.rates.push(reverseCharged.id) // removed with the shop: a reverse-charge rate left behind changes what other files' edits come to
     await db.salesOrderLine.update({ where: { id: made.card.id }, data: { taxRateId: reverseCharged.id } })
     try {
       onNoVat(await refund(made, [share(made.card, 1)], 'refund of a card on a reverse-charged rate'), [25])

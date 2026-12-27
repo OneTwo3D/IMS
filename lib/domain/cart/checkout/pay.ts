@@ -275,7 +275,7 @@ async function noteUnconfirmedReversal(tx: Prisma.TransactionClient, row: Row) {
   if ((await tx.activityLog.count({ where: { action, entityType: 'SYSTEM', entityId: row.id } })) > 0) return
   await logActivityInTransaction(tx, {
     userId: null, entityType: 'SYSTEM', entityId: row.id, action, tag: 'sales', level: 'WARNING',
-    description: `Webshop checkout ${row.id}: the payment provider (${row.paymentProvider ?? 'unknown'}, reference ${row.paymentReference ?? 'unknown'}) sent word that the payment failed, but did not confirm it when asked. The checkout stays paid. Look the payment up on the provider's own page.`,
+    description: `Webshop checkout ${row.id}: the payment provider (${row.paymentProvider ?? 'unknown'}, reference ${row.paymentReference ?? 'unknown'}) sent word that the payment failed, which was not confirmed. The checkout stays paid. Look the payment up on the provider's own page.`,
     metadata: { checkoutId: row.id, provider: row.paymentProvider, reference: row.paymentReference },
   })
 }
@@ -293,10 +293,13 @@ async function answerOf<T extends { state: PaymentState }>(question: () => Promi
 /**
  * What `status` answered about a `said` that contradicted the checkout, applied to the checkout as it is now: only that answer counts. Null is no
  * answer, or one that is too old to apply. An `authorised` of an ended checkout that is not confirmed may still be money taken, so it is noted and
- * flagged `payment_unclear`; a `failed` of a paid one that is not confirmed changes nothing, is noted for staff and answers 'send_again'. The
- * basket's row and the checkout's row are locked.
+ * flagged `payment_unclear`; a `failed` of a paid one that is not confirmed changes nothing, is noted for staff and answers 'send_again'. An
+ * `authorised` for a checkout made paid meanwhile is applied as it stands, so money that differs is still flagged; and where an answer that was not
+ * applied said `failed` (`failedDropped`) of that paid checkout, staff get the same note. The basket's row and the checkout's row are locked.
  */
-async function applyConfirmed(tx: Prisma.TransactionClient, row: Row, said: Report, again: Report | null, now: Date): Promise<'done' | 'send_again'> {
+async function applyConfirmed(
+  tx: Prisma.TransactionClient, row: Row, said: Report, again: Report | null, failedDropped: boolean, now: Date,
+): Promise<'done' | 'send_again'> {
   const clear = again && again.state !== 'pending' ? again : null
   if (row.settledByHandAt !== null) {
     // Staff settled it while the provider was asked: the money in question is noted, with the answer or without one.
@@ -308,7 +311,14 @@ async function applyConfirmed(tx: Prisma.TransactionClient, row: Row, said: Repo
   } else if (!clear && said.state === 'failed' && toBeConfirmed(row, 'failed')) {
     await noteUnconfirmedReversal(tx, row)
     return 'send_again'
-  } else if (again) await apply(tx, row, again, now)
+  } else if (!clear && said.state === 'authorised' && (row.status === 'PAID' || row.status === 'COMPLETED')) {
+    await apply(tx, row, said, now)
+    if (failedDropped && toBeConfirmed(row, 'failed')) await noteUnconfirmedReversal(tx, row)
+  } else if (again) {
+    // A `failed` leaves its mark here too: an `authorised` still being asked about is then not applied over it.
+    await heard(tx, row, again.state)
+    await apply(tx, row, again, now)
+  }
   return 'done'
 }
 
@@ -326,15 +336,18 @@ async function confirm(
   { provider: PaymentProvider; checkoutId: string; cartId: string | null; reference: string; said: Report; seen: Date; now: Date; timeoutMs: number },
 ): Promise<'done' | 'send_again' | null> {
   let since = seen.getTime()
+  let failedDropped = false
   for (let asked = 1; ; asked += 1) {
     const again = await answerOf(() => provider.status(reference), timeoutMs)
     const result = await onCheckout(checkoutId, cartId, async (tx, row) => {
       const older = row.updatedAt.getTime() !== since
       if (older && again && row.settledByHandAt === null && asked < MOST_QUESTIONS) {
         since = row.updatedAt.getTime()
+        failedDropped ||= again.state === 'failed'
         return 'ask_again' as const
       }
-      return applyConfirmed(tx, row, said, older && row.settledByHandAt === null ? null : again, now)
+      const dropped = older && row.settledByHandAt === null
+      return applyConfirmed(tx, row, said, dropped ? null : again, failedDropped || (dropped && again?.state === 'failed'), now)
     })
     if (result !== 'ask_again') return result
   }

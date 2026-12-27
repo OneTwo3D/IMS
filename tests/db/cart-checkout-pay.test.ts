@@ -306,7 +306,8 @@ test('paying a checkout', { skip }, async (t) => {
     }
     assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
     assert.deepEqual(c.provider.asked, [`fake_${c.id}`])
-    assert.deepEqual(await row(c.id), before)
+    // The `failed` answer leaves its mark, and nothing else.
+    assert.deepEqual({ ...(await row(c.id)), updatedAt: before.updatedAt }, before)
   })
 
   await t.test('a late authorised that the provider confirms is PAID, and its repeat asks nobody', async () => {
@@ -995,6 +996,51 @@ test('paying a checkout', { skip }, async (t) => {
     assert.equal(asked.asked, 3)
     assert.deepEqual(await flags(c.id), ['PAID', null, false])
     assert.equal(await reported(c.id), 0)
+  })
+
+  await t.test('a confirmed failed on an ended checkout leaves its mark: an older authorised cannot make it PAID', async () => {
+    const c = await endedCheckout()
+    const asked = during(c.provider, async (n) => {
+      if (n !== 1) return 'failed'
+      // A second late authorised, asked about meanwhile and answered with the newer word.
+      assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+      return 'authorised'
+    })
+    assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+    assert.equal(asked.asked, 3)
+    assert.deepEqual(await flags(c.id), ['FAILED', null, false])
+  })
+
+  const madePaid = (id: string) => db.cartCheckout.update({ where: { id }, data: { status: 'PAID', paidAt: new Date() } })
+
+  await t.test('a late authorised of another amount for a checkout made PAID meanwhile is noted, with no answer to go by', async () => {
+    for (const [amount, code, entries] of [['1.00', 'payment_mismatch', 1], [TOTAL, null, 0]] as const) {
+      const c = await endedCheckout()
+      during(c.provider, async () => {
+        await madePaid(c.id)
+        return 'throws'
+      })
+      assert.deepEqual(await send(c.provider, c.id, 'authorised', { amount }), { status: 200 }, amount)
+      assert.deepEqual(await flags(c.id), ['PAID', code, code !== null], amount)
+      assert.equal(await reported(c.id), entries, amount)
+    }
+  })
+
+  await t.test('a failed answer that is too old to apply to a checkout made PAID meanwhile writes the warning for staff', async () => {
+    // Dropped as the third and last answer, and dropped as the first with no usable one after it.
+    for (const [answered, questions] of [[['authorised', 'authorised', 'failed'], 3], [['failed', 'throws'], 2]] as const) {
+      const c = await endedCheckout()
+      const asked = during(c.provider, async (n) => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        if (n === 1) await madePaid(c.id)
+        else if (answered.length === 3) await db.cartCheckout.update({ where: { id: c.id }, data: { updatedAt: new Date(Date.now() + 1) } })
+        return answered[n - 1]
+      })
+      assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+      assert.equal(asked.asked, questions)
+      assert.deepEqual(await flags(c.id), ['PAID', null, false])
+      assert.deepEqual((await entriesOf(UNCONFIRMED, c.id)).map((entry) => entry.level), ['WARNING'])
+    }
   })
 
   await t.test('a checkout made COMPLETED by another path while the provider is asked is not flagged by the answer in hand', async () => {
