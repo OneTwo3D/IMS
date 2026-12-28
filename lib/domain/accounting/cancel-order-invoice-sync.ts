@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
-import { PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
+import { ASSERTED_POSTED_WHERE, ledgerStanding, LEDGER_STANDING_SELECT, PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { heldClaimWhere, type HeldClaim } from '@/lib/domain/accounting/sync-claim-fence'
 import { lockOrderFirst, recomputeSalesOrderInvoicingState, type InvoicingStateClient } from '@/lib/domain/sales/invoicing-state-sites'
@@ -120,45 +120,69 @@ export async function assertNoSalesInvoicePostingInFlight(
   )
 }
 
+/** An invoice of an order that stands, or is recorded as standing, in the ledger. */
+export type PostedSalesInvoice = {
+  id: string
+  connector: string
+  type: string
+  /** Set only where the sole evidence is an OPERATOR'S word: the document id they typed when settling the row as posted. IMS never read that document. */
+  operatorDocumentId?: string
+}
+
 /**
  * The invoice for an order that stands in the ledger, if one exists. Cancelling an order never touches it, so a cancellation of such an
  * order leaves a receivable, its revenue deferral and its allocation journals standing in the ledger.
  *
- * WHAT COUNTS: an IMS SALES_INVOICE row that is a PROVEN LEDGER FACT (`PROVEN_LEDGER_FACT_WHERE`): the connector's own writeback or an operator
- * release of a connector id, SYNCED or naming a document. A Xeroom-era invoice counts only through such a row. A WooCommerce invoice number is never
- * evidence: the importer stores one on every numbered order, including ones IMS invoices itself and that never posted.
+ * AN EXISTENCE QUESTION ("is there a document this must not orphan?"), so an operator's typed document id counts (D2,
+ * lib/domain/accounting/ledger-standing.ts). No caller may read an AMOUNT or a line off the answer.
  *
- * WHAT DOES NOT: a FAILED row that merely carries an id, a row whose cancellation the connector VERIFIED, an operator-asserted or
- * operator-settled NOT-posted row, and a HELD_SHADOW row.
+ * WHAT COUNTS: an IMS SALES_INVOICE row that is a PROVEN LEDGER FACT (`PROVEN_LEDGER_FACT_WHERE`: the connector's own writeback or an operator
+ * release of a connector id, SYNCED or naming a document), or one an operator settled as POSTED with a document id (`ASSERTED_POSTED_WHERE`). A
+ * proven row is named first. A Xeroom-era invoice counts only through such a row. A WooCommerce invoice number is never evidence: the importer
+ * stores one on every numbered order, including ones IMS invoices itself and that never posted.
+ *
+ * WHAT DOES NOT: a FAILED row that merely carries an id, a row whose cancellation the connector VERIFIED, an operator-settled NOT-posted row,
+ * and a HELD_SHADOW row.
  */
 export async function findPostedSalesInvoiceSync(
   tx: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
   orderId: string,
-): Promise<{ id: string; connector: string; type: string } | null> {
+): Promise<PostedSalesInvoice | null> {
   const rows = await tx.accountingSyncLog.findMany({
     where: {
       referenceId: orderId,
       type: { in: [...SALES_INVOICE_SYNC_TYPES] },
       AND: [
-        PROVEN_LEDGER_FACT_WHERE,
+        { OR: [PROVEN_LEDGER_FACT_WHERE, ASSERTED_POSTED_WHERE] },
         { OR: [{ settlementBasis: null }, { settlementBasis: { not: VERIFIED_REVERSAL_SETTLEMENT_BASIS } }] },
       ],
     },
-    select: { id: true, connector: true, type: true, payload: true },
+    select: { id: true, connector: true, type: true, payload: true, ...LEDGER_STANDING_SELECT },
   })
   // An IMS parallel-phase DRAFT (beside Xeroom) is not the order's invoice: it has no ledger effect and must neither block a cancellation nor raise a credit-note task.
-  const real = rows.find((row) => !isParallelDraftSyncRow(row))
-  return real ? { id: real.id, connector: real.connector, type: real.type } : null
+  const real = rows.filter((row) => !isParallelDraftSyncRow(row))
+  const proven = real.find((row) => ledgerStanding(row) !== 'ASSERTED_POSTED')
+  if (proven) return { id: proven.id, connector: proven.connector, type: proven.type }
+  const asserted = real[0]
+  return asserted ? { id: asserted.id, connector: asserted.connector, type: asserted.type, operatorDocumentId: asserted.externalTransactionId!.trim() } : null
 }
 
 /** What a MANUAL cancellation of an order with a posted invoice is told. Every step named here is one the operator can take. */
-export function cancelWithPostedInvoiceMessage(invoice: { connector: string; id: string }): string {
-  return `This order's invoice is already posted to ${invoice.connector} (${invoice.id}), and cancelling the order neither voids it nor credits it, so the receivable and its revenue deferral would stay in the ledger. Refund the order in full first (the refund raises the credit note), then cancel it.`
+export function cancelWithPostedInvoiceMessage(invoice: PostedSalesInvoice): string {
+  const { connector, operatorDocumentId: document } = invoice
+  if (document) {
+    return `An operator recorded this order's invoice as posted to ${connector} (document ${document}), and cancelling the order neither voids it nor credits it. Check that document in ${connector} first. If it stands there, refund the order in full (the refund raises the credit note; IMS does not allocate it to that document, so allocate it to ${document} in ${connector}, or, if that invoice is already paid there, record the repayment against the credit note), then cancel the order. If the id is wrong, or the document was voided or deleted there, do not refund for that reason alone: the credit note would credit nothing. IMS cannot correct the recorded id yet.`
+  }
+  return `This order's invoice is already posted to ${connector} (${invoice.id}), and cancelling the order neither voids it nor credits it, so the receivable and its revenue deferral would stay in the ledger. Refund the order in full first (the refund raises the credit note), then cancel it.`
 }
 
 /** What the operator task for a STOREFRONT cancellation of an order with a posted invoice says. The one refund IMS records on a cancelled order is a parked WooCommerce one, by a person ("Record manually"). */
-export function cancelledWithPostedInvoiceTaskText(invoice: { connector: string; id: string }, orderNumber: string): string {
-  return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront while its invoice is posted to ${invoice.connector} (${invoice.id}). IMS raised no void or credit note and cannot refund a cancelled order, so the invoice must be credited: raise a credit note against it in ${invoice.connector} by hand. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, so do one or the other, never both. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
+export function cancelledWithPostedInvoiceTaskText(invoice: PostedSalesInvoice, orderNumber: string): string {
+  const { connector, operatorDocumentId: document } = invoice
+  if (document) {
+    return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront, and an operator recorded its invoice as posted to ${connector} (document ${document}). IMS never read that document, raised no void or credit note and cannot refund a cancelled order. Check ${document} in ${connector}. If it stands there, credit it: raise a credit note by hand and allocate it to ${document}. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, which IMS does not allocate to ${document}, so allocate it in ${connector}. Do one or the other, never both. If ${document} is already paid, record the repayment against the credit note instead of allocating it. If the id is wrong, or the document was voided or deleted there, raise no credit note, do not use "Record manually", and mark this task done: IMS cannot correct the recorded id yet. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
+  }
+  return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront while its invoice is posted to ${connector} (${invoice.id}). IMS raised no void or credit note and cannot refund a cancelled order, so the invoice must be credited: raise a credit note against it in ${invoice.connector} by hand. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, so do one or the other, never both. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
 }
 
 /**
