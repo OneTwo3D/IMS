@@ -60,7 +60,7 @@ import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
-import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
+import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
@@ -139,7 +139,9 @@ export { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
-import { raiseWmsOperatorTask, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
+import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
+import { amountsCoverUnshippedGoods } from '@/lib/domain/sales/refund-remaining'
+import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
 import { returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { storeCreditCreditNoteNumber, type RefundParityFactsInput } from '@/lib/domain/sales/refund-cn-parity'
@@ -515,6 +517,9 @@ export type ReturnExchangeHook = {
   check(tx: Prisma.TransactionClient): Promise<string | null>
   apply(tx: Prisma.TransactionClient, context: { refundId: string; creditNoteNumber: string }): Promise<{ addedNetBase: number }>
 }
+
+export const REFUND_UNRESOLVED_ACCOUNTING_REFUSAL = 'A previous refund on this order has unresolved accounting and must be retried before another refund can be created.'
+export const STORE_CREDIT_SHOP_ORDER_REFUSAL = 'Store credit for a WooCommerce order is given in WooCommerce, not in IMS.'
 
 /** Thrown inside the refund transaction to roll it back when a cancelled order's refund is refused after its rows were written. */
 class CancelledOrderRefundError extends Error {}
@@ -4646,7 +4651,7 @@ async function stageRefundAccountingReversals(
       // COGS reconciliation has an independent subledger source (the GL gets the 2dp
       // value above; the 6dp-vs-2dp residue is what the reconciliation sweeps).
       cogsReversalBase: roundQuantity(sumCostLayerSnapshot(shipmentRefundSnapshot), 6).toNumber(),
-      // o3d-hqvrp.37/.38: sweep the remainder no later posting can recognise (a 99.9% FULL refund, or the
+      // o3d-hqvrp.37/.38: sweep the remainder no later posting can recognise (a FULL refund short of 100%, or the
       // shipping/discount share once the unshipped remainder has been refunded).
       unearnedReversal,
       // o3d-o97: the lines' own allocation cost, capped by the open balance, PLUS — on a full
@@ -5263,6 +5268,20 @@ export type ReturnCaseRefundRequest = {
 /** o3d-k26m.17: the storefront facts the refund sync hands the writer (see `createSalesOrderRefund`'s `refundParity`). */
 export type RefundParityFacts = RefundParityFactsInput
 
+/** `amountsCoverUnshippedGoods` for a stored order, inside the refund's transaction (the refund just written is included). */
+async function refundedAmountsCoverGoods(tx: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  const order = await tx.salesOrder.findUnique({
+    where: { id: orderId },
+    select: {
+      totalForeign: true, storeCreditForeign: true, taxForeign: true, shippingForeign: true,
+      lines: { select: { id: true, sku: true, qty: true, totalForeign: true, wclcFeeKind: true, productId: true, externalLineItemId: true } },
+      refunds: { where: { deletedAt: null }, select: { lines: { select: { salesOrderLineId: true, qty: true, lineKind: true, totalForeign: true } } } },
+    },
+  })
+  if (!order) return false
+  return amountsCoverUnshippedGoods(order, preShippedByLine((await readPreShippedUnits(tx, [orderId])).get(orderId)))
+}
+
 export async function createSalesOrderRefund(
   client: RefundServiceClient,
   input: {
@@ -5289,7 +5308,7 @@ export async function createSalesOrderRefund(
      * `settleRefund`. Only for a refund that is money and cancelled units: no returned stock, no storefront, chargeback, exchange or removal refund.
      */
     waitForPayment?: boolean
-    /** The customer is paid by store credit, made with this refund: nothing waits, and the refund is marked paid in the transaction that creates it. */
+    /** The customer is paid by store credit, made with this refund: nothing waits, the refund is marked paid and never allocated or paid out. Refused for a WooCommerce order. */
     paidByStoreCredit?: boolean
     /**
      * scjz.70: revenue-only chargeback. The credit note still reverses recognised
@@ -5593,6 +5612,9 @@ export async function createSalesOrderRefund(
     const ambiguousPosted = postedCodesAmbiguityRefusal(postedInvoiceCodes, refundLines.map((l) => (l.lineId ? so.lines.find((x) => x.id === l.lineId)?.taxRateId : null)))
     if (ambiguousPosted) return { error: ambiguousPosted } as const
 
+    // The store credit of a WooCommerce order is given in WooCommerce: its import would book a second credit beside this one.
+    if (input.paidByStoreCredit && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)) return { error: STORE_CREDIT_SHOP_ORDER_REFUSAL } as const
+
     // A refund asked for from a return case is decided again here, on what the case and the order say under the lock.
     if (input.returnCaseRequest) {
       const refusal = await input.returnCaseRequest.check(tx)
@@ -5772,6 +5794,7 @@ export async function createSalesOrderRefund(
           netForeign: refundLine.totalForeign ?? Math.round(refundLine.totalBase * fxRate * 10000) / 10000,
         })),
         postedRate: findPostedRate,
+        minorUnits: currencyMinorUnits(so.currency),
       })
       if (overGross) {
         // A line charged no VAT, with no rate and no posted code, is priced at the order default's: for a gift card, say what works (never a VAT rate on the card).
@@ -6326,7 +6349,7 @@ export async function createSalesOrderRefund(
     // two sources consistent. Idempotent replays of an existing refund returned earlier,
     // so this only blocks genuinely-new refunds.
     if (existingRefunds.some((refund) => refund.accountingRetryRequired)) {
-      return { error: 'A previous refund on this order has unresolved accounting and must be retried before another refund can be created.' } as const
+      return { error: REFUND_UNRESOLVED_ACCOUNTING_REFUSAL } as const
     }
     // o3d-w00 / o3d-n8p (Codex): the NET ceiling is only sound when EVERY existing refund on this order
     // stores NET totals (totalsBasis='NET'). A NULL-basis row is legacy/unknown — its stored total may be
@@ -6388,15 +6411,31 @@ export async function createSalesOrderRefund(
         return Math.max(m, net > 0 ? refundBoundaryNumber(l.taxForeign) / net : 0)
       }, Number(so.taxRatePercent ?? 0))
       let usedFallbackRate = false
+      // The distinct parts refunded so far and now, with the rate each is grossed up at: what the rounding allowance below is made of.
+      const partRates = new Map<string, number>()
+      const grossUp = (row: { lineId: string | null; lineKind?: string | null }, net: number, rate: number) => {
+        if (net !== 0) {
+          const part = row.lineId ?? `${row.lineKind ?? 'sale'}:${rate}`
+          partRates.set(part, Math.max(rate, partRates.get(part) ?? 0))
+        }
+        return net * (1 + rate)
+      }
       const priorGrossForeign = existingRefundLines.reduce((sum, line) => {
         const net = refundBoundaryNumber(line.totalForeign)
         const posted = publicPriorRateOf!({ salesOrderLineId: line.salesOrderLineId ?? null, accountingTaxType: line.accountingTaxType ?? null })
-        if (posted != null) return sum + net * (1 + posted)
+        const part = { lineId: line.salesOrderLineId ?? null, lineKind: line.lineKind }
+        if (posted != null) return sum + grossUp(part, net, posted)
         usedFallbackRate = true
-        return sum + net * (1 + (net >= 0 ? Math.max(blendedRate, maxLineRate) : 0))
+        return sum + grossUp(part, net, net >= 0 ? Math.max(blendedRate, maxLineRate) : 0)
       }, 0)
-      const newGrossForeign = refundLines.reduce((sum, line) => sum + storedForeign(line) * (1 + publicGrossRateOf!(line.lineId ?? null, storedForeign(line), line.discountTaxIdentity?.accountingTaxType)), 0)
-      if (priorGrossForeign + newGrossForeign > paidForeign + 0.005) {
+      const newGrossForeign = refundLines.reduce((sum, line) => sum + grossUp(
+        { lineId: line.lineId ?? null, lineKind: line.lineKind },
+        storedForeign(line),
+        publicGrossRateOf!(line.lineId ?? null, storedForeign(line), line.discountTaxIdentity?.accountingTaxType),
+      ), 0)
+      // The order's total adds up figures rounded part by part, so that rounding is not money the customer never paid. (1e-6: binary float.)
+      const allowance = refundRoundingAllowance(partRates.values(), currencyMinorUnits(so.currency))
+      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + 1e-6) {
         return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}`, quarantine: true as const } as const
       }
     }
@@ -6935,7 +6974,7 @@ export async function createSalesOrderRefund(
         externalRefundId: input.externalRefundId ?? null,
         refundedViaGateway: input.externalRefundId != null && typeof input.refundedViaGateway === 'boolean' ? input.refundedViaGateway : null,
         // o3d-k26m.17: written only from a storefront refund the parity switch examined; every other refund keeps the defaults.
-        ...(parity?.storeCreditRefund === true ? { storeCreditRefund: true } : {}),
+        ...(parity?.storeCreditRefund === true || input.paidByStoreCredit ? { storeCreditRefund: true } : {}),
         ...(parity?.easFeeGapForeign != null && Number.isFinite(parity.easFeeGapForeign) && parity.easFeeGapForeign > 0 ? { easFeeGapForeign: parity.easFeeGapForeign } : {}),
         ...(parity?.storefrontAmountForeign != null && Number.isFinite(parity.storefrontAmountForeign) && parity.easFeeGapForeign != null && parity.easFeeGapForeign > 0 ? { storefrontAmountForeign: parity.storefrontAmountForeign } : {}),
         // A storefront refund that returns quantity owes the storefront a stock correction (it raised its own stock first).
@@ -7140,21 +7179,27 @@ export async function createSalesOrderRefund(
     // THE WAREHOUSE MUST ACT: a refund of an order already pushed to a warehouse is an operator task ("raise a query"; IMS writes no comment
     // to the warehouse). It is recorded HERE, in the refund's own transaction, so the refund and its task commit together and a failure of
     // either rolls back both: a committed refund can never be left without its task, and a replay (which finds the refund already there)
-    // needs none. An amount-only partial (shipping / discount / goodwill) leaves fulfilment unchanged and needs none. Deduplicated on the
-    // credit note.
+    // needs none. An amount-only partial (shipping / discount / goodwill) leaves fulfilment unchanged and needs none, unless the amounts
+    // given back without items now cover the goods still to be sent (`amountsCoverUnshippedGoods`). Deduplicated on the credit note.
     const wmsLink = await tx.wmsOrderPushLink.findUnique({
       where: { orderId: input.orderId },
       select: { state: true, connector: true, externalOrderId: true, externalOrderNumber: true },
     })
-    if (wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId
-      && (newStatus === 'REFUNDED' || createdRefundLines.some((line) => line.lineKind === 'sale' && line.qty > 0))) {
+    const synced = wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId
+    const coversGoods = Boolean(synced) && newStatus !== 'REFUNDED' && !['SHIPPED', 'DELIVERED', 'COMPLETED'].includes(so.status)
+      && createdRefundLines.some((line) => line.lineKind === 'sale')
+      && await refundedAmountsCoverGoods(tx, input.orderId)
+    const unitsRefunded = createdRefundLines.some((line) => line.lineKind === 'sale' && line.qty > 0)
+    if (wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId && (coversGoods || newStatus === 'REFUNDED' || unitsRefunded)) {
       const orderRef = so.orderNumber ?? input.orderId
       await raiseWmsOperatorTask(tx, {
         connector: wmsLink.connector,
         orderId: input.orderId,
         externalOrderId: wmsLink.externalOrderId,
         reason: 'REFUND_NOTE',
-        queryText: refundNoteQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, newStatus === 'REFUNDED'),
+        queryText: coversGoods
+          ? refundCoversGoodsQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, unitsRefunded)
+          : refundNoteQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, newStatus === 'REFUNDED'),
         dedupeBasis: `refund:${creditNoteNumber || createdRefund.id}:${newStatus === 'REFUNDED' ? 'full' : 'partial'}`,
         payload: { orderNumber: orderRef, externalOrderNumber: wmsLink.externalOrderNumber ?? null },
       })

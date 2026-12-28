@@ -1,0 +1,70 @@
+import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
+import { isMirroredFeeLine, type FeeLineCandidate } from '@/lib/domain/wms/mirrored-fee-line'
+
+/**
+ * WHAT MAY BE LEFT OF AN ORDER THAT STILL COUNTS AS FULLY REFUNDED: 0.1% of its net total, never less than the slack the "too much" check
+ * has (`REFUND_TOTAL_EPSILON`) and never more than 5p, in base currency. It is there for rounding only, so a charge of more than 5p keeps
+ * the order open however large the order is.
+ */
+export function fullRefundAllowance(orderTotal: DecimalInput): Decimal {
+  const share = toDecimal(orderTotal).mul('0.001')
+  if (share.lt(REFUND_TOTAL_EPSILON)) return toDecimal(REFUND_TOTAL_EPSILON)
+  return share.gt(MAX_ALLOWANCE) ? toDecimal(MAX_ALLOWANCE) : share
+}
+
+const MAX_ALLOWANCE = '0.05'
+
+/**
+ * An order in its own currency. Lines, shipping and refund rows are without VAT; `totalForeign` includes VAT and is what was left to pay after
+ * store credit, `storeCreditForeign` (gross, never negative); `refunds` holds every refund not deleted.
+ */
+export type AmountCoverOrder = {
+  totalForeign?: unknown
+  storeCreditForeign?: unknown
+  taxForeign?: unknown
+  shippingForeign?: unknown
+  lines: ReadonlyArray<FeeLineCandidate & { id?: string; qty: unknown; totalForeign: unknown }>
+  refunds?: ReadonlyArray<{ lines: ReadonlyArray<{ salesOrderLineId?: string | null; qty: unknown; lineKind?: string | null; totalForeign?: unknown }> }>
+}
+
+/**
+ * DO THE AMOUNTS GIVEN BACK WITHOUT ITEMS COVER THE GOODS STILL TO BE SENT? True when some goods are neither refunded by unit nor shipped, and
+ * the refund rows of kind sale with no quantity (not shipping, not a discount, not one against a fee line) add up to what was charged for them,
+ * within `fullRefundAllowance`. Goods are every line but a fee line; an order discount lowers what was charged for each in proportion. The whole
+ * order is judged, whichever warehouse holds which line.
+ */
+export function amountsCoverUnshippedGoods(order: AmountCoverOrder, shippedByLine: ReadonlyMap<string, number> = new Map()): boolean {
+  const money = (value: unknown) => toDecimal((value ?? 0) as DecimalInput)
+  const goods = order.lines.filter((line) => !isMirroredFeeLine(line))
+  const fees = order.lines.filter((line) => isMirroredFeeLine(line))
+  const feeIds = new Set(fees.map((line) => line.id))
+  const refundRows = (order.refunds ?? []).flatMap((refund) => refund.lines).filter((row) => (row.lineKind ?? 'sale') === 'sale')
+
+  let amounts = money(0)
+  const unitsRefunded = new Map<string, number>()
+  for (const row of refundRows) {
+    const qty = Number(row.qty)
+    if (qty > 0) {
+      if (row.salesOrderLineId) unitsRefunded.set(row.salesOrderLineId, (unitsRefunded.get(row.salesOrderLineId) ?? 0) + qty)
+    } else if (!row.salesOrderLineId || !feeIds.has(row.salesOrderLineId)) {
+      amounts = amounts.plus(money(row.totalForeign))
+    }
+  }
+  if (amounts.lte(0)) return false
+
+  const sum = (values: Decimal[]) => values.reduce((total, value) => total.plus(value), money(0))
+  const listed = sum(goods.map((line) => money(line.totalForeign)))
+  // Store credit is a payment, not a discount: it is put back, or the goods would look cheaper than what was charged for them.
+  const orderValue = money(order.totalForeign).plus(money(order.storeCreditForeign)).minus(money(order.taxForeign))
+  const forGoods = orderValue.minus(money(order.shippingForeign)).minus(sum(fees.map((line) => money(line.totalForeign))))
+  const charged = forGoods.lt(listed) ? forGoods : listed
+  if (listed.lte(0) || charged.lte(0)) return false
+
+  const stillToSend = sum(goods.map((line) => {
+    const qty = Number(line.qty) || 1
+    const left = Math.max(0, qty - (line.id ? (unitsRefunded.get(line.id) ?? 0) + (shippedByLine.get(line.id) ?? 0) : 0))
+    return money(line.totalForeign).times(left).div(qty)
+  })).times(charged).div(listed)
+  return stillToSend.gt(0) && stillToSend.minus(amounts).lte(fullRefundAllowance(orderValue))
+}

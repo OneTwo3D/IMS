@@ -178,18 +178,25 @@ export function evaluateRefundStatusReconciliationRows(
     if (!expectedDisposition) continue
 
     if (order.refundStatus !== expectedDisposition) {
+      // Marked fully refunded with money left: said as the amount still owed. Nothing is changed by itself.
+      const stillToRefund = order.refundStatus === 'FULL' && expectedDisposition === 'PARTIAL'
+        ? toDecimal(order.totalBase).sub(toDecimal(order.taxBase ?? 0)).sub(refundTotalBase).toFixed(2)
+        : null
       findings.push({
         severity: 'critical',
         code: 'sales_order_refund_status_mismatch',
         orderId: order.id,
         refundId: refundIds[0],
-        message: `Sales order ${label} refund total implies ${expectedDisposition} but refundStatus is ${order.refundStatus}`,
+        message: stillToRefund === null
+          ? `Sales order ${label} refund total implies ${expectedDisposition} but refundStatus is ${order.refundStatus}`
+          : `Sales order ${label} is marked fully refunded, but ${stillToRefund} (without VAT, in the base currency) is still to refund`,
         details: {
           status: order.status,
           refundStatus: order.refundStatus,
           expectedDisposition,
           totalBase: toDecimal(order.totalBase).toString(),
           refundedTotalBase: refundTotalBase.toString(),
+          ...(stillToRefund === null ? {} : { stillToRefundBase: stillToRefund }),
           refundIds,
           creditNoteNumbers: order.refunds.map((refund) => refund.creditNoteNumber).filter(Boolean),
         },

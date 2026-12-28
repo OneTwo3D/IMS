@@ -21,6 +21,7 @@ import {
   OPEN_STAGES, STAGES_OF_WHO, lateCutoffs, returnCaseLateReasons, returnCaseNextStep,
   type CaseWorkFacts, type LateCutoffs, type LateLimits, type NextStep,
 } from '@/lib/domain/returns/next-step'
+import { shopRefundOf } from '@/lib/domain/returns/shop-steps'
 import type { ReturnCaseListFilters } from '@/lib/domain/returns/list-query'
 
 export * from '@/lib/domain/returns/list-query'
@@ -173,6 +174,10 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
   })).map((refund) => refund.returnCaseId))
 
   const awaitingCancel = await readCasesAwaitingCancel(client, rows.map((row) => row.id))
+  const shopEvents = await client.returnCaseEvent.findMany({
+    where: { caseId: { in: rows.map((row) => row.id) }, code: { in: ['cancel_with_refund', 'refund_requested', 'refund_withdrawn'] } },
+    orderBy: [{ at: 'asc' }, { id: 'asc' }], select: { caseId: true, code: true, data: true },
+  })
 
   const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
 
@@ -208,7 +213,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       customerId: row.order.customerId,
       customerName: row.order.customerName,
       items: named.length === 0 ? '' : `${named.slice(0, 2).join(', ')}${named.length > 2 ? ` +${named.length - 2} more` : ''}${back}`,
-      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id), cancelCloses: awaitingCancel.has(row.id) }),
+      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id), cancelCloses: awaitingCancel.has(row.id), shopRefund: shopRefundOf(shopEvents.filter((event) => event.caseId === row.id)) }),
       amount: shown.amount?.toFixed(2) ?? null,
       amountKind: shown.kind,
       currency: row.order.currency,

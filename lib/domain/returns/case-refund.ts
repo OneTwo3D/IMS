@@ -18,8 +18,10 @@ import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import { CANCEL_WITH_REFUND_EVENT, REFUND_WITHOUT_SHOP_STEPS_EVENT, SHOP_MAKES_REFUND, shopMakesRefund } from '@/lib/domain/returns/shop-steps'
 import { deadCaseLineIds, readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { coverRows, orderRoom } from '@/lib/domain/returns/case-cover'
+import type { CaseRefundStep, StoreCreditStep } from '@/lib/domain/returns/case-refund-steps'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { overpaidWithVat, readProposalGross } from '@/lib/domain/returns/proposal-gross'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
@@ -556,7 +558,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
  * still waiting for its payment behind ON_HOLD, so the status from before the hold is judged; an order on hold with nothing booked is one waiting
  * for its payment too. Units are still cancelled at 0.
  */
-async function unbookedSaleRefusal(
+export async function unbookedSaleRefusal(
   client: Tx,
   orderId: string,
   order: { status: string; returnHoldAt: Date | null; invoiceNumber: string | null; paidAt: Date | null },
@@ -608,7 +610,7 @@ export async function previewCaseRefund(caseId: string, options: CaseRefundOptio
 }
 
 /** Confirm the units that are on record as not to be sent, on the case and on the order's other cases. Returns the cases changed. */
-async function confirmOnRecord(tx: Tx, orderId: string, caseId: string): Promise<string[]> {
+export async function confirmOnRecord(tx: Tx, orderId: string, caseId: string): Promise<string[]> {
   const found = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: { decidedAt: true, rejectedAt: true, withdrawnAt: true } })
   if (!found.decidedAt || found.rejectedAt || found.withdrawnAt) return []
   // The order's other cases too: their units count as not to be sent only once confirmed.
@@ -627,6 +629,14 @@ export type RequestCaseRefundInput = CaseRefundOptions & {
   /** The same key asks the same thing once: a repeat answers with the refund already made. */
   idempotencyKey: string
   actorId: string | null
+  /** The webshop's own parts of the refund, run in the refund's transaction (case-refund-steps.ts). It must pass the same ones it passed to `cancelWithRefund`. */
+  beforeRefund?: CaseRefundStep
+  issueStoreCredit?: StoreCreditStep
+  /**
+   * A person refunds a case the webshop makes the refund of, without its steps: store credit and gift cards of the shop are then not handled.
+   * Needs `actorId`; the caller has checked `sales.refund`. Recorded on the case.
+   */
+  withoutShopSteps?: boolean
 }
 
 export type RequestCaseRefundResult = {
@@ -649,14 +659,14 @@ const movedParts = (proposal: CaseRefundProposal): ReturnCaseRefundRequest['disc
   ? proposal.discountParts.map((part) => ({ taxRateId: part.entry?.taxRateId ?? null, entry: part.entry, foreign: part.foreign, base: part.base }))
   : undefined)
 
-const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha256').update(JSON.stringify([
+export const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha256').update(JSON.stringify([
   input.caseId,
   [...(input.leaveOut ?? [])].sort(),
   Object.entries(input.amounts ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   input.payBeforeGoods ? input.payBeforeGoods.reason.trim() : null,
 ])).digest('hex')
 
-async function findRequest(client: Tx, input: RequestCaseRefundInput): Promise<RequestCaseRefundResult | null> {
+export async function findRequest(client: Tx, input: RequestCaseRefundInput): Promise<RequestCaseRefundResult | null> {
   const events = await client.returnCaseEvent.findMany({ where: { caseId: input.caseId, code: 'refund_requested' }, select: { data: true } })
   for (const event of events) {
     const data = event.data as { key?: string; fingerprint?: string; refundId?: string } | null
@@ -673,32 +683,24 @@ export const CHANGED_SINCE_SHOWN = 'The case or the order changed since this was
 const REPEATED = 'This refund has already been requested.'
 const CHANGED = 'The case or the order changed while the refund was being requested. Check it and try again.'
 
-/** Request the refund the case can request now. */
-export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date = new Date()): Promise<RequestCaseRefundResult> {
-  if (!input.idempotencyKey.trim()) throw new ReturnCaseError('invalid_input', 'no retry key')
-  if (!(await readReturnCasesEnabled(db))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
-
-  // Confirm first what is on record, so units the warehouse will not send can be refunded at once.
-  const located = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
-  if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
-  // Read before the transaction: it has its own connection.
-  const settings = await getAccountingSettings()
-  const prepared = await db.$transaction(async (tx) => {
-    await lockSalesOrder(tx, located.orderId)
-    const repeat = await findRequest(tx, input)
-    if (repeat) return { repeat }
-    const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true } })
-    for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
-    const proposal = await proposeCaseRefund(tx, input.caseId, input)
-    const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, settings.reverseChargeSalesTaxType)
-    if (unfit) refuse(unfit)
-    // With the VAT on it: a rate changed since it was shown changes the figure the person agreed to.
-    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })) refuse(CHANGED_SINCE_SHOWN)
-    return { number: found.number, proposal }
-  }, TX_OPTIONS)
-  if ('repeat' in prepared) return prepared.repeat!
-  const { proposal, number: caseNumber } = prepared
-
+/**
+ * The refund rows of a proposal and what the refund writer does with them on the case: the rows are marked with their case lines, the case's
+ * amounts as covered, and the case is restaged with the `refund_requested` event. `beforeStage` runs before that restage, in the same
+ * transaction. The `check` refuses nothing: a caller that reads the proposal outside the writer's transaction sets its own.
+ */
+export function buildCaseRequest(
+  proposal: CaseRefundProposal,
+  input: {
+    caseId: string
+    /** Recorded on the event: the same key asks the same thing once. */
+    key: string
+    fingerprint: string
+    actorId: string | null
+    payBeforeGoods?: { reason: string } | null
+    now: Date
+    beforeStage?: (tx: Tx, refundId: string) => Promise<void>
+  },
+): { lines: RefundRequestLine[]; request: ReturnCaseRefundRequest } {
   const lines: RefundRequestLine[] = proposal.rows.map((row) => ({
     lineId: row.salesOrderLineId,
     productId: row.kind === 'shipping' ? null : row.productId,
@@ -708,30 +710,11 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     totalBase: row.amountBase,
     lineKind: row.kind === 'shipping' ? 'shipping' : 'sale',
   }))
-  const asked = approvedPart(proposal)
-  let createdId: string | null = null
-  let underLock: string | null = null
   const request: ReturnCaseRefundRequest = {
     discountable: proposal.rows.map((row) => row.discountable),
     discountParts: movedParts(proposal),
-    check: async (tx) => {
-      underLock = null
-      try {
-        if (await findRequest(tx, input)) underLock = REPEATED
-        else {
-          const again = await proposeCaseRefund(tx, input.caseId, input)
-          underLock = again.warning ?? await overpaidWithVat(tx, again, settings.reverseChargeSalesTaxType) ?? (approvedPart(again) !== asked ? CHANGED : null)
-          // Booked as worked out here, under the lock, never as worked out before it.
-          request.discountParts = movedParts(again)
-        }
-      } catch (error) {
-        if (!(error instanceof ReturnCaseError)) throw error
-        underLock = error.message
-      }
-      return underLock
-    },
+    check: async () => null,
     apply: async (tx, created) => {
-      createdId = created.refundId
       await tx.salesOrderRefund.update({ where: { id: created.refundId }, data: { returnCaseId: input.caseId } })
       for (const [index, row] of proposal.rows.entries()) {
         if (row.caseLineId) {
@@ -748,16 +731,84 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
           if (set.count > 0) payBeforeSet.push(row.caseLineId!)
         }
       }
+      await input.beforeStage?.(tx, created.refundId)
       await restageReturnCase(tx, input.caseId, {
         code: 'refund_requested',
-        now,
+        now: input.now,
         actorId: input.actorId,
         data: {
-          key: input.idempotencyKey, fingerprint: fingerprintOf(input), refundId: created.refundId, payBeforeSet,
+          key: input.key, fingerprint: input.fingerprint, refundId: created.refundId, payBeforeSet,
           rows: proposal.rows.map((row) => ({ key: row.key, qty: row.qty, paidForQty: row.paidForQty, amountForeign: row.amountForeign })),
         },
       })
     },
+  }
+  return { lines, request }
+}
+
+/** Whether the webshop makes this case's refund (shop-steps.ts). */
+export async function shopRefundsThis(tx: Prisma.TransactionClient, caseId: string): Promise<boolean> {
+  return shopMakesRefund(await tx.returnCaseEvent.findMany({ where: { caseId, code: CANCEL_WITH_REFUND_EVENT }, select: { code: true, data: true } }))
+}
+
+/** Request the refund the case can request now. */
+export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date = new Date()): Promise<RequestCaseRefundResult> {
+  if (!input.idempotencyKey.trim()) throw new ReturnCaseError('invalid_input', 'no retry key')
+  if (!(await readReturnCasesEnabled(db))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
+  if (input.beforeRefund || input.issueStoreCredit) {
+    const { requestCaseRefundWithSteps } = await import('@/lib/domain/returns/case-refund-steps')
+    return requestCaseRefundWithSteps(input, now)
+  }
+
+  // Confirm first what is on record, so units the warehouse will not send can be refunded at once.
+  const located = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
+  if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
+  // Read before the transaction: it has its own connection.
+  const settings = await getAccountingSettings()
+  const prepared = await db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, located.orderId)
+    const repeat = await findRequest(tx, input)
+    if (repeat) return { repeat }
+    const shops = await shopRefundsThis(tx, input.caseId)
+    if (shops && !input.withoutShopSteps) refuse(SHOP_MAKES_REFUND)
+    if (shops && !input.actorId) refuse("Only a person can refund without the shop's steps.")
+    const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true } })
+    for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
+    const proposal = await proposeCaseRefund(tx, input.caseId, input)
+    const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, settings.reverseChargeSalesTaxType)
+    if (unfit) refuse(unfit)
+    // With the VAT on it: a rate changed since it was shown changes the figure the person agreed to.
+    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })) refuse(CHANGED_SINCE_SHOWN)
+    return { number: found.number, proposal, shops }
+  }, TX_OPTIONS)
+  if ('repeat' in prepared) return prepared.repeat!
+  const { proposal, number: caseNumber, shops } = prepared
+
+  const asked = approvedPart(proposal)
+  let createdId: string | null = null
+  let underLock: string | null = null
+  const { lines, request } = buildCaseRequest(proposal, {
+    caseId: input.caseId, key: input.idempotencyKey, fingerprint: fingerprintOf(input), actorId: input.actorId, payBeforeGoods: input.payBeforeGoods, now,
+    beforeStage: async (tx, refundId) => {
+      createdId = refundId
+      if (shops) await restageReturnCase(tx, input.caseId, { code: REFUND_WITHOUT_SHOP_STEPS_EVENT, now, actorId: input.actorId, data: { refundId } })
+    },
+  })
+  request.check = async (tx) => {
+    underLock = null
+    try {
+      if (await findRequest(tx, input)) underLock = REPEATED
+      else {
+        const again = await proposeCaseRefund(tx, input.caseId, input)
+        underLock = again.warning ?? await overpaidWithVat(tx, again, settings.reverseChargeSalesTaxType) ?? (approvedPart(again) !== asked ? CHANGED : null)
+        // Booked as worked out here, under the lock, never as worked out before it.
+        request.discountParts = movedParts(again)
+      }
+    } catch (error) {
+      if (!(error instanceof ReturnCaseError)) throw error
+      underLock = error.message
+    }
+    return underLock
   }
 
   const { createRefund } = await import('@/app/actions/sales')

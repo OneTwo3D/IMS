@@ -18,6 +18,7 @@ import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { currencyMinorUnits, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { MAX_ADVISORY_PENCE } from './push-total-mismatch-note'
 import { isMirroredFeeLine } from './mirrored-fee-line'
+import { amountsCoverUnshippedGoods } from '@/lib/domain/sales/refund-remaining'
 import { deriveShippingVat } from './push-shipping-vat'
 import { reconcilePushTotals, withheldGoodsGross, withheldLineCount } from './push-total-guard'
 import { resolveEnabledWmsConnector, wmsResolutionSkipReason } from '@/lib/connectors/wms/enabled-connector'
@@ -483,7 +484,7 @@ type OrderForPush = {
   skuRemap?: SkuRemap
   /** The SKU sent for each line when the warehouse order was created/last amended (the link's record). Set on AMENDMENT paths only; see sentSkuForLine. */
   sentSkuByLine?: SentLineSkus
-  refunds?: Array<{ lines: Array<{ salesOrderLineId: string | null; qty: unknown }> }>
+  refunds?: Array<{ lines: Array<{ salesOrderLineId: string | null; qty: unknown; lineKind?: string | null; totalForeign?: unknown }> }>
   /** Units of the order's lines already shipped before this build, outside the warehouse (see pre-shipped.ts): subtracted from the quantity sent. Absent = none known (a hand-built port); an unreadable read refuses the build. */
   preShipped?: PreShippedRead
   /** The business-event time of the order (paid, else created): the producer-side hold's obligation time. Read-only evidence; absent in a hand-built port. */
@@ -749,7 +750,7 @@ export const ORDER_PUSH_SELECT = {
   discountModel: true,
   totalForeign: true,
   lines: { select: { id: true, sku: true, qty: true, taxForeign: true, totalForeign: true, description: true, wclcFeeKind: true, productId: true, externalLineItemId: true, fulfillmentRequirements: true, product: { select: { type: true, sku: true } } } },
-  refunds: { where: { deletedAt: null }, select: { lines: { select: { salesOrderLineId: true, qty: true } } } },
+  refunds: { where: { deletedAt: null }, select: { lines: { select: { salesOrderLineId: true, qty: true, lineKind: true, totalForeign: true } } } },
   paidAt: true,
   createdAt: true,
 } as const
@@ -895,6 +896,22 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
   const verdict = checkMixedPartTotals(scope, part, minorFactor, order.currency)
   if (!verdict.ok) throw new Error(mixedPartTotalRefusal(verdict))
   return part
+}
+
+/** Every goods line has been refunded, and the order is not FULL (shipping or another amount is still open), so only this stops an empty warehouse order. */
+export const ALL_REFUNDED_REASON = 'Every item of this order has been refunded, so there is nothing to send to the warehouse. Nothing was sent.'
+/** Money given back without items covers the goods still to be sent. Names the ways out: "Mark as shipped" is not offered while units are outstanding. */
+export const AMOUNTS_COVER_GOODS_REASON = 'The amounts refunded on this order without items cover the value of the goods still to be sent, so nothing was sent to the warehouse. If the goods should not go, refund the rest of the order and cancel it. If they should still go, send them by hand: use Create Shipments on the order, then Ship.'
+
+/**
+ * `buildPushInput` for a CREATE: an order with nothing left to send, or whose goods have been paid back as money, is not created at the warehouse. An amendment uses `buildPushInput`
+ * itself, because there an empty line set takes the refunded items off the warehouse order.
+ */
+export function buildCreatePushInput(order: OrderForPush, externalWarehouseId: string, scope?: MixedScope): WmsOrderPushInput {
+  const input = buildPushInput(order, externalWarehouseId, scope)
+  if (input.lines.length === 0 && order.lines.length > 0) throw new Error(ALL_REFUNDED_REASON)
+  if (amountsCoverUnshippedGoods(order, preShippedByLine(order.preShipped))) throw new Error(AMOUNTS_COVER_GOODS_REASON)
+  return input
 }
 
 /**
@@ -2769,7 +2786,7 @@ export async function runWmsOrderPushSweepCore(
         continue
       }
       try {
-        buildPushInput(link.order, externalWarehouseId, revalidateScope)
+        buildCreatePushInput(link.order, externalWarehouseId, revalidateScope)
       } catch (error) {
         const message = scrubWmsError(error, 'WMS order payload could not be built')
         // Re-stamp so the rotation moves on. Audited only when the REASON changed — a new
@@ -3105,9 +3122,9 @@ export async function runWmsOrderPushSweepCore(
         continue
       }
       try {
-        buildPushInput(link.order, externalWarehouseId, ambiguousScope)
+        buildCreatePushInput(link.order, externalWarehouseId, ambiguousScope)
       } catch (error) {
-        const message = `${scrubWmsError(error, 'WMS order payload could not be built')} (a previous create for this order was dispatched with no recorded outcome)`
+        const message = `${scrubWmsError(error, 'WMS order payload could not be built')} That is this attempt: an earlier create for this order was dispatched with no recorded outcome, so check in the warehouse whether it already holds the order.`
         const restamped = await port
           .updateLinkIfState(link.id, 'AMBIGUOUS_CREATE', { lastError: message, lastAttemptAt: ts })
           .catch((e) => {
@@ -3261,7 +3278,7 @@ export async function runWmsOrderPushSweepCore(
         operation: 'order.create',
         subjectType: 'SalesOrder',
         subjectId: order.id,
-        payload: () => buildPushInput(order, externalWarehouseId, scope),
+        payload: () => buildCreatePushInput(order, externalWarehouseId, scope),
         summary: { orderNumber: order.orderNumber ?? null, retries: order.pushAttempts },
         obligationAt: order.paidAt ?? order.createdAt ?? undefined,
         context: producerContext,
@@ -3304,7 +3321,7 @@ export async function runWmsOrderPushSweepCore(
       // call was ever made, which is what lets the delete guard let it go.
       let input: WmsOrderPushInput
       try {
-        input = buildPushInput(order, externalWarehouseId, scope)
+        input = buildCreatePushInput(order, externalWarehouseId, scope)
       } catch (error) {
         const message = scrubWmsError(error, 'WMS order payload could not be built')
         const before = { state: order.pushAttempts > 0 ? 'PENDING_CREATE' : null, attempts: order.pushAttempts }
@@ -3483,7 +3500,7 @@ export async function runWmsOrderPushSweepCore(
         }
         try {
           sentOrder = { ...order, ...current } as typeof order
-          input = buildPushInput(sentOrder, externalWarehouseId, scope)
+          input = buildCreatePushInput(sentOrder, externalWarehouseId, scope)
           if (current.shippingService !== undefined) pushService = current.shippingService
         } catch (buildError) {
           // This worker owns the claim and has NOT called the warehouse, so the refusal is a VALIDATION HOLD with the claim's own attempts (o3d-k6x6m),

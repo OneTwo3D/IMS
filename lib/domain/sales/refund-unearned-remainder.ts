@@ -4,7 +4,7 @@
  * The line-driven figure is what the refund's own lines were worth (unshipped quantity value plus non-quantity
  * revenue). On its own it leaves two remainders in Unearned that nothing will ever recognise:
  *
- *  - a refund that reaches the FULL threshold (99.9% of the net total) but not 100%. FULL orders are excluded from
+ *  - a refund that reaches the FULL threshold (see `fullRefundAllowance`) but not 100%. FULL orders are excluded from
  *    every later daily-batch window, so the uncovered sliver of the deferral stays for ever;
  *  - the shipping / discount share of an order whose unshipped remainder has just been refunded. Group B recognises
  *    that share pro rata on shipments and trues the rest up on the final dispatched shipment, but a refunded

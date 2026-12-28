@@ -53,9 +53,20 @@ export function RefundSection(props: Props) {
       {view.stopBlocksRefund && (
         <p className="text-sm">A refund can be requested once the units are confirmed as stopped. Confirm them under Stop before they ship.</p>
       )}
+      {actions.includes('request_refund') && view.shopMakesRefund && !requesting && (
+        <p className="text-sm">
+          {view.shopRefundWithdrawn
+            ? "A refund of this case was withdrawn, and the webshop will not make it again. Check what it already did with its store credit and gift cards, then request the refund here if it is still due."
+            : 'The webshop makes this refund, with its store credit and gift card steps. Refund it here only if the webshop will not.'}
+        </p>
+      )}
       {actions.includes('request_refund') && (requesting
         ? <RequestForm {...props} onClose={() => setRequesting(false)} />
-        : <Button type="button" disabled={pending} onClick={() => { props.clearProblem('request'); setRequesting(true) }}>Request refund</Button>)}
+        : (
+          <Button type="button" variant={view.shopMakesRefund ? 'outline' : 'default'} disabled={pending} onClick={() => { props.clearProblem('request'); setRequesting(true) }}>
+            {view.shopMakesRefund ? "Refund without the shop's steps" : 'Request refund'}
+          </Button>
+        ))}
       <div className="space-y-1 text-sm">
         <p className="font-medium">Refunds made for this case</p>
         {view.refunds.length === 0 && <p className="text-muted-foreground">None.</p>}
@@ -173,6 +184,7 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
   const [typed, setTyped] = useState<Record<string, string>>({})
   const [early, setEarly] = useState(false)
   const [reason, setReason] = useState('')
+  const [withoutShop, setWithoutShop] = useState(false)
   const [round, setRound] = useState(0)
   const [answer, setAnswer] = useState<{ asked: string; result: CaseRefundPreview } | null>(null)
   const [last, setLast] = useState<CaseRefundView | null>(null)
@@ -228,6 +240,7 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
           leaveOut: leftOut.map((row) => row.key),
           amounts: typed,
           payBeforeGoods: early ? { reason } : null,
+          ...(view.shopMakesRefund ? { withoutShopSteps: withoutShop } : {}),
         }), 'Refund requested.', onClose, {
           lost: 'No answer came back, so IMS cannot tell whether this was saved. What you typed is kept. Press the button again: one refund is made, not two.',
           refused: () => setRound((value) => value + 1),
@@ -307,6 +320,12 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
       )}
       <Problem text={current && !current.success ? current.error : current?.success ? current.proposal.warning : null} />
       <Problem text={errorOf('request')} />
+      {view.shopMakesRefund && (
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" required className="mt-0.5 h-4 w-4 accent-primary" checked={withoutShop} onChange={(event) => { clearProblem('request'); setWithoutShop(event.target.checked) }} />
+          I have checked what the webshop already did with its store credit and gift cards (after a withdrawn refund its steps have already run). This refund does not handle them: it cancels nothing the items gave and gives no store credit.
+        </label>
+      )}
       <div className="flex flex-wrap gap-2">
         <Button type="submit" disabled={pending || !ready}>Request this refund</Button>
         <Button type="button" variant="outline" onClick={() => { clearProblem('request'); onClose() }}>Cancel</Button>

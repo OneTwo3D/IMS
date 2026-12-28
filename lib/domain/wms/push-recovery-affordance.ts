@@ -7,7 +7,7 @@ import {
 } from './create-replay-policy'
 import { wmsCreateIneligibleRefusal, wmsPaidBeforeCreateFloor, WMS_PRE_CUTOVER_NOTICE } from './create-eligibility'
 import { wmsCreateObligationFloor, wmsProducerHold } from '@/lib/connectors/wms/producer-seam'
-import { wmsCreateOutcomeIsAmbiguous, wmsPushOrderReference, WMS_CANCELLABLE_ORDER_WHERE, WMS_VERIFY_EXHAUSTED_ATTEMPTS } from './order-push-sweep'
+import { NO_REMOTE_WMS_CALL_COLUMNS, wmsCreateOutcomeIsAmbiguous, wmsPushOrderReference, WMS_CANCELLABLE_ORDER_WHERE, WMS_VERIFY_EXHAUSTED_ATTEMPTS } from './order-push-sweep'
 
 /**
  * ONE READER FOR "MAY THIS PUSH BE RE-OPENED?", SHARED BY THE CONTROL AND THE ACTION (o3d-2k5r r5).
@@ -106,7 +106,7 @@ export function decideWmsPushReplay(
       replayable: false,
       reason: 'payload-invalid',
       guidance: 'This order could not be turned into a WMS payload at all (see the error on the push chip) — '
-        + 'nothing was sent, so there is nothing to replay. Fix the order data and the push sweep re-queues it by itself.',
+        + 'nothing was sent, so there is nothing to replay. Deal with what the error names; the push sweep sends the order by itself once it can.',
     }
   }
   if (!(WMS_PUSH_REPLAY_STATES as readonly string[]).includes(link.state)) {
@@ -360,4 +360,13 @@ export const WMS_PUSH_UNVERIFIED_PARKED_WHERE = {
   externalOrderId: { not: null },
   attempts: { gte: WMS_VERIFY_EXHAUSTED_ATTEMPTS },
 }
-export const WMS_PUSH_INBOX_WHERE = { OR: [{ state: { in: [...BLOCKED_WMS_PUSH_STATES] } }, WMS_PUSH_NOTICE_WHERE, WMS_PUSH_UNVERIFIED_PARKED_WHERE] }
+/**
+ * A parked payload with nothing left for anyone to do: nothing of its order ever reached the warehouse, and the order is one the push will not
+ * send as it stands (cancelled, fully refunded, or already shipped, delivered or completed by another route). It is listed again if that changes.
+ */
+const WMS_PUSH_MOOT_PARKED_WHERE = {
+  state: 'VALIDATION_FAILED' as const,
+  ...NO_REMOTE_WMS_CALL_COLUMNS,
+  order: { OR: [{ status: { in: ['CANCELLED', 'SHIPPED', 'DELIVERED', 'COMPLETED'] as Array<'CANCELLED' | 'SHIPPED' | 'DELIVERED' | 'COMPLETED'> } }, { refundStatus: 'FULL' as const }] },
+}
+export const WMS_PUSH_INBOX_WHERE = { OR: [{ state: { in: [...BLOCKED_WMS_PUSH_STATES] }, NOT: WMS_PUSH_MOOT_PARKED_WHERE }, WMS_PUSH_NOTICE_WHERE, WMS_PUSH_UNVERIFIED_PARKED_WHERE] }
