@@ -467,10 +467,10 @@ test('a manual cancel is refused for an invoice recorded as posted by an operato
     assert.equal(await statusOf(w), before, 'nothing changed')
     // The step the refusal names: offered on an order with no shop, and it raises the credit note.
     const { readRefundBeforeCancel } = await import('@/lib/domain/sales/refund-before-cancel')
-    const links = await w.db.shoppingOrderLink.findMany({ where: { orderId: w.s.orderId } })
-    await w.db.shoppingOrderLink.deleteMany({ where: { orderId: w.s.orderId } })
+    // A hand-linked order is handled outside the import, as an order with no shop is.
+    await w.db.shoppingOrderLink.updateMany({ where: { orderId: w.s.orderId }, data: { handLinked: true } })
     assert.equal(await readRefundBeforeCancel(w.db, w.s.orderId), true, 'the order page offers Refund')
-    await w.db.shoppingOrderLink.createMany({ data: links })
+    await w.db.shoppingOrderLink.updateMany({ where: { orderId: w.s.orderId }, data: { handLinked: false } })
     const made = await w.operatorRefund()
     assert.equal(made.success, true, JSON.stringify(made))
     const after = await w.measure()
