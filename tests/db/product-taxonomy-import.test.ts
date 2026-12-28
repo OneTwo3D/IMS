@@ -197,7 +197,7 @@ test('the import of the taxonomy', { skip }, async (t) => {
     const again = { ...attribute, label: { en: ` ${RUN} MATERIAL `, de: 'Werkstoff' }, usedForVariations: true, position: 7 }
     assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute: again })), { id, kept: ['en', 'de', 'settings'] })
     assert.deepEqual(await stored(), made, 'nothing of it was written')
-    assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute })), { id }, 'and nothing is named where nothing differs')
+    assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute })), { id, kept: [] }, 'and nothing is named where nothing differs')
     const other = refused(await s.importAttribute({ connector: shop, taxonomy: null, attribute: { ...attribute, label: { en: `${RUN} Material!` } } }), 'name_taken')
     assert.ok(other.includes(`${RUN} Material!`), other)
     refused(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_material`, attribute: { ...attribute, label: { en: `${RUN} Material!` } } }), 'name_taken')
