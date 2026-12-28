@@ -6,7 +6,7 @@ import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { groupOfField } from '../groups'
 import { getProductMasterMap } from '../settings'
-import { sanitiseDescriptionHtml } from './sanitise'
+import { safePublicAddress, sanitiseDescriptionHtml } from './sanitise'
 import {
   COPY_FIELD_KEYS,
   SEO_FIELD_KEYS,
@@ -25,14 +25,43 @@ import {
  * EVERY WRITE OF `product_copies`. Each one locks the product row first, so that the writes and the publish of one product (publish.ts) happen one after the other: a version check cannot pass
  * twice, and the translations are marked stale against the English text that is really stored.
  *
- * A translation remembers the English text it was made from (`sourceHash`). Saving or approving it records the English text of that moment and clears `stale`; a change of the English
- * translatable fields sets `stale` and adds 1 to the translation's version, so that somebody (or a draft job) who read it before the change cannot mark it up to date without seeing it.
+ * A TRANSLATION IS `stale` WHEN THE ENGLISH TEXT IT WAS MADE FROM (`sourceHash`) IS NOT THE CURRENT ONE, and only then. Whoever saves a translation says which English text it was made from (null: there
+ * was no English copy), so that text worked out from English that has changed meanwhile is marked, not taken as current. The hash is replaced only when a translatable field of the translation changes.
+ * A change of the English copy marks, and unmarks, the translations by the same comparison and leaves their versions alone: somebody who has one open can still save it.
  */
 
 const UNSTORABLE = /[\u0000\p{Cs}]/u
-const line = (max: number) => z.string().max(max).refine((value) => !UNSTORABLE.test(value), 'holds a character that cannot be stored').transform((value) => value.trim())
+/** Control characters and those that turn the direction of the text around: a one-line value holds none. */
+const HIDDEN = /[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u
+/** One line: line breaks and runs of white space become one space (a no-break space stays as it is). */
+const line = (max: number) =>
+  z
+    .string()
+    .max(max)
+    .transform((value) => value.replace(/[^\S\u00a0]+/g, ' ').trim())
+    .refine((value) => !HIDDEN.test(value), 'holds a control or text direction character')
 const optionalLine = (max: number) => line(max).nullable().transform((value) => value || null)
-const html = z.string().max(1_000_000).nullable().transform((value) => (value === null ? null : sanitiseDescriptionHtml(value).trim() || null))
+
+/** Markup with neither text nor a picture says nothing: stored as no description. */
+function contentOrNull(markup: string): string | null {
+  if (markup.includes('<img ')) return markup
+  return markup.replace(/<[^>]*>|&nbsp;|[\s\u200b-\u200d\u2060\ufeff]/g, '') ? markup : null
+}
+const html = z
+  .string()
+  .max(1_000_000)
+  .refine((value) => !UNSTORABLE.test(value), 'holds a character that cannot be stored')
+  .nullable()
+  .transform((value) => (value === null ? null : contentOrNull(sanitiseDescriptionHtml(value).trim())))
+
+/** The same address rule as a picture in a description: https, or a path of this site. */
+const canonical = optionalLine(2000).transform((value, context) => {
+  if (value === null) return null
+  const address = safePublicAddress(value)
+  if (address) return address
+  context.addIssue({ code: 'custom', message: 'give an https address or a path that starts with /' })
+  return z.NEVER
+})
 
 const copyFieldsSchema = z.strictObject({
   name: line(500).pipe(z.string().min(1)),
@@ -45,7 +74,7 @@ const copyFieldsSchema = z.strictObject({
     description: optionalLine(2000),
     shareImageMediaId: optionalLine(200),
     noindex: z.boolean(),
-    canonicalOverride: optionalLine(2000),
+    canonicalOverride: canonical,
     focusKeyphrase: optionalLine(200),
   }),
 })
@@ -55,9 +84,13 @@ const target = {
   locale: z.enum(SHOP_LOCALES),
 }
 const versioned = { ...target, expectedVersion: z.number().int().min(0), userId: z.string().min(1) }
-const draftSchema = z.object({ ...versioned, fields: copyFieldsSchema, origin: z.enum(['person', 'machine']).default('person') })
-const importSchema = z.object({ ...target, fields: copyFieldsSchema, userId: z.string().min(1).optional() })
-const stateSchema = z.object({ ...versioned, to: z.enum(['IN_REVIEW', 'APPROVED', 'DRAFT']) })
+const hash = z.string().regex(/^[0-9a-f]{64}$/, 'the SHA-256 of the English text, in hex')
+/** A translation names the English text it was made from, null where there was none. The English copy names nothing. */
+const named = (value: { locale: ShopLocale; sourceHash?: string | null }) => value.locale === SOURCE_LOCALE || value.sourceHash !== undefined
+const UNNAMED = { path: ['sourceHash'], message: 'say which English text this translation was made from (null if there was none)' }
+const draftSchema = z.object({ ...versioned, fields: copyFieldsSchema, origin: z.enum(['person', 'machine']).default('person'), sourceHash: hash.nullable().optional() }).refine(named, UNNAMED)
+const importSchema = z.object({ ...target, fields: copyFieldsSchema, userId: z.string().min(1).optional(), sourceHash: hash.nullable().optional() }).refine(named, UNNAMED)
+const stateSchema = z.object({ ...versioned, to: z.enum(['IN_REVIEW', 'APPROVED', 'DRAFT']), sourceHash: hash.optional() })
 
 type Refusal = Extract<CopyResult<never>, { ok: false }>
 const refuse = (code: Refusal['code'], message: string): Refusal => ({ ok: false, code, message })
@@ -79,7 +112,7 @@ export function fieldsOf(copy: ProductCopy): CopyFields {
   }
 }
 
-function viewOf(copy: ProductCopy): ProductCopyView {
+function viewOf(copy: ProductCopy, englishHash: string | null): ProductCopyView {
   return {
     ...fieldsOf(copy),
     productId: copy.productId,
@@ -87,6 +120,8 @@ function viewOf(copy: ProductCopy): ProductCopyView {
     state: copy.state,
     origin: copy.origin as CopyOrigin,
     stale: copy.stale,
+    sourceHash: copy.sourceHash,
+    currentSourceHash: englishHash,
     lockedByPerson: copy.lockedByPerson,
     version: copy.version,
   }
@@ -110,9 +145,9 @@ export function sourceHashOf(fields: CopyFields): string {
   return sha256Hex(canonicalJson({ name, shortDescription, description, specs, seo: { titleOverride: seo.titleOverride, description: seo.description } }))
 }
 
-/** Locks the product row until the transaction ends. False where there is no such product. */
+/** Locks the product row until the transaction ends. False where there is no such product. NO KEY: rows that only refer to the product (order lines, stock movements) are not held up. */
 export async function lockProductRow(tx: Prisma.TransactionClient, productId: string): Promise<boolean> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "products" WHERE id = ${productId} FOR UPDATE`
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
   return rows.length > 0
 }
 
@@ -123,11 +158,17 @@ function copyOf(tx: Prisma.TransactionClient, productId: string, locale: ShopLoc
   return tx.productCopy.findUnique({ where: { productId_locale: { productId, locale } } })
 }
 
-/** The hash a translation records: of the English copy as it is now. The English copy itself records none. */
-async function currentSourceHash(tx: Prisma.TransactionClient, productId: string, locale: ShopLocale): Promise<string | null> {
-  if (locale === SOURCE_LOCALE) return null
+/** The hash of the English copy as it is now, or null where there is none. */
+async function englishHash(tx: Prisma.TransactionClient, productId: string): Promise<string | null> {
   const source = await copyOf(tx, productId, SOURCE_LOCALE)
   return source ? sourceHashOf(fieldsOf(source)) : null
+}
+
+/** Marks the translations that were not made from this English text, and unmarks those that were. Their versions stay. */
+async function markTranslations(tx: Prisma.TransactionClient, productId: string, current: string): Promise<void> {
+  const translations = { productId, locale: { not: SOURCE_LOCALE } }
+  await tx.productCopy.updateMany({ where: { ...translations, stale: false, OR: [{ sourceHash: null }, { sourceHash: { not: current } }] }, data: { stale: true } })
+  await tx.productCopy.updateMany({ where: { ...translations, stale: true, sourceHash: current }, data: { stale: false } })
 }
 
 async function writeCopy(args: {
@@ -136,28 +177,37 @@ async function writeCopy(args: {
   fields: CopyFields
   userId: string | null
   origin: CopyOrigin
+  /** The English text a translation was made from. Not used for the English copy. */
+  sourceHash: string | null | undefined
   /** Judged under the lock. `unchanged` keeps the stored copy as it is. */
-  judge: (current: ProductCopy | null, changed: string[]) => Refusal | 'unchanged' | null
+  judge: (current: ProductCopy | null) => Refusal | 'unchanged' | { fields: CopyFields }
 }): Promise<CopyResult<ProductCopyView>> {
-  const { productId, locale, fields, userId, origin } = args
-  const slugTaken = refuse('slug_taken', `Another product already uses the slug ${fields.slug} in this language.`)
+  const { productId, locale, userId, origin } = args
+  const translation = locale !== SOURCE_LOCALE
+  const slugTaken = (slug: string) => refuse('slug_taken', `Another product already uses the slug ${slug} in this language.`)
+  let slug = args.fields.slug
   try {
     return await db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
       if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
       const current = await copyOf(tx, productId, locale)
-      const verdict = args.judge(current, changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields))
-      if (verdict === 'unchanged') return { ok: true, value: viewOf(current!) }
-      if (verdict) return verdict
-      const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug: fields.slug } }, select: { productId: true } })
-      if (holder && holder.productId !== productId) return slugTaken
+      const verdict = args.judge(current)
+      if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, await englishHash(tx, productId)) }
+      if ('ok' in verdict) return verdict
+      const { fields } = verdict
+      slug = fields.slug
+      const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug } }, select: { productId: true } })
+      if (holder && holder.productId !== productId) return slugTaken(slug)
 
+      const english = translation ? await englishHash(tx, productId) : sourceHashOf(fields)
+      const worked = !current || sourceHashOf(fieldsOf(current)) !== sourceHashOf(fields)
+      const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
       const data = {
         ...fields,
         state: 'DRAFT' as CopyState,
         origin,
         lockedByPerson: origin === 'person',
-        stale: false,
-        sourceHash: await currentSourceHash(tx, productId, locale),
+        stale: translation && sourceHash !== english,
+        sourceHash,
         approvedById: null,
         approvedAt: null,
         updatedById: userId,
@@ -165,25 +215,24 @@ async function writeCopy(args: {
       const saved = current
         ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
         : await tx.productCopy.create({ data: { ...data, productId, locale } })
-      if (locale === SOURCE_LOCALE && current && sourceHashOf(fieldsOf(current)) !== sourceHashOf(fields)) {
-        await tx.productCopy.updateMany({ where: { productId, locale: { not: SOURCE_LOCALE } }, data: { stale: true, version: { increment: 1 } } })
-      }
-      return { ok: true, value: viewOf(saved) }
+      if (!translation) await markTranslations(tx, productId, english!)
+      return { ok: true, value: viewOf(saved, english) }
     })
   } catch (error) {
     // Another product took the slug between the check and the write: the two hold different product locks.
-    if (isUniqueConstraintViolation(error) && (await db.productCopy.count({ where: { locale, slug: fields.slug, productId: { not: productId } } })) > 0) return slugTaken
+    if (isUniqueConstraintViolation(error) && (await db.productCopy.count({ where: { locale, slug, productId: { not: productId } } })) > 0) return slugTaken(slug)
     throw error
   }
 }
 
 /**
  * A person's or a machine's edit. `expectedVersion` is the version that was edited, 0 where there was no copy yet. A change to a field whose group WooCommerce still masters is refused.
+ * `sourceHash`, required for every language but English: the `currentSourceHash` of the view that was worked from.
  */
-export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; origin?: 'person' | 'machine' }): Promise<CopyResult<ProductCopyView>> {
+export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; origin?: 'person' | 'machine'; sourceHash?: string | null }): Promise<CopyResult<ProductCopyView>> {
   const parsed = draftSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, fields, expectedVersion, userId, origin } = parsed.data
+  const { productId, locale, fields, expectedVersion, userId, origin, sourceHash } = parsed.data
   const masters = await getProductMasterMap()
   return writeCopy({
     productId,
@@ -191,47 +240,72 @@ export async function saveCopyDraft(args: { productId: string; locale: ShopLocal
     fields,
     userId,
     origin,
-    judge: (current, changed) => {
+    sourceHash,
+    judge: (current) => {
       if (origin === 'machine' && current?.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so a machine draft does not replace it.')
       if ((current?.version ?? 0) !== expectedVersion) return MOVED_ON
-      const held = changed.filter((field) => masters[groupOfField(field, locale)!] === 'woo')
-      return held.length > 0 ? refuse('not_master', `Not saved: WooCommerce is still the master of ${held.join(', ')}.`) : null
+      const held = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields).filter((field) => masters[groupOfField(field, locale)!] === 'woo')
+      return held.length > 0 ? refuse('not_master', `Not saved: WooCommerce is still the master of ${held.join(', ')}.`) : { fields }
     },
   })
 }
 
+/** `fields` with the named ones (as changedFields names them) as `stored` has them. */
+function keeping(fields: CopyFields, stored: CopyFields, names: readonly string[]): CopyFields {
+  const result: CopyFields = { ...fields, seo: { ...fields.seo } }
+  for (const name of names) {
+    if (name.startsWith('seo.')) Object.assign(result.seo, { [name.slice(4)]: stored.seo[name.slice(4) as keyof CopyFields['seo']] })
+    else Object.assign(result, { [name]: stored[name as keyof CopyFields] })
+  }
+  return result
+}
+
 /**
- * THE IMPORT'S WAY IN, and nobody else's: no screen or action calls it. It writes what the shop holds, whoever masters the group, but never over a copy a person has edited. Run again with the
- * same input it writes nothing.
+ * THE IMPORT'S WAY IN, and nobody else's: no screen or action calls it. It writes what WooCommerce masters: of a copy that exists, a field whose group the IMS masters keeps its value and is named in
+ * `keptFields`; a copy that does not exist yet is created whole. It never replaces a copy a person has edited. Run again with the same input it writes nothing.
  */
-export async function saveImportedCopy(args: { productId: string; locale: ShopLocale; fields: CopyFields; userId?: string }): Promise<CopyResult<ProductCopyView>> {
+export async function saveImportedCopy(args: { productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null }): Promise<CopyResult<ProductCopyView & { keptFields: string[] }>> {
   const parsed = importSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, fields, userId } = parsed.data
-  return writeCopy({
+  const { productId, locale, fields, userId, sourceHash } = parsed.data
+  const masters = await getProductMasterMap()
+  let keptFields: string[] = []
+  const result = await writeCopy({
     productId,
     locale,
     fields,
     userId: userId ?? null,
     origin: 'imported',
-    judge: (current, changed) => {
-      if (current && changed.length === 0) return 'unchanged'
-      return current?.lockedByPerson ? refuse('conflict', 'A person has edited this copy, so the import does not replace it.') : null
+    sourceHash,
+    judge: (current) => {
+      if (!current) return { fields }
+      const stored = fieldsOf(current)
+      keptFields = changedFields(stored, fields).filter((field) => masters[groupOfField(field, locale)!] === 'ims')
+      const written = keeping(fields, stored, keptFields)
+      if (changedFields(stored, written).length === 0) return 'unchanged'
+      if (current.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so the import does not replace it.')
+      return { fields: written }
     },
   })
+  return result.ok ? { ok: true, value: { ...result.value, keptFields } } : result
 }
 
-export async function setCopyState(args: { productId: string; locale: ShopLocale; to: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; expectedVersion: number; userId: string }): Promise<CopyResult<ProductCopyView>> {
+/**
+ * `sourceHash`: the English text the approver had in front of them, recorded as what the translation is made from. Without it, or for the English copy, the stale mark stays as it is.
+ */
+export async function setCopyState(args: { productId: string; locale: ShopLocale; to: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; expectedVersion: number; userId: string; sourceHash?: string }): Promise<CopyResult<ProductCopyView>> {
   const parsed = stateSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, to, expectedVersion, userId } = parsed.data
+  const { productId, locale, to, expectedVersion, userId, sourceHash } = parsed.data
   return db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
     if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
     const current = await copyOf(tx, productId, locale)
     if (!current) return refuse('not_found', 'There is no copy in this language yet.')
     if (current.version !== expectedVersion) return MOVED_ON
     const approving = to === 'APPROVED'
-    if (current.state === to && !(approving && current.stale)) return { ok: true, value: viewOf(current) }
+    const english = await englishHash(tx, productId)
+    const seen = approving && locale !== SOURCE_LOCALE && sourceHash !== undefined && sourceHash !== current.sourceHash ? sourceHash : null
+    if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
     const saved = await tx.productCopy.update({
       where: { id: current.id },
       data: {
@@ -240,9 +314,9 @@ export async function setCopyState(args: { productId: string; locale: ShopLocale
         approvedAt: approving ? new Date() : null,
         updatedById: userId,
         version: { increment: 1 },
-        ...(approving ? { stale: false, sourceHash: await currentSourceHash(tx, productId, locale) } : {}),
+        ...(seen === null ? {} : { sourceHash: seen, stale: seen !== english }),
       },
     })
-    return { ok: true, value: viewOf(saved) }
+    return { ok: true, value: viewOf(saved, english) }
   })
 }

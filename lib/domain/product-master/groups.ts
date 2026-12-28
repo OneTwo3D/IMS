@@ -37,6 +37,8 @@ const SHARED_FIELDS: Readonly<Record<string, ProductMasterGroup>> = {
   lifecycleStatus: 'identity',
   active: 'identity',
   catalogueVisible: 'content',
+  discontinuedRule: 'content',
+  successorProductId: 'content',
   mediaIds: 'media',
   imageUrl: 'media',
   downloads: 'media',
