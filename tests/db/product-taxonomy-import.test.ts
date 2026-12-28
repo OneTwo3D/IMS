@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { config } from 'dotenv'
 
-import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '@/lib/domain/product-master/groups'
+import type { ProductMasterGroup } from '@/lib/domain/product-master/groups'
 
 /**
  * THE IMPORT'S WAY INTO THE TAXONOMY AND THE TERM LINKS against a real database (lib/domain/product-master/import/). GATED on RUN_DB_RETENTION_TESTS (npm run test:db).

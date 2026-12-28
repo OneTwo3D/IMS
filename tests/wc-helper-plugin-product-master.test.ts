@@ -9,6 +9,9 @@ import test from 'node:test'
 
 import { productMasterReadPort } from '@/lib/domain/product-master/import/read'
 
+/** An answer of the plugin as JSON.parse gives it: its shape is what the tests assert. */
+type Parsed = ReturnType<typeof JSON.parse>
+
 /**
  * THE COMPANION PLUGIN'S PRODUCT MASTER ROUTES (read only), RUN FOR REAL: the module is lifted out of the plugin and executed by the php binary
  * with the WordPress functions it calls stubbed. Its SQL runs on a small database (sqlite, reached from PHP through python3), so that joins,
@@ -126,7 +129,7 @@ function call(shop: Shop, handler: string, params: Record<string, string>, optio
 ${phpFunction('oti_cart_translation_groups')}
 ${MODULE}
 $resp = ${handler}(new WP_REST_Request(json_decode(${JSON.stringify(JSON.stringify(params))}, true)));
-echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'status' => $resp instanceof WP_Error ? $resp->status : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'queries' => $wpdb->queries], JSON_THROW_ON_ERROR);`) as unknown as { code: number | string; status: number; data: Record<string, any> | null; queries: string[] }
+echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'status' => $resp instanceof WP_Error ? $resp->status : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'queries' => $wpdb->queries], JSON_THROW_ON_ERROR);`) as unknown as { code: number | string; status: number; data: Parsed | null; queries: string[] }
   } finally {
     drop()
   }
