@@ -1,7 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { barcodeTwinMessage, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { barcodeVariants } from '@/lib/products/scan-code'
-import { movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
+import { CATEGORY_DELETED, lockTargetCategories, movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
 import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
@@ -233,7 +233,12 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         }
         const categorised = columns.some((column) => column.field === 'categoryId')
         const targets = updates.flatMap((update) => update.changes.filter((change) => change.column === 'category').map((change) => change.value))
-        const primaryBefore = categorised ? await readPrimaryCategories(tx, updates.map((update) => update.id), targets) : []
+        // A category deleted since the plan read it refuses its own rows, not the batch.
+        const gone = new Set<unknown>(categorised ? await lockTargetCategories(tx, targets) : [])
+        for (const update of updates) {
+          if (update.changes.some((change) => change.column === 'category' && gone.has(change.value))) refusals.push({ id: update.id, message: CATEGORY_DELETED })
+        }
+        const primaryBefore = categorised ? await readPrimaryCategories(tx, updates.map((update) => update.id), targets.filter((target) => !gone.has(target))) : []
         for (const row of primaryBefore) {
           const clears = updates.find((update) => update.id === row.id)?.changes.some((change) => change.column === 'category' && change.value === null)
           if (clears && row.from && row.others > 0) refusals.push({ id: row.id, message: STILL_IN_OTHER_CATEGORIES })

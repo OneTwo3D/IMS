@@ -13,17 +13,34 @@ type Client = Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>
 /** Without a full stop: callers put it into their own sentence. */
 export const STILL_IN_OTHER_CATEGORIES = "The product is also in other webshop categories: choose one of the product's webshop categories as its category, or remove those first"
 
+/** Without a full stop, as above. */
+export const CATEGORY_DELETED = 'The category was deleted in the meantime'
+
+/** A write names a category that is not there (any more). */
+export class CategoryDeletedError extends Error {
+  constructor() { super(`${CATEGORY_DELETED}.`) }
+}
+
+/** Locks the categories a write is going to name, in the order of the ids, and returns those that are not there (any more). */
+export async function lockTargetCategories(client: Client, targetCategoryIds: readonly unknown[]): Promise<string[]> {
+  const targets = [...new Set(targetCategoryIds.filter((id): id is string => typeof id === 'string'))]
+  if (targets.length === 0) return []
+  const found = await client.$queryRaw<{ id: string }[]>`SELECT "id" FROM "product_categories" WHERE "id" = ANY(${targets}::text[]) ORDER BY "id" FOR KEY SHARE`
+  const locked = new Set(found.map((row) => row.id))
+  return targets.filter((id) => !locked.has(id))
+}
+
 /** `others`: the links to categories other than the primary; `links`: all of them. */
 export type PrimaryBefore = { id: string; from: string | null; others: number; links: number }
 
 /**
- * Locks the categories the write is going to name, then the products: categories first is the order a save and the deletion of a category lock in, so a product moved below a category that is
+ * Locks the categories the write is going to name (refused with `CategoryDeletedError` where one is gone), then the products: categories first is the order a save and the deletion of a category lock in, so a product moved below a category that is
  * being deleted does not deadlock with the deletion. The links are read after the product is locked, so that they are those of this moment.
  */
 export async function readPrimaryCategories(client: Client, productIds: readonly string[], targetCategoryIds: readonly unknown[]): Promise<PrimaryBefore[]> {
   if (productIds.length === 0) return []
-  const targets = targetCategoryIds.filter((id): id is string => typeof id === 'string')
-  if (targets.length > 0) await client.$queryRaw`SELECT "id" FROM "product_categories" WHERE "id" = ANY(${targets}::text[]) ORDER BY "id" FOR KEY SHARE`
+  // Deleted while this writer waited for it: refused here, in words, not by the foreign key at the write.
+  if ((await lockTargetCategories(client, targetCategoryIds)).length > 0) throw new CategoryDeletedError()
   await client.$queryRaw`SELECT "id" FROM "products" WHERE "id" = ANY(${[...productIds]}::text[]) ORDER BY "id" FOR NO KEY UPDATE`
   return client.$queryRaw<PrimaryBefore[]>`
     SELECT p."id", p."categoryId" AS "from",

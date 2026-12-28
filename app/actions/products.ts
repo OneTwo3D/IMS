@@ -6,7 +6,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
+import { CategoryDeletedError, movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
@@ -1228,6 +1228,7 @@ export async function updateProduct(
     if (error instanceof BomRecipeRefusedError) {
       return { message: error.message }
     }
+    if (error instanceof CategoryDeletedError) return { errors: { categoryName: [error.message] } }
     if (error instanceof CategoryStillLinkedError) return { errors: { categoryName: [error.message] } }
     if (error instanceof ProductStructureChangedError) {
       return { message: `${error.message} Reload the product and try again.` }

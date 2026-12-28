@@ -377,4 +377,102 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
     await running.save
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: productId } })).categoryId, category)
   })
+
+  await t.test('a writer that waited for the deletion of its target category is refused in words', async () => {
+    const { updateProduct } = await import('@/app/actions/products')
+    const { importProductsCsv } = await import('@/app/actions/import')
+    const { setPrimaryCategory } = await import('@/lib/products/primary-category-link')
+    const { createProductCsvStore } = await import('@/lib/products/csv-roundtrip/store')
+    const { PRODUCT_CSV_COLUMNS } = await import('@/lib/products/csv-roundtrip/columns')
+    const GONE = 'The category was deleted in the meantime'
+    const make = async (label: string) => db.productCategory.create({ data: { name: `${tag}-${label}`, nameNormalized: `${tag}-${label}`.toLowerCase() }, select: { id: true, name: true } })
+    const skuOf = async (id: string) => (await db.product.findUniqueOrThrow({ where: { id } })).sku
+    /** Deletes the category in a transaction that commits only once the writer waits for it. */
+    const overtaken = async <T>(categoryId: string, write: () => Promise<T>): Promise<T> => {
+      const writing = await holding(
+        (tx) => tx.productCategory.delete({ where: { id: categoryId } }),
+        async () => {
+          const started = write()
+          started.catch(() => undefined)
+          await blocked()
+          return { started }
+        },
+      )
+      return writing.started
+    }
+    const untouched = async (id: string) => assert.equal((await db.product.findUniqueOrThrow({ where: { id } })).categoryId, null)
+
+    const byForm = await make('gone-form')
+    const formProduct = await product()
+    const data = new FormData()
+    for (const [key, value] of Object.entries({ sku: await skuOf(formProduct), name: tag, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', categoryName: byForm.name })) data.set(key, value)
+    assert.deepEqual(await overtaken(byForm.id, () => updateProduct(formProduct, {}, data)), { errors: { categoryName: [`${GONE}.`] } })
+    await untouched(formProduct)
+
+    const byImport = await make('gone-import')
+    const [importedRow, laterRow] = [await product(), await product()]
+    const file = new FormData()
+    file.set('file', new File([`sku,category,name\n${await skuOf(importedRow)},${byImport.name},moved\n${await skuOf(laterRow)},,renamed later`], 'p.csv', { type: 'text/csv' }))
+    file.set('mode', 'execute')
+    const imported = await overtaken(byImport.id, () => importProductsCsv(file))
+    assert.ok(imported.errors.some((line) => line.endsWith(`${GONE}.`)), JSON.stringify(imported.errors))
+    await untouched(importedRow)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: laterRow } })).name, 'renamed later')
+
+    const byEdit = await make('gone-edit')
+    const [moved, renamed] = [await product(), await product()]
+    const columns = ['category', 'name'].map((key) => PRODUCT_CSV_COLUMNS.find((candidate) => candidate.key === key)!)
+    const row = async (id: string, changes: { column: string; field: string; value: string }[]) => {
+      const current = await db.product.findUniqueOrThrow({ where: { id } })
+      return { id, sku: current.sku, expectedUpdatedAt: current.updatedAt, changes } as never
+    }
+    const batch = [await row(moved, [{ column: 'category', field: 'categoryId', value: byEdit.id }]), await row(renamed, [{ column: 'name', field: 'name', value: 'only a name' }])]
+    const written = await overtaken(byEdit.id, () => createProductCsvStore(db).writeBatch(batch, columns))
+    assert.deepEqual(written, { written: 1, staleIds: [], refusals: [{ id: moved, message: GONE }] })
+    await untouched(moved)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: renamed } })).name, 'only a name')
+
+    const byScript = await make('gone-script')
+    const scripted = await product()
+    await assert.rejects(overtaken(byScript.id, () => setPrimaryCategory(db, scripted, byScript.id)), { message: `${GONE}.` })
+    await untouched(scripted)
+  })
+
+  await t.test('a delete that is tried again and then refused logs no deletion', async () => {
+    const productId = await product()
+    const brand = await brands.saveBrand({ name: `${tag} retry` }, user)
+    const label = await tags.saveTag({ name: `${tag} retry` }, user)
+    const attribute = await attributes.saveAttribute({ code: `${tag}-retry`, label: { en: 'a' }, type: 'list', usedForVariations: false, filterable: false, swatchKind: 'none', position: 0 }, user)
+    assert.ok(brand.ok && label.ok && attribute.ok)
+    const made = await attributes.saveAttributeValue({ attributeId: attribute.value.id, code: 'v', label: { en: 'v' } }, user)
+    assert.ok(made.ok)
+    const assign = () => db.productAttributeAssignment.create({ data: { productId, attributeId: attribute.value.id, attributeType: 'list', valueId: made.value.id } })
+    const cases = [
+      { id: brand.value.id, remove: () => brands.deleteBrand(brand.value.id, user), use: () => db.product.update({ where: { id: productId }, data: { brandId: brand.value.id } }) },
+      { id: label.value.id, remove: () => tags.deleteTag(label.value.id, user), use: () => db.productTagLink.create({ data: { productId, tagId: label.value.id } }) },
+      { id: made.value.id, remove: () => attributes.deleteAttributeValue(made.value.id, user), use: assign, unuse: () => db.productAttributeAssignment.deleteMany({ where: { productId } }) },
+      { id: attribute.value.id, remove: () => attributes.deleteAttribute(attribute.value.id, user), use: assign },
+    ]
+    for (const [index, entry] of cases.entries()) {
+      // The first try does its work and then loses a deadlock; before the second one the thing comes into use.
+      const real = db.$transaction.bind(db) as (...args: unknown[]) => Promise<unknown>
+      let tries = 0
+      const spy = t.mock.method(db, '$transaction', async (work: (tx: unknown) => Promise<unknown>) => {
+        tries += 1
+        if (tries > 1) return real(work)
+        await assert.rejects(real(async (tx: unknown) => {
+          await work(tx)
+          throw new Error('rolled back')
+        }), /rolled back/)
+        await entry.use()
+        throw Object.assign(new Error('deadlock'), { code: 'P2034' })
+      })
+      const result = await entry.remove()
+      spy.mock.restore()
+      assert.equal(tries, 2, `case ${index}`)
+      assert.equal(!result.ok && result.code, 'in_use', `case ${index}`)
+      assert.equal(await db.activityLog.count({ where: { entityId: entry.id, action: 'deleted' } }), 0, `case ${index}`)
+      await entry.unuse?.()
+    }
+  })
 })

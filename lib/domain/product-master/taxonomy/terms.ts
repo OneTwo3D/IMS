@@ -119,6 +119,7 @@ export async function deleteTerm(kind: TermKind, termId: string, userId: string)
   if (held) return held
   let deleted: string | null = null
   const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    deleted = null
     if ((await lockRows(tx, kind.table, [String(termId)], 'UPDATE')).length === 0) return done
     const used = await kind.used(tx, termId)
     if (used > 0) return refuse('in_use', `Not deleted: the ${kind.noun} is in use by ${products(used)}.`)

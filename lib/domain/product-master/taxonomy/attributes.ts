@@ -98,6 +98,7 @@ export async function deleteAttribute(attributeId: string, userId: string): Prom
   if (held) return held
   let deleted: string | null = null
   const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    deleted = null
     if ((await lockRows(tx, 'product_attributes', [String(attributeId)], 'UPDATE')).length === 0) return done
     const used = await usedBy(tx, { attributeId })
     if (used > 0) return refuse('in_use', `Not deleted: the attribute is in use by ${products(used)}.`)
@@ -154,6 +155,7 @@ export async function deleteAttributeValue(valueId: string, userId: string): Pro
   if (held) return held
   let deleted: string | null = null
   const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    deleted = null
     if ((await lockRows(tx, 'product_attribute_values', [String(valueId)], 'UPDATE')).length === 0) return done
     const used = await usedBy(tx, { valueId })
     if (used > 0) return refuse('in_use', `Not deleted: the value is in use by ${products(used)}.`)

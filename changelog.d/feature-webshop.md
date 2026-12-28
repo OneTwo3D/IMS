@@ -153,4 +153,4 @@
 - While `product_editor_enabled` is off, the new screens under Inventory and the category's webshop text are not shown, and every action answers not found. While WooCommerce masters this data, saves are refused.
 - The product form, the CSV imports, the WooCommerce import and the deletion of a category keep the primary category among a product's category links once it has any: the old primary's link is replaced, and clearing the category is refused on the product form and in Edit by CSV while the product is in other categories. The WooCommerce import never clears the category of a product that has category links.
 - Two database migrations: the new tables with `products.brandId`, and an index on it built without blocking writes.
-
+- A save, a CSV import row or an Edit by CSV row that names a category deleted in the meantime is refused saying so; in Edit by CSV the other rows of the batch are still saved. A delete of a brand, tag, attribute or value that is tried again and then refused no longer logs a deletion.

@@ -768,8 +768,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               },
             }
           }))
-          // Returned, never thrown: this loop has no per-row catch, so a throw would discard
-          // every remaining row over one contended product.
+          // Returned, not thrown, so that each says in its own words what happened (a throw ends only its row: the catch at the end of the loop).
           if (outcome.conflict === 'in-flight-sales') {
             result.errors.push(
               `Row ${lineNum} (${sku}): this product's type could not be changed because sales orders are `
@@ -917,8 +916,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               await lockProductSkusForWrite(tx, parentSkuToLock ? [sku, parentSkuToLock] : [sku])
 
               const taken = await tx.product.findUnique({ where: { sku }, select: { id: true } })
-              // Returned, not thrown: this loop has no per-row catch, so a throw would abort
-              // the whole import over one contended row.
+              // Returned, not thrown, so that the row is reported in words of its own.
               if (taken) return null
 
               if (barcode) {
