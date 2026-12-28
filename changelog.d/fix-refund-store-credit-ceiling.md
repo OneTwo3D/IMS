@@ -9,3 +9,4 @@ No migration.
 - A WooCommerce refund that would pay back more money than was paid for such an order is parked for a person, who can record it manually. Recording by hand a refund that was parked for another reason shows these figures first.
 - "The rest follows" states what the second request asks for, in money and store credit.
 - Store credit that the import has not assessed keeps the lower limit, and a refused refund says why.
+- The shipping charge and the amount still left that the order page offers include counted store credit. An order marked fully refunded at the old lower limit shows what is left, and it can be refunded.
