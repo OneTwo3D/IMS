@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { attributesFromOptions } from '@/lib/domain/product-master/import/options'
+
+const option = (name: string, values: string, sortOrder = 0) => ({ name, values, sortOrder })
+const variant = (sku: string, name: string) => ({ sku, name })
+
+function mapped(result: ReturnType<typeof attributesFromOptions>) {
+  assert.equal(result.ok, true, result.ok ? '' : result.why)
+  return result as Extract<typeof result, { ok: true }>
+}
+
+test('options become list attributes in their order, and variants read from their names', () => {
+  const result = mapped(attributesFromOptions('PLA', [option('Diameter', '1.75 mm, 2.85 mm', 1), option('Colour', 'Red,Matte Black,red', 0)], [
+    variant('S1', 'PLA - Red 1.75 mm'),
+    variant('S2', 'PLA — Matte Black / 2.85 mm'),
+    variant('S3', 'PLA sample box'),
+  ]))
+  assert.deepEqual(result.attributes, [
+    { code: 'colour', label: 'Colour', position: 0, values: [{ code: 'red', label: 'Red', position: 0 }, { code: 'matte-black', label: 'Matte Black', position: 1 }] },
+    { code: 'diameter', label: 'Diameter', position: 1, values: [{ code: '1-75-mm', label: '1.75 mm', position: 0 }, { code: '2-85-mm', label: '2.85 mm', position: 1 }] },
+  ])
+  assert.deepEqual(result.variants, [
+    { sku: 'S1', values: [{ attribute: 'colour', value: 'red' }, { attribute: 'diameter', value: '1-75-mm' }] },
+    { sku: 'S2', values: [{ attribute: 'colour', value: 'matte-black' }, { attribute: 'diameter', value: '2-85-mm' }] },
+    { sku: 'S3', values: null },
+  ])
+})
+
+test('a name that reads as two combinations is given no values', () => {
+  const result = mapped(attributesFromOptions('Filament', [option('Type', 'PLA,PLA Matte'), option('Colour', 'Matte Black,Black', 1)], [variant('S1', 'Filament PLA Matte Black')]))
+  assert.deepEqual(result.variants, [{ sku: 'S1', values: null }])
+})
+
+test('options that cannot keep every value apart are refused by name', () => {
+  for (const [options, word] of [
+    [[option('Material', 'PLA,PLA+')], 'PLA+'],
+    [[option('Size', ' , ')], 'Size'],
+    [[option('Size', 'S'), option('size!', 'M', 1)], 'size!'],
+    [[option('Grade', '★')], '★'],
+    [[option('A', 'x'), option('B', 'x'), option('C', 'x'), option('D', 'x'), option('E', 'x'), option('F', 'x'), option('G', 'x')], 'more options'],
+  ] as const) {
+    const result = attributesFromOptions('P', options, [])
+    assert.equal(result.ok, false, word)
+    assert.ok((result as { why: string }).why.includes(word), (result as { why: string }).why)
+  }
+})
+
+test('a product without options has no attributes and reads no variant', () => {
+  assert.deepEqual(attributesFromOptions('P', [], [variant('S1', 'P - Red')]), { ok: true, attributes: [], variants: [{ sku: 'S1', values: null }] })
+})
