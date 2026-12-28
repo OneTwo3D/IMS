@@ -71,6 +71,8 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: refunds.map((r) => r.id) } } })
     await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: { in: orders } } } })
     await db.salesOrderRefund.deleteMany({ where: { orderId: { in: orders } } })
+    await db.wmsOperatorTask.deleteMany({ where: { orderId: { in: orders } } })
+    await db.returnCase.deleteMany({ where: { orderId: { in: orders } } })
     if (creditSetting) await db.setting.update({ where: { key: creditSetting.key }, data: { value: creditSetting.value } })
     else await db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } })
     if (updateSetting) await db.setting.update({ where: { key: updateSetting.key }, data: { value: updateSetting.value } })
@@ -229,6 +231,77 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     assert.deepEqual(note.lines.filter((l) => l.noTaxKind === undefined).map((l) => [l.quantity * l.unitAmount, l.taxType]), [[half(made.goods), made.payload.lines.find((l) => l.noTaxKind === undefined)!.taxType]])
     assert.equal(note.lines.length, 2)
     await postableNote(note)
+  })
+
+  // Cancel with refund is the webshop's way out of an order (lib/domain/returns/cancel-with-refund.ts): a return case, its refund and the follow-ups of an
+  // ordinary refund, on an order whose card carries no VAT by the stamp.
+  await t.test('cancel with refund of a webshop order: the card on No VAT, the credit note totals the order', async (t) => {
+    const { cancelWithRefund } = await import('@/lib/domain/returns/cancel-with-refund')
+    const keys = ['return_cases_enabled', 'xero_round_to_order_total_enabled']
+    for (const key of keys) await db.setting.upsert({ where: { key }, create: { key, value: 'true' }, update: { value: 'true' } })
+    t.after(() => db.setting.deleteMany({ where: { key: { in: keys } } }))
+    const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+    // A case refund in money waits to be paid, and its credit note is queued when somebody records the payment.
+    const paidNote = async (caseId: string, refundId: string) => {
+      const result = await markCaseRefundPaid({ caseId, refundId, day: new Date().toISOString().slice(0, 10), reference: 'BANK-1', actorId: null })
+      assert.equal(result.warning, undefined)
+      return (await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: refundId } })).payload as unknown as Payload
+    }
+    const specs: Array<[string, Spec, boolean]> = [
+      ['domestic', { country: 'GB' }, true],
+      ['domestic, before the invoice is posted', { country: 'GB' }, false],
+      ['EU IOSS', { country: 'DE' }, true],
+      ['EU IOSS, before the invoice is posted', { country: 'DE' }, false],
+      ['export', { country: 'US' }, true],
+    ]
+    for (const [name, spec, posted] of specs) {
+      await t.test(name, async () => {
+        const made = await ordered(spec)
+        if (posted) await post(made)
+        const total = Number(made.order.totalForeign)
+        const shipping = Number(made.order.shippingForeign)
+        const asked: string[] = []
+        const done = await cancelWithRefund({
+          orderId: made.order.id, lines: 'all', source: 'SHOP_CANCEL', key: `cwr-${made.order.id}`, actorId: null,
+          amounts: shipping > 0 ? [{ kind: 'SHIPPING', agreedNet: made.order.shippingForeign }] : [],
+          beforeRefund: async (_tx, refundAsked) => { asked.push(refundAsked.grossForeign) },
+        })
+        assert.deepEqual([done.next, done.refundIds.length, done.notCovered], ['none', 1, undefined], JSON.stringify(done))
+        assert.deepEqual(asked, [total.toFixed(2)], 'the shop is told what was paid: no VAT on the card')
+        const refunded = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, select: { refundStatus: true } })
+        assert.equal(refunded.refundStatus, 'FULL')
+        const note = await paidNote(done.caseId, done.refundIds[0]!)
+        onNoVat(note, [50])
+        await postableNote(note)
+        assert.equal(predictedUntaxedTotal(note as never)!.plus(note._euVatTreatment ? 0 : made.order.taxForeign.toString()).toFixed(2), total.toFixed(2))
+        // An invoice posted to be rounded to the order total is cleared by a note rounded to the same figure.
+        assert.equal(note.orderTotal, posted ? total : undefined)
+      })
+    }
+
+    await t.test('partly as store credit: both halves come to what was paid', async () => {
+      const made = await ordered({ country: 'DE' })
+      await post(made)
+      const total = Number(made.order.totalForeign)
+      const issued: string[] = []
+      const done = await cancelWithRefund({
+        orderId: made.order.id, lines: 'all', source: 'SHOP_CANCEL', key: `cwr-${made.order.id}`, actorId: null,
+        amounts: Number(made.order.shippingForeign) > 0 ? [{ kind: 'SHIPPING', agreedNet: made.order.shippingForeign }] : [],
+        beforeRefund: async () => ({ storeCreditGrossForeign: '10.00' }),
+        issueStoreCredit: async (_tx, credit) => { issued.push(credit.grossForeign) },
+      })
+      assert.deepEqual(issued, ['10.00'])
+      const credit = await db.salesOrderRefund.findUniqueOrThrow({ where: { id: done.refundIds[0]! }, select: { storeCreditRefund: true } })
+      assert.equal(credit.storeCreditRefund, true)
+      // Store credit is paid with the refund, so its credit note is queued at once.
+      const note = (await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: done.refundIds[0]! } })).payload as unknown as Payload
+      await postableNote(note)
+      // A part is never rounded to the invoice's total.
+      assert.equal(note.orderTotal, undefined)
+      const { readOwedCaseRests } = await import('@/lib/domain/returns/case-shop-payment-rest')
+      const owed = await readOwedCaseRests(db, done.caseId)
+      assert.deepEqual(owed.map((rest) => rest.grossForeign), done.next === 'rest_owed' ? [(total - 10).toFixed(2)] : [], done.next)
+    })
   })
 
   await t.test('the regimes of the VOEC and DDP cases are the ones named', async () => {
