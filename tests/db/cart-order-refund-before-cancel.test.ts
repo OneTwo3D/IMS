@@ -260,6 +260,20 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     await cancelled(made)
   })
 
+  await t.test('an invoice staff recorded as posted by typing its id: Cancel waits for a refund made here, then is accepted', async () => {
+    const made = await postedOrder({ country: 'GB', items: [{ price: '10.00', quantity: 2 }], queuedOnly: true })
+    // As settling the failed row by hand leaves it: the typed document id is the only evidence, and the order names no invoice.
+    await db.accountingSyncLog.update({ where: { id: made.invoiceRowId }, data: { status: 'SYNCED', externalTransactionId: `typed-${made.order.id}`, settlementBasis: 'OPERATOR_ASSERTION' } })
+    const result = await cancel(made)
+    assert.equal(result.success, false)
+    assert.match(result.error ?? '', new RegExp(`An operator recorded this order's invoice as posted to xero \\(document typed-${made.order.id}\\)`))
+    const { note } = await refund(made, 1000, true)
+    // IMS never read that document, so nothing of it (its total included) is carried onto the credit note.
+    assert.equal(note.orderTotal, undefined)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'FULL')
+    await cancelled(made)
+  })
+
   await t.test('while the invoice is not posted, Refund is not offered and Cancel stops the invoice', async () => {
     const made = await postedOrder({ country: 'GB', items: [{ price: '10.00', quantity: 2 }], queuedOnly: true })
     const sync = () => db.accountingSyncLog.findUniqueOrThrow({ where: { id: made.invoiceRowId } })
