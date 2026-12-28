@@ -4646,7 +4646,7 @@ async function stageRefundAccountingReversals(
       // COGS reconciliation has an independent subledger source (the GL gets the 2dp
       // value above; the 6dp-vs-2dp residue is what the reconciliation sweeps).
       cogsReversalBase: roundQuantity(sumCostLayerSnapshot(shipmentRefundSnapshot), 6).toNumber(),
-      // o3d-hqvrp.37/.38: sweep the remainder no later posting can recognise (a 99.9% FULL refund, or the
+      // o3d-hqvrp.37/.38: sweep the remainder no later posting can recognise (a FULL refund short of 100%, or the
       // shipping/discount share once the unshipped remainder has been refunded).
       unearnedReversal,
       // o3d-o97: the lines' own allocation cost, capped by the open balance, PLUS — on a full

@@ -70,19 +70,23 @@ async function cleanup(d: Deps, s: Awaited<ReturnType<typeof seed>>) {
 /** Every order the sweep offers the warehouse, by IMS order id (other files' orders may be in the same database). */
 async function sweepOnce(d: Deps) {
   const created = new Map<string, Array<{ quantity: number }>>()
+  const amended = new Map<string, Array<{ quantity: number }>>()
   const connector = {
     pushOrder: async (input: { externalReference: string; lines: Array<{ quantity: number }> }) => {
       created.set(input.externalReference, input.lines)
       return { externalOrderId: `wms-${input.externalReference}`, externalOrderNumber: `WN-${input.externalReference}`, status: 'NEW' }
     },
-    updateOrder: async () => ({ updated: true, status: 'NEW', itemsReconciled: true }),
+    updateOrder: async (externalOrderId: string, input: { lines: Array<{ quantity: number }> }) => {
+      amended.set(externalOrderId, input.lines)
+      return { updated: true, status: 'NEW', itemsReconciled: true }
+    },
     cancelOrder: async () => ({ cancelled: true, status: 'CANCELLED' }),
     addOrderComment: async () => {},
     verifyPushedOrder: async () => 'ours' as const,
     probeOrderPresence: async () => 'MISSING' as const,
   }
   await d.sweep.runWmsOrderPushSweepCore(connector as never, 'mintsoft', d.sweep.createPrismaWmsOrderPushPort(), { batchSize: 1000 })
-  return created
+  return { created, amended }
 }
 const linkOf = (d: Deps, orderId: string) => d.db.wmsOrderPushLink.findUnique({ where: { orderId }, select: { state: true, externalOrderId: true, lastError: true } })
 
@@ -91,7 +95,7 @@ test('every unit refunded, the shipping not: no warehouse order is created, on t
   const s = await seed(d, `rg${randomUUID().slice(0, 8)}`, 3)
   t.after(() => cleanup(d, s))
   for (let pass = 0; pass < 2; pass++) {
-    assert.equal((await sweepOnce(d)).has(s.orderId), false, `sweep ${pass + 1} sends nothing`)
+    assert.equal((await sweepOnce(d)).created.has(s.orderId), false, `sweep ${pass + 1} sends nothing`)
     const link = await linkOf(d, s.orderId)
     assert.equal(link?.state, 'VALIDATION_FAILED')
     assert.equal(link?.externalOrderId, null)
@@ -103,5 +107,19 @@ test('two of three units refunded: the remaining unit is still sent', { skip }, 
   const d = await deps()
   const s = await seed(d, `rg${randomUUID().slice(0, 8)}`, 2)
   t.after(() => cleanup(d, s))
-  assert.deepEqual((await sweepOnce(d)).get(s.orderId)?.map((line) => line.quantity), [1])
+  assert.deepEqual((await sweepOnce(d)).created.get(s.orderId)?.map((line) => line.quantity), [1])
+})
+
+test('the last unit refunded after the order reached the warehouse: the amendment still takes the item off it', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `rg${randomUUID().slice(0, 8)}`, 2)
+  t.after(() => cleanup(d, s))
+  await sweepOnce(d)
+  assert.equal((await linkOf(d, s.orderId))?.state, 'SYNCED')
+  const line = await d.db.salesOrderLine.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+  await d.db.salesOrderRefund.create({
+    data: { orderId: s.orderId, totalForeign: 2000, totalBase: 2000, totalsBasis: 'NET', lines: { create: [{ salesOrderLineId: line.id, description: 'Widget', qty: 1, unitPriceBase: 2000, totalBase: 2000 }] } },
+  })
+  await d.db.$executeRaw`UPDATE sales_orders SET "updatedAt" = now() + interval '1 hour' WHERE id = ${s.orderId}`
+  assert.deepEqual((await sweepOnce(d)).amended.get(`wms-${s.orderId}`), [], 'the guard is for creates only')
 })
