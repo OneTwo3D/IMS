@@ -221,7 +221,7 @@ test('a small shipping charge on a large order keeps it open: Cancel waits for i
   })
 })
 
-test('return cases switched on after the goods were refunded: a case still gives the shipping back', { skip }, async () => {
+test('unchanged by the threshold (passes with the old one too): a return case still gives the shipping back after the goods', { skip }, async () => {
   await withOrder({ large: true }, async (s) => {
     await refund(s, 5, false)
     await s.db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value: 'true' }, update: { value: 'true' } })

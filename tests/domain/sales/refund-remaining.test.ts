@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { fullRefundAllowance } from '@/lib/domain/sales/refund-remaining'
+import { amountsCoverUnshippedGoods, fullRefundAllowance } from '@/lib/domain/sales/refund-remaining'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { evaluateRefundStatusReconciliationRows } from '@/lib/domain/sales/refund-status-reconciliation'
 
@@ -56,4 +56,42 @@ test('an order marked fully refunded with money left is worded as money still to
   assert.equal(finding.severity, 'critical')
   assert.match(finding.message, /5\.99 \(without VAT, in the base currency\) is still to refund/)
   assert.equal((finding.details as { stillToRefundBase?: string }).stillToRefundBase, '5.99')
+})
+
+/** MONEY GIVEN BACK WITHOUT ITEMS COVERS THE GOODS STILL TO BE SENT. Goods 100.00 (4 x 25.00), shipping 5.99. */
+type Line = { salesOrderLineId?: string | null; qty: number; lineKind?: string | null; totalForeign: number }
+const amount = (totalForeign: number, extra: Partial<Line> = {}): Line => ({ qty: 0, lineKind: 'sale', totalForeign, ...extra })
+const unit = (qty: number, totalForeign: number): Line => ({ salesOrderLineId: 'g', qty, lineKind: 'sale', totalForeign })
+const covers = (refunds: Line[], opts: { total?: number; fee?: number; shipped?: number } = {}) => amountsCoverUnshippedGoods({
+  totalForeign: opts.total ?? 105.99 + (opts.fee ?? 0), taxForeign: 0, shippingForeign: 5.99,
+  lines: [
+    { id: 'g', sku: 'G', qty: 4, totalForeign: 100, wclcFeeKind: null },
+    ...(opts.fee ? [{ id: 'f', sku: null, qty: 1, totalForeign: opts.fee, wclcFeeKind: 'surcharge' }] : []),
+  ],
+  refunds: refunds.map((line) => ({ lines: [line] })),
+}, new Map(opts.shipped ? [['g', opts.shipped]] : []))
+
+test('amounts without items cover the goods only from their value up', () => {
+  assert.equal(covers([amount(99.9)]), false)
+  assert.equal(covers([amount(99.96)]), true, 'within the allowance')
+  assert.equal(covers([amount(100)]), true)
+  assert.equal(covers([amount(60), amount(40)]), true)
+  assert.equal(covers([amount(100, { salesOrderLineId: 'g' })]), true, 'an amount against a line, no units')
+  assert.equal(covers([]), false)
+})
+
+test('units, shipments, an order discount, fees and shipping or discount rows', () => {
+  assert.equal(covers([unit(3, 75), amount(25)]), true)
+  assert.equal(covers([unit(3, 75), amount(24)]), false)
+  assert.equal(covers([amount(50)], { shipped: 2 }), true)
+  assert.equal(covers([amount(50)], { shipped: 4 }), false, 'nothing left to send')
+  assert.equal(covers([unit(4, 100), amount(5)]), false, 'no goods left')
+  // 10.00 off the order: the goods were charged 90.00.
+  assert.equal(covers([amount(90)], { total: 95.99 }), true)
+  assert.equal(covers([amount(89)], { total: 95.99 }), false)
+  // A 10.00 fee is not goods: it does not raise what has to be covered, and a refund of the fee line does not count.
+  assert.equal(covers([amount(100)], { fee: 10 }), true)
+  assert.equal(covers([amount(95), amount(10, { salesOrderLineId: 'f' })], { fee: 10 }), false)
+  assert.equal(covers([amount(100, { lineKind: 'shipping' })]), false)
+  assert.equal(covers([amount(100, { lineKind: 'discount' })]), false)
 })

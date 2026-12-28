@@ -186,6 +186,12 @@ export function refundNoteQuery(wmsOrder: string, imsOrder: string, creditNote: 
     : `Warehouse order ${wmsOrder} (IMS order ${imsOrder}) was partly refunded in IMS${cn} and its line quantities were reduced. If the order can no longer be amended automatically, please remove the refunded items from it.`
 }
 
+/** Money given back without items that covers the goods: no line of the warehouse order changes, so a person decides whether the goods go. */
+export function refundCoversGoodsQuery(wmsOrder: string, imsOrder: string, creditNote: string | null | undefined): string {
+  const cn = creditNote ? ` (credit note ${creditNote})` : ''
+  return `The amounts refunded without items on IMS order ${imsOrder}${cn} now cover the value of the goods on warehouse order ${wmsOrder}. IMS has not cancelled it. If the goods must not be sent, please cancel warehouse order ${wmsOrder}; if they should still go, nothing needs to change.`
+}
+
 /**
  * The query for a hold or cancel whose warehouse order could not be PROVED to be this order (its number did not match, could not be read, or
  * the order was not found and no merge could be proven). IMS sent nothing. An operator investigates and acts; nothing here tells them to cancel

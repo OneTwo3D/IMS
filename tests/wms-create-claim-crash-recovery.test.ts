@@ -494,3 +494,18 @@ test('o3d-2k5r r4: shouldGrantCreateClaim grants ONLY on a cleared dispatch stam
   assert.equal(shouldGrantCreateClaim({ state: 'PENDING_CREATE', lastAttemptAt: new Date(at.getTime() - 86_400_000) }, at), false, 'a day-old claim is still not evidence')
   assert.equal(decideCreateClaim({ state: 'PENDING_CREATE', lastAttemptAt: new Date(at.getTime() - 86_400_000) }, at), 'PARK_AMBIGUOUS')
 })
+
+test('a parked create whose payload no longer builds: the reason and the unrecorded earlier create do not contradict each other', async () => {
+  const wms = mintsoftWarehouse()
+  const parked = await crashThenPark('mintsoft', wms)
+  const store = makeLinkStore({ connectorId: 'mintsoft' })
+  store.links.set('so-1', { ...parked })
+  const read = store.port.ambiguousCreateLinks.bind(store.port)
+  // Every unit refunded since the crash: the payload now refuses with a reason that ends "Nothing was sent."
+  store.port.ambiguousCreateLinks = async (...args) => {
+    const found = await read(...args)
+    return { ...found, links: found.links.map((link) => ({ ...link, order: { ...link.order, lines: [{ id: 'l1', sku: 'A', qty: 1, taxForeign: 0, totalForeign: 10, description: 'Widget' }], refunds: [{ lines: [{ salesOrderLineId: 'l1', qty: 1 }] }] } })) }
+  }
+  await quiet(() => runWmsOrderPushSweepCore(connectorFor(wms), 'mintsoft', store.port, { now: () => T2, registry: SEAM_REGISTRY }))
+  assert.match(store.links.get('so-1')!.lastError ?? '', /Nothing was sent\. That is this attempt: an earlier create .* no recorded outcome, so check in the warehouse whether it already holds the order\.$/)
+})
