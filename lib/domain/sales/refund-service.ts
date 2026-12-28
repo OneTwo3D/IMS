@@ -60,7 +60,7 @@ import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
-import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
+import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
@@ -5770,6 +5770,7 @@ export async function createSalesOrderRefund(
           netForeign: refundLine.totalForeign ?? Math.round(refundLine.totalBase * fxRate * 10000) / 10000,
         })),
         postedRate: findPostedRate,
+        minorUnits: currencyMinorUnits(so.currency),
       })
       if (overGross) {
         // A line charged no VAT, with no rate and no posted code, is priced at the order default's: for a gift card, say what works (never a VAT rate on the card).
@@ -6384,15 +6385,31 @@ export async function createSalesOrderRefund(
         return Math.max(m, net > 0 ? refundBoundaryNumber(l.taxForeign) / net : 0)
       }, Number(so.taxRatePercent ?? 0))
       let usedFallbackRate = false
+      // The distinct parts refunded so far and now, with the rate each is grossed up at: what the rounding allowance below is made of.
+      const partRates = new Map<string, number>()
+      const grossUp = (row: { lineId: string | null; lineKind?: string | null }, net: number, rate: number) => {
+        if (net !== 0) {
+          const part = row.lineId ?? `${row.lineKind ?? 'sale'}:${rate}`
+          partRates.set(part, Math.max(rate, partRates.get(part) ?? 0))
+        }
+        return net * (1 + rate)
+      }
       const priorGrossForeign = existingRefundLines.reduce((sum, line) => {
         const net = refundBoundaryNumber(line.totalForeign)
         const posted = publicPriorRateOf!({ salesOrderLineId: line.salesOrderLineId ?? null, accountingTaxType: line.accountingTaxType ?? null })
-        if (posted != null) return sum + net * (1 + posted)
+        const part = { lineId: line.salesOrderLineId ?? null, lineKind: line.lineKind }
+        if (posted != null) return sum + grossUp(part, net, posted)
         usedFallbackRate = true
-        return sum + net * (1 + (net >= 0 ? Math.max(blendedRate, maxLineRate) : 0))
+        return sum + grossUp(part, net, net >= 0 ? Math.max(blendedRate, maxLineRate) : 0)
       }, 0)
-      const newGrossForeign = refundLines.reduce((sum, line) => sum + storedForeign(line) * (1 + publicGrossRateOf!(line.lineId ?? null, storedForeign(line), line.discountTaxIdentity?.accountingTaxType)), 0)
-      if (priorGrossForeign + newGrossForeign > paidForeign + 0.005) {
+      const newGrossForeign = refundLines.reduce((sum, line) => sum + grossUp(
+        { lineId: line.lineId ?? null, lineKind: line.lineKind },
+        storedForeign(line),
+        publicGrossRateOf!(line.lineId ?? null, storedForeign(line), line.discountTaxIdentity?.accountingTaxType),
+      ), 0)
+      // The order's total adds up figures rounded part by part, so that rounding is not money the customer never paid. (1e-6: binary float.)
+      const allowance = refundRoundingAllowance(partRates.values(), currencyMinorUnits(so.currency))
+      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + 1e-6) {
         return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}`, quarantine: true as const } as const
       }
     }
