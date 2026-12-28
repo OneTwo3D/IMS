@@ -309,6 +309,16 @@ The refund raises the credit note. **Open until payments send refunds themselves
 
 **Check:** a developer confirms that both are in the release.
 
+### 4.15 Product pictures and downloads
+
+Needed before the product editor or the webshop shows pictures.
+
+- `PRODUCT_MEDIA_STORAGE_DIR` is set to an absolute folder that exists, that IMS can write, and that the backups include.
+- `PRODUCT_MEDIA_PUBLIC_BASE_URL` is set to the address that serves that folder, read only, with folder listing off.
+- The upload route takes at most 10 MB; a larger download needs `experimental.proxyClientMaxBodySize` raised in the application first.
+
+**Check:** a developer uploads one picture and opens its public address.
+
 ## 5. Switching off
 
 ### In the normal way

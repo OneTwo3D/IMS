@@ -106,6 +106,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   push_events: { kind: 'MUST_BE_EMPTY', reason: 'what scanners were told about orders, purchase orders and notifications' },
   product_components: { kind: 'RUNNER_WRITES', reason: 'recipe components written with a KIT or BOM' },
   product_contents: { kind: 'MUST_BE_EMPTY', reason: 'product web content' },
+  product_media: { kind: 'MUST_BE_EMPTY', reason: 'the media store\'s pictures and downloads; a first load writes none' },
   product_copies: { kind: 'MUST_BE_EMPTY', reason: 'the product editor\'s working copies; a first load writes none' },
   product_options: { kind: 'MUST_BE_EMPTY', reason: 'variant options' },
   product_publications: { kind: 'MUST_BE_EMPTY', reason: 'what was published to the webshop; a first load publishes nothing' },

@@ -1,6 +1,6 @@
 # Product master (built, switched off)
 
-The IMS is being made the place where product data is edited. It takes over from WooCommerce one group of fields at a time. What exists so far is the switch, the map of fields to groups, and the working copy and publication of a product's text: no screen, job or push uses them yet, and every group is mastered by WooCommerce.
+The IMS is being made the place where product data is edited. It takes over from WooCommerce one group of fields at a time. What exists so far is the switch, the map of fields to groups, the working copy and publication of a product's text, and the store for its pictures and downloads: no screen, job or push uses them yet, and every group is mastered by WooCommerce.
 
 ## The switch
 
@@ -64,7 +64,38 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 - Scripts, styles, frames, videos and drawings go with their content; any other tag goes and its text stays.
 - A shortcode is recognised by its name: those WordPress and WooCommerce register, `gswpts_table` (kept), and any further names the caller gives, exactly as written (`[Video]` is not `[video]`). Brackets in two different blocks or across an empty line are not a pair, and their text stays. The tags of a known one that is not kept are removed and the enclosed text stays; a link or picture whose address holds one is refused. All other square brackets stay as written, so printer configuration such as `[stepper_z]` is untouched. `findShortcodes` lists the removed names and, separately, unknown brackets that look like a shortcode.
 
-**Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. Pictures, brand, categories, tags and attributes are published empty until their stores exist.
+**Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. A publication names the product's pictures and then its downloads by id, in their order; brand, categories, tags and attributes are published empty until their stores exist. Alt texts and titles are not copied into the publication.
+
+**The share picture** (`seo.shareImageMediaId`) is a picture of the same product; any other id is refused with `invalid`.
+
+## Pictures and downloads
+
+Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per file. A picture or download belongs to one product.
+
+**Two settings of the installation**, both environment variables. `PRODUCT_MEDIA_STORAGE_DIR` is an absolute folder that exists and that IMS can write; without it nothing is stored (`not_configured`), and there is no default. `PRODUCT_MEDIA_PUBLIC_BASE_URL` is the address under which that folder is served to the public. IMS only writes the folder: it uploads nowhere and does not serve the public copy. Without the public address `publicMediaUrl` throws `ProductMediaNotConfigured` (code `public_address_not_set`).
+
+**What is accepted.** The type is decided from the bytes, never from the file name or the declared type.
+
+- Pictures: PNG, JPEG, WebP, AVIF, GIF, at most 20 MB, 50 million pixels (all frames of an animation counted) and 16383 pixels on a side. SVG is refused.
+- Downloads: PDF and ZIP (which includes the office formats), at most 50 MB.
+- Where a file scanner is configured (`FILE_SCAN_MODE`), a file it does not pass is refused (`scan_failed`).
+- The same bytes for the same product are stored once; a repeat answers with the same id.
+
+**What is stored.** A picture loses its location, camera data, comments and other metadata, and anything after the end of the picture. The colour profile and the animation stay. JPEG, PNG, WebP and GIF keep their compressed pixels unchanged. A picture with a rotation note is turned and encoded anew, and an AVIF is always encoded anew. A download is stored as it was uploaded, with whatever its own format says about it.
+
+**Files.** `p/<productId>/<folder>/<slug>_NN.<ext>`: the slug of the English copy (else made from the product name), a number counted per product, one folder per file. Beside a picture lie copies at 160, 320, 640, 960 and 1600 pixels wide, in webp and jpeg, only for widths not larger than the picture. There are no AVIF copies.
+
+**Order.** `position` counts pictures and downloads each from 1. `reorderMedia` names every file of the product and the version it saw (`products.media_version`), which each added file and each new order raises. It is refused with `not_master` while WooCommerce masters `media`. `missingAlt` lists the pictures without alt text in a language.
+
+**Ways in.**
+
+- `POST /api/product-media` (multipart: `productId`, `kind` = `image` or `download`, one `file`): needs `inventory.edit`, and `media` mastered by the IMS. The body is limited to 10 MB, the most the web layer passes on to a route; a larger body is refused with `too_large`.
+- `GET /api/product-media/[id]` (`?width=640&format=jpeg`): the staff preview, for a signed-in user with `inventory`.
+- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `not_found`, `not_configured`, `not_master`.
+
+Both routes answer 404 while `product_editor_enabled` is off.
+
+Deleting a product deletes its rows; the files stay in the folder.
 
 **Catalogue visibility and discontinued products.** `catalogueVisible` (on by default) false means the product is in no listing, search or sitemap while its page still answers. `discontinuedRule` is `keep`, `redirect` or `gone`, with an optional successor, never the product itself; deleting the successor clears the link and leaves the rule.
 

@@ -69,6 +69,9 @@ test('product copy service', { skip }, async (t) => {
     return created.id
   }
   const slug = (suffix: string) => `${RUN}-${suffix}`
+  /** A picture row of the product, for a copy to share: no file is needed here. */
+  const picture = async (productId: string): Promise<string> =>
+    (await db.productMedia.create({ data: { productId, kind: 'image', storageKey: `test/${randomUUID()}`, bytesSha256: randomUUID(), mime: 'image/png', bytes: 1 }, select: { id: true } })).id
   /** The hash of the English copy as it is now, or null: what a translator has in front of them. */
   const english = async (productId: string): Promise<string | null> => {
     const copy = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale: 'en' } } })
@@ -162,7 +165,7 @@ test('product copy service', { skip }, async (t) => {
     const translations = () => db.productCopy.findMany({ where: { productId: id, locale: { not: 'en' } }, orderBy: { locale: 'asc' }, omit: { updatedAt: true } })
     const before = await translations()
 
-    ok(await save(id, 'en', {}, 1, undefined, { noindex: true, canonicalOverride: '/x/', shareImageMediaId: 'm1', focusKeyphrase: 'k' }))
+    ok(await save(id, 'en', {}, 1, undefined, { noindex: true, canonicalOverride: '/x/', shareImageMediaId: await picture(id), focusKeyphrase: 'k' }))
     ok(await save(id, 'en', { slug: slug(`${id}-moved`) }, 2))
     assert.deepEqual(await translations(), before, 'nothing translatable changed')
 
@@ -219,9 +222,10 @@ test('product copy service', { skip }, async (t) => {
 
   await t.test('a change of a field whose group WooCommerce masters is refused with not_master and names the field', async () => {
     const id = await product('masters')
+    const share = await picture(id)
     const changes: Record<string, unknown> = {
       name: 'Other', slug: slug('masters-other'), shortDescription: '<p>Other</p>', description: '<p>Other</p>', specs: [{ label: 'L', value: 'V' }],
-      'seo.titleOverride': 'T', 'seo.description': 'D', 'seo.shareImageMediaId': 'm2', 'seo.noindex': true, 'seo.canonicalOverride': '/c/', 'seo.focusKeyphrase': 'k',
+      'seo.titleOverride': 'T', 'seo.description': 'D', 'seo.shareImageMediaId': share, 'seo.noindex': true, 'seo.canonicalOverride': '/c/', 'seo.focusKeyphrase': 'k',
     }
     const all = [...COPY_FIELD_KEYS.filter((key) => key !== 'seo'), ...SEO_FIELD_KEYS.map((key) => `seo.${key}`)]
     assert.deepEqual(Object.keys(changes).sort(), [...all].sort())

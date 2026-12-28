@@ -195,6 +195,10 @@ async function writeCopy(args: {
       if ('ok' in verdict) return verdict
       const { fields } = verdict
       slug = fields.slug
+      const share = fields.seo.shareImageMediaId
+      if (share && (await tx.productMedia.count({ where: { id: share, productId, kind: 'image' } })) === 0) {
+        return refuse('invalid', 'seo.shareImageMediaId: there is no picture of this product with that id.')
+      }
       const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug } }, select: { productId: true } })
       if (holder && holder.productId !== productId) return slugTaken(slug)
 

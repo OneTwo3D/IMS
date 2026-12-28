@@ -1,3 +1,4 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { PRODUCT_MASTER_GROUPS } from '../groups'
@@ -11,9 +12,15 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type Pub
  * language whose copy is not APPROVED keeps what the previous publication held for it. A publish that would hold what the newest one already holds writes nothing.
  */
 
-/** The parts of a publication that have no tables yet, so they are published empty: media (the media store) and brand, categories, tags and attributes (the taxonomy) are read here. */
-async function mediaAndTaxonomyParts(): Promise<Pick<PublishedProduct, 'mediaIds' | 'brandId' | 'categoryIds' | 'primaryCategoryId' | 'tagIds' | 'attributes'>> {
-  return { mediaIds: [], brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [] }
+/** The product's pictures and then its downloads, each in its order (the media store). */
+async function mediaPart(tx: Prisma.TransactionClient, productId: string): Promise<Pick<PublishedProduct, 'mediaIds'>> {
+  const rows = await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true } })
+  return { mediaIds: rows.map((row) => row.id) }
+}
+
+/** The parts of a publication that have no tables yet, so they are published empty: brand, categories, tags and attributes (the taxonomy) are read here. */
+async function taxonomyParts(): Promise<Pick<PublishedProduct, 'brandId' | 'categoryIds' | 'primaryCategoryId' | 'tagIds' | 'attributes'>> {
+  return { brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [] }
 }
 
 /** Sanitised again on the way out: stored text is cleaned on every write, and what the public sees does not depend on that alone. */
@@ -50,7 +57,8 @@ export async function publishProduct(args: { productId: string; userId: string; 
       productId,
       catalogueVisible: product.catalogueVisible,
       locales,
-      ...(await mediaAndTaxonomyParts()),
+      ...(await mediaPart(tx, productId)),
+      ...(await taxonomyParts()),
       // The values the database allows are these three (a check constraint).
       discontinued: product.discontinuedRule ? { rule: product.discontinuedRule as 'keep' | 'redirect' | 'gone', targetProductId: product.successorProductId } : null,
     }

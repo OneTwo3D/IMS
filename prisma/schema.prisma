@@ -926,6 +926,8 @@ model Product {
   successorProductId String?
   successor       Product?    @relation("ProductSuccessor", fields: [successorProductId], references: [id], onDelete: SetNull)
   predecessors    Product[]   @relation("ProductSuccessor")
+  /// Counts the changes of the product's media set (a file added, the order changed): what a reorder names as the version it saw.
+  mediaVersion    Int         @default(0) @map("media_version")
 
   // Media
   imageUrl        String?     // primary image URL (can be imported from WooCommerce)
@@ -1037,6 +1039,7 @@ model Product {
   quarantineHolds       QuarantineHold[]
   copies                ProductCopy[]
   publications          ProductPublication[]
+  media                 ProductMedia[]
 
   @@index([parentId])
   @@index([successorProductId])
@@ -1100,6 +1103,36 @@ model ProductPublication {
   @@unique([productId, version])
   @@index([publishedAt])
   @@map("product_publications")
+}
+
+/// A picture or a download of a product. The files are under PRODUCT_MEDIA_STORAGE_DIR (lib/domain/product-master/media/).
+model ProductMedia {
+  id              String   @id @default(cuid())
+  productId       String
+  /// image | download
+  kind            String
+  /// The stored file, relative to the storage root. Derivatives of a picture lie beside it.
+  storageKey      String   @unique
+  /// Of the bytes as they were uploaded; the stored file has its metadata removed.
+  bytesSha256     String
+  mime            String
+  /// Size of the stored file.
+  bytes           Int
+  width           Int?
+  height          Int?
+  position        Int      @default(0)
+  /// Per language
+  alt             Json     @default("{}")
+  /// Per language
+  title           Json     @default("{}")
+  sourceUrl       String?
+  externalImageId String?
+  createdAt       DateTime @default(now())
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, bytesSha256])
+  @@index([productId, kind, position])
+  @@map("product_media")
 }
 
 /// Product reporting category assigned to products for inventory and CSV reporting.
