@@ -290,11 +290,12 @@ for (const link of [undefined, 'imported' as const]) {
       const shown = await page(s)
       assert.deepEqual([shown.order.refundStatus, shown.offered, shown.shippingLeft], ['PARTIAL', true, 6])
       const over = await actionsNow.createRefund(s.orderId, shippingRow(6.5), 'more than was charged')
-      assert.equal(over.success, false)
+      assert.deepEqual([over.success, over.error], [false, 'Refund total would exceed order total'])
       await refund(s, 0, true)
       const after = await page(s)
       assert.deepEqual([after.order.refundStatus, after.offered, after.shippingLeft], ['FULL', false, 0])
-      assert.equal((await actionsNow.createRefund(s.orderId, shippingRow(6), 'twice')).success, false)
+      const twice = await actionsNow.createRefund(s.orderId, shippingRow(6), 'twice')
+      assert.deepEqual([twice.success, twice.error], [false, 'Refund total would exceed order total'])
     })
   })
 }
@@ -317,5 +318,17 @@ test('marked fully refunded by the old ratio rule, with the shipping left: the p
     await refund(s, 0, true)
     const after = await page(s)
     assert.deepEqual([after.order.refundStatus, after.offered, after.shippingLeft, after.order.refundAmountLeft], ['FULL', false, 0, 0])
+  })
+})
+
+test('an order a penny short of its parts: the shipping the page offers is what the server takes', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    // Goods 50.00 and shipping 6.00 on a net of 55.99.
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { discountAmount: 0, taxForeign: 11.2, taxBase: 11.2, totalForeign: 67.19, totalBase: 67.19 } })
+    await refund(s, 5, false)
+    assert.equal((await page(s)).shippingLeft, 5.99)
+    const full = await (await actions()).createRefund(s.orderId, shippingRow(6), 'the whole charge')
+    assert.deepEqual([full.success, full.error], [false, 'Refund total would exceed what the order was paid in its own currency.'])
+    await refund(s, 0, true)
   })
 })

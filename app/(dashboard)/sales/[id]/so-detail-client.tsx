@@ -62,7 +62,7 @@ import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
 import { repackControlsFor } from '@/lib/domain/sales/repack-recovery-affordance'
 import type { ReturnReason } from '@/app/actions/return-reasons'
-import { buildRefundRequest, creditAmounts, creditNoteAmounts, allUnitsBeingRefunded, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
+import { buildRefundRequest, creditAmounts, creditNoteAmounts, allUnitsBeingRefunded, amountLeftNotice, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
 import { ProductLink } from '@/components/inventory/product-link'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -236,6 +236,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const request = buildRefundRequest(moneyOrder, selections, refundShipping ? shippingLeft : 0)
   const totalRefund = request.total
   const shippingUnticked = shippingLeft > 0 && !refundShipping && allUnitsBeingRefunded(order.lines, moneyOrder.priorRefundLines, selections)
+  const leftNotice = amountLeft > 0 ? amountLeftNotice({ lines: order.lines, priorRefundLines: moneyOrder.priorRefundLines, amountLeft, shippingLeft }) : ''
   // A refund of the shipping charge alone brings no goods back: nothing about a return is asked or sent.
   const noUnits = refundShipping && !refundLines.some((l) => l.qtyRefund > 0)
   // EXCHANGE: replacement items recorded with the return (only when the order page offered it).
@@ -318,7 +319,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
       <DialogHeader><DialogTitle>Process Refund</DialogTitle></DialogHeader>
       <div className="space-y-4">
         {amountLeft > 0 && (
-          <Alert data-testid="refund-amount-left"><AlertDescription>This order is marked fully refunded, but {formatMoney(amountLeft, sym)} before VAT is still left to refund.</AlertDescription></Alert>
+          <Alert data-testid="refund-amount-left"><AlertDescription>This order is marked fully refunded, but {formatMoney(amountLeft, sym)} before VAT is still left to refund.{leftNotice && ` ${leftNotice}`}</AlertDescription></Alert>
         )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1.5"><Label>Reason *</Label><Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Customer request" className="h-9 text-sm" /></div>
@@ -329,7 +330,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                 {returnReasons.map((r) => (<option key={r.id} value={r.id}>{r.name}</option>))}
               </select></div>
           )}
-          {partlyShipped && (
+          {partlyShipped && !noUnits && (
             <fieldset className="space-y-1.5 md:col-span-2" aria-describedby="refund-goods-came-back-help" data-testid="refund-goods-came-back">
               <legend className="text-sm font-medium">{REFUND_GOODS_QUESTION} *</legend>
               <p id="refund-goods-came-back-help" className="text-xs text-muted-foreground">This order is only partly shipped. Answer No for units that have not been sent or were not returned.</p>
@@ -343,7 +344,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
               </div>
             </fieldset>
           )}
-          {conditionCheck && askWarehouse && (
+          {conditionCheck && askWarehouse && !noUnits && (
             <div className="space-y-1.5"><Label>Condition of returned items</Label>
               <select value={returnCondition} onChange={(e) => {
                 const next = e.target.value as '' | 'SELLABLE' | 'UNSELLABLE'
@@ -359,7 +360,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                 <option value="UNSELLABLE">Unsellable: into quarantine</option>
               </select></div>
           )}
-          {askWarehouse && (
+          {askWarehouse && !noUnits && (
           <div className="space-y-1.5"><Label htmlFor="refund-return-warehouse">{partlyShipped ? 'Return to Warehouse *' : 'Return to Warehouse'}</Label>
             <select id="refund-return-warehouse" required={partlyShipped} value={returnWhId} onChange={(e) => setReturnWhId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
               <option value="">{partlyShipped ? 'Select a warehouse' : 'No stock return'}</option>

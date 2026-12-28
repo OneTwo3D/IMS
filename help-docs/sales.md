@@ -506,9 +506,11 @@ For Kit / Bundle sales, refunds reverse the component-level stock movements. Ret
 
 ### Refunding the shipping charge
 
-The refund dialog offers **Refund the shipping charge** whenever some of the order's shipping has not been refunded yet, on shipped orders too. The box is never ticked for you: whether the customer gets shipping back is your decision. When the refund takes the last of the units and the box is not ticked, the dialog warns that the shipping will not be refunded, and still lets you confirm. To refund shipping alone, leave every quantity at zero and tick the box; no goods come back, so nothing is returned to stock. It never gives back more than is left of the shipping charge, or of the order as a whole.
+The refund dialog offers **Refund the shipping charge** whenever some of the order's shipping has not been refunded yet, on shipped orders too. The box is never ticked for you: whether the customer gets shipping back is your decision. When the refund takes the last of the units and the box is not ticked, the dialog warns that the shipping will not be refunded, and still lets you confirm. To refund shipping alone, leave every quantity at zero and tick the box; no goods come back, so the dialog asks nothing about a return and nothing goes to stock. It never offers more than is left of the shipping charge, or of the order as a whole, so on an order whose total is a penny less than its parts the shipping offered can be a penny less than the charge. That amount is worked out before the units you pick: where the total is short, refund the goods first and the shipping afterwards.
 
-An order marked **Fully refunded** that still has more than the rounding allowance left (marked so before the allowance was limited in money) offers **Refund** again, and the dialog states what is left. What is left can be refunded there as units not yet refunded or as shipping; an amount that belongs to neither cannot be entered in this dialog.
+On a shop order with an order discount, a shipping refund can still be refused by the shipping VAT check: the VAT IMS reads for the shipping does not match the rate its tax code posts at. The refusal says which figures differ.
+
+An order marked **Fully refunded** that still has more than the rounding allowance left (marked so before the allowance was limited in money) offers **Refund** again, and the dialog states what is left. What is left can be refunded there as units not yet refunded or as shipping. An amount that belongs to neither cannot be refunded in this dialog, and the dialog says so.
 
 This changes what the dialog offers, not where the **Refund** button appears: an imported shop order is still normally refunded in the shop.
 
