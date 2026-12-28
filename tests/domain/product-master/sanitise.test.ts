@@ -74,7 +74,7 @@ test('every <, >, & and quote in text and attribute values is escaped, and entit
 })
 
 test('nested and broken markup comes out balanced and validly nested', () => {
-  assert.equal(clean('<p><strong>a<em>b</strong>c</em></p>'), '<p><strong>a<em>b</em></strong>c</p>')
+  assert.equal(clean('<p><strong>a<em>b</strong>c</em></p>'), '<p><strong>a<em>b</em></strong><em>c</em></p>')
   assert.equal(clean('</p></span>a</strong>'), 'a', 'end tags with nothing open')
   assert.equal(clean('<p>a<p>b'), '<p>a</p><p>b</p>')
   assert.equal(clean('<p>a<ul><li>b</ul>c</p>'), '<p>a</p><ul><li>b</li></ul>c')
@@ -86,13 +86,14 @@ test('nested and broken markup comes out balanced and validly nested', () => {
   assert.equal(clean('<table>loose<tr></tr></table>'), '<table><tbody><tr><td>loose</td></tr><tr></tr></tbody></table>')
   assert.equal(clean('<tr><td>a</td></tr>'), '\n\na')
   assert.equal(clean('<a href="/a">x<a href="/b">y</a></a>'), '<a href="/a">x</a><a href="/b">y</a>')
-  assert.equal(clean('<a href="/a"><p>x</p></a>'), '<a href="/a"></a><p>x</p>')
+  assert.equal(clean('<a href="/a"><p>x</p></a>'), '<p><a href="/a">x</a></p>')
   assert.equal(clean('<p><h2>t</p></h2>'), '<p></p><h2>t</h2>')
 })
 
 test('a dropped block element leaves a break, and another unknown element only its content', () => {
   assert.equal(clean('<div>a</div><div>b</div>'), '\na\n\nb\n')
-  assert.equal(clean('<span class="x">a</span><b>b</b><font>c</font>'), 'abc')
+  assert.equal(clean('<span class="x">a</span><u>b</u><font>c</font>'), 'abc')
+  assert.equal(clean('<section>d</section>'), '\nd\n')
 })
 
 test('a tag or an entity named like a property of an object is just unknown', () => {
@@ -123,16 +124,134 @@ test('unclosed tags and quotes, mixed case, comments, CDATA and declarations', (
   assert.equal(clean('<img src="https://e.com/a.png" width="10%" height="999999" alt="">'), '<img src="https://e.com/a.png" alt="">')
 })
 
-test('shortcodes: only the allowlisted one is kept as text, and findShortcodes names the others', () => {
+test('square brackets that are not a shortcode stay exactly as written: printer configuration', () => {
+  const config = '<p>[stepper_z]</p><p>[tmc2209 stepper_x]</p><p>[output_pin fan]</p><p>[temperature_sensor x]</p><p>[neopixel x]</p><p>[display]</p>'
+  assert.equal(clean(config), config)
+  const pre = '<pre>[stepper_z]\n  step_pin: PF11\n[tmc2209 stepper_x]\nrun_current: 0.8\n\n[output_pin fan]\n</pre>'
+  assert.equal(clean(pre), pre)
+  for (const text of ['[1]', '[M3]', '[mm]', '[sic]', '[see below]', '[2-3 weeks]', '[pre-order]', '[a-b]', '[su_button url=x]', '[unknown]a[/unknown]', '[/stepper]', '[[x]]', '[ gallery ]', '[gallery-item]']) {
+    assert.equal(clean(text), text, `${text} is ordinary text`)
+  }
+  assert.deepEqual(findShortcodes(config + pre), { removed: [], unknown: [] })
+})
+
+test('a shortcode is recognised by its name: the registered ones are removed in any case and form, their content stays', () => {
+  const names = ['audio', 'caption', 'wp_caption', 'embed', 'gallery', 'playlist', 'video', 'add_to_cart', 'add_to_cart_url', 'best_selling_products', 'featured_products', 'product', 'product_attribute', 'product_categories', 'product_category', 'product_page', 'products', 'recent_products', 'related_products', 'sale_products', 'top_rated_products', 'shop_messages', 'woocommerce_cart', 'woocommerce_checkout', 'woocommerce_messages', 'woocommerce_my_account', 'woocommerce_order_tracking']
+  for (const name of names) {
+    for (const written of [name, name.toUpperCase()]) {
+      assert.equal(clean(`a[${written}]b[/${written}]c[${written}/]d[${written} /]e[${written} id="1" x]f`), 'abcdef', written)
+    }
+    assert.deepEqual(findShortcodes(`[${name}]`), { removed: [name], unknown: [] })
+  }
   assert.deepEqual([...SHORTCODE_ALLOWLIST], ['gswpts_table'])
-  const html = '<p>[gswpts_table id="3"] [caption id="a" align="left"]<img src="https://e.com/a.png">A label[/caption] [su_button url="/x"]Go[/su_button] [gallery] [product_page id=1]</p>'
-  assert.equal(clean(html), '<p>[gswpts_table id=&quot;3&quot;] <img src="https://e.com/a.png">A label Go  </p>')
-  assert.deepEqual(findShortcodes(html), ['caption', 'gallery', 'product_page', 'su_button'])
-  for (const text of ['[1]', '[M3]', '[mm]', '[sic]', '[see below]', '[2-3 weeks]']) assert.equal(clean(text), text, `${text} is ordinary text`)
-  assert.equal(clean('[a_<span></span>b]'), '', 'a shortcode split by a dropped tag is still one')
-  assert.equal(clean('[a_[b_c]d] x'), ' x', 'removing one does not leave another behind')
+  assert.equal(clean('<p>[gswpts_table id="3"]</p>'), '<p>[gswpts_table id=&quot;3&quot;]</p>')
+  assert.equal(clean('[GSWPTS_Table]'), '[GSWPTS_Table]')
+  assert.deepEqual(findShortcodes('[gswpts_table id="3"] [Gallery] [PRODUCTS]'), { removed: ['Gallery', 'PRODUCTS'], unknown: [] })
+})
+
+test('a shortcode is removed when an attribute holds markup, when it is split by tags, nested or written as references', () => {
+  assert.equal(clean('a[caption title="<strong>x</strong>"]y[/caption]b'), 'ayb')
+  assert.equal(clean('a[gallery title="<p>x</p>" ids="1"/]b'), 'a<p></p>b')
+  assert.equal(clean('a[gallery title=&quot;<em>x</em>&quot;]b'), 'ab')
+  assert.equal(clean('[gal<span></span>lery]'), '')
+  assert.equal(clean('&#91;gallery&#93; x'), ' x')
+  assert.equal(clean('[gallery [gallery]] x'), ' x', 'removing one does not leave another behind')
+  assert.equal(clean('[gallery <em>[video]</em>]x'), 'x')
+  assert.equal(clean('<a href="/a">[gallery]</a>b'), 'b', 'a link with nothing left in it goes')
   assert.equal(clean('[gallery ids="1"'), '[gallery ids=&quot;1&quot;')
-  assert.deepEqual(findShortcodes('<script>[gallery]</script><!-- [video] -->'), [], 'only text that would be shown')
+  assert.deepEqual(findShortcodes('<script>[gallery]</script><!-- [video] -->'), { removed: [], unknown: [] }, 'only text that would be shown')
+})
+
+test('a shortcode in alt is removed; a link or picture whose address holds one is refused', () => {
+  assert.equal(clean('<img src="https://e.com/a.png" alt="A [gallery ids=1] nozzle [stepper_z]">'), '<img src="https://e.com/a.png" alt="A  nozzle [stepper_z]">')
+  assert.equal(clean('<a href="https://e.com/?x=[add_to_cart_url id=1]">buy</a>'), 'buy')
+  assert.equal(clean('<a href="[product_page]">buy</a>'), 'buy')
+  assert.equal(clean('<img src="https://e.com/[video].png">'), '')
+  assert.deepEqual(findShortcodes('<img src="https://e.com/a.png" alt="[Gallery]"><a href="/x/[video]">v</a>'), { removed: ['Gallery', 'video'], unknown: [] })
+})
+
+test('further names are removed too, and unknown brackets that look like shortcodes are reported and stay', () => {
+  const html = '[su_box title="<strong>x</strong>"]y[/su_box] [Best_Gallery id="1"] [tabs]a[/tabs] [stepper_z] [tmc2209 stepper_x]'
+  assert.equal(clean('[tabs]a[/tabs]'), '[tabs]a[/tabs]')
+  assert.deepEqual(findShortcodes(html), { removed: [], unknown: ['Best_Gallery', 'su_box', 'tabs'] })
+  assert.equal(clean(html, ['su_box', 'best_gallery', 'TABS']), 'y  a [stepper_z] [tmc2209 stepper_x]')
+  assert.deepEqual(findShortcodes(html, ['su_box', 'best_gallery', 'TABS']), { removed: ['Best_Gallery', 'su_box', 'tabs'], unknown: [] })
+  assert.equal(clean('[gswpts_table id=1]', ['gswpts_table']), '[gswpts_table id=1]', 'the allowlisted one stays')
+})
+
+test('b and i are written as strong and em, h1 as h2, h5 and h6 as h4', () => {
+  assert.equal(clean('<h1>a</h1><h5>b</h5><h6>c</h6><p><b>d</b> <i class="x">e</i></p>'), '<h2>a</h2><h4>b</h4><h4>c</h4><p><strong>d</strong> <em>e</em></p>')
+})
+
+test('pre, code, blockquote, sup, sub, del and hr are kept, without attributes', () => {
+  const kept = '<blockquote><p>a</p>b</blockquote><p><code>c</code> m<sup>2</sup> H<sub>2</sub>O <del>d</del></p><hr><pre><code>e</code></pre>'
+  assert.equal(clean(kept), kept)
+  assert.equal(clean('<blockquote cite="x" class="y">a</blockquote><hr class="z"/><pre data-x="1">b</pre><code onclick="x">c</code>'), '<blockquote>a</blockquote><hr><pre>b</pre><code>c</code>')
+  assert.equal(clean('<p>a<hr>b</p><p>c<pre>d</pre>e</p>'), '<p>a</p><hr>b<p>c</p><pre>d</pre>e')
+  assert.equal(clean('<ul><hr></ul>'), '<ul><li><hr></li></ul>')
+})
+
+test('white space and line breaks inside pre are kept exactly', () => {
+  const block = '<pre>  a\n\n\tb  \n</pre>'
+  assert.equal(clean(block), block)
+  assert.equal(clean('<pre>\nfirst line break is not content</pre>'), '<pre>first line break is not content</pre>', 'as a browser reads it')
+  assert.equal(clean('<pre>\n\nx</pre>'), '<pre>\n\nx</pre>')
+  assert.equal(clean('<pre>&#10;x</pre>'), '<pre>x</pre>')
+  assert.equal(clean('<pre><strong></strong>\nx</pre>'), '<pre>\n\nx</pre>')
+  assert.equal(clean('<pre>a\r\nb\rc&#13;d</pre>'), '<pre>a\nb\nc\nd</pre>', 'carriage returns are line feeds, as in a browser')
+})
+
+test('colspan and rowspan of 1 to 100 are kept on th and td; outside that the attribute goes, not the cell', () => {
+  const kept = '<table><tbody><tr><th colspan="2">a</th><td colspan="100" rowspan="1">b</td></tr></tbody></table>'
+  assert.equal(clean(kept), kept)
+  for (const bad of ['0', '101', '-1', '2.5', 'x', '', '1000000']) {
+    assert.equal(clean(`<table><td colspan="${bad}" rowspan="${bad}" width="1">a</td></table>`), '<table><tbody><tr><td>a</td></tr></tbody></table>', bad)
+  }
+  assert.equal(clean('<table><td rowspan=" 007">a</table>'), '<table><tbody><tr><td>a</td></tr></tbody></table>')
+  assert.equal(clean('<table><td rowspan="007">a</table>'), '<table><tbody><tr><td rowspan="7">a</td></tr></tbody></table>')
+  assert.equal(clean('<p colspan="2">a</p>'), '<p>a</p>')
+})
+
+test('a figure loses its tags; a figcaption is a paragraph; a table caption is a paragraph before the table', () => {
+  assert.equal(clean('<figure class="x"><img src="/a.png"><figcaption>Label</figcaption></figure>'), '\n<img src="/a.png"><p>Label</p>\n')
+  assert.equal(clean('<table><caption>Sizes</caption><tr><td>a</td></tr></table>'), '<p>Sizes</p><table><tbody><tr><td>a</td></tr></tbody></table>')
+  assert.equal(clean('<table>\n<caption><b>S</b></caption>\n<td>a</table>'), '\n<p><strong>S</strong></p><table>\n<tbody><tr><td>a</td></tr></tbody></table>')
+  assert.equal(clean('<table><caption>unclosed<tr><td>a</table>b'), '<p>unclosed</p><table><tbody><tr><td>a</td></tr></tbody></table>b')
+  assert.equal(clean('<table><caption>only</table>b'), '<p>only</p><table></table>b')
+  assert.equal(clean('<table><tr><td>a</td></tr><caption>late</caption></table>'), '<table><tbody><tr><td>a</td></tr>\n<tr><td>late\n</td></tr></tbody></table>')
+  assert.equal(clean('<caption>no table</caption>'), '\nno table\n')
+})
+
+test('an inline element around a block is carried into it, and none is written without content', () => {
+  assert.equal(clean('<strong><p>a</p></strong>'), '<p><strong>a</strong></p>')
+  assert.equal(clean('<a href="/x"><h3>Title</h3></a>after'), '<h3><a href="/x">Title</a></h3>after')
+  assert.equal(clean('<b><ul><li>a</li><li>b</li></ul>c</b>'), '<ul><li><strong>a</strong></li><li><strong>b</strong></li></ul><strong>c</strong>')
+  assert.equal(clean('<strong><em><p>a</p></em>b</strong>'), '<p><strong><em>a</em></strong></p><strong>b</strong>')
+  assert.equal(clean('<a href="/x"><img src="/a.png"></a>'), '<a href="/x"><img src="/a.png"></a>', 'a picture is content')
+  for (const name of ['a href="/x"', 'strong', 'em', 'code', 'sup', 'sub', 'del', 'i class="icon"']) {
+    const tag = name.split(' ')[0]
+    assert.equal(clean(`x<${name}></${tag}>y<${name}> </${tag}>z<${name}><br></${tag}>`), 'xy z<br>', name)
+  }
+  assert.equal(clean('<strong>a<strong>b</strong>c</strong>d'), '<strong>abc</strong>d')
+  assert.equal(clean('<table><tr><td><strong>a</td><td>b</td></tr></table>'), '<table><tbody><tr><td><strong>a</strong></td><td>b</td></tr></tbody></table>', 'nothing is carried out of a cell')
+  // What is carried is bounded: a long link over very many paragraphs does not multiply.
+  const long = `<a href="/${'x'.repeat(2000)}">${'<p>y</p>'.repeat(20000)}`
+  assert.ok(clean(long).length < long.length * 3)
+})
+
+test('a self-closed raw text element inside a drawing does not swallow the rest', () => {
+  for (const name of ['title', 'style', 'script', 'textarea']) {
+    assert.equal(clean(`a<svg><${name}/></svg>b<p>rest</p>`), 'ab<p>rest</p>', name)
+    assert.equal(clean(`a<math><${name} /></math>b`), 'ab', name)
+    assert.equal(clean(`a<${name}/>gone</${name}>b`), 'ab', `${name} outside a drawing is not closed by its slash`)
+  }
+})
+
+test('every HTML 4 entity is read; in text the old ones also without a semicolon', () => {
+  assert.equal(clean('&Phi;&sigma;&lambda;&hearts;&Sigma;&sigmaf;&frasl;&sum;&rArr;&zwj;&lang;'), 'Φσλ♥Σς⁄∑⇒\u200d⟨')
+  assert.equal(clean('AT&amp T &nbsp x &copy2027 &AMP; &lt b'), 'AT&amp; T \u00a0 x ©2027 &amp; &lt; b')
+  assert.equal(clean('&hearts x &euro'), '&amp;hearts x &amp;euro', 'the newer ones need their semicolon')
+  assert.equal(clean('<a href="/?a=1&copy=2&sect=3">x</a><img src="/a.png" alt="&nbsp x">'), '<a href="/?a=1&amp;copy=2&amp;sect=3">x</a><img src="/a.png" alt="&amp;nbsp x">', 'not in attributes')
 })
 
 test('sanitising twice changes nothing', () => {
@@ -160,7 +279,7 @@ test('deep nesting is cut off and stays balanced', () => {
 
 test('very long input takes no quadratic time', () => {
   const size = 200_000
-  for (const unit of ['<', '>', '&', '[', ']', '[a]', '[[', '<a', '<a ', '<a x=', '<a x="', '</', '</a', '<!', '<!--', '<![CDATA[', '<?', '<p>', '</p>', '<strong>', '<ul><li>', '</em>', '<svg>', '</svg>', '<script>', '&#', '&amp', '[gallery]', '<table><td>', '<div>', 'a<br>']) {
+  for (const unit of ['<', '>', '&', '[', ']', '[a]', '[[', '[gallery ', '[gallery <p>', '[gallery title="', '[tabs]', '[/tabs]', '<strong><p>x</p>', '<em><ul><li>x', '<pre>\n', '<table><caption>x', '<table><caption>', '<b></b>', '<a', '<a ', '<a x=', '<a x="', '</', '</a', '<!', '<!--', '<![CDATA[', '<?', '<p>', '</p>', '<strong>', '<ul><li>', '</em>', '<svg>', '</svg>', '<script>', '&#', '&amp', '[gallery]', '<table><td>', '<div>', 'a<br>']) {
     const input = unit.repeat(Math.ceil(size / unit.length))
     const started = performance.now()
     const out = clean(input)
@@ -177,11 +296,13 @@ test('very long input takes no quadratic time', () => {
 /**
  * AN INDEPENDENT READER OF THE OUTPUT. It shares no code with the sanitiser: the output must be exactly this small grammar, balanced, with each element only where HTML allows it.
  */
-const FLOW = ['', 'p', 'h2', 'h3', 'h4', 'ul', 'ol', 'table', 'strong', 'em', 'a', 'br', 'img']
-const PHRASING = ['', 'strong', 'em', 'a', 'br', 'img']
+const INLINE = ['strong', 'em', 'a', 'code', 'sup', 'sub', 'del']
+const PHRASING = ['', ...INLINE, 'br', 'img']
+const FLOW = [...PHRASING, 'p', 'h2', 'h3', 'h4', 'ul', 'ol', 'table', 'blockquote', 'pre', 'hr']
+const VOID = ['br', 'img', 'hr']
 const CHILDREN: Record<string, string[]> = {
-  root: FLOW, li: FLOW, td: FLOW, th: FLOW,
-  p: PHRASING, h2: PHRASING, h3: PHRASING, h4: PHRASING, strong: PHRASING, em: PHRASING, a: PHRASING,
+  root: FLOW, li: FLOW, td: FLOW, th: FLOW, blockquote: FLOW,
+  p: PHRASING, h2: PHRASING, h3: PHRASING, h4: PHRASING, pre: PHRASING, ...Object.fromEntries(INLINE.map((name) => [name, PHRASING])),
   ul: ['li'], ol: ['li'], table: ['thead', 'tbody'], thead: ['tr'], tbody: ['tr'], tr: ['th', 'td'],
 }
 const TAG = /^<(\/?)([a-z0-9]+)((?: [a-z]+="[^"<>]*")*)>/
@@ -189,6 +310,8 @@ const TEXT_ENTITY = /^&(?:amp|lt|gt|quot|#39);/
 
 function assertOnlyAllowed(html: string): void {
   const stack: string[] = ['root']
+  /** For each open element: has it had text or a picture. */
+  const filled: boolean[] = [false]
   let i = 0
   while (i < html.length) {
     const char = html[i]
@@ -200,10 +323,13 @@ function assertOnlyAllowed(html: string): void {
       if (closing) {
         assert.equal(attributes, '')
         assert.equal(stack.pop(), name, `unbalanced </${name}>`)
+        const had = filled.pop()!
+        if (INLINE.includes(name)) assert.ok(had, `an empty <${name}>: ${html.slice(Math.max(0, i - 60), i + 10)}`)
+        if (had) filled[filled.length - 1] = true
       } else {
         assert.ok(CHILDREN[top].includes(name), `<${name}> inside ${top}: ${html.slice(Math.max(0, i - 80), i + 40)}`)
-        assert.ok(name === 'br' || name === 'img' || name in CHILDREN, `<${name}> is not allowed`)
-        if (name === 'a') assert.ok(!stack.includes('a'), 'a inside a')
+        assert.ok(VOID.includes(name) || name in CHILDREN, `<${name}> is not allowed`)
+        if (INLINE.includes(name)) assert.ok(!stack.includes(name), `${name} inside ${name}`)
         const pairs = [...attributes.matchAll(/ ([a-z]+)="([^"]*)"/g)].map((m) => [m[1], m[2]] as const)
         assert.equal(new Set(pairs.map(([key]) => key)).size, pairs.length, 'no attribute twice')
         for (const [key, value] of pairs) {
@@ -211,16 +337,25 @@ function assertOnlyAllowed(html: string): void {
           else if (name === 'a' && key === 'rel') assert.equal(value, 'noopener')
           else if (name === 'img' && key === 'src') assert.match(value, /^(?:https:\/\/[^/\\?#\s]|\/(?![/\\]))[^\s\\]*$/, `src ${value}`)
           else if (name === 'img' && key === 'alt') { /* any escaped text */ } else if (name === 'img' && (key === 'width' || key === 'height')) assert.match(value, /^[0-9]{1,5}$/)
+          else if ((name === 'td' || name === 'th') && (key === 'colspan' || key === 'rowspan')) assert.match(value, /^(?:[1-9][0-9]?|100)$/)
           else assert.fail(`attribute ${key} on <${name}>`)
         }
-        if (name !== 'br' && name !== 'img') stack.push(name)
+        if (name === 'img') filled[filled.length - 1] = true
+        if (!VOID.includes(name)) {
+          stack.push(name)
+          filled.push(false)
+        }
       }
       i += whole.length
       continue
     }
     assert.ok(char !== '>' && char !== '"' && char !== "'", `unescaped ${char} at ${i}`)
     assert.ok(char !== '&' || TEXT_ENTITY.test(html.slice(i, i + 8)), `unescaped & at ${i}`)
-    if (!/[\t\n\f\r ]/.test(char)) assert.ok(CHILDREN[top].includes(''), `text inside ${top}: ${html.slice(Math.max(0, i - 80), i + 40)}`)
+    assert.notEqual(char, '\r')
+    if (!/[\t\n\f ]/.test(char)) {
+      assert.ok(CHILDREN[top].includes(''), `text inside ${top}: ${html.slice(Math.max(0, i - 80), i + 40)}`)
+      filled[filled.length - 1] = true
+    }
     i++
   }
   assert.deepEqual(stack, ['root'], 'everything is closed')
@@ -228,8 +363,10 @@ function assertOnlyAllowed(html: string): void {
 
 const FRAGMENTS = [
   '<', '>', '/', '=', '"', "'", '&', ';', '#', 'x', ' ', '\n', '\t', '\u0000', '!', '-', '[', ']', '_', 'a', 'é', '😀', '\ud800',
-  '<p', '<p>', '</p>', '<ul>', '</ul>', '<ol>', '<li>', '</li>', '<table>', '</table>', '<thead>', '<tbody>', '<tr>', '</tr>', '<td>', '</td>', '<th>', '<h2>', '</h2>',
+  '<p', '<p>', '</p>', '<ul>', '</ul>', '<ol>', '<li>', '</li>', '<table>', '</table>', '<thead>', '<tbody>', '<tr>', '</tr>', '<td>', '</td>', '<th>', '<h2>', '</h2>', '<h3>', '<h4>',
   '<strong>', '</strong>', '<em>', '</em>', '<a', ' href=', 'javascript:', 'https://', '//', 'mailto:', '/x', '</a>', '<img', ' src=', ' alt=', ' width=', '7', '<br>',
+  '<b>', '</b>', '<i>', '</i>', '<h1>', '<h5>', '</h5>', '<h6>', '<pre>', '<pre>\n', '</pre>', '\r', '<code>', '</code>', '<blockquote>', '</blockquote>', '<sup>', '</sup>', '<sub>', '</sub>', '<del>', '</del>', '<hr>',
+  ' colspan=', ' rowspan=', '2', '101', '<caption>', '</caption>', '<figure>', '<figcaption>', '</figcaption>', '<th', '[video]', '[video ', '[/video]', '[gallery]', '[stepper_z]', '"<', '>"',
   '<div>', '</div>', '<span>', '<script>', '</script>', '<style>', '<svg>', '</svg>', '<math>', '<textarea>', '<template>', '</template>', '<iframe', '<plaintext>',
   '<constructor', '<!--', '-->', '<![CDATA[', ']]>', '&lt;', '&amp;', '&#106;', '&#x3c;', '&quot', 'onclick=', 'style=', 'srcset=', 'target=', '[gallery', '[/caption]', '[gswpts_table', 'id=',
 ]
@@ -246,9 +383,9 @@ test('a few thousand generated inputs: idempotent, and nothing outside the allow
     let input = ''
     for (let part = random(60); part >= 0; part--) input += FRAGMENTS[random(FRAGMENTS.length)]
     // Every other run starts inside markup that FRAGMENTS alone would seldom complete.
-    if (run % 2 === 0) input = `${['<a href=https://', '<a href="/', '<img src=https://', '<table><td>', '<ul>', '<p alt=x'][random(6)]}${input}`
+    if (run % 2 === 0) input = `${['<a href=https://', '<a href="/', '<img src=https://', '<table><td>', '<ul>', '<p alt=x', '<pre>', '<blockquote><sup>', '<table><tr><th colspan=2>', '<del><code><sub>', '<hr>', '<table><th rowspan=7>'][random(12)]}${input}`
     const once = clean(input)
-    for (const [, name] of once.matchAll(/<([a-z0-9]+)/g)) reached.set(name, (reached.get(name) ?? 0) + 1)
+    for (const [, name] of once.matchAll(/(?:<| (?=(?:col|row)span="))([a-z0-9]+)/g)) reached.set(name, (reached.get(name) ?? 0) + 1)
     try {
       assertOnlyAllowed(once)
       assert.equal(clean(once), once, 'not idempotent')
@@ -256,5 +393,47 @@ test('a few thousand generated inputs: idempotent, and nothing outside the allow
       throw new Error(`run ${run}, input ${JSON.stringify(input)}, output ${JSON.stringify(once)}: ${(error as Error).message}`)
     }
   }
-  for (const name of ['p', 'h2', 'ul', 'ol', 'li', 'strong', 'em', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'br', 'img']) assert.ok((reached.get(name) ?? 0) >= 50, `<${name}> was written ${reached.get(name) ?? 0} times`)
+  for (const name of ['p', 'h2', 'h3', 'h4', 'ul', 'ol', 'li', 'strong', 'em', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'br', 'img', 'pre', 'code', 'blockquote', 'sup', 'sub', 'del', 'hr', 'colspan', 'rowspan']) assert.ok((reached.get(name) ?? 0) >= 50, `<${name}> was written ${reached.get(name) ?? 0} times`)
+})
+
+/** The text a reader sees, without white space. */
+const seen = (html: string): string => html.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/\s/g, '')
+
+test('generated documents: all visible text survives, in order, except inside dropped elements and removed shortcodes', () => {
+  const tags = ['p', 'h1', 'h2', 'h3', 'h5', 'h6', 'ul', 'ol', 'li', 'strong', 'b', 'em', 'i', 'a href="/x"', 'a', 'table', 'thead', 'tbody', 'tr', 'td colspan="2"', 'th', 'pre', 'code', 'blockquote', 'sup', 'sub', 'del', 'div', 'span', 'u', 'section', 'figure', 'figcaption', 'font', 'form', 'button']
+  let seed = 0x7ea1
+  const random = (below: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return (seed >>> 8) % below
+  }
+  let words = 0
+  for (let run = 0; run < 3000; run++) {
+    let input = ''
+    let expected = ''
+    for (let part = random(50); part >= 0; part--) {
+      const tag = tags[random(tags.length)]
+      const word = `w${words++}.`
+      const kind = random(14)
+      if (kind < 3) input += `<${tag}>`
+      else if (kind < 5) input += `</${tag.split(' ')[0]}>`
+      else if (kind < 9) {
+        input += word
+        expected += word
+      } else if (kind === 9) input += ['\n', ' ', '<br>', '<hr>', '<img src="/a.png">', '<input value="x">'][random(6)]
+      else if (kind === 10) input += [`<script>${word}</script>`, `<style>${word}</style>`, `<svg><g>${word}</g></svg>`, `<select><option>${word}</option></select>`, `<!--[if ${word}]-->`][random(5)]
+      else if (kind === 11) input += `[gallery ids="${word}"]`
+      else if (kind === 12) {
+        input += `[stepper_${word}]`
+        expected += `[stepper_${word}]`
+      } else {
+        input += `[video]${word}[/video]`
+        expected += word
+      }
+    }
+    // A caption before the first row is moved in front of its table, so it is not generated here: it has its own test.
+    const out = clean(input)
+    assert.equal(seen(out), expected, `run ${run}: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`)
+    assert.equal(clean(out), out, `run ${run}: ${JSON.stringify(input)}`)
+    assertOnlyAllowed(out)
+  }
 })

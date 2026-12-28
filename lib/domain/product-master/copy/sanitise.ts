@@ -5,60 +5,92 @@
  * attribute values is escaped by the writer, only the tags below are ever written, each with only its own attributes, and the writer keeps the tags balanced and validly nested. A wrong
  * reading of odd input can therefore lose text, but cannot let markup through. Pure, linear in the length of the input, and its output put in again comes out unchanged.
  *
- *   tags         p, h2, h3, h4, ul, ol, li, strong, em, a[href], table, thead, tbody, tr, th, td, br, img[src, alt, width, height]
+ *   tags         p, h2, h3, h4, ul, ol, li, strong, em, a[href], table, thead, tbody, tr, th[colspan, rowspan], td[colspan, rowspan], br, img[src, alt, width, height], pre, code,
+ *                blockquote, sup, sub, del, hr. b is written as strong, i as em, h1 as h2, h5 and h6 as h4, figcaption as p; a table caption as a paragraph before its table.
  *   href         https, http, mailto, tel and site-relative paths. `//host` is another host and is written as https://host. An http(s) link gets rel="noopener".
  *   src          https and site-relative paths
  *   dropped      with their content: script, style, iframe, svg, math and the others in RAW_TEXT and DROPPED_CONTAINERS. Any other tag loses only itself (a block element leaves a line break).
- *   shortcodes   `[name ...]` of the storefront is removed (its enclosed content stays) unless the name is in SHORTCODE_ALLOWLIST. `findShortcodes` names what is removed. A bracket text is read
- *                as a shortcode only where it is a closing one, its name holds `_` or `-`, it has an `attribute=`, or it is one of the storefront's own names: "[1]" and "[mm]" are text.
+ *   inline       an inline element open around a block is opened again inside it, and none is written without text or a picture.
+ *   shortcodes   recognised BY NAME, never by form: the names WordPress and WooCommerce register (SHORTCODE_NAMES) and those the caller adds, in any case, except SHORTCODE_ALLOWLIST. Their opening,
+ *                closing and self-closing forms are removed (enclosed content stays), judged on the text a reader sees, so tags inside the brackets do not hide them; also in alt, and an
+ *                address that holds one is refused. EVERY OTHER BRACKET STAYS as written: product texts hold printer configuration such as "[stepper_z]" and "[tmc2209 stepper_x]".
  */
 
 /** `gswpts_table` (a table from a sheet) stays as text until the BOM tables replace it. */
 export const SHORTCODE_ALLOWLIST: readonly string[] = ['gswpts_table']
-const CORE_SHORTCODES: ReadonlySet<string> = new Set(['audio', 'caption', 'embed', 'gallery', 'playlist', 'video'])
+/** The shortcodes WordPress and WooCommerce register themselves. */
+const SHORTCODE_NAMES: readonly string[] = [
+  'audio', 'caption', 'wp_caption', 'embed', 'gallery', 'playlist', 'video',
+  'add_to_cart', 'add_to_cart_url', 'best_selling_products', 'featured_products', 'product', 'product_attribute', 'product_categories', 'product_category', 'product_page', 'products',
+  'recent_products', 'related_products', 'sale_products', 'top_rated_products', 'shop_messages', 'woocommerce_cart', 'woocommerce_checkout', 'woocommerce_messages', 'woocommerce_my_account',
+  'woocommerce_order_tracking',
+]
 
 /** Their content is not markup, so nothing in it is read: the element ends at its own end tag only. */
 const RAW_TEXT: ReadonlySet<string> = new Set(['iframe', 'noembed', 'noframes', 'noscript', 'plaintext', 'script', 'style', 'textarea', 'title', 'xmp'])
 const DROPPED_CONTAINERS: ReadonlySet<string> = new Set(['applet', 'audio', 'canvas', 'math', 'object', 'select', 'svg', 'template', 'video'])
 /** Dropped tags that separate text: without a break "<div>a</div><div>b</div>" would read "ab". */
-const BLOCKS: ReadonlySet<string> = new Set(['address', 'article', 'aside', 'blockquote', 'caption', 'center', 'dd', 'details', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h5', 'h6', 'header', 'hr', 'main', 'nav', 'pre', 'section', 'summary'])
+const BLOCKS: ReadonlySet<string> = new Set(['address', 'article', 'aside', 'center', 'dd', 'details', 'div', 'dl', 'dt', 'fieldset', 'figure', 'footer', 'form', 'header', 'main', 'nav', 'section', 'summary'])
+/** Tags written as another. */
+const ALIASES: ReadonlyMap<string, string> = new Map([['b', 'strong'], ['i', 'em'], ['h1', 'h2'], ['h5', 'h4'], ['h6', 'h4'], ['figcaption', 'p']])
 
 type Context = 'flow' | 'phrasing' | 'list' | 'table' | 'section' | 'row'
 /** What each element may hold. */
 const CONTEXT: Readonly<Record<string, Context>> = {
-  li: 'flow', td: 'flow', th: 'flow',
-  p: 'phrasing', h2: 'phrasing', h3: 'phrasing', h4: 'phrasing', strong: 'phrasing', em: 'phrasing', a: 'phrasing',
+  li: 'flow', td: 'flow', th: 'flow', blockquote: 'flow',
+  p: 'phrasing', h2: 'phrasing', h3: 'phrasing', h4: 'phrasing', pre: 'phrasing', strong: 'phrasing', em: 'phrasing', a: 'phrasing', code: 'phrasing', sup: 'phrasing', sub: 'phrasing', del: 'phrasing',
   ul: 'list', ol: 'list', table: 'table', thead: 'section', tbody: 'section', tr: 'row',
 }
 /** The elements a text or an inline element needs around it, by where it turns up. */
 const WRAPPERS: Readonly<Record<Context, readonly string[]>> = { flow: [], phrasing: [], list: ['li'], table: ['tbody', 'tr', 'td'], section: ['tr', 'td'], row: ['td'] }
-const INLINE: ReadonlySet<string> = new Set(['a', 'br', 'em', 'img', 'strong'])
-const ALLOWED: ReadonlySet<string> = new Set([...Object.keys(CONTEXT), 'br', 'img'])
-const VOID: ReadonlySet<string> = new Set(['br', 'img'])
+/** The inline elements that hold content. Each is written only around text or a picture. */
+const INLINE: ReadonlySet<string> = new Set(['a', 'code', 'del', 'em', 'strong', 'sub', 'sup'])
+const VOID: ReadonlySet<string> = new Set(['br', 'hr', 'img'])
+const ALLOWED: ReadonlySet<string> = new Set([...Object.keys(CONTEXT), ...VOID])
 /** A Map, as ENTITIES is: a tag or a reference may be called `constructor`. */
-const ATTRIBUTES: ReadonlyMap<string, readonly string[]> = new Map([['a', ['href']], ['img', ['src', 'alt', 'width', 'height']]])
+const ATTRIBUTES: ReadonlyMap<string, readonly string[]> = new Map([['a', ['href']], ['img', ['src', 'alt', 'width', 'height']], ['td', ['colspan', 'rowspan']], ['th', ['colspan', 'rowspan']]])
 /** The depth at which opening stops (the content is kept). It bounds every search of the stack. */
 const MAX_DEPTH = 50
 /** How many wrappers an element may still need inside it; kept free so that text always has a valid place. */
 const ROOM: Readonly<Record<string, number>> = { table: 3, thead: 2, tbody: 2, tr: 1, ul: 1, ol: 1 }
 
+/** The character references of HTML 4, plus apos. The names from 160 to 255 are in the order of their characters. */
 const LATIN1 = 'nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml'
+const run = (first: number, names: string): [string, string][] => names.split(' ').map((name, index): [string, string] => [name, String.fromCodePoint(first + index)])
+const named = (pairs: string): [string, string][] => pairs.split(' ').map((pair): [string, string] => [pair.slice(0, -5), String.fromCodePoint(parseInt(pair.slice(-4), 16))])
 const ENTITIES: ReadonlyMap<string, string> = new Map([
-  ['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"],
-  // wms-connector-boundary-ok: 2026-12-28: the HTML entity table, spells no connector id
-  ...LATIN1.split(' ').map((name, index): [string, string] => [name, String.fromCodePoint(160 + index)]),
-  ['OElig', 'Œ'], ['oelig', 'œ'], ['Scaron', 'Š'], ['scaron', 'š'], ['Yuml', 'Ÿ'], ['ensp', '\u2002'], ['emsp', '\u2003'], ['thinsp', '\u2009'],
-  ['ndash', '–'], ['mdash', '—'], ['lsquo', '‘'], ['rsquo', '’'], ['sbquo', '‚'], ['ldquo', '“'], ['rdquo', '”'], ['bdquo', '„'], ['dagger', '†'], ['Dagger', '‡'],
-  ['bull', '•'], ['hellip', '…'], ['permil', '‰'], ['prime', '′'], ['Prime', '″'], ['lsaquo', '‹'], ['rsaquo', '›'], ['euro', '€'], ['trade', '™'],
-  ['larr', '←'], ['uarr', '↑'], ['rarr', '→'], ['darr', '↓'], ['harr', '↔'], ['minus', '−'], ['le', '≤'], ['ge', '≥'], ['ne', '≠'], ['asymp', '≈'], ['infin', '∞'],
-  ['Delta', 'Δ'], ['Omega', 'Ω'], ['alpha', 'α'], ['beta', 'β'], ['gamma', 'γ'], ['delta', 'δ'], ['mu', 'μ'], ['pi', 'π'], ['omega', 'ω'],
+  ['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"], ['AMP', '&'], ['LT', '<'], ['GT', '>'], ['QUOT', '"'], ['COPY', '©'], ['REG', '®'],
+  ...run(160, LATIN1),
+  ...run(913, 'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho'),
+  ...run(931, 'Sigma Tau Upsilon Phi Chi Psi Omega'),
+  ...run(945, 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigmaf sigma tau upsilon phi chi psi omega'),
+  ...named('OElig:0152 oelig:0153 Scaron:0160 scaron:0161 Yuml:0178 fnof:0192 circ:02C6 tilde:02DC thetasym:03D1 upsih:03D2 piv:03D6 ensp:2002 emsp:2003 thinsp:2009 zwnj:200C zwj:200D lrm:200E rlm:200F'),
+  ...named('ndash:2013 mdash:2014 lsquo:2018 rsquo:2019 sbquo:201A ldquo:201C rdquo:201D bdquo:201E dagger:2020 Dagger:2021 bull:2022 hellip:2026 permil:2030 prime:2032 Prime:2033 lsaquo:2039 rsaquo:203A'),
+  ...named('oline:203E frasl:2044 euro:20AC image:2111 weierp:2118 real:211C trade:2122 alefsym:2135 larr:2190 uarr:2191 rarr:2192 darr:2193 harr:2194 crarr:21B5 lArr:21D0 uArr:21D1 rArr:21D2 dArr:21D3 hArr:21D4'),
+  ...named('forall:2200 part:2202 exist:2203 empty:2205 nabla:2207 isin:2208 notin:2209 ni:220B prod:220F sum:2211 minus:2212 lowast:2217 radic:221A prop:221D infin:221E ang:2220 and:2227 or:2228 cap:2229 cup:222A int:222B'),
+  ...named('there4:2234 sim:223C cong:2245 asymp:2248 ne:2260 equiv:2261 le:2264 ge:2265 sub:2282 sup:2283 nsub:2284 sube:2286 supe:2287 oplus:2295 otimes:2297 perp:22A5 sdot:22C5'),
+  ...named('lceil:2308 rceil:2309 lfloor:230A rfloor:230B lang:27E8 rang:27E9 loz:25CA spades:2660 clubs:2663 hearts:2665 diams:2666'),
 ])
+/** The names a browser also reads without a semicolon. */
+// wms-connector-boundary-ok: 2026-12-28: HTML entity names, not a connector id
+const OLD_NAMES: ReadonlySet<string> = new Set([...LATIN1.split(' '), 'amp', 'lt', 'gt', 'quot', 'AMP', 'LT', 'GT', 'QUOT', 'COPY', 'REG'])
 /** What a numeric reference between 128 and 159 means on the web (Windows-1252), as browsers read it. */
 const C1 = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ'
 
-function decodeEntities(value: string): string {
-  return value.replace(/&(#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[a-zA-Z][a-zA-Z0-9]{0,31};)/g, (whole, body: string) => {
-    if (body[0] !== '#') return ENTITIES.get(body.slice(0, -1)) ?? whole
+/** In text a browser reads the old names without a semicolon ("&nbsp x"); in an attribute they are left as written. */
+function decodeEntities(value: string, inText = false): string {
+  return value.replace(/&(#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[a-zA-Z][a-zA-Z0-9]{0,31};?)/g, (whole, body: string) => {
+    if (body[0] !== '#') {
+      const full = body.endsWith(';') ? ENTITIES.get(body.slice(0, -1)) : undefined
+      if (full !== undefined) return full
+      if (inText) {
+        for (let length = Math.min(6, body.length); length >= 2; length--) {
+          const name = body.slice(0, length)
+          if (OLD_NAMES.has(name)) return ENTITIES.get(name)! + body.slice(length)
+        }
+      }
+      return whole
+    }
     const hex = body[1] === 'x' || body[1] === 'X'
     const code = parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10)
     if (code >= 128 && code <= 159) return C1[code - 128]
@@ -70,14 +102,102 @@ function decodeEntities(value: string): string {
 const CONTROLS = /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/g
 /** A half of a surrogate pair on its own: the database cannot store it. */
 const LONE_SURROGATE = /\p{Cs}/gu
+/** As a browser reads them. */
+const lineFeeds = (value: string): string => value.replace(/\r\n?/g, '\n')
+const HAS_CONTENT = /[^\t\n\f\r ]/
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : char === '>' ? '&gt;' : char === '"' ? '&quot;' : '&#39;'))
 }
 
+/** What has been found of shortcodes: the names taken out, and the brackets that look like a shortcode of a name nobody listed. */
+class Shortcodes {
+  readonly removed = new Set<string>()
+  readonly unknown = new Set<string>()
+  private readonly known: ReadonlySet<string>
+  /** Unknown opening brackets seen, by name in lower case: a closing one later makes the pair worth reporting. */
+  private readonly opened = new Map<string, string>()
+
+  constructor(furtherNames: readonly string[]) {
+    this.known = new Set([...SHORTCODE_NAMES, ...furtherNames].map((name) => name.toLowerCase()))
+  }
+
+  /** Whether this bracket, from `[` to `]` with no bracket inside, is to be removed. */
+  private judge(bracket: string): boolean {
+    const match = /^\[(\/?)([A-Za-z0-9_-]+)(\s[^[\]]*|\/)?\]$/.exec(bracket)
+    if (!match) return false
+    const [, closing, name, args = ''] = match
+    const key = name.toLowerCase()
+    if (SHORTCODE_ALLOWLIST.includes(key)) return false
+    if (this.known.has(key)) {
+      this.removed.add(name)
+      return true
+    }
+    if (closing) {
+      const opening = this.opened.get(key)
+      if (opening !== undefined) this.unknown.add(opening)
+    } else {
+      this.opened.set(key, name)
+      if (/\s[A-Za-z_-]+=(?:"[^"]*"|'[^']*')/.test(args)) this.unknown.add(name)
+    }
+    return false
+  }
+
+  /**
+   * The stretches of `text` to remove, in order. One pass: a removal can complete the brackets around it, and those are then judged by their own `]`. The brackets judged never hold another
+   * bracket, so each character is looked at once.
+   */
+  find(text: string): [number, number][] {
+    if (!text.includes(']')) return []
+    const removed: [number, number][] = []
+    const pieces = text.split(/([[\]])/)
+    /** The pieces that remain: where each starts in `text`, and itself. */
+    const kept: { at: number; piece: string }[] = []
+    /** The brackets that remain, in order: where each is in `kept` and whether it opens. */
+    const brackets: { index: number; open: boolean }[] = []
+    let at = 0
+    for (const piece of pieces) {
+      if (piece === '[') brackets.push({ index: kept.length, open: true })
+      kept.push({ at, piece })
+      at += piece.length
+      if (piece !== ']') continue
+      const last = brackets[brackets.length - 1]
+      // wms-connector-boundary-ok: 2026-12-28: the text of the description being sanitised
+      if (last?.open && this.judge(kept.slice(last.index).map((part) => part.piece).join(''))) {
+        const from = kept[last.index].at
+        while (removed.length > 0 && removed[removed.length - 1][0] >= from) removed.pop()
+        removed.push([from, at])
+        kept.length = last.index
+        brackets.pop()
+        continue
+      }
+      brackets.push({ index: kept.length - 1, open: false })
+    }
+    return removed
+  }
+
+  strip(text: string): string {
+    return cut(text, 0, this.find(text), { next: 0 })
+  }
+}
+
+/** `text`, which starts at `start` of the whole, without the stretches of `ranges`. `from` remembers the first range that may still matter, so that a walk over many texts stays linear. */
+function cut(text: string, start: number, ranges: readonly [number, number][], from: { next: number }): string {
+  const end = start + text.length
+  while (from.next < ranges.length && ranges[from.next][1] <= start) from.next++
+  let result = ''
+  let done = start
+  for (let index = from.next; index < ranges.length && ranges[index][0] < end; index++) {
+    const [first, last] = ranges[index]
+    if (first > done) result += text.slice(done - start, first - start)
+    done = Math.max(done, last)
+  }
+  return done === start ? text : result + text.slice(done - start)
+}
+
 /** The URL to write, or null. What is checked is exactly what is written. */
-function safeUrl(raw: string, kind: 'href' | 'src'): { url: string; otherHost: boolean } | null {
-  const url = decodeEntities(raw)
+function safeAddress(value: string, kind: 'href' | 'src'): { url: string; otherHost: boolean } | null {
+  const url = value
     .replace(CONTROLS, '')
     .replace(/[\t\n\r\f]/g, '')
     .replace(LONE_SURROGATE, '')
@@ -90,69 +210,74 @@ function safeUrl(raw: string, kind: 'href' | 'src'): { url: string; otherHost: b
   return kind === 'href' && /^(?:mailto|tel):./i.test(url) ? { url, otherHost: false } : null
 }
 
+/** An https or site-relative address as it may be written into a page, or null: the rule of a picture's address. The value is plain text, not markup. */
+export function safePublicAddress(value: string): string | null {
+  return safeAddress(value, 'src')?.url ?? null
+}
+
+/** The URL of an attribute. One that holds a shortcode is refused: the storefront would run it. */
+function attributeAddress(raw: string, kind: 'href' | 'src', shortcodes: Shortcodes): { url: string; otherHost: boolean } | null {
+  const value = decodeEntities(raw)
+  return shortcodes.strip(value) === value ? safeAddress(value, kind) : null
+}
+
+/** A span of a table cell, 1 to 100, or null. */
+function span(value: string | undefined): number | null {
+  const number = value !== undefined && /^[0-9]{1,3}$/.test(value) ? Number(value) : 0
+  return number >= 1 && number <= 100 ? number : null
+}
+
 /** The opening tag to write, or null where the element is nothing without what it lacks. */
-function openingTag(name: string, attributes: ReadonlyMap<string, string>): string | null {
+function openingTag(name: string, attributes: ReadonlyMap<string, string>, shortcodes: Shortcodes): string | null {
   if (name === 'a') {
-    const href = safeUrl(attributes.get('href') ?? '', 'href')
+    const href = attributeAddress(attributes.get('href') ?? '', 'href', shortcodes)
     return href ? `<a href="${escapeHtml(href.url)}"${href.otherHost ? ' rel="noopener"' : ''}>` : null
   }
   if (name === 'img') {
-    const src = safeUrl(attributes.get('src') ?? '', 'src')
+    const src = attributeAddress(attributes.get('src') ?? '', 'src', shortcodes)
     if (!src) return null
     let tag = `<img src="${escapeHtml(src.url)}"`
     const alt = attributes.get('alt')
-    if (alt !== undefined) tag += ` alt="${escapeHtml(decodeEntities(alt).replace(CONTROLS, '').replace(LONE_SURROGATE, ''))}"`
+    if (alt !== undefined) tag += ` alt="${escapeHtml(shortcodes.strip(lineFeeds(decodeEntities(alt)).replace(CONTROLS, '').replace(LONE_SURROGATE, '')))}"`
     for (const size of ['width', 'height']) {
       const value = attributes.get(size)
       if (value !== undefined && /^[0-9]{1,5}$/.test(value)) tag += ` ${size}="${value}"`
     }
     return `${tag}>`
   }
+  if (name === 'td' || name === 'th') {
+    let tag = `<${name}`
+    for (const key of ['colspan', 'rowspan']) {
+      const value = span(attributes.get(key))
+      if (value !== null) tag += ` ${key}="${value}"`
+    }
+    return `${tag}>`
+  }
   return `<${name}>`
 }
 
-/** Writes the text that has been gathered between two tags, without the shortcodes. One pass: a removal can complete the brackets around it, and those are then judged by their own `]`. */
-function stripShortcodes(text: string, found: Set<string>): string {
-  if (!text.includes(']')) return text
-  const parts: string[] = []
-  /** The brackets still in the output, in order: where each is and whether it opens. */
-  const brackets: { part: number; open: boolean }[] = []
-  for (const piece of text.split(/([[\]])/)) {
-    if (piece === '[') brackets.push({ part: parts.length, open: true })
-    parts.push(piece)
-    if (piece !== ']') continue
-    const last = brackets[brackets.length - 1]
-    if (last?.open) {
-      // wms-connector-boundary-ok: 2026-12-28: pieces of a description being sanitised, spells no connector id
-      const match = /^\[(\/?)([a-z][a-z0-9_-]*)((?:\s[^[\]]*)?)\/?\]$/.exec(parts.slice(last.part).join(''))
-      if (match) {
-        const [, closing, name, args] = match
-        const isShortcode = closing !== '' || /[_-]/.test(name) || /\s[a-zA-Z_-]+=/.test(args) || CORE_SHORTCODES.has(name)
-        if (isShortcode && !SHORTCODE_ALLOWLIST.includes(name)) {
-          found.add(name)
-          parts.length = last.part
-          brackets.pop()
-          continue
-        }
-      }
-    }
-    brackets.push({ part: parts.length - 1, open: false })
-  }
-  // wms-connector-boundary-ok: 2026-12-28: pieces of a description being sanitised, spells no connector id
-  return parts.join('')
-}
+/** What the writer has decided to write, before shortcodes and elements without content are taken out. */
+type Event =
+  | { kind: 'open'; name: string; tag: string; optional: boolean }
+  | { kind: 'close'; name: string }
+  | { kind: 'void'; name: string; tag: string }
+  | { kind: 'text'; value: string }
+
+/** An inline element the source has open. It is written where content arrives, also again inside a block that interrupted it. */
+type Inline = { name: string; tag: string; count: number; depth: number; written: boolean }
 
 class Writer {
-  private readonly out: string[] = []
+  private readonly events: Event[] = []
   private readonly stack: string[] = []
-  private text: string[] = []
-  readonly shortcodes = new Set<string>()
+  /** At most one of each name, in the order the source opened them. */
+  private active: Inline[] = []
+  /** The stack length under the paragraph of a table caption, while one is being written. */
+  private caption: number | null = null
+  /** The characters of tags that may still be written again: it keeps a long link over very many blocks from multiplying. */
+  private reopening: number
 
-  private flush(): void {
-    if (this.text.length === 0) return
-    // wms-connector-boundary-ok: 2026-12-28: pieces of a description being sanitised, spells no connector id
-    this.out.push(escapeHtml(stripShortcodes(this.text.join('').replace(LONE_SURROGATE, ''), this.shortcodes)))
-    this.text = []
+  constructor(private readonly shortcodes: Shortcodes, inputLength: number) {
+    this.reopening = inputLength + 10_000
   }
 
   private context(): Context {
@@ -160,41 +285,112 @@ class Writer {
     return top === undefined ? 'flow' : CONTEXT[top]
   }
 
-  private push(name: string, tag = `<${name}>`): void {
-    this.flush()
-    this.out.push(tag)
-    if (!VOID.has(name)) this.stack.push(name)
+  private push(name: string, tag = `<${name}>`, optional = INLINE.has(name)): void {
+    if (VOID.has(name)) {
+      this.events.push({ kind: 'void', name, tag })
+      return
+    }
+    this.events.push({ kind: 'open', name, tag, optional })
+    this.stack.push(name)
   }
 
   private popTo(length: number): void {
-    if (this.stack.length <= length) return
-    this.flush()
-    while (this.stack.length > length) this.out.push(`</${this.stack.pop()}>`)
+    while (this.stack.length > length) {
+      const name = this.stack.pop()!
+      this.events.push({ kind: 'close', name })
+      // What was opened inside a cell does not go on outside it.
+      if (name === 'td' || name === 'th') this.active = this.active.filter((inline) => inline.depth <= this.stack.length)
+    }
   }
 
   private closeInline(): void {
     while (this.context() === 'phrasing') this.popTo(this.stack.length - 1)
   }
 
-  addText(value: string): void {
-    const clean = value.replace(CONTROLS, '')
-    if (clean === '') return
-    if (/[^\t\n\f\r ]/.test(clean)) for (const wrapper of WRAPPERS[this.context()]) this.push(wrapper)
-    this.text.push(clean)
+  private writeInline(): void {
+    for (const inline of [...this.active]) {
+      if (this.stack.includes(inline.name) || this.stack.length + 1 > MAX_DEPTH) continue
+      if (inline.written) {
+        const cost = inline.tag.length + inline.name.length + 3
+        if (cost > this.reopening) continue
+        this.reopening -= cost
+      }
+      inline.written = true
+      this.push(inline.name, inline.tag)
+    }
   }
 
-  open(name: string, attributes: ReadonlyMap<string, string>): void {
+  addText(value: string): void {
+    const clean = lineFeeds(value).replace(CONTROLS, '')
+    if (clean === '') return
+    if (HAS_CONTENT.test(clean)) {
+      for (const wrapper of WRAPPERS[this.context()]) this.push(wrapper)
+      this.writeInline()
+    }
+    this.events.push({ kind: 'text', value: clean })
+  }
+
+  private endInline(name: string): void {
+    this.active = this.active.filter((inline) => inline.name !== name)
+    const index = this.stack.lastIndexOf(name)
+    if (index !== -1) this.popTo(index)
+  }
+
+  private openInline(name: string, tag: string | null): void {
+    // A link ends the link before it.
+    if (name === 'a') this.endInline('a')
+    if (tag === null) return
+    const open = this.active.find((inline) => inline.name === name)
+    if (open) open.count++
+    else this.active.push({ name, tag, count: 1, depth: this.stack.length, written: false })
+  }
+
+  /** A caption of a table that holds nothing yet is written as a paragraph before it; the table is opened again after. */
+  private openCaption(): void {
+    let index = this.events.length - 1
+    while (index >= 0) {
+      const event = this.events[index]
+      if (event.kind !== 'text' || HAS_CONTENT.test(event.value)) break
+      index--
+    }
+    const last = this.events[index]
+    if (this.stack[this.stack.length - 1] !== 'table' || last?.kind !== 'open' || last.name !== 'table') {
+      this.addText('\n')
+      return
+    }
+    // Only white space follows the table's tag.
+    this.events.splice(index, 1)
+    this.stack.pop()
+    this.caption = this.stack.length
+    this.push('p', '<p>', true)
+  }
+
+  private endCaption(): void {
+    if (this.caption === null) return
+    this.popTo(this.caption)
+    this.caption = null
+    this.push('table')
+  }
+
+  open(sourceName: string, attributes: ReadonlyMap<string, string>): void {
+    const name = ALIASES.get(sourceName) ?? sourceName
+    if (name === 'caption' || name === 'table' || name === 'thead' || name === 'tbody' || name === 'tr' || name === 'td' || name === 'th') this.endCaption()
+    if (name === 'caption') {
+      this.openCaption()
+      return
+    }
     if (!ALLOWED.has(name)) {
       if (BLOCKS.has(name)) this.addText('\n')
       return
     }
-    const tag = openingTag(name, attributes)
+    const tag = openingTag(name, attributes, this.shortcodes)
+    if (INLINE.has(name)) {
+      this.openInline(name, tag)
+      return
+    }
     if (tag === null) return
     let wrappers: readonly string[] | null = null
-    if (name === 'a') {
-      const open = this.stack.lastIndexOf('a')
-      if (open !== -1) this.popTo(open)
-    } else if (name === 'li') {
+    if (name === 'li') {
       let list = this.stack.length - 1
       while (list >= 0 && !['ul', 'ol', 'table', 'td', 'th'].includes(this.stack[list])) list--
       if (this.stack[list] === 'ul' || this.stack[list] === 'ol') {
@@ -225,23 +421,36 @@ class Writer {
         this.popTo((row > table ? row : section > table ? section : table) + 1)
         wrappers = row > table ? [] : section > table ? ['tr'] : ['tbody', 'tr']
       }
-    } else if (!INLINE.has(name)) {
+    } else if (name !== 'br' && name !== 'img') {
       this.closeInline()
     }
     wrappers ??= WRAPPERS[this.context()]
     if (this.stack.length + wrappers.length + 1 + (ROOM[name] ?? 0) > MAX_DEPTH) return
     for (const wrapper of wrappers) this.push(wrapper)
+    if (name === 'img') this.writeInline()
     this.push(name, tag)
   }
 
-  close(name: string): void {
+  close(sourceName: string): void {
+    const name = ALIASES.get(sourceName) ?? sourceName
+    if (INLINE.has(name)) {
+      const open = this.active.find((inline) => inline.name === name)
+      if (open && --open.count === 0) this.endInline(name)
+      return
+    }
+    if (name === 'caption') {
+      if (this.caption === null) this.addText('\n')
+      else this.endCaption()
+      return
+    }
+    const tablePart = name === 'thead' || name === 'tbody' || name === 'tr' || name === 'td' || name === 'th'
+    if (tablePart || name === 'table') this.endCaption()
     if (!ALLOWED.has(name) || VOID.has(name)) {
       if (BLOCKS.has(name)) this.addText('\n')
       return
     }
-    // An end tag closes nothing outside the table it is in (or, for an ordinary element, outside its cell).
-    const tablePart = ['thead', 'tbody', 'tr', 'td', 'th'].includes(name)
-    for (let index = this.stack.length - 1; index >= 0; index--) {
+    // An end tag closes nothing outside the table it is in (or, for an ordinary element, outside its cell or caption).
+    for (let index = this.stack.length - 1; index >= (this.caption ?? 0); index--) {
       if (this.stack[index] === name) {
         this.popTo(index)
         return
@@ -250,11 +459,59 @@ class Writer {
     }
   }
 
+  /**
+   * The document: shortcodes are found in the text a reader sees (the texts joined, the tags between them aside), then everything is written. An optional element (an inline one) is written
+   * only once it has text or a picture, so white space and breaks before that stand outside it, as they would if this output were read again.
+   */
   end(): string {
+    this.endCaption()
     this.popTo(0)
-    this.flush()
-    // wms-connector-boundary-ok: 2026-12-28: the sanitised description, spells no connector id
-    return this.out.join('')
+    for (const event of this.events) if (event.kind === 'text') event.value = event.value.replace(LONE_SURROGATE, '')
+    // wms-connector-boundary-ok: 2026-12-28: the text of the description being sanitised
+    const ranges = this.shortcodes.find(this.events.map((event) => (event.kind === 'text' ? event.value : '')).join(''))
+
+    const out: string[] = []
+    const open: { tag: string; optional: boolean; written: boolean }[] = []
+    let waiting = 0
+    let offset = 0
+    const from = { next: 0 }
+    /** Just after `<pre>`, where a browser drops one line feed. */
+    let afterPre = false
+    const write = (piece: string): void => {
+      out.push(piece)
+      afterPre = piece === '<pre>'
+    }
+    const writeOpen = (): void => {
+      for (let index = open.length - waiting; index < open.length; index++) {
+        open[index].written = true
+        write(open[index].tag)
+      }
+      waiting = 0
+    }
+    for (const event of this.events) {
+      if (event.kind === 'text') {
+        const value = cut(event.value, offset, ranges, from)
+        offset += event.value.length
+        if (value === '') continue
+        if (HAS_CONTENT.test(value)) writeOpen()
+        write(`${afterPre && value.startsWith('\n') ? '\n' : ''}${escapeHtml(value)}`)
+      } else if (event.kind === 'void') {
+        if (event.name === 'img') writeOpen()
+        write(event.tag)
+      } else if (event.kind === 'open') {
+        // Something that must be written takes what waits around it with it.
+        if (!event.optional) writeOpen()
+        open.push({ tag: event.tag, optional: event.optional, written: !event.optional })
+        if (event.optional) waiting++
+        else write(event.tag)
+      } else {
+        const element = open.pop()!
+        if (element.written) write(`</${event.name}>`)
+        else waiting--
+      }
+    }
+    // wms-connector-boundary-ok: 2026-12-28: the markup the sanitiser writes
+    return out.join('')
   }
 }
 
@@ -324,15 +581,18 @@ function skipDeclaration(input: string, at: number): number {
   return found === -1 ? input.length : found + closing.length
 }
 
-function write(html: string): Writer {
-  const input = html.replaceAll('\u0000', '')
-  const writer = new Writer()
+/** The line feed a browser drops just after `<pre>`. */
+const FIRST_LINE_FEED = /\n|&#(?:0*10|[xX]0*[aA]);/y
+
+function write(html: string, shortcodes: Shortcodes): string {
+  const input = lineFeeds(html.replaceAll('\u0000', ''))
+  const writer = new Writer(shortcodes, input.length)
   /** Open dropped containers by name: while there is one, nothing is written. */
   const dropped = new Map<string, number>()
   let inside = 0
   let i = 0
   const emit = (text: string): void => {
-    if (inside === 0 && text !== '') writer.addText(decodeEntities(text))
+    if (inside === 0 && text !== '') writer.addText(decodeEntities(text, true))
   }
   /** Where the text that has not been written yet starts: entities are decoded over a whole run of it. */
   let textFrom = 0
@@ -363,25 +623,33 @@ function write(html: string): Writer {
         inside--
       } else if (inside === 0) writer.close(name)
     } else if (RAW_TEXT.has(name)) {
+      // In a drawing `<title/>` is closed by its slash.
+      if (tag.selfClosing && ((dropped.get('svg') ?? 0) > 0 || (dropped.get('math') ?? 0) > 0)) continue
       i = textFrom = skipRawText(input, i, name)
     } else if (DROPPED_CONTAINERS.has(name)) {
       if (tag.selfClosing && (name === 'svg' || name === 'math')) continue
       dropped.set(name, count + 1)
       inside++
-    } else if (inside === 0) writer.open(name, tag.attributes)
+    } else if (inside === 0) {
+      writer.open(name, tag.attributes)
+      if (name === 'pre') i = textFrom = i + readAt(FIRST_LINE_FEED, input, i).length
+    }
   }
   emit(input.slice(textFrom))
-  return writer
+  return writer.end()
 }
 
-/** The description as it may be stored and shown. */
-export function sanitiseDescriptionHtml(html: string): string {
-  return write(html).end()
+/** The description as it may be stored and shown. `furtherShortcodes` are names to remove besides the registered ones: the import gets them from the shop. */
+export function sanitiseDescriptionHtml(html: string, furtherShortcodes: readonly string[] = []): string {
+  return write(html, new Shortcodes(furtherShortcodes))
 }
 
-/** The shortcodes `sanitiseDescriptionHtml` removes from this text, by name, each once. The import lists them. */
-export function findShortcodes(html: string): string[] {
-  const writer = write(html)
-  writer.end()
-  return [...writer.shortcodes].sort()
+/**
+ * What the import lists, each name once, as written: `removed` are the shortcodes `sanitiseDescriptionHtml` takes out; `unknown` are brackets of a name nobody listed that have `name="..."` or a
+ * matching closing bracket, which stay as text for a person to judge.
+ */
+export function findShortcodes(html: string, furtherShortcodes: readonly string[] = []): { removed: string[]; unknown: string[] } {
+  const shortcodes = new Shortcodes(furtherShortcodes)
+  write(html, shortcodes)
+  return { removed: [...shortcodes.removed].sort(), unknown: [...shortcodes.unknown].sort() }
 }
