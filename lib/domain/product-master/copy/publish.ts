@@ -4,7 +4,7 @@ import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { PRODUCT_MASTER_GROUPS } from '../groups'
 import { getProductMasterMap } from '../settings'
 import { sanitiseDescriptionHtml } from './sanitise'
-import { fieldsOf, lockProductRow } from './service'
+import { fieldsOf, lockProductRow, shareImageRefusal } from './service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct } from './types'
 
 /**
@@ -51,7 +51,11 @@ export async function publishProduct(args: { productId: string; userId: string; 
     for (const locale of SHOP_LOCALES) {
       const copy = copies.find((row) => row.locale === locale)
       const fields = copy?.state === 'APPROVED' ? fieldsOf(copy) : previous?.locales[locale]
-      if (fields) locales[locale] = published(fields)
+      if (!fields) continue
+      // Also for a language carried over from the previous publication: its picture may have gone since.
+      const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
+      if (noPicture) return noPicture
+      locales[locale] = published(fields)
     }
     const content: Omit<PublishedProduct, 'version'> = {
       productId,

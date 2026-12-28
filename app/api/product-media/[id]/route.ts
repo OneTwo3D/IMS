@@ -26,6 +26,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   const query = new URL(req.url).searchParams
   let key = media.storageKey
   let mime = media.mime
+  // A format belongs to a width: the original has its own.
+  if (query.has('format') && !query.has('width')) return notFound()
   if (query.has('width')) {
     const width = IMAGE_WIDTHS.find((entry) => String(entry) === query.get('width')) as ImageWidth | undefined
     const format = query.get('format') ?? 'webp'

@@ -3,7 +3,7 @@ import { lookup as dnsLookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 
 import { db } from '@/lib/db'
-import { connectorFetch, type ConnectorDnsLookup } from '@/lib/security/connector-fetch'
+import { connectorFetch, ConnectorResponseTooLargeError, type ConnectorDnsLookup } from '@/lib/security/connector-fetch'
 import { isUnsafeHost } from '@/lib/security/external-url-safety'
 import { getProductMasterMap } from '../settings'
 import { MAX_IMAGE_BYTES, storeMedia, usableStorageRoot, type StoreMediaResult } from './store'
@@ -16,12 +16,13 @@ import { MAX_IMAGE_BYTES, storeMedia, usableStorageRoot, type StoreMediaResult }
 
 export const FETCH_TIMEOUT_MS = 30_000
 const MAX_URL_LENGTH = 2000
+const MAX_REDIRECTS = 3
 const NAME = 'Product picture'
 
 export type IngestCode =
   | 'bad_url' | 'blocked_address' | 'redirect_refused' | 'fetch_failed' | 'timeout'
-  | 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'not_found' | 'not_configured' | 'not_master'
-export type IngestResult = { ok: true; mediaId: string; deduplicated: boolean } | { ok: false; code: IngestCode }
+  | 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed'
+export type IngestResult = { ok: true; mediaId: string; deduplicated: boolean; restored?: boolean } | { ok: false; code: IngestCode }
 
 /** Public unicast only: on top of the connector rules, the special IPv4 block and every IPv6 range outside global unicast, or that carries an IPv4 address inside. */
 export function isPublicAddress(address: string): boolean {
@@ -33,12 +34,17 @@ export function isPublicAddress(address: string): boolean {
   return leading >= 0x2000 && leading <= 0x3fff && leading !== 0x2002 && !(leading === 0x2001 && Number.parseInt(second || '0', 16) === 0)
 }
 
-const BLOCKED = `${NAME} address is not a public one (blocked).`
+/** A refusal made here: the code comes from this, never from the words of an error (which may hold the address). */
+class Refused extends Error {
+  constructor(readonly code: IngestCode) {
+    super(`${NAME} was not fetched (${code}).`)
+  }
+}
 
 function publicOnly(lookup: ConnectorDnsLookup): ConnectorDnsLookup {
   return async (hostname) => {
     const addresses = await lookup(hostname)
-    if (!addresses.every((entry) => isPublicAddress(entry.address))) throw new Error(BLOCKED)
+    if (!addresses.every((entry) => isPublicAddress(entry.address))) throw new Refused('blocked_address')
     return addresses
   }
 }
@@ -57,15 +63,6 @@ function parseAddress(url: string): URL | null {
   return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port ? parsed : null
 }
 
-function failureCode(error: unknown): IngestCode {
-  const message = error instanceof Error ? error.message : ''
-  if (/redirect/i.test(message)) return 'redirect_refused'
-  if (/blocked|cannot target/i.test(message)) return 'blocked_address'
-  if (/timed out/i.test(message)) return 'timeout'
-  if (/exceeds? .*bytes|exceeded \d+ bytes/i.test(message)) return 'too_large'
-  return 'fetch_failed'
-}
-
 export async function ingestMediaFromUrl(
   args: { productId: string; url: string; externalImageId: string | null; alt: string | null },
   options: { lookup?: ConnectorDnsLookup; timeoutMs?: number } = {},
@@ -82,25 +79,39 @@ export async function ingestMediaFromUrl(
   if (isUnsafeHost(host) || (isIP(host) && !isPublicAddress(host))) return { ok: false, code: 'blocked_address' }
 
   let bytes: Buffer
+  // One budget for connection, redirects and body, held here so that running out of it is known as such.
+  const budget = options.timeoutMs ?? FETCH_TIMEOUT_MS
+  const clock = new AbortController()
+  const timer = setTimeout(() => clock.abort(new Error(`${NAME} request took too long.`)), budget)
   try {
-    const response = await connectorFetch(url, { method: 'GET', headers: { accept: 'image/*' } }, {
+    const response = await connectorFetch(url, { method: 'GET', headers: { accept: 'image/*' }, signal: clock.signal }, {
       connectorName: NAME,
       lookup: publicOnly(options.lookup ?? systemLookup),
       privateIpAllowlist: [],
-      env: { ...process.env, CONNECTOR_FETCH_MAX_RESPONSE_BYTES: String(MAX_IMAGE_BYTES), CONNECTOR_FETCH_TIMEOUT_MS: String(options.timeoutMs ?? FETCH_TIMEOUT_MS) },
-      hopGate: ({ url: hop, redirectCount }) =>
-        redirectCount > 0 && (hop.protocol !== 'https:' || hop.host !== url.host) ? `${NAME} redirect to another host is refused.` : null,
+      env: { ...process.env, CONNECTOR_FETCH_MAX_RESPONSE_BYTES: String(MAX_IMAGE_BYTES), CONNECTOR_FETCH_TIMEOUT_MS: String(budget + 5_000) },
+      hopGate: ({ url: hop, redirectCount }) => {
+        if (redirectCount > MAX_REDIRECTS || (redirectCount > 0 && (hop.protocol !== 'https:' || hop.host !== url.host))) throw new Refused('redirect_refused')
+        return null
+      },
     })
     if (response.status !== 200) return { ok: false, code: 'fetch_failed' }
     bytes = Buffer.from(await response.arrayBuffer())
   } catch (error) {
-    return { ok: false, code: failureCode(error) }
+    if (error instanceof Refused) return { ok: false, code: error.code }
+    if (error instanceof ConnectorResponseTooLargeError) return { ok: false, code: 'too_large' }
+    return { ok: false, code: clock.signal.aborted ? 'timeout' : 'fetch_failed' }
+  } finally {
+    clearTimeout(timer)
   }
 
-  const alt = args.alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim().slice(0, 500) || null
+  // Cut between characters, not between the two halves of one.
+  const cleaned = args.alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim() ?? ''
+  const alt = Array.from(cleaned.slice(0, 2000)).slice(0, 500).join('') || null
   const result: StoreMediaResult = await storeMedia(
-    { productId: args.productId, kind: 'image', bytes, mime: '', originalName: '', userId: null },
+    { productId: args.productId, kind: 'image', bytes, userId: null },
     { sourceUrl: url.toString(), externalImageId: args.externalImageId, alt },
+    // Asked for while the shop was the master; it may not be any more.
+    { expectMaster: 'woo' },
   )
   return result
 }

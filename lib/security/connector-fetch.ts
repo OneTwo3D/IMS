@@ -77,6 +77,9 @@ function getConnectorFetchMaxResponseBytes(options: ConnectorFetchOptions): numb
   )
 }
 
+/** The answer was longer than the caller takes. */
+export class ConnectorResponseTooLargeError extends Error {}
+
 function abortReasonError(signal: AbortSignal | null | undefined, fallback: string): Error {
   if (signal?.reason instanceof Error) return signal.reason
   if (signal?.reason !== undefined) return new Error(String(signal.reason))
@@ -330,7 +333,7 @@ function collectResponse(message: IncomingMessage, maxBytes: number, connectorNa
 
     const contentLength = declaredContentLength(message)
     if (contentLength != null && contentLength > maxBytes) {
-      fail(new Error(`${connectorName} declared content-length ${contentLength} exceeds ${maxBytes} bytes.`), true)
+      fail(new ConnectorResponseTooLargeError(`${connectorName} declared content-length ${contentLength} exceeds ${maxBytes} bytes.`), true)
       return
     }
 
@@ -346,7 +349,7 @@ function collectResponse(message: IncomingMessage, maxBytes: number, connectorNa
       if (totalBytes > maxBytes) {
         // Destroy aborts the upstream stream; reject propagates the error. The
         // settled guard suppresses the duplicate error event from destroy().
-        fail(new Error(`${connectorName} response exceeded ${maxBytes} bytes.`), true)
+        fail(new ConnectorResponseTooLargeError(`${connectorName} response exceeded ${maxBytes} bytes.`), true)
         return
       }
       chunks.push(buffer)

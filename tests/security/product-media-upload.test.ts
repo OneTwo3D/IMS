@@ -9,7 +9,8 @@ const state = {
   on: true,
   role: null as string | null,
   media: 'ims',
-  stored: [] as { productId: string; kind: string; bytes: number; userId: string | null }[],
+  stored: [] as { productId: string; kind: string; bytes: number; userId: string | null; expectMaster?: string }[],
+  reordered: [] as unknown[],
   answer: { ok: true, mediaId: 'm1', deduplicated: false } as Record<string, unknown>,
   row: null as null | { id: string; kind: string; mime: string; storageKey: string },
 }
@@ -35,11 +36,11 @@ mock.module('@/lib/domain/product-master/media/store', {
   namedExports: {
     MAX_IMAGE_BYTES: 20 * 1024 * 1024,
     MAX_DOWNLOAD_BYTES: 50 * 1024 * 1024,
-    storeMedia: async (args: { productId: string; kind: string; bytes: Buffer; userId: string | null }) => {
-      state.stored.push({ productId: args.productId, kind: args.kind, bytes: args.bytes.length, userId: args.userId })
+    storeMedia: async (args: { productId: string; kind: string; bytes: Buffer; userId: string | null }, _source: unknown, options?: { expectMaster?: string }) => {
+      state.stored.push({ productId: args.productId, kind: args.kind, bytes: args.bytes.length, userId: args.userId, expectMaster: options?.expectMaster })
       return state.answer
     },
-    reorderMedia: async () => ({ ok: true, value: undefined }),
+    reorderMedia: async (...args: unknown[]) => { state.reordered = args; return { ok: true, value: undefined } },
     findProductMedia: async () => state.row,
   },
 })
@@ -77,7 +78,7 @@ test('upload: not found while the switch is off, a session and inventory.edit, a
   await check(409, 'woo masters pictures')
   state.media = 'ims'
   await check(200, 'allowed')
-  assert.deepEqual(state.stored, [{ productId: 'p1', kind: 'image', bytes: 10, userId: 'u1' }])
+  assert.deepEqual(state.stored, [{ productId: 'p1', kind: 'image', bytes: 10, userId: 'u1', expectMaster: 'ims' }])
 })
 
 test('upload: one file for one product, a body within what the web layer passes on, and the refusals of the store as statuses', async () => {
@@ -90,12 +91,30 @@ test('upload: one file for one product, a body within what the web layer passes 
   assert.equal((await upload(1, undefined, 11 * 1024 * 1024)).status, 413)
   assert.equal((await upload(1, undefined, 10, { 'content-length': String(20 * 1024 * 1024) })).status, 413)
   assert.equal(state.stored.length, 0)
-  for (const [code, status] of [['too_large', 413], ['bad_type', 415], ['scan_failed', 422], ['unreadable', 422], ['not_found', 404], ['not_configured', 503]] as const) {
+  for (const [code, status] of [['too_large', 413], ['bad_type', 415], ['scan_failed', 422], ['unreadable', 422], ['not_found', 404], ['not_configured', 503], ['not_master', 409], ['busy', 503], ['storage_failed', 500]] as const) {
     state.answer = { ok: false, code }
     const response = await upload(1)
     assert.equal(response.status, status, code)
     assert.equal((await response.json()).code, code)
   }
+})
+
+test('a body cut off on the way, with no length named, is too large and not merely unreadable', async () => {
+  Object.assign(state, { on: true, role: 'ADMIN', media: 'ims', answer: { ok: true, mediaId: 'm1', deduplicated: false } })
+  state.stored.length = 0
+  const { POST } = await import('@/app/api/product-media/route')
+  const form = new FormData()
+  form.set('productId', 'p1')
+  form.set('kind', 'image')
+  form.set('file', new File([new Uint8Array(11 * 1024 * 1024)], 'a.png'))
+  const built = new Request('http://ims.test/api/product-media', { method: 'POST', body: form })
+  const whole = new Uint8Array(await built.arrayBuffer())
+  // Next keeps whole chunks up to its limit, so the cut falls at the limit or a little below it.
+  for (const length of [10 * 1024 * 1024, 10 * 1024 * 1024 - 40_000]) {
+    const response = await POST(new Request('http://ims.test/api/product-media', { method: 'POST', headers: { 'content-type': built.headers.get('content-type')! }, body: whole.slice(0, length) }))
+    assert.deepEqual([response.status, (await response.json()).code], [413, 'too_large'], String(length))
+  }
+  assert.equal(state.stored.length, 0)
 })
 
 test('the staff preview route needs a session and serves only what the row names', async (t) => {
@@ -125,7 +144,7 @@ test('the staff preview route needs a session and serves only what the row names
   assert.equal(full.headers.get('content-disposition'), 'inline; filename="a_01.png"')
   const small = await get('?width=160&format=webp')
   assert.deepEqual([small.status, await small.text(), small.headers.get('content-type')], [200, 'small', 'image/webp'])
-  for (const query of ['?width=640', '?width=999', '?width=160&format=avif', '?width=..%2F..']) assert.equal((await get(query)).status, 404, query)
+  for (const query of ['?width=640', '?width=999', '?width=160&format=avif', '?width=..%2F..', '?format=webp', '?format=jpeg']) assert.equal((await get(query)).status, 404, query)
   state.row = { id: 'm1', kind: 'download', mime: 'application/pdf', storageKey: key }
   assert.equal((await get()).headers.get('content-disposition'), 'attachment; filename="a_01.png"')
   state.row = { id: 'm1', kind: 'image', mime: 'image/png', storageKey: '../../etc/passwd' }
@@ -143,4 +162,5 @@ test('reordering needs inventory.edit and the switch', async () => {
   assert.deepEqual([off.ok, !off.ok && off.code], [false, 'not_found'])
   state.on = true
   assert.equal((await reorderProductMedia('p1', [], 0)).ok, true)
+  assert.deepEqual(state.reordered, ['p1', [], 0, 'u1'])
 })

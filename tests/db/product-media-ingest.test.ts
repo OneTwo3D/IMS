@@ -19,7 +19,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/product-media-ingest.test.ts would have been skipped')
 }
 
-type Answer = { status?: number; body?: Buffer; headers?: Record<string, string>; hang?: boolean }
+type Answer = { status?: number; body?: Buffer; headers?: Record<string, string>; hang?: boolean; before?: () => Promise<unknown> }
 const answers: Answer[] = []
 /** Every request that reached the wire: host, path and the address the socket would connect to. */
 const sent: { host: string; path: string; address: string }[] = []
@@ -34,7 +34,7 @@ function request(options: { hostname: string; path: string; lookup: (host: strin
         sent.push({ host: options.hostname, path: options.path, address })
         if (answer.hang) return
         const message = Object.assign(new EventEmitter(), { statusCode: answer.status ?? 200, statusMessage: '', headers: answer.headers ?? {}, destroy: () => {} })
-        queueMicrotask(() => { void onResponse(message); message.emit('data', answer.body ?? Buffer.alloc(0)); message.emit('end'); req.emit('close') })
+        void (answer.before?.() ?? Promise.resolve()).then(() => { void onResponse(message); message.emit('data', answer.body ?? Buffer.alloc(0)); message.emit('end'); req.emit('close') })
       }
       // An address literal is not looked up by Node.
       if (/^[\d.]+$|:/.test(options.hostname)) return go(options.hostname)
@@ -166,6 +166,32 @@ test('fetching a product picture', { skip }, async (t) => {
     answers.push({ hang: true })
     const result = await ingestMediaFromUrl({ productId: id, url: URL_, externalImageId: null, alt: null }, { lookup: PUBLIC, timeoutMs: 50 })
     assert.deepEqual(result, { ok: false, code: 'timeout' })
+  })
+
+  await t.test('the code comes from what happened, not from words in an address', async () => {
+    const id = await product('codes')
+    for (const host of ['redirect.example.test', 'blocked.example.test', 'timed-out-bytes.example.test']) {
+      assert.equal(await code(ingest(id, `https://${host}/a.jpg`, async () => { throw new Error(`getaddrinfo ENOTFOUND ${host}`) })), 'fetch_failed', host)
+    }
+    sent.length = 0
+    for (let n = 0; n < 10; n += 1) answers.push({ status: 302, headers: { location: `/again-${n}.png` } })
+    assert.equal(await code(ingest(id, URL_)), 'redirect_refused')
+    assert.ok(sent.length <= 5, String(sent.length))
+  })
+
+  await t.test('pictures moved to the IMS while one was on its way are not taken', async () => {
+    const id = await product('late')
+    answers.push({ body: await plain().png().toBuffer(), before: () => db.setting.create({ data: { key: SETTING, value: JSON.stringify({ media: 'ims' }) } }) })
+    assert.equal(await code(ingest(id, URL_)), 'not_master')
+    assert.equal(await db.productMedia.count({ where: { productId: id } }), 0)
+  })
+
+  await t.test('a long alt text is cut between characters', async () => {
+    const id = await product('long-alt')
+    answers.push({ body: await plain().png().toBuffer() })
+    assert.equal(await code(ingest(id, URL_, PUBLIC, { alt: `${'a'.repeat(499)}\u{1F600}tail` })), 'ok')
+    const row = await db.productMedia.findFirstOrThrow({ where: { productId: id } })
+    assert.equal((row.alt as { en: string }).en, `${'a'.repeat(499)}\u{1F600}`)
   })
 
   await t.test('nothing is asked for where the IMS masters pictures, there is no folder or no product', async () => {

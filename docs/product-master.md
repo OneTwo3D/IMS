@@ -79,23 +79,36 @@ Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per fi
 - Pictures: PNG, JPEG, WebP, AVIF, GIF, at most 20 MB, 50 million pixels (all frames of an animation counted) and 16383 pixels on a side. SVG is refused.
 - Downloads: PDF and ZIP (which includes the office formats), at most 50 MB.
 - Where a file scanner is configured (`FILE_SCAN_MODE`), a file it does not pass is refused (`scan_failed`).
-- The same bytes for the same product are stored once; a repeat answers with the same id.
+- The same bytes for the same product are stored once; a repeat answers with the same id. A caller knows a picture by that `mediaId`: two pictures of the shop with the same bytes are one row here, which keeps the first shop id.
+- A repeat looks at the row's files: the original at its recorded size, every smaller copy there and not empty. What is gone or short is made again from the uploaded bytes and put back under the same key, and the answer says `restored: true`. A sound file is never written again.
+- One picture is prepared at a time in each process. An upload that waits more than 60 seconds is refused (`busy`).
+- A folder or disk that cannot be written is refused with `storage_failed`, and the reason is logged.
 
-**What is stored.** A picture loses its location, camera data, comments and other metadata, and anything after the end of the picture. The colour profile and the animation stay. JPEG, PNG, WebP and GIF keep their compressed pixels unchanged. A picture with a rotation note is turned and encoded anew, and an AVIF is always encoded anew. A download is stored as it was uploaded, with whatever its own format says about it.
+**What is stored.** A picture loses its location, camera data, comments and other metadata, and anything after the end of the picture.
+
+- JPEG, PNG, WebP and GIF keep their compressed pixels unchanged. Of the rest of the file only the parts needed to show the picture are kept, small fields at their proper length or written from their known values.
+- In a JPEG, bytes behind what the last scan needs are cut off (found by decoding). What is inside the compressed picture data and inside decoding tables is not examined.
+- The colour profile stays where it is a well formed ICC profile, and its own content is kept as it is. A PNG's profile name is replaced.
+- The animation of a GIF or WebP stays. An animated PNG is stored as its still picture.
+- A picture with a rotation note is turned and encoded anew, and an AVIF is always encoded anew. A 16-bit PNG and a 10 or 12-bit AVIF keep their depth. The smaller copies are always 8-bit.
+
+A download is stored as it was uploaded, with whatever its own format says about it.
 
 **Files.** `p/<productId>/<folder>/<slug>_NN.<ext>`: the slug of the English copy (else made from the product name), a number counted per product, one folder per file. Beside a picture lie copies at 160, 320, 640, 960 and 1600 pixels wide, in webp and jpeg, only for widths not larger than the picture. There are no AVIF copies.
 
-**Order.** `position` counts pictures and downloads each from 1. `reorderMedia` names every file of the product and the version it saw (`products.media_version`), which each added file and each new order raises. It is refused with `not_master` while WooCommerce masters `media`. `missingAlt` lists the pictures without alt text in a language.
+**Order.** `position` counts pictures and downloads each from 1. `reorderMedia` names every file of the product and the version it saw (`products.media_version`), which each added file and each new order raises (without moving the product's `updatedAt`). A new order is recorded in the activity log. It is refused with `not_master` while WooCommerce masters `media`. `missingAlt` lists the pictures without alt text in a language.
 
 **Ways in.**
 
 - `POST /api/product-media` (multipart: `productId`, `kind` = `image` or `download`, one `file`): needs `inventory.edit`, and `media` mastered by the IMS. The body is limited to 10 MB, the most the web layer passes on to a route; a larger body is refused with `too_large`.
 - `GET /api/product-media/[id]` (`?width=640&format=jpeg`): the staff preview, for a signed-in user with `inventory`.
-- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `not_found`, `not_configured`, `not_master`.
+- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `not_found`, `not_configured`, `not_master`, `busy`, `storage_failed`.
 
 Both routes answer 404 while `product_editor_enabled` is off.
 
-Deleting a product deletes its rows; the files stay in the folder.
+Deleting a product deletes its rows; the files stay in the folder. Nothing yet compares the folder with the rows: files of deleted products, and folders left by a process that was stopped mid-upload, stay until such a sweep exists.
+
+Approving a copy and publishing are refused (`invalid`, naming `seo.shareImageMediaId`) while the share picture it names is no longer a picture of the product.
 
 **Catalogue visibility and discontinued products.** `catalogueVisible` (on by default) false means the product is in no listing, search or sitemap while its page still answers. `discontinuedRule` is `keep`, `redirect` or `gone`, with an optional successor, never the product itself; deleting the successor clears the link and leaves the rule.
 

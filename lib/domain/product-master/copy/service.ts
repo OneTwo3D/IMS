@@ -171,6 +171,12 @@ async function markTranslations(tx: Prisma.TransactionClient, productId: string,
   await tx.productCopy.updateMany({ where: { ...translations, stale: true, sourceHash: current }, data: { stale: false } })
 }
 
+/** The refusal where a share picture is named that is not a picture of the product (any more). Judged under the product's lock. */
+export async function shareImageRefusal(tx: Prisma.TransactionClient, productId: string, share: string | null): Promise<Refusal | null> {
+  if (!share || (await tx.productMedia.count({ where: { id: share, productId, kind: 'image' } })) > 0) return null
+  return refuse('invalid', 'seo.shareImageMediaId: there is no picture of this product with that id.')
+}
+
 async function writeCopy(args: {
   productId: string
   locale: ShopLocale
@@ -195,10 +201,8 @@ async function writeCopy(args: {
       if ('ok' in verdict) return verdict
       const { fields } = verdict
       slug = fields.slug
-      const share = fields.seo.shareImageMediaId
-      if (share && (await tx.productMedia.count({ where: { id: share, productId, kind: 'image' } })) === 0) {
-        return refuse('invalid', 'seo.shareImageMediaId: there is no picture of this product with that id.')
-      }
+      const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
+      if (noPicture) return noPicture
       const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug } }, select: { productId: true } })
       if (holder && holder.productId !== productId) return slugTaken(slug)
 
@@ -310,6 +314,8 @@ export async function setCopyState(args: { productId: string; locale: ShopLocale
     const english = await englishHash(tx, productId)
     const seen = approving && locale !== SOURCE_LOCALE && sourceHash !== undefined && sourceHash !== current.sourceHash ? sourceHash : null
     if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
+    const noPicture = approving ? await shareImageRefusal(tx, productId, fieldsOf(current).seo.shareImageMediaId) : null
+    if (noPicture) return noPicture
     const saved = await tx.productCopy.update({
       where: { id: current.id },
       data: {

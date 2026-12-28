@@ -14,10 +14,12 @@ export const runtime = 'nodejs'
  */
 const MAX_UPLOAD_BODY_BYTES = 10 * 1024 * 1024
 
-const STATUS = { too_large: 413, bad_type: 415, scan_failed: 422, unreadable: 422, not_found: 404, not_configured: 503 } as const
+const STATUS = { too_large: 413, bad_type: 415, scan_failed: 422, unreadable: 422, not_found: 404, not_configured: 503, not_master: 409, busy: 503, storage_failed: 500 } as const
+/** Next keeps whole chunks up to its limit, so a body it cut ends at the limit or somewhat below it. */
+const CUT_MARGIN_BYTES = 1024 * 1024
 const refuse = (status: number, code: string, message: string) => NextResponse.json({ code, error: message }, { status })
 
-/** POST (multipart: productId, kind = image | download, one file): a picture or a download of a product. The same file again answers with the same id. */
+/** POST (multipart: productId, kind = image | download, one file): a picture or a download of a product. The same file again answers with the same id, and puts back its files where they were lost. */
 export async function POST(req: Request) {
   if (!(await isProductEditorEnabled())) return refuse(404, 'not_found', 'Not found')
   const session = await requireApiAuth()
@@ -29,6 +31,8 @@ export async function POST(req: Request) {
   const body = await readLimitedRequestBody(req, { maxBytes: MAX_UPLOAD_BODY_BYTES, timeoutMs: 120_000, keepBytes: true, tooLargeMessage: tooLarge })
   if (!body.ok) return body.response.status === 413 ? refuse(413, 'too_large', tooLarge) : body.response
   const form = await new Response(new Uint8Array(body.bytes!), { headers: { 'content-type': req.headers.get('content-type') ?? '' } }).formData().catch(() => null)
+  const length = body.bytes!.byteLength
+  if (length >= MAX_UPLOAD_BODY_BYTES || (!form && !req.headers.has('content-length') && length >= MAX_UPLOAD_BODY_BYTES - CUT_MARGIN_BYTES)) return refuse(413, 'too_large', tooLarge)
   const files = form?.getAll('file') ?? []
   const productId = form?.get('productId')
   const kind = form?.get('kind')
@@ -38,7 +42,7 @@ export async function POST(req: Request) {
   }
   if (file.size > (kind === 'image' ? MAX_IMAGE_BYTES : MAX_DOWNLOAD_BYTES)) return refuse(413, 'too_large', tooLarge)
 
-  const result = await storeMedia({ productId, kind, bytes: Buffer.from(await file.arrayBuffer()), mime: file.type, originalName: file.name, userId: session.user.id })
+  const result = await storeMedia({ productId, kind, bytes: Buffer.from(await file.arrayBuffer()), userId: session.user.id }, undefined, { expectMaster: 'ims' })
   if (!result.ok) return refuse(STATUS[result.code], result.code, `The file was not stored (${result.code}).`)
-  return NextResponse.json({ mediaId: result.mediaId, deduplicated: result.deduplicated })
+  return NextResponse.json({ mediaId: result.mediaId, deduplicated: result.deduplicated, ...(result.restored ? { restored: true } : {}) })
 }

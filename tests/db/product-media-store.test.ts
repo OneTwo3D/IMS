@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -63,8 +63,7 @@ test('product media store', { skip }, async (t) => {
     productIds.push(created.id)
     return created.id
   }
-  const store = (productId: string, bytes: Buffer, kind: 'image' | 'download' = 'image', mime = 'application/octet-stream', originalName = 'x') =>
-    storeMedia({ productId, kind, bytes, mime, originalName, userId: null })
+  const store = (productId: string, bytes: Buffer, kind: 'image' | 'download' = 'image') => storeMedia({ productId, kind, bytes, userId: null })
   const stored = async (productId: string, bytes: Buffer, kind: 'image' | 'download' = 'image') => {
     const result = await store(productId, bytes, kind)
     assert.equal(result.ok, true, JSON.stringify(result))
@@ -112,7 +111,7 @@ test('product media store', { skip }, async (t) => {
   await t.test('pictures PNG, JPEG, WebP, AVIF and GIF are accepted, PDF and ZIP are downloads, SVG is refused, and the name and declared type are not believed', async () => {
     const id = await product('types')
     for (const format of ['png', 'jpeg', 'webp', 'avif', 'gif'] as const) {
-      const result = await store(id, await plain()[format]().toBuffer(), 'image', 'text/html', 'evil.svg')
+      const result = await store(id, await plain()[format]().toBuffer())
       assert.equal(result.ok, true, format)
       const row = await db.productMedia.findUniqueOrThrow({ where: { id: (result as { mediaId: string }).mediaId } })
       assert.equal(row.mime, `image/${format}`)
@@ -121,9 +120,9 @@ test('product media store', { skip }, async (t) => {
       const { row } = await stored(id, bytes, 'download')
       assert.deepEqual([row.mime, row.width, row.height, await readFile(onDisk(row.storageKey))], [mime, null, null, bytes])
     }
-    assert.deepEqual(await store(id, SVG, 'image', 'image/png', 'a.png'), { ok: false, code: 'bad_type' })
+    assert.deepEqual(await store(id, SVG), { ok: false, code: 'bad_type' })
     assert.deepEqual(await store(id, SVG, 'download'), { ok: false, code: 'bad_type' })
-    assert.deepEqual(await store(id, PDF, 'image', 'image/jpeg', 'a.jpg'), { ok: false, code: 'bad_type' })
+    assert.deepEqual(await store(id, PDF), { ok: false, code: 'bad_type' })
     assert.deepEqual(await store(id, await plain().png().toBuffer(), 'download'), { ok: false, code: 'bad_type' })
   })
 
@@ -226,6 +225,182 @@ test('product media store', { skip }, async (t) => {
     await masters({ media: 'woo' })
     assert.equal(await codeOf([a, b, file], 4), 'not_master')
     assert.equal((await reorderMedia('nothing-here', [], 0)).ok, false)
+  })
+
+  await t.test('a repeat puts back what is gone or short, under the same key, and rewrites nothing that is sound', async () => {
+    const id = await product('lost')
+    const bytes = await noise(700, 500).png().toBuffer()
+    const first = await stored(id, bytes)
+    const dir = path.dirname(onDisk(first.row.storageKey))
+    const names = (await readdir(dir)).sort()
+    const contents = () => Promise.all(names.map((name) => readFile(path.join(dir, name))))
+    const whole = await contents()
+    const marks = async () => Promise.all(names.map(async (name) => { const s = await stat(path.join(dir, name)); return `${name} ${s.ino} ${s.mtimeMs}` }))
+    const repeat = async () => {
+      const result = await store(id, bytes)
+      assert.equal(result.ok, true, JSON.stringify(result))
+      const value = result as Extract<typeof result, { ok: true }>
+      assert.deepEqual([value.mediaId, value.deduplicated], [first.mediaId, true])
+      return value.restored === true
+    }
+    const before = await marks()
+    assert.equal(await repeat(), false)
+    assert.deepEqual(await marks(), before, 'a sound file was rewritten')
+
+    for (const [label, damage] of [
+      ['the whole folder of the product', () => rm(path.join(root, 'p', id), { recursive: true })],
+      ['the original', () => rm(onDisk(first.row.storageKey))],
+      ['a short original', () => truncate(onDisk(first.row.storageKey), 100)],
+      ['one derivative', () => rm(path.join(dir, names.find((name) => name.endsWith('-320.webp'))!))],
+      ['an empty derivative', () => truncate(path.join(dir, names.find((name) => name.endsWith('-640.jpg'))!), 0)],
+    ] as const) {
+      await damage()
+      assert.equal(await repeat(), true, label)
+      assert.deepEqual((await readdir(dir)).sort(), names, label)
+      assert.deepEqual(await contents(), whole, label)
+      assert.equal((await stat(onDisk(first.row.storageKey))).mode & 0o777, 0o644, label)
+      assert.equal((await stat(dir)).mode & 0o777, 0o755, label)
+      assert.deepEqual(await staging(), [], label)
+    }
+    const untouched = (await marks()).filter((mark) => !mark.startsWith(names[0]!))
+    await rm(path.join(dir, names[0]!))
+    assert.equal(await repeat(), true)
+    assert.deepEqual((await marks()).filter((mark) => !mark.startsWith(names[0]!)), untouched, 'only the missing file is written')
+    assert.equal(await db.productMedia.count({ where: { productId: id } }), 1)
+    assert.equal((await listProductMedia(id)).version, 1)
+
+    const download = await stored(id, PDF, 'download')
+    await rm(onDisk(download.row.storageKey))
+    const again = await store(id, PDF, 'download')
+    assert.equal(again.ok && again.restored, true)
+    assert.deepEqual(await readFile(onDisk(download.row.storageKey)), PDF)
+  })
+
+  await t.test('a lost answer to the commit keeps the files of the row that may be there', async () => {
+    const real = db.$transaction.bind(db) as (...args: unknown[]) => Promise<unknown>
+    for (const unreadable of [false, true]) {
+      const id = await product(`lost-answer-${unreadable}`)
+      const bytes = await plain(20, 20).png().toBuffer()
+      // `db` forwards to the client, so the method is replaced by assignment and put back.
+      const client = db as unknown as { $transaction: unknown }
+      client.$transaction = async (...args: unknown[]) => { await real(...args); throw new Error('the connection was lost') }
+      const delegate = db.productMedia as unknown as { findUnique: (args: { where: Record<string, unknown> }) => unknown }
+      const realFind = delegate.findUnique
+      if (unreadable) delegate.findUnique = (args) => (args.where.storageKey ? Promise.reject(new Error('no database')) : realFind.call(delegate, args))
+      let asked = 0
+      if (!unreadable) delegate.findUnique = (args) => { if (args.where.storageKey) asked += 1; return realFind.call(delegate, args) }
+      try {
+        await assert.rejects(store(id, bytes), /connection was lost/)
+      } finally {
+        client.$transaction = real
+        delegate.findUnique = realFind
+      }
+      if (!unreadable) assert.equal(asked, 1, 'PRECONDITION: the row is asked for by its key')
+      const row = await db.productMedia.findFirstOrThrow({ where: { productId: id } })
+      assert.ok((await stat(onDisk(row.storageKey))).size > 0)
+      assert.deepEqual(await staging(), [])
+    }
+    // And where the row is certainly not there, the folder goes.
+    const id = await product('rolled-back')
+    const client = db as unknown as { $transaction: unknown }
+    client.$transaction = async (work: (tx: unknown) => Promise<unknown>) => real(async (tx: unknown) => { await work(tx); throw new Error('rolled back') })
+    try {
+      await assert.rejects(store(id, await plain(21, 21).png().toBuffer()), /rolled back/)
+    } finally {
+      client.$transaction = real
+    }
+    assert.deepEqual([await files(path.join(root, 'p', id)), await db.productMedia.count({ where: { productId: id } })], [[], 0])
+  })
+
+  await t.test('a folder or disk that does not let itself be written is a refusal with a code', async () => {
+    const id = await product('disk')
+    const bytes = await plain(20, 20).png().toBuffer()
+    const logged: string[] = []
+    const error = t.mock.method(console, 'error', (...args: unknown[]) => { logged.push(args.join(' ')) })
+    try {
+      await chmod(root, 0o555)
+      assert.deepEqual(await store(id, bytes), { ok: false, code: 'storage_failed' })
+      await chmod(root, 0o755)
+      // A file where the product's folder belongs.
+      await mkdir(path.join(root, 'p'), { recursive: true })
+      await writeFile(path.join(root, 'p', id), 'x')
+      assert.deepEqual(await store(id, bytes), { ok: false, code: 'storage_failed' })
+      assert.deepEqual(await staging(), [])
+      assert.equal(await db.productMedia.count({ where: { productId: id } }), 0)
+      await rm(path.join(root, 'p', id))
+    } finally {
+      await chmod(root, 0o755)
+      error.mock.restore()
+    }
+    assert.equal(logged.length, 2)
+    assert.match(logged[0]!, /EACCES/)
+  })
+
+  await t.test('the master of the pictures is judged again where the row is written', async () => {
+    const id = await product('master-late')
+    const bytes = await plain(20, 20).png().toBuffer()
+    const before = await files(root)
+    assert.deepEqual(await storeMedia({ productId: id, kind: 'image', bytes, userId: null }, undefined, { expectMaster: 'woo' }), { ok: false, code: 'not_master' })
+    await masters({ media: 'woo' })
+    assert.deepEqual(await storeMedia({ productId: id, kind: 'image', bytes, userId: null }, undefined, { expectMaster: 'ims' }), { ok: false, code: 'not_master' })
+    assert.deepEqual([await files(root), await staging(), await db.productMedia.count({ where: { productId: id } })], [before, [], 0])
+    assert.equal((await storeMedia({ productId: id, kind: 'image', bytes, userId: null }, undefined, { expectMaster: 'woo' })).ok, true)
+  })
+
+  await t.test('a repeat adds its text under the product lock and keeps one written meanwhile', async () => {
+    const id = await product('alt-race')
+    const bytes = await plain(20, 20).png().toBuffer()
+    const { mediaId } = await stored(id, bytes)
+    let repeat: Promise<unknown> | undefined
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${id} FOR NO KEY UPDATE`
+      await tx.productMedia.update({ where: { id: mediaId }, data: { alt: { de: 'Duse' } } })
+      repeat = storeMedia({ productId: id, kind: 'image', bytes, userId: null }, { sourceUrl: 'https://shop.example.test/a.png', externalImageId: '7', alt: 'Nozzle' })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+    })
+    await repeat
+    const row = await db.productMedia.findUniqueOrThrow({ where: { id: mediaId } })
+    assert.deepEqual([row.alt, row.externalImageId], [{ de: 'Duse', en: 'Nozzle' }, '7'])
+  })
+
+  await t.test('adding and ordering pictures does not count as a change of the product, and a new order is logged', async () => {
+    const id = await product('untouched')
+    const stamp = async () => (await db.product.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } })).updatedAt.toISOString()
+    const before = await stamp()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const a = (await stored(id, await plain(10, 10).png().toBuffer())).mediaId
+    const b = (await stored(id, await plain(11, 11).png().toBuffer())).mediaId
+    const user = await db.user.create({ data: { email: `${RUN}@example.test`, name: 'Staff', passwordHash: 'x' } })
+    try {
+      assert.equal((await reorderMedia(id, [b, a], 2, user.id)).ok, true)
+      assert.equal(await stamp(), before)
+      assert.equal((await listProductMedia(id)).version, 3)
+      const logged = await db.activityLog.findMany({ where: { entityId: id, action: 'media_reordered' } })
+      assert.deepEqual(logged.map((entry) => entry.userId), [user.id])
+    } finally {
+      await db.activityLog.deleteMany({ where: { entityId: id } })
+      await db.user.delete({ where: { id: user.id } })
+    }
+  })
+
+  await t.test('a share picture that is gone stops approval and publication', async () => {
+    const id = await product('gone')
+    const share = (await stored(id, await plain(10, 10).png().toBuffer())).mediaId
+    const fields = { name: 'N', slug: `${RUN}-gone`, shortDescription: null, description: null, specs: [], seo: { titleOverride: null, description: null, shareImageMediaId: share, noindex: false, canonicalOverride: null, focusKeyphrase: null } }
+    assert.equal((await saveCopyDraft({ productId: id, locale: 'en', fields, expectedVersion: 0, userId: 'staff' })).ok, true)
+    const approve = (version: number) => setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: version, userId: 'staff' })
+    const publishNow = () => publishProduct({ productId: id, userId: 'staff', now: new Date('2027-01-05T10:00:00Z') })
+    assert.equal((await approve(1)).ok, true)
+    assert.equal((await publishNow()).ok, true)
+    await db.productMedia.delete({ where: { id: share } })
+    const published = await publishNow()
+    assert.equal(!published.ok && published.code, 'invalid', JSON.stringify(published))
+    assert.match(published.ok ? '' : published.message, /seo\.shareImageMediaId/)
+    assert.equal((await setCopyState({ productId: id, locale: 'en', to: 'DRAFT', expectedVersion: 2, userId: 'staff' })).ok, true)
+    const refused = await approve(3)
+    assert.equal(!refused.ok && refused.code, 'invalid', JSON.stringify(refused))
+    assert.match(refused.ok ? '' : refused.message, /seo\.shareImageMediaId/)
+    assert.equal(await db.productPublication.count({ where: { productId: id } }), 1)
   })
 
   await t.test('a picture without alt text in a language is reported by missingAlt', async () => {
