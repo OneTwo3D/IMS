@@ -21,7 +21,7 @@ import { restLines } from '@/lib/domain/returns/case-shop-payment'
 import { requestOwedCaseRest, type RestIntent } from '@/lib/domain/returns/case-shop-payment-rest'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { REST_OWED_EVENT } from '@/lib/domain/returns/owed-rest'
-import { SHOP_MAKES_REFUND } from '@/lib/domain/returns/shop-steps'
+import { personWithdrewRefund, SHOP_MAKES_REFUND, SHOP_REFUND_WITHDRAWN } from '@/lib/domain/returns/shop-steps'
 import { overpaidWithVat, readProposalGross } from '@/lib/domain/returns/proposal-gross'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -254,6 +254,10 @@ export async function requestCaseRefundWithSteps(input: RequestCaseRefundInput, 
     if (repeat) return { repeat }
     // The shop's steps are what `beforeRefund` does: without it they are not done.
     if (!input.beforeRefund && await shopRefundsThis(tx, input.caseId)) refuse(SHOP_MAKES_REFUND)
+    // What a person withdrew is not made again with the shop's steps: they have run for it already.
+    if (input.beforeRefund && personWithdrewRefund(await tx.returnCaseEvent.findMany({ where: { caseId: input.caseId, code: 'refund_withdrawn' }, select: { code: true, data: true } }))) {
+      refuse(SHOP_REFUND_WITHDRAWN)
+    }
     for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
     const rc = writer.accountingSettings.reverseChargeSalesTaxType

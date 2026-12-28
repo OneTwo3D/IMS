@@ -21,6 +21,14 @@ type Intent = RestName & {
   grossForeign?: string
 }
 
+/** The rest is requested or dropped: its task, if one is open, is settled, so nobody also pays it by hand. */
+export async function settleOwedRestTask(tx: Prisma.TransactionClient, rest: { orderId: string; caseId: string; name: string; actorId: string | null }): Promise<void> {
+  await tx.wmsOperatorTask.updateMany({
+    where: { orderId: rest.orderId, connector: OWED_REST_TASK.connector, reason: OWED_REST_TASK.reason, externalOrderId: owedRestTaskKey(rest.caseId, rest.name), status: 'OPEN' },
+    data: { status: 'DONE', doneAt: new Date(), doneBy: rest.actorId },
+  })
+}
+
 /** Raise a task for every rest still owed on this order. Once per rest. The caller holds the order lock and knows the order is cancelled. */
 export async function raiseOwedRestTasks(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
   const cases = await tx.returnCase.findMany({

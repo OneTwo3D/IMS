@@ -513,7 +513,7 @@ test('a money half still owed says rest_owed; an automated cancel is not refused
       assert.match(tasks[0]!.queryText, /Do not pay the rest/)
       assert.equal(tasks[0]!.status, 'OPEN')
       // The cron's refusal points at the task on the order, which exists; it is raised once.
-      assert.match(await m.rest.requestOwedCaseRest(w.db, done.caseId) ?? '', /the task on this order says how/)
+      assert.match(await m.rest.requestOwedCaseRest(w.db, done.caseId) ?? '', /the task under Sync > Exceptions says how/)
       assert.equal((await restTasks(w)).length, 1)
       const [intent] = await m.rest.readOwedCaseRests(w.db, done.caseId)
       await m.rest.dropOwedCaseRest({ caseId: done.caseId, ref: intent!.ref, actorId: null })
@@ -726,5 +726,126 @@ test('an owed money half asked for twice at once is made once, and the loser war
     const both = await Promise.all([m.rest.requestOwedCaseRest(w.db, done.caseId), m.rest.requestOwedCaseRest(w.db, done.caseId)])
     assert.deepEqual(both, [undefined, undefined])
     assert.equal((await refunds(w)).length, 2)
+  })
+})
+
+const withdraw = async (w: CaseRefundWorld, caseId: string, refundId: string, beforeWithdraw?: () => Promise<void>) => {
+  const { withdrawCaseRefund } = await import('@/lib/domain/returns/case-refund-withdraw')
+  // A withdrawal waits for the refund's stock entry to be queued (a second refund of an order, for the first one's journal).
+  await w.post()
+  if ((await w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { accountingRetryRequired: true } })).accountingRetryRequired) {
+    const { retryRefundAccounting } = await import('@/app/actions/sales')
+    const retried = await retryRefundAccounting(refundId)
+    assert.equal(retried.success, true, retried.error)
+    await w.post()
+  }
+  await withdrawCaseRefund({ caseId, refundId, actorId: null, ...(beforeWithdraw ? { beforeWithdraw } : {}) })
+}
+
+async function shownCase(w: CaseRefundWorld, caseId: string) {
+  const { readReturnCaseDetail } = await import('@/lib/domain/returns/detail')
+  const { listReturnCasesOf, returnCaseContext } = await import('@/lib/domain/returns/list')
+  const context = await returnCaseContext(w.db, new Date(), 'Europe/London')
+  const detail = (await readReturnCaseDetail(w.db, caseId, context))!
+  const listed = (await listReturnCasesOf(w.db, { orderId: w.s.orderId }, context)).rows.find((row) => row.id === caseId)!
+  return { detail, listed }
+}
+
+test('a refund a person withdrew is answered as such, and the shop\'s step does not run for it again', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const m = await modules()
+    const s = shop()
+    const input = { key: `cwr-${randomUUID()}`, beforeRefund: s.beforeRefund, issueStoreCredit: s.issueStoreCredit }
+    const done = await cancel(w, input)
+    await withdraw(w, done.caseId, done.refundIds[0]!)
+    const again = await cancel(w, input)
+    assert.deepEqual([again.next, again.refundIds], ['refund_withdrawn', []])
+    const view = await shownCase(w, done.caseId)
+    assert.equal(view.detail.shopRefundWithdrawn, true)
+    assert.match(view.detail.nextStep.text, /withdrawn/)
+    assert.equal(view.listed.nextStep.text, view.detail.nextStep.text)
+
+    await assert.rejects(
+      () => m.refund.requestCaseRefund({ caseId: done.caseId, idempotencyKey: randomUUID(), actorId: null, beforeRefund: s.beforeRefund, issueStoreCredit: s.issueStoreCredit }),
+      /A person withdrew a refund of this case/,
+    )
+    assert.equal(s.calls.before.length, 1)
+    assert.equal((await refunds(w)).length, 0)
+    // Staff request it again from the case page.
+    await m.refund.requestCaseRefund({ caseId: done.caseId, idempotencyKey: randomUUID(), actorId: 'staff-1', withoutShopSteps: true })
+    assert.equal((await refunds(w)).length, 1)
+    assert.equal((await cancel(w, input)).next, 'none')
+  })
+})
+
+test('a money half a person withdrew is answered as withdrawn, beside the store credit that stands', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const s = shop({ credit: '20.00' })
+    const input = { key: `cwr-${randomUUID()}`, beforeRefund: s.beforeRefund, issueStoreCredit: s.issueStoreCredit }
+    const done = await cancel(w, input)
+    const [, cash] = await refunds(w)
+    await withdraw(w, done.caseId, cash!.id)
+    const again = await cancel(w, input)
+    assert.deepEqual([again.next, again.refundIds.length], ['refund_withdrawn', 1])
+    assert.equal(s.calls.before.length, 1)
+  })
+})
+
+test('a withdrawal the shop itself made leaves the shop to ask again', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const m = await modules()
+    const s = shop()
+    const input = { key: `cwr-${randomUUID()}`, beforeRefund: s.beforeRefund, issueStoreCredit: s.issueStoreCredit }
+    const done = await cancel(w, input)
+    await withdraw(w, done.caseId, done.refundIds[0]!, async () => {})
+    assert.equal((await cancel(w, input)).next, 'request_refund')
+    await m.refund.requestCaseRefund({ caseId: done.caseId, idempotencyKey: randomUUID(), actorId: null, beforeRefund: s.beforeRefund, issueStoreCredit: s.issueStoreCredit })
+    assert.equal(s.calls.before.length, 2)
+  })
+})
+
+test('a shop case is not refunded with a store credit step alone', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const m = await modules()
+    await atWarehouse(w, async () => {
+      const s = shop()
+      const done = await cancel(w, { beforeRefund: s.beforeRefund, issueStoreCredit: s.issueStoreCredit })
+      await m.stop.confirmStopped({ caseId: done.caseId, actorId: null }, new Date())
+      const view = await shownCase(w, done.caseId)
+      assert.deepEqual([view.detail.nextStep.text, view.listed.nextStep.text], ['The webshop makes this refund', 'The webshop makes this refund'])
+      await assert.rejects(
+        () => m.refund.requestCaseRefund({ caseId: done.caseId, idempotencyKey: randomUUID(), actorId: 'staff-1', withoutShopSteps: true, issueStoreCredit: s.issueStoreCredit }),
+        /The webshop makes this refund/,
+      )
+      assert.equal((await refunds(w)).length, 0)
+    })
+  })
+})
+
+test('an owed rest that is requested after all closes its task; with the switch off no task is raised', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const m = await modules()
+    const { raiseOwedRestTasks } = await import('@/lib/domain/returns/owed-rest-task')
+    const { RETURN_CASES_SWITCH_KEY } = await import('@/lib/domain/returns/switch')
+    const set = (value: string) => w.db.setting.update({ where: { key: RETURN_CASES_SWITCH_KEY }, data: { value } })
+    try {
+      const { done } = await owedMoneyHalf(w)
+      await set('false')
+      await w.db.$transaction((tx) => raiseOwedRestTasks(tx, w.s.orderId))
+      assert.deepEqual(await restTasks(w), [])
+      await set('true')
+      await w.db.$transaction((tx) => raiseOwedRestTasks(tx, w.s.orderId))
+      assert.deepEqual((await restTasks(w)).map((task) => task.status), ['OPEN'])
+      assert.equal(await m.rest.requestOwedCaseRest(w.db, done.caseId), undefined)
+      assert.deepEqual((await restTasks(w)).map((task) => task.status), ['DONE'])
+    } finally {
+      await set('true')
+      await w.db.wmsOperatorTask.deleteMany({ where: { orderId: w.s.orderId } })
+    }
   })
 })

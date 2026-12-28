@@ -54,7 +54,11 @@ export function RefundSection(props: Props) {
         <p className="text-sm">A refund can be requested once the units are confirmed as stopped. Confirm them under Stop before they ship.</p>
       )}
       {actions.includes('request_refund') && view.shopMakesRefund && !requesting && (
-        <p className="text-sm">The webshop makes this refund, with its store credit and gift card steps. Refund it here only if the webshop will not.</p>
+        <p className="text-sm">
+          {view.shopRefundWithdrawn
+            ? "A refund of this case was withdrawn, and the webshop will not make it again. Check what it already did with its store credit and gift cards, then request the refund here if it is still due."
+            : 'The webshop makes this refund, with its store credit and gift card steps. Refund it here only if the webshop will not.'}
+        </p>
       )}
       {actions.includes('request_refund') && (requesting
         ? <RequestForm {...props} onClose={() => setRequesting(false)} />
@@ -319,7 +323,7 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
       {view.shopMakesRefund && (
         <label className="flex items-start gap-2 text-sm">
           <input type="checkbox" required className="mt-0.5 h-4 w-4 accent-primary" checked={withoutShop} onChange={(event) => { clearProblem('request'); setWithoutShop(event.target.checked) }} />
-          I know that the webshop&apos;s store credit and gift cards are then not handled: what the items gave stays valid, and no store credit is given.
+          I have checked what the webshop already did with its store credit and gift cards (after a withdrawn refund its steps have already run). This refund does not handle them: it cancels nothing the items gave and gives no store credit.
         </label>
       )}
       <div className="flex flex-wrap gap-2">

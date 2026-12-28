@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import type { db as appDb } from '@/lib/db'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
-import { OWED_REST_TASK, owedRestTaskKey, raiseOwedRestTasks } from '@/lib/domain/returns/owed-rest-task'
+import { raiseOwedRestTasks, settleOwedRestTask } from '@/lib/domain/returns/owed-rest-task'
 import { owedRests, REST_DROPPED_EVENT, REST_EVENT_CODES, REST_OWED_EVENT, restKey, restName, type RestName } from '@/lib/domain/returns/owed-rest'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -77,10 +77,7 @@ export async function dropOwedCaseRest(input: RestName & { caseId: string; actor
       throw new ReturnCaseError('refund_refused', made ? 'The rest has already been requested. Withdraw that request instead.' : 'This case has changed. Reload the page.')
     }
     // The task a cancelled order got for it is settled with it.
-    await tx.wmsOperatorTask.updateMany({
-      where: { orderId: found.orderId, connector: OWED_REST_TASK.connector, reason: OWED_REST_TASK.reason, externalOrderId: owedRestTaskKey(input.caseId, name), status: 'OPEN' },
-      data: { status: 'DONE', doneAt: new Date(), doneBy: input.actorId },
-    })
+    await settleOwedRestTask(tx, { orderId: found.orderId, caseId: input.caseId, name, actorId: input.actorId })
     await restageReturnCase(tx, input.caseId, { code: REST_DROPPED_EVENT, now: new Date(), actorId: input.actorId, data: input.wcRefundId === undefined ? { ref: name } : { wcRefundId: input.wcRefundId } })
     return 'dropped'
   }, { maxWait: 10_000, timeout: 30_000 })
@@ -123,6 +120,7 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
       for (const [index, line] of intent.lines.entries()) {
         if (line.caseLineId) await tx.salesOrderRefundLine.update({ where: { id: created.lineIds[index]! }, data: { returnCaseLineId: line.caseLineId } })
       }
+      await settleOwedRestTask(tx, { orderId: found.orderId, caseId, name: restName(intent), actorId: intent.actorId })
       await restageReturnCase(tx, caseId, {
         code: 'refund_requested',
         now: new Date(),
@@ -145,7 +143,7 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
     await lockSalesOrder(tx, found.orderId)
     if (!(await readOwedCaseRests(tx, caseId)).some((owed) => restName(owed) === restName(intent))) return null
     const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: found.orderId }, select: { status: true } })
-    // Cancelled some way that raised no task: raised now, so that the refusal's "the task on this order" is there.
+    // Cancelled some way that raised no task: raised now, so that the refusal's "the task under Sync > Exceptions" is there.
     if (order.status === 'CANCELLED') await raiseOwedRestTasks(tx, found.orderId)
     const recorded = await tx.returnCaseEvent.findMany({ where: { caseId, code: REST_OWED_EVENT }, select: { at: true, data: true } })
     return { since: recorded.find((event) => restName(event.data as RestName | null) === restName(intent))?.at }

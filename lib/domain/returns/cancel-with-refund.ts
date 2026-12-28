@@ -28,7 +28,7 @@ import {
 import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { overpaidWithVat } from '@/lib/domain/returns/proposal-gross'
-import { CANCEL_WITH_REFUND_EVENT } from '@/lib/domain/returns/shop-steps'
+import { CANCEL_WITH_REFUND_EVENT, personWithdrewRefund, refundStandsWithdrawn } from '@/lib/domain/returns/shop-steps'
 import { approveReturnCaseInTx, openReturnCaseInTx, type ReturnCaseAmountInput } from '@/lib/domain/returns/service'
 import { cancelWouldCloseIt, factsLineIds, neverShippingLineIds, restageReturnCase, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -65,9 +65,11 @@ export type CancelWithRefundResult = {
   /**
    * `confirm_stop`: somebody has to confirm that the units are not sent. `rest_owed`: the money part of a split refund is not made yet; DO NOT
    * CANCEL THE ORDER YET (IMS cannot refund a cancelled order). `cancel_order`: never charged, cancel the order. `request_refund`: the units
-   * are stopped and nothing is refunded: call `requestCaseRefund` with the same steps.
+   * are stopped and nothing is refunded: call `requestCaseRefund` with the same steps. `refund_withdrawn`: a person
+   * withdrew a refund of this case. DO NOT ASK AGAIN, with this key or another: a person carries on from the case page. `requestCaseRefund`
+   * with `beforeRefund` is refused for such a case, so the steps do not run a second time.
    */
-  next: 'none' | 'confirm_stop' | 'rest_owed' | 'cancel_order' | 'request_refund'
+  next: 'none' | 'confirm_stop' | 'rest_owed' | 'cancel_order' | 'request_refund' | 'refund_withdrawn'
   /** With `lines: 'all'`: shipping (and any fee) of the order that this cancellation does not refund, without VAT, in the order currency. */
   notCovered?: string
   replayed: boolean
@@ -226,7 +228,13 @@ export async function cancelWithRefund(input: CancelWithRefundInput, now: Date =
     select: { id: true },
   })
   const restOwed = (await readOwedCaseRests(db, made.caseId)).length > 0
-  const next = found.stage === 'STOPPING' ? 'confirm_stop'
+  const history = await db.returnCaseEvent.findMany({
+    where: { caseId: made.caseId, code: { in: ['refund_requested', 'refund_withdrawn'] } },
+    orderBy: [{ at: 'asc' }, { id: 'asc' }], select: { code: true, data: true },
+  })
+  // A person's decision stands until somebody requests a refund of the case again.
+  const withdrawn = personWithdrewRefund(history) && (refundStandsWithdrawn(history) || refunds.length === 0)
+  const next = withdrawn ? 'refund_withdrawn' : found.stage === 'STOPPING' ? 'confirm_stop'
     : restOwed ? 'rest_owed'
       : cancelWouldCloseIt(found, await neverShippingLineIds(db as never, factsLineIds([found]))) ? 'cancel_order'
         : found.stage === 'REFUND_DUE' && refunds.length === 0 ? 'request_refund'
