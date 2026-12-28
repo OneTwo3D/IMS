@@ -183,7 +183,7 @@ test('revenue not posted (no revenueDeferredDate): no chargeback, but clear paid
 
 test('deferred once, mark cleared by a full refund since undone (amount kept): the chargeback is still raised', async () => {
   const { effects, calls } = makeEffects()
-  await handleDetectedReversal(makeOrder({ revenueDeferredDate: null, unearnedRevenueAmount: 50 }), {}, effects)
+  await handleDetectedReversal(makeOrder({ revenueDeferredDate: null, unearnedRevenueAmount: 50 }), { invoiceVoided: false }, effects)
   assert.deepEqual(calls.chargeback, ['so_1'])
 })
 
