@@ -250,8 +250,9 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     await refused(made)
     const rest = await refund(made, 1000, true)
     assert.equal(rest.note.orderTotal, undefined, 'neither of two notes is the whole invoice')
-    // Neither note is held to the order total: the accounting system rounds each of its lines' net and VAT to the penny, so a line can be up to
-    // 1p (two half pennies, plus under 0.1p for the refund's own rounded net and 4dp unit price) from its exact share, on top of the other note's.
+    // Neither note is held to the order total: the accounting system rounds each of its lines' net and VAT to the penny, and the order's own VAT
+    // total is rounded once. The refund's cut of a part's net is rounded to the penny too (up to 0.5p), but the last refund takes the remainder, so
+    // that cancels between the two notes. What is left is about 0.5p of VAT for each note line plus 0.5p for the order; the bound is wider.
     const noteLines = [first, rest].reduce((sum, { note }) => sum + (note.lines as unknown[]).length, 0)
     const apart = Math.abs(Math.round((first.total + rest.total - made.total) * 100))
     t.diagnostic(`invoice ${made.total.toFixed(2)}, credit notes ${first.total.toFixed(2)} + ${rest.total.toFixed(2)}: ${apart}p apart over ${noteLines} lines`)
