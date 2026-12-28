@@ -61,7 +61,7 @@ import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
-import { exceedsNetPaidForeign, findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
+import { exceedsNetPaidForeign, findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal, refundAllowancePart, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
@@ -142,7 +142,8 @@ import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
-import { amountsCoverUnshippedGoods, countedStoreCredit, orderRefundTotals, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { amountsCoverUnshippedGoods, closingGross, countedStoreCredit, netRoundingShortfall, orderRefundTotals, ownRoundingGross, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { readRefundClosingFacts, refundLineRates } from '@/lib/domain/sales/refund-closing-facts'
 import { readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
@@ -591,6 +592,8 @@ export type CreateSalesOrderRefundResult =
       returnedRows: Array<{ productId: string; sku: string; qty: number }>
       /** A restock-at-once refund whose stock could not be booked: the goods are NOT in stock until the accounting retry books them. */
       returnStockNotBooked?: boolean
+      /** Set where this refund took the last of the order and its figure with VAT is what was left of the order's total (`closingGross`). Stored nowhere. */
+      closing?: { grossForeign: number; adjustmentForeign: number }
       /** What became of the refunded product units, in order-line units. Absent on a replay. */
       unitSplit?: RefundUnitSplit
       /** Returned units the returns inbox had already put into stock although this refund did not adopt them. */
@@ -6385,7 +6388,9 @@ export async function createSalesOrderRefund(
         quarantine: true as const,
       } as const
     }
-    const limits = refundLimits({ ...so, fxRateToBase: fxRate }, existingRefunds)
+    // An order whose total is a rounding penny below its own parts may be refunded up to the parts (netRoundingShortfall).
+    const netShortfall = netRoundingShortfall(so)
+    const limits = refundLimits({ ...so, fxRateToBase: fxRate, netShortfallForeign: netShortfall }, existingRefunds)
     // Store credit IMS cannot vouch for is not counted: a refusal says so, or the lower ceiling reads as a fault.
     const uncounted = uncountedStoreCreditReason(so, so.currency)
     const creditNotCounted = uncounted ? ` ${uncounted}` : ''
@@ -6435,7 +6440,7 @@ export async function createSalesOrderRefund(
       const storedForeign = (line: RefundRequestLine) => line.totalForeign ?? Math.round(line.totalBase * fxRate * 10000) / 10000
       const priorNetForeign = existingRefundLines.reduce((sum, line) => sum + refundBoundaryNumber(line.totalForeign), 0)
       const newNetForeign = refundLines.reduce((sum, line) => sum + storedForeign(line), 0)
-      if (exceedsNetPaidForeign(so, priorNetForeign, newNetForeign)) {
+      if (exceedsNetPaidForeign({ ...so, netShortfallForeign: netShortfall }, priorNetForeign, newNetForeign)) {
         return { error: `Refund total would exceed what the order was paid in its own currency.${creditNotCounted}`, quarantine: true as const } as const
       }
       // Earlier refunds are valued line by line at the rate each was posted at. A line whose rate cannot be established is valued conservatively:
@@ -6450,7 +6455,7 @@ export async function createSalesOrderRefund(
       const partRates = new Map<string, number>()
       const grossUp = (row: { lineId: string | null; lineKind?: string | null }, net: number, rate: number) => {
         if (net !== 0) {
-          const part = row.lineId ?? `${row.lineKind ?? 'sale'}:${rate}`
+          const part = refundAllowancePart(row.lineId, row.lineKind, rate)
           partRates.set(part, Math.max(rate, partRates.get(part) ?? 0))
         }
         return net * (1 + rate)
@@ -6470,7 +6475,8 @@ export async function createSalesOrderRefund(
       ), 0)
       // The order's total adds up figures rounded part by part, so that rounding is not money the customer never paid. (1e-6: binary float.)
       const allowance = refundRoundingAllowance(partRates.values(), currencyMinorUnits(so.currency))
-      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + 1e-6) {
+      // The same shortfall of the order's total against its parts is in the VAT-inclusive figure.
+      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + netShortfall.toNumber() + 1e-6) {
         return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}${creditNotCounted}`, quarantine: true as const } as const
       }
     }
@@ -6989,6 +6995,22 @@ export async function createSalesOrderRefund(
         return priced !== null && priced.ok ? priced.rate.toString() : null
       })
     }
+    // WHAT THE LAST REFUND OF THE ORDER COMES TO WITH VAT (closingGross): read here, under the order lock, before this refund's own row. Operator
+    // refunds only: a shop refund or a chargeback states its own money, a scheme refund its own gross. Derived, stored on no column, and the credit note is unchanged.
+    let closing: { grossForeign: number; adjustmentForeign: number } | null = null
+    if (input.deriveSaleLineNetsFromStoredBalance && !input.returnCaseRequest && !schemeTreated) {
+      const facts = await readRefundClosingFacts(tx, input.orderId, so)
+      const minorUnits = currencyMinorUnits(so.currency)
+      const own = refundLineRates(refundLines.map((refundLine, index) => ({
+        totalForeign: refundLine.totalForeign ?? Math.round(refundLine.totalBase * fxRate * 10000) / 10000,
+        reverseCharge: resolveRefundLineTaxIdentity(refundLine.lineId, refundLine.lineKind ?? 'sale', refundLine.discountTaxIdentity).reverseCharge,
+        postedTaxRate: postedLineRates[index] ?? null,
+      })))
+      if (facts && own) {
+        const figure = closingGross({ ...facts, thisNet: totalForeign, thisGross: ownRoundingGross(own, minorUnits), thisParts: refundLines.length, minorUnits })
+        if (figure.applies) closing = { grossForeign: figure.gross, adjustmentForeign: figure.adjustment }
+      }
+    }
     // The order's marks as they are before this refund's staging: a full refund clears them, and a smaller payment has to put them back.
     const stampsBefore = waits
       ? await tx.salesOrder.findUniqueOrThrow({ where: { id: input.orderId }, select: REFUND_ORDER_STAMP_SELECT })
@@ -7431,6 +7453,7 @@ export async function createSalesOrderRefund(
         loadFree: () => adoptedUnitsByProduct(tx, inboxAdoptions),
       })),
       alreadyInStock,
+      closing,
       costedShipmentsOnlyStaging,
       returnedRows,
     }
@@ -7736,6 +7759,7 @@ export async function createSalesOrderRefund(
     returnedRows,
     returnStockNotBooked,
     unitSplit: txResult.unitSplit,
+    ...(txResult.closing ? { closing: txResult.closing } : {}),
     ...(txResult.alreadyInStock?.length ? { alreadyInStock: txResult.alreadyInStock } : {}),
     ...(stagedElsewhere ? { stagedElsewhere: true as const } : {}),
     releaseEligible: txResult.releaseEligible,

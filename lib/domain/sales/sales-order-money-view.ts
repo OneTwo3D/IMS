@@ -26,6 +26,7 @@
 import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { orderDiscountReversal, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { planSplitDiscountReversal, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split-plan'
+import { closingGross, ownRoundingGross, type RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 
 // decimal-boundary-ok: display-only (these are rendering figures, rounded to the minor unit; the stored Decimals are never written back from them)
@@ -258,6 +259,8 @@ export function buildRefundRequest(
     currencyMinorUnits?: number
     priorRefundLines?: ReadonlyArray<PriorRefundLine>
     /** The order's discount (its own convention) so the preview includes the share the server reverses. */
+    /** What the order and its earlier refunds come to (`readRefundClosingFacts`): a refund that takes the last of the order is shown at what is left. */
+    closing?: RefundClosingFacts | null
     discount?: { amount: number; amountsIncludeVat: boolean; /** The discount's tax split by line rate (an order priced with the apportionment on): the reversal is then cut and taxed per rate, as the server does. */ split?: ReadonlyArray<DiscountTaxSplitEntry> | null }
     lines: ReadonlyArray<MoneyViewLine & { id: string; productId: string | null; description: string; totalBase?: number; taxRateId?: string | null }>
   },
@@ -270,15 +273,20 @@ export function buildRefundRequest(
   /** The order discount the server adds back (negative amounts), at the order's default rate; zeros when there is none. */
   discountReversal: RefundAmounts
   total: RefundAmounts
+  /** What `total.gross` differs by from the lines' own rounding, because it is what is left of the order (`closingGross`); 0 otherwise. */
+  closingAdjustment: number
 } {
   const perLine: Record<string, RefundAmounts> = {}
   const lines: RefundRequestPayloadLine[] = []
+  // Each row the server writes, with the rate it is taxed at.
+  const rated: { net: number; rate: number }[] = []
   for (const sel of selections) {
     const line = order.lines.find((l) => l.id === sel.lineId)
     if (!line) continue
     const amounts = refundLineAmounts(line, sel.qty, order.taxRatePercent, order.priorRefundLines ?? [], order.currencyMinorUnits ?? 2)
     perLine[line.id] = amounts
     if (!(sel.qty > 0)) continue
+    rated.push({ net: amounts.net, rate: lineVatRate(line, order.taxRatePercent) })
     lines.push({
       lineId: line.id,
       productId: line.productId,
@@ -304,7 +312,9 @@ export function buildRefundRequest(
       reversal: (r) => orderDiscountReversal({ discountAmount: r.discountNet, amountsIncludeVat: false, vatRate: 0, orderSaleNet: r.orderSaleNet, priorSaleNet: r.priorSaleNet, priorDiscountForeign: r.priorDiscountForeign, priorDiscountBase: r.priorDiscountBase, refundedSaleNet: r.refundedSaleNet, fxRateToBase: fx, minorUnits: order.currencyMinorUnits ?? 2 }),
     })
     const parts = plan.map((part) => {
-      const credit = creditAmounts(part.foreign, part.entry.reverseCharge ? 0 : part.entry.rate)
+      const rate = part.entry.reverseCharge ? 0 : part.entry.rate
+      rated.push({ net: -part.foreign, rate })
+      const credit = creditAmounts(part.foreign, rate)
       return { net: -credit.net, vat: -credit.vat, gross: -credit.gross }
     })
     discountReversal = sumRefundAmounts(parts)
@@ -323,6 +333,7 @@ export function buildRefundRequest(
       minorUnits: order.currencyMinorUnits ?? 2,
     })
     if (reversal.foreign > 0) {
+      rated.push({ net: -reversal.foreign, rate: Number(order.taxRatePercent ?? 0) })
       const credit = creditAmounts(reversal.foreign, Number(order.taxRatePercent ?? 0))
       discountReversal = { net: -credit.net, vat: -credit.vat, gross: -credit.gross }
     }
@@ -332,7 +343,16 @@ export function buildRefundRequest(
   if (shipping) {
     lines.push({ lineId: null, productId: null, description: 'Shipping', qty: 0, totalForeign: shippingNet, totalBase: round4(shippingNet / (order.fxRateToBase || 1)), lineKind: 'shipping' })
   }
-  return { lines, perLine, discountReversal, total: sumRefundAmounts([...Object.values(perLine), discountReversal, ...(shipping ? [shipping] : [])]) }
+  if (shipping) rated.push({ net: shippingNet, rate: Number(order.taxRatePercent ?? 0) })
+  const total = sumRefundAmounts([...Object.values(perLine), discountReversal, ...(shipping ? [shipping] : [])])
+  if (order.closing && lines.length > 0) {
+    const minorUnits = order.currencyMinorUnits ?? 2
+    const figure = closingGross({ ...order.closing, thisNet: total.net, thisGross: ownRoundingGross(rated, minorUnits), thisParts: rated.length, minorUnits })
+    if (figure.applies) {
+      return { lines, perLine, discountReversal, total: { net: total.net, vat: roundTo(figure.gross - total.net, minorUnits), gross: figure.gross }, closingAdjustment: figure.adjustment }
+    }
+  }
+  return { lines, perLine, discountReversal, total, closingAdjustment: 0 }
 }
 
 /**

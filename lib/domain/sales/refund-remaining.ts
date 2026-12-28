@@ -1,5 +1,9 @@
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
+import { currencyMinorUnits } from '@/lib/domain/math/decimal'
+import { partsRoundingBound } from '@/lib/domain/sales/refund-closing'
+import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { isMirroredFeeLine, type FeeLineCandidate } from '@/lib/domain/wms/mirrored-fee-line'
 
 /**
@@ -50,6 +54,39 @@ export function orderRefundTotals(order: { total: DecimalInput; tax: DecimalInpu
   const gross = money.plus(toDecimal(order.storeCredit))
   const net = gross.minus(toDecimal(order.tax ?? 0))
   return { net: net.lt(0) ? toDecimal(0) : net, gross, money }
+}
+
+export { closingGross, ownRoundingGross, partsRoundingBound, type RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
+
+/** An order as the check below reads it, in its own currency. */
+export type NetShortfallOrder = StoreCreditFacts & {
+  currency: string
+  totalForeign: DecimalInput
+  taxForeign: DecimalInput | null | undefined
+  shippingForeign: DecimalInput | null | undefined
+  discountAmount: DecimalInput | null | undefined
+  taxRatePercent: DecimalInput | null | undefined
+  pricesIncludeVat: boolean | null | undefined
+  shoppingLinks?: ReadonlyArray<ShoppingLinkBasis> | null
+  lines: ReadonlyArray<{ totalForeign?: DecimalInput }>
+}
+
+/**
+ * HOW FAR AN ORDER'S NET TOTAL FALLS SHORT OF ITS OWN PARTS THROUGH ROUNDING, in the order currency. An imported order's total is the shop's, its
+ * line nets and VAT are rounded one by one, so total less VAT can be a penny below the lines and shipping (less the discount), and a refund of
+ * every part was then refused. The refund ceilings are raised by exactly that shortfall, and only where it is within a minor unit for each part
+ * (`partsRoundingBound`); a larger difference is not rounding and raises nothing.
+ */
+export function netRoundingShortfall(order: NetShortfallOrder): Decimal {
+  const zero = toDecimal(0)
+  const lineNet = order.lines.reduce((sum, line) => sum.plus(toDecimal(line.totalForeign ?? 0)), zero)
+  const shipping = toDecimal(order.shippingForeign ?? 0)
+  let discount = toDecimal(order.discountAmount ?? 0)
+  if (discount.gt(0) && storedAmountsIncludeVat(order)) discount = discount.div(toDecimal(order.taxRatePercent ?? 0).plus(1))
+  const headerNet = orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net
+  const short = lineNet.plus(shipping).minus(discount).minus(headerNet).toDecimalPlaces(4)
+  const parts = order.lines.length + (shipping.gt(0) ? 1 : 0) + (discount.gt(0) ? 1 : 0)
+  return short.gt(0) && short.lte(partsRoundingBound(parts, currencyMinorUnits(order.currency))) ? short : zero
 }
 
 /**

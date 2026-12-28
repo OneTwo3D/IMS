@@ -762,6 +762,8 @@ function createClient(state: State): RefundServiceClient {
             totalBase: refund.totalBase,
             accountingRetryRequired: refund.accountingRetryRequired ?? false,
             totalsBasis: refund.totalsBasis ?? null,
+            // The closing figure's read (refund-closing-facts.ts) joins the lines.
+            ...(select.lines ? { totalForeign: state.refundLines.filter((line) => line.refundId === refund.id).reduce((sum, line) => sum + Number(line.totalForeign ?? 0), 0), lines: state.refundLines.filter((line) => line.refundId === refund.id) } : {}),
           }))
       },
       create: async ({ data }: { data: Omit<Refund, 'id'> }) => {

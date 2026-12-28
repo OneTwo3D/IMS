@@ -11,6 +11,7 @@ import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { netRoundingShortfall } from '@/lib/domain/sales/refund-remaining'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
 import {
   REFUND_ORDER_STAMP_SELECT, REFUND_SETTLEMENT_ROUTES, heldUnearnedReversalKey, markRefundSettledTx, orderStampsToRestore, parseRefundHeldEntries, refundHeldEntries,
@@ -305,6 +306,8 @@ async function correctWaitingRefundAmount(
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refundStatus: true, unearnedRevenueAmount: true,
       accountingInvoiceId: true, shippingForeign: true, lines: { select: { id: true, totalForeign: true } },
+      // As the writer's ceiling (netRoundingShortfall).
+      currency: true, totalForeign: true, taxForeign: true, discountAmount: true, taxRatePercent: true, pricesIncludeVat: true, shoppingLinks: { select: { connector: true, handLinked: true } },
       ...REFUND_ORDER_STAMP_SELECT,
     },
   })
@@ -313,7 +316,7 @@ async function correctWaitingRefundAmount(
     orderBy: { createdAt: 'desc' },
     select: { totalBase: true, totalsBasis: true, heldEntries: true },
   })
-  const limits = refundLimits(order, others)
+  const limits = refundLimits({ ...order, netShortfallForeign: netRoundingShortfall(order) }, others)
   if (limits.wouldExceed(newTotalBase.toNumber())) return { ok: false, error: 'The amount paid would take the refunds past the order total' }
   const isFull = limits.wouldBeFull(newTotalBase.toNumber())
   if (factor.gt(1) && await paysMoreThanATarget(tx, refund, order, factor)) {

@@ -6,6 +6,7 @@
  */
 import { currencyMinorUnits, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { netRoundingShortfall, type NetShortfallOrder } from '@/lib/domain/sales/refund-remaining'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
 import { exceedsNetPaidForeign, findOverAllocatedRefundTarget, netPaidForeign } from '@/lib/domain/sales/refund-target-balances'
 import { refundableShippingNet } from '@/lib/domain/sales/sales-order-money-view'
@@ -19,16 +20,18 @@ export function refundLeftToOffer(
     taxForeign: DecimalInput
     shippingForeign: DecimalInput
     fxRateToBase: DecimalInput
-  },
+  } & Partial<NetShortfallOrder>,
   refunds: ReadonlyArray<Parameters<typeof refundLimits>[1][number] & { lines: ReadonlyArray<{ lineKind?: string | null; totalForeign: DecimalInput }> }>,
 ): { shipping: number; amountLeft: number } {
-  const limits = refundLimits(order, refunds)
+  // As the writer: an order a rounding penny below its parts may be refunded up to them.
+  const netShortfallForeign = order.lines ? netRoundingShortfall(order as NetShortfallOrder) : 0
+  const limits = refundLimits({ ...order, netShortfallForeign }, refunds)
   // An earlier refund on an unknown amount basis: the server takes no further one, so there is nothing to offer.
   if (!limits.allNet) return { shipping: 0, amountLeft: 0 }
   const fx = toDecimal(order.fxRateToBase).toNumber() || 1
   const leftForeign = toDecimal(limits.stillRefundable).mul(fx).toDecimalPlaces(4).toNumber()
   return {
-    shipping: shippingToOffer(order, refunds.flatMap((refund) => refund.lines), limits, fx, leftForeign),
+    shipping: shippingToOffer({ ...order, netShortfallForeign }, refunds.flatMap((refund) => refund.lines), limits, fx, leftForeign),
     amountLeft: order.refundStatus === 'FULL' && !limits.wouldBeFull() ? leftForeign : 0,
   }
 }
@@ -39,7 +42,7 @@ export function refundLeftToOffer(
  * asked: it depends on the posting tax codes, and passes wherever the order's VAT bears the rate shipping posts under.
  */
 function shippingToOffer(
-  order: Parameters<typeof refundLeftToOffer>[0],
+  order: Parameters<typeof refundLeftToOffer>[0] & { netShortfallForeign: DecimalInput },
   priorRows: ReadonlyArray<{ lineKind?: string | null; totalForeign: DecimalInput }>,
   limits: ReturnType<typeof refundLimits>,
   fx: number,
@@ -58,7 +61,7 @@ function shippingToOffer(
   const whole = (value: number) => toDecimal(value).toDecimalPlaces(digits).toNumber()
   const left = refundableShippingNet(toDecimal(order.shippingForeign).toNumber(), prior)
   // Start at the charge left, or where money already given back against no charge (or an order a penny short of its parts) leaves less.
-  let amount = whole(Math.max(0, Math.min(left, leftForeign + REFUND_TOTAL_EPSILON * fx, netPaidForeign(order) - priorNet)))
+  let amount = whole(Math.max(0, Math.min(left, leftForeign + REFUND_TOTAL_EPSILON * fx, netPaidForeign(order) + toDecimal(order.netShortfallForeign).toNumber() - priorNet)))
   while (amount > 0 && !accepted(amount)) amount = whole(amount - unit)
   return Math.max(0, amount)
 }

@@ -182,6 +182,9 @@ import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/d
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
+import { readRefundClosingFacts } from '@/lib/domain/sales/refund-closing-facts'
+import { resolveSchemePostingSnapshot } from '@/lib/domain/sales/refund-scheme-posting'
+import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -418,6 +421,8 @@ export type SoDetail = SoRow & {
   partlyShipped?: boolean
   /** Unshipped, invoice posted, and only a refund made in IMS lets it be cancelled (see `readRefundBeforeCancel`). */
   refundBeforeCancel?: boolean
+  /** For the refund dialog's figure with VAT on a refund that takes the last of the order (`closingGross`); null where nothing is absorbed. */
+  refundClosing?: RefundClosingFacts | null
   /** The NET shipping charge still left to refund (order currency), which the refund dialog offers (see `refundLeftToOffer`). */
   refundShippingLeft?: number
   /** Marked fully refunded with this much NET still left (order currency); 0 otherwise. */
@@ -1260,6 +1265,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const partlyShipped = await isOrderPartlyShipped(db, id)
   const refundBeforeCancel = await readRefundBeforeCancel(db, id)
   const refundLeft = refundLeftToOffer(so, so.refunds)
+  // What the dialog needs to show the same figure with VAT as the writer for a refund that takes the last of the order. A scheme order states its own.
+  const refundClosing = (await resolveSchemePostingSnapshot(db, id)).scheme ? null : await readRefundClosingFacts(db, id, so)
   const storeCredit = await readOrderStoreCredit(db, id)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
@@ -1269,6 +1276,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     refundBeforeCancel,
     refundShippingLeft: refundLeft.shipping,
     refundAmountLeft: refundLeft.amountLeft,
+    refundClosing,
     refundMoney: storeCredit ? { creditForeign: storeCredit.credit.toNumber(), moneyLeftForeign: storeCredit.moneyLeft.toNumber(), notCounted: storeCredit.notCounted } : null,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
@@ -4461,6 +4469,8 @@ export async function createRefund(
   returnStock?: { bookedUnits: number; notBooked: boolean; waiting?: true; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
   recordedNetForeign?: number
+  /** The refund's VAT-inclusive figure where it took the last of the order (`closingGross`), order currency. */
+  closingGrossForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
   moneyBackAboveTotal?: string
@@ -4701,6 +4711,7 @@ export async function runRefundFollowUps(
         totalBase: refundResult.totalBase,
         creditNoteNumber: refundResult.creditNoteNumber,
         reason,
+        ...(refundResult.closing ? { closingGrossForeign: refundResult.closing.grossForeign, roundingAdjustmentForeign: refundResult.closing.adjustmentForeign } : {}),
         ...(conditionCheck && returnWarehouseId ? { returnCondition, returnWarehouseId } : {}),
       },
     })
@@ -4959,6 +4970,7 @@ export async function runRefundFollowUps(
         },
       }),
       recordedNetForeign: Math.round(refundResult.createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) * 10000) / 10000,
+      ...(refundResult.closing ? { closingGrossForeign: refundResult.closing.grossForeign } : {}),
       ...(exchangeDone ? { exchange: { lineCount: exchangeDone.lineCount, replacementGrossForeign: exchangeDone.replacementGross } } : {}),
     }
 }

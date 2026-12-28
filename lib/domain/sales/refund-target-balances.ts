@@ -238,8 +238,17 @@ export function netPaidForeign(order: { totalForeign: DecimalInput; taxForeign: 
  * Whether an operator refund's NET, in the order currency, would pass what the order was paid before VAT in that currency (the column a
  * foreign credit note posts), with every earlier refund row counted. ONE rule for the refund writer and for what the order page offers.
  */
-export function exceedsNetPaidForeign(order: Parameters<typeof netPaidForeign>[0], priorNetForeign: number, newNetForeign: number): boolean {
-  return priorNetForeign + newNetForeign > netPaidForeign(order) + REFUND_TARGET_BALANCE_EPSILON
+export function exceedsNetPaidForeign(order: Parameters<typeof netPaidForeign>[0] & { /** `netRoundingShortfall` of the order. */ netShortfallForeign?: DecimalInput }, priorNetForeign: number, newNetForeign: number): boolean {
+  return priorNetForeign + newNetForeign > netPaidForeign(order) + toDecimal(order.netShortfallForeign ?? 0).toNumber() + REFUND_TARGET_BALANCE_EPSILON
+}
+
+/**
+ * The part of an order a refund row counts as in the rounding allowance below: the order line, else shipping (ONE charge, whatever rate it is
+ * grossed up at, so a rate change between two refunds adds nothing), else its kind at its rate (the discount is taxed once per rate).
+ */
+export function refundAllowancePart(lineId: string | null | undefined, lineKind: string | null | undefined, rate: number): string {
+  if (lineId) return lineId
+  return lineKind === 'shipping' ? 'shipping' : `${lineKind ?? 'sale'}:${rate}`
 }
 
 /** One minor unit of the currency, and never less than the half penny (0.005) that both checks allow any currency: a unit of 0.001 is finer. */
