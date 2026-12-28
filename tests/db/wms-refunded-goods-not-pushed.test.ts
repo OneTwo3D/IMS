@@ -256,3 +256,24 @@ test('store credit is a payment, not a discount: a goodwill amount below the goo
   assert.equal(created.has(covered.orderId), false)
   assert.match((await linkOf(d, covered.orderId))?.lastError ?? '', /cover the value of the goods still to be sent/)
 })
+
+test('an amount, then units, on an order at the warehouse: the one task asks to cancel or else to remove the refunded units', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `rg${randomUUID().slice(0, 8)}`, 0, 100)
+  t.after(() => cleanup(d, s))
+  await sweepOnce(d)
+  await refundAmount(d, s.orderId, 200)
+  assert.deepEqual(await tasksOf(d, s.orderId), [], 'below the goods value: no task')
+  const line = await d.db.salesOrderLine.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+  const result = await d.refunds.createSalesOrderRefund(d.db, {
+    orderId: s.orderId,
+    lines: [{ lineId: line.id, productId: s.productId, description: 'Widget', qty: 1, totalForeign: 100, totalBase: 100, lineKind: 'sale' }] as never,
+    reason: 'one unit', creditNotePrefix: `CNRG-${s.orderId.slice(-8)}-`, accountingSettings: null,
+  })
+  assert.equal(result.success, true, result.success ? '' : result.error)
+  const tasks = await tasksOf(d, s.orderId)
+  assert.equal(tasks.length, 1)
+  assert.match(tasks[0]!.queryText, /please cancel warehouse order/)
+  assert.match(tasks[0]!.queryText, /remove the refunded items/)
+  assert.doesNotMatch(tasks[0]!.queryText, /nothing needs to change/)
+})

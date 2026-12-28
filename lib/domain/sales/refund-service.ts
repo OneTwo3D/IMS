@@ -7161,8 +7161,8 @@ export async function createSalesOrderRefund(
     const coversGoods = Boolean(synced) && newStatus !== 'REFUNDED' && !['SHIPPED', 'DELIVERED', 'COMPLETED'].includes(so.status)
       && createdRefundLines.some((line) => line.lineKind === 'sale')
       && await refundedAmountsCoverGoods(tx, input.orderId)
-    if (wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId
-      && (coversGoods || newStatus === 'REFUNDED' || createdRefundLines.some((line) => line.lineKind === 'sale' && line.qty > 0))) {
+    const unitsRefunded = createdRefundLines.some((line) => line.lineKind === 'sale' && line.qty > 0)
+    if (wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId && (coversGoods || newStatus === 'REFUNDED' || unitsRefunded)) {
       const orderRef = so.orderNumber ?? input.orderId
       await raiseWmsOperatorTask(tx, {
         connector: wmsLink.connector,
@@ -7170,7 +7170,7 @@ export async function createSalesOrderRefund(
         externalOrderId: wmsLink.externalOrderId,
         reason: 'REFUND_NOTE',
         queryText: coversGoods
-          ? refundCoversGoodsQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber)
+          ? refundCoversGoodsQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, unitsRefunded)
           : refundNoteQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, newStatus === 'REFUNDED'),
         dedupeBasis: `refund:${creditNoteNumber || createdRefund.id}:${newStatus === 'REFUNDED' ? 'full' : 'partial'}`,
         payload: { orderNumber: orderRef, externalOrderNumber: wmsLink.externalOrderNumber ?? null },

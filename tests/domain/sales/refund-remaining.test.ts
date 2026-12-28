@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { amountsCoverUnshippedGoods, fullRefundAllowance } from '@/lib/domain/sales/refund-remaining'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { refundCoversGoodsQuery } from '@/lib/domain/wms/operator-tasks'
 import { evaluateRefundStatusReconciliationRows } from '@/lib/domain/sales/refund-status-reconciliation'
 
 /** FULLY REFUNDED IS DECIDED BY THE MONEY LEFT: at most 0.1% of the net total, never less than 1.1p and never more than 5p. */
@@ -101,4 +102,13 @@ test('store credit is a payment: it is put back before the goods are valued', ()
   const paidByCredit = { total: 25.99, storeCredit: 80 }
   assert.equal(covers([amount(20)], paidByCredit), false)
   assert.equal(covers([amount(100)], paidByCredit), true)
+})
+
+test('the task for covered goods: an amount-only refund leaves the choice, a refund with units also asks for them to be removed', () => {
+  const amountOnly = refundCoversGoodsQuery('W1', 'SO-1', 'CN-1', false)
+  assert.match(amountOnly, /please cancel warehouse order W1; if they should still go, nothing needs to change\.$/)
+  const withUnits = refundCoversGoodsQuery('W1', 'SO-1', 'CN-1', true)
+  assert.doesNotMatch(withUnits, /nothing needs to change/)
+  assert.match(withUnits, /please cancel warehouse order W1\./)
+  assert.match(withUnits, /reduces the line quantities.*can no longer be amended automatically, please remove the refunded items/)
 })
