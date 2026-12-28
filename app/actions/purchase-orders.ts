@@ -6372,7 +6372,10 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     const ownRateNetBase = unitsOwnLines && cn.purchaseInvoice
       ? unitsNetBase(cn.purchaseInvoice, unitPieces, creditGrossBase, cn.currency)
       : null
-    const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : ownRateNetBase ? ownRateNetBase.toNumber() : resolveSupplierCreditNoteTransitBase({
+    // With no plan (nothing is sent) a bill that is reverse charge throughout still has no VAT in what was credited: the bill's VAT total is the
+    // self-accounted one, so its average would take VAT out of an amount that carries none.
+    const allReverseCharge = billTreatments.length > 0 && billTreatments.every((t) => t.reverseCharge)
+    const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : ownRateNetBase ? ownRateNetBase.toNumber() : allReverseCharge ? creditGrossBase.toNumber() : resolveSupplierCreditNoteTransitBase({
       grossBase: creditGrossBase.toNumber(),
       billSubtotalForeign: Number(cn.purchaseInvoice?.subtotalForeign ?? 0),
       billTaxForeign: Number(cn.purchaseInvoice?.taxForeign ?? 0),

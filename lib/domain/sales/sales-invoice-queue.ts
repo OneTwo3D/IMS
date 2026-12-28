@@ -23,18 +23,19 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import { storedDestinationFacts, treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands, withStampedGiftCards } from '@/lib/domain/sales/stamped-order-treatment'
 import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
+import { invoicedGiftCardsOnUpdate } from '@/lib/domain/sales/invoiced-gift-card-update'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceTreatmentRefusedError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceTreatmentRefusedError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import { isManualOrder } from '@/lib/domain/sales/manual-order'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/tax/retired-tax-code-guard'
 import { postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, updateLineTaxType, postedShippingTaxType } from '@/lib/domain/sales/posted-invoice-tax-codes'
-import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
+import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 import { resolveSalesInvoiceNumberForPost } from '@/lib/domain/accounting/sales-invoice-number'
 import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { queueSalesInvoiceUpdateForExistingAccountingInvoice } from '@/lib/domain/sales/sales-invoice-update-sync'
@@ -216,18 +217,21 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   if (posted && posted.lineCodeByRateId.size === 0 && so.lines.some((l) => l.taxRateId && !isStampedGiftCardLine(so.euVatRegimeBasis, l))) postedFallbackReason = 'record-names-no-line-rates'
   const postedAmbiguity = postedCodesAmbiguityRefusal(posted, [...so.lines.map((l) => l.taxRateId), ...(storedDiscountSplit ?? []).map((entry) => entry.taxRateId)])
   if (postedAmbiguity) throw new SalesInvoicePostedCodesAmbiguousError(postedAmbiguity, so.currency)
+  // Gift cards the posted invoice carried stay on No VAT, lines and their share of a split discount (lib/domain/sales/invoiced-gift-card-update.ts).
+  const giftCards = await invoicedGiftCardsOnUpdate(reader, so)
+  const partTaxTypeOf = (entry: DiscountTaxSplitEntry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) ?? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType })
   const discountPartsOrNull = discountSplit
     ? invoiceDiscountParts({
         split: discountSplit,
         lineAmountsIncludeTax,
         totalAmount: discountForeign,
-        taxTypeOf: (entry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) ?? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }),
+        taxTypeOf: partTaxTypeOf,
       })
     : []
   if (discountPartsOrNull === null) throw new SalesInvoiceDiscountSplitError(discountForeign, so.currency)
   // A group with no tax code would reach the sync processor and be refused there ("NOTHING WAS SENT"): refused here, so the create, edit or finalisation that queues it is rolled back with a reason.
   // The same rule the save and the finalisation ask first (discountSplitTaxCodeRefusalFor); this is the backstop under the order's own transaction.
-  const discountSplitCodeRefusal = discountSplit ? discountSplitTaxCodeRefusal(discountSplit.filter((entry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) === null), { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }, 'invoice') : null
+  const discountSplitCodeRefusal = discountSplit ? discountSplitTaxCodeRefusal(discountSplit.filter((entry) => !giftCards.isCardDiscountGroup(entry) && postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) === null), { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }, 'invoice') : null
   if (discountSplitCodeRefusal) throw new SalesInvoiceDiscountSplitTaxCodeError(discountSplitCodeRefusal, so.currency)
   const discountParts = discountPartsOrNull
 
@@ -382,6 +386,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   const euUpdate = options?.updateInTx && so.accountingInvoiceId && settings.connector === 'xero'
     ? await treatImportedOrderUpdate(reader, { accountingInvoiceId: so.accountingInvoiceId, payload: payload as unknown as TreatablePayload, order: so, feeAccount: settings.euFeeAccount, roundingAccount: settings.roundingDifferenceAccount })
     : null
+  // A document the EU treatment built has decided its own codes.
+  const uncodedMaybeCards = euUpdate?.kind !== 'treated' ? giftCards.apply(payload, discountSplit, partTaxTypeOf) : []
 
   const sentCodes = [...new Set([...payload.lines.map((l) => l.taxType), payload.shippingTaxType, payload.discountTaxType, ...(payload.discountParts ?? []).map((part) => part.taxType)].filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !isNoTaxType(c)))]
   const codeRates = sentCodes.length ? await reader.taxRate.findMany({ where: { accountingTaxType: { in: sentCodes }, active: true }, select: { accountingTaxType: true, rate: true } }) : []
@@ -528,6 +534,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
         const outcome = await queueAccountingSyncTxWithOutcome(tx, { ...queueParams, chartConnector: queueParams.chartConnector })
         // Thrown inside the transaction: the row just written goes with the edit.
         if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
+        if (outcome.queued && uncodedMaybeCards.length > 0) throw new SalesInvoiceUncertainGiftCardError(uncodedMaybeCards, so.currency)
         if (outcome.queued && euUpdate?.kind === 'refused') throw new SalesInvoiceEuTreatmentError(euUpdate.reason, so.currency)
         options.onUpdateOutcome?.(outcome)
         return outcome

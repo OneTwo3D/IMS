@@ -26,7 +26,7 @@ import {
   type PoShortResolutionValue,
   type ShortClosingShown,
 } from '@/lib/domain/purchasing/po-line-short-closing'
-import { postedBeforeLinkWarning, SHORT_CREDIT_TOLERANCE } from '@/lib/domain/purchasing/po-short-credit-link'
+import { postedNoteDifferenceWarning, postedTransitDelta, SHORT_CREDIT_TOLERANCE } from '@/lib/domain/purchasing/po-short-credit-link'
 import { shortCreditAmount } from '@/lib/domain/purchasing/short-closing-credit'
 import { PO_SHORT_TRANSIT_NOT_MAPPED } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
@@ -148,20 +148,22 @@ async function readPreview(
     for (const piece of [...pieces].reverse()) {
       const own = notes.filter((note) => note.purchaseInvoiceId === piece.bill.id)
       if (own.length === 0) continue
-      linkable.push({
-        billId: piece.bill.id,
-        billNumber: label(piece.bill),
-        gross: shortCreditAmount({ ...piece.bill, supplierCreditNotes: [] }, line.id, piece.netForeign, po.currency).gross.toNumber(),
-        notes: own.map((note) => {
-          const name = note.creditNoteNumber ?? note.reference ?? 'Credit note'
-          return {
-            id: note.id, label: name, amount: Number(note.amountForeign), posted: note.status === 'POSTED',
-            warning: note.status === 'POSTED'
-              ? postedBeforeLinkWarning({ label: name, note, bill: piece.bill, allocation: new Map([[line.id, piece.qty]]), currency: po.currency, baseCurrency, before: true })
-              : null,
-          }
-        }),
-      })
+      const gross = shortCreditAmount({ ...piece.bill, supplierCreditNotes: [] }, line.id, piece.netForeign, po.currency).gross
+      const offeredNotes: ShortClosingPreview['linkable'][number]['notes'] = []
+      for (const note of own) {
+        const name = note.creditNoteNumber ?? note.reference ?? 'Credit note'
+        offeredNotes.push({
+          id: note.id, label: name, amount: Number(note.amountForeign), posted: note.status === 'POSTED',
+          // A note of another amount cannot be linked, so there is nothing to measure.
+          warning: note.status === 'POSTED' && toDecimal(note.amountForeign).sub(gross).abs().lte(SHORT_CREDIT_TOLERANCE)
+            ? postedNoteDifferenceWarning({
+              label: name, note, bill: piece.bill, pieces: [{ poLineId: line.id, netForeign: piece.netForeign, qty: piece.qty }],
+              cleared: await postedTransitDelta(tx, note.id), currency: po.currency, baseCurrency,
+            })
+            : null,
+        })
+      }
+      linkable.push({ billId: piece.bill.id, billNumber: label(piece.bill), gross: gross.toNumber(), notes: offeredNotes })
     }
   }
 

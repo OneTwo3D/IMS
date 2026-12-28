@@ -151,6 +151,15 @@ export class SalesInvoiceExtraWithoutTaxCodeError extends SalesInvoiceDoesNotRec
   }
 }
 
+/** A line kept without VAT because it may be the gift card of the posted invoice, on an order with no VAT rate to post it on if it is not. Still a reconciliation refusal. */
+export class SalesInvoiceUncertainGiftCardError extends SalesInvoiceDoesNotReconcileError {
+  constructor(lines: ReadonlyArray<string>, currency: string) {
+    super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
+    this.message = `IMS cannot tell for certain whether ${lines.join(' and ')} is the gift card on the posted invoice, and the order names no VAT rate, so the updated invoice would carry no accounting tax type on it and the accounting system would refuse it.`
+    this.name = 'SalesInvoiceUncertainGiftCardError'
+  }
+}
+
 /**
  * A reverse-charge line with no reverse-charge sales tax type configured (o3d-hqvrp.53). The swap is what moves the line off
  * its taxable code; with the setting empty the line would keep that code and the ledger would add VAT that the reconciliation

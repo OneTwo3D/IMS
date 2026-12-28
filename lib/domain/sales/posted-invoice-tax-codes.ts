@@ -48,7 +48,7 @@ export const POSTED_INVOICE_RECORD_WHERE: Prisma.AccountingSyncLogWhereInput = {
 }
 
 const PROJECTED_LINE_KEYS = ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis', 'taxType', 'quantity', 'unitAmount', 'discountAmount', 'accountCode', 'itemCode', 'noTaxKind', 'lineAmount', 'taxAmount'] as const
-const PROJECTED_PART_KEYS = ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis', 'taxType', 'amount'] as const
+const PROJECTED_PART_KEYS = ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis', 'taxType', 'amount', 'noTaxKind'] as const
 const PROJECTED_SCALAR_KEYS = [
   'accountingInvoiceId', 'invoiceNumber', 'date', 'dateUnknown', 'dueDate', 'currency', 'currencyRateToBase', 'lineAmountsIncludeTax', 'orderTotal',
   'shippingAmount', 'shippingAccountCode', 'shippingTaxType', 'shippingTaxRateId', 'shippingTaxRateBasis', 'shippingPostedFromRateId', 'shippingPostedFromRateBasis',
@@ -217,10 +217,13 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
   if (!Array.isArray(record.lines)) return null
   const parts = Array.isArray(record.discountParts) ? record.discountParts : []
   const noRateCodes = new Set<string>()
+  // A part marked as the gift cards' share IS the no-rate group's. The goods' part may carry no rate id either (merged under the card group when the card comes first); its code is then read from the goods lines' rate.
+  let cardSharePosted = false
   for (const part of parts) {
     if (typeof part !== 'object' || part === null) continue
     const p = part as Record<string, unknown>
     const code = text(p.taxType)
+    if (code === 'NONE' && p.noTaxKind === 'gift-card-no-tax') cardSharePosted = true
     if (code && !boundRateId(p, 'taxRateId', 'postedFromRateId')) noRateCodes.add(code)
   }
   const ambiguousRateIds = new Set<string>()
@@ -244,7 +247,7 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
   return {
     lineCodeByRateId,
     discountCodeByRateId,
-    orderDefaultDiscountCode: parts.length > 0 ? (noRateCodes.size === 1 ? [...noRateCodes][0]! : text(record.discountTaxType)) : null,
+    orderDefaultDiscountCode: cardSharePosted ? 'NONE' : parts.length > 0 ? (noRateCodes.size === 1 ? [...noRateCodes][0]! : text(record.discountTaxType)) : null,
     hasDiscountParts: parts.length > 0,
     headerDiscountCode,
     shippingCode,
