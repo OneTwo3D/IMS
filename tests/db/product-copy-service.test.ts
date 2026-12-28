@@ -310,6 +310,12 @@ test('product copy service', { skip }, async (t) => {
     assert.deepEqual([kept.keptFields, kept.name, kept.stale], [['name', 'slug', 'seo.noindex'], 'Deutsch', true])
     assert.deepEqual(await row(id, 'de'), german)
 
+    // The same German text, said to be made from the present English: the mark goes only while WooCommerce masters translations.
+    const same = fields({ slug: slug('kept-de'), name: 'Deutsch' })
+    assert.equal(ok(await imported(id, 'de', same)).stale, true)
+    await masters([])
+    assert.equal(ok(await imported(id, 'de', same)).stale, false)
+
     await masters(['seo'])
     const other = ok(await imported(id, 'en', fields({ slug: slug('kept-again'), name: 'Shop name 2' }, { description: 'Shop meta 2' })))
     assert.deepEqual([other.keptFields, other.name, other.slug, other.seo.description], [['slug', 'seo.description'], 'Shop name 2', slug('kept-shop'), 'Shop meta'])

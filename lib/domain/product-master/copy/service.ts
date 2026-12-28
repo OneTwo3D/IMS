@@ -327,7 +327,8 @@ export async function saveImportedCopy(args: {
       const next = keeping(fields, stored, keptFields)
       if (changedFields(stored, next).length === 0) {
         // The same text, now known to be made from the present English: the mark goes. No text changes, so a lock does not stand in the way.
-        return locale !== SOURCE_LOCALE && sourceHash && sourceHash === english && current.sourceHash !== sourceHash ? 'rehash' : 'unchanged'
+        // Not where the IMS masters translations: such a copy is kept whole, the mark with it.
+        return locale !== SOURCE_LOCALE && masters.translations === 'woo' && sourceHash && sourceHash === english && current.sourceHash !== sourceHash ? 'rehash' : 'unchanged'
       }
       if (current.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so the import does not replace it.')
       return { fields: next }

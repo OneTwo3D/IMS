@@ -233,10 +233,9 @@ test('what a person must know about pages, barcodes, pictures and text is listed
     sku: 'A', gtin: '5012345678900', visibility: 'catalog', status: 'draft', brand_ids: [brand.en, other.en],
     swatches: { kind: 'image' },
     seo: { title: null, description: null, focus_keyphrase: null, noindex: true, canonical: null },
-    description: '<p>Hello [gallery ids="1"] [nope]</p><video src="https://youtu.be/abc?secret=1"></video><iframe src="http://bad.example/x"></iframe><marquee>moving</marquee>',
+    description: '<p>Hello [gallery ids="1"] [nope a="1"]</p><video src="https://youtu.be/abc?secret=1"></video><iframe src="http://bad.example/x"></iframe><marquee>moving</marquee>',
     images: [{ id: '1', url: null, alt: null }],
-    slug: 'A_Slug',
-  }, ['en', 'de'], (locale) => (locale === 'de' ? { machine: null, images: [{ id: '2', url: 'https://shop.example/de.jpg', alt: null }] } : {}))
+  }, ['en', 'de'], (locale) => (locale === 'de' ? { machine: null, images: [{ id: '2', url: 'https://shop.example/de.jpg', alt: null }] } : { slug: 'A_Slug' }))
   shop.family({ sku: 'B', gtin: '123', slug: 'same' }, ['en', 'fr'], (locale) => (locale === 'fr' ? { machine: { untouched: false, source_current: false } } : { slug: 'same' }))
   shop.family({ sku: 'C', gtin: '4006381333931' }, ['en'], () => ({ slug: 'same' }))
   const result = await plan(shop)
