@@ -532,8 +532,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       const { order, payload } = await posted({ country: 'GB', items: [{ price: '5000.00' }] })
       assert.ok(Number(order.shippingForeign) > 0, 'shipping is charged')
       const note = await refunded(order, full)
-      // Both count as a FULL refund: the shipping is under 0.1% of the order.
-      assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).refundStatus, 'FULL')
+      // A kept shipping charge is money left to refund, so however large the order it is not fully refunded.
+      assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).refundStatus, full ? 'FULL' : 'PARTIAL')
       assert.equal(note.orderTotal, full ? payload.orderTotal : undefined)
       if (!full) continue
       // The PDF of the queued note is planned with the same total as the posting. A penny more on the stored payload must show on it.
