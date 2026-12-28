@@ -1,25 +1,27 @@
-import { combinationKey, countVariantCombinations, createCombinationReader, MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, parseOptionValues, variantCombinations } from '@/lib/products/variant-combinations'
+import { combinationKey, combinationKeysInAnyOrder, countVariantCombinations, createCombinationReader, MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, parseOptionValues, variantCombinations } from '@/lib/products/variant-combinations'
 
 /**
  * THE OLD VARIANT OPTIONS AS ATTRIBUTES. A variable product holds its options as `ProductOption` rows (a name and comma-separated values) and a variant says which values it is only in its
  * name. This reads both into list attributes used for variations and, per variant, its values. It writes nothing and changes nothing in `ProductOption`.
  *
- * Nothing is guessed: a variant whose name is not exactly one combination has no values (`null`), and options that cannot become codes without losing one of them are refused.
+ * Nothing is guessed: a variant whose name is not exactly one combination has no values (`null`), in whatever order of the options the name is read, and options that cannot become codes without
+ * losing one of them are refused.
  */
 export type OptionRow = { name: string; values: string; sortOrder: number }
 export type OptionAttribute = { code: string; label: string; position: number; values: { code: string; label: string; position: number }[] }
 export type OptionVariant = { sku: string; values: { attribute: string; value: string }[] | null }
-/** `repeated`: the variants whose names read as the same combination; none of them is given values. */
-export type OptionsAsAttributes = { ok: true; attributes: OptionAttribute[]; variants: OptionVariant[]; repeated: string[] } | { ok: false; why: string }
+/** `repeated`: the variants whose names read as the same combination. `ambiguous`: those whose name reads as more than one, with those readings. None of either is given values. */
+export type OptionsAsAttributes = { ok: true; attributes: OptionAttribute[]; variants: OptionVariant[]; repeated: string[]; ambiguous: { sku: string; readings: NonNullable<OptionVariant['values']>[] }[] } | { ok: false; why: string }
 
 const slug = (label: string) =>
   label.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9_]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 200)
 
 /**
- * Lower case a-z, 0-9 and hyphens, accents dropped: the form an attribute's or a value's code has. A `+` that would be lost, leaving the code of the text without it, is written `plus`
+ * THE ONE RULE FOR THE CODE of an attribute and of a value, whether it comes from an old option or from a term of the shop (import/taxonomy.ts), so that one thing cannot get two codes.
+ * Lower case a-z, 0-9 and hyphens, accents dropped. A `+` that would be lost, leaving the code of the text without it, is written `plus`
  * ("PLA+" is `pla-plus`). It depends on the text alone, so not on which product is read first.
  */
-const codeOf = (label: string) =>
+export const codeOf = (label: string) =>
   label.includes('+') && slug(label) === slug(label.replaceAll('+', '')) ? slug(label.replaceAll('+', ' plus ')) : slug(label)
 
 /** The labels with their codes, the same label (in any letter case) once; or the label that cannot have a code of its own. */
@@ -55,11 +57,18 @@ export function attributesFromOptions(parentName: string, options: readonly Opti
   const axes = attributes.map((attribute) => attribute.values.map((value) => value.label))
   const combinations = attributes.length === 0 ? [] : variantCombinations(axes)
   const read = createCombinationReader(parentName, axes)
+  const byKey = new Map(combinations.map((combination) => [combinationKey(combination), combination]))
+  const valuesOf = (labels: string[]) => labels.map((label, index) => {
+    const attribute = attributes[index]!
+    return { attribute: attribute.code, value: attribute.values.find((value) => combinationKey([value.label]) === combinationKey([label]))!.code }
+  })
   const readings = variants.map((variant) => {
     const match = read([variant]).match
-    const hits = combinations.map((combination) => ({ combination, found: match(combination) })).filter((hit) => hit.found !== null)
-    // A name that reads as two combinations answers for both, the second as a look-alike: neither is taken.
-    return { sku: variant.sku, exact: hits.length === 1 && 'exists' in hits[0]!.found! ? hits[0]!.combination : null }
+    const hits = combinations.filter((combination) => match(combination) !== null)
+    // What the name reads as in the listed order, and in any other: the listed order is not preferred.
+    const keys = new Set([...hits.map(combinationKey), ...combinationKeysInAnyOrder(parentName, variant.name, axes).filter((key) => byKey.has(key))])
+    const only = keys.size === 1 && hits.length === 1 && 'exists' in match(hits[0]!)! ? hits[0]! : null
+    return { sku: variant.sku, exact: only, several: keys.size > 1 ? [...keys].sort().map((key) => valuesOf(byKey.get(key)!)) : null }
   })
   const count = new Map<string, number>()
   for (const { exact } of readings) if (exact) count.set(combinationKey(exact), (count.get(combinationKey(exact)) ?? 0) + 1)
@@ -68,12 +77,7 @@ export function attributesFromOptions(parentName: string, options: readonly Opti
     ok: true,
     attributes,
     repeated: readings.filter(({ exact }) => isRepeated(exact)).map(({ sku }) => sku),
-    variants: readings.map(({ sku, exact }) => ({
-      sku,
-      values: exact && !isRepeated(exact) ? exact.map((label, index) => {
-        const attribute = attributes[index]!
-        return { attribute: attribute.code, value: attribute.values.find((value) => combinationKey([value.label]) === combinationKey([label]))!.code }
-      }) : null,
-    })),
+    ambiguous: readings.flatMap(({ sku, several }) => (several ? [{ sku, readings: several }] : [])),
+    variants: readings.map(({ sku, exact }) => ({ sku, values: exact && !isRepeated(exact) ? valuesOf(exact) : null })),
   }
 }

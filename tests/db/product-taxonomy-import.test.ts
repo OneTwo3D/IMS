@@ -26,6 +26,7 @@ async function setup() {
     ...(await import('@/lib/domain/product-master/taxonomy/attributes')),
     ...(await import('@/lib/domain/product-master/import/taxonomy')),
     ...(await import('@/lib/domain/product-master/import/term-links')),
+    ...(await import('@/lib/domain/product-master/import/door')),
   }
 }
 
@@ -131,15 +132,15 @@ test('the import of the taxonomy', { skip }, async (t) => {
   })
 
   await t.test('an attribute keeps what WooCommerce does not know, and a value keeps its colour', async () => {
-    const attribute = { code: `${RUN}-colour`, label: { en: 'Colour' }, type: 'list' as const, usedForVariations: true, filterable: false, swatchKind: 'none' as const, unit: null, position: 0 }
+    const attribute = { label: { en: `${RUN} Colour` }, type: 'list' as const, usedForVariations: true, filterable: false, swatchKind: 'none' as const, unit: null, position: 0 }
     const { id } = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_colour`, attribute }))
     assert.deepEqual(await linksTo(id), ['attribute en pa_colour'])
-    await db.productAttribute.update({ where: { id }, data: { filterable: true, swatchKind: 'colour', label: { en: 'Colour', de: 'Farbe' } } })
-    ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_colour`, attribute: { ...attribute, label: { en: 'Color' } } }))
+    await db.productAttribute.update({ where: { id }, data: { filterable: true, swatchKind: 'colour', label: { en: `${RUN} Colour`, de: 'Farbe' } } })
+    ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_colour`, attribute: { ...attribute, label: { en: `${RUN} Color` } } }))
     const stored = await db.productAttribute.findUniqueOrThrow({ where: { id } })
-    assert.deepEqual([stored.filterable, stored.swatchKind, stored.label], [true, 'colour', { en: 'Color', de: 'Farbe' }])
+    assert.deepEqual([stored.code, stored.filterable, stored.swatchKind, stored.label], [`${RUN}-colour`, true, 'colour', { en: `${RUN} Color`, de: 'Farbe' }])
 
-    const value = { attributeId: id, code: `${RUN}-red`, label: { en: 'Red' }, swatchHex: '#ff0000', position: 1 }
+    const value = { attributeId: id, label: { en: 'Red' }, swatchHex: '#ff0000', position: 1 }
     const red = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v1']), value }))
     ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v1']), value: { ...value, swatchHex: null } }))
     assert.equal((await db.productAttributeValue.findUniqueOrThrow({ where: { id: red.id } })).swatchHex, '#ff0000')
@@ -187,25 +188,52 @@ test('the import of the taxonomy', { skip }, async (t) => {
     assert.deepEqual((await db.productCategoryCopy.findFirstOrThrow({ where: { categoryId } })).seo, kept)
   })
 
-  await t.test('rows found by code are not renamed: another English label is refused, and what a product names itself leaves the spelling and position', async () => {
-    const attribute = { code: `${RUN}-material`, label: { en: 'Material' }, type: 'list' as const, usedForVariations: false, filterable: false, swatchKind: 'none' as const, unit: null, position: 2 }
+  await t.test('rows found by code are not renamed: another English label is refused, and what a product names itself changes none that is there', async () => {
+    const attribute = { label: { en: `${RUN} Material` }, type: 'list' as const, usedForVariations: false, filterable: false, swatchKind: 'none' as const, unit: null, position: 2 }
     const { id } = ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute }))
-    const again = { ...attribute, label: { en: ' MATERIAL ', de: 'Werkstoff' }, position: 7 }
-    assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute: again })), { id, kept: [] })
-    const stored = await db.productAttribute.findUniqueOrThrow({ where: { id } })
-    assert.deepEqual([stored.position, stored.label], [2, { en: 'Material', de: 'Werkstoff' }])
-    const other = refused(await s.importAttribute({ connector: shop, taxonomy: null, attribute: { ...attribute, label: { en: 'Matter' } } }), 'name_taken')
-    assert.ok(other.includes('Material') && other.includes('Matter'), other)
-    refused(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_material`, attribute: { ...attribute, label: { en: 'Matter' } } }), 'name_taken')
+    const stored = () => db.productAttribute.findUniqueOrThrow({ where: { id } })
+    const made = await stored()
+    // No label in any language, type or position: what differs is only named.
+    const again = { ...attribute, label: { en: ` ${RUN} MATERIAL `, de: 'Werkstoff' }, usedForVariations: true, position: 7 }
+    assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute: again })), { id, kept: ['en', 'de', 'settings'] })
+    assert.deepEqual(await stored(), made, 'nothing of it was written')
+    assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute })), { id }, 'and nothing is named where nothing differs')
+    const other = refused(await s.importAttribute({ connector: shop, taxonomy: null, attribute: { ...attribute, label: { en: `${RUN} Material!` } } }), 'name_taken')
+    assert.ok(other.includes(`${RUN} Material!`), other)
+    refused(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_material`, attribute: { ...attribute, label: { en: `${RUN} Material!` } } }), 'name_taken')
 
     // Two products whose own values come to one code.
-    const value = { attributeId: id, code: 'pla-matte', label: { en: 'PLA matte' }, position: 0 }
+    const value = { attributeId: id, label: { en: 'PLA matte' }, position: 0 }
     const first = ok(await s.importAttributeValue({ connector: shop, terms: [], value }))
     const read = () => db.productAttributeValue.findUniqueOrThrow({ where: { id: first.id } })
     const before = await read()
     refused(await s.importAttributeValue({ connector: shop, terms: [], value: { ...value, label: { en: 'PLA-matte' }, position: 3 } }), 'name_taken')
-    assert.deepEqual(ok(await s.importAttributeValue({ connector: shop, terms: [], value: { ...value, label: { en: 'pla MATTE' }, position: 3 } })), { id: first.id, kept: [] })
+    assert.deepEqual(ok(await s.importAttributeValue({ connector: shop, terms: [], value: { ...value, label: { en: 'pla MATTE', de: 'Matt' }, swatchHex: '#000000', position: 3 } })), { id: first.id, kept: ['en', 'de', 'settings'] })
     assert.deepEqual(await read(), before, 'nothing of it was written')
+  })
+
+  await t.test('a term and an old option come to one code, made from the name and never from the shop\'s slug', async () => {
+    const attributeId = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_plus`, attribute: { label: { en: `${RUN} Plus` }, type: 'list', usedForVariations: false, filterable: false, swatchKind: 'none', unit: null, position: 0 } })).id
+    // The shop's slug of "PLA+" is `pla`; an entry that was handed it must not use it.
+    const fromShop = { attributeId, code: 'pla', label: { en: 'PLA+' } }
+    const term = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'plus']), value: fromShop }))
+    assert.equal(ok(await s.importAttributeValue({ connector: shop, terms: [], value: { attributeId, label: { en: 'PLA+' } } })).id, term.id)
+    const plain = ok(await s.importAttributeValue({ connector: shop, terms: [], value: { attributeId, label: { en: 'PLA' } } }))
+    assert.notEqual(plain.id, term.id)
+    assert.deepEqual((await db.productAttributeValue.findMany({ where: { attributeId }, orderBy: { code: 'asc' } })).map((row) => row.code), ['pla', 'pla-plus'])
+  })
+
+  await t.test('a part that is not written refuses nothing: a name or a code that the IMS keeps', async () => {
+    ok(await s.importBrand({ connector: shop, terms: terms(['en', 'k1']), name: `${RUN} Kept One` }))
+    const two = ok(await s.importBrand({ connector: shop, terms: terms(['en', 'k2']), name: `${RUN} Kept Two` })).id
+    const attributeId = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_held`, attribute: { label: { en: `${RUN} Held` }, type: 'list', usedForVariations: false, filterable: false, swatchKind: 'none', unit: null, position: 0 } })).id
+    const value = { attributeId, label: { en: 'Old' }, swatchHex: null, position: 0 }
+    const valueId = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'held']), value })).id
+    ok(await s.importProductAttributes({ productId: await product(), assignments: [{ attributeId, valueId }] }))
+    await masters(['taxonomy'])
+    assert.deepEqual(ok(await s.importBrand({ connector: shop, terms: terms(['en', 'k2']), name: `${RUN} Kept One` })), { id: two, kept: ['name'] })
+    assert.deepEqual(ok(await s.saveAttributeValue({ ...value, id: valueId, code: 'other' }, undefined, s.IMPORT_DOOR)), { id: valueId, kept: ['settings'] })
+    assert.equal((await db.productAttributeValue.findUniqueOrThrow({ where: { id: valueId } })).code, 'old')
   })
 
   await t.test('only the mark itself opens the import door', async () => {
@@ -214,7 +242,7 @@ test('the import of the taxonomy', { skip }, async (t) => {
     assert.equal(await db.brand.count({ where: { name: `${RUN} Forged` } }), 0)
   })
 
-  await t.test('the map is the one stored when the save writes, and a switch waits for a save under way', async () => {
+  await t.test('a save waits for a switch of the map under way and judges by the stored map', async () => {
     const { id } = ok(await s.importBrand({ connector: shop, terms: terms(['en', 'b6']), name: `${RUN} Held` }))
     let pending: ReturnType<typeof s.importBrand> | undefined
     await db.$transaction(async (tx) => {
@@ -235,6 +263,8 @@ test('the import of the taxonomy', { skip }, async (t) => {
     refused(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: ['1'], total: 2 }), 'conflict')
     refused(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: ['1', '1'], total: 2 }), 'conflict')
     refused(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: [], total: 0 }), 'conflict')
+    ok(await s.linkTerm({ connector: own, kind: 'brand', locale: 'en', externalTermId: '2', imsId: brandId }))
+    refused(await s.removeLinksOfGoneTerms({ connector: own, kinds: ['brand', 'attribute' as never], externalTermIds: ['1'], total: 1 }), 'invalid')
     assert.deepEqual(await left(), ['1', '2', '3'])
     assert.deepEqual(ok(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: ['1', '3'], total: 2 })), { removed: 1 })
     assert.deepEqual(await left(), ['1', '3'])
@@ -245,8 +275,8 @@ test('the import of the taxonomy', { skip }, async (t) => {
     const [first, second] = [await category('A'), await category('B')]
     const brand = ok(await s.importBrand({ connector: shop, terms: terms(['en', 'b4']), name: `${RUN} Cinder` })).id
     const tag = ok(await s.importTag({ connector: shop, terms: terms(['en', 't3']), name: `${RUN} Spare` })).id
-    const axis = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_size`, attribute: { code: `${RUN}-size`, label: { en: 'Size' }, type: 'list', usedForVariations: true, filterable: true, swatchKind: 'none', unit: null, position: 1 } })).id
-    const value = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v2']), value: { attributeId: axis, code: `${RUN}-small`, label: { en: 'Small' } } })).id
+    const axis = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_size`, attribute: { label: { en: `${RUN} Size` }, type: 'list', usedForVariations: true, filterable: true, swatchKind: 'none', unit: null, position: 1 } })).id
+    const value = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v2']), value: { attributeId: axis, label: { en: 'Small' } } })).id
     const parent = await product({ type: 'VARIABLE' })
     const variant = await product({ type: 'VARIANT', parentId: parent })
     const write = async () => [
@@ -270,6 +300,8 @@ test('the import of the taxonomy', { skip }, async (t) => {
     const unlinked = await product({ categoryId: first })
     assert.deepEqual(ok(await s.importProductCategories({ productId: unlinked, categoryIds: [], primaryCategoryId: null })), { kept: ['categories'] })
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: unlinked } })).categoryId, first)
+    // A product in no category had nothing to keep.
+    assert.deepEqual(ok(await s.importProductCategories({ productId: await product(), categoryIds: [], primaryCategoryId: null })), { kept: [] })
 
     await masters(['taxonomy'])
     for (const result of await write()) ok(result)
@@ -290,8 +322,8 @@ test('the import of the taxonomy', { skip }, async (t) => {
   await t.test('a link goes with its row, however the row is deleted', async () => {
     const brand = ok(await s.importBrand({ connector: shop, terms: terms(['en', 'x-brand']), name: `${RUN} Gone` })).id
     const tag = ok(await s.importTag({ connector: shop, terms: terms(['en', 'x-tag']), name: `${RUN} Gone` })).id
-    const attribute = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_gone`, attribute: { code: `${RUN}-gone`, label: { en: 'Gone' }, type: 'list', usedForVariations: false, filterable: false, swatchKind: 'none', unit: null, position: 0 } })).id
-    const value = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'x-value']), value: { attributeId: attribute, code: 'x', label: { en: 'X' } } })).id
+    const attribute = ok(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_gone`, attribute: { label: { en: `${RUN} Gone` }, type: 'list', usedForVariations: false, filterable: false, swatchKind: 'none', unit: null, position: 0 } })).id
+    const value = ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'x-value']), value: { attributeId: attribute, label: { en: 'X' } } })).id
     const categoryId = await category('Gone')
     ok(await s.linkTerm({ connector: shop, kind: 'category', locale: 'en', externalTermId: `${RUN}-x-category`, imsId: categoryId }))
     const count = () => db.shoppingTermLink.count({ where: { connector: shop, imsId: { in: [brand, tag, attribute, value, categoryId] } } })

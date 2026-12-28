@@ -90,7 +90,9 @@ export async function saveTerm(kind: TermKind, input: TermInput, userId: string 
     if (data.id) await lockRows(tx, kind.table, [data.id], 'NO KEY UPDATE')
     let current = data.id ? await rows.findUnique({ where: { id: data.id } }) : null
     if (data.id && !current) return refuse('not_found', `There is no such ${kind.noun}.`)
-    const holder = await rows.findUnique({ where: { nameNormalized } })
+    // A name that the IMS keeps is not the one to look for: what is not written refuses nothing.
+    const lookedFor = isImport(door) && current && masters.taxonomy === 'ims' ? current.nameNormalized : nameNormalized
+    const holder = await rows.findUnique({ where: { nameNormalized: lookedFor } })
     if (holder && holder.id !== current?.id) {
       // The same create sent again finds what it made. The import takes what has the name, whatever its spelling and texts.
       const same = (row: Term) => !data.id && (isImport(door) || (row.name === data.name && mergeCopy(row.copy as TermCopy, data.copy).changed.length === 0))
@@ -99,7 +101,7 @@ export async function saveTerm(kind: TermKind, input: TermInput, userId: string 
       // Taken by name: locked as a given id is, and read again, so that nothing is written over a save made meanwhile.
       await lockRows(tx, kind.table, [holder.id], 'NO KEY UPDATE')
       current = await rows.findUnique({ where: { id: holder.id } })
-      if (!current || current.nameNormalized !== nameNormalized) return refuse('conflict', `Not saved: the ${kind.noun} was changed in the meantime. The save can be repeated.`)
+      if (!current || current.nameNormalized !== nameNormalized) return refuse('busy', `Not saved: the ${kind.noun} was changed in the meantime. The save can be repeated.`)
       if (!same(current)) return taken()
     }
     const named = { ...data.copy }

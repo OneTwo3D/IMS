@@ -84,6 +84,20 @@ function readValues(text: string, values: string[][], ordered: boolean): string[
   return found
 }
 
+/**
+ * Every combination that a child name reads as with the attributes in ANY order, as `combinationKey`s: for a caller that may not take the listed order's reading over another one (the product
+ * import). `createCombinationReader` above does take it, and is unchanged.
+ */
+export function combinationKeysInAnyOrder(parentName: string, childName: string, optionValues: string[][]): string[] {
+  if (optionValues.length === 0) return []
+  const values = optionValues.map((list) => [...new Set(list.map(normaliseCombinationText))])
+  const fewest = values.reduce((sum, list) => sum + Math.min(...list.map(wordCount)), 0)
+  const most = values.reduce((sum, list) => sum + Math.max(...list.map(wordCount)), 0)
+  const texts = (childNameSuffixes(childName, parentName) ?? [childName]).map(normaliseCombinationText)
+  const found = texts.filter((text) => wordCount(text) >= fewest && wordCount(text) <= most).flatMap((text) => readValues(text, values, false))
+  return [...new Set(found.map((combination) => JSON.stringify(combination)))]
+}
+
 /** True when every value of the combination appears in `text` as whole words, each in its own place. */
 function holdsAll(text: string, combination: string[]): boolean {
   let rest = ` ${text} `

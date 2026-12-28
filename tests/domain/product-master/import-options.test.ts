@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { attributesFromOptions } from '@/lib/domain/product-master/import/options'
+import { attributesFromOptions, codeOf } from '@/lib/domain/product-master/import/options'
 
 const option = (name: string, values: string, sortOrder = 0) => ({ name, values, sortOrder })
 const variant = (sku: string, name: string) => ({ sku, name })
@@ -62,5 +62,28 @@ test('variants whose names read as one combination are given no values, and are 
 })
 
 test('a product without options has no attributes and reads no variant', () => {
-  assert.deepEqual(attributesFromOptions('P', [], [variant('S1', 'P - Red')]), { ok: true, attributes: [], repeated: [], variants: [{ sku: 'S1', values: null }] })
+  assert.deepEqual(attributesFromOptions('P', [], [variant('S1', 'P - Red')]), { ok: true, attributes: [], repeated: [], ambiguous: [], variants: [{ sku: 'S1', values: null }] })
+})
+
+test('a name that reads as two combinations in some order of the options is given no values, and is listed with both', () => {
+  const kit = (first: string, second: string) => [option(first, 'Red,Black'), option(second, 'Red,Black', 1)]
+  for (const options of [kit('Primary', 'Accent'), kit('Accent', 'Primary')]) {
+    const result = mapped(attributesFromOptions('P', options, [variant('S1', 'P - Red Black'), variant('S2', 'P - Black Red'), variant('S3', 'P - Red Red')]))
+    assert.deepEqual(result.variants.map(({ values }) => values?.map(({ value }) => value) ?? null), [null, null, ['red', 'red']])
+    assert.deepEqual(result.ambiguous.map(({ sku, readings }) => [sku, readings.map((reading) => reading.map(({ value }) => value).join(' ')).sort()]), [['S1', ['black red', 'red black']], ['S2', ['black red', 'red black']]])
+    assert.deepEqual(result.repeated, [])
+  }
+})
+
+test('a name with one reading in any order is read, and a second reading in another order only is not passed over', () => {
+  const read = (values: [string, string], name: string) => mapped(attributesFromOptions('P', [option('A', values[0]), option('B', values[1], 1)], [variant('S', `P - ${name}`)]))
+  assert.deepEqual(read(['Red,Blue', 'Small,Large'], 'Large Red').variants[0]!.values, [{ attribute: 'a', value: 'red' }, { attribute: 'b', value: 'large' }])
+  // "Matte Black" in the listed order is one combination; the other order gives another.
+  const two = read(['Matte,Black', 'Black,Matte'], 'Matte Black')
+  assert.equal(two.variants[0]!.values, null)
+  assert.equal(two.ambiguous.length, 1)
+})
+
+test('the one rule for a code', () => {
+  assert.deepEqual(['PLA+', 'PLA', 'Matte Black'].map(codeOf), ['pla-plus', 'pla', 'matte-black'])
 })

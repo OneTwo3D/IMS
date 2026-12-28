@@ -523,7 +523,7 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
     await db.setting.update({ where: { key: SETTING }, data: { value: '{"translations":"ims"}' } })
     const german = { de: { slug: `${tag}-adopt-de`, description: null, seo: { titleOverride: null, description: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } } }
     const made = await db.brand.create({ data: { name: `${tag} Adopt`, nameNormalized: `${tag} adopt` } })
-    const attribute = await db.productAttribute.create({ data: { code: `${tag}-adopt`, label: { en: 'Adopt' }, type: 'list', position: 0 } })
+    const attribute = await db.productAttribute.create({ data: { code: `${tag}-adopt`, label: { en: `${tag} Adopt` }, type: 'list', position: 0 } })
     const held = await db.productAttributeValue.create({ data: { attributeId: attribute.id, code: 'v', label: { en: 'V' } } })
 
     /** The person's save holds the row; the import is started, waits, and goes on when the save has committed. */
@@ -546,15 +546,15 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
     assert.deepEqual([stored.name, stored.copy], [`${tag} ADOPT`, german])
 
     const imported = await against(
-      (tx) => tx.productAttribute.update({ where: { id: attribute.id }, data: { label: { en: 'Adopt', de: 'Von Hand' } } }),
-      () => imports.importAttribute({ connector, taxonomy: null, attribute: { code: `${tag}-adopt`, label: { en: 'Adopt' }, type: 'list', usedForVariations: true, filterable: false, swatchKind: 'none', unit: null, position: 0 } }),
+      (tx) => tx.productAttribute.update({ where: { id: attribute.id }, data: { label: { en: `${tag} Adopt`, de: 'Von Hand' } } }),
+      () => imports.importAttribute({ connector, taxonomy: `${tag}-pa_adopt`, attribute: { label: { en: `${tag} Adopt` }, type: 'list', usedForVariations: true, filterable: false, swatchKind: 'none', unit: null, position: 0 } }),
     )
     assert.ok(imported.ok, JSON.stringify(imported))
-    assert.deepEqual((await db.productAttribute.findUniqueOrThrow({ where: { id: attribute.id } })).label, { en: 'Adopt', de: 'Von Hand' })
+    assert.deepEqual((await db.productAttribute.findUniqueOrThrow({ where: { id: attribute.id } })).label, { en: `${tag} Adopt`, de: 'Von Hand' })
 
     const valued = await against(
       (tx) => tx.productAttributeValue.update({ where: { id: held.id }, data: { label: { en: 'V', de: 'Von Hand' } } }),
-      () => imports.importAttributeValue({ connector, terms: [], value: { attributeId: attribute.id, code: 'v', label: { en: 'V' }, swatchHex: '#000000' } }),
+      () => imports.importAttributeValue({ connector, terms: [{ locale: 'en', externalTermId: 'v' }], value: { attributeId: attribute.id, label: { en: 'V' }, swatchHex: '#000000' } }),
     )
     assert.ok(valued.ok, JSON.stringify(valued))
     const last = await db.productAttributeValue.findUniqueOrThrow({ where: { id: held.id } })

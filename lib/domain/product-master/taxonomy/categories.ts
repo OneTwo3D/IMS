@@ -34,8 +34,8 @@ export async function setProductCategories(args: { productId: string; categoryId
     if (found.length !== categoryIds.length) return refuse('invalid', 'One of the categories does not exist.')
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { categoryId: true, categoryLinks: { select: { categoryId: true } } } })
     const linksSame = product.categoryLinks.map((link) => link.categoryId).sort().join() === categoryIds.join()
-    // The import finding no category takes nothing away, whether or not the product has category links, and says so.
-    if (isImport(door) && categoryIds.length === 0) return { ok: true, value: { kept: ['categories'] } }
+    // The import finding no category takes nothing away, whether or not the product has category links, and says where there was something to keep.
+    if (isImport(door) && categoryIds.length === 0) return { ok: true, value: { kept: product.categoryId !== null || product.categoryLinks.length > 0 ? ['categories'] : [] } }
     if (linksSame && product.categoryId === primaryCategoryId) return done
     const barred = await gate.onChange(tx)
     if (barred) return barred

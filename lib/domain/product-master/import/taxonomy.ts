@@ -7,6 +7,7 @@ import { saveTag, setProductTags } from '../taxonomy/tags'
 import type { TermInput, TermSeo } from '../taxonomy/terms'
 import type { ShopLocale } from '../copy/types'
 import { IMPORT_DOOR } from './door'
+import { codeOf } from './options'
 import { linkTerm, prepareLink, readTermLinks, type ExternalTerm, type TermLinkKind } from './term-links'
 
 /**
@@ -71,22 +72,34 @@ export async function importTag({ connector, terms, name, copy, userId }: TermAr
   })
 }
 
-/** `taxonomy`: the attribute's taxonomy name in the shop (`pa_...`), which it is linked by; null for an attribute a product names in its own words, which has nothing to link. */
-export async function importAttribute(args: { connector: string; taxonomy: string | null; attribute: Omit<AttributeInput, 'id'>; userId?: string }): Promise<ImportedTerm> {
+/**
+ * `taxonomy`: the attribute's taxonomy name in the shop (`pa_...`), which it is linked by; null for an attribute a product names in its own words, which has nothing to link. The code is made
+ * from the English label (`codeOf`, the rule of the old options too); a row that is linked keeps the code it has.
+ */
+export async function importAttribute(args: { connector: string; taxonomy: string | null; attribute: Omit<AttributeInput, 'id' | 'code'>; userId?: string }): Promise<ImportedTerm> {
   const { connector, taxonomy, attribute, userId } = args
+  const code = codeOf(attribute.label.en ?? '')
   return importTerm({
     connector, kind: 'attribute', terms: taxonomy === null ? [] : [{ locale: 'en', externalTermId: taxonomy }],
-    holder: () => db.productAttribute.findUnique({ where: { code: attribute.code }, select: { id: true } }),
-    save: (id) => saveAttribute({ ...attribute, id }, userId, IMPORT_DOOR, taxonomy === null),
+    holder: () => db.productAttribute.findUnique({ where: { code }, select: { id: true } }),
+    save: async (id) => {
+      const linked = id ? await db.productAttribute.findUnique({ where: { id }, select: { code: true } }) : null
+      return saveAttribute({ ...attribute, code: linked?.code ?? code, id }, userId, IMPORT_DOOR, taxonomy === null)
+    },
   })
 }
 
-export async function importAttributeValue(args: { connector: string; terms: readonly ExternalTerm[]; value: Omit<AttributeValueInput, 'id'>; userId?: string }): Promise<ImportedTerm> {
+/** As `importAttribute`: the code comes from the English label, never from the shop's slug, which loses what the label says ("PLA+" has the slug `pla`). */
+export async function importAttributeValue(args: { connector: string; terms: readonly ExternalTerm[]; value: Omit<AttributeValueInput, 'id' | 'code'>; userId?: string }): Promise<ImportedTerm> {
   const { connector, terms, value, userId } = args
+  const code = codeOf(value.label.en ?? '')
   return importTerm({
     connector, kind: 'value', terms,
-    holder: () => db.productAttributeValue.findUnique({ where: { attributeId_code: { attributeId: value.attributeId, code: value.code } }, select: { id: true } }),
-    save: (id) => saveAttributeValue({ ...value, id }, userId, IMPORT_DOOR, terms.length === 0),
+    holder: () => db.productAttributeValue.findUnique({ where: { attributeId_code: { attributeId: value.attributeId, code } }, select: { id: true } }),
+    save: async (id) => {
+      const linked = id ? await db.productAttributeValue.findUnique({ where: { id }, select: { code: true } }) : null
+      return saveAttributeValue({ ...value, code: linked?.code ?? code, id }, userId, IMPORT_DOOR, terms.length === 0)
+    },
   })
 }
 

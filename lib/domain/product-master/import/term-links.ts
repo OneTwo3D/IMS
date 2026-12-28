@@ -65,8 +65,10 @@ export async function linkTerm(link: TermLink): Promise<TaxonomyResult<{ written
  * Removes the links of terms the shop no longer has, so that a term deleted and made again is not refused for ever. `externalTermIds` is the COMPLETE list of the shop's terms of these
  * kinds and `total` the number the shop says there are: where the two differ (a page missing, a term refused), or the list is empty, nothing is removed. Called by nothing yet.
  */
-export async function removeLinksOfGoneTerms(args: { connector: string; kinds: readonly TermLinkKind[]; externalTermIds: readonly string[]; total: number }): Promise<TaxonomyResult<{ removed: number }>> {
+export async function removeLinksOfGoneTerms(args: { connector: string; kinds: readonly Exclude<TermLinkKind, 'attribute'>[]; externalTermIds: readonly string[]; total: number }): Promise<TaxonomyResult<{ removed: number }>> {
   const { connector, kinds, total } = args
+  // An attribute is linked by its taxonomy name, which no list of terms holds: every such link would go.
+  if (kinds.some((kind) => !TERM_KINDS.includes(kind) || (kind as TermLinkKind) === 'attribute')) return refuse('invalid', 'Only links of brands, tags, categories and values are removed by a list of terms.')
   const present = [...new Set(args.externalTermIds)]
   if (present.length === 0 || present.length !== total) return refuse('conflict', `No link removed: ${present.length} terms received of ${total}.`)
   const { count } = await db.shoppingTermLink.deleteMany({ where: { connector, kind: { in: [...kinds] }, externalTermId: { notIn: present } } })

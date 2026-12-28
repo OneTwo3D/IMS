@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
+import { isDeadlock, retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { normalizeProductCategoryName } from '@/lib/products/category-name'
 import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
@@ -19,7 +19,11 @@ import { getProductMasterMap, PRODUCT_MASTER_SETTING } from '../settings'
  * LOCK ORDER: the rows of the things assigned (brand, tag, category, attribute, value), then the product. A delete locks its row FOR UPDATE and counts afterwards, so that what comes into use at
  * the same moment is either counted or refused.
  */
-export type TaxonomyCode = Extract<CopyResult<never>, { ok: false }>['code'] | 'name_taken' | 'in_use' | 'variation_guard' | 'ims_master'
+export type TaxonomyCode = Extract<CopyResult<never>, { ok: false }>['code'] | 'name_taken' | 'in_use' | 'variation_guard' | 'ims_master' | 'busy'
+/**
+ * Two codes say that something stood in the way. `busy`: repeat it, as it is (a deadlock, a serialisation failure, a lock not to be had, a row changed or a product moved in the meantime).
+ * `conflict`: a person must look (a term of the shop linked to another row, a list of terms that is not complete); a repeat answers the same.
+ */
 export type TaxonomyResult<T> = { ok: true; value: T } | { ok: false; code: TaxonomyCode; message: string }
 type Refusal = Extract<TaxonomyResult<never>, { ok: false }>
 
@@ -130,5 +134,18 @@ export async function settle<T>(save: () => Promise<TaxonomyResult<T>>): Promise
   }
 }
 
-/** Tried once more after a deadlock: a save here does nothing outside its transaction. */
-export const transaction = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) => retryOnceOnDeadlock(() => db.$transaction(work))
+/** A lock that was not to be had in time (`lock_timeout`, NOWAIT). */
+const lockNotAvailable = (error: unknown): boolean => {
+  const record = error as { code?: unknown; meta?: { code?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown } } } } | null
+  return [record?.code, record?.meta?.code, record?.meta?.driverAdapterError?.cause?.originalCode].includes('55P03')
+}
+
+/** Tried once more after a deadlock: a save here does nothing outside its transaction. One that the database ends again, or for a lock, answers `busy`. */
+export async function transaction<T>(work: (tx: Prisma.TransactionClient) => Promise<TaxonomyResult<T>>): Promise<TaxonomyResult<T>> {
+  try {
+    return await retryOnceOnDeadlock(() => db.$transaction(work))
+  } catch (error) {
+    if (!isDeadlock(error) && !lockNotAvailable(error)) throw error
+    return refuse('busy', 'Not saved: another change got in the way. The save can be repeated.')
+  }
+}
