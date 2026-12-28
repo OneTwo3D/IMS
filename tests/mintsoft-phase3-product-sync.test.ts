@@ -279,8 +279,20 @@ test('resolveMintsoftCountryOfManufacture distinguishes blank, valid, and invali
   assert.deepEqual(productSync.resolveMintsoftCountryOfManufacture('Narnia'), { countryOfManufacture: 'CN', invalidCountryOfOrigin: 'Narnia' })
 })
 
+test('invalidCnCodeMessage names the code Mintsoft keeps; an invalid IMS code never clears it', () => {
+  const held = productSync.invalidCnCodeMessage('12345678', true, { CommodityCode: '85051110' })
+  assert.match(held, /omitted from the Mintsoft push\. Mintsoft still holds "85051110"/)
+  assert.doesNotMatch(productSync.invalidCnCodeMessage('12345678', true, { CommodityCode: '' }), /Mintsoft (still|already) holds/)
+  assert.match(productSync.invalidCnCodeMessage('12345678', true, undefined), /Any code Mintsoft already holds stays there/)
+  assert.doesNotMatch(productSync.invalidCnCodeMessage('12345678', false, undefined), /already holds/)
+  assert.deepEqual(
+    productSync.resolveMintsoftCustomsClears({ hsCode: '12345678', countryOfOrigin: 'CN', customsDescription: 'x' }, { CommodityCode: '85051110' }, ['hsCode']),
+    [],
+  )
+})
+
 test('resolveMintsoftCommodityCode omits a non-declarable CN code and reports it', () => {
-  // Valid 2026 CN8 passes through untouched.
+  // Valid CN8 passes through untouched.
   assert.deepEqual(productSync.resolveMintsoftCommodityCode('01012100'), {
     commodityCode: '01012100',
     invalidCnCode: null,

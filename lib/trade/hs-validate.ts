@@ -8,7 +8,7 @@
  * self-reported confidence (6igm.1) — the model can be over-confident. The write-blocking flags
  * (invalid_format / not_in_2026 / superseded) are the codes an approval must never commit.
  *
- * Reuses the 2026 CN reference from cn-validate (bhdm.3): isCurrentCn8 for status, normalizeCn8
+ * Reuses the yearly CN reference from cn-validate (bhdm.3): isCurrentCn8 for status, normalizeCn8
  * for the digits, isDeclarableCn8 for the strict authoritative gate.
  */
 import { isCurrentCn8, isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
@@ -94,10 +94,12 @@ export type HsValidationConfig = {
   ownHeadingKeywords?: Record<string, string>
   stopWords?: string[]
   brandWords?: string[]
-  /** CN-reference status lookup; defaults to the production 2026 list (current if present, else
+  /** CN-reference status lookup; defaults to the production list in force (current if present, else
    *  absent — production has no superseded codes). Injectable so the cross-language contract
    *  fixtures (which use a sample reference table with a superseded code) can be verified. */
   codeStatus?: (code: string) => HsCodeStatus
+  /** Moment that selects the yearly CN list; defaults to now. For tests. */
+  at?: Date
 }
 
 export type HsCodeStatus = 'current' | 'superseded' | 'absent'
@@ -115,7 +117,7 @@ export type HsValidation = {
    * writeBlockingFlags alone. Safe-to-write == declarable && writeBlockingFlags.length === 0.
    */
   writeBlockingFlags: string[]
-  /** Strict isDeclarableCn8 on the RAW code (exactly 8 digits AND in the 2026 list). */
+  /** Strict isDeclarableCn8 on the RAW code (exactly 8 digits AND in the CN list in force). */
   declarable: boolean
   /** The canonical first-8-digit code that was scored — what an approval should persist. */
   normalizedCode: string | null
@@ -206,7 +208,7 @@ export function writeBlockingFlags(flags: string[]): string[] {
 
 /**
  * Fail-closed approval gate (6igm.3): an HS-code validation may be committed to a product only if
- * the code is strictly declarable (exactly-8 + in the 2026 list) AND carries no write-blocking
+ * the code is strictly declarable (exactly-8 + in the CN list in force) AND carries no write-blocking
  * flag. Advisory flags (category_mismatch, description_problem) are the operator's call and never
  * block. Both conditions are required — writeBlockingFlags alone is lenient (see HsValidation).
  */
@@ -225,7 +227,8 @@ export function validateHsCode(row: HsValidationRow, config: HsValidationConfig 
   const own = config.ownHeadingKeywords ?? OWN_HEADING_KEYWORDS
   const stopWords = config.stopWords ?? STOP_WORDS
   const brandWords = config.brandWords ?? BRAND_WORDS
-  const codeStatus = config.codeStatus ?? ((c: string): HsCodeStatus => (isCurrentCn8(c) ? 'current' : 'absent'))
+  const at = config.at ?? new Date() // one moment for both list lookups below
+  const codeStatus = config.codeStatus ?? ((c: string): HsCodeStatus => (isCurrentCn8(c, at) ? 'current' : 'absent'))
 
   const rawCode = str(row.cnCode)
   const code = normalizeCn8(rawCode)
@@ -304,7 +307,7 @@ export function validateHsCode(row: HsValidationRow, config: HsValidationConfig 
     flags,
     notes: flags.length === 0 ? 'no automated red flag' : flags.join('; '),
     writeBlockingFlags: writeBlockingFlags(flags),
-    declarable: isDeclarableCn8(rawCode),
+    declarable: isDeclarableCn8(rawCode, at),
     normalizedCode: hasCode ? code : null,
   }
 }

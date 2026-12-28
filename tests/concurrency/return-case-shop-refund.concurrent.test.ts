@@ -933,7 +933,7 @@ for (const firstAnswer of ['REST_PAID', 'SEPARATE'] as const) {
 test('"the rest" and "a separate refund" unordered, and "the rest" against a redelivery: one outcome', { skip }, async () => {
   for (let round = 0; round < ROUNDS; round++) {
     await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
-      const { caseId, rest, parkId } = await restAsked(w, shop)
+      const { caseId, parkId } = await restAsked(w, shop)
       const say = (value: 'REST_PAID' | 'SEPARATE') => answer(w, { caseId, parkId, answer: value })
       await Promise.allSettled(round % 2 === 0 ? [say('REST_PAID'), say('SEPARATE')] : [say('SEPARATE'), say('REST_PAID')])
       await oneWon(w, caseId, `answers ${round}`)
@@ -1002,4 +1002,457 @@ test('a shop refund of nothing that carries all the units books nothing beside t
       assert.deepEqual(await readPayments(w, caseId), [], when)
     }))
   }
+})
+
+/** 5 units at 10 + VAT 20 %: an order of 60, paid 45 in money and 15 with store credit. */
+const paidWithCredit = (w: CaseRefundWorld) => w.db.salesOrder.update({
+  where: { id: w.s.orderId }, data: { totalForeign: 45, totalBase: 45, storeCreditForeign: 15, storeCreditAssessment: 'ASSESSED' },
+})
+
+test('store credit: a shop refund of the whole 60 is not linked, the money share (45) is, and the credit note stays 50 net', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { caseId, refundId } = await requested(w, 5)
+    assert.equal((await shop.deliver(shopRefund(wcId(), 60))).outcome, 'quarantined-refusal')
+    assert.equal((await refundRow(w, refundId)).externalRefundId, null)
+    await w.db.shoppingSyncLog.deleteMany({ where: { entityId: w.s.orderId } })
+
+    assert.equal((await shop.deliver(shopRefund(wcId(), 30))).outcome, 'quarantined-refusal')
+    const [payment] = await readPayments(w, caseId)
+    // What the second request will ask for: all that is left of the 60, money first.
+    const [choice] = payment!.choices
+    assert.deepEqual([choice!.asked, choice!.restFollows, choice!.restSplit], ['45.00', '30.00', { money: '15.00', storeCredit: '15.00' }])
+    await w.db.shoppingSyncLog.deleteMany({ where: { entityId: w.s.orderId } })
+
+    const id = wcId()
+    assert.equal((await shop.deliver(shopRefund(id, 45))).outcome, 'applied')
+    const refund = await refundRow(w, refundId)
+    assert.deepEqual([refund.paymentState, refund.externalRefundId, n(refund.paidGrossForeign), n(refund.totalForeign)], ['SETTLED', id, 45, 50])
+    assert.equal(await creditNotes(w, refundId), 1)
+  }))
+})
+
+test('store credit: a person confirming the money share of a parked shop refund settles the request without lowering it', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { caseId, refundId } = await requested(w, 5)
+    // The import parks the money share itself when the request's stock entry is still to be queued ("Retry Accounting" then clears it).
+    const stockEntry = (accountingRetryRequired: boolean) => w.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired } })
+    await stockEntry(true)
+    const id = wcId()
+    assert.equal((await shop.deliver(shopRefund(id, 45))).outcome, 'quarantined-refusal')
+    await stockEntry(false)
+    const [payment] = await readPayments(w, caseId)
+    assert.equal(payment!.choices[0]!.restFollows, null)
+    await answer(w, { caseId, parkId: payment!.parkId, refundId, answer: 'PAID_THIS' })
+    const refund = await refundRow(w, refundId)
+    assert.deepEqual([refund.externalRefundId, n(refund.paidGrossForeign), n(refund.totalForeign)], [id, 45, 50])
+  }))
+})
+
+test('store credit: "the rest follows" states what the second request asks for, in money and store credit', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { caseId, refundId } = await requested(w, 5)
+    assert.equal((await shop.deliver(shopRefund(wcId(), 30))).outcome, 'quarantined-refusal')
+    const [payment] = await readPayments(w, caseId)
+    await answer(w, { caseId, parkId: payment!.parkId, refundId, answer: 'REST_FOLLOWS' })
+    const second = (await liveRefunds(w)).find((row) => row.id !== refundId)!
+    const task = await w.db.wmsOperatorTask.findFirstOrThrow({ where: { orderId: w.s.orderId, externalOrderId: second.id }, select: { payload: true } })
+    const figures = (task.payload as { shopRefund: Record<string, string> }).shopRefund
+    assert.deepEqual([figures.grossForeign, figures.moneyForeign, figures.storeCreditForeign], ['30.00', '15.00', '15.00'])
+    const log = await w.db.activityLog.findFirstOrThrow({ where: { entityId: w.s.orderId, action: 'wc_refund_confirmed_settles_ims_refund' } })
+    assert.match(log.description, /remaining 30\.00: 15\.00 in money and 15\.00 in store credit/)
+  }))
+})
+
+test('store credit: money paid back without a payment row still counts against a later payment record, and is not counted twice', { skip }, async () => {
+  const { addPayment } = await import('@/app/actions/sales')
+  const { createSalesOrderRefund } = await import('@/lib/domain/sales/refund-service')
+  const { refundSafeguards } = await import('@/lib/domain/sales/refund-target-balances')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    const first = await requested(w, 3)
+    assert.equal((await shop.deliver(shopRefund(wcId(), 36))).outcome, 'applied')
+    const { productId } = await w.db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { productId: true } })
+    const made = await createSalesOrderRefund(w.db as never, {
+      orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId, description: 'rest', qty: 1, totalForeign: 0, totalBase: 0, lineKind: 'sale' as const }],
+      reason: 'credit', creditNotePrefix: `CNM${randomUUID().slice(0, 6)}-`, ...refundSafeguards({ isInternal: false }),
+    })
+    assert.equal(made.success, true, made.success ? '' : made.error)
+    const second = (await liveRefunds(w)).find((row) => row.id !== first.refundId)!
+    const pay = (refundId: string, amount: number) => addPayment({ orderId: w.s.orderId, refundId, amount, currency: 'GBP' })
+    try {
+      const tooMuch = await pay(second.id, 10)
+      assert.equal(tooMuch.success, false)
+      assert.match(tooMuch.error ?? '', /no more than 45\.00 GBP/)
+      // The 36 the shop paid, written down as a payment row: the same money, once.
+      assert.deepEqual(await pay(first.refundId, 30), { success: true })
+      assert.deepEqual(await pay(second.id, 9), { success: true })
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a person cannot confirm more money for a parked shop refund than was paid for the order', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { caseId, refundId } = await requested(w, 5)
+    assert.equal((await shop.deliver(shopRefund(wcId(), 50))).outcome, 'quarantined-refusal')
+    const [payment] = await readPayments(w, caseId)
+    assert.equal(payment!.choices[0]!.canPay, false)
+    await assert.rejects(answer(w, { caseId, parkId: payment!.parkId, refundId, answer: 'PAID_THIS' }), /no more than 45\.00 GBP/)
+    const refund = await refundRow(w, refundId)
+    assert.deepEqual([refund.externalRefundId, refund.paymentState], [null, 'WAITING'])
+  }))
+})
+
+test('store credit: a payment stated by the shop above the money left is refused and nothing is recorded', { skip }, async () => {
+  const { prepareRefundSettlement, recordRefundSettlementTx } = await import('@/lib/domain/sales/refund-settlement')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async () => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { refundId } = await requested(w, 5)
+    const prepared = await prepareRefundSettlement()
+    const result = await w.db.$transaction((tx) => recordRefundSettlementTx(tx as never, { refundId, how: 'WOOCOMMERCE', paidNetForeign: 50, day: today(), entered: { paidGross: 50 as never } }, prepared))
+    assert.equal(result.ok, false)
+    assert.match(result.ok ? '' : result.error, /no more than 45\.00 GBP/)
+    const refund = await refundRow(w, refundId)
+    assert.deepEqual([refund.paymentState, refund.paidGrossForeign], ['WAITING', null])
+  }))
+})
+
+/** A refund of `units` that is no case's: what an operator records on the order. */
+async function ordinaryRefund(w: CaseRefundWorld, units: number) {
+  const { createSalesOrderRefund } = await import('@/lib/domain/sales/refund-service')
+  const { refundSafeguards } = await import('@/lib/domain/sales/refund-target-balances')
+  const { productId } = await w.db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { productId: true } })
+  const made = await createSalesOrderRefund(w.db as never, {
+    orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId, description: 'units', qty: units, totalForeign: 0, totalBase: 0, lineKind: 'sale' as const }],
+    reason: 'credit', creditNotePrefix: `CNI${randomUUID().slice(0, 6)}-`, ...refundSafeguards({ isInternal: false }),
+  })
+  assert.equal(made.success, true, made.success ? '' : made.error)
+  return (await liveRefunds(w)).at(-1)!
+}
+
+/** A WooCommerce refund of `units` of the order's line (10.00 + VAT 2.00 each). */
+const unitsRefund = (id: number, units: number) => shopRefund(id, units * 12, {
+  line_items: [{ id: wcId(), product_id: 1, variation_id: 0, name: 'x', quantity: -units, total: (-units * 10).toFixed(2), total_tax: (-units * 2).toFixed(2), taxes: [], meta_data: [{ key: '_refunded_item_id', value: '555' }] }],
+})
+
+test('store credit: an imported WooCommerce refund that would give back more money than was paid is parked for a person, who can record it', { skip }, async () => {
+  const { addPayment } = await import('@/app/actions/sales')
+  const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    await w.db.salesOrderLine.update({ where: { id: w.lines[0]! }, data: { externalLineItemId: 555 } })
+    const first = await ordinaryRefund(w, 3) // 36.00
+    try {
+      // 25.00 of it paid from the bank, and its shop task marked done.
+      assert.deepEqual(await addPayment({ orderId: w.s.orderId, refundId: first.id, amount: 25, currency: 'GBP' }), { success: true })
+      await w.db.wmsOperatorTask.updateMany({ where: { orderId: w.s.orderId }, data: { status: 'DONE' } })
+
+      await w.db.warehouse.update({ where: { id: w.warehouses.A }, data: { defaultReturnWarehouse: true } })
+      // 25.00 + 24.00 is more than the 45.00 paid for the order.
+      const id = wcId()
+      const delivered = await shop.deliver(unitsRefund(id, 2))
+      assert.equal(delivered.outcome, 'quarantined-refusal', JSON.stringify(delivered))
+      const [park] = await parks(w)
+      assert.match(park!.errorMessage ?? '', /49\.00 GBP in money.*45\.00 GBP.*Record manually/)
+      assert.equal((await liveRefunds(w)).length, 1)
+
+      const recorded = await recordRefundParkManually(park!.id, [{ lineId: w.lines[0]!, lineKind: 'sale', grossAmountForeign: 24 }], 'checked in the shop')
+      assert.equal(recorded.success, true, JSON.stringify(recorded))
+      assert.equal((await liveRefunds(w)).length, 2)
+      assert.equal((await parks(w)).length, 0)
+      assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'already-applied')
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+/** 36.00 refunded on the order, 25.00 of it paid from the bank; a further 24.00 would be 49.00 of the 45.00 paid in money. */
+async function partPaidRefund(w: CaseRefundWorld, task: 'DONE' | 'OPEN') {
+  const { addPayment } = await import('@/app/actions/sales')
+  await paidWithCredit(w)
+  await w.batch()
+  await w.db.salesOrderLine.update({ where: { id: w.lines[0]! }, data: { externalLineItemId: 555 } })
+  await w.db.warehouse.update({ where: { id: w.warehouses.A }, data: { defaultReturnWarehouse: true } })
+  const first = await ordinaryRefund(w, 3)
+  const pay = async (amount: number) => assert.deepEqual(await addPayment({ orderId: w.s.orderId, refundId: first.id, amount, currency: 'GBP' }), { success: true })
+  await pay(25)
+  if (task === 'DONE') await w.db.wmsOperatorTask.updateMany({ where: { orderId: w.s.orderId }, data: { status: 'DONE' } })
+  return { pay }
+}
+
+test('store credit: with the Sales Invoices switch and the parity switch off, the shop amount is still checked', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    const where = { key: 'xero_sync_sales_invoice' }
+    const before = await w.db.setting.findUnique({ where })
+    await w.db.setting.upsert({ where, create: { ...where, value: 'off' }, update: { value: 'off' } })
+    try {
+      await partPaidRefund(w, 'DONE')
+      const delivered = await shop.deliver(unitsRefund(wcId(), 2))
+      assert.equal(delivered.outcome, 'quarantined-refusal', JSON.stringify(delivered))
+      assert.match((await parks(w))[0]!.errorMessage ?? '', /49\.00 GBP in money/)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+      if (before) await w.db.setting.update({ where, data: { value: before.value } })
+      else await w.db.setting.deleteMany({ where })
+    }
+  }))
+})
+
+const moneyMarker = (payload: unknown) => (payload as { imsRefundMoneyCheck?: { givenBackForeign: string; orderId: string; currency: string } } | null)?.imsRefundMoneyCheck
+
+/** A refund parked for another reason on an order part paid with store credit, and "Record manually" for its row. */
+async function parkedForAnotherReason(w: CaseRefundWorld, shop: Shop) {
+  const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
+  await partPaidRefund(w, 'OPEN')
+  const id = wcId()
+  assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
+  const [park] = await parks(w)
+  return { id, park: park!, record: () => recordRefundParkManually(park!.id, [{ lineId: w.lines[0]!, lineKind: 'sale', grossAmountForeign: 24 }], 'checked in the shop') }
+}
+
+test('store credit: money figures shown for another order or currency acknowledge nothing and are not carried over', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      const { id, park, record } = await parkedForAnotherReason(w, shop)
+      assert.equal((await record()).success, false)
+      const tamper = async (change: { orderId?: string; currency?: string }) => {
+        const [now] = await parks(w)
+        const payload = now!.payload as Record<string, unknown>
+        await w.db.shoppingSyncLog.update({ where: { id: park.id }, data: { payload: { ...payload, imsRefundMoneyCheck: { ...moneyMarker(payload)!, ...change } } as never } })
+      }
+      for (const change of [{ orderId: 'another-order' }, { currency: 'EUR' }]) {
+        await tamper(change)
+        const refused = await record()
+        assert.equal(refused.success, false, `${JSON.stringify(change)} ${JSON.stringify(refused)}`)
+        assert.equal((await liveRefunds(w)).length, 1)
+        // What the refusal stamps is this order's and this currency's.
+        const stamped = moneyMarker((await parks(w))[0]!.payload)!
+        assert.deepEqual([stamped.orderId, stamped.currency], [w.s.orderId, 'GBP'])
+      }
+      await tamper({ orderId: 'another-order' })
+      await w.db.shoppingSyncLog.update({ where: { id: park.id }, data: { status: 'PENDING' } })
+      assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
+      const [rewritten] = await parks(w)
+      assert.equal(moneyMarker(rewritten!.payload), undefined)
+      assert.doesNotMatch(rewritten!.errorMessage ?? '', /49\.00/)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+/** Runs "Record manually" while the order is locked, and writes `change` to the row before letting it on: after its first read, before its own write. */
+async function recordAcrossARewrite(w: CaseRefundWorld, record: () => Promise<{ success: boolean }>, parkId: string, change: Record<string, unknown>) {
+  let running: Promise<{ success: boolean }> | undefined
+  await w.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${w.s.orderId} FOR UPDATE`
+    const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`
+    running = record()
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      const [{ blocked }] = await w.db.$queryRaw<Array<{ blocked: number }>>`SELECT count(*)::int AS blocked FROM pg_stat_activity WHERE datname = current_database() AND ${pid}::int = ANY (pg_blocking_pids(pid))`
+      if (blocked > 0) break
+      assert.ok(Date.now() < deadline, 'PRECONDITION NOT REACHED: nothing waited for the order lock')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    await tx.shoppingSyncLog.update({ where: { id: parkId }, data: change as never })
+  }, { timeout: 30_000 })
+  return running!
+}
+
+test('store credit: a refused Record manually keeps what the sync wrote to the row meanwhile', { skip }, async () => {
+  const { CASE_PARK_MARK, STORE_CREDIT_PARK_MARK } = await import('@/lib/domain/sales/shop-refund-question')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      const { park, record } = await parkedForAnotherReason(w, shop)
+      const newer = `Newer words from the sync: part of it ${STORE_CREDIT_PARK_MARK}. ${CASE_PARK_MARK}`
+      const refused = await recordAcrossARewrite(w, record, park.id, { errorMessage: newer, payload: { ...(park.payload as object), readAgain: true } })
+      assert.equal(refused.success, false, JSON.stringify(refused))
+      const [now] = await parks(w)
+      assert.match(now!.errorMessage ?? '', /49\.00 GBP in money/)
+      assert.ok(now!.errorMessage!.endsWith(`It was parked because: ${newer}`), now!.errorMessage!)
+      assert.equal((now!.payload as { readAgain?: boolean }).readAgain, true)
+      assert.equal(moneyMarker(now!.payload)?.givenBackForeign, '49.00')
+      // Refused again, the reason is still said once.
+      assert.equal((await record()).success, true)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a refused Record manually writes nothing to a row that is no longer open', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      const { park, record } = await parkedForAnotherReason(w, shop)
+      const refused = await recordAcrossARewrite(w, record, park.id, { status: 'SYNCED', errorMessage: 'closed meanwhile' })
+      assert.equal(refused.success, false, JSON.stringify(refused))
+      const row = await w.db.shoppingSyncLog.findUniqueOrThrow({ where: { id: park.id } })
+      assert.equal(row.errorMessage, 'closed meanwhile')
+      assert.equal(moneyMarker(row.payload), undefined)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a refund parked for another reason is refused with the money figures before it is recorded, again when they have grown', { skip }, async () => {
+  const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      // Its shop task is still open, so the shop refund is parked to ask whether it is that payment.
+      const { pay } = await partPaidRefund(w, 'OPEN')
+      const id = wcId()
+      assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
+      const [park] = await parks(w)
+      assert.doesNotMatch(park!.errorMessage ?? '', /49\.00/)
+      const record = () => recordRefundParkManually(park!.id, [{ lineId: w.lines[0]!, lineKind: 'sale', grossAmountForeign: 24 }], 'checked in the shop')
+      const refusedWith = async (figure: RegExp) => {
+        const refused = await record()
+        assert.equal(refused.success, false, JSON.stringify(refused))
+        assert.match((refused as { error?: string }).error ?? '', figure)
+        const [now] = await parks(w)
+        assert.match(now!.errorMessage ?? '', figure)
+        assert.match(now!.errorMessage ?? '', /It was parked because: /)
+        assert.equal((await liveRefunds(w)).length, 1)
+      }
+      await refusedWith(/49\.00 GBP in money/)
+
+      // What Retry does: the shop's refund is read again and parks again. The figures already shown stay on the row.
+      assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'handled-unapplied-resolvable')
+      await w.db.shoppingSyncLog.update({ where: { id: park!.id }, data: { status: 'PENDING' } })
+      assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
+      assert.equal(moneyMarker((await parks(w))[0]!.payload)?.givenBackForeign, '49.00')
+      // The row's words are the sync's new ones, and the person still reads the figure in them.
+      assert.match((await parks(w))[0]!.errorMessage ?? '', /49\.00 GBP in money/)
+
+      await pay(5)
+      await refusedWith(/54\.00 GBP in money/)
+      const recorded = await record()
+      assert.equal(recorded.success, true, JSON.stringify(recorded))
+      assert.equal((await liveRefunds(w)).length, 2)
+      assert.equal((await parks(w)).length, 0)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a refund held for a return case question is refused with the money figures first, then recorded', { skip }, async () => {
+  const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
+  const { CASE_PARK_MARK } = await import('@/lib/domain/sales/shop-refund-question')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    await w.db.salesOrderLine.update({ where: { id: w.lines[0]! }, data: { externalLineItemId: 555 } })
+    await w.db.warehouse.update({ where: { id: w.warehouses.A }, data: { defaultReturnWarehouse: true } })
+    // A shop refund of 2 units, imported: 24.00 of the 45.00 is known to be paid back.
+    assert.equal((await shop.deliver(unitsRefund(wcId(), 2))).outcome, 'applied')
+    try {
+      await requested(w, 1) // the case asks for 12.00
+      assert.equal((await shop.deliver(unitsRefund(wcId(), 2))).outcome, 'quarantined-refusal')
+      const [park] = await parks(w)
+      assert.ok(park!.errorMessage?.includes(CASE_PARK_MARK))
+      // As after "Retry Accounting" on the imported refund: nothing stands in the way of another refund.
+      await w.db.salesOrderRefund.updateMany({ where: { orderId: w.s.orderId }, data: { accountingRetryRequired: false } })
+      const record = () => recordRefundParkManually(park!.id, [{ lineId: w.lines[0]!, lineKind: 'sale', grossAmountForeign: 24 }], 'a separate refund')
+      const refused = await record()
+      assert.equal(refused.success, false, JSON.stringify(refused))
+      assert.match((refused as { error?: string }).error ?? '', /48\.00 GBP in money/)
+      const [kept] = await parks(w)
+      assert.match(kept!.errorMessage ?? '', /48\.00 GBP in money/)
+      assert.ok(kept!.errorMessage?.includes(CASE_PARK_MARK), 'the case still shows its question')
+      const recorded = await record()
+      assert.equal(recorded.success, true, JSON.stringify(recorded))
+      assert.equal((await parks(w)).length, 0)
+    } finally {
+      await w.db.wmsOperatorTask.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: an imported WooCommerce refund within the money paid is recorded as before', { skip }, async () => {
+  const { addPayment } = await import('@/app/actions/sales')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    await w.db.salesOrderLine.update({ where: { id: w.lines[0]! }, data: { externalLineItemId: 555 } })
+    const first = await ordinaryRefund(w, 3)
+    try {
+      assert.deepEqual(await addPayment({ orderId: w.s.orderId, refundId: first.id, amount: 25, currency: 'GBP' }), { success: true })
+      await w.db.wmsOperatorTask.updateMany({ where: { orderId: w.s.orderId }, data: { status: 'DONE' } })
+      const delivered = await shop.deliver(unitsRefund(wcId(), 1))
+      assert.equal(delivered.outcome, 'applied', JSON.stringify(delivered))
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a request marked as paid with no amount records the money part and keeps the credit note; more than the money paid is refused', { skip }, async () => {
+  const { readCancelledInvoiceCredit } = await import('@/lib/domain/sales/cancelled-order-refund')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async () => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { caseId, refundId } = await requested(w, 5)
+    await assert.rejects(markPaid(w, caseId, refundId, { paidIn: 'BANK', paidGross: 50 }), /no more than 45\.00 GBP/)
+    assert.equal((await refundRow(w, refundId)).paymentState, 'WAITING')
+    await markPaid(w, caseId, refundId, { paidIn: 'SHOP' })
+    const refund = await refundRow(w, refundId)
+    assert.deepEqual([refund.paymentState, n(refund.paidGrossForeign), n(refund.totalForeign)], ['SETTLED', 45, 50])
+    const [task] = await w.db.wmsOperatorTask.findMany({ where: { orderId: w.s.orderId, reason: 'SHOP_REFUND_DUE' }, select: { payload: true } })
+    const figures = (task!.payload as { shopRefund: Record<string, string> }).shopRefund
+    assert.deepEqual([figures.grossForeign, figures.moneyForeign, figures.storeCreditForeign], ['60.00', '45.00', '15.00'])
+    // The credit note is for all 60, whatever part of it was money.
+    const credit = await w.db.$transaction((tx) => readCancelledInvoiceCredit(tx, w.s.orderId))
+    assert.equal(n(credit.left), 0)
+  }))
+})
+
+test('store credit: recording and deleting a refund payment both move what the other open tasks ask for in money', { skip }, async () => {
+  const { addPayment, deletePayment } = await import('@/app/actions/sales')
+  const { createSalesOrderRefund } = await import('@/lib/domain/sales/refund-service')
+  const { refundSafeguards } = await import('@/lib/domain/sales/refund-target-balances')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async () => {
+    await paidWithCredit(w)
+    await w.batch()
+    const { productId } = await w.db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { productId: true } })
+    const refund = async (qty: number) => {
+      const made = await createSalesOrderRefund(w.db as never, {
+        orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId, description: 'units', qty, totalForeign: 0, totalBase: 0, lineKind: 'sale' as const }],
+        reason: 'credit', creditNotePrefix: `CNP${randomUUID().slice(0, 6)}-`, ...refundSafeguards({ isInternal: false }),
+      })
+      assert.equal(made.success, true, made.success ? '' : made.error)
+    }
+    await refund(3) // 36.00
+    await refund(1) // 12.00
+    const [first, second] = await liveRefunds(w)
+    const firstAsks = async () => {
+      const task = await w.db.wmsOperatorTask.findFirstOrThrow({ where: { orderId: w.s.orderId, externalOrderId: first!.id }, select: { payload: true } })
+      return (task.payload as { shopRefund: Record<string, string> }).shopRefund.moneyForeign ?? null
+    }
+    try {
+      assert.deepEqual(await addPayment({ orderId: w.s.orderId, refundId: second!.id, amount: 10, currency: 'GBP' }), { success: true })
+      assert.equal(await firstAsks(), '35.00')
+      const payment = await w.db.payment.findFirstOrThrow({ where: { orderId: w.s.orderId, refundId: second!.id } })
+      const deleted = await deletePayment(payment.id, w.s.orderId)
+      assert.equal(deleted.success, true, deleted.error)
+      assert.equal(await firstAsks(), null)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
 })

@@ -61,7 +61,7 @@ async function seed(d: Deps, tag: string, refundedUnits: number, unitPrice = 200
   await d.db.salesOrderRefund.create({
     data: { orderId: order.id, totalForeign: amount, totalBase: amount, totalsBasis: 'NET', lines: { create: [{ salesOrderLineId: order.lines[0]!.id, description: 'Widget', qty: refundedUnits, unitPriceBase: unitPrice, totalForeign: amount, totalBase: amount }] } },
   })
-  const full = d.limits.refundLimits({ totalBase: String(total), taxBase: '0' }, [{ totalBase: String(amount), totalsBasis: 'NET' }]).wouldBeFull()
+  const full = d.limits.refundLimits({ totalBase: String(total), taxBase: '0', storeCreditForeign: '0', storeCreditAssessment: null, fxRateToBase: '1' }, [{ totalBase: String(amount), totalsBasis: 'NET' }]).wouldBeFull()
   assert.equal(full, false, 'the 5.99 of shipping keeps the order open')
   await d.db.salesOrder.update({ where: { id: order.id }, data: { refundStatus: 'PARTIAL' } })
   return ids

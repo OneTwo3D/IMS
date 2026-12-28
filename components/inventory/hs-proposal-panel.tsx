@@ -12,6 +12,7 @@ import {
   proposeHsCodeForProduct,
   type HsProposalRow,
 } from '@/app/actions/hs-proposals'
+import { hsFlagLabel } from '@/lib/trade/hs-flag-label'
 
 type Props = { productId: string; proposal: HsProposalRow | null }
 
@@ -66,7 +67,7 @@ export function HsProposalPanel({ productId, proposal }: Props) {
         {!proposal.declarable && <Badge variant="destructive">not declarable</Badge>}
         <span className="text-xs text-muted-foreground">source: {proposal.source}</span>
         {proposal.flags.map((f) => (
-          <Badge key={f} variant="outline" className="text-xs">{f}</Badge>
+          <Badge key={f} variant="outline" className="text-xs">{hsFlagLabel(f)}</Badge>
         ))}
       </div>
 

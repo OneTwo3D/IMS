@@ -1,4 +1,5 @@
 import type { db as appDb } from '@/lib/db'
+import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { getAccountingSettings, type AccountingSettings } from '@/lib/accounting'
 import { businessDateYmd } from '@/lib/business-date'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
@@ -21,7 +22,7 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { restageReturnCase, restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { readOpenShopQuestions } from '@/lib/domain/sales/shop-refund-question'
-import { closeShopRefundTask, readRefundGrossForeign, reviseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
+import { closeShopRefundTask, readRefundGrossForeign, reviseShopRefundTask, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 
 export type SettleRefundResult =
   | {
@@ -151,12 +152,22 @@ export async function recordRefundSettlementTx(
   if (refund.deletedAt) return { ok: false, error: 'This refund has been deleted' }
   if (refund.paymentState !== REFUND_PAYMENT_WAITING) return { ok: false, error: 'This refund is not waiting for a payment' }
   if (day < businessDateYmd(refund.refundedAt)) return { ok: false, error: 'The day of payment cannot be before the day the refund was requested' }
+  // AN ORDER PAID PARTLY WITH STORE CREDIT: a refund of it pays no more money than is left of what was paid for the order, the rest is credit.
+  // A stated figure above that is refused, the shop's too: its callers park or refuse such a shop refund before they get here.
+  const credit = await readOrderStoreCredit(tx, refund.orderId, refundId)
+  const split = credit && credit.credit.gt(0) ? credit : null
+  const overMoney = split !== null && entered.paidGross != null && toDecimal(entered.paidGross).gt(split.moneyLeft)
+  if (split && overMoney) {
+    const next = how === 'BY_HAND' ? 'Leave the amount empty if the money part was paid and the rest given as store credit.' : 'Nothing was recorded; check the WooCommerce refund and the store credit given in the shop.'
+    return { ok: false, error: `Part of this order was paid with store credit, so no more than ${split.moneyLeft.toFixed(2)} ${split.currency} can be paid back in money for this refund. ${next}` }
+  }
+  const moneyPart = (whole: Decimal) => (split ? splitRefund(split, whole)?.money ?? whole : whole)
   // A shop refund that waits for an answer may BE this money: recording it here too would book it twice.
   if (how === 'BY_HAND' && refund.returnCaseId) {
     const asked = async () => readRefundGrossForeign(tx, refundId, await readPostedInvoiceTaxCodes(tx as never, refund.orderId,
       (await tx.salesOrder.findUniqueOrThrow({ where: { id: refund.orderId }, select: { accountingInvoiceId: true } })).accountingInvoiceId))
-    const recording = entered.paidGross != null ? toDecimal(entered.paidGross)
-      : Math.abs(paidNetForeign - toDecimal(refund.totalForeign).toNumber()) < 0.005 ? await asked() : null
+    const whole = entered.paidGross == null && Math.abs(paidNetForeign - toDecimal(refund.totalForeign).toNumber()) < 0.005 ? await asked() : null
+    const recording = entered.paidGross != null ? toDecimal(entered.paidGross) : whole === null ? null : moneyPart(whole)
     const refusal = await openShopQuestionRefusal(tx, refund.orderId, entered.paidIn, recording)
     if (refusal) return { ok: false, error: refusal }
   }
@@ -182,7 +193,8 @@ export async function recordRefundSettlementTx(
   const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: refund.orderId }, select: { accountingInvoiceId: true } })
   const postedCodes = await readPostedInvoiceTaxCodes(tx as never, refund.orderId, order.accountingInvoiceId)
   // What was paid, VAT included: as stated, else what the lines (as corrected) come to.
-  const paidGross = entered.paidGross != null ? toDecimal(entered.paidGross) : await readRefundGrossForeign(tx, refundId, postedCodes)
+  const linesGross = entered.paidGross != null ? null : await readRefundGrossForeign(tx, refundId, postedCodes)
+  const paidGross = entered.paidGross != null ? toDecimal(entered.paidGross) : linesGross === null ? null : moneyPart(linesGross)
 
   const creditNoteNumber = await mintRequiredDocumentNumber(tx, 'credit_note', { fallbackPrefix: numbering.cn_prefix })
   await markRefundSettledTx(tx, {
@@ -203,11 +215,14 @@ export async function recordRefundSettlementTx(
   })
   if (how === 'BY_HAND') {
     if (entered.paidIn === 'BANK') await closeShopRefundTask(tx, refundId, entered.actorId ?? null)
-    else await reviseShopRefundTask(tx, { refundId, postedCodes, paidByHandOn: day, paidGross })
+    // The task's figure is the whole refund: with store credit and no stated amount it is read from the lines, and its money part said apart.
+    else await reviseShopRefundTask(tx, { refundId, postedCodes, paidByHandOn: day, paidGross: split && entered.paidGross == null ? null : paidGross })
   }
   if (refund.returnCaseId) {
     await restageReturnCase(tx, refund.returnCaseId, { code: 'refund_paid', now: new Date(), actorId: entered.actorId ?? null, data: { refundId, how, day, amountForeign: paid.toNumber() } })
   }
+  // Its money is now known to be paid: what the order's other open shop tasks ask for in money follows.
+  await refreshShopRefundSplits(tx, refund.orderId)
   // A payment of less than was asked leaves money over: another case of the order that closed for want of it opens again.
   await restageReturnCasesOfOrder(tx, refund.orderId, { code: 'order_refunded', now: new Date(), actorId: entered.actorId ?? null, data: { refundId } }, { onlyIfChanged: true })
   return { ok: true, alreadySettled: false, unfinished: true }
@@ -288,7 +303,7 @@ async function correctWaitingRefundAmount(
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: refund.orderId },
     select: {
-      id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true, refundStatus: true, unearnedRevenueAmount: true,
+      id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refundStatus: true, unearnedRevenueAmount: true,
       accountingInvoiceId: true, shippingForeign: true, lines: { select: { id: true, totalForeign: true } },
       ...REFUND_ORDER_STAMP_SELECT,
     },
@@ -350,8 +365,8 @@ async function correctWaitingRefundAmount(
   // The order's refund state follows the amount.
   if (isFull && order.refundStatus !== 'FULL') await tx.salesOrder.update({ where: { id: order.id }, data: { refundStatus: 'FULL' } })
   if (!isFull && order.refundStatus === 'FULL') {
-    // A full refund cleared the order's marks; put back what a waiting refund of this order saw before it. Without them the next nightly batch
-    // defers revenue again and the rest never leaves Unearned Revenue.
+    // A full refund cleared the order's marks; put back what a waiting refund of this order saw before it. Without them the order reads as
+    // deferred with the mark cleared: no batch defers it again or releases the rest, which would stay in Unearned Revenue.
     const own = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: refund.id }, select: { heldEntries: true } })
     const marks = [own, ...others].flatMap((row) => parseRefundHeldEntries(row.heldEntries)?.stampsBefore ?? [])
     await tx.salesOrder.update({ where: { id: order.id }, data: { refundStatus: 'PARTIAL', ...orderStampsToRestore(order, marks) } })

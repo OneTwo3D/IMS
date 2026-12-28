@@ -69,7 +69,7 @@ export async function readOrderUnits(tx: Prisma.TransactionClient, orderId: stri
     where: { id: orderId },
     select: {
       id: true, status: true, shippedAt: true, externalCreatedAt: true, createdAt: true,
-      revenueDeferredDate: true, accountingInvoiceId: true,
+      revenueDeferredDate: true, inventoryAllocatedDate: true, accountingInvoiceId: true,
       lines: {
         select: {
           id: true, productId: true, qty: true, fulfillmentRequirements: true, warrantyReplacement: true,

@@ -87,7 +87,7 @@ test('the credit note day is the payload date when readable, else the London day
 })
 
 test('the refund status after a delete is recomputed from the refunds that remain, on the NET basis only', () => {
-  const order = { orderTotalBase: '120.00', orderTaxBase: '20.00' }
+  const order = { orderTotalBase: '120.00', orderTaxBase: '20.00', orderStoreCreditForeign: '0', orderStoreCreditAssessment: null, orderFxRateToBase: '1' }
   assert.equal(refundDispositionAfterDelete({ ...order, remaining: [] }), 'NONE')
   assert.equal(refundDispositionAfterDelete({ ...order, remaining: [{ totalBase: '40.00', totalsBasis: 'NET' }] }), 'PARTIAL')
   assert.equal(refundDispositionAfterDelete({ ...order, remaining: [{ totalBase: '60.00', totalsBasis: 'NET' }, { totalBase: '40.00', totalsBasis: 'NET' }] }), 'FULL')

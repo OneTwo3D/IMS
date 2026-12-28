@@ -155,7 +155,7 @@ test('shipping on a case carries the VAT of the shipping, also where an order di
   const shippingGross = (order: { taxForeign: string; discountAmount: string }) => returnCaseMoney(
     [],
     [{ kind: 'SHIPPING', agreedNet: '10' }],
-    { currency: 'GBP', totalForeign: '120', shippingForeign: '10', linesTaxForeign: '20', taxRatePercent: '0.2', ...order },
+    { currency: 'GBP', storeCreditForeign: '0', storeCreditAssessment: null, totalForeign: '120', shippingForeign: '10', linesTaxForeign: '20', taxRatePercent: '0.2', ...order },
   ).total.toFixed(2)
   assert.equal(shippingGross({ taxForeign: '22', discountAmount: '0' }), '12.00')
   // Lines 20 + shipping 2 - discount 2: the rest after the lines is 0, but the shipping was charged at 20%.

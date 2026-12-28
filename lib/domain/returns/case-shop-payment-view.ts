@@ -20,7 +20,10 @@ export type CaseShopPayment = {
     asked: string | null
     waiting: boolean
     canPay: boolean
+    /** What the second request would ask for, VAT included, when less was paid than the money asked. */
     restFollows: string | null
+    /** That amount cut into money and store credit, where part of it is store credit. */
+    restSplit: { money: string; storeCredit: string } | null
     /** Less was paid than this request is recorded as paid with: the record may be wrong, and nothing may be booked on top of it unasked. */
     paidLessThanRecorded: boolean
   }>
@@ -41,7 +44,7 @@ export async function readCaseShopPayments(client: Prisma.TransactionClient, ord
     const storeCredit = park.storeCredit
     const answerable = paid !== null && !park.retrying && !storeCredit
     // A bank payment is only in question for a shop refund of the very amount.
-    const asked = mine.filter((entry) => !state!.paidFromBank.includes(entry) || (paid !== null && entry.gross !== null && paid.equals(entry.gross)))
+    const asked = mine.filter((entry) => !state!.paidFromBank.includes(entry) || (paid !== null && entry.due !== null && paid.equals(entry.due)))
     return [{
       parkId: park.id,
       wcRefundId: park.wcRefundId,
@@ -50,14 +53,17 @@ export async function readCaseShopPayments(client: Prisma.TransactionClient, ord
       storeCredit,
       restOfPaid: answerable && state?.short.some((entry) => entry.caseId === caseId && paid.lte(entry.gross)) ? paid.toFixed(digits) : null,
       choices: !answerable ? [] : asked.map((entry) => {
-        const equal = entry.gross !== null && paid.equals(entry.gross)
+        const equal = entry.due !== null && paid.equals(entry.due)
+        const short = entry.waiting && entry.due !== null && paid.lt(entry.due)
+        const whole = entry.gross ?? entry.due
         return {
           refundId: entry.refundId,
-          asked: entry.gross?.toFixed(digits) ?? null,
+          asked: entry.due?.toFixed(digits) ?? null,
           waiting: entry.waiting,
-          canPay: entry.gross !== null && (entry.waiting || equal),
-          restFollows: entry.waiting && entry.gross !== null && paid.lt(entry.gross) ? entry.gross.sub(paid).toFixed(digits) : null,
-          paidLessThanRecorded: !entry.waiting && entry.gross !== null && paid.lt(entry.gross),
+          canPay: entry.due !== null && (entry.waiting ? entry.moneyCap === null || paid.lte(entry.moneyCap) : equal),
+          restFollows: short ? whole!.sub(paid).toFixed(digits) : null,
+          restSplit: short && whole!.gt(entry.due!) ? { money: entry.due!.sub(paid).toFixed(digits), storeCredit: whole!.sub(entry.due!).toFixed(digits) } : null,
+          paidLessThanRecorded: !entry.waiting && entry.due !== null && paid.lt(entry.due),
         }
       }),
     }]

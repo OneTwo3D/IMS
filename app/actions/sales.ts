@@ -1,8 +1,13 @@
 'use server'
 
+import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
+import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
+import { readOrderStoreCredit, readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { CANCELLED_ORDER_CHARGEBACK_MESSAGE, findUnfinishedCancelledRefund } from '@/lib/domain/sales/cancelled-order-refund'
 import { awaitingShopPaymentRefusal, isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { wasRevenueDeferred } from '@/lib/domain/accounting/revenue-deferral-state'
+import { groupBWillCostDispatched } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
@@ -412,6 +417,8 @@ export type SoDetail = SoRow & {
   refundShippingLeft?: number
   /** Marked fully refunded with this much NET still left (order currency); 0 otherwise. */
   refundAmountLeft?: number
+  /** An order paid partly with store credit: what a refund may still pay in money, and why the credit is not counted where it is not. */
+  refundMoney?: { creditForeign: number; moneyLeftForeign: number; notCounted: string | null } | null
   /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
   refundWaitingAccounting?: boolean
   /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
@@ -1112,6 +1119,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       ...SO_SELECT,
       // What is left to refund is measured without VAT (refundLeftToOffer).
       taxBase: true,
+      storeCreditAssessment: true,
       customerId: true,
       updatedAt: true,
       cartCheckout: { select: { id: true } },
@@ -1250,6 +1258,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const partlyShipped = await isOrderPartlyShipped(db, id)
   const refundBeforeCancel = await readRefundBeforeCancel(db, id)
   const refundLeft = refundLeftToOffer(so, so.refunds)
+  const storeCredit = await readOrderStoreCredit(db, id)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
@@ -1259,6 +1268,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     refundBeforeCancel,
     refundShippingLeft: refundLeft.shipping,
     refundAmountLeft: refundLeft.amountLeft,
+    refundMoney: storeCredit ? { creditForeign: storeCredit.credit.toNumber(), moneyLeftForeign: storeCredit.moneyLeft.toNumber(), notCounted: storeCredit.notCounted } : null,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     handLinkedStatusHold: handLinkedStatusHoldRow
@@ -3689,14 +3699,14 @@ async function readReturnExchangeEnabled(): Promise<boolean> {
 }
 
 const EXCHANGE_BOOKED_AHEAD_SELECT = {
-  revenueDeferredDate: true, inventoryAllocatedDate: true, euVatRegime: true, euVatRegimeStampedAt: true, accountingInvoiceId: true,
+  revenueDeferredDate: true, unearnedRevenueAmount: true, inventoryAllocatedDate: true, euVatRegime: true, euVatRegimeStampedAt: true, accountingInvoiceId: true,
   shoppingLinks: { select: { connector: true, handLinked: true } },
 } as const
 
 /** What the exchange rule reads besides the edit gate. An imported order's scheme invoice is judged by its own treatment when the exchange is recorded. */
 function exchangeFacts(row: Prisma.SalesOrderGetPayload<{ select: typeof EXCHANGE_BOOKED_AHEAD_SELECT }>): { accountingBookedAhead: boolean; schemeInvoicePosted: boolean } {
   return {
-    accountingBookedAhead: row.revenueDeferredDate !== null || row.inventoryAllocatedDate !== null,
+    accountingBookedAhead: wasRevenueDeferred(row) || row.inventoryAllocatedDate !== null,
     schemeInvoicePosted: row.euVatRegime !== null && row.euVatRegimeStampedAt !== null && row.accountingInvoiceId !== null && !hasImportedWooLink(row.shoppingLinks),
   }
 }
@@ -3897,6 +3907,10 @@ export async function createRefund(
     paymentRemovalRecordId?: string
     /** The operator confirms this refund is not the money removed from the payment, so the order's live removal credit note does not block it (see `createSalesOrderRefund`). */
     acknowledgeRemovalCreditNote?: boolean
+    /** The money a storefront refund states (internal callers only; see `createSalesOrderRefund`). */
+    shopRefundAmountForeign?: number
+    /** The money figure shown to the person recording a parked storefront refund (internal callers only; see `createSalesOrderRefund`). */
+    moneyAboveTotalSeenForeign?: number
     /** A person records a parked storefront refund on a cancelled order (internal callers only; see `createSalesOrderRefund`). */
     recordOnCancelledOrder?: { parkId: string }
     /**
@@ -3970,6 +3984,7 @@ export async function createRefund(
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
+  moneyBackAboveTotal?: string
   cancelledOrder?: true
   /** The failure was an exception (a lock timeout, a dropped connection) that a later attempt may not meet. Absent on every deliberate refusal. */
   transient?: true
@@ -4090,6 +4105,8 @@ export async function createRefund(
       chargeback: options?.chargeback,
       paymentRemovalRecordId: options?.paymentRemovalRecordId,
       acknowledgeRemovalCreditNote: options?.acknowledgeRemovalCreditNote === true,
+      ...(isInternal && options?.shopRefundAmountForeign !== undefined ? { shopRefundAmountForeign: options.shopRefundAmountForeign } : {}),
+      ...(isInternal && options?.moneyAboveTotalSeenForeign !== undefined ? { moneyAboveTotalSeenForeign: options.moneyAboveTotalSeenForeign } : {}),
       // o3d-j625: derived from the chart read above, NOT resolved a second time. Staging stamps this
       // value onto the allocation pin (`allocationProvedOnConnector`) and stamps the chart's own
       // connector onto every staged request; two independent reads could make those two disagree for
@@ -4543,6 +4560,8 @@ export async function raiseChargebackForReversedOrder(
       externalOrderNumber: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, totalBase: true } },
       shipments: { select: { status: true, shipmentJournalDate: true } },
+      revenueDeferredDate: true,
+      inventoryAllocatedDate: true,
       refunds: { where: { deletedAt: null }, select: { id: true } }, // a soft-deleted refund is not a prior refund
     },
   })
@@ -4556,6 +4575,10 @@ export async function raiseChargebackForReversedOrder(
   // Defer until every shipped shipment is journaled: surface an error so the poller
   // holds paidAt and re-attempts after the next Group B run posts the COGS.
   if (order.shipments.some((s) => s.status === 'SHIPPED' && s.shipmentJournalDate == null)) {
+    // No batch pass will ever journal it (`loadOrdersNeitherPassCosts`): waiting would hold paidAt and the poll cursor for good.
+    if (order.accountingInvoiceId !== null && !groupBWillCostDispatched(order)) {
+      return { raised: false, manualResolutionRequired: true, error: withLedgerCheck('shipped quantity is not costed by any daily batch pass (the order kept its inventory allocation stamp without its revenue deferral stamp), so no chargeback was raised: book its cost of goods sold by journal and raise the credit note by hand') }
+    }
     return { raised: false, error: 'shipped quantity not yet journaled by the daily batch — deferring chargeback until COGS is posted' }
   }
 
@@ -5856,6 +5879,8 @@ export async function addPayment(input: {
           fxRateToBase: true,
           paidAt: true,
           invoiceNumber: true,
+          storeCreditForeign: true,
+          storeCreditAssessment: true,
         },
       })
       if (!so) return { error: 'Order not found' }
@@ -5899,6 +5924,14 @@ export async function addPayment(input: {
         where: { orderId: input.orderId, refundId },
         select: { amount: true, currency: true },
       })
+      // AN ORDER PAID PARTLY WITH STORE CREDIT: its refunds together pay no more money than was paid for it. The rest is store credit.
+      if (refundId && countedStoreCredit(so).gt(0)) {
+        const money = await readRefundMoneyPaidBack(tx, input.orderId, { refundId, amount: input.amount })
+        if (money.gt(toDecimal(so.totalForeign).plus('0.005'))) {
+          return { error: `Part of this order was paid with store credit, so no more than ${toDecimal(so.totalForeign).toFixed(2)} ${so.currency} can be paid back in money. Give the rest as store credit.` }
+        }
+      }
+
       const totalPaid = existingPayments.reduce<Decimal>((sum, payment) => {
         if (payment.currency !== so.currency) return sum
         return addMoney(sum, payment.amount)
@@ -5975,6 +6008,8 @@ export async function addPayment(input: {
         // when they are not it is the stored one that is the receipt.
         select: { id: true, paidAt: true, amount: true },
       })
+      // Money recorded as paid on one refund is no longer money the order's other open shop tasks may ask for.
+      if (refundId && countedStoreCredit(so).gt(0)) await refreshShopRefundSplits(tx, input.orderId)
 
       // o3d-psrx — THE RECEIPT AND `paidAt` COMMIT TOGETHER, AND SOMETHING NOW DEPENDS ON THAT.
       //
@@ -6391,7 +6426,11 @@ async function removePaymentAndSettlePaidAt(
   },
 ): Promise<boolean> {
   await tx.payment.delete({ where: { id: input.paymentId } })
-  if (input.refundId) return false
+  if (input.refundId) {
+    // That money is no longer known to be paid: what the order's other open shop tasks may ask for in money follows.
+    await refreshShopRefundSplits(tx, input.orderId)
+    return false
+  }
   const remainingPayments = await tx.payment.findMany({
     where: { orderId: input.orderId, refundId: null },
     select: { amount: true, currency: true },

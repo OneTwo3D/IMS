@@ -1,17 +1,17 @@
 /**
  * AI HS/CN-code classifier service (6igm.1) — IMS-native port of the hs-code-woo classifier.
  *
- * Given a product's name / description / category, propose an 8-digit 2026 EU CN code. A cheap
+ * Given a product's name / description / category, propose an 8-digit EU CN code. A cheap
  * workhorse model (Claude Sonnet 4.6) runs first; ambiguous or non-declarable results escalate
  * to a stronger model (Claude Opus 4.8). When the Claude tier is unavailable (no API key, or an
  * API error), a deterministic keyword fallback (hs-keyword-rules) keeps the product classified.
  *
- * This module only *proposes* a code and validates it against the 2026 CN list (bhdm.3). It does
+ * This module only *proposes* a code and validates it against the CN list in force (bhdm.3). It does
  * not persist anything or gate a write — confidence banding/flags (6igm.2) and the human approval
  * queue (6igm.3) build on top of it. Proposed codes are never authoritative until approved.
  */
 import Anthropic from '@anthropic-ai/sdk'
-import { isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
+import { cnListYear, isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
 import { classifyByKeyword } from '@/lib/trade/hs-keyword-rules'
 import { clampCustomsDescription, isUnusableCustomsDescription } from '@/lib/trade/customs-description'
 
@@ -41,7 +41,7 @@ export type HsClassificationSource = 'ai-default' | 'ai-escalated' | 'keyword-fa
 export type HsClassification = {
   /** Proposed CN8 (digits only) or null if the model returned nothing usable. */
   cnCode: string | null
-  /** True iff cnCode is a declarable 2026 CN8 (isDeclarableCn8). A false here must block an approval. */
+  /** True iff cnCode is a declarable CN8 (isDeclarableCn8). A false here must block an approval. */
   declarable: boolean
   source: HsClassificationSource
   modelConfidence: number
@@ -75,7 +75,7 @@ export function hsNeedsEscalation(proposal: HsProposal, confidenceThreshold: num
 /**
  * Pure classify → (escalate) pipeline. `modelClassify` performs one model pass; injecting it
  * keeps this logic unit-testable offline. Returns the finalised classification with the code
- * normalised to canonical 8 digits and validated against the 2026 CN list.
+ * normalised to canonical 8 digits and validated against the CN list in force.
  */
 export async function classifyWithEscalation(
   input: HsClassifierInput,
@@ -154,7 +154,7 @@ const CLASSIFY_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    cn_code: { type: 'string', description: 'The 8-digit 2026 EU CN (Combined Nomenclature) code, digits only.' },
+    cn_code: { type: 'string', description: 'The 8-digit EU CN (Combined Nomenclature) code, digits only.' },
     confidence: { type: 'integer', description: 'Your confidence in the code, 0-100.' },
     reasoning: { type: 'string', description: 'One or two sentences justifying the code.' },
     customs_description: {
@@ -166,8 +166,9 @@ const CLASSIFY_SCHEMA = {
   required: ['cn_code', 'confidence', 'reasoning', 'customs_description'],
 } as const
 
-const SYSTEM_PROMPT =
-  'You are a customs classification specialist. Given a product, return its 2026 EU Combined ' +
+// Built per call: the CN list changes at New Year while the server runs.
+const systemPrompt = (): string =>
+  `You are a customs classification specialist. Given a product, return its ${cnListYear()} EU Combined ` +
   'Nomenclature (CN) code as exactly 8 digits, with a short justification and a 0-100 confidence. ' +
   'Classify by the essential character and material of the goods, not the brand or marketing copy. ' +
   'If you are unsure, give your best code and a lower confidence rather than refusing. ' +
@@ -189,7 +190,7 @@ export function buildAnthropicClassify(client: Anthropic): HsModelClassify {
       // Thinking tokens count against max_tokens, so give the escalation (thinking) pass more
       // headroom for the reasoning plus the schema JSON; keep the workhorse pass lean.
       max_tokens: thinking ? 4096 : 1024,
-      system: SYSTEM_PROMPT,
+      system: systemPrompt(),
       ...(thinking ? { thinking: { type: 'adaptive' as const } } : {}),
       output_config: { format: { type: 'json_schema', schema: CLASSIFY_SCHEMA } },
       messages: [{ role: 'user', content: userText }],

@@ -22,13 +22,14 @@ import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
+import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { CASE_PARK_MARK, STORE_CREDIT_PARK_MARK } from '@/lib/domain/sales/shop-refund-question'
 import {
   prepareRefundSettlement, queueSettledRefundAccounting, recordRefundSettlementTx, SettlementRefused, SETTLEMENT_TX_OPTIONS,
 } from '@/lib/domain/sales/refund-settlement'
-import { closeShopRefundTask, findOpenShopRefunds, readRefundGrossForeign, type OpenShopRefund } from '@/lib/domain/sales/shop-refund-tasks'
+import { closeShopRefundTask, findOpenShopRefunds, readRefundGrossForeign, refreshShopRefundSplits, shopRefundExpected, type OpenShopRefund } from '@/lib/domain/sales/shop-refund-tasks'
 
 type Client = typeof appDb
 type Tx = Parameters<Parameters<Client['$transaction']>[0]>[0]
@@ -48,6 +49,10 @@ export type CaseShopRefund = {
   waiting: boolean
   /** Including VAT, order currency; null when it cannot be worked out. */
   gross: Decimal | null
+  /** What of `gross` a shop refund pays in money: less where the order was paid partly with store credit. */
+  due: Decimal | null
+  /** On an order with counted store credit, the most money this refund may pay; else null. */
+  moneyCap: Decimal | null
   creditNoteNumber: string | null
   /** The day it was requested, YYYY-MM-DD. */
   requestedDay: string
@@ -66,7 +71,7 @@ export type CaseShopState = {
   /** Open "Refund in WooCommerce" tasks of refunds that belong to no case. */
   other: OpenShopRefund[]
   /** Refunds of the order's cases that a shop refund has already been linked to. */
-  linked: Array<{ externalRefundId: number; gross: Decimal | null; caseId: string; caseNumber: string }>
+  linked: Array<{ externalRefundId: number; due: Decimal | null; caseId: string; caseNumber: string }>
   /** What "only this was paid" left unpaid of a case's refunds and no shop refund has been said to be since, VAT included. */
   short: Array<{ caseId: string; caseNumber: string; gross: Decimal }>
 }
@@ -77,7 +82,7 @@ export type CaseShopDecision =
   /** No return case is concerned: the shop refund goes the way it always did. */
   | { kind: 'not-case' }
 
-type StateClient = Pick<Tx, 'salesOrder' | 'salesOrderRefund' | 'returnCase' | 'wmsOperatorTask' | 'taxRate' | 'accountingSyncLog' | 'returnCaseEvent'>
+type StateClient = Pick<Tx, 'salesOrder' | 'salesOrderRefund' | 'returnCase' | 'wmsOperatorTask' | 'taxRate' | 'accountingSyncLog' | 'returnCaseEvent' | 'payment'>
 
 export async function readCaseShopState(client: StateClient, orderId: string): Promise<CaseShopState | null> {
   const refunds = await client.salesOrderRefund.findMany({
@@ -110,15 +115,21 @@ export async function readCaseShopState(client: StateClient, orderId: string): P
   for (const refund of refunds) {
     if (refund.storeCreditRefund) continue
     const gross = async () => (refund.paidGrossForeign != null ? toDecimal(refund.paidGrossForeign) : readRefundGrossForeign(client, refund.id, postedCodes))
+    const moneyCapOf = async () => {
+      const credit = await readOrderStoreCredit(client, orderId, refund.id)
+      return credit && credit.credit.gt(0) ? credit.moneyLeft : null
+    }
+    const moneyDue = async (whole: Decimal | null) => (whole === null ? null : splitRefund(await readOrderStoreCredit(client, orderId, refund.id), whole)?.money ?? whole)
     const caseId = refund.returnCaseId!
     const caseNumber = numbers.get(caseId) ?? caseId
     if (refund.externalRefundId !== null) {
-      state.linked.push({ externalRefundId: refund.externalRefundId, gross: await gross(), caseId, caseNumber })
+      state.linked.push({ externalRefundId: refund.externalRefundId, due: await moneyDue(await gross()), caseId, caseNumber })
       continue
     }
     const waiting = refund.paymentState === REFUND_PAYMENT_WAITING
     if (!waiting && refund.paymentState !== REFUND_PAYMENT_SETTLED) continue
-    const entry: CaseShopRefund = { refundId: refund.id, caseId, caseNumber, waiting, gross: await gross(), creditNoteNumber: refund.creditNoteNumber, requestedDay: businessDateYmd(refund.refundedAt) }
+    const whole = await gross()
+    const entry: CaseShopRefund = { refundId: refund.id, caseId, caseNumber, waiting, gross: whole, due: await moneyDue(whole), moneyCap: await moneyCapOf(), creditNoteNumber: refund.creditNoteNumber, requestedDay: businessDateYmd(refund.refundedAt) }
     ;(waiting ? state.waiting : openIds.has(refund.id) ? state.paidInShop : state.paidFromBank).push(entry)
   }
   return state
@@ -156,8 +167,8 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
   }
   if (expected.length === 0) {
     // A second shop refund of an amount already matched to a case: money may have been paid twice, so a person looks.
-    const twice = state.linked.filter((entry) => entry.externalRefundId !== wcRefundId && sameAmount(entry.gross, amount, currency))
-    const bank = paidFromBank.filter((entry) => sameAmount(entry.gross, amount, currency))
+    const twice = state.linked.filter((entry) => entry.externalRefundId !== wcRefundId && sameAmount(entry.due, amount, currency))
+    const bank = paidFromBank.filter((entry) => sameAmount(entry.due, amount, currency))
     if (twice.length === 0 && bank.length > 0) {
       return { kind: 'park', message: `${head} Return case ${cases(bank)} already recorded a payment of this amount from the bank. If this is that payment, say so; if it is a second payment, record it as a separate refund. ${CASE_PARK_MARK}` }
     }
@@ -168,17 +179,17 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
     }
   }
 
-  const equal = expected.filter((entry) => sameAmount(entry.gross, amount, currency))
+  const equal = expected.filter((entry) => sameAmount(entry.due, amount, currency))
   // An open refund of no case that is, or may be, for this amount makes it a person's choice.
-  const rivals = other.filter((task) => task.grossForeign === null || (task.currency === currency && sameAmount(toDecimal(task.grossForeign), amount, currency)))
-  if (equal.length === 1 && rivals.length === 0 && !paidFromBank.some((entry) => sameAmount(entry.gross, amount, currency))) {
+  const rivals = other.filter((task) => shopRefundExpected(task) === null || (task.currency === currency && sameAmount(toDecimal(shopRefundExpected(task)!), amount, currency)))
+  if (equal.length === 1 && rivals.length === 0 && !paidFromBank.some((entry) => sameAmount(entry.due, amount, currency))) {
     const [refund] = equal
     if (refund.waiting && waiting.length === 1) return { kind: 'link', refund }
     if (!refund.waiting) return { kind: 'link-only', refund }
   }
 
-  const asked = expected.map((entry) => `${entry.caseNumber}: ${money(entry.gross)}${entry.waiting ? ' to pay' : ' recorded as paid in the shop'}`).join('; ')
-  const rest = other.map((task) => `${task.creditNoteNumber ?? task.refundId}: ${task.grossForeign ?? 'tax-inclusive amount unknown'} ${task.currency ?? currency}`).join('; ')
+  const asked = expected.map((entry) => `${entry.caseNumber}: ${money(entry.due)}${entry.waiting ? ' to pay' : ' recorded as paid in the shop'}`).join('; ')
+  const rest = other.map((task) => `${task.creditNoteNumber ?? task.refundId}: ${shopRefundExpected(task) ?? 'tax-inclusive amount unknown'} ${task.currency ?? currency}`).join('; ')
   return {
     kind: 'park',
     message: `${head} The shop paid ${money(amount)}; return case refunds expected: ${asked}.${rest ? ` Other IMS refunds still owed in WooCommerce: ${rest}.` : ''} ${CASE_PARK_MARK}`,
@@ -210,6 +221,7 @@ async function linkTx(tx: Tx, input: { orderId: string; refund: CaseShopRefund; 
   })
   if (linked.count === 0) throw new SettlementRefused('That refund changed while it was being linked. Nothing was changed.')
   await closeShopRefundTask(tx, input.refund.refundId, input.actorId)
+  await refreshShopRefundSplits(tx, input.orderId)
   await tx.shoppingSyncLog.updateMany({
     where: { ...activeRefundParkWhere(), externalId: String(input.wcRefundId), entityId: input.orderId },
     data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
@@ -281,7 +293,8 @@ export async function importCaseShopRefund(client: Client, input: CaseShopRefund
         tag: 'sync',
         action: 'wc_refund_linked_by_ims',
         level: 'INFO',
-        description: `IMS linked WooCommerce refund ${input.wcRefundId} (${input.amount.toFixed(digits)} ${state!.currency}) by itself to the refund of return case ${refund.caseNumber}: `
+        description: (refund.due && refund.gross?.gt(refund.due) ? `${refund.gross.sub(refund.due).toFixed(digits)} ${state!.currency} of this refund is store credit, not paid by the linked refund: check that it has been given in the shop. ` : '')
+          + `IMS linked WooCommerce refund ${input.wcRefundId} (${input.amount.toFixed(digits)} ${state!.currency}) by itself to the refund of return case ${refund.caseNumber}: `
           + (decision.kind === 'link'
             ? `it is the only refund of order ${state!.orderNumber} waiting to be paid, in the same currency and for the same amount. The payment is recorded; no second credit note was raised.`
             : `that refund was recorded as paid in the shop with the same amount, on order ${state!.orderNumber}. Nothing was booked again.`),

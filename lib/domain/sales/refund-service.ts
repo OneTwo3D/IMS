@@ -45,6 +45,7 @@ import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
 import { groupBWillCostDispatched } from '@/lib/domain/accounting/daily-batch-group-b-lock'
+import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { resolveUnearnedReversal } from '@/lib/domain/sales/refund-unearned-remainder'
@@ -141,9 +142,10 @@ import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
-import { amountsCoverUnshippedGoods } from '@/lib/domain/sales/refund-remaining'
+import { amountsCoverUnshippedGoods, countedStoreCredit, orderRefundTotals, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
-import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
+import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 import { returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { storeCreditCreditNoteNumber, type RefundParityFactsInput } from '@/lib/domain/sales/refund-cn-parity'
 import { findRestockedInboxesToAdopt, loadFreeLoggedReturnUnits, raiseAdoptionReclassTask, type InboxAdoption } from '@/lib/domain/sales/return-restock-cost'
@@ -566,7 +568,7 @@ function refundUnitSplit(refundLines: readonly RefundRequestLine[], bookedUnship
 }
 
 export type CreateSalesOrderRefundResult =
-  | { success: false; error: string; conflict?: RefundCreationConflict; quarantine?: true; /** Refused because the order is cancelled (see cancelled-order-refund.ts). */ cancelledOrder?: true }
+  | { success: false; error: string; conflict?: RefundCreationConflict; quarantine?: true; /** Refused because more money would have been paid back than was paid for the order: that figure. */ moneyBackAboveTotal?: string; /** Refused because the order is cancelled (see cancelled-order-refund.ts). */ cancelledOrder?: true }
   | {
       success: true
       orderId: string
@@ -899,7 +901,7 @@ async function restockOwedRefundReturnTx(
   refund: Parameters<typeof refundRestockIsOwed>[1] & { createdAt: Date; externalRefundId: number | null; lines: ReadonlyArray<{ id: string; costLayerSnapshot: Prisma.JsonValue | null }> },
   replayLines: CreatedRefundLine[],
   /** Set where no reversal is recorded yet: the order, to say whether the nightly batch will let a later retry finish. */
-  waitingOrder?: { revenueDeferredDate: Date | null; accountingInvoiceId: string | null },
+  waitingOrder?: { revenueDeferredDate: Date | null; inventoryAllocatedDate: Date | null; accountingInvoiceId: string | null },
 ): Promise<{ ok: true; returnedRows: Array<{ productId: string; sku: string; qty: number }> } | { ok: false; error: string }> {
   if (!(await refundRestockIsOwed(tx, refund))) return { ok: true, returnedRows: [] }
   const entries = refund.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot)
@@ -2305,6 +2307,13 @@ async function unjournaledInTransitReturnUnits(
   return units
 }
 
+/** The journaled shipments of an order with no deferral mark whose cost is in the books (see `wasRevenueDeferred`). */
+function costPostedShipmentWhere(order: { revenueDeferredDate: Date | null; unearnedRevenueAmount: unknown }): Prisma.ShipmentWhereInput {
+  return isDeferralMarkCleared(order)
+    ? { shipmentJournalDate: { not: null } }
+    : { shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } }
+}
+
 async function stageRefundAccountingReversals(
   client: RefundServiceClient,
   params: {
@@ -2387,6 +2396,7 @@ async function stageRefundAccountingReversals(
         // that did not exist when the open balance below was written. See the netting there.
         allocationReversalAmount: true,
         revenueDeferredDate: true,
+        inventoryAllocatedDate: true,
         accountingInvoiceId: true,
         allocations: {
           // A refund of unshipped units takes its cost from the first row that still has some, so the order is fixed.
@@ -3944,7 +3954,7 @@ async function stageRefundAccountingReversals(
         refundLines: params.refundLines,
         shipments: unjournaledDispatched.filter((shipment) => !shipment.cogsRelievedFromInventoryAt),
         journaledRows,
-        neverJournaled: params.newStatus === 'REFUNDED' && !orderAccounting?.revenueDeferredDate,
+        neverJournaled: params.newStatus === 'REFUNDED' && !orderAccounting?.revenueDeferredDate && params.so.unearnedRevenueAmount == null,
       })
       for (const { row, shipmentLineId } of units) {
         if (!row.refundLineId || row.unitCostBase == null) continue
@@ -5159,7 +5169,7 @@ async function stillRefundableOnOrderTx(tx: Prisma.TransactionClient, orderId: s
   if ((await tx.returnCase.count({ where: { orderId } })) === 0) return 0 // not read: there is no case to compare with
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
-    select: { totalBase: true, taxBase: true, refunds: { where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) }, select: { totalBase: true, totalsBasis: true } } },
+    select: { totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refunds: { where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) }, select: { totalBase: true, totalsBasis: true } } },
   })
   return refundLimits(order, order.refunds).stillRefundable
 }
@@ -5330,6 +5340,10 @@ export async function createSalesOrderRefund(
      * the live removal credit note on the order does not block it. The ceilings are unchanged: the order total less every refund, the removal credit note included, still caps it.
      */
     acknowledgeRemovalCreditNote?: boolean
+    /** The money the storefront refund states, order currency. Internal callers only: every storefront refund carries it, whatever switches are on. */
+    shopRefundAmountForeign?: number
+    /** The figure of money paid back that the person recording a parked storefront refund was shown (see `RefundMoneyCheck`). Internal callers only. */
+    moneyAboveTotalSeenForeign?: number
     /** Active accounting connector (scopes the prior-reversal guard); resolved by the caller. */
     activeAccountingConnector?: AccountingConnectorId
     /**
@@ -5500,6 +5514,9 @@ export async function createSalesOrderRefund(
         totalBase: true,
         taxBase: true,
         totalForeign: true,
+        // Store credit that counts is part of what can be refunded (`orderRefundTotals`).
+        storeCreditForeign: true,
+        storeCreditAssessment: true,
         taxRatePercent: true,
         pricesIncludeVat: true,
         discountRestatement: true,
@@ -6372,12 +6389,29 @@ export async function createSalesOrderRefund(
         quarantine: true as const,
       } as const
     }
-    const limits = refundLimits(so, existingRefunds)
+    const limits = refundLimits({ ...so, fxRateToBase: fxRate }, existingRefunds)
+    // Store credit IMS cannot vouch for is not counted: a refusal says so, or the lower ceiling reads as a fault.
+    const uncounted = uncountedStoreCreditReason(so, so.currency)
+    const creditNotCounted = uncounted ? ` ${uncounted}` : ''
     // audit-M-o2c: cumulative refunded must not exceed the order total, with a
     // fixed rounding epsilon (not a 0.1% relative slack, which on a large order
     // is pounds of headroom) so N partial refunds can't creep over.
     if (limits.wouldExceed(totalBase)) {
-      return { error: 'Refund total would exceed order total', quarantine: true as const } as const
+      return { error: `Refund total would exceed order total${creditNotCounted ? `.${creditNotCounted}` : ''}`, quarantine: true as const } as const
+    }
+    // AN ORDER PAID PARTLY WITH STORE CREDIT: the ceiling above counts the credit, so it no longer stops a shop refund that pays back more MONEY than
+    // was paid for the order. Such a one is parked for a person, who records it from the inbox once they have looked.
+    if (input.externalRefundId != null && !input.chargeback && !input.paidByStoreCredit && !input.refundParity?.storeCreditRefund && countedStoreCredit(so).gt(0)) {
+      const amount = input.shopRefundAmountForeign
+      if (amount === undefined || !Number.isFinite(amount)) {
+        return { error: withLedgerCheck('This WooCommerce refund states no amount, so IMS cannot check how much money was paid back on an order partly paid with store credit. Retry it under Sync > Exceptions, or use "Record manually" on its row.'), quarantine: true as const } as const
+      }
+      const givenBack = (await readRefundMoneyPaidBack(tx, input.orderId)).plus(Math.abs(amount))
+      const seen = input.moneyAboveTotalSeenForeign
+      if (amount !== 0 && givenBack.gt(toDecimal(so.totalForeign).plus('0.005')) && !(seen !== undefined && givenBack.lte(toDecimal(seen).plus('0.005')))) {
+        const digits = currencyMinorUnits(so.currency)
+        return { error: withLedgerCheck(`With this WooCommerce refund ${givenBack.toFixed(digits)} ${so.currency} in money would have been paid back on this order, where only ${toDecimal(so.totalForeign).toFixed(digits)} ${so.currency} was paid in money (the rest was store credit). Check in WooCommerce what was really paid back. If this refund is right, use "Record manually" on this row: that records it, having shown you these figures.`), quarantine: true as const, moneyBackAboveTotal: givenBack.toFixed(digits) } as const
+      }
     }
 
     const existingRefundLines = await tx.salesOrderRefundLine.findMany({
@@ -6398,13 +6432,15 @@ export async function createSalesOrderRefund(
     // THE CURRENCY THE CREDIT NOTE POSTS IN. The ceiling above sums BASE; a foreign-currency credit note posts the FOREIGN column. So a public refund's
     // cumulative foreign net, and that net grossed up at the rate each row posts under, are each held to what the order was paid in its own currency.
     if (input.deriveSaleLineNetsFromStoredBalance && publicGrossRateOf && publicPriorRateOf) {
-      const paidForeign = refundBoundaryNumber(so.totalForeign)
-      const netPaidForeign = Math.max(0, paidForeign - refundBoundaryNumber(so.taxForeign))
+      // What was paid for the order, as money and as counted store credit: the ceiling of its credit notes.
+      const paid = orderRefundTotals({ total: so.totalForeign, tax: so.taxForeign, storeCredit: countedStoreCredit(so) })
+      const paidForeign = paid.gross.toNumber()
+      const netPaidForeign = paid.net.toNumber()
       const storedForeign = (line: RefundRequestLine) => line.totalForeign ?? Math.round(line.totalBase * fxRate * 10000) / 10000
       const priorNetForeign = existingRefundLines.reduce((sum, line) => sum + refundBoundaryNumber(line.totalForeign), 0)
       const newNetForeign = refundLines.reduce((sum, line) => sum + storedForeign(line), 0)
-      if (exceedsNetPaidForeign({ totalForeign: paidForeign, taxForeign: refundBoundaryNumber(so.taxForeign) }, priorNetForeign, newNetForeign)) {
-        return { error: 'Refund total would exceed what the order was paid in its own currency.', quarantine: true as const } as const
+      if (exceedsNetPaidForeign(so, priorNetForeign, newNetForeign)) {
+        return { error: `Refund total would exceed what the order was paid in its own currency.${creditNotCounted}`, quarantine: true as const } as const
       }
       // Earlier refunds are valued line by line at the rate each was posted at. A line whose rate cannot be established is valued conservatively:
       // a positive credit at the HIGHER of the blended rate and the order's highest line rate, a reversal (negative) at no VAT at all.
@@ -6439,7 +6475,7 @@ export async function createSalesOrderRefund(
       // The order's total adds up figures rounded part by part, so that rounding is not money the customer never paid. (1e-6: binary float.)
       const allowance = refundRoundingAllowance(partRates.values(), currencyMinorUnits(so.currency))
       if (priorGrossForeign + newGrossForeign > paidForeign + allowance + 1e-6) {
-        return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}`, quarantine: true as const } as const
+        return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}${creditNotCounted}`, quarantine: true as const } as const
       }
     }
 
@@ -6909,7 +6945,8 @@ export async function createSalesOrderRefund(
     // both to arm the refund's accounting obligation and to decide whether its return document waits to be valued.
     // ACC-H12: an order that is not deferred still owes a COGS reversal for stock that comes back from a shipment the
     // batch costed on shipment, so staging follows for it too (the staging itself reverses only that cost).
-    const costedShipmentCount = so.revenueDeferredDate ? 0 : await tx.shipment.count({ where: { orderId: input.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })
+    // On an order whose full refund cleared the mark, every journaled shipment's cost was posted, by either pass.
+    const costedShipmentCount = so.revenueDeferredDate ? 0 : await tx.shipment.count({ where: { orderId: input.orderId, ...costPostedShipmentWhere(so) } })
     // An in-transit return of a dispatched unit the batch has still to journal is reversed by staging too, deferred or not.
     const awaitingCostedReturn = !so.revenueDeferredDate && returnInTransit && groupBWillCostDispatched(so)
       && (await tx.shipment.count({ where: { orderId: input.orderId, status: 'SHIPPED', shipmentJournalDate: null } })) > 0
@@ -7219,6 +7256,9 @@ export async function createSalesOrderRefund(
       })
     }
 
+    // A shop refund is money already paid: what the order's open tasks still ask for in money follows.
+    if (input.externalRefundId != null && countedStoreCredit(so).gt(0)) await refreshShopRefundSplits(tx, input.orderId)
+
     // Build fallback rows inside the refund transaction so source-stock errors
     // roll back the refund and its lines. With accounting staging to follow, stock is
     // applied in the staging transaction (it may provide a fresher cost-layer snapshot);
@@ -7425,6 +7465,7 @@ export async function createSalesOrderRefund(
       success: false,
       error: txResult.error ?? 'Refund failed',
       ...('quarantine' in txResult && txResult.quarantine ? { quarantine: true as const } : {}),
+      ...('moneyBackAboveTotal' in txResult && txResult.moneyBackAboveTotal ? { moneyBackAboveTotal: txResult.moneyBackAboveTotal } : {}),
       ...('cancelledOrder' in txResult && txResult.cancelledOrder ? { cancelledOrder: true as const } : {}),
     }
   }
@@ -8081,6 +8122,7 @@ export async function retrySalesOrderRefundAccounting(
               status: true,
               refundStatus: true,
               revenueDeferredDate: true,
+              inventoryAllocatedDate: true,
               unearnedRevenueAmount: true,
               revenueDeferralUnwoundAmount: true,
               // o3d-w00 (Codex r8 #4): the order's own money snapshot, so the retry can re-run the
@@ -8259,7 +8301,7 @@ export async function retrySalesOrderRefundAccounting(
       const costedOnlyRestage = !refund.order.revenueDeferredDate
         && refund.accountingRetrySyncs == null
         && refund.reversalStagingState === REVERSAL_STAGING_NOT_STAGED
-        && ((await tx.shipment.count({ where: { orderId: refund.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })) > 0
+        && ((await tx.shipment.count({ where: { orderId: refund.orderId, ...costPostedShipmentWhere(refund.order) } })) > 0
           || (refund.returnInTransit && !!refund.returnWarehouseId && !refund.chargeback && groupBWillCostDispatched(refund.order)
             && (await tx.shipment.count({ where: { orderId: refund.orderId, status: 'SHIPPED', shipmentJournalDate: null } })) > 0))
       if (!refund.order.revenueDeferredDate && !costedOnlyRestage) {

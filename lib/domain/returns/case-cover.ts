@@ -34,6 +34,9 @@ export function coverRows(refunds: ReadonlyArray<{ returnCaseCover?: unknown }>)
 export const ORDER_ROOM_SELECT = {
   totalBase: true,
   taxBase: true,
+  storeCreditForeign: true,
+  storeCreditAssessment: true,
+  fxRateToBase: true,
   shippingForeign: true,
   shippingBase: true,
   lines: { select: { id: true, qty: true, totalForeign: true } },

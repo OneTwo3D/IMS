@@ -30,7 +30,7 @@ const UNRELEASED_REVENUE_WHERE: Prisma.SalesOrderWhereInput = {
       revenueDeferredDate: NO_SHIPMENT_RELEASE_ORDER_WHERE.revenueDeferredDate,
       unearnedRevenueAmount: NO_SHIPMENT_RELEASE_ORDER_WHERE.unearnedRevenueAmount,
     },
-    { revenueDeferredDate: null, accountingInvoiceId: { not: null } },
+    { revenueDeferredDate: null, unearnedRevenueAmount: null, accountingInvoiceId: { not: null } },
   ],
 }
 

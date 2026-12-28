@@ -25,7 +25,7 @@ test('the same answers as the refund service and the delete rules gave before', 
     }))
     const adding = random() < 0.5 ? Number(money(net / 2 + 1)) : Number((net - refunds.reduce((s, r) => s + Number(r.totalBase), 0) + random() * 0.03 - 0.015).toFixed(4))
     const added = random() < 0.1 ? Number(money(100)) : 0
-    const limits = refundLimits({ totalBase, taxBase }, refunds)
+    const limits = refundLimits({ totalBase, taxBase, storeCreditForeign: '0', storeCreditAssessment: null, fxRateToBase: '1' }, refunds)
 
     // The refund service, as it was: plain numbers over the stored decimals.
     const previously = refunds.reduce((sum, refund) => addMoney(sum, refund.totalBase), toDecimal(0)).toNumber()
@@ -47,7 +47,7 @@ test('the same answers as the refund service and the delete rules gave before', 
       before = orderTotal.lte(0) ? (refunded.gte(0) ? 'FULL' : 'PARTIAL') : isFullRefundAmount(refunded, orderTotal) ? 'FULL' : 'PARTIAL'
       if (orderTotal.lte(0)) seen.zeroTotal++
     }
-    assert.equal(refundDispositionAfterDelete({ orderTotalBase: totalBase, orderTaxBase: taxBase, remaining: refunds }), before, `disposition ${run}`)
+    assert.equal(refundDispositionAfterDelete({ orderTotalBase: totalBase, orderTaxBase: taxBase, orderStoreCreditForeign: '0', orderStoreCreditAssessment: null, orderFxRateToBase: '1', remaining: refunds }), before, `disposition ${run}`)
     if (before === 'FULL') seen.full++
     if (before === 'PARTIAL') seen.partial++
     if (limits.wouldExceed(adding)) seen.exceed++

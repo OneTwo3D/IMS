@@ -365,7 +365,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/sales.ts',
-    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate'],
+    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'unearnedRevenueAmount'],
     treatment: 'refund-blind',
     reason:
       'Per-order profitMarginPercent plus revenue-deferral ledger fields. Same reading as the order detail page.',
@@ -582,7 +582,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/connectors/xero/payment-poller.ts',
-    figures: ['revenueDeferredDate', 'revenueDeferralBasis'],
+    figures: ['revenueDeferredDate', 'revenueDeferralBasis', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
       'Ledger deferral date.',
@@ -610,17 +610,17 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/accounting/daily-batch-group-b-lock.ts',
-    figures: ['revenueDeferredDate'],
+    figures: ['revenueDeferredDate', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
-      'o3d-c08y r2. It carries Group B’s SELECTION clause (of which revenueDeferredDate is one condition) and locks the cost layers the window references, so the batch can re-read its figures under the lock. It computes no figure and publishes none — the only thing it can cause is that a window is refused and retried next run. The figures Group B then posts are the ledger postings already declared under xero/daily-sync.ts.',
+      'o3d-c08y r2. It carries Group B’s SELECTION clause (of which revenueDeferredDate is one condition) and locks the cost layers the window references, so the batch can re-read its figures under the lock. It computes no figure and publishes none (`unearnedRevenueAmount` is only tested for being there, to say which pass takes a shipment) — the only thing it can cause is that a window is refused and retried next run. The figures Group B then posts are the ledger postings already declared under xero/daily-sync.ts.',
   },
   {
     file: 'lib/domain/accounting/daily-batch-preview.ts',
-    figures: ['revenueDeferredDate', 'totalRevenue'],
+    figures: ['revenueDeferredDate', 'totalRevenue', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
-      'Ledger posting preview.',
+      'Ledger posting preview. `unearnedRevenueAmount` is only a selection condition (not yet deferred), the same as the batch applies.',
   },
   {
     file: 'lib/domain/accounting/pre-cutoff-row-exit.ts',
@@ -652,7 +652,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/accounting/invariants.ts',
-    figures: ['postedRevenue', 'recognizedRevenueTotal', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'revenueRecognizedAmount', 'revenue_posted_without_payment', 'sales_order_inventory_allocated_without_revenue_deferral', 'sales_order_recognized_revenue_deferral_mismatch', 'sales_order_revenue_deferral_missing_amount', 'sales_order_revenue_deferral_without_sync_evidence', 'shipment_posted_missing_revenue_amount', 'unearnedRevenueAmount', 'revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindReason', 'revenueDeferralUnwoundAmount'],
+    figures: ['postedRevenue', 'recognizedRevenueTotal', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'revenueRecognizedAmount', 'revenue_posted_without_payment', 'sales_order_inventory_allocated_without_revenue_deferral', 'sales_order_recognized_revenue_deferral_mismatch', 'sales_order_revenue_deferral_missing_amount', 'sales_order_revenue_deferral_without_sync_evidence', 'shipment_posted_missing_revenue_amount', 'unearnedRevenueAmount', 'revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindReason', 'revenueDeferralUnwoundAmount', 'sales_order_deferred_revenue_stranded', 'strandedDeferredRevenue'],
     treatment: 'not-refund-sensitive',
     reason:
       'Ledger invariant codes and amounts.',
@@ -672,8 +672,14 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Shipment revenue recognition posting.',
   },
   {
+    file: 'lib/domain/accounting/revenue-deferral-state.ts',
+    figures: ['revenueDeferredDate', 'unearnedRevenueAmount', 'wasRevenueDeferred'],
+    treatment: 'not-refund-sensitive',
+    reason: 'Answers only whether Group A1 ever deferred the order (its date, or the amount a full refund leaves behind); reports no revenue figure.',
+  },
+  {
     file: 'lib/domain/accounting/reversal-handling.ts',
-    figures: ['revenueDeferredDate', 'revenueDeferralBasis'],
+    figures: ['revenueDeferredDate', 'revenueDeferralBasis', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
       'Reversal of a posted revenue-deferral journal. A ledger operation, not a published figure.',

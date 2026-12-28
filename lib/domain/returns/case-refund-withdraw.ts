@@ -8,6 +8,7 @@
  * withdrawn.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
+import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 import { queueAccountingSyncTxWithOutcome } from '@/lib/accounting'
 import { isRegisteredAccountingConnector } from '@/lib/connectors/accounting-registry'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
@@ -146,12 +147,14 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
         unearnedReversedAmount: 0, unearnedReversalParkedAmount: null, allocatedReliefAmount: 0, deferralAdjustmentRef: null,
       },
     })
+    // The withdrawn money is free again: the tasks of the order's other refunds may now ask for more of theirs in money.
+    await refreshShopRefundSplits(tx, orderId)
     await tx.returnCaseAmount.updateMany({ where: { caseId: input.caseId, refundId: refund.id }, data: { refundId: null } })
 
     // ---- the order's refund state, and the marks a full refund cleared ----
-    const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { totalBase: true, taxBase: true, refundStatus: true, ...REFUND_ORDER_STAMP_SELECT } })
+    const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refundStatus: true, ...REFUND_ORDER_STAMP_SELECT } })
     const remaining = await tx.salesOrderRefund.findMany({ where: { orderId, deletedAt: null }, select: { totalBase: true, totalsBasis: true, heldEntries: true } })
-    const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
+    const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, orderStoreCreditForeign: order.storeCreditForeign, orderStoreCreditAssessment: order.storeCreditAssessment, orderFxRateToBase: order.fxRateToBase, remaining })
     if (disposition === null) refuse('An earlier refund of this order has no recorded VAT basis, so the order\'s refund state cannot be worked out.')
     const marks = [refund, ...remaining].flatMap((row) => parseRefundHeldEntries(row.heldEntries)?.stampsBefore ?? [])
     const restored = order.refundStatus === 'FULL' && disposition !== 'FULL' ? orderStampsToRestore(order, marks) : {}

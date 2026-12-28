@@ -146,6 +146,8 @@ test('a redelivery of a refund an IMS refund already holds is answered as alread
 
 function txFor(tasks: Task[], refunds: Array<{ id: string; externalRefundId: number | null }>) {
   return {
+    // An order without store credit.
+    salesOrder: { findUniqueOrThrow: async () => ({ storeCreditForeign: '0', storeCreditAssessment: null }) },
     wmsOperatorTask: {
       async findMany() { return tasks.filter((t) => t.status === 'OPEN') },
       async updateMany(args: { where: { id: string; status: 'OPEN' }; data: { status: 'DONE'; doneBy: string } }) {
@@ -220,6 +222,8 @@ function taskTable() {
   const calls = { taxRate: 0 }
   const tx = {
     taxRate: { async findMany() { calls.taxRate += 1; return [{ accountingTaxType: 'OUTPUT2', rate: '0.2' }] } },
+    // An order without store credit.
+    salesOrder: { findUniqueOrThrow: async () => ({ currency: 'GBP', storeCreditForeign: '0', storeCreditAssessment: null }) },
     wmsOperatorTask: {
       async createMany(args: { data: Array<Record<string, unknown>> }) {
         let count = 0

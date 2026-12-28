@@ -6,7 +6,7 @@ import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-loc
 import { barcodeVariants } from '@/lib/products/scan-code'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
-import { isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
+import { cnListYear, isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
 import { DEFAULT_COUNTRY_OF_ORIGIN, toIsoCountryCode } from '@/lib/countries'
 import type { WmsClearableProductField, WmsClearClaim, WmsProductDto, WmsProductRef } from '@/lib/connectors/wms/types'
 import { isOutboundWriteHeldText } from '@/lib/security/outbound-write-hold-constants'
@@ -245,7 +245,7 @@ export function buildMintsoftProductDto(product: ProductSyncCandidate): WmsProdu
 
 /**
  * Gate a commodity (HS/CN) code before it is declared to the WMS. A code that is not a
- * declarable 2026 CN8 (see isDeclarableCn8) is omitted — commodityCode is nulled and the
+ * declarable CN8 (see isDeclarableCn8) is omitted — commodityCode is nulled and the
  * offending value returned as invalidCnCode so the caller can raise a discrepancy. A valid
  * code is normalised to its canonical 8 digits (punctuation/spacing stripped) so the WMS
  * always receives e.g. "01012100", never "0101.2100". An absent code passes through as null.
@@ -280,6 +280,19 @@ export function resolveMintsoftCommodityCode(commodityCode: string | null): {
     return { commodityCode: null, invalidCnCode: commodityCode }
   }
   return { commodityCode: normalizeCn8(commodityCode), invalidCnCode: null }
+}
+
+/**
+ * The INVALID_HS_CODE text. An invalid code is left out of the push but never ERASES the one Mintsoft holds (only a field
+ * emptied in IMS does, see resolveMintsoftCustomsClears): a product with no code at all is no better declared. So a code that
+ * ended with the old year's list stays in Mintsoft until it is corrected, and the text says so.
+ */
+export function invalidCnCodeMessage(code: string, linked: boolean, remoteRaw: Record<string, unknown> | null | undefined): string {
+  const held = mintsoftFieldValue(remoteRaw, 'commodityCode')
+  const kept = held
+    ? ` Mintsoft still holds "${held}" and keeps declaring it until the code is corrected in IMS.`
+    : linked && !remoteRaw ? ' Any code Mintsoft already holds stays there until the code is corrected in IMS.' : ''
+  return `IMS HS/CN code "${code}" is not a declarable CN8 (must be exactly 8 digits and present in the ${cnListYear()} EU CN list). Code was omitted from the Mintsoft push.${kept}`
 }
 
 /** The IMS product field behind each clearable WMS field (the marker table is keyed by the IMS name). */
@@ -1147,7 +1160,7 @@ export async function syncOneMintsoftProduct(
   }
   await resolveProductDiscrepancy(context.scopes, context.product.id, 'PRODUCT_SKU_RENAMED')
   let dto = buildMintsoftProductDto(context.product)
-  // CN validation (bhdm.3): never declare a malformed / non-2026 CN8 to the WMS. A valid code is
+  // CN validation (bhdm.3): never declare a malformed / unlisted CN8 to the WMS. A valid code is
   // normalised to canonical 8 digits; a bad code is omitted (the rest of the product still syncs)
   // and recorded as a discrepancy below.
   const { commodityCode: validatedCommodityCode, invalidCnCode } = resolveMintsoftCommodityCode(dto.commodityCode)
@@ -1256,8 +1269,8 @@ export async function syncOneMintsoftProduct(
       sku: context.product.sku,
       category: 'INVALID_HS_CODE',
       imsValue: invalidCnCode,
-      wmsValue: null,
-      message: `IMS HS/CN code "${invalidCnCode}" is not a declarable 2026 CN8 (must be exactly 8 digits and present in the EU CN list). Code was omitted from the Mintsoft push.`,
+      wmsValue: mintsoftFieldValue(remoteRawForClears, 'commodityCode'),
+      message: invalidCnCodeMessage(invalidCnCode, Boolean(earlyExternalProductId), remoteRawForClears),
     })
   } else {
     await resolveProductDiscrepancy(context.scopes, context.product.id, 'INVALID_HS_CODE')

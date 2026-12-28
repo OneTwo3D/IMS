@@ -173,10 +173,16 @@ export function isOnOrBeforeLockDate(day: string, lockDate: string | null | unde
 export function refundDispositionAfterDelete(input: {
   orderTotalBase: DecimalInput
   orderTaxBase: DecimalInput | null | undefined
+  orderStoreCreditForeign: unknown
+  orderStoreCreditAssessment: unknown
+  orderFxRateToBase: unknown
   remaining: ReadonlyArray<{ totalBase: DecimalInput; totalsBasis: string | null }>
 }): 'NONE' | 'PARTIAL' | 'FULL' | null {
   if (input.remaining.length === 0) return 'NONE'
-  const limits = refundLimits({ totalBase: input.orderTotalBase, taxBase: input.orderTaxBase }, input.remaining)
+  const limits = refundLimits({
+    totalBase: input.orderTotalBase, taxBase: input.orderTaxBase,
+    storeCreditForeign: input.orderStoreCreditForeign, storeCreditAssessment: input.orderStoreCreditAssessment, fxRateToBase: input.orderFxRateToBase,
+  }, input.remaining)
   if (!limits.allNet) return null
   if (limits.netOrderTotal <= 0) return limits.refunded >= 0 ? 'FULL' : 'PARTIAL'
   return limits.wouldBeFull() ? 'FULL' : 'PARTIAL'

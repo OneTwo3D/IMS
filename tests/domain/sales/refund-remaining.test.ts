@@ -7,13 +7,13 @@ import { evaluateRefundStatusReconciliationRows } from '@/lib/domain/sales/refun
 
 /** FULLY REFUNDED IS DECIDED BY THE MONEY LEFT: at most 0.1% of the net total, never less than 1.1p and never more than 5p. */
 
-const limitsFor = (net: string, refunded: string[]) => refundLimits({ totalBase: net, taxBase: '0' }, refunded.map((totalBase) => ({ totalBase, totalsBasis: 'NET' })))
+const limitsFor = (net: string, refunded: string[]) => refundLimits({ totalBase: net, taxBase: '0', storeCreditForeign: '0', storeCreditAssessment: null, fxRateToBase: '1' }, refunded.map((totalBase) => ({ totalBase, totalsBasis: 'NET' })))
 
 /** What the daily check says for an order stored as `refundStatus`. */
 const check = (net: string, refunded: string[], refundStatus: 'FULL' | 'PARTIAL', added = 0) => evaluateRefundStatusReconciliationRows({
   sourceRowLimitReached: false,
   salesOrders: [{
-    id: 'o1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'PROCESSING', refundStatus, totalBase: String(Number(net) + added), taxBase: '0',
+    id: 'o1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'PROCESSING', refundStatus, totalBase: String(Number(net) + added), taxBase: '0', storeCreditForeign: '0', storeCreditAssessment: null, fxRateToBase: '1',
     refunds: refunded.map((totalBase, index) => ({ id: `r${index}`, creditNoteNumber: null, totalBase, refundedAt: new Date(0), totalsBasis: 'NET' })),
   }],
 })

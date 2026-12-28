@@ -126,7 +126,7 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
           )}
           {choice?.restFollows && (
             <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => answer('REST_FOLLOWS', 'Recorded. A second request was made for the rest.')}>
-              The rest follows ({money(choice.restFollows)})
+              The rest follows ({money(choice.restFollows)}{choice.restSplit ? `: ${money(choice.restSplit.money)} money, ${money(choice.restSplit.storeCredit)} store credit` : ''})
             </Button>
           )}
           {choice?.paidLessThanRecorded && (

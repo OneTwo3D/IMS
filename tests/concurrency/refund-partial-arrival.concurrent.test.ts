@@ -401,7 +401,8 @@ for (const kit of [false, true]) {
  * Staging is not what the retry runs then, so arrivals cannot be adopted there.
  */
 async function loseDeferral(s: World, data: { paidAt?: null } = {}) {
-  await s.db.salesOrder.update({ where: { id: s.orderId }, data: { revenueDeferredDate: null, revenueDeferredBatchRef: null, inventoryAllocatedDate: null, ...data } })
+  // The amount goes too: a mark cleared with the amount kept is what a full refund leaves, and that can still be reversed.
+  await s.db.salesOrder.update({ where: { id: s.orderId }, data: { revenueDeferredDate: null, revenueDeferredBatchRef: null, unearnedRevenueAmount: null, inventoryAllocatedDate: null, ...data } })
 }
 
 test('arrivals before the batch has seen the dispatch: refused with a text that says it finishes by itself, and it does after the batch', { skip }, async () => {

@@ -31,6 +31,8 @@
 // db/Xero-backed closures.
 // ---------------------------------------------------------------------------
 
+import { isDeferralMarkCleared, wasRevenueDeferred } from '@/lib/domain/accounting/revenue-deferral-state'
+
 export type DetectedReversalOrder = {
   id: string
   orderNumber: string | null
@@ -38,6 +40,9 @@ export type DetectedReversalOrder = {
   status: string
   accountingInvoiceId: string | null
   revenueDeferredDate: Date | null
+  refundStatus?: string | null
+  /** What Group A1 deferred; kept when a full refund clears `revenueDeferredDate`. */
+  unearnedRevenueAmount?: unknown
   /**
    * unpaid-invoice deferral: INVOICE when Group A1 deferred the order from its invoice while it was unpaid (switch
    * `xero_defer_unpaid_invoiced_revenue_enabled`). That deferral did not come from the payment, so a removed payment owes no
@@ -146,7 +151,9 @@ export async function handleDetectedReversal(
   let chargebackManualReason: string | undefined
   // Revenue unwind — skipped when a recent WC refund already reversed revenue (no
   // double credit note), the invoice is VOIDED, or no revenue was recognised.
-  if (order.revenueDeferredDate && order.revenueDeferralBasis !== 'INVOICE' && !opts.invoiceVoided && !wcHandled && !opts.ledgerStillHoldsPayment) {
+  // Fully refunded with the mark cleared: the refund already took the revenue back, so there is nothing to charge back or to warn about.
+  const alreadyRefunded = order.refundStatus === 'FULL' && isDeferralMarkCleared(order)
+  if (wasRevenueDeferred(order) && !alreadyRefunded && order.revenueDeferralBasis !== 'INVOICE' && !opts.invoiceVoided && !wcHandled && !opts.ledgerStillHoldsPayment) {
     let error: string | undefined
     let manualResolutionRequired = false
     try {

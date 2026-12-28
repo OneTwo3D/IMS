@@ -13,6 +13,7 @@
  *   Per-shipment, with FIFO cost layer consumption.
  */
 
+import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { completedOrderStillHoldsUndispatched } from '@/lib/domain/sales/completed-order-leftovers'
 import { INVENTORY_CLOSING_DESCRIPTION, INVENTORY_CLOSING_WITH_LATE_COST_DESCRIPTION, openAllocatedBalancesForClosing } from '@/lib/domain/accounting/allocated-close'
@@ -67,7 +68,7 @@ import {
   assertGroupBSnapshotsWereLocked,
   groupBShipmentWhere,
   groupBShipmentBelongsToPass,
-  loadFullOrdersNeitherPassCosts,
+  loadOrdersNeitherPassCosts,
   loadFullOrdersWithUnrecordedReturns,
   shippedBeforePayment,
   lockCostLayersForGroupBWindow,
@@ -907,6 +908,8 @@ export const A1_PAID_ORDER_WHERE = {
   paidAt: { not: null },
   revenueDeferredDate: null,
   accountingInvoiceId: { not: null },
+  // Deferred once, never again: a full refund clears `revenueDeferredDate` (the stored amount stays), and an order can stop being FULL afterwards.
+  unearnedRevenueAmount: null,
   status: { notIn: ['CANCELLED', 'DRAFT'] },
   refundStatus: { not: 'FULL' },
 } satisfies Prisma.SalesOrderWhereInput
@@ -2630,8 +2633,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     if (order.reportRefundIds.length === 0) continue
     await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full with its goods returned, by a refund that does not record what came back from the shipments still waiting for the daily batch. Their cost of goods sold was NOT journaled, so that returned goods are not booked as sold. If some dispatched goods did not come back, book their cost to COGS by journal.`, order.reportRefundIds)
   }
-  for (const order of mode === 'direct' ? await loadFullOrdersNeitherPassCosts(db) : []) {
-    await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full and still carries its inventory allocation stamp but not its revenue deferral stamp, so no daily batch pass takes its dispatched shipments. Their cost of goods sold was NOT journaled. Check what left and did not come back, and book its cost to COGS by journal.`, [])
+  for (const order of mode === 'direct' ? await loadOrdersNeitherPassCosts(db) : []) {
+    await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full (and may since have stopped being) and still carries its inventory allocation stamp but not its revenue deferral stamp, so no daily batch pass takes its dispatched shipments. Their cost of goods sold was NOT journaled. Check what left and did not come back, and book its cost to COGS by journal.`, [])
   }
   const groupBStartedAt = Date.now()
   let bPasses = 0
@@ -2667,7 +2670,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         where: excludedShipmentIds.size > 0 || unrecordedReturnOrders.length > 0
           ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds, ...unrecordedReturnOrders.map((order) => order.orderId)] } }] }
           : groupBShipmentWhere(mode),
-        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
+        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, unearnedRevenueAmount: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
         orderBy: { createdAt: 'asc' },
         take: passLimit + 1,
       }), passLimit)
@@ -2960,8 +2963,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         // shipments still record their revenue share, sized from the figure A1 will store as the deferral, but
         // post no revenue leg: the invoice already put the revenue in Sales.
         const costedOnShipment = firstShipment.order.revenueDeferredDate === null
+        // One whose full refund cleared the mark is never deferred again: nothing is left to hold back from a later deferral.
         const deferredBase = costedOnShipment
-          ? revenueDeferralAmount({ id: orderId, ...firstShipment.order })
+          ? (isDeferralMarkCleared(firstShipment.order) ? 0 : revenueDeferralAmount({ id: orderId, ...firstShipment.order }))
           : Number(firstShipment.order.unearnedRevenueAmount ?? firstShipment.order.totalBase)
         const orderLineTotal = firstShipment.order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)
         const requirementsByLine = new Map(
@@ -3835,7 +3839,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // (Only with the switch on: the paid window alone cannot meet an order twice, and a switch-off run is left as it was.)
             const chosenUnpaid = invoiceBasisProofs.has(deferral.orderId)
             const stillEligible = invoiceBasisSwitch.on
-              ? await tx.salesOrder.count({ where: { id: deferral.orderId, revenueDeferredDate: null, paidAt: chosenUnpaid ? null : { not: null } } })
+              ? await tx.salesOrder.count({ where: { id: deferral.orderId, revenueDeferredDate: null, unearnedRevenueAmount: null, paidAt: chosenUnpaid ? null : { not: null } } })
               : 1
             if (stillEligible !== 1) throw new Error(`A1: order ${deferral.orderId} was deferred or changed paid state since it was selected; the group is refused and retried next run`)
             await tx.salesOrder.update({
