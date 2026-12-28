@@ -48,7 +48,7 @@ test('signs method, path, timestamp and nonce', async () => {
 })
 
 test('the allowlist: the rules path takes no parameter, the roles path only ids of digits and commas', () => {
-  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH, FIXED_PRICE_PRODUCTS_PATH, CATALOGUE_MAP_PATH])
+  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2, 6), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH, FIXED_PRICE_PRODUCTS_PATH, CATALOGUE_MAP_PATH])
   assert.equal(FIXED_PRICE_PRODUCTS_PATH, '/wp-json/oti/v1/cart-reference/fixed-price-products')
   assert.equal(helperReadHopRefusal(BASE, hop(`https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}`)), null)
   assert.equal(helperReadHopRefusal(BASE, hop(`https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}?page=2`)), 'parameter')

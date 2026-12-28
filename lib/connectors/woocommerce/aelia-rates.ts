@@ -25,6 +25,12 @@ export const DISCOUNT_RULES_PATH = '/wp-json/oti/v1/cart-reference/discount-rule
 export const CUSTOMER_ROLES_PATH = '/wp-json/oti/v1/cart-reference/customer-roles'
 export const FIXED_PRICE_PRODUCTS_PATH = '/wp-json/oti/v1/cart-reference/fixed-price-products'
 export const CATALOGUE_MAP_PATH = '/wp-json/oti/v1/cart-reference/catalogue-map'
+/** The product import's three reads (product-master-read.ts): READ ONLY, signed like the incumbents probe. The product read carries the id as the last part of its path. */
+export const PRODUCT_MASTER_GROUPS_PATH = '/wp-json/oti/v1/product-master/translation-groups'
+export const PRODUCT_MASTER_PRODUCT_PATH = '/wp-json/oti/v1/product-master/product'
+export const PRODUCT_MASTER_TERMS_PATH = '/wp-json/oti/v1/product-master/terms'
+const PAGE_RE = /^[1-9][0-9]{0,5}$/
+const PATH_ID_RE = /^[1-9][0-9]{0,17}$/
 /** The `ids` of the roles read: 1 to 100 comma-separated numbers, at most 700 characters. */
 export const CUSTOMER_ROLE_IDS_RE = /^(?=.{1,700}$)[0-9]+(?:,[0-9]+){0,99}$/
 const READ_TIMEOUT_MS = 15_000
@@ -37,14 +43,20 @@ export const NO_CACHE_PARAM = 'oti_nc'
 const NO_CACHE_VALUE_RE = /^[0-9a-f]{32}$/
 export const noCacheValue = (): string => randomBytes(16).toString('hex')
 
-/** The GET allowlist for the helper plugin's namespace: exact path -> the query parameters allowed on it (name -> the one value, or the pattern, it may carry). Adding a read adds a row HERE. */
-export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readonly<Record<string, string | RegExp>> }> = [
+/**
+ * The GET allowlist for the helper plugin's namespace: exact path -> the query parameters allowed on it (name -> the one value, or the pattern, it may carry). A row with `id` allows the path
+ * followed by one more part that matches it, and nothing else. Adding a read adds a row HERE.
+ */
+export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readonly<Record<string, string | RegExp>>; id?: RegExp }> = [
   { path: AELIA_RATES_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
   { path: INCUMBENTS_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
   { path: DISCOUNT_RULES_PATH, params: {} },
   { path: CUSTOMER_ROLES_PATH, params: { ids: CUSTOMER_ROLE_IDS_RE } },
   { path: FIXED_PRICE_PRODUCTS_PATH, params: {} },
   { path: CATALOGUE_MAP_PATH, params: {} },
+  { path: PRODUCT_MASTER_GROUPS_PATH, params: { page: PAGE_RE } },
+  { path: PRODUCT_MASTER_PRODUCT_PATH, params: {}, id: PATH_ID_RE },
+  { path: PRODUCT_MASTER_TERMS_PATH, params: { page: PAGE_RE } },
 ]
 
 /** The decision the hop gate makes for one hop. A string refuses the hop (nothing is sent). Exported so a test drives it directly. */
@@ -53,7 +65,11 @@ export function helperReadHopRefusal(base: URL, hop: { method: string; url: URL;
   if (hop.method !== 'GET') return 'method'
   if (hop.url.origin !== base.origin || hop.url.username || hop.url.password || hop.url.hash) return 'origin'
   const prefix = base.pathname.replace(/\/+$/, '')
-  const rule = HELPER_READ_ALLOWLIST.find((r) => hop.url.pathname === `${prefix}${r.path}`)
+  const rule = HELPER_READ_ALLOWLIST.find((r) => {
+    if (!r.id) return hop.url.pathname === `${prefix}${r.path}`
+    const root = `${prefix}${r.path}/`
+    return hop.url.pathname.startsWith(root) && r.id.test(hop.url.pathname.slice(root.length))
+  })
   if (!rule) return 'path'
   const seen = new Set<string>()
   for (const [name, value] of hop.url.searchParams) {

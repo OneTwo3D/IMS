@@ -6,7 +6,7 @@
  *              buttons to WooCommerce, and accepts FX rate pushes from IMS so
  *              the storefront's multi-currency display matches the rates used
  *              in IMS and Xero.
- * Version:     1.7.0
+ * Version:     1.8.0
  * Author:      One Two Enterprises Ltd
  * Requires PHP: 7.4
  * Requires at least: 6.0
@@ -33,6 +33,10 @@
  *      groups (membership from term_relationships) and terms, category and brand ids (GET /wp-json/oti/v1/cart-reference/catalogue-map). They write nothing but the single-use nonce claim.
  *      1.7.0: the catalogue map also gives each product's shipping class slug and the Calcurates origin codes of its `origin` terms,
  *      and whether it is virtual.
+ *   1d. Product Master Reads (1.8.0) — three signed, GET-only routes for the IMS product import: the translation groups of the products
+ *      (GET /wp-json/oti/v1/product-master/translation-groups?page=), one product or variation (GET /wp-json/oti/v1/product-master/product/{id})
+ *      and every product term with the attribute list and shortcode names (GET /wp-json/oti/v1/product-master/terms?page=). They write
+ *      nothing but the single-use nonce claim.
  *   3. Partial-Shipment Receiver — signed REST endpoint
  *      POST /wp-json/oti/v1/order/{id}/partial-shipment that IMS posts each
  *      despatched part of a split fulfilment to (WMS-neutral: Mintsoft or any future WMS,
@@ -372,6 +376,22 @@ add_action('rest_api_init', function () {
         'methods'             => 'GET',
         'permission_callback' => 'oti_verify_cart_reference_signature',
         'callback'            => 'oti_handle_cart_catalogue_map',
+    ]);
+    // READ ONLY (1.8.0): product master data for the IMS import, signed like the cart reference reads.
+    register_rest_route(OTI_FX_NAMESPACE, '/product-master/translation-groups', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_pm_translation_groups',
+    ]);
+    register_rest_route(OTI_FX_NAMESPACE, '/product-master/product/(?P<id>\d+)', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_pm_product',
+    ]);
+    register_rest_route(OTI_FX_NAMESPACE, '/product-master/terms', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_pm_terms',
     ]);
     register_rest_route(OTI_FX_NAMESPACE, '/order/(?P<order_id>\d+)/withdrawal-outcome', [
         'methods'             => 'POST',
@@ -1190,7 +1210,7 @@ if (!function_exists('oti_handle_incumbents')) {
         }
         return new WP_REST_Response([
             'ok'            => true,
-            'plugin_version' => '1.7.0',
+            'plugin_version' => '1.8.0',
             'generated_at'  => time(),
             'bridge'        => [
                 'slug'                   => OTI_BRIDGE_PLUGIN_SLUG,
@@ -1222,7 +1242,8 @@ if (!function_exists('oti_verify_cart_reference_signature')) {
     /**
      * The scheme of the incumbents probe: HMAC-SHA256, hex, of "timestamp \n METHOD \n path \n nonce" with the shared secret, headers
      * X-OTI-Signature, X-OTI-Timestamp and X-OTI-Nonce. The path is the route asked for, so a signature for one route does not open another.
-     * On the customer-roles route the path ends in "?ids=<value>", the very value its handler reads.
+     * On the customer-roles route the path ends in "?ids=<value>", on the paged product master routes in "?page=<value>": the very value
+     * the handler reads.
      */
     function oti_verify_cart_reference_signature(WP_REST_Request $request)
     {
@@ -1241,9 +1262,11 @@ if (!function_exists('oti_verify_cart_reference_signature')) {
             return new WP_Error('oti_cart_stale', 'Timestamp outside the window', ['status' => 401]);
         }
         $path = '/wp-json' . $request->get_route();
-        if (strtolower(rtrim((string) $request->get_route(), '/')) === '/oti/v1/cart-reference/customer-roles') {
-            $ids = $request->get_param('ids');
-            $path .= '?ids=' . (is_string($ids) ? $ids : '');
+        $signed_params = ['/oti/v1/cart-reference/customer-roles' => 'ids', '/oti/v1/product-master/translation-groups' => 'page', '/oti/v1/product-master/terms' => 'page'];
+        $param = $signed_params[strtolower(rtrim((string) $request->get_route(), '/'))] ?? null;
+        if ($param !== null) {
+            $value = $request->get_param($param);
+            $path .= '?' . $param . '=' . (is_string($value) ? $value : '');
         }
         $expected = hash_hmac('sha256', $timestamp . "\n" . strtoupper($request->get_method()) . "\n" . $path . "\n" . $nonce, $secret);
         if (!hash_equals($expected, (string) $signature)) {
@@ -1585,6 +1608,489 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
             $brand_rows[] = ['id' => (string) $id, 'group' => $id_or_null($term_groups[$id] ?? 0)];
         }
         return new WP_REST_Response(['ok' => true, 'default_language' => $default, 'products' => $products, 'categories' => $category_rows, 'brands' => $brand_rows], 200);
+    }
+}
+
+/* ============================================================
+ * Module 5c — Product master reads (READ ONLY, 1.8.0)
+ * ============================================================
+ *
+ * What the IMS needs to import the product data: the translation groups of the products, one product or variation at a time, and every
+ * product term with the attribute list and the names of the registered shortcodes. Signed like the cart reference reads.
+ *
+ * NOTHING IS WRITTEN BUT THE NONCE CLAIM. Everything is read from the database with SELECT, post and term meta, `get_option`,
+ * `get_post` and `wp_get_attachment_url`. No WooCommerce product object or attribute helper and no `get_terms` is used: those can
+ * store transients while reading. No order, customer or user is read, and no price or stock.
+ */
+
+// Translation groups on one page, and terms on one page.
+const OTI_PM_GROUPS_PER_PAGE = 100;
+const OTI_PM_TERMS_PER_PAGE = 200;
+// A product with more variations or pictures than this is refused, so that one answer stays bounded.
+const OTI_PM_MAX_VARIATIONS = 1000;
+const OTI_PM_MAX_PICTURES = 100;
+
+// The only meta keys of a product that are read for the answer; a variation's `attribute_...` keys come on top.
+const OTI_PM_META_KEYS = ['_sku', '_global_unique_id', '_thumbnail_id', '_product_image_gallery', '_variation_description', '_product_attributes', 'commercekit_attribute_swatches', '_yoast_wpseo_title', '_yoast_wpseo_metadesc', '_yoast_wpseo_focuskw', '_yoast_wpseo_meta-robots-noindex', '_yoast_wpseo_canonical', '_yoast_wpseo_primary_product_cat', '_yoast_wpseo_primary_pwb-brand'];
+
+if (!function_exists('oti_pm_rows')) {
+    /** The rows of a SELECT, or null where it failed: a failed read is never an empty one. */
+    function oti_pm_rows($query)
+    {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL -- read only; callers prepare every value.
+        $rows = $wpdb->get_results($query, ARRAY_A);
+        return is_array($rows) && $wpdb->last_error === '' ? $rows : null;
+    }
+}
+
+if (!function_exists('oti_pm_unreadable')) {
+    function oti_pm_unreadable($what)
+    {
+        return new WP_Error('oti_pm_' . $what . '_unreadable', 'The ' . $what . ' could not be read', ['status' => 500]);
+    }
+}
+
+if (!function_exists('oti_pm_plain')) {
+    /** A stored value as text, numbers, booleans and lists of those, decoded without creating any object. Null where it is something else. */
+    function oti_pm_plain($value, $depth = 0)
+    {
+        if ($depth === 0 && is_string($value) && preg_match('/^(?:[abdisOCE]:|N;)/', trim($value))) {
+            if (preg_match('/(?:^|[;{])[OCE]:\+?\d+:"/', trim($value))) {
+                return null;
+            }
+            $value = @unserialize(trim($value), ['allowed_classes' => false]);
+        }
+        if (is_array($value)) {
+            if ($depth >= 5 || count($value) > 500) {
+                return null;
+            }
+            $plain = [];
+            foreach ($value as $key => $item) {
+                $plain[$key] = oti_pm_plain($item, $depth + 1);
+            }
+            return $plain;
+        }
+        if (is_string($value)) {
+            return strlen($value) <= 100000 ? $value : null;
+        }
+        return is_int($value) || is_float($value) || is_bool($value) ? $value : null;
+    }
+}
+
+if (!function_exists('oti_pm_languages')) {
+    /** Polylang's language of each post (`language`) or term (`term_language`, whose slugs begin `pll_`), by object id. */
+    function oti_pm_languages($taxonomy)
+    {
+        global $wpdb;
+        $rows = oti_pm_rows($wpdb->prepare("SELECT tr.object_id, t.slug FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tt.taxonomy = %s", $taxonomy));
+        if ($rows === null) {
+            return null;
+        }
+        $languages = [];
+        foreach ($rows as $row) {
+            $slug = (string) $row['slug'];
+            $languages[(int) $row['object_id']] = strpos($slug, 'pll_') === 0 ? substr($slug, 4) : $slug;
+        }
+        return $languages;
+    }
+}
+
+if (!function_exists('oti_pm_default_language')) {
+    function oti_pm_default_language()
+    {
+        $default = function_exists('pll_default_language') ? pll_default_language() : null;
+        return is_string($default) && $default !== '' ? $default : null;
+    }
+}
+
+if (!function_exists('oti_pm_groups')) {
+    /** The translation group of each known id (oti_cart_translation_groups), read from the group rows. Null where they cannot be read. */
+    function oti_pm_groups($taxonomy, array $known)
+    {
+        global $wpdb;
+        $rows = oti_pm_rows($wpdb->prepare("SELECT tr.object_id, tt.term_taxonomy_id, tt.taxonomy, tt.description FROM {$wpdb->term_taxonomy} tt INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tt.taxonomy = %s", $taxonomy));
+        return $rows === null ? null : oti_cart_translation_groups($rows, $taxonomy, $known, oti_pm_default_language());
+    }
+}
+
+if (!function_exists('oti_pm_page_number')) {
+    function oti_pm_page_number(WP_REST_Request $request)
+    {
+        $raw = $request->get_param('page');
+        return is_string($raw) && preg_match('/^[1-9][0-9]{0,5}\z/', $raw) ? (int) $raw : null;
+    }
+}
+
+if (!function_exists('oti_handle_pm_translation_groups')) {
+    /**
+     * Every product (not variations; drafts and private ones included, trash and auto-drafts not) in its translation group, one without a
+     * group alone in its own, 100 groups a page in the order of their lowest id. Ids and language codes only.
+     */
+    function oti_handle_pm_translation_groups(WP_REST_Request $request)
+    {
+        global $wpdb;
+        $page = oti_pm_page_number($request);
+        if ($page === null) {
+            return new WP_Error('oti_pm_bad_page', 'page must be a number from 1', ['status' => 400]);
+        }
+        $posts = oti_pm_rows("SELECT ID AS id FROM {$wpdb->posts} WHERE post_type = 'product' AND post_status NOT IN ('trash', 'auto-draft') ORDER BY ID ASC");
+        $languages = oti_pm_languages('language');
+        if ($posts === null || $languages === null) {
+            return oti_pm_unreadable('groups');
+        }
+        $known = [];
+        foreach ($posts as $row) {
+            $known[(int) $row['id']] = true;
+        }
+        $groups = oti_pm_groups('post_translations', $known);
+        if ($groups === null) {
+            return oti_pm_unreadable('groups');
+        }
+        $members = [];
+        foreach (array_keys($known) as $id) {
+            $members[isset($groups[$id]) ? 'g' . $groups[$id] : 'p' . $id][] = ['id' => (string) $id, 'locale' => $languages[$id] ?? null];
+        }
+        $all = array_values($members);
+        $out = [];
+        foreach (array_slice($all, ($page - 1) * OTI_PM_GROUPS_PER_PAGE, OTI_PM_GROUPS_PER_PAGE) as $group) {
+            $out[] = ['members' => $group];
+        }
+        return new WP_REST_Response(['ok' => true, 'default_language' => oti_pm_default_language(), 'page' => $page, 'pages' => (int) ceil(count($all) / OTI_PM_GROUPS_PER_PAGE), 'total' => count($all), 'groups' => $out], 200);
+    }
+}
+
+if (!function_exists('oti_pm_translation_state')) {
+    /**
+     * For a translated copy, by the translation pipeline's own calculation (the Woo Polylang Claude Helper plugin's class, called without
+     * its constructor: the two methods used read post, meta and term ids and use nothing the constructor sets): whether the copy still
+     * holds what the machine wrote, and whether that was made from the English text as it is now. Null where it cannot be said (no
+     * source, or that plugin is not active).
+     */
+    function oti_pm_translation_state($post_id, $source_id)
+    {
+        if ($source_id <= 0 || $source_id === $post_id || !class_exists('\\Wpch\\PostTranslator')) {
+            return null;
+        }
+        try {
+            $translator = (new ReflectionClass('\\Wpch\\PostTranslator'))->newInstanceWithoutConstructor();
+            $made_from = (string) get_post_meta($post_id, '_wpch_src_hash', true);
+            $now = $translator->sourceHash($source_id);
+            return ['untouched' => (bool) $translator->isUntouched($post_id), 'source_current' => $made_from !== '' && $now !== null && hash_equals((string) $now, $made_from)];
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+}
+
+if (!function_exists('oti_pm_term_order')) {
+    /** Term meta `order` (or the older `order_<taxonomy>`) by term id. */
+    function oti_pm_term_order(array $term_ids)
+    {
+        global $wpdb;
+        if (!$term_ids) {
+            return [];
+        }
+        $rows = oti_pm_rows("SELECT term_id, meta_key, meta_value FROM {$wpdb->termmeta} WHERE term_id IN (" . implode(',', array_map('intval', $term_ids)) . ") AND (meta_key = 'order' OR SUBSTR(meta_key, 1, 6) = 'order_') ORDER BY meta_key DESC");
+        if ($rows === null) {
+            return null;
+        }
+        $order = [];
+        foreach ($rows as $row) {
+            // `order_...` sorts after `order` and so is read first; `order` replaces it.
+            $order[(int) $row['term_id']] = (int) $row['meta_value'];
+        }
+        return $order;
+    }
+}
+
+if (!function_exists('oti_handle_pm_product')) {
+    /**
+     * One product or variation: what the import takes over, as the shop stores it. A variable product names its variations, which are
+     * read one by one. Terms are ids (the terms read gives the rest). No price, no stock, nothing of an order or a person.
+     */
+    function oti_handle_pm_product(WP_REST_Request $request)
+    {
+        global $wpdb;
+        $id = (int) $request->get_param('id');
+        $found = oti_pm_rows($wpdb->prepare("SELECT ID AS id, post_type, post_status, post_parent, post_title, post_name, post_excerpt, post_content, menu_order, post_modified_gmt FROM {$wpdb->posts} WHERE ID = %d AND post_type IN ('product', 'product_variation') AND post_status NOT IN ('trash', 'auto-draft')", $id));
+        if ($found === null) {
+            return oti_pm_unreadable('product');
+        }
+        // Not a 404: the IMS reads a 404 as a plugin too old to have the route.
+        if (!$found) {
+            return new WP_REST_Response(['ok' => true, 'product' => null], 200);
+        }
+        $post = $found[0];
+        $variation = $post['post_type'] === 'product_variation';
+
+        $rows = oti_pm_rows($wpdb->prepare("SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id = %d ORDER BY meta_id ASC", $id));
+        $terms = oti_pm_rows($wpdb->prepare("SELECT tt.taxonomy, tt.term_id, t.slug, t.name FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tr.object_id = %d ORDER BY tr.term_order ASC, t.name ASC, tt.term_id ASC", $id));
+        $languages = oti_pm_languages('language');
+        if ($rows === null || $terms === null || $languages === null) {
+            return oti_pm_unreadable('product');
+        }
+        $meta = [];
+        $chosen = [];
+        foreach ($rows as $row) {
+            $key = (string) $row['meta_key'];
+            if (in_array($key, OTI_PM_META_KEYS, true)) {
+                $meta += [$key => (string) $row['meta_value']];
+            } elseif ($variation && strpos($key, 'attribute_') === 0) {
+                $chosen[substr($key, 10)] = (string) $row['meta_value'];
+            }
+        }
+        $text = static function ($key) use ($meta) {
+            return isset($meta[$key]) && $meta[$key] !== '' ? $meta[$key] : null;
+        };
+        $by_taxonomy = [];
+        foreach ($terms as $term) {
+            $by_taxonomy[$term['taxonomy']][] = $term;
+        }
+        $ids_of = static function ($taxonomy) use ($by_taxonomy) {
+            return array_map(static function ($term) {
+                return (string) (int) $term['term_id'];
+            }, $by_taxonomy[$taxonomy] ?? []);
+        };
+        $primary = static function ($key, array $own) use ($meta) {
+            $value = (string) (int) ($meta[$key] ?? 0);
+            return in_array($value, $own, true) ? $value : null;
+        };
+        $category_ids = $ids_of('product_cat');
+        $brand_ids = $ids_of('pwb-brand');
+        $types = array_column($by_taxonomy['product_type'] ?? [], 'slug');
+        $visibility = array_column($by_taxonomy['product_visibility'] ?? [], 'slug');
+        $no_catalog = in_array('exclude-from-catalog', $visibility, true);
+        $no_search = in_array('exclude-from-search', $visibility, true);
+
+        // Pictures: the main one first, then the gallery.
+        $picture_ids = array_values(array_unique(array_filter(array_map('intval', array_merge([$meta['_thumbnail_id'] ?? 0], explode(',', $meta['_product_image_gallery'] ?? ''))))));
+        if (count($picture_ids) > OTI_PM_MAX_PICTURES) {
+            return oti_pm_unreadable('product');
+        }
+        $pictures = [];
+        foreach ($picture_ids as $picture_id) {
+            $url = wp_get_attachment_url($picture_id);
+            $alt = (string) get_post_meta($picture_id, '_wp_attachment_image_alt', true);
+            $pictures[] = ['id' => (string) $picture_id, 'url' => is_string($url) && $url !== '' ? $url : null, 'alt' => $alt !== '' ? $alt : null];
+        }
+
+        // Attributes as the product lists them: taxonomy attributes with their term ids, the others with their own text.
+        $attributes = [];
+        $stored = oti_pm_plain($meta['_product_attributes'] ?? '');
+        if (isset($meta['_product_attributes']) && $meta['_product_attributes'] !== '' && !is_array($stored)) {
+            return oti_pm_unreadable('product');
+        }
+        $taxonomy_terms = [];
+        foreach ($terms as $term) {
+            if (strpos($term['taxonomy'], 'pa_') === 0) {
+                $taxonomy_terms[] = (int) $term['term_id'];
+            }
+        }
+        $order = oti_pm_term_order($taxonomy_terms);
+        $sorting = oti_pm_rows("SELECT attribute_name, attribute_orderby FROM {$wpdb->prefix}woocommerce_attribute_taxonomies");
+        if ($order === null || $sorting === null) {
+            return oti_pm_unreadable('product');
+        }
+        $sort_by = [];
+        foreach ($sorting as $row) {
+            $sort_by['pa_' . $row['attribute_name']] = (string) $row['attribute_orderby'];
+        }
+        foreach (is_array($stored) ? $stored : [] as $key => $attribute) {
+            if (!is_array($attribute)) {
+                return oti_pm_unreadable('product');
+            }
+            $is_taxonomy = !empty($attribute['is_taxonomy']);
+            $name = (string) ($attribute['name'] ?? $key);
+            $own = [];
+            if ($is_taxonomy) {
+                $own = $by_taxonomy[$name] ?? [];
+                $by = $sort_by[$name] ?? 'menu_order';
+                usort($own, static function ($a, $b) use ($by, $order) {
+                    $left = (int) $a['term_id'];
+                    $right = (int) $b['term_id'];
+                    if ($by === 'id') {
+                        return $left <=> $right;
+                    }
+                    if ($by === 'name_num') {
+                        return [(float) $a['name'], $left] <=> [(float) $b['name'], $right];
+                    }
+                    $first = $by === 'menu_order' ? ($order[$left] ?? 0) <=> ($order[$right] ?? 0) : 0;
+                    return $first !== 0 ? $first : [strtolower($a['name']), $left] <=> [strtolower($b['name']), $right];
+                });
+            }
+            $attributes[] = [
+                'key'       => (string) $key,
+                'taxonomy'  => $is_taxonomy ? $name : null,
+                'name'      => $name,
+                'term_ids'  => array_map(static function ($term) {
+                    return (string) (int) $term['term_id'];
+                }, $own),
+                'values'    => $is_taxonomy ? [] : array_values(array_filter(array_map('trim', explode('|', (string) ($attribute['value'] ?? ''))), 'strlen')),
+                'position'  => (int) ($attribute['position'] ?? 0),
+                'visible'   => !empty($attribute['is_visible']),
+                'variation' => !empty($attribute['is_variation']),
+            ];
+        }
+        usort($attributes, static function ($a, $b) {
+            return [$a['position'], $a['key']] <=> [$b['position'], $b['key']];
+        });
+
+        // What a variation chose: for a taxonomy attribute the term of the stored slug. An empty value means any value.
+        $choices = [];
+        foreach ($chosen as $key => $value) {
+            $is_taxonomy = strpos($key, 'pa_') === 0;
+            $term_id = null;
+            if ($is_taxonomy && $value !== '') {
+                $match = oti_pm_rows($wpdb->prepare("SELECT t.term_id FROM {$wpdb->terms} t INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id WHERE tt.taxonomy = %s AND t.slug = %s", $key, $value));
+                if ($match === null) {
+                    return oti_pm_unreadable('product');
+                }
+                $term_id = $match ? (string) (int) $match[0]['term_id'] : null;
+            }
+            $choices[] = ['key' => (string) $key, 'taxonomy' => $is_taxonomy ? (string) $key : null, 'term_id' => $term_id, 'value' => (string) $value];
+        }
+
+        $variations = [];
+        if (!$variation) {
+            $children = oti_pm_rows($wpdb->prepare("SELECT ID AS id FROM {$wpdb->posts} WHERE post_type = 'product_variation' AND post_parent = %d AND post_status NOT IN ('trash', 'auto-draft') ORDER BY menu_order ASC, ID ASC", $id));
+            if ($children === null || count($children) > OTI_PM_MAX_VARIATIONS) {
+                return oti_pm_unreadable('product');
+            }
+            foreach ($children as $child) {
+                $variations[] = (string) (int) $child['id'];
+            }
+        }
+
+        $groups = oti_pm_groups('post_translations', [$id => true] + array_fill_keys(array_keys($languages), true));
+        if ($groups === null) {
+            return oti_pm_unreadable('product');
+        }
+        $default = oti_pm_default_language();
+        $group = $groups[$id] ?? 0;
+        $source = $group > 0 && $default !== null && ($languages[$group] ?? null) === $default ? $group : 0;
+
+        $noindex = $meta['_yoast_wpseo_meta-robots-noindex'] ?? '';
+        $modified = (string) $post['post_modified_gmt'];
+        $parent = (int) $post['post_parent'];
+        return new WP_REST_Response(['ok' => true, 'product' => [
+            'id'                  => (string) $id,
+            'locale'              => $languages[$id] ?? null,
+            'type'                => $variation ? 'variation' : (string) ($types[0] ?? 'simple'),
+            'parent_id'           => $variation && $parent > 0 ? (string) $parent : null,
+            'status'              => (string) $post['post_status'],
+            'visibility'          => $no_catalog ? ($no_search ? 'hidden' : 'search') : ($no_search ? 'catalog' : 'visible'),
+            'menu_order'          => (int) $post['menu_order'],
+            'sku'                 => $text('_sku'),
+            'gtin'                => $text('_global_unique_id'),
+            'name'                => (string) $post['post_title'],
+            'slug'                => (string) $post['post_name'],
+            'short_description'   => (string) $post['post_excerpt'],
+            'description'         => $variation ? (string) ($meta['_variation_description'] ?? '') : (string) $post['post_content'],
+            'images'              => $pictures,
+            'category_ids'        => $category_ids,
+            'primary_category_id' => $primary('_yoast_wpseo_primary_product_cat', $category_ids),
+            'brand_ids'           => $brand_ids,
+            'primary_brand_id'    => $primary('_yoast_wpseo_primary_pwb-brand', $brand_ids),
+            'tag_ids'             => $ids_of('product_tag'),
+            'attributes'          => $attributes,
+            'variation_values'    => $choices,
+            'variation_ids'       => $variations,
+            // The swatch plugin's own setting for this product, passed on as it is stored.
+            'swatches'            => isset($meta['commercekit_attribute_swatches']) ? oti_pm_plain($meta['commercekit_attribute_swatches']) : null,
+            'seo'                 => [
+                'title'           => $text('_yoast_wpseo_title'),
+                'description'     => $text('_yoast_wpseo_metadesc'),
+                'focus_keyphrase' => $text('_yoast_wpseo_focuskw'),
+                'noindex'         => $noindex === '1',
+                'canonical'       => $text('_yoast_wpseo_canonical'),
+            ],
+            'machine'             => oti_pm_translation_state($id, $source),
+            'modified_gmt'        => preg_match('/^[1-9]\d{3}-\d\d-\d\d \d\d:\d\d:\d\d\z/', $modified) ? str_replace(' ', 'T', $modified) . 'Z' : null,
+        ]], 200);
+    }
+}
+
+if (!function_exists('oti_handle_pm_terms')) {
+    /**
+     * Every category, brand, tag and attribute value, 200 a page by term id. Page 1 also gives the attribute list and the names of the
+     * shortcodes registered in the shop.
+     */
+    function oti_handle_pm_terms(WP_REST_Request $request)
+    {
+        global $wpdb, $shortcode_tags;
+        $page = oti_pm_page_number($request);
+        if ($page === null) {
+            return new WP_Error('oti_pm_bad_page', 'page must be a number from 1', ['status' => 400]);
+        }
+        $all = oti_pm_rows("SELECT tt.term_id, tt.taxonomy, tt.parent, tt.description, t.slug, t.name FROM {$wpdb->term_taxonomy} tt INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tt.taxonomy IN ('product_cat', 'pwb-brand', 'product_tag') OR SUBSTR(tt.taxonomy, 1, 3) = 'pa_' ORDER BY tt.term_id ASC");
+        $languages = oti_pm_languages('term_language');
+        if ($all === null || $languages === null) {
+            return oti_pm_unreadable('terms');
+        }
+        $known = [];
+        foreach ($all as $row) {
+            $known[(int) $row['term_id']] = true;
+        }
+        $groups = oti_pm_groups('term_translations', $known);
+        $rows = array_slice($all, ($page - 1) * OTI_PM_TERMS_PER_PAGE, OTI_PM_TERMS_PER_PAGE);
+        $ids = array_map(static function ($row) {
+            return (int) $row['term_id'];
+        }, $rows);
+        $order = oti_pm_term_order($ids);
+        $swatch_rows = $ids ? oti_pm_rows("SELECT term_id, meta_key, meta_value FROM {$wpdb->termmeta} WHERE term_id IN (" . implode(',', $ids) . ") ORDER BY meta_id ASC") : [];
+        if ($groups === null || $order === null || $swatch_rows === null) {
+            return oti_pm_unreadable('terms');
+        }
+        $swatches = [];
+        foreach ($swatch_rows as $row) {
+            $key = (string) $row['meta_key'];
+            if (preg_match('/swatch|colou?r/i', $key) && strpos($key, '_wpch_') !== 0) {
+                $swatches[(int) $row['term_id']][$key] = oti_pm_plain((string) $row['meta_value']);
+            }
+        }
+        $yoast = get_option('wpseo_taxonomy_meta', []);
+        $terms = [];
+        foreach ($rows as $row) {
+            $id = (int) $row['term_id'];
+            $seo = is_array($yoast) && isset($yoast[$row['taxonomy']][$id]) && is_array($yoast[$row['taxonomy']][$id]) ? $yoast[$row['taxonomy']][$id] : [];
+            $text = static function ($key) use ($seo) {
+                return isset($seo[$key]) && is_string($seo[$key]) && $seo[$key] !== '' ? $seo[$key] : null;
+            };
+            $terms[] = [
+                'id'          => (string) $id,
+                'taxonomy'    => (string) $row['taxonomy'],
+                'locale'      => $languages[$id] ?? null,
+                'group'       => isset($groups[$id]) ? (string) $groups[$id] : null,
+                'parent_id'   => (int) $row['parent'] > 0 ? (string) (int) $row['parent'] : null,
+                'slug'        => (string) $row['slug'],
+                'name'        => (string) $row['name'],
+                'description' => (string) $row['description'],
+                'order'       => $order[$id] ?? null,
+                'swatch'      => isset($swatches[$id]) ? (object) $swatches[$id] : null,
+                'seo'         => [
+                    'title'           => $text('wpseo_title'),
+                    'description'     => $text('wpseo_desc'),
+                    'focus_keyphrase' => $text('wpseo_focuskw'),
+                    'noindex'         => ($seo['wpseo_noindex'] ?? '') === 'noindex',
+                    'canonical'       => $text('wpseo_canonical'),
+                ],
+            ];
+        }
+        $out = ['ok' => true, 'default_language' => oti_pm_default_language(), 'page' => $page, 'pages' => (int) ceil(count($all) / OTI_PM_TERMS_PER_PAGE), 'total' => count($all), 'terms' => $terms];
+        if ($page === 1) {
+            $attributes = oti_pm_rows("SELECT attribute_name, attribute_label, attribute_type, attribute_orderby FROM {$wpdb->prefix}woocommerce_attribute_taxonomies ORDER BY attribute_name ASC");
+            if ($attributes === null) {
+                return oti_pm_unreadable('terms');
+            }
+            $out['attributes'] = array_map(static function ($row) {
+                return ['taxonomy' => 'pa_' . $row['attribute_name'], 'label' => (string) $row['attribute_label'], 'type' => (string) $row['attribute_type'], 'order_by' => (string) $row['attribute_orderby']];
+            }, $attributes);
+            $names = array_map('strval', array_keys(is_array($shortcode_tags) ? $shortcode_tags : []));
+            sort($names, SORT_STRING);
+            $out['shortcodes'] = $names;
+        }
+        return new WP_REST_Response($out, 200);
     }
 }
 

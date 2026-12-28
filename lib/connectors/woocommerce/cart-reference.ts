@@ -54,8 +54,8 @@ export function signCartReferenceRead(path: string, input: { timestamp: number; 
 const record = (value: unknown): Record<string, unknown> | null => (value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null)
 const unreadable = { ok: false, code: 'unreadable' } as const
 
-/** One signed GET; the answer is the `ok: true` object of the route, or a closed code. */
-async function helperRead(path: string, query: Readonly<Record<string, string>>, deps: CartReferenceDeps, timeoutMs?: number): Promise<ReferenceRead<Record<string, unknown>>> {
+/** One signed GET; the answer is the `ok: true` object of the route, or a closed code. The product import's reads (product-master-read.ts) use it too. */
+export async function helperRead(path: string, query: Readonly<Record<string, string>>, deps: CartReferenceDeps, timeoutMs?: number): Promise<ReferenceRead<Record<string, unknown>>> {
   let url: string
   let secret: string
   try {
@@ -79,8 +79,9 @@ async function helperRead(path: string, query: Readonly<Record<string, string>>,
   for (const [name, value] of Object.entries(query)) endpoint.searchParams.set(name, value)
   const timestamp = Math.floor((deps.now ?? Date.now)() / 1000)
   const nonce = (deps.nonce ?? (() => randomBytes(16).toString('hex')))()
-  // The ids of the roles read are signed with the path, as the plugin reads them (not URL-encoded).
-  const signedPath = query.ids === undefined ? path : `${path}?ids=${query.ids}`
+  // The ids of the roles read, and the page of a paged read, are signed with the path, as the plugin reads them (not URL-encoded).
+  const signed = Object.entries(query).map(([name, value]) => `${name}=${value}`).join('&')
+  const signedPath = signed === '' ? path : `${path}?${signed}`
   let res: Response
   try {
     res = await (deps.fetchImpl ?? connectorFetch)(endpoint, {
@@ -102,7 +103,7 @@ async function helperRead(path: string, query: Readonly<Record<string, string>>,
   if (res.status < 200 || res.status > 299) {
     // The plugin says with its own code that it could not read what was asked for (`oti_cart_..._unreadable`); nothing else of the body is kept.
     const code = record(await res.json().catch(() => null))?.code
-    return typeof code === 'string' && /^oti_cart_[a-z]+_unreadable$/.test(code) ? unreadable : { ok: false, code: 'unreachable' }
+    return typeof code === 'string' && /^oti_(?:cart|pm)_[a-z]+_unreadable$/.test(code) ? unreadable : { ok: false, code: 'unreachable' }
   }
   let body: unknown
   try { body = await res.json() } catch { return unreadable }
