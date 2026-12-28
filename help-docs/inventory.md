@@ -395,7 +395,7 @@ Every product can carry three customs fields: **HS Code**, **Country of Origin**
 
 Before a product is pushed to the warehouse (Mintsoft), its HS code is checked: it must be exactly **8 digits** and be on the current year's EU CN list. Punctuation such as `3926.9090` is stripped before the check. If the code fails:
 
-- the product is still pushed, but **without** the commodity code;
+- the product is still pushed, but **without** the commodity code; a code Mintsoft already holds is not erased, so it keeps declaring that one until you correct the code (the discrepancy shows it);
 - an open **INVALID_HS_CODE** discrepancy is raised for the product, with a message saying the code is not a declarable CN8 (it names the list's year);
 - the discrepancy clears itself the next time the product syncs with a valid code.
 

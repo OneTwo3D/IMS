@@ -282,6 +282,19 @@ export function resolveMintsoftCommodityCode(commodityCode: string | null): {
   return { commodityCode: normalizeCn8(commodityCode), invalidCnCode: null }
 }
 
+/**
+ * The INVALID_HS_CODE text. An invalid code is left out of the push but never ERASES the one Mintsoft holds (only a field
+ * emptied in IMS does, see resolveMintsoftCustomsClears): a product with no code at all is no better declared. So a code that
+ * ended with the old year's list stays in Mintsoft until it is corrected, and the text says so.
+ */
+export function invalidCnCodeMessage(code: string, linked: boolean, remoteRaw: Record<string, unknown> | null | undefined): string {
+  const held = mintsoftFieldValue(remoteRaw, 'commodityCode')
+  const kept = held
+    ? ` Mintsoft still holds "${held}" and keeps declaring it until the code is corrected in IMS.`
+    : linked && !remoteRaw ? ' Any code Mintsoft already holds stays there until the code is corrected in IMS.' : ''
+  return `IMS HS/CN code "${code}" is not a declarable CN8 (must be exactly 8 digits and present in the ${cnListYear()} EU CN list). Code was omitted from the Mintsoft push.${kept}`
+}
+
 /** The IMS product field behind each clearable WMS field (the marker table is keyed by the IMS name). */
 export const IMS_FIELD_OF_WMS_CLEAR: Readonly<Record<WmsClearableProductField, 'customsDescription' | 'hsCode' | 'countryOfOrigin'>> = {
   customsDescription: 'customsDescription',
@@ -1256,8 +1269,8 @@ export async function syncOneMintsoftProduct(
       sku: context.product.sku,
       category: 'INVALID_HS_CODE',
       imsValue: invalidCnCode,
-      wmsValue: null,
-      message: `IMS HS/CN code "${invalidCnCode}" is not a declarable CN8 (must be exactly 8 digits and present in the ${cnListYear()} EU CN list). Code was omitted from the Mintsoft push.`,
+      wmsValue: mintsoftFieldValue(remoteRawForClears, 'commodityCode'),
+      message: invalidCnCodeMessage(invalidCnCode, Boolean(earlyExternalProductId), remoteRawForClears),
     })
   } else {
     await resolveProductDiscrepancy(context.scopes, context.product.id, 'INVALID_HS_CODE')
