@@ -377,6 +377,23 @@ test('shipments costed before payment count as recognised: nothing is called str
   }))
 })
 
+test('part shipped before payment, the full refund deleted: the stuck amount is what the ledger holds, without the early share', { skip }, async () => {
+  await withShopOrder({ stock: 2 }, (s) => withRefundDelete(s, async () => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: null } })
+    await s.ship(2)
+    await s.batch()
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: new Date() } })
+    await s.batch()
+    const stored = await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { unearnedRevenueAmount: true } })
+    assert.equal(Number(stored.unearnedRevenueAmount), 50, 'the order keeps the whole figure')
+    assert.equal(await s.net('2100'), -30, 'the journal deferred only what had not shipped')
+    await fullRefundThenDelete(s)
+    assert.equal(await s.net('2100'), -30)
+    const stranded = (await findings(s)).find((finding) => finding.code === 'sales_order_deferred_revenue_stranded')
+    assert.equal((stranded?.details as { openAmount?: number } | undefined)?.openAmount, 30)
+  }))
+})
+
 test('a shipment costed before payment that recorded no revenue is still reported after a full refund is deleted', { skip }, async () => {
   await withShopOrder({}, (s) => withRefundDelete(s, async () => {
     await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: null } })

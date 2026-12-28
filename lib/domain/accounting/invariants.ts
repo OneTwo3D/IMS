@@ -683,8 +683,9 @@ function strandedDeferredRevenue(order: StrandedDeferralRow): number {
   if (!isDeferralMarkCleared(order) || order.refundStatus === 'FULL' || order.status === 'CANCELLED') return 0
   if (order.refunds.some((refund) => refund.accountingRetryRequired
     || (refund.unearnedReversedAmount == null && refund.reversalStagingState !== 'NOT_STAGED'))) return 0
-  // Every journaled shipment, as refund staging counts them: a share recorded on one costed before payment was taken out
-  // of what Group A1 posted. One costed after the mark was cleared records none.
+  // Every journaled shipment, as refund staging counts them. That includes one costed before payment: `unearnedRevenueAmount`
+  // is the WHOLE order's figure (`a1DeferralFor().storedAmount`), only the A1 journal leaves that shipment's share out, so
+  // the share has to come off here to reach what is in the ledger. One costed after the mark was cleared records none.
   const recognised = order.shipments
     .filter((shipment) => shipment.shipmentJournalDate != null)
     .reduce((sum, shipment) => sum + decimalToNumber(shipment.revenueRecognizedAmount), 0)
