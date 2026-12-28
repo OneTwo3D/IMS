@@ -677,6 +677,8 @@ export async function deleteSalesOrderRefund(
       const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, orderStoreCreditForeign: order.storeCreditForeign, orderStoreCreditAssessment: order.storeCreditAssessment, orderFxRateToBase: order.fxRateToBase, remaining })
       if (disposition === null) throw new RefundDeleteRefused([refundDeleteRefusals.legacyBasis()])
       await tx.salesOrder.update({ where: { id: refund.orderId }, data: { refundStatus: disposition } })
+      // No `refreshShopRefundSplits` here: only an order carrying store credit has a money / credit split on its open shop refund
+      // tasks, and evaluateRefundDeletion refuses those (storeCreditOrder). Lifting that refusal needs the refresh added here.
       // Its units and money are on the order again.
       await restageReturnCasesOfOrder(tx, refund.orderId, { code: 'order_refunded', now }, { onlyIfChanged: true })
 
