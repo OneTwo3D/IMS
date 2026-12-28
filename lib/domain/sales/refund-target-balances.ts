@@ -228,6 +228,14 @@ export function publicRefundLineRefusal(lines: readonly { lineId?: string | null
   return null
 }
 
+/**
+ * Whether an operator refund's NET, in the order currency, would pass what the order was paid before VAT in that currency (the column a
+ * foreign credit note posts), with every earlier refund row counted. ONE rule for the refund writer and for what the order page offers.
+ */
+export function exceedsNetPaidForeign(order: { totalForeign: number; taxForeign: number }, priorNetForeign: number, newNetForeign: number): boolean {
+  return priorNetForeign + newNetForeign > Math.max(0, order.totalForeign - order.taxForeign) + REFUND_TARGET_BALANCE_EPSILON
+}
+
 /** One minor unit of the currency, and never less than the half penny (0.005) that both checks allow any currency: a unit of 0.001 is finer. */
 function leastRoundingAllowance(minorUnits: number): number {
   return Math.max(10 ** -minorUnits, REFUND_TARGET_BALANCE_EPSILON)

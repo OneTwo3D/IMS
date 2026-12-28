@@ -166,6 +166,7 @@ import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
+import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { rebuildableInvoiceRows, INVOICE_REBUILD_ROWS_WHERE } from '@/lib/domain/sales/invoice-rebuild'
 import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
@@ -407,6 +408,10 @@ export type SoDetail = SoRow & {
   partlyShipped?: boolean
   /** Unshipped, invoice posted, and only a refund made in IMS lets it be cancelled (see `readRefundBeforeCancel`). */
   refundBeforeCancel?: boolean
+  /** The NET shipping charge still left to refund (order currency), which the refund dialog offers (see `refundLeftToOffer`). */
+  refundShippingLeft?: number
+  /** Marked fully refunded with this much NET still left (order currency); 0 otherwise. */
+  refundAmountLeft?: number
   /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
   refundWaitingAccounting?: boolean
   /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
@@ -1105,6 +1110,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     where: { id },
     select: {
       ...SO_SELECT,
+      // What is left to refund is measured without VAT (refundLeftToOffer).
+      taxBase: true,
       customerId: true,
       updatedAt: true,
       cartCheckout: { select: { id: true } },
@@ -1136,6 +1143,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
         select: {
           id: true, creditNoteNumber: true, reason: true, returnReason: { select: { name: true } }, totalForeign: true, totalBase: true, refundedAt: true,
           accountingRetryRequired: true,
+          totalsBasis: true,
           lines: {
             select: { id: true, salesOrderLineId: true, productId: true, description: true, qty: true, unitPriceForeign: true, totalForeign: true, totalBase: true, accountingTaxType: true, postedTaxRate: true, lineKind: true, discountTaxRateId: true, ...PAID_UNITS_SELECT },
           },
@@ -1241,6 +1249,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const handLinkedStatusHoldRow = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: so.id }, select: { errorMessage: true, payload: true } })
   const partlyShipped = await isOrderPartlyShipped(db, id)
   const refundBeforeCancel = await readRefundBeforeCancel(db, id)
+  const refundLeft = refundLeftToOffer(so, so.refunds)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
@@ -1248,6 +1257,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     shopOrder: !isManualOrder({ shoppingLinks: so._count.shoppingLinks > 0 ? [{ handLinked: false }] : [], cartCheckout: so.cartCheckout }),
     partlyShipped,
     refundBeforeCancel,
+    refundShippingLeft: refundLeft.shipping,
+    refundAmountLeft: refundLeft.amountLeft,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     handLinkedStatusHold: handLinkedStatusHoldRow
