@@ -62,7 +62,7 @@ import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
 import { repackControlsFor } from '@/lib/domain/sales/repack-recovery-affordance'
 import type { ReturnReason } from '@/app/actions/return-reasons'
-import { buildRefundRequest, creditAmounts, creditNoteAmounts, refundableShippingNet, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
+import { buildRefundRequest, creditAmounts, creditNoteAmounts, allUnitsBeingRefunded, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
 import { ProductLink } from '@/components/inventory/product-link'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -228,11 +228,16 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const [warning, setWarning] = useState('')
   // What is shown is what is sent and what the credit note posts: the line's stored NET pro rata, plus the VAT the ledger adds at the line's own rate.
   const moneyOrder = moneyViewOrderOf(order)
-  // An order that must be refunded in full before it can be cancelled can give its shipping charge back too.
-  const shippingLeft = order.refundBeforeCancel ? refundableShippingNet(order.shippingForeign, moneyOrder.priorRefundLines) : 0
+  // The shipping charge is offered whenever some of it is left to refund. Whether it goes back is the operator's decision: it is never ticked for them.
+  const shippingLeft = order.refundShippingLeft ?? 0
+  const amountLeft = order.refundAmountLeft ?? 0
   const [refundShipping, setRefundShipping] = useState(false)
-  const request = buildRefundRequest(moneyOrder, refundLines.map((l) => ({ lineId: l.id, qty: l.qtyRefund })), refundShipping ? shippingLeft : 0)
+  const selections = refundLines.map((l) => ({ lineId: l.id, qty: l.qtyRefund }))
+  const request = buildRefundRequest(moneyOrder, selections, refundShipping ? shippingLeft : 0)
   const totalRefund = request.total
+  const shippingUnticked = shippingLeft > 0 && !refundShipping && allUnitsBeingRefunded(order.lines, moneyOrder.priorRefundLines, selections)
+  // A refund of the shipping charge alone brings no goods back: nothing about a return is asked or sent.
+  const noUnits = refundShipping && !refundLines.some((l) => l.qtyRefund > 0)
   // EXCHANGE: replacement items recorded with the return (only when the order page offered it).
   const exchangeOffered = exchangeOffer?.offered === true
   const [exchangeOn, setExchangeOn] = useState(false)
@@ -270,8 +275,8 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
     const toRefund = refundLines.filter((l) => l.qtyRefund > 0)
     if (!toRefund.length && !(refundShipping && shippingLeft > 0)) { setError('Select at least one line'); return }
     if (!reason.trim()) { setError('Reason is required'); return }
-    const warehouseId = returnWarehouseToSend({ partlyShipped, answer: goodsCameBack, returnWarehouseId: returnWhId })
-    const questionRefusal = returnQuestionRefusal({ partlyShipped, goodsCameBack: goodsCameBackValue(goodsCameBack), returnWarehouseId: warehouseId })
+    const warehouseId = noUnits ? undefined : returnWarehouseToSend({ partlyShipped, answer: goodsCameBack, returnWarehouseId: returnWhId })
+    const questionRefusal = noUnits ? null : returnQuestionRefusal({ partlyShipped, goodsCameBack: goodsCameBackValue(goodsCameBack), returnWarehouseId: warehouseId })
     if (questionRefusal) { setError(questionRefusal); return }
     if (conditionCheck && warehouseId && !returnCondition) { setError('State the condition of the returned items (sellable or unsellable)'); return }
     if (exchangeOn) {
@@ -281,7 +286,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
     }
     startTransition(async () => {
       const result = await createRefund(order.id, request.lines, reason, warehouseId, {
-        ...(partlyShipped ? { goodsCameBack: goodsCameBackValue(goodsCameBack) } : {}),
+        ...(partlyShipped && !noUnits ? { goodsCameBack: goodsCameBackValue(goodsCameBack) } : {}),
         ...(returnReasonId ? { returnReasonId } : {}),
         ...(conditionCheck && warehouseId && returnCondition ? { returnCondition } : {}),
         ...(removalNoteAcknowledged ? { acknowledgeRemovalCreditNote: true } : {}),
@@ -312,6 +317,9 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
     <Dialog open onOpenChange={() => {}}><DialogContent showCloseButton={false} className="max-w-3xl sm:max-w-3xl">
       <DialogHeader><DialogTitle>Process Refund</DialogTitle></DialogHeader>
       <div className="space-y-4">
+        {amountLeft > 0 && (
+          <Alert data-testid="refund-amount-left"><AlertDescription>This order is marked fully refunded, but {formatMoney(amountLeft, sym)} before VAT is still left to refund.</AlertDescription></Alert>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1.5"><Label>Reason *</Label><Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Customer request" className="h-9 text-sm" /></div>
           {returnReasons.length > 0 && (
@@ -381,6 +389,9 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
             <input type="checkbox" checked={refundShipping} onChange={(e) => setRefundShipping(e.target.checked)} />
             <span>Refund the shipping charge: {formatMoney(creditAmounts(shippingLeft, Number(order.taxRatePercent ?? 0), order.currencyMinorUnits).gross, sym)} incl. VAT (net {formatMoney(shippingLeft, sym)})</span>
           </label>
+        )}
+        {shippingUnticked && (
+          <Alert role="alert" data-testid="refund-shipping-unticked"><AlertDescription>Every unit is being refunded, but the shipping charge is not ticked, so it will not be refunded. Tick it to refund it too.</AlertDescription></Alert>
         )}
         <div className="flex flex-col items-end gap-0.5 text-sm">
           {request.discountReversal.net !== 0 && (
@@ -1439,7 +1450,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   // An undispatched order is refundable here to record an exchange (the one return that keeps the order alive), where the exchange is offered for it,
   // and where its invoice is posted and only a refund made here lets it be cancelled (`refundBeforeCancel`).
   // A partly shipped order is refundable too: refunding the units that will not be sent is how it gets finished.
-  const canRefund = hasPermission(currentUserRole, 'sales.refund') && canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true, refundBeforeCancel: so.refundBeforeCancel, booked: { hasPayment: so.payments.some((p) => !p.refundId), hasInvoice: Boolean(so.invoiceNumber), paidAt: so.paidAt ? new Date(so.paidAt) : null } })
+  const canRefund = hasPermission(currentUserRole, 'sales.refund') && canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true, refundBeforeCancel: so.refundBeforeCancel, amountLeft: (so.refundAmountLeft ?? 0) > 0, booked: { hasPayment: so.payments.some((p) => !p.refundId), hasInvoice: Boolean(so.invoiceNumber), paidAt: so.paidAt ? new Date(so.paidAt) : null } })
   const markShippedInput = { status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived }
   const withdrawalUndecided = Boolean(so.withdrawalHoldAt) && !so.withdrawalApproved
   const withdrawalHoldShown = showWithdrawalHold(so)

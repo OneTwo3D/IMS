@@ -214,6 +214,23 @@ export function refundableShippingNet(shippingForeign: number, priorRefundLines:
   return Math.max(0, round4(shippingForeign - refunded))
 }
 
+/**
+ * Whether this refund gives back the last of the units: it takes at least one, and no line has a unit left after it (a unit already refunded,
+ * or paid back from a return case, is not left).
+ */
+export function allUnitsBeingRefunded(
+  lines: ReadonlyArray<{ id: string; qty: number }>,
+  priorRefundLines: ReadonlyArray<{ salesOrderLineId: string | null; qty: number; paidUnits?: number }>,
+  selections: ReadonlyArray<RefundSelection>,
+): boolean {
+  if (!selections.some((selection) => selection.qty > 0)) return false
+  return lines.every((line) => {
+    const gone = priorRefundLines.filter((prior) => prior.salesOrderLineId === line.id).reduce((sum, prior) => sum + prior.qty + (prior.paidUnits ?? 0), 0)
+    const now = selections.filter((selection) => selection.lineId === line.id).reduce((sum, selection) => sum + selection.qty, 0)
+    return gone + now >= line.qty - 0.0001
+  })
+}
+
 export function buildRefundRequest(
   order: {
     taxRatePercent: number | null

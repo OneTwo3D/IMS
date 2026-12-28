@@ -150,7 +150,7 @@ While an order is Allocated, Picking or Packing and has shipments, a second chip
 
 **Refund state is shown separately.** Refunds no longer change an order's stage. An order that has been refunded keeps its stage (for example **Delivered**) and carries a second badge beside it: **Partially refunded** (orange) or **Fully refunded** (red). So the order detail page can show two badges, the order status and the refund status. Orders that used to read "Partially Refunded" or "Refunded" now show their real stage plus the refund badge, and the stage filter on the list has no refund entries. A fully refunded order takes no further payments.
 
-**When an order counts as fully refunded.** When the net amount (without VAT) still left to refund is no more than 0.1% of the order's net total, at least 0.011 and at most 0.05 in your base currency. The allowance is for rounding only: a shipping charge or any other amount above 0.05 keeps the order **Partially refunded** until it is refunded too, so **Cancel** still waits for it where the invoice is posted. For an imported shop order, refund the rest in the shop. An order already marked **Fully refunded** with more than that left is reported by the daily check as money still to refund; IMS does not change it by itself.
+**When an order counts as fully refunded.** When the net amount (without VAT) still left to refund is no more than 0.1% of the order's net total, at least 0.011 and at most 0.05 in your base currency. The allowance is for rounding only: a shipping charge or any other amount above 0.05 keeps the order **Partially refunded** until it is refunded too, so **Cancel** still waits for it where the invoice is posted. For an imported shop order, refund the rest in the shop. An order already marked **Fully refunded** with more than that left is reported by the daily check as money still to refund; IMS does not change it by itself. Its order page still offers **Refund** (not on a cancelled order), and the dialog says how much is left before VAT (see *Refunding the shipping charge*).
 
 
 ### Invoicing state
@@ -504,9 +504,17 @@ The refund dialog shows, for each line, the **net**, the **VAT** and the **credi
 
 For Kit / Bundle sales, refunds reverse the component-level stock movements. Returned stock, FIFO cost restoration, and shipment reversal all happen against the underlying component products.
 
+### Refunding the shipping charge
+
+The refund dialog offers **Refund the shipping charge** whenever some of the order's shipping has not been refunded yet, on shipped orders too. The box is never ticked for you: whether the customer gets shipping back is your decision. When the refund takes the last of the units and the box is not ticked, the dialog warns that the shipping will not be refunded, and still lets you confirm. To refund shipping alone, leave every quantity at zero and tick the box; no goods come back, so nothing is returned to stock. It never gives back more than is left of the shipping charge, or of the order as a whole.
+
+An order marked **Fully refunded** that still has more than the rounding allowance left (marked so before the allowance was limited in money) offers **Refund** again, and the dialog states what is left. What is left can be refunded there as units not yet refunded or as shipping; an amount that belongs to neither cannot be entered in this dialog.
+
+This changes what the dialog offers, not where the **Refund** button appears: an imported shop order is still normally refunded in the shop.
+
 ### Refunding an order before anything is sent
 
-An order whose invoice is posted can only be cancelled after a full refund. For an order that did not come from a shop (entered by hand, including one linked to a shop order by hand), **Refund** is therefore offered before anything has shipped, in Processing, On Hold, Allocated, Picking or Packing, and in Pending Payment once a payment, a receipt or an invoice number is recorded on it. It needs the permission to refund. It is not offered this way while return cases are switched on: use a return case (a **Shipping** amount gives the shipping charge back). An order imported from a shop is refunded in the shop.
+An order whose invoice is posted can only be cancelled after a full refund. For an order that did not come from a shop (entered by hand, including one linked to a shop order by hand), **Refund** is therefore offered before anything has shipped, in Processing, On Hold, Allocated, Picking or Packing, and in Pending Payment once a payment, a receipt or an invoice number is recorded on it. It needs the permission to refund. It is not offered this way while return cases are switched on: use a return case (a **Shipping** amount gives the shipping charge back). An order already partly refunded keeps the **Refund** button, shipping charge included. An order imported from a shop is refunded in the shop.
 
 1. Press **Refund**, enter every unit and tick **Refund the shipping charge** where the order charged shipping. The order is fully refunded only when the shipping is refunded too. Refunding in steps is fine: the box stays available until the shipping has been refunded.
 2. Leave **Return to Warehouse** as **No stock return**: nothing has left.

@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { canRefundOrder } from '@/lib/domain/sales/fulfilment-summary'
+import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
+import { allUnitsBeingRefunded } from '@/lib/domain/sales/sales-order-money-view'
+
+/** WHAT THE ORDER PAGE OFFERS OF THE SHIPPING CHARGE AND OF AN ORDER MARKED FULLY REFUNDED. */
+
+const row = (totalForeign: number, lineKind: string | null = 'sale', totalBase = totalForeign) => ({ totalForeign, totalBase, lineKind })
+/** Goods 6,000.00 and shipping 5.99: net 6,005.99, VAT 1,201.20. */
+const large = { refundStatus: 'PARTIAL', totalBase: 7207.19, taxBase: 1201.2, shippingForeign: 5.99, fxRateToBase: 1 }
+const refundOf = (...lines: ReturnType<typeof row>[]) => ({ totalBase: lines.reduce((sum, line) => sum + line.totalBase, 0), totalsBasis: 'NET', lines })
+
+test('shipping is offered while it is left, whatever the order status', () => {
+  assert.deepEqual(refundLeftToOffer(large, []), { shipping: 5.99, amountLeft: 0 })
+  assert.deepEqual(refundLeftToOffer(large, [refundOf(row(6000))]), { shipping: 5.99, amountLeft: 0 })
+  assert.deepEqual(refundLeftToOffer(large, [refundOf(row(6000)), refundOf(row(2, 'shipping'))]), { shipping: 3.99, amountLeft: 0 })
+  assert.deepEqual(refundLeftToOffer(large, [refundOf(row(5.99, 'shipping'))]), { shipping: 0, amountLeft: 0 })
+})
+
+test('an order marked fully refunded with more than the allowance left names what is left', () => {
+  const full = { ...large, refundStatus: 'FULL' }
+  assert.deepEqual(refundLeftToOffer(full, [refundOf(row(6000))]), { shipping: 5.99, amountLeft: 5.99 })
+  assert.deepEqual(refundLeftToOffer(full, [refundOf(row(6000)), refundOf(row(5.95, 'shipping'))]), { shipping: 0.04, amountLeft: 0 }, 'within the allowance')
+  assert.deepEqual(refundLeftToOffer(full, [refundOf(row(6000), row(5.99, 'shipping'))]), { shipping: 0, amountLeft: 0 })
+})
+
+test('the shipping offered never passes what is left of the order', () => {
+  // 3.00 of the order was already given back as an amount against no charge.
+  assert.deepEqual(refundLeftToOffer(large, [refundOf(row(6000), row(3))]), { shipping: 2.99, amountLeft: 0 })
+  assert.deepEqual(refundLeftToOffer(large, [refundOf(row(6000), row(5.99))]), { shipping: 0, amountLeft: 0 })
+})
+
+test('an order in another currency: the same, in the order currency', () => {
+  const eur = { refundStatus: 'FULL', totalBase: 62.61, taxBase: 10.44, shippingForeign: 6, fxRateToBase: 1.15 }
+  assert.deepEqual(refundLeftToOffer(eur, [refundOf(row(54, 'sale', 46.9565))]), { shipping: 6, amountLeft: 5.9955 })
+})
+
+test('an earlier refund on an unknown basis: nothing is offered, the server refuses it', () => {
+  assert.deepEqual(refundLeftToOffer({ ...large, refundStatus: 'FULL' }, [{ totalBase: 6000, totalsBasis: null, lines: [row(6000)] }]), { shipping: 0, amountLeft: 0 })
+})
+
+test('Refund on a fully refunded order: only with an amount left, never on a cancelled or unbooked one', () => {
+  const offer = (status: string, amountLeft: boolean) => canRefundOrder({ status, refundStatus: 'FULL', partlyShipped: false, exchangeOffered: false, amountLeft, booked: { hasPayment: false, hasInvoice: false, paidAt: null } })
+  for (const status of ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED']) {
+    assert.equal(offer(status, true), true, status)
+    assert.equal(offer(status, false), false, status)
+  }
+  for (const status of ['DRAFT', 'PENDING_PAYMENT', 'CANCELLED']) assert.equal(offer(status, true), false, status)
+})
+
+test('every unit is being refunded: what the shipping warning asks', () => {
+  const lines = [{ id: 'a', qty: 5 }, { id: 'b', qty: 1 }]
+  const prior = [{ salesOrderLineId: 'a', qty: 2 }, { salesOrderLineId: null, qty: 0 }]
+  const sel = (a: number, b: number) => [{ lineId: 'a', qty: a }, { lineId: 'b', qty: b }]
+  assert.equal(allUnitsBeingRefunded(lines, prior, sel(3, 1)), true)
+  assert.equal(allUnitsBeingRefunded(lines, prior, sel(2, 1)), false)
+  assert.equal(allUnitsBeingRefunded(lines, prior, sel(3, 0)), false)
+  assert.equal(allUnitsBeingRefunded(lines, prior, sel(0, 0)), false, 'nothing is being refunded')
+  // Units paid back from a return case count as gone.
+  assert.equal(allUnitsBeingRefunded(lines, [{ salesOrderLineId: 'a', qty: 0, paidUnits: 5 }], sel(0, 1)), true)
+})
