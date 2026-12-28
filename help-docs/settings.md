@@ -543,7 +543,7 @@ Both values are set with `npm run settings:set -- --key <key> --value '<JSON>' -
 
 The switch `product_editor_enabled` (off by default) is for the product editor inside IMS, which is being built. It is an administrator switch with no settings screen: it is set on the server with `npm run settings:set ... --yes --confirm-admin`. No screen or job uses it yet, so turning it on changes nothing.
 
-Which system is the master of each group of product fields is kept in `product_master_groups`. Every group is mastered by WooCommerce, and neither a settings screen nor `settings:set` can change that.
+Which system is the master of each group of product fields is kept in `product_master_groups`. Every group is mastered by WooCommerce, and neither a settings screen nor `settings:set` can change that. The `customs` group holds the shipping and customs facts: HS code, US tariff code, country of origin, customs description, weight and the three dimensions. Until the push to WooCommerce reads this map, the WooCommerce product direction setting alone decides what is sent to WooCommerce.
 
 ### Cron jobs
 

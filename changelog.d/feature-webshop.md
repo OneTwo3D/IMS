@@ -143,4 +143,4 @@
 
 ### Product editor (built, switched off)
 
-- A switch for the product editor inside IMS, `product_editor_enabled` (off), and the map that says which system is the master of each group of product fields. Every group is mastered by WooCommerce and nothing uses the map yet.
+- A switch for the product editor inside IMS, `product_editor_enabled` (off), and the map that says which system is the master of each group of product fields. Every group is mastered by WooCommerce and nothing uses the map yet; until the push reads it, the WooCommerce product direction setting alone decides what is sent to WooCommerce. Weight, the dimensions and the US tariff code belong to the customs group.

@@ -56,6 +56,11 @@ const SHARED_FIELDS: Readonly<Record<string, ProductMasterGroup>> = {
   hsCode: 'customs',
   countryOfOrigin: 'customs',
   customsDescription: 'customs',
+  wcUsHsCode: 'customs',
+  weight: 'customs',
+  widthCm: 'customs',
+  heightCm: 'customs',
+  depthCm: 'customs',
 }
 
 /** Every field the map knows. */

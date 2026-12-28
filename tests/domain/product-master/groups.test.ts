@@ -93,7 +93,8 @@ const ENGLISH: Record<string, ProductMasterGroup> = {
   mediaIds: 'media', imageUrl: 'media', downloads: 'media', 'media.alt': 'media', 'media.title': 'media',
   salesPriceBase: 'prices', salePriceBase: 'prices', salesPriceTaxInclusive: 'prices', saleStartsAt: 'prices', saleEndsAt: 'prices',
   barcode: 'identifiers', mpn: 'identifiers',
-  hsCode: 'customs', countryOfOrigin: 'customs', customsDescription: 'customs',
+  hsCode: 'customs', countryOfOrigin: 'customs', customsDescription: 'customs', wcUsHsCode: 'customs',
+  weight: 'customs', widthCm: 'customs', heightCm: 'customs', depthCm: 'customs',
   sku: 'identity', type: 'identity', parentId: 'identity', lifecycleStatus: 'identity', active: 'identity',
 }
 /** The fields that exist once per language: in de, fr and es they are all `translations`. Every other field has no language of its own. */
@@ -114,7 +115,7 @@ test('the German name, description, slug and meta description are translations, 
 })
 
 test('a field or a language the map does not know has no group', () => {
-  for (const field of ['', 'weight', 'reorderPoint', 'seo.unknown', 'Name', 'constructor', '__proto__', 'toString']) {
+  for (const field of ['', 'stockUnit', 'reorderPoint', 'seo.unknown', 'Name', 'constructor', '__proto__', 'toString']) {
     for (const locale of SHOP_LOCALES) assert.equal(groupOfField(field, locale), null, `${field} in ${locale}`)
   }
   for (const field of ['name', 'barcode']) assert.equal(groupOfField(field, 'it' as ShopLocale), null, field)
