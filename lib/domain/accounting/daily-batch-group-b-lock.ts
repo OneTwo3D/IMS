@@ -46,6 +46,7 @@
  * in one statement ordered by id so two batches cannot take the same rows in opposite orders.
  */
 
+import { wasRevenueDeferred } from '@/lib/domain/accounting/revenue-deferral-state'
 import { Prisma } from '@/app/generated/prisma/client'
 
 import { parseCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
@@ -86,10 +87,10 @@ const GROUP_B_DIRECT_SHAPE = {
   status: 'SHIPPED',
   shipmentJournalDate: null,
   order: {
-    // A fully refunded order with no stamp is one Group A1 will never defer (it skips it), so whatever left is costed here,
-    // however it was paid. One that still carries its A2 stamp is not taken here: with its A1 stamp too it is the paid
-    // pass's, and without it NEITHER pass takes it (`loadFullOrdersNeitherPassCosts` names those).
-    OR: [{ refundStatus: { not: 'FULL' } }, { inventoryAllocatedDate: null }],
+    // Never an order that still carries its A2 stamp: its cost sits in Allocated Inventory, so crediting Inventory would take it
+    // out twice. With its A1 stamp too it is the paid pass's; without it (a full refund that could not prove its allocation
+    // basis) NEITHER pass takes it (`loadOrdersNeitherPassCosts` names those).
+    inventoryAllocatedDate: null,
     // The invoice (`accountingInvoiceId`) is what put this order's revenue in Sales, and what makes the order
     // undeletable under a journal (see Group A1). A shipment of an order IMS has not invoiced waits for it.
     revenueDeferredDate: null,
@@ -145,9 +146,9 @@ export function groupBShipmentBelongsToPass(
   if (!order) return false
   if (mode === 'paid') return order.revenueDeferredDate !== null
   if (order.revenueDeferredDate !== null) return false
-  // Group A1 never defers an order twice: one whose full refund cleared the mark (with none recorded to restore) is costed here, like a fully refunded one.
+  // Group A1 never defers an order twice: one whose full refund cleared the mark is costed here, like a fully refunded one.
   return order.refundStatus === 'FULL'
-    || order.unearnedRevenueAmount != null
+    || wasRevenueDeferred(order)
     || shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
 }
 
@@ -218,15 +219,15 @@ export async function loadFullOrdersWithUnrecordedReturns(
 }
 
 /**
- * Invoiced, fully refunded orders that carry the A2 stamp but no A1 stamp, with dispatched shipments not journaled: the
- * paid pass needs both stamps and the direct pass needs neither, so no batch will cost what left. Read only to name them.
+ * Invoiced orders that carry the A2 stamp but no A1 stamp (a full refund that could not prove its allocation basis, whether
+ * or not the order is still fully refunded), with dispatched shipments not journaled: the paid pass needs both stamps and
+ * the direct pass needs neither, so no batch will cost what left. Read only to name them.
  */
-export async function loadFullOrdersNeitherPassCosts(
+export async function loadOrdersNeitherPassCosts(
   client: Pick<Prisma.TransactionClient, 'salesOrder'>,
 ): Promise<Array<{ orderId: string; orderNumber: string | null }>> {
   const orders = await client.salesOrder.findMany({
     where: {
-      refundStatus: 'FULL',
       revenueDeferredDate: null,
       inventoryAllocatedDate: { not: null },
       accountingInvoiceId: { not: null },

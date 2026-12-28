@@ -45,6 +45,7 @@ import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
 import { groupBWillCostDispatched } from '@/lib/domain/accounting/daily-batch-group-b-lock'
+import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { resolveUnearnedReversal } from '@/lib/domain/sales/refund-unearned-remainder'
@@ -2305,6 +2306,13 @@ async function unjournaledInTransitReturnUnits(
   return units
 }
 
+/** The journaled shipments of an order with no deferral mark whose cost is in the books (see `wasRevenueDeferred`). */
+function costPostedShipmentWhere(order: { revenueDeferredDate: Date | null; unearnedRevenueAmount: unknown }): Prisma.ShipmentWhereInput {
+  return isDeferralMarkCleared(order)
+    ? { shipmentJournalDate: { not: null } }
+    : { shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } }
+}
+
 async function stageRefundAccountingReversals(
   client: RefundServiceClient,
   params: {
@@ -3944,7 +3952,7 @@ async function stageRefundAccountingReversals(
         refundLines: params.refundLines,
         shipments: unjournaledDispatched.filter((shipment) => !shipment.cogsRelievedFromInventoryAt),
         journaledRows,
-        neverJournaled: params.newStatus === 'REFUNDED' && !orderAccounting?.revenueDeferredDate,
+        neverJournaled: params.newStatus === 'REFUNDED' && !orderAccounting?.revenueDeferredDate && params.so.unearnedRevenueAmount == null,
       })
       for (const { row, shipmentLineId } of units) {
         if (!row.refundLineId || row.unitCostBase == null) continue
@@ -6904,7 +6912,8 @@ export async function createSalesOrderRefund(
     // both to arm the refund's accounting obligation and to decide whether its return document waits to be valued.
     // ACC-H12: an order that is not deferred still owes a COGS reversal for stock that comes back from a shipment the
     // batch costed on shipment, so staging follows for it too (the staging itself reverses only that cost).
-    const costedShipmentCount = so.revenueDeferredDate ? 0 : await tx.shipment.count({ where: { orderId: input.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })
+    // On an order whose full refund cleared the mark, every journaled shipment's cost was posted, by either pass.
+    const costedShipmentCount = so.revenueDeferredDate ? 0 : await tx.shipment.count({ where: { orderId: input.orderId, ...costPostedShipmentWhere(so) } })
     // An in-transit return of a dispatched unit the batch has still to journal is reversed by staging too, deferred or not.
     const awaitingCostedReturn = !so.revenueDeferredDate && returnInTransit && groupBWillCostDispatched(so)
       && (await tx.shipment.count({ where: { orderId: input.orderId, status: 'SHIPPED', shipmentJournalDate: null } })) > 0
@@ -8254,7 +8263,7 @@ export async function retrySalesOrderRefundAccounting(
       const costedOnlyRestage = !refund.order.revenueDeferredDate
         && refund.accountingRetrySyncs == null
         && refund.reversalStagingState === REVERSAL_STAGING_NOT_STAGED
-        && ((await tx.shipment.count({ where: { orderId: refund.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })) > 0
+        && ((await tx.shipment.count({ where: { orderId: refund.orderId, ...costPostedShipmentWhere(refund.order) } })) > 0
           || (refund.returnInTransit && !!refund.returnWarehouseId && !refund.chargeback && groupBWillCostDispatched(refund.order)
             && (await tx.shipment.count({ where: { orderId: refund.orderId, status: 'SHIPPED', shipmentJournalDate: null } })) > 0))
       if (!refund.order.revenueDeferredDate && !costedOnlyRestage) {

@@ -1,3 +1,4 @@
+import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { heldUnearnedReversalKey, parseRefundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
@@ -136,7 +137,23 @@ type SalesOrderAccountingRow = {
     /** A refund that waits, or waited, for its payment (lib/domain/sales/refund-payment-hold.ts). */
     paymentState?: string | null
     heldEntries?: unknown
+    /** What this refund's staging gave back out of Unearned, and whether it staged at all. */
+    unearnedReversedAmount?: DecimalLike
+    reversalStagingState?: string | null
   }>
+}
+
+export type StrandedDeferralRow = {
+  id: string
+  orderNumber: string | null
+  externalOrderNumber: string | null
+  status: string
+  refundStatus: string
+  revenueDeferredDate: Date | string | null
+  unearnedRevenueAmount: DecimalLike
+  revenueDeferralUnwoundAmount?: DecimalLike
+  shipments: Array<{ shipmentJournalDate: Date | string | null; cogsRelievedFromInventoryAt: Date | string | null; revenueRecognizedAmount: DecimalLike }>
+  refunds: Array<{ accountingRetryRequired: boolean; reversalStagingState: string | null; unearnedReversedAmount: DecimalLike; unearnedReversalParkedAmount: DecimalLike }>
 }
 
 /**
@@ -298,6 +315,8 @@ export type AccountingInvariantRows = {
    * Optional for pure-evaluator fixtures; the DB loader always reads it.
    */
   strandedInvoiceBasisDeferrals?: StrandedInvoiceBasisDeferralRow[]
+  /** Open orders whose deferral mark a full refund cleared, for `strandedDeferredRevenue`. */
+  markClearedOrders?: StrandedDeferralRow[]
   /** Finished, refunded orders carrying an A2 debit: their Allocated Inventory should be closed. Report-only. */
   finishedRefundedAllocations?: StrandedInvoiceBasisDeferralRow[]
   /**
@@ -624,6 +643,29 @@ function refundNettedIntoDeferral(order: SalesOrderAccountingRow, refund: SalesO
   if (refund.totalsBasis !== 'NET' || refund.refundedAt == null) return false
   const refundedAt = new Date(refund.refundedAt).getTime()
   return !Number.isNaN(refundedAt) && refundedAt < deferredAt
+}
+
+/** Staged, gave back no Unearned Revenue and brought no goods back: there is no journal it should have raised. */
+function stagedWithNothingToReverse(refund: SalesOrderAccountingRow['refunds'][number]): boolean {
+  if (refund.reversalStagingState == null || decimalToNumber(refund.unearnedReversedAmount ?? 0) !== 0) return false
+  return refund.returnWarehouseId == null || (Array.isArray(refund.returnShipmentQty) && refund.returnShipmentQty.length === 0)
+}
+
+/**
+ * Revenue still sitting in Unearned on an order whose deferral mark a full refund cleared: what Group A1 stored, less what
+ * was unwound, recognised by paid-pass shipments and given back by the live refunds. No batch will ever release it. A
+ * deleted refund is not counted: a delete is refused once its Unearned reversal may have posted. 0 where a live refund has
+ * still to stage, or predates the record of what it gave back (cannot be established).
+ */
+function strandedDeferredRevenue(order: StrandedDeferralRow): number {
+  if (!isDeferralMarkCleared(order) || order.refundStatus === 'FULL' || order.status === 'CANCELLED') return 0
+  if (order.refunds.some((refund) => refund.accountingRetryRequired
+    || (refund.unearnedReversedAmount == null && refund.reversalStagingState !== 'NOT_STAGED'))) return 0
+  const recognised = order.shipments
+    .filter((shipment) => shipment.shipmentJournalDate != null && shipment.cogsRelievedFromInventoryAt == null)
+    .reduce((sum, shipment) => sum + decimalToNumber(shipment.revenueRecognizedAmount), 0)
+  const givenBack = order.refunds.reduce((sum, refund) => sum + decimalToNumber(refund.unearnedReversedAmount ?? 0) + decimalToNumber(refund.unearnedReversalParkedAmount ?? 0), 0)
+  return Math.round((decimalToNumber(order.unearnedRevenueAmount) - decimalToNumber(order.revenueDeferralUnwoundAmount ?? 0) - recognised - givenBack) * 100) / 100
 }
 
 /**
@@ -1150,8 +1192,11 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       })
     }
 
+    // A full refund clears both marks and keeps both amounts: such a shipment was staged, whether or not the order is open again.
+    const markCleared = isDeferralMarkCleared(order)
+    const staged = (hasA1 || markCleared) && (hasA2 || (markCleared && order.allocationBatchAmount != null))
     for (const shipment of stagedPostedShipments) {
-      if (!hasA1 || !hasA2) {
+      if (!staged) {
         findings.push({
           severity: 'critical',
           code: 'sales_order_shipment_posted_without_prior_stage',
@@ -1262,7 +1307,8 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       // note only), so don't flag it; but a partial/deferred chargeback that staged
       // an UNEARNED_REV_REVERSAL is still required to have that evidence.
       // A refund netted out of the deferral before the first batch owes no reversal, unless booked goods came back.
-      const nothingToReverse = refundNettedIntoDeferral(order, refund) && !refundReturnedBookedGoods(order, refund)
+      const nothingToReverse = (refundNettedIntoDeferral(order, refund) && !refundReturnedBookedGoods(order, refund))
+        || (markCleared && stagedWithNothingToReverse(refund))
       if (!awaitingPayment && ((!hasReversalEvidence && !nothingToReverse) || heldJournalMissing) && !refund.accountingRetryRequired && !chargebackExemptReversal && decimalToNumber(refund.totalBase) > 0) {
         findings.push({
           severity: 'warning',
@@ -1442,6 +1488,19 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   // is overstated by it until the daily batch's unwind posts (when the invoice was deleted or voided) or an operator
   // credits the order (a cancellation with its invoice still standing).
   const allocationShadowExcluded: string[] = []
+  for (const order of rows.markClearedOrders ?? []) {
+    const openAmount = strandedDeferredRevenue(order)
+    if (!(openAmount > 0.01)) continue
+    const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
+    findings.push({
+      severity: 'critical',
+      code: 'sales_order_deferred_revenue_stranded',
+      orderId: order.id,
+      message: `Sales order ${label} has ${openAmount.toFixed(2)} left in Unearned Revenue that no daily batch will release: a full refund cleared its revenue deferral mark and the reversal did not cover it. Move it to Sales (or wherever the ledger shows it belongs) by journal`,
+      details: { openAmount, unearnedRevenueAmount: decimalToNumber(order.unearnedRevenueAmount), refundStatus: order.refundStatus },
+    })
+  }
+
   for (const order of rows.strandedInvoiceBasisDeferrals ?? []) {
     if (order.revenueDeferralBasis !== 'INVOICE') continue
     // ALLOCATED INVENTORY: a CANCELLED order whose invoice is gone will neither ship nor be refunded, so whatever of A2's
@@ -1807,6 +1866,31 @@ export async function collectAccountingInvariantRows(
     cursor = page[page.length - 1].id
   }
   await stampAllocationDebitStanding(client, finishedRefundedAllocations)
+  // Orders a full refund took the deferral mark off, any age, in id-ordered pages (a small set: only those no longer fully refunded).
+  const markClearedOrders: StrandedDeferralRow[] = []
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrder.findMany({
+      where: { revenueDeferredDate: null, unearnedRevenueAmount: { gt: 0 }, refundStatus: { not: 'FULL' }, status: { not: 'CANCELLED' } },
+      select: {
+        id: true,
+        orderNumber: true,
+        externalOrderNumber: true,
+        status: true,
+        refundStatus: true,
+        revenueDeferredDate: true,
+        unearnedRevenueAmount: true,
+        revenueDeferralUnwoundAmount: true,
+        shipments: { select: { shipmentJournalDate: true, cogsRelievedFromInventoryAt: true, revenueRecognizedAmount: true } },
+        refunds: { where: { deletedAt: null }, select: { accountingRetryRequired: true, reversalStagingState: true, unearnedReversedAmount: true, unearnedReversalParkedAmount: true } },
+      },
+      orderBy: { id: 'asc' },
+      take: STRANDED_DEFERRAL_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    }) as unknown as StrandedDeferralRow[]
+    markClearedOrders.push(...page)
+    if (page.length < STRANDED_DEFERRAL_PAGE) break
+    cursor = page[page.length - 1].id
+  }
   // Every order with a recorded A2 debit, any status and age, in id-ordered pages: the check is about the order's own columns, not the sync-log window.
   // Each page is judged as it is read and dropped; only the findings and counters are kept.
   const allocationDebitPasses = emptyAllocationDebitPassTally()
@@ -1898,6 +1982,8 @@ export async function collectAccountingInvariantRows(
             returnShipmentQty: true,
             paymentState: true,
             heldEntries: true,
+            unearnedReversedAmount: true,
+            reversalStagingState: true,
           },
         },
       },
@@ -2076,7 +2162,7 @@ export async function collectAccountingInvariantRows(
     : undefined
   const markedHandledCreditNoteRefundIds = markedHandled ? new Set(markedHandled.map((row) => row.referenceId)) : undefined
 
-  return { creditNotePostingEnabled, markedHandledCreditNoteRefundIds, salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
+  return { creditNotePostingEnabled, markedHandledCreditNoteRefundIds, salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, markClearedOrders, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
 }
 
 /**

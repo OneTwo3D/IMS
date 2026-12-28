@@ -3,6 +3,7 @@
 import { CANCELLED_ORDER_CHARGEBACK_MESSAGE, findUnfinishedCancelledRefund } from '@/lib/domain/sales/cancelled-order-refund'
 import { awaitingShopPaymentRefusal, isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { wasRevenueDeferred } from '@/lib/domain/accounting/revenue-deferral-state'
 import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
@@ -4174,10 +4175,10 @@ async function readReturnExchangeEnabled(): Promise<boolean> {
   return returnExchangeEnabledFromSetting(row?.value)
 }
 
-const EXCHANGE_BOOKED_AHEAD_SELECT = { revenueDeferredDate: true, inventoryAllocatedDate: true } as const
+const EXCHANGE_BOOKED_AHEAD_SELECT = { revenueDeferredDate: true, unearnedRevenueAmount: true, inventoryAllocatedDate: true } as const
 
-function exchangeBookedAhead(row: { revenueDeferredDate: Date | null; inventoryAllocatedDate: Date | null }): boolean {
-  return row.revenueDeferredDate !== null || row.inventoryAllocatedDate !== null
+function exchangeBookedAhead(row: { revenueDeferredDate: Date | null; unearnedRevenueAmount: unknown; inventoryAllocatedDate: Date | null }): boolean {
+  return wasRevenueDeferred(row) || row.inventoryAllocatedDate !== null
 }
 
 type PreparedWriteOk = Extract<Awaited<ReturnType<typeof prepareSalesOrderWrite>>, { ok: true }>

@@ -181,6 +181,12 @@ test('revenue not posted (no revenueDeferredDate): no chargeback, but clear paid
   assert.deepEqual(calls.notify, [{ id: 'so_1', wcHandled: false }])
 })
 
+test('deferred once, mark cleared by a full refund since undone (amount kept): the chargeback is still raised', async () => {
+  const { effects, calls } = makeEffects()
+  await handleDetectedReversal(makeOrder({ revenueDeferredDate: null, unearnedRevenueAmount: 50 }), {}, effects)
+  assert.deepEqual(calls.chargeback, ['so_1'])
+})
+
 test('failed chargeback holds paidAt (retried next poll) — no clear, no notify', async () => {
   const { effects, calls } = makeEffects({
     recentWcRefund: false,

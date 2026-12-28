@@ -67,7 +67,7 @@ import {
   assertGroupBSnapshotsWereLocked,
   groupBShipmentWhere,
   groupBShipmentBelongsToPass,
-  loadFullOrdersNeitherPassCosts,
+  loadOrdersNeitherPassCosts,
   loadFullOrdersWithUnrecordedReturns,
   shippedBeforePayment,
   lockCostLayersForGroupBWindow,
@@ -2632,8 +2632,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     if (order.reportRefundIds.length === 0) continue
     await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full with its goods returned, by a refund that does not record what came back from the shipments still waiting for the daily batch. Their cost of goods sold was NOT journaled, so that returned goods are not booked as sold. If some dispatched goods did not come back, book their cost to COGS by journal.`, order.reportRefundIds)
   }
-  for (const order of mode === 'direct' ? await loadFullOrdersNeitherPassCosts(db) : []) {
-    await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full and still carries its inventory allocation stamp but not its revenue deferral stamp, so no daily batch pass takes its dispatched shipments. Their cost of goods sold was NOT journaled. Check what left and did not come back, and book its cost to COGS by journal.`, [])
+  for (const order of mode === 'direct' ? await loadOrdersNeitherPassCosts(db) : []) {
+    await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full (and may since have stopped being) and still carries its inventory allocation stamp but not its revenue deferral stamp, so no daily batch pass takes its dispatched shipments. Their cost of goods sold was NOT journaled. Check what left and did not come back, and book its cost to COGS by journal.`, [])
   }
   const groupBStartedAt = Date.now()
   let bPasses = 0
@@ -3837,7 +3837,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // (Only with the switch on: the paid window alone cannot meet an order twice, and a switch-off run is left as it was.)
             const chosenUnpaid = invoiceBasisProofs.has(deferral.orderId)
             const stillEligible = invoiceBasisSwitch.on
-              ? await tx.salesOrder.count({ where: { id: deferral.orderId, revenueDeferredDate: null, paidAt: chosenUnpaid ? null : { not: null } } })
+              ? await tx.salesOrder.count({ where: { id: deferral.orderId, revenueDeferredDate: null, unearnedRevenueAmount: null, paidAt: chosenUnpaid ? null : { not: null } } })
               : 1
             if (stillEligible !== 1) throw new Error(`A1: order ${deferral.orderId} was deferred or changed paid state since it was selected; the group is refused and retried next run`)
             await tx.salesOrder.update({

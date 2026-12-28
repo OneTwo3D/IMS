@@ -1,6 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Prisma } from '../../app/generated/prisma/client'
 import { BATCH_TYPES, accountingSettings, withShopOrder, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**
@@ -57,6 +58,19 @@ async function finishRelease(s: ShopRefundScenario, refundId: string) {
 
 /** Part of the shipping charge only, as the dialog records it. */
 const refundShipping = (s: ShopRefundScenario) => refundLine(s, { lineKind: 'shipping', productId: null, description: 'Shipping', qty: 0, totalBase: 4, totalForeign: 4 })
+/** As `refundGoodsMoneyOnly`, where the refund warns that it could not resolve the allocation basis. */
+async function refundGoodsMoneyOnlyUnresolved(s: ShopRefundScenario) {
+  const result = await s.rig.createSalesOrderRefund(s.db, {
+    orderId: s.orderId, lines: [{ lineKind: 'sale', lineId: s.lineId, productId: s.productId, description: 'Price refund', qty: 0, totalBase: 50, totalForeign: 50 }], reason: 'Customer refund',
+    creditNotePrefix: `FP${s.orderId.slice(-8)}-`, accountingSettings, activeAccountingConnector: 'xero',
+  })
+  assert.equal(result.success, true, result.success ? '' : result.error)
+  if (!result.success) return
+  await s.queueReversals(result.accountingSyncs)
+  await s.db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
+  await finishRelease(s, result.createdRefund.id)
+}
+
 /** All the goods' money given back with no units: the goods are still to be sent. */
 const refundGoodsMoneyOnly = (s: ShopRefundScenario) => refundLine(s, { lineKind: 'sale', lineId: s.lineId, productId: s.productId, description: 'Price refund', qty: 0, totalBase: 50, totalForeign: 50 })
 
@@ -113,32 +127,169 @@ test('goods sent after a full refund of money only, then partly refunded again: 
   })
 })
 
+async function withRefundDelete(s: ShopRefundScenario, body: () => Promise<void>) {
+  const previous = await s.db.setting.findUnique({ where: { key: 'refund_delete_enabled' } })
+  await s.db.setting.upsert({ where: { key: 'refund_delete_enabled' }, create: { key: 'refund_delete_enabled', value: 'true' }, update: { value: 'true' } })
+  try {
+    await body()
+  } finally {
+    if (previous) await s.db.setting.update({ where: { key: 'refund_delete_enabled' }, data: { value: previous.value } })
+    else await s.db.setting.delete({ where: { key: 'refund_delete_enabled' } })
+  }
+}
+
+/** A full refund recorded in IMS with no goods back, whose journals were never queued, then deleted: the order is open again. */
+async function fullRefundThenDelete(s: ShopRefundScenario) {
+  const made = await s.request(5, { inIms: true, noWarehouse: true })
+  assert.equal(made.success, true, made.success ? '' : made.error)
+  if (!made.success) return
+  await s.db.salesOrderRefund.update({ where: { id: made.createdRefund.id }, data: { accountingRetryRequired: false } })
+  await finishRelease(s, made.createdRefund.id)
+  assert.equal((await marks(s)).revenueDeferredDate, null, 'the full refund cleared the mark')
+  const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
+  const deleted = await deleteSalesOrderRefund(s.db, { refundId: made.createdRefund.id, actorUserId: null, reason: 'recorded in error' })
+  assert.equal(deleted.success, true, JSON.stringify(deleted))
+}
+
+async function findings(s: ShopRefundScenario) {
+  const { runAccountingInvariantReport } = await import('@/lib/domain/accounting/invariants')
+  const report = await runAccountingInvariantReport({ client: s.db as never })
+  return report.findings.filter((finding) => finding.orderId === s.orderId)
+}
+/** Credit notes are queued by the action layer, which this rig does not run. */
+const codes = async (s: ShopRefundScenario) => (await findings(s)).map((finding) => finding.code).filter((code) => code !== 'refund_missing_credit_note_sync').sort()
+
+/** Goods that left after payment and were journaled, then a full refund that is deleted again, then the next night. */
+async function shippedRefundedReopened(s: ShopRefundScenario) {
+  await s.batch()
+  await s.ship()
+  await s.batch()
+  await fullRefundThenDelete(s)
+  await s.batch()
+}
+
 test('the full refund is deleted: the order is not deferred a second time', { skip }, async () => {
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await shippedRefundedReopened(s)
+    assert.equal((await marks(s)).refundStatus, 'NONE')
+    assert.equal(await s.net('2100'), 0, 'nothing sits in Unearned Revenue')
+    assert.equal((await marks(s)).revenueDeferredDate, null)
+  }))
+})
+
+for (const units of [5, 2]) {
+  test(`goods of ${units} units returned after reopening: their cost is reversed`, { skip }, async () => {
+    await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+      await shippedRefundedReopened(s)
+      await s.refund(units, { inIms: true })
+      await s.batch()
+      assert.deepEqual(await books(s), { unearned: 0, allocated: 0, cogs: 20 - units * 4 })
+      assert.equal(await s.net('1200'), units * 4 - 20, 'the returned units are back in Inventory')
+      assert.equal(await s.returnedOnHand(), units)
+      assert.deepEqual(await codes(s), [], 'a correct reopened order raises nothing')
+    }))
+  })
+}
+
+test('goods returned after reopening with a refund that first fails: the retry reverses their cost', { skip }, async () => {
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await shippedRefundedReopened(s)
+    const refundId = await s.refundWaiting(2, { inIms: true })
+    await s.retry(refundId)
+    assert.deepEqual(await books(s), { unearned: 0, allocated: 0, cogs: 12 })
+    assert.equal(await s.net('1200'), -12)
+  }))
+})
+
+/** The allocation record lost: a full refund cannot prove its Allocated Inventory basis and keeps the A2 mark. */
+test('an order that kept its allocation mark is not costed out of Inventory a second time; it is named', { skip }, async () => {
   await withShopOrder({}, async (s) => {
-    const previous = await s.db.setting.findUnique({ where: { key: 'refund_delete_enabled' } })
-    await s.db.setting.upsert({ where: { key: 'refund_delete_enabled' }, create: { key: 'refund_delete_enabled', value: 'true' }, update: { value: 'true' } })
-    try {
-      await s.batch()
-      await s.ship()
-      await s.batch()
-      // Recorded in IMS, no warehouse; the credit note has not been queued, so the delete has nothing in the books to unwind.
-      const made = await s.request(5, { inIms: true, noWarehouse: true })
-      assert.equal(made.success, true, made.success ? '' : made.error)
-      if (!made.success) return
-      await s.db.salesOrderRefund.update({ where: { id: made.createdRefund.id }, data: { accountingRetryRequired: false } })
-      assert.equal((await marks(s)).revenueDeferredDate, null)
-      const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
-      const deleted = await deleteSalesOrderRefund(s.db, { refundId: made.createdRefund.id, actorUserId: null, reason: 'recorded in error' })
-      assert.equal(deleted.success, true, JSON.stringify(deleted))
-      const journals = await batchJournals(s)
-      await s.batch()
-      assert.equal(await batchJournals(s), journals, 'the batch raised nothing more for this order')
-      assert.equal((await marks(s)).refundStatus, 'NONE')
-      assert.equal(await s.net('2100'), 0, 'nothing sits in Unearned Revenue')
-    } finally {
-      if (previous) await s.db.setting.update({ where: { key: 'refund_delete_enabled' }, data: { value: previous.value } })
-      else await s.db.setting.delete({ where: { key: 'refund_delete_enabled' } })
-    }
+    await s.batch()
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { allocationBatchSyncLogId: null, allocationBatchConnector: null, allocationBatchAccountCode: null, allocationBatchPasses: Prisma.DbNull } })
+    await refundGoodsMoneyOnlyUnresolved(s)
+    assert.notEqual((await marks(s)).inventoryAllocatedDate, null, 'the A2 mark stayed')
+    assert.equal((await marks(s)).revenueDeferredDate, null)
+    await addShipping(s)
+    await refundShipping(s)
+    await s.allocate()
+    await s.ship()
+    await s.batch()
+    await s.batch()
+    assert.equal(await s.net('1200'), -20, 'Inventory was credited once, by Group A2')
+    assert.equal(await s.net('1210'), 20, 'the debit stands, and is named')
+    const named = await s.activity('daily_batch_full_refund_return_not_costed')
+    assert.ok(named.length > 0, 'the shipment no pass costs is reported')
+  })
+})
+
+test('unshipped, the reversal never queued, the full refund deleted: the stuck Unearned amount is named', { skip }, async () => {
+  await withShopOrder({ stock: 0 }, (s) => withRefundDelete(s, async () => {
+    await s.batch()
+    await fullRefundThenDelete(s)
+    await s.batch()
+    assert.equal(await s.net('2100'), -50, 'the deferral is still there')
+    const stranded = (await findings(s)).find((finding) => finding.code === 'sales_order_deferred_revenue_stranded')
+    assert.equal((stranded?.details as { openAmount?: number } | undefined)?.openAmount, 50)
+  }))
+})
+
+test('invariants: a reopened order whose shipment has no record of ever being deferred is still reported', { skip }, async () => {
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await shippedRefundedReopened(s)
+    assert.deepEqual(await codes(s), [])
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { unearnedRevenueAmount: null } })
+    assert.ok((await codes(s)).includes('sales_order_shipment_posted_without_prior_stage'))
+  }))
+})
+
+test('invariants: shipped, fully refunded and partly refunded again raises nothing; goods back with no journal still does', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await s.batch()
+    await s.ship()
+    await s.batch()
+    await s.refund(5, { noWarehouse: true })
+    await addShipping(s)
+    await refundShipping(s)
+    await s.batch()
+    assert.deepEqual(await codes(s), [])
+  })
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await shippedRefundedReopened(s)
+    await s.refund(2, { inIms: true })
+    await s.db.accountingSyncLog.deleteMany({ where: { type: { in: ['COGS_REVERSAL', 'CREDIT_NOTE'] }, referenceType: 'SalesOrderRefund', referenceId: { in: (await s.db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })).map((r) => r.id) } } })
+    // As after the queueing the app does: the refund no longer carries the list of what it had to queue.
+    await s.db.salesOrderRefund.updateMany({ where: { orderId: s.orderId }, data: { accountingRetrySyncs: Prisma.DbNull } })
+    assert.ok((await codes(s)).includes('refund_missing_reversal_sync'))
+  }))
+})
+
+test('a reopened order is offered by neither the preview nor the batch', { skip }, async () => {
+  await withShopOrder({ stock: 0 }, async (s) => {
+    await s.batch()
+    await s.refund(5)
+    await addShipping(s)
+    await refundShipping(s)
+    const { computeDailyBatchA1A2Preview } = await import('@/lib/domain/accounting/daily-batch-preview')
+    const preview = await computeDailyBatchA1A2Preview()
+    assert.equal(preview.groupA1.orders.some((order) => order.id === s.orderId), false)
+    assert.equal(preview.groupA2.orders.some((order) => order.id === s.orderId), false)
+    const journals = await batchJournals(s)
+    await s.batch()
+    assert.equal(await batchJournals(s), journals)
+  })
+})
+
+test('the batch racing the refund that reopens the order: not deferred a second time', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await s.batch()
+    await s.ship()
+    await s.batch()
+    await s.refund(5, { noWarehouse: true })
+    await addShipping(s)
+    await Promise.all([s.batch(), refundShipping(s)])
+    await s.batch()
+    assert.equal((await marks(s)).revenueDeferredDate, null)
+    assert.deepEqual(await books(s), { unearned: 0, allocated: 0, cogs: 20 })
   })
 })
 
