@@ -500,7 +500,7 @@ test('a parked create whose payload no longer builds: the reason and the unrecor
   const parked = await crashThenPark('mintsoft', wms)
   const store = makeLinkStore({ connectorId: 'mintsoft' })
   store.links.set('so-1', { ...parked })
-  const read = store.port.ambiguousCreateLinks.bind(store.port)
+  const read = store.port.ambiguousCreateLinks!.bind(store.port)
   // Every unit refunded since the crash: the payload now refuses with a reason that ends "Nothing was sent."
   store.port.ambiguousCreateLinks = async (...args) => {
     const found = await read(...args)
