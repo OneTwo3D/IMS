@@ -124,6 +124,7 @@ test('goods sent after a full refund of money only, then partly refunded again: 
     await s.batch()
     await s.batch()
     assert.deepEqual(await books(s), { unearned: 0, allocated: 0, cogs: 20 })
+    assert.deepEqual(await codes(s), [], 'no revenue on a shipment costed after reopening is correct')
   })
 })
 

@@ -242,11 +242,13 @@ type ShipmentAccountingRow = {
   revenueRecognizedAmount: DecimalLike
   cogsBatchAmount: DecimalLike
   releaseOnly?: boolean
+  cogsRelievedFromInventoryAt?: Date | string | null
   order: {
     id: string
     orderNumber: string | null
     status: string
     revenueDeferredDate: Date | string | null
+    unearnedRevenueAmount?: DecimalLike
     inventoryAllocatedDate: Date | string | null
   }
 }
@@ -801,7 +803,12 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       })
     }
 
-    if (decimalToNumber(shipment.revenueRecognizedAmount) <= 0) {
+    // Costed on shipment after a full refund cleared the deferral mark: there is no revenue left to record on it.
+    const costedAfterRefund = shipment.cogsRelievedFromInventoryAt != null && isDeferralMarkCleared({
+      revenueDeferredDate: shipment.order.revenueDeferredDate,
+      unearnedRevenueAmount: shipment.order.unearnedRevenueAmount ?? null,
+    })
+    if (decimalToNumber(shipment.revenueRecognizedAmount) <= 0 && !costedAfterRefund) {
       findings.push({
         severity: 'critical',
         code: 'shipment_posted_missing_revenue_amount',
@@ -2002,12 +2009,14 @@ export async function collectAccountingInvariantRows(
         revenueRecognizedAmount: true,
         cogsBatchAmount: true,
         releaseOnly: true,
+        cogsRelievedFromInventoryAt: true,
         order: {
           select: {
             id: true,
             orderNumber: true,
             status: true,
             revenueDeferredDate: true,
+            unearnedRevenueAmount: true,
             inventoryAllocatedDate: true,
           },
         },
