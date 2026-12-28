@@ -9,6 +9,7 @@ import {
   NO_SHIPMENT_RELEASE_SELECTION_ORDER,
 } from '@/lib/domain/accounting/no-shipment-release'
 import { revenueDeferralAmount } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
 import { db } from '@/lib/db'
@@ -759,9 +760,10 @@ async function previewGroupBPass(
       refusals.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: a shipment has a negative cost basis, so the run will not journal this order's shipments until the basis is corrected.`)
       continue
     }
-    // ACC-H12: an order not deferred yet is sized from the figure A1 will store.
+    // ACC-H12: an order not deferred yet is sized from the figure A1 will store. As the run: one whose full refund cleared the
+    // mark is never deferred again, so its base is nothing. (The preview lists every direct-cost shipment at no revenue anyway.)
     const deferredBase = mode === 'direct'
-      ? revenueDeferralAmount({ id: orderId, ...order })
+      ? (isDeferralMarkCleared(order) ? 0 : revenueDeferralAmount({ id: orderId, ...order }))
       : Number(order.unearnedRevenueAmount ?? order.totalBase)
     const orderLineTotal = order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)
     const requirementsByLine = new Map(
