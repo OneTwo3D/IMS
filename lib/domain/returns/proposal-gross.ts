@@ -9,6 +9,7 @@ import { netRefundAsGross } from '@/lib/domain/accounting/payment-removal-reconc
 import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import type { CaseRefundProposal } from '@/lib/domain/returns/case-refund'
+import { countedStoreCredit, orderRefundTotals } from '@/lib/domain/sales/refund-remaining'
 import { discountSplitEntryTaxType } from '@/lib/domain/sales/discount-tax-split'
 import { postedAwareRateIndex, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { creditNoteLineTaxTypeResolver } from '@/lib/domain/sales/refund-posted-tax-identity'
@@ -69,7 +70,7 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
 }
 
 /**
- * THE REFUNDS OF AN ORDER TOGETHER NEVER PAY BACK MORE THAN THE CUSTOMER PAID, VAT included. The limits of a refund are net figures, and
+ * THE REFUNDS OF AN ORDER TOGETHER NEVER PAY BACK MORE THAN THE CUSTOMER PAID, in money and counted store credit, VAT included. The limits of a refund are net figures, and
  * where an order's lines carry different rates, a net amount that fits can come to more money than was taken. Returns the sentence that
  * says so, or null. Every figure is a lower bound where it is not known, so a refund that is in order is never refused.
  */
@@ -80,7 +81,7 @@ export async function overpaidWithVat(tx: Prisma.TransactionClient, proposal: Ca
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: proposal.orderId },
     select: {
-      totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true,
+      totalForeign: true, storeCreditForeign: true, storeCreditAssessment: true, taxForeign: true, shippingForeign: true, discountAmount: true,
       lines: { select: { totalForeign: true } },
       refunds: {
         where: { deletedAt: null, returnCaseId: null },
@@ -93,8 +94,9 @@ export async function overpaidWithVat(tx: Prisma.TransactionClient, proposal: Ca
   })
   const digits = currencyMinorUnits(proposal.currency)
   const noVat = toDecimal(order.taxForeign).isZero()
+  const withCredit = countedStoreCredit(order).gt(0)
   const elsewhere = order.refunds.reduce((sum, refund) => {
-    const recorded = refund.paidGrossForeign ?? refund.storefrontAmountForeign ?? refund.statedGrossForeign
+    const recorded = (withCredit ? null : refund.paidGrossForeign) ?? refund.storefrontAmountForeign ?? refund.statedGrossForeign
     if (recorded !== null) return sum.plus(toDecimal(recorded))
     // Any other figure is gross already unless it says it is net; and an order without VAT has none to add.
     const net = toDecimal(refund.totalForeign)
@@ -109,8 +111,8 @@ export async function overpaidWithVat(tx: Prisma.TransactionClient, proposal: Ca
     // Rounded down: an estimate must not add a rounding step of its own.
     return sum.plus(estimate.toDecimalPlaces(digits, 1))
   }, toDecimal(0))
-  const cases = (await readCaseRefundsPaidAtLeast(tx, proposal.orderId)).toDecimalPlaces(digits)
-  const over = elsewhere.plus(cases).plus(own).minus(toDecimal(order.totalForeign))
+  const cases = (await readCaseRefundsPaidAtLeast(tx, proposal.orderId, { recordedIsMoneyOnly: withCredit })).toDecimalPlaces(digits)
+  const over = elsewhere.plus(cases).plus(own).minus(orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).gross)
   // The order's total adds up VAT rounded line by line (and for shipping and the discount), the refund's is rounded once: half a minor
   // unit per such part is rounding, not money the customer never paid.
   const parts = [...order.lines.map((line) => line.totalForeign), order.shippingForeign, order.discountAmount].filter((value) => !toDecimal(value).isZero()).length

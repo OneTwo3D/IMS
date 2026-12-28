@@ -26,6 +26,7 @@ import { overpaidWithVat, readProposalGross } from '@/lib/domain/returns/proposa
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { netForPaidGross } from '@/lib/domain/sales/refund-paid-gross'
 import { createSalesOrderRefund, STORE_CREDIT_SHOP_ORDER_REFUSAL, type CreateSalesOrderRefundResult } from '@/lib/domain/sales/refund-service'
 import { readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
@@ -47,6 +48,14 @@ export type CaseRefundStep = (
     currency: string
     /** The whole refund, VAT included, in the order currency. */
     grossForeign: string
+    /** The order's confirmed store credit, order currency; "0" where it has none. */
+    orderStoreCreditForeign: string
+    /**
+     * How this refund divides when money goes back first, up to the money paid for the order, and then store credit. The two add up to
+     * `grossForeign`. To give back as this says, name `storeCreditShareForeign` as `storeCreditGrossForeign`.
+     */
+    moneyShareForeign: string
+    storeCreditShareForeign: string
     lines: ReadonlyArray<{ salesOrderLineId: string | null; qty: number; amountForeign: number }>
   },
 ) => Promise<{ refuse?: string; storeCreditGrossForeign?: string } | void>
@@ -141,7 +150,12 @@ export async function makeCaseRefundInTx(tx: Tx, input: {
   if (input.beforeRefund) {
     gross = await readProposalGross(tx, proposal, reverseCharge)
     if (gross === null) refuse('The amount including VAT cannot be worked out for this refund. Nothing was changed.')
+    const storeCredit = await readOrderStoreCredit(tx, input.orderId)
+    const split = splitRefund(storeCredit, gross)
     const answer = await input.beforeRefund(tx, {
+      orderStoreCreditForeign: (storeCredit?.credit ?? toDecimal(0)).toFixed(digits),
+      moneyShareForeign: split ? split.money.toFixed(digits) : toDecimal(gross).toFixed(digits),
+      storeCreditShareForeign: (split?.storeCredit ?? toDecimal(0)).toFixed(digits),
       caseId: input.caseId, caseNumber: input.caseNumber, orderId: input.orderId, key: input.key, currency: proposal.currency,
       grossForeign: gross,
       lines: proposal.rows.map((row) => ({ salesOrderLineId: row.salesOrderLineId, qty: row.qty || row.paidForQty, amountForeign: row.amountForeign })),

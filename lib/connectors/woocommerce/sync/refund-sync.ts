@@ -2,6 +2,7 @@
  * WooCommerce → IMS refund sync.
  */
 
+import { readRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
 import { cancelledOrderParkMessage, findUnfinishedCancelledRefund, UNFINISHED_REFUND_PARK_MARK, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import type { RefundUnitSplit } from '@/lib/domain/sales/refund-service'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -726,7 +727,7 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
   // The order row lock SERIALIZES every park write for this refund's order, so the findFirst reliably
   // sees an already-committed park and no two deliveries can race the create. (The partial unique index
   // shopping_sync_logs_active_refund_park_uq stays as a DB backstop.)
-  const existing = await tx.shoppingSyncLog.findFirst({ where: parkWhere, orderBy: { createdAt: 'desc' }, select: { id: true, entityId: true, status: true, errorMessage: true } })
+  const existing = await tx.shoppingSyncLog.findFirst({ where: parkWhere, orderBy: { createdAt: 'desc' }, select: { id: true, entityId: true, status: true, errorMessage: true, payload: true } })
   if (existing) {
     if (existing.entityId !== input.soId) {
       // The index is keyed by (connector, externalId), so an actionable park for this refund id on a
@@ -736,7 +737,10 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
     }
     // A question a return case asks stays until it is answered: a refused "separate refund" says why on the case and leaves the row as it was.
     if (existing.status === 'QUARANTINED' && existing.errorMessage?.includes(CASE_PARK_MARK) && !input.errorMessage.includes(CASE_PARK_MARK)) return
-    await tx.shoppingSyncLog.update({ where: { id: existing.id }, data })
+    // A money figure already shown to a person stays on the row when the shop's refund is read again.
+    const shown = readRefundMoneyCheck(existing.payload)
+    const kept = data.payload !== undefined && !readRefundMoneyCheck(data.payload) ? { ...data, payload: withRefundMoneyCheck(data.payload, shown) } : data
+    await tx.shoppingSyncLog.update({ where: { id: existing.id }, data: kept })
   } else {
     await tx.shoppingSyncLog.create({ data })
   }
@@ -1869,7 +1873,7 @@ export async function syncWcRefund(
         refundLines.filter((l) => l.qty > 0 || l.totalBase > 0),
         wcRefund.reason || 'WooCommerce refund',
         returnWarehouseId,
-        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
+        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
       )
     } catch (error) {
       if (!isExternalRefundIdUniqueConflict(error)) throw error
@@ -2061,7 +2065,7 @@ export async function syncWcRefund(
         // Record-manually path reconciles the credit note it raises against the GROSS amount in this
         // payload; a park without it has no figure to check against, so the completion path it advertises
         // cannot run. This is the non-uniform-tax refusal — the commonest quarantine there is.
-        payload: wcRefund,
+        payload: withRefundMoneyCheck(wcRefund, result.moneyBackAboveTotal ? { givenBackForeign: result.moneyBackAboveTotal } : null),
       })
       // A quarantine is a refusal only an operator can clear; a FAILED park is this order's own
       // retryable state and a later delivery may well apply it.

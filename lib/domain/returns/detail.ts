@@ -15,6 +15,7 @@ import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
 import { readCaseShopPayments } from '@/lib/domain/returns/case-shop-payment-view'
 import { factsLineIds, neverShippingLineIds, onlyAStopBlocksRefund, readCasesAwaitingCancel, readStageFacts, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { businessDateYmd } from '@/lib/business-date'
+import { readOrderStoreCredit, splitRefund, type RefundMoneySplit } from '@/lib/domain/sales/refund-money-split'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { RETURN_STATE_LANGUAGES, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
 
@@ -31,7 +32,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     include: {
       order: {
         select: {
-          id: true, status: true, paidAt: true, storeCreditForeign: true, payments: { where: { refundId: null }, take: 1, select: { id: true } }, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
+          id: true, status: true, paidAt: true, storeCreditForeign: true, storeCreditAssessment: true, payments: { where: { refundId: null }, take: 1, select: { id: true } }, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
           totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
           shoppingLinks: { select: { id: true } },
           lines: { select: { id: true, sku: true, description: true, taxForeign: true, totalForeign: true, taxRateId: true, externalFeeItemId: true, wclcFeeKind: true } },
@@ -128,6 +129,12 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   const grossOfRefund = await readRefundGrossFromLines(client, row.refunds.map((refund) => refund.id))
   const payments = row.refunds.map((refund) => ({ refund, payment: readRefundPayment(refund, row.order, grossOfRefund.get(refund.id)) }))
+  const splits = new Map<string, RefundMoneySplit | null>()
+  for (const { refund, payment } of payments) {
+    const owed = grossOfRefund.get(refund.id)
+    if (payment.paid || refund.storeCreditRefund || !owed) continue
+    splits.set(refund.id, splitRefund(await readOrderStoreCredit(client, row.orderId, refund.id), owed))
+  }
   const shown = caseAmountShown(row.stage === 'CLOSED', money.total, payments.map(({ payment }) => payment.paidGrossForeign))
 
   // What is still to be stopped and what a refund could still be asked for, from the same facts as the stage.
@@ -220,7 +227,10 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     shopRefundWithdrawn: shopRefundOf(row.events) === 'withdrawn',
     refunds: payments.map(({ refund, payment }) => {
       const gross = payment.paid ? payment.paidGrossForeign : grossOfRefund.get(refund.id) ?? null
+      const split = splits.get(refund.id)
       return {
+        /** What of an unpaid refund goes back as money and what as store credit; null where all of it is money. */
+        split: split ? { money: split.money.toFixed(digits), storeCredit: split.storeCredit.toFixed(digits) } : null,
         id: refund.id,
         creditNoteNumber: refund.creditNoteNumber,
         paid: payment.paid,

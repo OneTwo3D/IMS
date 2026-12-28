@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
-import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
 
 export type RefundStatusReconciliationSeverity = 'info' | 'warning' | 'critical'
 
@@ -32,6 +32,9 @@ export type RefundStatusOrderRow = {
   refundStatus: string
   totalBase: DecimalInput
   taxBase?: DecimalInput
+  storeCreditForeign: unknown
+  storeCreditAssessment: unknown
+  fxRateToBase: unknown
   refunds: Array<{
     id: string
     creditNoteNumber: string | null
@@ -70,27 +73,19 @@ function buildSummary(findings: RefundStatusReconciliationFinding[]): RefundStat
 }
 
 // Refund disposition implied by the refund records (null = no refunds = NONE).
+/** The writer's own ceiling (`refundLimits`), so the two cannot disagree. */
+const limitsOf = (order: RefundStatusOrderRow) => refundLimits({ ...order, taxBase: order.taxBase }, order.refunds)
+
 function expectedRefundDisposition(order: RefundStatusOrderRow): 'FULL' | 'PARTIAL' | 'UNKNOWN' | null {
   if (order.refunds.length === 0) return null
-  // Refund totals are stored NET (o3d-w00), so compare against the NET order total (totalBase - taxBase)
-  // — the same basis createSalesOrderRefund now classifies on. A gross basis reported a fully-refunded
-  // taxable order as PARTIAL and raised a false mismatch finding. But mirror createSalesOrderRefund's
-  // o3d-n8p fail-safe: the net total is only sound when EVERY refund is NET-basis. If any refund is
-  // legacy/unknown (NULL basis), its stored total may be GROSS and can't be summed with NET totals
-  // safely — return null (unknown disposition) so this order is NOT flagged as a false mismatch, rather
-  // than asserting FULL/PARTIAL against a mixed-unit sum.
-  const allRefundsNet = order.refunds.every((refund) => refund.totalsBasis === 'NET')
-  if (!allRefundsNet) return 'UNKNOWN'
-  const netOrderTotal = toDecimal(order.totalBase).sub(toDecimal(order.taxBase ?? 0))
-  const orderTotal = netOrderTotal.lt(0) ? toDecimal(0) : netOrderTotal
-  const refundedTotal = order.refunds.reduce((sum, refund) => sum.add(toDecimal(refund.totalBase)), toDecimal(0))
-
-  if (orderTotal.lte(0)) {
-    return refundedTotal.gte(0) ? 'FULL' : 'PARTIAL'
-  }
-  return isFullRefundAmount(refundedTotal, orderTotal)
-    ? 'FULL'
-    : 'PARTIAL'
+  // Refund totals are stored NET, so compare against the NET order total, store credit included — the same definition
+  // createSalesOrderRefund classifies on. But mirror its fail-safe: the net total is only sound when EVERY refund is NET-basis.
+  // If any refund is legacy/unknown (NULL basis), its stored total may be GROSS and can't be summed with NET totals safely — return
+  // 'UNKNOWN' so this order is NOT flagged as a false mismatch, rather than asserting FULL/PARTIAL against a mixed-unit sum.
+  const limits = limitsOf(order)
+  if (!limits.allNet) return 'UNKNOWN'
+  if (limits.netOrderTotal <= 0) return limits.refunded >= 0 ? 'FULL' : 'PARTIAL'
+  return limits.wouldBeFull() ? 'FULL' : 'PARTIAL'
 }
 
 export function evaluateRefundStatusReconciliationRows(
@@ -180,7 +175,7 @@ export function evaluateRefundStatusReconciliationRows(
     if (order.refundStatus !== expectedDisposition) {
       // Marked fully refunded with money left: said as the amount still owed. Nothing is changed by itself.
       const stillToRefund = order.refundStatus === 'FULL' && expectedDisposition === 'PARTIAL'
-        ? toDecimal(order.totalBase).sub(toDecimal(order.taxBase ?? 0)).sub(refundTotalBase).toFixed(2)
+        ? toDecimal(limitsOf(order).netOrderTotal).sub(refundTotalBase).toFixed(2)
         : null
       findings.push({
         severity: 'critical',
@@ -229,6 +224,9 @@ export async function collectRefundStatusReconciliationRows(
       refundStatus: true,
       totalBase: true,
       taxBase: true,
+      storeCreditForeign: true,
+      storeCreditAssessment: true,
+      fxRateToBase: true,
       refunds: {
         where: { deletedAt: null },
         orderBy: { refundedAt: 'asc' },

@@ -1,5 +1,6 @@
 'use server'
 
+import { readRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
 import { giftCardAdvice } from '@/lib/domain/sales/gift-card-refund-rules'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import {
@@ -3798,6 +3799,7 @@ export async function recordRefundParkManually(
 
     const restockedUnits = refundLines.reduce((sum, line) => sum + line.qty, 0)
     const { createRefund } = await import('@/app/actions/sales')
+    const moneyShown = readRefundMoneyCheck(park.payload)
     const result = await createRefund(
       order.id,
       // `grossForeign` is carried alongside for the audit record only — the ledger takes net.
@@ -3830,6 +3832,9 @@ export async function recordRefundParkManually(
         enforcePerTargetBalances: true,
         // An operator recording a parked storefront refund has looked at it: a live removal credit note on the order does not block it (the ceilings still apply).
         acknowledgeRemovalCreditNote: true,
+        shopRefundAmountForeign: parkedGross.toNumber(),
+        // Only what the row has already shown the person is acknowledged: the writer refuses a higher figure, and the row then shows it.
+        ...(moneyShown ? { moneyAboveTotalSeenForeign: Number(moneyShown.givenBackForeign) } : {}),
         // Codex r4 #2: and fence the POSTING identity to the one the gross was converted at. The
         // ledger re-resolves and re-prices each target under the same lock and refuses the whole
         // credit note if either has moved, so the two reads can never disagree in a committed refund.
@@ -3837,6 +3842,16 @@ export async function recordRefundParkManually(
       },
     )
     if (!result.success) {
+      if (result.moneyBackAboveTotal) {
+        const parkedFor = moneyShown ? moneyShown.parkedFor : park.errorMessage ?? undefined
+        await db.shoppingSyncLog.updateMany({
+          where: { id: park.id, ...REFUND_PARK_WHERE, status: 'QUARANTINED' },
+          data: {
+            errorMessage: `${result.error}${parkedFor ? ` It was parked because: ${parkedFor}` : ''}`,
+            payload: withRefundMoneyCheck(park.payload, { givenBackForeign: result.moneyBackAboveTotal, ...(parkedFor ? { parkedFor } : {}) }) as never,
+          },
+        })
+      }
       // The park stays QUARANTINED and visible — the operator can fix the allocation and try again.
       return { success: false, error: result.error ?? 'The refund could not be recorded.' }
     }

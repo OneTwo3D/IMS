@@ -20,6 +20,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import type { ReturnCaseAction } from '@/lib/domain/returns/access'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
+import { refundSplitText } from '@/lib/domain/sales/refund-split-text'
 
 type Refund = ReturnCaseDetail['refunds'][number]
 
@@ -101,10 +102,18 @@ function WaitingRefund({ view, actions, pending, run, errorOf, clearProblem, ref
         <h3 className="font-medium">
           {refund.amount === null
             ? `To pay: ${money(refund.net)} without VAT`
-            : `To pay, with VAT: ${money(refund.amount)}`}
+            : refund.split
+              ? `To give back, with VAT: ${refundSplitText(money(refund.split.money), money(refund.split.storeCredit))}`
+              : `To pay, with VAT: ${money(refund.amount)}`}
         </h3>
         {refund.late && <Badge variant="destructive">Late</Badge>}
       </div>
+      {refund.split && refund.amount !== null && (
+        <p className="text-sm font-medium">
+          Part of this order was paid with store credit. Pay no more than {money(refund.split.money)} in money and give the rest as store credit. When both
+          are done, record it as paid and leave the amount empty: the refund is {money(refund.amount)}.
+        </p>
+      )}
       {refund.amount === null && <p className="text-sm">IMS cannot work out the figure with VAT for this refund. Check the order before you pay.</p>}
       <p className="text-sm">
         {view.order.fromShop
@@ -314,7 +323,8 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
           <p className="flex justify-between gap-2 font-medium"><span>Refund, without VAT</span><span>{money(current.proposal.total)}</span></p>
           {current.proposal.totalWithVat === null
             ? <p className="text-muted-foreground">IMS cannot work out the figure with VAT for this refund.</p>
-            : <p className="flex justify-between gap-2 font-medium"><span>To pay, with VAT</span><span>{money(current.proposal.totalWithVat)}</span></p>}
+            : <p className="flex justify-between gap-2 font-medium"><span>{current.proposal.split ? 'To give back, with VAT' : 'To pay, with VAT'}</span><span>{money(current.proposal.totalWithVat)}</span></p>}
+          {current.proposal.split && <p>{refundSplitText(money(current.proposal.split.money), money(current.proposal.split.storeCredit))}.</p>}
           {current.proposal.vatOnTop && <p className="text-muted-foreground">VAT is added to the amounts above.</p>}
         </div>
       )}

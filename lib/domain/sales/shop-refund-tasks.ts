@@ -2,6 +2,8 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { postedAwareRateIndex, type PostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { priceSnapshottedTaxIdentity, type TaxTypeRateIndex } from '@/lib/domain/sales/refund-posted-tax-identity'
+import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
+import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, type WmsOperatorTaskPayload } from '@/lib/domain/wms/operator-tasks'
 
 /**
@@ -104,11 +106,15 @@ export async function readCaseRefundsGrossExact(client: Pick<Prisma.TransactionC
  * from the stored rates, else the net. A refund that cannot be priced is never counted as nothing. For the check that the refunds
  * together stay within what the customer paid.
  */
-export async function readCaseRefundsPaidAtLeast(client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, orderId: string): Promise<Decimal> {
+export async function readCaseRefundsPaidAtLeast(
+  client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, orderId: string,
+  /** With store credit the recorded payment is only the money part of a refund, so the refund is priced from its lines. */
+  options: { recordedIsMoneyOnly?: boolean } = {},
+): Promise<Decimal> {
   const refunds = await client.salesOrderRefund.findMany({
     where: { orderId, returnCaseId: { not: null }, deletedAt: null }, select: { ...CASE_GROSS_SELECT, paidGrossForeign: true, totalForeign: true },
   })
-  return refunds.reduce((sum, refund) => sum.plus(toDecimal(refund.paidGrossForeign ?? caseExact(refund) ?? refund.totalForeign)), toDecimal(0))
+  return refunds.reduce((sum, refund) => sum.plus(toDecimal((options.recordedIsMoneyOnly ? null : refund.paidGrossForeign) ?? caseExact(refund) ?? refund.totalForeign)), toDecimal(0))
 }
 
 /**
@@ -140,13 +146,37 @@ export async function readCaseRefundGross(client: Pick<Prisma.TransactionClient,
   return figures
 }
 
-export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: string | null; currency: string; grossForeign: string | null; netForeign: string; reasonKind: 'GOODS_RETURNED' | 'AMOUNT_ONLY' }): string {
+/** The split of a refund of an order with store credit, as the task keeps it; empty where all of the refund is money. */
+async function splitFields(
+  client: Parameters<typeof readOrderStoreCredit>[0],
+  orderId: string,
+  refundId: string,
+  gross: Decimal | null,
+  currency: string,
+): Promise<{ moneyForeign?: string; storeCreditForeign?: string; moneyAtMostForeign?: string }> {
+  const order = await readOrderStoreCredit(client, orderId, refundId)
+  const digits = currencyMinorUnits(currency)
+  // Without a figure with VAT the split is unknown: the task says so, and what money is left at most.
+  if (gross === null) return order && order.credit.gt(0) ? { moneyAtMostForeign: order.moneyLeft.toFixed(digits) } : {}
+  const split = splitRefund(order, gross)
+  return split ? { moneyForeign: split.money.toFixed(digits), storeCreditForeign: split.storeCredit.toFixed(digits) } : {}
+}
+
+export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: string | null; currency: string; grossForeign: string | null; moneyForeign?: string; storeCreditForeign?: string; moneyAtMostForeign?: string; netForeign: string; reasonKind: 'GOODS_RETURNED' | 'AMOUNT_ONLY' }): string {
   const cn = input.creditNoteNumber ? ` (IMS credit note ${input.creditNoteNumber})` : ''
   const what = input.reasonKind === 'GOODS_RETURNED' ? 'goods being returned' : 'an amount only'
   const amount = input.grossForeign !== null
     ? `${input.grossForeign} ${input.currency} including tax`
     : `${input.netForeign} ${input.currency} before tax (IMS could not work out the tax-inclusive figure, so check it against the credit note)`
-  return `Please refund ${amount} to the customer of IMS order ${input.orderNumber} in WooCommerce${cn}. IMS recorded this refund for ${what} and has written nothing to WooCommerce: no refund, no status change, no note. `
+  // Part of the order was paid with store credit, so not all of the refund is money: each figure is said apart.
+  const ask = input.moneyAtMostForeign !== undefined
+    ? `Please refund ${amount} to the customer of IMS order ${input.orderNumber} in WooCommerce${cn}. Part of this order was paid with store credit and IMS could not work out how much of this refund is money: check it, pay no more than ${input.moneyAtMostForeign} ${input.currency} in money, and give the rest as store credit there.`
+    : input.moneyForeign === undefined || input.storeCreditForeign === undefined
+    ? `Please refund ${amount} to the customer of IMS order ${input.orderNumber} in WooCommerce${cn}.`
+    : Number(input.moneyForeign) > 0
+      ? `Please refund ${input.moneyForeign} ${input.currency} in money to the customer of IMS order ${input.orderNumber} in WooCommerce, and give ${input.storeCreditForeign} ${input.currency} as store credit there${cn}. Do NOT pay more than ${input.moneyForeign} ${input.currency} in money: the rest of the order was paid with store credit. The credit note is for ${amount}.`
+      : `Please give the customer of IMS order ${input.orderNumber} ${input.storeCreditForeign} ${input.currency} as store credit in WooCommerce${cn}. Do NOT refund money: the money paid for this order has already been given back.`
+  return `${ask} IMS recorded this refund for ${what} and has written nothing to WooCommerce: no refund, no status change, no note. `
     + 'The typed reason is on the IMS order. When IMS imports the refund you make in WooCommerce it does not link it on its own, because IMS cannot tell it from a separate refund. It lists it under parked refunds, where you confirm that it settles this credit note (no second credit note is raised and this task is marked done) or record it as a separate refund.'
 }
 
@@ -170,20 +200,28 @@ export async function readRefundGrossForeign(
 
 /** A refund's money was corrected while it waited: its open task must ask for the corrected amount, or the shop refund can never be matched to it. */
 export async function reviseShopRefundTask(
-  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund' | 'taxRate'>,
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund' | 'payment' | 'taxRate' | 'salesOrder'>,
   /** `paidGross`: what was paid, where that is known to differ from what the lines come to by their own rounding. */
   input: { refundId: string; postedCodes: PostedInvoiceTaxCodes | null; paidByHandOn?: string; paidGross?: Decimal | null },
 ): Promise<void> {
   const task = await tx.wmsOperatorTask.findFirst({
     where: { connector: SHOP_REFUND_CONNECTOR, reason: 'SHOP_REFUND_DUE', externalOrderId: input.refundId, status: 'OPEN' },
-    select: { id: true, payload: true },
+    select: { id: true, orderId: true, payload: true },
   })
   const shopRefund = task ? shopRefundOf(task.payload) : null
-  if (!task || !shopRefund) return
+  if (!task || !shopRefund) {
+    const owner = await tx.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { orderId: true } })
+    if (owner) await refreshShopRefundSplits(tx, owner.orderId)
+    return
+  }
   const refund = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: input.refundId }, select: { totalForeign: true } })
   const gross = input.paidGross ?? await readRefundGrossForeign(tx, input.refundId, input.postedCodes)
   const digits = currencyMinorUnits(shopRefund.currency)
-  const revised = { ...shopRefund, grossForeign: gross === null ? null : gross.toFixed(digits), netForeign: toDecimal(refund.totalForeign).toFixed(digits) }
+  const { moneyForeign: _money, storeCreditForeign: _credit, moneyAtMostForeign: _most, ...kept } = shopRefund
+  const revised = {
+    ...kept, grossForeign: gross === null ? null : gross.toFixed(digits), netForeign: toDecimal(refund.totalForeign).toFixed(digits),
+    ...await splitFields(tx, task.orderId, input.refundId, gross, shopRefund.currency),
+  }
   const payload = task.payload as unknown as WmsOperatorTaskPayload
   await tx.wmsOperatorTask.update({
     where: { id: task.id },
@@ -194,6 +232,40 @@ export async function reviseShopRefundTask(
       payload: { ...payload, shopRefund: revised } as unknown as Prisma.InputJsonValue,
     },
   })
+  await refreshShopRefundSplits(tx, task.orderId)
+}
+
+/**
+ * The split of every open task of an order, again: one refund's money changing moves what is money on the refunds made after it, and together they
+ * must never ask for more money than was paid. Does nothing on an order without store credit.
+ */
+export async function refreshShopRefundSplits(
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund' | 'payment' | 'salesOrder'>,
+  orderId: string,
+): Promise<void> {
+  const tasks = await tx.wmsOperatorTask.findMany({
+    where: { orderId, connector: SHOP_REFUND_CONNECTOR, reason: 'SHOP_REFUND_DUE', status: 'OPEN' },
+    select: { id: true, externalOrderId: true, queryText: true, payload: true },
+  })
+  if (!tasks?.length) return
+  const credit = await readOrderStoreCredit(tx, orderId)
+  if (!credit || credit.credit.isZero()) return
+  for (const task of tasks) {
+    const shopRefund = shopRefundOf(task.payload)
+    if (!shopRefund) continue
+    const payload = task.payload as unknown as WmsOperatorTaskPayload
+    const { moneyForeign: _money, storeCreditForeign: _credit, moneyAtMostForeign: _most, ...kept } = shopRefund
+    const gross = shopRefund.grossForeign === null ? null : toDecimal(shopRefund.grossForeign)
+    const revised = { ...kept, ...await splitFields(tx, orderId, task.externalOrderId, gross, shopRefund.currency) }
+    const was = shopRefundQuery({ orderNumber: payload.orderNumber ?? '', ...shopRefund })
+    const now = shopRefundQuery({ orderNumber: payload.orderNumber ?? '', ...revised })
+    if (was === now) continue
+    await tx.wmsOperatorTask.update({
+      where: { id: task.id },
+      // Only the request itself is replaced: what stands before it (a payment already recorded) stays.
+      data: { queryText: task.queryText.replace(was, () => now), payload: { ...payload, shopRefund: revised } as unknown as Prisma.InputJsonValue },
+    })
+  }
 }
 
 /** The task of a refund that no WooCommerce refund will follow (paid from the bank), or whose WooCommerce refund has been linked. */
@@ -213,7 +285,7 @@ export async function closeShopRefundTask(
  * Returns true when a new task was written.
  */
 export async function raiseShopRefundTask(
-  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'taxRate' | 'salesOrderRefund'>,
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'taxRate' | 'salesOrderRefund' | 'payment' | 'salesOrder'>,
   input: {
     /** A return case's refund (already marked as one): priced as the case page shows it, rounded over the order's case refunds. */
     caseRefund?: boolean
@@ -239,6 +311,7 @@ export async function raiseShopRefundTask(
     grossForeign: gross === null ? null : gross.toFixed(currencyMinorUnits(input.currency)),
     netForeign: net.toFixed(currencyMinorUnits(input.currency)),
     reasonKind,
+    ...await splitFields(tx, input.orderId, input.refundId, gross, input.currency),
   }
   return raiseWmsOperatorTask(tx, {
     connector: SHOP_REFUND_CONNECTOR,
@@ -252,7 +325,10 @@ export async function raiseShopRefundTask(
   })
 }
 
-export type OpenShopRefund = { taskId: string; refundId: string; creditNoteNumber: string | null; currency: string | null; grossForeign: string | null }
+export type OpenShopRefund = { taskId: string; refundId: string; creditNoteNumber: string | null; currency: string | null; grossForeign: string | null; moneyForeign?: string }
+
+/** What a WooCommerce refund of an open IMS refund comes to: its money part where store credit pays the rest. */
+export const shopRefundExpected = (open: Pick<OpenShopRefund, 'grossForeign' | 'moneyForeign'>): string | null => open.moneyForeign ?? open.grossForeign
 
 type OpenClient = Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund'>
 
@@ -278,15 +354,19 @@ export async function findOpenShopRefunds(client: OpenClient, orderId: string): 
     .filter((task) => waiting.has(task.externalOrderId))
     .map((task) => {
       const facts = shopRefundOf(task.payload)
-      return { taskId: task.id, refundId: task.externalOrderId, creditNoteNumber: facts?.creditNoteNumber ?? null, currency: facts?.currency ?? null, grossForeign: facts?.grossForeign ?? null }
+      return {
+        taskId: task.id, refundId: task.externalOrderId, creditNoteNumber: facts?.creditNoteNumber ?? null, currency: facts?.currency ?? null, grossForeign: facts?.grossForeign ?? null,
+        ...(facts?.moneyForeign !== undefined ? { moneyForeign: facts.moneyForeign } : {}),
+      }
     })
 }
 
 /** Whether an open IMS refund is for exactly this storefront amount: the same currency and the tax-inclusive amount equal to the minor unit. An unpriced one never is. */
 export function shopRefundAmountEquals(open: OpenShopRefund, orderCurrency: string, amountForeign: Decimal): boolean {
-  if (open.currency !== orderCurrency || open.grossForeign === null) return false
+  const expected = shopRefundExpected(open)
+  if (open.currency !== orderCurrency || expected === null) return false
   const digits = currencyMinorUnits(orderCurrency)
-  return toDecimal(open.grossForeign).toDecimalPlaces(digits).equals(amountForeign.toDecimalPlaces(digits))
+  return toDecimal(expected).toDecimalPlaces(digits).equals(amountForeign.toDecimalPlaces(digits))
 }
 
 /**
@@ -296,7 +376,7 @@ export function shopRefundAmountEquals(open: OpenShopRefund, orderCurrency: stri
 export function shopRefundParkMessage(input: { wcRefundId: number; orderCurrency: string; amountForeign: Decimal; open: OpenShopRefund[] }): string {
   const digits = currencyMinorUnits(input.orderCurrency)
   const amount = `${input.amountForeign.toDecimalPlaces(digits).toFixed(digits)} ${input.orderCurrency}`
-  const owed = input.open.map((o) => `${o.creditNoteNumber ?? o.refundId}: ${o.grossForeign ?? 'tax-inclusive amount unknown'} ${o.currency ?? input.orderCurrency}`).join('; ')
+  const owed = input.open.map((o) => `${o.creditNoteNumber ?? o.refundId}: ${shopRefundExpected(o) ?? 'tax-inclusive amount unknown'} ${o.currency ?? input.orderCurrency}${o.moneyForeign === undefined ? '' : ' in money'}`).join('; ')
   const equal = input.open.filter((o) => shopRefundAmountEquals(o, input.orderCurrency, input.amountForeign))
   const choice = equal.length > 0
     ? 'IMS cannot tell whether this WooCommerce refund is the payment of one of those IMS refunds, because IMS writes no marker to WooCommerce and the amount alone is not proof. '
@@ -318,7 +398,7 @@ export type ConfirmShopRefundResult =
  * the storefront refund id (the unique key; a clash is a refusal) and resolves the task. No credit note is raised.
  */
 export async function confirmShopRefundSettlement(
-  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund'>,
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund' | 'payment' | 'salesOrder'>,
   input: { orderId: string; orderCurrency: string; imsRefundId: string; wcRefundId: number; amountForeign: Decimal; userId: string; now?: Date },
 ): Promise<ConfirmShopRefundResult> {
   const open = (await findOpenShopRefunds(tx, input.orderId)).find((o) => o.refundId === input.imsRefundId)
@@ -333,5 +413,12 @@ export async function confirmShopRefundSettlement(
   if (linked.count === 0) return { ok: false, error: 'That IMS refund changed while it was being linked. Nothing was changed.' }
   const done = await tx.wmsOperatorTask.updateMany({ where: { id: open.taskId, status: 'OPEN' }, data: { status: 'DONE', doneAt: input.now ?? new Date(), doneBy: input.userId } })
   if (done.count === 0) throw new Error('The refund task was resolved by someone else while the WooCommerce refund was being linked; nothing was changed.')
+  // WHERE STORE CREDIT COUNTS, THE CONFIRMED AMOUNT IS THE MONEY PAID, and it is kept: a linked refund with none recorded counts as money in full.
+  // A refund that waits for its payment gets it from the settlement, which the caller records next.
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: input.orderId }, select: { storeCreditForeign: true, storeCreditAssessment: true } })
+  if (countedStoreCredit(order).gt(0)) {
+    await tx.salesOrderRefund.updateMany({ where: { id: input.imsRefundId, paymentState: null, paidGrossForeign: null }, data: { paidGrossForeign: input.amountForeign } })
+  }
+  await refreshShopRefundSplits(tx, input.orderId)
   return { ok: true, taskId: open.taskId, creditNoteNumber: open.creditNoteNumber }
 }

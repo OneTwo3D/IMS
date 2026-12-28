@@ -62,6 +62,7 @@ import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
 import { repackControlsFor } from '@/lib/domain/sales/repack-recovery-affordance'
 import type { ReturnReason } from '@/app/actions/return-reasons'
+import { previewRefundSplit, refundSplitText } from '@/lib/domain/sales/refund-split-text'
 import { buildRefundRequest, creditAmounts, creditNoteAmounts, allUnitsBeingRefunded, amountLeftNotice, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
 import { ProductLink } from '@/components/inventory/product-link'
 import { ProductThumb } from '@/components/inventory/product-thumb'
@@ -239,6 +240,8 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const leftNotice = amountLeft > 0 ? amountLeftNotice({ lines: order.lines, priorRefundLines: moneyOrder.priorRefundLines, amountLeft, shippingLeft }) : ''
   // A refund of the shipping charge alone brings no goods back: nothing about a return is asked or sent.
   const noUnits = refundShipping && !refundLines.some((l) => l.qtyRefund > 0)
+  // Paid partly with store credit: money goes back first, up to what was paid, and the rest as store credit. Never more in money.
+  const moneySplit = order.refundMoney && order.refundMoney.creditForeign > 0 ? previewRefundSplit(totalRefund.gross, order.refundMoney.moneyLeftForeign) : null
   // EXCHANGE: replacement items recorded with the return (only when the order page offered it).
   const exchangeOffered = exchangeOffer?.offered === true
   const [exchangeOn, setExchangeOn] = useState(false)
@@ -400,6 +403,10 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
           )}
           <span className="text-xs text-muted-foreground">Net {formatMoney(totalRefund.net, sym)} + VAT {formatMoney(totalRefund.vat, sym)}</span>
           <span className="font-medium">Credit note total (incl. VAT): {formatMoney(totalRefund.gross, sym)}</span>
+          {moneySplit && (
+            <span className="font-medium" data-testid="refund-money-split">Give back: {refundSplitText(formatMoney(moneySplit.money, sym), formatMoney(moneySplit.storeCredit, sym))}</span>
+          )}
+          {order.refundMoney?.notCounted && <span className="text-xs text-muted-foreground">{order.refundMoney.notCounted}</span>}
         </div>
         {exchangeOffer?.enabled && !exchangeOffered && exchangeOffer.blockedReason && (
           <p className="text-xs text-muted-foreground" data-testid="exchange-blocked-reason">{exchangeOffer.blockedReason}</p>

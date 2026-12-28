@@ -14,6 +14,7 @@ import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
 import { runPostCommit } from '@/lib/domain/post-commit'
+import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { returnCaseActionPermission } from '@/lib/domain/returns/access'
 import { previewCaseRefund, proposalVersion, requestCaseRefund, type CaseRefundProposal } from '@/lib/domain/returns/case-refund'
 import { markCaseRefundPaid } from '@/lib/domain/returns/case-refund-payment'
@@ -388,6 +389,8 @@ export type CaseRefundView = {
   total: string
   /** What would be paid; null when the VAT cannot be worked out. */
   totalWithVat: string | null
+  /** What of `totalWithVat` goes back as money and what as store credit; null where all of it is money. */
+  split: { money: string; storeCredit: string } | null
   /** A row of this request has VAT added to it. */
   vatOnTop: boolean
   warning: string | null
@@ -434,6 +437,7 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
         goodwillReduced: proposal.goodwillReduced === true,
         total: total.toFixed(digits),
         totalWithVat: proposal.grossForeign,
+        split: await readRequestSplit(proposal.orderId, proposal.grossForeign, digits),
         vatOnTop: proposal.grossForeign !== null && total.lt(proposal.grossForeign),
         warning: proposal.warning ?? null,
       },
@@ -444,6 +448,12 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
     console.error('Return case refund proposal failed', error)
     return { success: false, error: 'The refund could not be worked out. Try again.' }
   }
+}
+
+async function readRequestSplit(orderId: string, gross: string | null, digits: number) {
+  if (gross === null) return null
+  const split = splitRefund(await readOrderStoreCredit(db, orderId), gross)
+  return split ? { money: split.money.toFixed(digits), storeCredit: split.storeCredit.toFixed(digits) } : null
 }
 
 const requestSchema = choicesSchema.extend({ requestKey: z.string().min(8).max(100), version: z.string().min(1).max(100), withoutShopSteps: z.boolean().optional() })

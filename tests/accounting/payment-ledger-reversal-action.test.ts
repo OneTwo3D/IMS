@@ -130,6 +130,8 @@ function makeClient() {
   return {
     salesOrderPaidEvent: { create: async () => ({}) },
     returnCase: { findMany: async () => [] },
+    // No "Refund in WooCommerce" task is open: deleting a refund payment has none to revise.
+    wmsOperatorTask: { findMany: async () => [] },
     salesOrder: {
       findUnique: async ({ where, select }: { where: { id: string }; select?: Record<string, boolean> }) =>
         where.id === state.order.id ? project(state.order as unknown as Record<string, unknown>, select) : null,

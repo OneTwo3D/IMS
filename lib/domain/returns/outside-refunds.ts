@@ -71,7 +71,7 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
     select: {
-      shippingForeign: true, fxRateToBase: true, totalBase: true, taxBase: true,
+      shippingForeign: true, fxRateToBase: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true,
       lines: { select: { id: true, qty: true, totalForeign: true } },
       refunds: {
         where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) },
@@ -207,7 +207,7 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
     && (entry.createdAt.getTime() - mine.createdAt.getTime() || entry.id.localeCompare(mine.id)) > 0))
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
-    select: { currency: true, totalBase: true, taxBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
+    select: { currency: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
   })
   const limits = refundLimits(order, order.refunds)
   const fx = number(claims.order.fxRateToBase) || 1

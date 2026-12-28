@@ -31,6 +31,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { giftCardDiscountRefusal } from '@/lib/domain/sales/gift-card-refund-rules'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { countedStoreCredit, orderRefundTotals, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { orderDiscountReversalParts, type RefundRequestLine, type ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
 
@@ -126,7 +127,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const order = await client.salesOrder.findUniqueOrThrow({
     where: { id: found.orderId },
     select: {
-      status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalForeign: true, taxForeign: true, totalBase: true, taxBase: true, shippingForeign: true, shippingBase: true, accountingInvoiceId: true,
+      status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, totalForeign: true, taxForeign: true, totalBase: true, taxBase: true, shippingForeign: true, shippingBase: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
       refunds: { where: { deletedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { returnCaseId: true, totalForeign: true, totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, discountTaxRateId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT, returnCaseLine: { select: { ...PAID_UNITS_SELECT.returnCaseLine.select, agreedNet: true } } } } } },
@@ -325,7 +326,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   // In the order currency: the money left on the order, from the refunds' own figures where the rate makes a conversion inexact.
   const leftForeign = fx === 1 ? limits.stillRefundable
     : limits.allNet
-      ? Math.max(0, round(number(order.totalForeign) - number(order.taxForeign) - sum(order.refunds, (refund) => number(refund.totalForeign)), 4))
+      ? Math.max(0, round(orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net.toNumber() - sum(order.refunds, (refund) => number(refund.totalForeign)), 4))
       : round(limits.stillRefundable * fx, minorUnits)
   // What the ITEMS still have: the money left on the order, less the shipping not yet refunded.
   const itemsBase = Math.max(0, round(limits.stillRefundable - Math.max(0, number(order.shippingBase) - sum(priorShipping, (row) => number(row.totalBase))), 4))
@@ -512,7 +513,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       ...(free.some((row) => (listPrices.get(row.key) ?? 0) > 0) ? { reduced: true as const } : {}), ...(goodwillReduced ? { goodwillReduced: true as const } : {}),
     }
   }
-  if (totalBase > limits.stillRefundable + 0.005) refuse(`Only ${limits.stillRefundable.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.`)
+  if (totalBase > limits.stillRefundable + 0.005) refuse(`Only ${limits.stillRefundable.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.${uncountedStoreCreditReason(order, order.currency) ? ` ${uncountedStoreCreditReason(order, order.currency)}` : ''}`)
 
   if (totalBase > 0) {
     const refusal = await unbookedSaleRefusal(client, found.orderId, order)

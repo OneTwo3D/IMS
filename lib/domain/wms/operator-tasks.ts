@@ -83,6 +83,10 @@ export type WmsOperatorTaskPayload = {
     currency: string
     /** What the customer is to be paid back, tax included, in the order currency, to the currency's minor unit. Null when IMS could not price the refund's tax. */
     grossForeign: string | null
+    /** An order paid partly with store credit, where not all of `grossForeign` is money: what of it goes back as money, and what as store credit. */
+    moneyForeign?: string
+    storeCreditForeign?: string
+    moneyAtMostForeign?: string
     /** The refund's net, in the order currency. */
     netForeign: string
     /** A fixed vocabulary, never the free-text reason typed on the refund. */

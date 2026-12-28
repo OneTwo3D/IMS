@@ -18,6 +18,7 @@ function order(overrides: Partial<RefundStatusOrderRow> = {}): RefundStatusOrder
     status: 'SHIPPED',
     refundStatus: 'NONE',
     totalBase: '100.00',
+    storeCreditForeign: '0', storeCreditAssessment: null, fxRateToBase: '1',
     refunds: [],
     ...overrides,
   }
@@ -177,6 +178,9 @@ test('refund disposition reconciliation reports source row cap and caps collecte
       refundStatus: true,
       totalBase: true,
       taxBase: true,
+      fxRateToBase: true,
+      storeCreditForeign: true,
+      storeCreditAssessment: true,
       refunds: {
         where: { deletedAt: null },
         orderBy: { refundedAt: 'asc' },
