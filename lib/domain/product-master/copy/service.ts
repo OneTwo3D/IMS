@@ -63,7 +63,7 @@ const canonical = optionalLine(2000).transform((value, context) => {
   return z.NEVER
 })
 
-const copyFieldsSchema = z.strictObject({
+export const copyFieldsSchema = z.strictObject({
   name: line(500).pipe(z.string().min(1)),
   slug: z.string().regex(/^[a-z0-9-]{1,200}$/, 'lower case a-z, 0-9 and hyphens, 1 to 200 characters'),
   shortDescription: html,

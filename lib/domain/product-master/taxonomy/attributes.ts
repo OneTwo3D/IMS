@@ -1,0 +1,315 @@
+import { z } from 'zod'
+
+import { Prisma } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
+import { canonicalJson } from '@/lib/first-load/snapshot'
+import { SHOP_LOCALES, type ShopLocale } from '../copy/types'
+import { getProductMasterMap } from '../settings'
+import { done, heldByWoo, id, invalid, labels, lockRows, log, products, refuse, settle, taxonomyHeld, transaction, type TaxonomyResult } from './common'
+
+/**
+ * ATTRIBUTES, their values, and what a product holds of them. An attribute has a type, and a product's assignment holds exactly the thing that fits it (also a database check):
+ * `list` values (one row each), `text` per language, `number` (the unit is the attribute's), `yes_no`, `product` (a link to another product; deleting that product deletes the assignment).
+ * Nothing about a particular attribute is written into the code.
+ */
+export const ATTRIBUTE_TYPES = ['list', 'text', 'number', 'yes_no', 'product'] as const
+export type AttributeType = (typeof ATTRIBUTE_TYPES)[number]
+export const SWATCH_KINDS = ['none', 'colour', 'image'] as const
+export type SwatchKind = (typeof SWATCH_KINDS)[number]
+type Labels = Partial<Record<ShopLocale, string>>
+
+/** A code is the key other systems know it by (the shop's term slug): lower case, no spaces. */
+const code = z.string().regex(/^[a-z0-9_%-]{1,200}$/, 'lower case a-z, 0-9, hyphens and underscores, 1 to 200 characters')
+const position = z.number().int().min(0).max(100_000)
+const attributeSchema = z.strictObject({
+  id: id.optional(),
+  code,
+  label: labels,
+  type: z.enum(ATTRIBUTE_TYPES),
+  unit: z.string().max(40).nullable().default(null).transform((value) => value?.trim() || null),
+  usedForVariations: z.boolean(),
+  filterable: z.boolean(),
+  swatchKind: z.enum(SWATCH_KINDS),
+  position,
+})
+const valueSchema = z.strictObject({
+  id: id.optional(),
+  attributeId: id,
+  code,
+  label: labels,
+  swatchHex: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'a colour is # and six hex digits').transform((value) => value.toLowerCase()).nullable().default(null),
+  position: position.default(0),
+})
+
+export type AttributeInput = z.input<typeof attributeSchema>
+export type AttributeValueInput = z.input<typeof valueSchema>
+
+export async function saveAttribute(input: AttributeInput, userId: string): Promise<TaxonomyResult<{ id: string }>> {
+  const parsed = attributeSchema.safeParse(input)
+  if (!parsed.success) return invalid(parsed.error)
+  const { id: attributeId, ...data } = parsed.data
+  const unit = data.type === 'number' ? data.unit : null
+  const masters = await getProductMasterMap()
+  let written: 'created' | 'updated' | null = null
+  const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<{ id: string }>> => {
+    written = null
+    // FOR UPDATE: an assignment being made waits (it takes the row FOR SHARE), so "used" cannot change under this save.
+    if (attributeId) await lockRows(tx, 'product_attributes', [attributeId], 'UPDATE')
+    let current = attributeId ? await tx.productAttribute.findUnique({ where: { id: attributeId } }) : null
+    if (attributeId && !current) return refuse('not_found', 'There is no such attribute.')
+    const values = { ...data, unit, label: data.label as Prisma.InputJsonValue }
+    const holder = await tx.productAttribute.findUnique({ where: { code: data.code } })
+    const sameAs = (row: NonNullable<typeof holder>) => canonicalJson({ code: row.code, label: row.label, type: row.type, unit: row.unit, usedForVariations: row.usedForVariations, filterable: row.filterable, swatchKind: row.swatchKind, position: row.position }) === canonicalJson({ ...data, unit })
+    if (holder && holder.id !== current?.id) {
+      if (attributeId || !sameAs(holder)) return refuse('name_taken', `There is already an attribute with the code ${data.code}.`)
+      current = holder
+    }
+    if (current && sameAs(current)) return { ok: true, value: { id: current.id } }
+    const onlyOtherLanguages = current && canonicalJson({ ...current, label: null, createdAt: null, updatedAt: null }) === canonicalJson({ ...current, ...values, label: null, createdAt: null, updatedAt: null })
+    const changedLanguages = SHOP_LOCALES.filter((locale) => (current?.label as Labels | undefined)?.[locale] !== data.label[locale])
+    const held = heldByWoo(masters, !onlyOtherLanguages, changedLanguages)
+    if (held) return held
+    if (current && (current.type !== data.type || current.usedForVariations !== data.usedForVariations)) {
+      const used = (await tx.productAttributeAssignment.findMany({ where: { attributeId: current.id }, distinct: ['productId'], select: { productId: true } })).length
+      if (used > 0) return refuse('in_use', `The type and the use for variations cannot change: the attribute is in use by ${products(used)}.`)
+      if (current.type !== data.type && (await tx.productAttributeValue.count({ where: { attributeId: current.id } })) > 0) {
+        return refuse('in_use', 'The type cannot change while the attribute has values.')
+      }
+    }
+    const saved = current ? await tx.productAttribute.update({ where: { id: current.id }, data: values }) : await tx.productAttribute.create({ data: values })
+    written = current ? 'updated' : 'created'
+    return { ok: true, value: { id: saved.id } }
+  }))
+  if (result.ok && written) await log({ entityType: 'SETTING', entityId: result.value.id, action: written, description: `Saved product attribute: ${data.code}`, userId })
+  return result
+}
+
+async function usedBy(tx: Prisma.TransactionClient, where: Prisma.ProductAttributeAssignmentWhereInput): Promise<number> {
+  return (await tx.productAttributeAssignment.findMany({ where, distinct: ['productId'], select: { productId: true } })).length
+}
+
+export async function deleteAttribute(attributeId: string, userId: string): Promise<TaxonomyResult<void>> {
+  const held = await taxonomyHeld()
+  if (held) return held
+  let deleted: string | null = null
+  const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    if ((await lockRows(tx, 'product_attributes', [String(attributeId)], 'UPDATE')).length === 0) return done
+    const used = await usedBy(tx, { attributeId })
+    if (used > 0) return refuse('in_use', `Not deleted: the attribute is in use by ${products(used)}.`)
+    deleted = (await tx.productAttribute.delete({ where: { id: attributeId } })).code
+    return done
+  })
+  if (deleted !== null) await log({ entityType: 'SETTING', entityId: attributeId, action: 'deleted', description: `Deleted product attribute: ${deleted}`, userId })
+  return result
+}
+
+export async function saveAttributeValue(input: AttributeValueInput, userId: string): Promise<TaxonomyResult<{ id: string }>> {
+  const parsed = valueSchema.safeParse(input)
+  if (!parsed.success) return invalid(parsed.error)
+  const { id: valueId, attributeId, ...data } = parsed.data
+  const masters = await getProductMasterMap()
+  let written: 'created' | 'updated' | null = null
+  const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<{ id: string }>> => {
+    written = null
+    await lockRows(tx, 'product_attributes', [attributeId], 'SHARE')
+    const attribute = await tx.productAttribute.findUnique({ where: { id: attributeId } })
+    if (!attribute) return refuse('not_found', 'There is no such attribute.')
+    if (attribute.type !== 'list') return refuse('invalid', 'Only an attribute of the type list has values.')
+    let current = valueId ? await tx.productAttributeValue.findUnique({ where: { id: valueId } }) : null
+    if (valueId && current?.attributeId !== attributeId) return refuse('not_found', 'There is no such value.')
+    const holder = await tx.productAttributeValue.findUnique({ where: { attributeId_code: { attributeId, code: data.code } } })
+    const sameAs = (row: NonNullable<typeof holder>) => canonicalJson({ code: row.code, label: row.label, swatchHex: row.swatchHex, position: row.position }) === canonicalJson(data)
+    if (holder && holder.id !== current?.id) {
+      if (valueId || !sameAs(holder)) return refuse('name_taken', `The attribute already has a value with the code ${data.code}.`)
+      current = holder
+    }
+    if (current && sameAs(current)) return { ok: true, value: { id: current.id } }
+    const shared = !current || current.code !== data.code || current.swatchHex !== data.swatchHex || current.position !== data.position
+    const held = heldByWoo(masters, shared, SHOP_LOCALES.filter((locale) => (current?.label as Labels | undefined)?.[locale] !== data.label[locale]))
+    if (held) return held
+    const values = { ...data, label: data.label as Prisma.InputJsonValue }
+    const saved = current
+      ? await tx.productAttributeValue.update({ where: { id: current.id }, data: values })
+      : await tx.productAttributeValue.create({ data: { ...values, attributeId } })
+    written = current ? 'updated' : 'created'
+    return { ok: true, value: { id: saved.id } }
+  }))
+  if (result.ok && written) await log({ entityType: 'SETTING', entityId: result.value.id, action: written, description: `Saved product attribute value: ${data.code}`, userId })
+  return result
+}
+
+export async function deleteAttributeValue(valueId: string, userId: string): Promise<TaxonomyResult<void>> {
+  const held = await taxonomyHeld()
+  if (held) return held
+  let deleted: string | null = null
+  const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    if ((await lockRows(tx, 'product_attribute_values', [String(valueId)], 'UPDATE')).length === 0) return done
+    const used = await usedBy(tx, { valueId })
+    if (used > 0) return refuse('in_use', `Not deleted: the value is in use by ${products(used)}.`)
+    deleted = (await tx.productAttributeValue.delete({ where: { id: valueId } })).code
+    return done
+  })
+  if (deleted !== null) await log({ entityType: 'SETTING', entityId: valueId, action: 'deleted', description: `Deleted product attribute value: ${deleted}`, userId })
+  return result
+}
+
+/** What a product and its variants hold, as the guard compares it: attribute ids. */
+export type VariantAttributes = {
+  /** The product is a variant of another. */
+  variant: boolean
+  /** The attributes the product holds something for. */
+  held: readonly string[]
+  /** Those of them that are used for variations. */
+  forVariations: readonly string[]
+  /** The attributes a variant of this product holds something for. */
+  carriedByVariants: readonly string[]
+}
+
+/**
+ * WooCommerce deletes what a variation save does not send (the shop's variation-attribute-guard module). Here a save leaves what it does not name, and what it EMPTIES on purpose is refused
+ * where the attribute is used for variations: on a variant that holds it, and on a parent while a variant carries a value of it. `why` is the attribute's id.
+ */
+export function variationAttributeGuard(before: VariantAttributes, after: VariantAttributes): { ok: true } | { ok: false; why: string } {
+  const emptied = before.held.find(
+    (attributeId) => !after.held.includes(attributeId) && before.forVariations.includes(attributeId) && (before.variant || before.carriedByVariants.includes(attributeId)),
+  )
+  return emptied === undefined ? { ok: true } : { ok: false, why: emptied }
+}
+
+const assignmentSchema = z.array(z.strictObject({
+  attributeId: id,
+  valueId: id.optional(),
+  text: z.partialRecord(z.enum(SHOP_LOCALES), z.string()).optional(),
+  number: z.union([z.number(), z.string()]).optional(),
+  yesNo: z.boolean().optional(),
+  linkedProductId: id.optional(),
+})).max(2000)
+
+export type AttributeAssignmentInput = z.input<typeof assignmentSchema>[number]
+type Row = { attributeId: string; attributeType: AttributeType; valueId: string | null; text: Labels | null; number: string | null; yesNo: boolean | null; linkedProductId: string | null }
+
+const HOLDS: Record<AttributeType, keyof AttributeAssignmentInput> = { list: 'valueId', text: 'text', number: 'number', yes_no: 'yesNo', product: 'linkedProductId' }
+/** NUMERIC(18, 6). */
+const DECIMAL = /^-?\d{1,12}(\.\d{1,6})?$/
+const rowKey = (row: Row) => `${row.attributeId}\n${row.valueId ?? ''}`
+const canonicalRows = (rows: readonly Row[]) => canonicalJson([...rows].sort((a, b) => (rowKey(a) < rowKey(b) ? -1 : 1)))
+
+/** One entry of a save as the row it becomes, `'empty'` for an entry that only names the attribute, or why it is refused. */
+function toRow(entry: AttributeAssignmentInput, attribute: { code: string; type: string }, productId: string): Row | 'empty' | string {
+  const type = attribute.type as AttributeType
+  const given = Object.entries(entry).filter(([key, value]) => key !== 'attributeId' && value !== undefined && value !== '')
+  if (given.length === 0) return 'empty'
+  if (given.length > 1 || given[0]![0] !== HOLDS[type]) return `${attribute.code}: an attribute of the type ${type} holds ${HOLDS[type]} and nothing else`
+  const row: Row = { attributeId: entry.attributeId, attributeType: type, valueId: null, text: null, number: null, yesNo: null, linkedProductId: null }
+  if (type === 'list') return { ...row, valueId: entry.valueId! }
+  if (type === 'yes_no') return { ...row, yesNo: entry.yesNo! }
+  if (type === 'number') {
+    const number = String(entry.number).trim()
+    return DECIMAL.test(number) ? { ...row, number: new Prisma.Decimal(number).toFixed() } : `${attribute.code}: ${number} is not a number with at most 6 decimals`
+  }
+  if (type === 'product') return entry.linkedProductId === productId ? `${attribute.code}: a product cannot be linked to itself` : { ...row, linkedProductId: entry.linkedProductId! }
+  if (Object.values(entry.text!).every((value) => !value.trim())) return 'empty'
+  const text = labels.safeParse(entry.text)
+  return text.success ? { ...row, text: text.data } : `${attribute.code}: ${text.error.issues.map((issue) => issue.message).join(', ')}`
+}
+
+/**
+ * The attributes NAMED here get exactly what is given for them; an entry with nothing but the attribute empties it; an attribute that is not named stays as it is.
+ * Several entries of one list attribute are its values.
+ */
+export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[], userId: string): Promise<TaxonomyResult<void>> {
+  const parsed = assignmentSchema.safeParse(assignments)
+  if (!parsed.success) return invalid(parsed.error)
+  const named = [...new Set(parsed.data.map((entry) => entry.attributeId))].sort()
+  const held = await taxonomyHeld()
+  if (held) return held
+  let changed = false
+  const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    changed = false
+    await lockRows(tx, 'product_attributes', named, 'SHARE')
+    await lockRows(tx, 'product_attribute_values', parsed.data.flatMap((entry) => entry.valueId ?? []), 'KEY SHARE')
+    await lockRows(tx, 'products', parsed.data.flatMap((entry) => (entry.linkedProductId && entry.linkedProductId !== productId ? [entry.linkedProductId] : [])), 'KEY SHARE')
+    // A variant and its parent are judged together: the parent's row first, then the product's own.
+    const family = await tx.product.findUnique({ where: { id: String(productId) }, select: { parentId: true } })
+    if (!family) return refuse('not_found', 'There is no such product.')
+    if (family.parentId) await lockRows(tx, 'products', [family.parentId], 'NO KEY UPDATE')
+    if ((await lockRows(tx, 'products', [productId], 'NO KEY UPDATE')).length === 0) return refuse('not_found', 'There is no such product.')
+
+    const attributes = new Map((await tx.productAttribute.findMany({ where: { id: { in: named } } })).map((row) => [row.id, row]))
+    const valueIds = parsed.data.flatMap((entry) => entry.valueId ?? [])
+    const values = new Map((await tx.productAttributeValue.findMany({ where: { id: { in: valueIds } } })).map((row) => [row.id, row.attributeId]))
+    const linkedIds = parsed.data.flatMap((entry) => entry.linkedProductId ?? [])
+    const linked = new Set((await tx.product.findMany({ where: { id: { in: linkedIds } }, select: { id: true } })).map((row) => row.id))
+
+    const wanted = new Map<string, Row>()
+    for (const entry of parsed.data) {
+      const attribute = attributes.get(entry.attributeId)
+      if (!attribute) return refuse('invalid', 'One of the attributes does not exist.')
+      const row = toRow(entry, attribute, productId)
+      if (row === 'empty') continue
+      if (typeof row === 'string') return refuse('invalid', row)
+      if (row.valueId !== null && values.get(row.valueId) !== row.attributeId) return refuse('invalid', `${attribute.code}: there is no such value.`)
+      if (row.linkedProductId !== null && !linked.has(row.linkedProductId)) return refuse('invalid', `${attribute.code}: there is no such product to link.`)
+      const before = wanted.get(rowKey(row))
+      if (before && canonicalJson(before) !== canonicalJson(row)) return refuse('invalid', `${attribute.code}: given more than once.`)
+      wanted.set(rowKey(row), row)
+    }
+
+    const stored = await tx.productAttributeAssignment.findMany({ where: { productId }, include: { attribute: { select: { code: true, usedForVariations: true } } } })
+    const carried = await tx.productAttributeAssignment.findMany({ where: { product: { parentId: productId } }, distinct: ['attributeId'], select: { attributeId: true } })
+    const kept = stored.filter((row) => !named.includes(row.attributeId))
+    const state: VariantAttributes = {
+      variant: family.parentId !== null,
+      held: [...new Set(stored.map((row) => row.attributeId))],
+      forVariations: stored.filter((row) => row.attribute.usedForVariations).map((row) => row.attributeId),
+      carriedByVariants: carried.map((row) => row.attributeId),
+    }
+    const verdict = variationAttributeGuard(state, { ...state, held: [...new Set([...kept, ...wanted.values()].map((row) => row.attributeId))] })
+    if (!verdict.ok) {
+      const code = stored.find((row) => row.attributeId === verdict.why)!.attribute.code
+      return refuse('variation_guard', `Not saved: ${code} is used for variations and ${state.variant ? 'this variant holds a value of it' : 'a variant carries a value of it'}.`)
+    }
+
+    const current: Row[] = stored.filter((row) => named.includes(row.attributeId)).map((row) => ({
+      attributeId: row.attributeId, attributeType: row.attributeType as AttributeType, valueId: row.valueId, text: row.text as Labels | null,
+      number: row.number?.toFixed() ?? null, yesNo: row.yesNo, linkedProductId: row.linkedProductId,
+    }))
+    if (canonicalRows(current) === canonicalRows([...wanted.values()])) return done
+    await tx.productAttributeAssignment.deleteMany({ where: { productId, attributeId: { in: named } } })
+    await tx.productAttributeAssignment.createMany({
+      data: [...wanted.values()].map((row) => ({ ...row, productId, text: (row.text as Prisma.InputJsonValue | null) ?? Prisma.DbNull })),
+    })
+    changed = true
+    return done
+  })
+  if (changed) await log({ entityType: 'PRODUCT', entityId: productId, action: 'updated', description: 'Set attributes of the product', userId })
+  return result
+}
+
+export type AttributeValueView = { id: string; code: string; label: Labels; swatchHex: string | null; swatchMissing: boolean; position: number; productCount: number }
+export type AttributeView = {
+  id: string; code: string; label: Labels; type: AttributeType; unit: string | null; usedForVariations: boolean; filterable: boolean; swatchKind: SwatchKind; position: number
+  productCount: number; values: AttributeValueView[]
+}
+
+export async function listAttributes(): Promise<AttributeView[]> {
+  const [rows, counts] = await Promise.all([
+    db.productAttribute.findMany({ orderBy: [{ position: 'asc' }, { id: 'asc' }], include: { values: { orderBy: [{ position: 'asc' }, { id: 'asc' }] } } }),
+    db.$queryRaw<{ attributeId: string; valueId: string | null; products: number }[]>`
+      SELECT "attributeId", "valueId", COUNT(DISTINCT "productId")::int AS "products" FROM "product_attribute_assignments" GROUP BY GROUPING SETS (("attributeId"), ("attributeId", "valueId"))`,
+  ])
+  const used = new Map(counts.map((row) => [`${row.attributeId}\n${row.valueId ?? ''}`, row.products]))
+  // The grouping of a whole attribute and its rows without a value share a key: the larger is the whole.
+  const whole = new Map<string, number>()
+  for (const row of counts) if (row.valueId === null) whole.set(row.attributeId, Math.max(whole.get(row.attributeId) ?? 0, row.products))
+  return rows.map((row) => ({
+    id: row.id, code: row.code, label: row.label as Labels, type: row.type as AttributeType, unit: row.unit, usedForVariations: row.usedForVariations,
+    filterable: row.filterable, swatchKind: row.swatchKind as SwatchKind, position: row.position, productCount: whole.get(row.id) ?? 0,
+    values: row.values.map((value) => ({
+      id: value.id, code: value.code, label: value.label as Labels, swatchHex: value.swatchHex, position: value.position,
+      // A picture swatch cannot be uploaded yet, so it always shows as missing until one is there.
+      swatchMissing: (row.swatchKind === 'colour' && !value.swatchHex) || (row.swatchKind === 'image' && !value.swatchMediaKey),
+      productCount: used.get(`${row.id}\n${value.id}`) ?? 0,
+    })),
+  }))
+}

@@ -1,0 +1,83 @@
+'use server'
+
+import { revalidatePath } from 'next/cache'
+
+import { requirePermission } from '@/lib/auth/server'
+import { deleteAttribute as deleteAttributeService, deleteAttributeValue as deleteAttributeValueService, listAttributes as listAttributesService, saveAttribute as saveAttributeService, saveAttributeValue as saveAttributeValueService, setProductAttributes as setProductAttributesService, type AttributeAssignmentInput, type AttributeInput, type AttributeValueInput } from '@/lib/domain/product-master/taxonomy/attributes'
+import { deleteBrand as deleteBrandService, listBrands as listBrandsService, saveBrand as saveBrandService, setProductBrand as setProductBrandService } from '@/lib/domain/product-master/taxonomy/brands'
+import { getCategoryCopies as getCategoryCopiesService, saveCategoryCopy as saveCategoryCopyService, setProductCategories as setProductCategoriesService } from '@/lib/domain/product-master/taxonomy/categories'
+import { deleteTag as deleteTagService, listTags as listTagsService, saveTag as saveTagService, setProductTags as setProductTagsService } from '@/lib/domain/product-master/taxonomy/tags'
+import type { TaxonomyResult } from '@/lib/domain/product-master/taxonomy/common'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+
+/**
+ * The taxonomy's screens and editor. Each action needs inventory.edit and is not found while the product editor is switched off; the services judge who masters the data.
+ */
+async function guarded<T>(run: (userId: string) => Promise<TaxonomyResult<T>>): Promise<TaxonomyResult<T>> {
+  const session = await requirePermission('inventory.edit')
+  if (!(await isProductEditorEnabled())) return { ok: false, code: 'not_found', message: 'Not found.' }
+  return run(session.user.id)
+}
+
+async function change<T>(run: (userId: string) => Promise<TaxonomyResult<T>>): Promise<TaxonomyResult<T>> {
+  const result = await guarded(run)
+  if (result.ok) revalidatePath('/inventory', 'layout')
+  return result
+}
+
+const read = <T>(run: () => Promise<T>) => guarded<T>(async () => ({ ok: true, value: await run() }))
+
+export async function listBrands() {
+  return read(() => listBrandsService())
+}
+export async function saveBrand(input: Parameters<typeof saveBrandService>[0]) {
+  return change((userId) => saveBrandService(input, userId))
+}
+export async function deleteBrand(brandId: string) {
+  return change((userId) => deleteBrandService(String(brandId), userId))
+}
+export async function setProductBrand(productId: string, brandId: string | null) {
+  return change((userId) => setProductBrandService(String(productId), brandId === null ? null : String(brandId), userId))
+}
+
+export async function listTags() {
+  return read(() => listTagsService())
+}
+export async function saveTag(input: Parameters<typeof saveTagService>[0]) {
+  return change((userId) => saveTagService(input, userId))
+}
+export async function deleteTag(tagId: string) {
+  return change((userId) => deleteTagService(String(tagId), userId))
+}
+export async function setProductTags(productId: string, tagIds: string[]) {
+  return change((userId) => setProductTagsService({ productId, tagIds, userId }))
+}
+
+export async function setProductCategories(productId: string, categoryIds: string[], primaryCategoryId: string | null) {
+  return change((userId) => setProductCategoriesService({ productId, categoryIds, primaryCategoryId, userId }))
+}
+export async function getCategoryCopies(categoryId: string) {
+  return read(() => getCategoryCopiesService(String(categoryId)))
+}
+export async function saveCategoryCopy(input: Parameters<typeof saveCategoryCopyService>[0]) {
+  return change((userId) => saveCategoryCopyService(input, userId))
+}
+
+export async function listAttributes() {
+  return read(() => listAttributesService())
+}
+export async function saveAttribute(input: AttributeInput) {
+  return change((userId) => saveAttributeService(input, userId))
+}
+export async function deleteAttribute(attributeId: string) {
+  return change((userId) => deleteAttributeService(String(attributeId), userId))
+}
+export async function saveAttributeValue(input: AttributeValueInput) {
+  return change((userId) => saveAttributeValueService(input, userId))
+}
+export async function deleteAttributeValue(valueId: string) {
+  return change((userId) => deleteAttributeValueService(String(valueId), userId))
+}
+export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[]) {
+  return change((userId) => setProductAttributesService(String(productId), assignments, userId))
+}

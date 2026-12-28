@@ -8,6 +8,8 @@ import { ProductTable } from '@/components/inventory/product-table'
 import { InventoryHeader } from './inventory-header'
 import { getSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
+import Link from 'next/link'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import { readSavedColumns } from '@/lib/ui/saved-columns-server'
 import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
@@ -36,6 +38,8 @@ export default async function InventoryPage({
   const canEditPrices = !!session && hasPermission(session.user.role, 'inventory.prices')
   const page = parseInt(sp.page ?? '1')
   const savedColumns = await readSavedColumns(SAVED_COLUMNS_KEYS.products)
+  // The product editor's pages are linked only while it is switched on; a switch that cannot be read is off.
+  const editorOn = canEdit && (await isProductEditorEnabled().catch(() => false))
 
   const [result, variableProducts, stockUnitOptions, categories, supplierOptions, hsReviewCount] = await Promise.all([
     listProducts({
@@ -64,6 +68,13 @@ export default async function InventoryPage({
   return (
     <div className="space-y-4">
       <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} canEditPrices={canEditPrices} />
+
+      {editorOn ? (
+        <nav aria-label="Product editor" className="flex gap-4 text-sm">
+          <Link href="/inventory/brands" className="underline">Brands</Link>
+          <Link href="/inventory/attributes" className="underline">Attributes</Link>
+        </nav>
+      ) : null}
 
       <ProductFilters
         search={sp.search}

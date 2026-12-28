@@ -3,6 +3,7 @@
 import { useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { ChevronRight, ChevronDown, Pencil, Trash2, Plus, Check, X, MoveRight } from 'lucide-react'
+import { CategoryCopyButton } from '@/components/taxonomy/category-copy-button'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -29,7 +30,8 @@ function buildTree(nodes: ProductCategoryNode[]): TreeNode[] {
   return roots
 }
 
-export function CategoriesTree({ categories }: { categories: ProductCategoryNode[] }) {
+/** `webshopTexts`: each category also has its webshop page per language (only while the product editor is switched on). */
+export function CategoriesTree({ categories, webshopTexts = false }: { categories: ProductCategoryNode[]; webshopTexts?: boolean }) {
   const router = useRouter()
   const [error, setError] = useState<string | null>(null)
   const [newTopName, setNewTopName] = useState('')
@@ -84,6 +86,7 @@ export function CategoriesTree({ categories }: { categories: ProductCategoryNode
               allCategories={categories}
               isPending={isPending}
               withResult={withResult}
+              webshopTexts={webshopTexts}
             />
           ))}
         </div>
@@ -98,9 +101,10 @@ type TreeRowProps = {
   allCategories: ProductCategoryNode[]
   isPending: boolean
   withResult: (fn: () => Promise<{ ok: boolean; error?: string }>) => void
+  webshopTexts: boolean
 }
 
-function TreeRow({ node, depth, allCategories, isPending, withResult }: TreeRowProps) {
+function TreeRow({ node, depth, allCategories, isPending, withResult, webshopTexts }: TreeRowProps) {
   const [open, setOpen] = useState(depth < 1)
   const [editing, setEditing] = useState(false)
   const [renameValue, setRenameValue] = useState(node.name)
@@ -166,6 +170,7 @@ function TreeRow({ node, depth, allCategories, isPending, withResult }: TreeRowP
 
         {!editing && (
           <div className="flex items-center gap-0.5 opacity-70 hover:opacity-100">
+            {webshopTexts ? <CategoryCopyButton categoryId={node.id} categoryName={node.name} /> : null}
             <Button size="icon" variant="ghost" className="h-7 w-7" title="Add sub-category" disabled={isPending} onClick={() => setAddingChild(true)}>
               <Plus className="h-3.5 w-3.5" />
             </Button>
@@ -225,6 +230,7 @@ function TreeRow({ node, depth, allCategories, isPending, withResult }: TreeRowP
           allCategories={allCategories}
           isPending={isPending}
           withResult={withResult}
+          webshopTexts={webshopTexts}
         />
       ))}
 

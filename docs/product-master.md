@@ -1,10 +1,10 @@
 # Product master (built, switched off)
 
-The IMS is being made the place where product data is edited. It takes over from WooCommerce one group of fields at a time. What exists so far is the switch, the map of fields to groups, the working copy and publication of a product's text, and the store for its pictures and downloads: no screen, job or push uses them yet, and every group is mastered by WooCommerce.
+The IMS is being made the place where product data is edited. It takes over from WooCommerce one group of fields at a time. What exists so far is the switch, the map of fields to groups, the working copy and publication of a product's text, the store for its pictures and downloads, and brands, tags, category links and attributes. Only the brand and attribute screens and the webshop text of a category use any of it, and only while the switch is on; no job or push does, and every group is mastered by WooCommerce.
 
 ## The switch
 
-`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens are to answer not found, and its jobs to do nothing, while it is off; none of them exists yet.
+`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens answer not found, and its jobs are to do nothing, while it is off. The screens built so far are **Inventory > Brands** and **Inventory > Attributes**; no job exists yet.
 
 ## Master groups
 
@@ -64,9 +64,23 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 - Scripts, styles, frames, videos and drawings go with their content; any other tag goes and its text stays.
 - A shortcode is recognised by its name: those WordPress and WooCommerce register, `gswpts_table` (kept), and any further names the caller gives, exactly as written (`[Video]` is not `[video]`). Brackets in two different blocks or across an empty line are not a pair, and their text stays. The tags of a known one that is not kept are removed and the enclosed text stays; a link or picture whose address holds one is refused. All other square brackets stay as written, so printer configuration such as `[stepper_z]` is untouched. `findShortcodes` lists the removed names and, separately, unknown brackets that look like a shortcode.
 
-**Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. A publication names the product's pictures and then its downloads by id, in their order; brand, categories, tags and attributes are published empty until their stores exist. Alt texts and titles are not copied into the publication.
+**Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. A publication names the product's pictures and then its downloads by id, in their order. It also names the brand, the categories and the primary one, the tags and the attributes (by id, a list value by its id; a text attribute carries its text per language, a number, a yes or no and a linked product their value). A change to any of these alone makes a new publication. Alt texts and titles are not copied into the publication.
 
 **The share picture** (`seo.shareImageMediaId`) is a picture of the same product; any other id is refused with `invalid`.
+
+## Brands, tags, categories and attributes
+
+Code: `lib/domain/product-master/taxonomy/`, actions in `app/actions/product-taxonomy.ts`. Every action needs `inventory.edit` and answers `not_found` while the switch is off. Refusals carry a code: those of the working copy, and `name_taken`, `in_use` and `variation_guard`.
+
+- **Brands** (`brands`; a product has at most one, `products.brandId`) and **tags** (`product_tags`, `product_tag_links`): one English name each, unique without regard to case and accents, and per language a slug, a description and search fields. A slug is unique per language within its kind.
+- **Categories.** The tree stays `ProductCategory`. `product_category_links` holds the categories a product is shown in, and `product_category_copies` each category's webshop name, slug, description and search fields per language, edited on the category screen. `products.categoryId` stays the reporting category and is the primary one of the links.
+- **The primary stays among the links.** The product form, the product CSV import, Edit by CSV, the WooCommerce import, the deletion of a category and the primary category backfill script add the link for a new primary to a product that already has links; the earlier link stays. A product without links is untouched by all of this. Clearing the primary leaves the links.
+- **Attributes** have a type: `list` (values, with a colour swatch where the attribute asks for one), `text` (per language), `number` (the unit belongs to the attribute), `yes_no` or `product` (a link to another product; deleting that product removes the assignment). The type and the use for variations cannot change once a product uses the attribute.
+- **Setting a product's attributes** changes only the attributes named: what is given replaces what the attribute held, an entry with nothing empties it, and an attribute that is not named stays.
+- **Variation guard.** An attribute used for variations cannot be emptied on a variant that holds it, nor on a parent while one of its variants carries it.
+- **Delete.** A brand, tag, attribute or value in use is not deleted; the refusal names the number of products.
+- **Who may write.** What a product holds, and everything English, is in the `taxonomy` group; names and descriptions in the other languages are in `translations`. While WooCommerce masters the group, saves are refused with `not_master`. There is no import way in yet, so these tables are filled by nothing.
+- **Not built.** Picture logos and picture swatches cannot be uploaded (the media store holds product pictures only), so a picture swatch shows as missing. Tags have no screen. The earlier product options and the values of variants are not moved into attributes. No record links these rows to WooCommerce terms.
 
 ## Pictures and downloads
 
