@@ -30,7 +30,7 @@ export function ShopPaymentQuestions(props: Props) {
   return (
     <>
       {props.view.shopPayments.map((payment) => <Question key={payment.parkId} {...props} payment={payment} />)}
-      {props.view.restsOwed.map((rest) => <OwedRest key={rest.wcRefundId} {...props} rest={rest} />)}
+      {props.view.restsOwed.map((rest) => <OwedRest key={rest.wcRefundId ?? rest.ref} {...props} rest={rest} />)}
     </>
   )
 }
@@ -38,7 +38,7 @@ export function ShopPaymentQuestions(props: Props) {
 function OwedRest({ view, mayDropRest, pending, run, errorOf, clearProblem, rest }: Props & { rest: ReturnCaseDetail['restsOwed'][number] }) {
   const money = caseMoneyText(rest.amount, view.order.currency)
   const [asking, setAsking] = useState(false)
-  const where = `rest:${rest.wcRefundId}`
+  const where = `rest:${rest.wcRefundId ?? rest.ref}`
   return (
     <div className="space-y-2 text-sm">
       <p>A second request for {money}, the rest of a payment, is still to be made. IMS tries again by itself. If it cannot be made, you can drop it.</p>
@@ -53,7 +53,7 @@ function OwedRest({ view, mayDropRest, pending, run, errorOf, clearProblem, rest
         confirmLabel="Do not pay the rest"
         pending={pending}
         error={errorOf(where)}
-        onConfirm={() => run(where, () => dropCaseRestAction(view.id, { wcRefundId: rest.wcRefundId }), 'The rest is not requested.', () => setAsking(false))}
+        onConfirm={() => run(where, () => dropCaseRestAction(view.id, { wcRefundId: rest.wcRefundId, ref: rest.ref }), 'The rest is not requested.', () => setAsking(false))}
       />
     </div>
   )

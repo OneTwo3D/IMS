@@ -178,7 +178,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     const paidEarly = events.map((event) => event.data as { refundId?: string; payBeforeSet?: string[] } | null).find((data) => data?.refundId === refund.id)?.payBeforeSet ?? []
     if (paidEarly.length > 0) await tx.returnCaseLine.updateMany({ where: { id: { in: paidEarly } }, data: { payBeforeGoods: false, payBeforeGoodsReason: null } })
     await autoConfirmStoppedInTx(tx, orderId, input.caseId)
-    await restageReturnCase(tx, input.caseId, { code: 'refund_withdrawn', now, actorId: input.actorId, data: { refundId: refund.id } })
+    await restageReturnCase(tx, input.caseId, { code: 'refund_withdrawn', now, actorId: input.actorId, data: { refundId: refund.id, ...(input.beforeWithdraw ? { byShop: true } : {}) } })
     // The money of the request is owed again: another case of the order that closed for want of it opens again.
     await restageReturnCasesOfOrder(tx, orderId, { code: 'order_refunded', now, actorId: input.actorId, data: { refundId: refund.id } }, { onlyIfChanged: true })
     await tx.activityLog.create({

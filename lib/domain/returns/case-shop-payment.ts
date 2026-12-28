@@ -260,8 +260,8 @@ async function recordRestPaid(
 }
 
 /** The difference, spread over what the refund was made of (the order discount is inside those figures), the rounding on the largest. */
-function restLines(
-  refund: { totalForeign: unknown; totalBase: unknown; lines: ReadonlyArray<{ salesOrderLineId: string | null; productId: string | null; description: string; lineKind: string | null; returnCaseLineId: string | null; totalForeign: unknown; totalBase: unknown; discountTaxRateId: string | null }> },
+export function restLines(
+  refund: { totalForeign: unknown; totalBase: unknown; lines: ReadonlyArray<{ /** Carried onto the rest line it makes (a caller's own key). */ from?: number; salesOrderLineId: string | null; productId: string | null; description: string; lineKind: string | null; returnCaseLineId: string | null; totalForeign: unknown; totalBase: unknown; discountTaxRateId: string | null }> },
   paidNet: Decimal,
 ): Pick<RestIntent, 'lines' | 'discount'> {
   const restForeign = toDecimal(refund.totalForeign as never).sub(paidNet).toDecimalPlaces(4)
@@ -281,6 +281,7 @@ function restLines(
     caseLineId: line.returnCaseLineId,
     totalForeign: part(line.totalForeign, restForeign, refund.totalForeign),
     totalBase: part(line.totalBase, restBase, refund.totalBase),
+    ...(line.from === undefined ? {} : { from: line.from }),
   }))
   // The rounding rest goes on the largest row, so that the rows less the discount are exactly what is still owed.
   const largest = lines.reduce((best, line) => (line.totalForeign.gt(best.totalForeign) ? line : best), lines[0]!)

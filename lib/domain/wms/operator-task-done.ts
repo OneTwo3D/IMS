@@ -112,6 +112,8 @@ export async function completeWmsOperatorTask(params: {
             ? `Operator task done for order ${orderLabel}: the posted invoice (${task.externalOrderId}) was credited by hand, marked done by a person. IMS did not check the ledger.`
           : isRefundDeleteTaskReason(task.reason)
             ? `Operator task done for order ${orderLabel}: refund delete (${task.reason === 'REFUND_DELETE_VOID_STUCK' ? 'the credit note void gave up' : 'credit note voided in Xero, IMS refund standing'}), marked done by a person. IMS changed nothing in Xero, the warehouse or the refund.`
+          : payload.kind === 'owed_rest'
+            ? `Operator task done for order ${orderLabel}: the refund still owed on a cancelled order, marked done by a person. IMS paid and booked nothing.`
           : `Operator task done for order ${orderLabel} on warehouse order ${task.externalOrderId}: the query was raised in the warehouse's system.`,
       metadata: { taskId, connector: task.connector, reason: task.reason, externalOrderId: task.externalOrderId, ...(partial ? { linkSettled: settled } : {}) },
     })

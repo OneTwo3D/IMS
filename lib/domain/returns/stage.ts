@@ -247,7 +247,7 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
  * The order of this case was never charged and cancelling it would close the case as "not charged": the next step is to
  * cancel it. Only an approved case that still waits for a stop or a refund.
  */
-function cancelWouldCloseIt(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): boolean {
+export function cancelWouldCloseIt(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): boolean {
   return row.decidedAt !== null && row.rejectedAt === null && row.withdrawnAt === null && row.openQuestion === null && row.replacementOrderId === null
     && row.order.status !== 'CANCELLED' && neverChargedInFull(row, neverShips)
 }

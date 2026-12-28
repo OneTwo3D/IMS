@@ -86,6 +86,8 @@ export type CaseWorkFacts = {
   nothingRecordedAsPaid?: boolean
   /** The order was never charged and cancelling it closes the case (stage.ts). Its stage, and so who acts, stays. */
   cancelCloses?: boolean
+  /** A case the webshop refunds (shop-steps.ts): `withdrawn` once a person has withdrawn its refund, so the shop does not ask again. */
+  shopRefund?: 'makes' | 'withdrawn'
 }
 
 export type NextStep = { who: NextStepWho | null; text: string }
@@ -114,6 +116,8 @@ export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
     case 'REFUND_DUE':
       if (facts.shopQuestion) return { who: 'accounts', text: 'Answer the question about the WooCommerce refund' }
       if (facts.unpaidRefundSince) return { who: 'accounts', text: 'Pay the requested refund' }
+      if (!facts.orderCancelled && facts.shopRefund === 'makes') return { who: 'accounts', text: 'The webshop makes this refund' }
+      if (!facts.orderCancelled && facts.shopRefund === 'withdrawn') return { who: 'accounts', text: "The webshop's refund was withdrawn: check what it already did, then refund the customer" }
       if (!facts.orderCancelled) return { who: 'accounts', text: 'Refund the customer' }
       return { who: 'accounts', text: facts.nothingRecordedAsPaid ? UNRECORDED_PAYMENT_STEP : CANCELLED_ORDER_STEP }
     case 'CLOSED':

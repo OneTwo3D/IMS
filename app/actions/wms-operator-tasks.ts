@@ -5,6 +5,7 @@ import { db } from '@/lib/db'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { completeWmsOperatorTask } from '@/lib/domain/wms/operator-task-done'
+import { OWED_REST_TASK } from '@/lib/domain/returns/owed-rest-task'
 import { WMS_OPERATOR_TASK_REASON_LABELS, type WmsOperatorTaskPayload, type WmsOperatorTaskReasonValue } from '@/lib/domain/wms/operator-tasks'
 import { REFUND_DELETE_TASK_REASONS } from '@/lib/domain/sales/refund-delete-task-reasons'
 
@@ -58,7 +59,7 @@ export async function listWmsOperatorTasks(pageInput = 0): Promise<WmsOperatorTa
       connector: task.connector,
       warehouseOrder: payload.externalOrderNumber && payload.externalOrderNumber !== '' ? payload.externalOrderNumber : task.externalOrderId,
       reason: task.reason,
-      reasonLabel: WMS_OPERATOR_TASK_REASON_LABELS[task.reason],
+      reasonLabel: payload.kind === OWED_REST_TASK.kind ? 'Cancelled order with a return case refund still to be made' : WMS_OPERATOR_TASK_REASON_LABELS[task.reason],
       queryText: task.queryText,
       createdAt: task.createdAt.toISOString(),
     }

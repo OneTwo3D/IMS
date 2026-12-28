@@ -8,6 +8,7 @@ import { lineDiscountShares } from '@/lib/domain/returns/case-refund-money'
 import { customerReturnCases } from '@/lib/domain/returns/customer-view'
 import { caseWorkFacts, type ReturnCaseContext } from '@/lib/domain/returns/list'
 import { returnCaseLateReasons, returnCaseNextStep } from '@/lib/domain/returns/next-step'
+import { shopMakesRefund, shopRefundOf } from '@/lib/domain/returns/shop-steps'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
@@ -152,8 +153,8 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   const digits = currencyMinorUnits(row.order.currency)
   const shopPayments = await readCaseShopPayments(client, row.orderId, row.id)
-  const restsOwed = (await readOwedCaseRests(client as never, row.id)).map((intent) => ({
-    wcRefundId: intent.wcRefundId,
+  const restsOwed = (await readOwedCaseRests(client as never, row.id)).map((intent): { wcRefundId?: number; ref?: string; amount: string } => ({
+    ...(intent.wcRefundId === undefined ? { ref: intent.ref! } : { wcRefundId: intent.wcRefundId }),
     // What the second request will ask for, without VAT: its rows less the order discount they reverse.
     amount: intent.lines.reduce((sum, line) => sum.add(toDecimal(line.totalForeign)), toDecimal(0))
       .sub((intent.discount ?? []).reduce((sum, part) => sum.add(toDecimal(part.foreign)), toDecimal(0))).toFixed(digits),
@@ -169,6 +170,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     outcome: row.outcome,
     nextStep: returnCaseNextStep({
       ...facts, shopQuestion: shopPayments.some((payment) => !payment.storeCredit), cancelCloses: (await readCasesAwaitingCancel(client, [row.id])).has(row.id),
+      shopRefund: shopRefundOf(row.events),
     }),
     lateReasons: returnCaseLateReasons(facts, context.cutoffs, context.limits),
     receivedAt: row.receivedAt,
@@ -213,6 +215,9 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     today,
     shopPayments,
     restsOwed,
+    /** The webshop makes this case's refund; the page offers it to a person only as "without the shop's steps". */
+    shopMakesRefund: shopMakesRefund(row.events),
+    shopRefundWithdrawn: shopRefundOf(row.events) === 'withdrawn',
     refunds: payments.map(({ refund, payment }) => {
       const gross = payment.paid ? payment.paidGrossForeign : grossOfRefund.get(refund.id) ?? null
       return {
