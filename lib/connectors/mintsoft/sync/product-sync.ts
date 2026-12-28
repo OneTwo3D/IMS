@@ -6,7 +6,7 @@ import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-loc
 import { barcodeVariants } from '@/lib/products/scan-code'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
-import { isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
+import { cnListYear, isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
 import { DEFAULT_COUNTRY_OF_ORIGIN, toIsoCountryCode } from '@/lib/countries'
 import type { WmsClearableProductField, WmsClearClaim, WmsProductDto, WmsProductRef } from '@/lib/connectors/wms/types'
 import { isOutboundWriteHeldText } from '@/lib/security/outbound-write-hold-constants'
@@ -245,7 +245,7 @@ export function buildMintsoftProductDto(product: ProductSyncCandidate): WmsProdu
 
 /**
  * Gate a commodity (HS/CN) code before it is declared to the WMS. A code that is not a
- * declarable 2026 CN8 (see isDeclarableCn8) is omitted — commodityCode is nulled and the
+ * declarable CN8 (see isDeclarableCn8) is omitted — commodityCode is nulled and the
  * offending value returned as invalidCnCode so the caller can raise a discrepancy. A valid
  * code is normalised to its canonical 8 digits (punctuation/spacing stripped) so the WMS
  * always receives e.g. "01012100", never "0101.2100". An absent code passes through as null.
@@ -1147,7 +1147,7 @@ export async function syncOneMintsoftProduct(
   }
   await resolveProductDiscrepancy(context.scopes, context.product.id, 'PRODUCT_SKU_RENAMED')
   let dto = buildMintsoftProductDto(context.product)
-  // CN validation (bhdm.3): never declare a malformed / non-2026 CN8 to the WMS. A valid code is
+  // CN validation (bhdm.3): never declare a malformed / unlisted CN8 to the WMS. A valid code is
   // normalised to canonical 8 digits; a bad code is omitted (the rest of the product still syncs)
   // and recorded as a discrepancy below.
   const { commodityCode: validatedCommodityCode, invalidCnCode } = resolveMintsoftCommodityCode(dto.commodityCode)
@@ -1257,7 +1257,7 @@ export async function syncOneMintsoftProduct(
       category: 'INVALID_HS_CODE',
       imsValue: invalidCnCode,
       wmsValue: null,
-      message: `IMS HS/CN code "${invalidCnCode}" is not a declarable 2026 CN8 (must be exactly 8 digits and present in the EU CN list). Code was omitted from the Mintsoft push.`,
+      message: `IMS HS/CN code "${invalidCnCode}" is not a declarable CN8 (must be exactly 8 digits and present in the ${cnListYear()} EU CN list). Code was omitted from the Mintsoft push.`,
     })
   } else {
     await resolveProductDiscrepancy(context.scopes, context.product.id, 'INVALID_HS_CODE')

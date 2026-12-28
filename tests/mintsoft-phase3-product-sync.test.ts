@@ -280,7 +280,7 @@ test('resolveMintsoftCountryOfManufacture distinguishes blank, valid, and invali
 })
 
 test('resolveMintsoftCommodityCode omits a non-declarable CN code and reports it', () => {
-  // Valid 2026 CN8 passes through untouched.
+  // Valid CN8 passes through untouched.
   assert.deepEqual(productSync.resolveMintsoftCommodityCode('01012100'), {
     commodityCode: '01012100',
     invalidCnCode: null,

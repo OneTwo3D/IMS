@@ -6,6 +6,8 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
 import { validateHsCode, isApprovableHsValidation } from '@/lib/trade/hs-validate'
+import { cnListYear } from '@/lib/trade/cn-validate'
+import { hsFlagLabel } from '@/lib/trade/hs-flag-label'
 import type { HsCodeProposalStatus } from '@/app/generated/prisma/client'
 import { upsertHsCodeProposal } from '@/lib/trade/hs-proposal-service'
 
@@ -152,7 +154,7 @@ export async function approveHsCodeProposal(input: unknown): Promise<HsProposalA
     categoryPath: proposal.product.category?.name ?? null,
   })
   if (!isApprovableHsValidation(validation)) {
-    const why = validation.writeBlockingFlags.join(', ') || 'not a declarable 2026 CN8 (must be exactly 8 digits, present in the EU CN list)'
+    const why = validation.writeBlockingFlags.map(hsFlagLabel).join(', ') || `not a declarable CN8 (must be exactly 8 digits, present in the ${cnListYear()} EU CN list)`
     return { success: false, error: `Cannot approve: ${why}.` }
   }
 

@@ -1,6 +1,6 @@
 import { parseCsv } from '@/lib/csv'
 import { toIsoCountryCode } from '@/lib/countries'
-import { isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
+import { cnListYear, isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
 import { clampCustomsDescription } from '@/lib/trade/customs-description'
 
 /**
@@ -15,7 +15,7 @@ import { clampCustomsDescription } from '@/lib/trade/customs-description'
  * producer seam, the outbound-write hold, the payload hash). The tool has no path of its own to Mintsoft. Applying also requires
  * `mintsoft_product_parity_enabled`, so the tool cannot be run live by accident.
  *
- * VALIDATION is IMS's, not the plugin's: a commodity code must be a declarable 2026 CN8 (the plugin accepted any 8 or 10 digits; a
+ * VALIDATION is IMS's, not the plugin's: a commodity code must be a declarable CN8 (the plugin accepted any 8 or 10 digits; a
  * ten-digit TARIC code is reduced to its CN8 only when the CSV column is the ten-digit one), a country must be an assigned ISO-2
  * country (a name or alias is accepted and canonicalised), and a customs description is compared as it is clamped on send.
  */
@@ -59,7 +59,7 @@ export function parseTradeCsv(text: string): BulkParse {
     if (seen.has(sku)) { rejected.push({ line, sku, reason: 'duplicate SKU in the CSV; the first row is used' }); return }
     seen.add(sku)
     if (!hs || !customsDescription) { rejected.push({ line, sku, reason: 'missing HS code or customs description' }); return }
-    if (!isDeclarableCn8(hs)) { rejected.push({ line, sku, reason: `HS code ${hs} is not a declarable 2026 CN8` }); return }
+    if (!isDeclarableCn8(hs)) { rejected.push({ line, sku, reason: `HS code ${hs} is not a declarable ${cnListYear()} CN8` }); return }
     rows.push({ sku, hsCode: normalizeCn8(hs), customsDescription })
   })
   return { rows, rejected }
