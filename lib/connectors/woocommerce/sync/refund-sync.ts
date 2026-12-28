@@ -13,6 +13,7 @@ import { logActivity } from '@/lib/activity-log'
 import { wcFetch } from '../api'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
@@ -322,6 +323,8 @@ export type MonetaryRefundBasisOrder = {
    */
   taxForeign?: DecimalInput
   shippingForeign?: DecimalInput
+  /** SalesOrder.discountTaxSplit: an order whose discount was taxed per line rate (IMS line edit) had that VAT taken off its total VAT, so the shipping derivation adds it back. */
+  discountTaxSplit?: unknown
   lines?: readonly {
     // Codex r2 #1: the line's NET total, so its recorded VAT can be checked against its OWN net at the
     // order's rate. Without it a line's stored rate is an unverified claim.
@@ -516,7 +519,7 @@ export function resolveMonetaryRefundVatRate(order: MonetaryRefundBasisOrder): M
   }
   // ---------------------------------------------------------------------------------------------
   // Whatever VAT is not on a line is the shipping leg's: order tax = line tax + shipping tax, by
-  // construction in order-import (computeWcOrderForeignTotals).
+  // construction in order-import (computeWcOrderForeignTotals). An IMS line edit that stored a discount split also took the discount's VAT off, which is added back.
   //
   // Codex r3 #3: that identity holds EXACTLY only in the order's OWN currency. order-import converts the
   // AGGREGATE foreign tax once into SalesOrder.taxBase and each line's tax INDEPENDENTLY into
@@ -537,16 +540,19 @@ export function resolveMonetaryRefundVatRate(order: MonetaryRefundBasisOrder): M
   const derivableInForeign = order.taxForeign != null &&
     order.shippingForeign != null &&
     lineForeignTaxes.every((taxForeign) => taxForeign != null)
+  const discountSplit = parseDiscountTaxSplit(order.discountTaxSplit) ?? []
   const shippingTax = derivableInForeign
     ? toDecimal(order.taxForeign).sub(lines.reduce((sum, line) => sum.add(toDecimal(line.taxForeign ?? 0)), toDecimal(0)))
+      .add(discountSplit.reduce((sum, entry) => sum.add(toDecimal(entry.taxForeign)), toDecimal(0)))
     : taxBase.sub(lines.reduce((sum, line) => sum.add(toDecimal(line.taxBase ?? 0)), toDecimal(0)))
+      .add(discountSplit.reduce((sum, entry) => sum.add(toDecimal(entry.taxBase)), toDecimal(0)))
   const shippingNet = derivableInForeign ? toDecimal(order.shippingForeign) : shippingBase
   const impliedShippingTax = shippingNet.mul(rate)
   const shippingTolerance = derivableInForeign
     ? toDecimal(COMPONENT_ROUNDING_TOLERANCE)
     : toDecimal(MONEY_ROUNDING_HALF_UNIT)
         // The aggregate taxBase, every line's taxBase, and shippingBase are each rounded independently.
-        .add(toDecimal(BASE_CONVERSION_HALF_UNIT).mul(lines.length + 2))
+        .add(toDecimal(BASE_CONVERSION_HALF_UNIT).mul(lines.length + discountSplit.length + 2))
   if (impliedShippingTax.sub(shippingTax).abs().gt(shippingTolerance)) {
     return {
       ok: false,
@@ -1020,6 +1026,7 @@ export async function syncWcRefund(
         // shipping component's tolerance and refused legitimate multi-currency orders.
         taxForeign: true,
         shippingForeign: true,
+        discountTaxSplit: true,
         lines: {
           select: {
             id: true, productId: true, externalLineItemId: true, externalFeeItemId: true, description: true, qty: true, totalBase: true, totalForeign: true,
