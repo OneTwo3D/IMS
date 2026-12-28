@@ -119,7 +119,12 @@ export async function lockRows(tx: Prisma.TransactionClient, table: 'brands' | '
 
 export const products = (count: number) => `${count} product${count === 1 ? '' : 's'}`
 
+let writes = 0
+/** How many writes the setters have logged in this process: the import's script reads it around a call to tell a write from a repeat that changed nothing. */
+export const taxonomyWrites = () => writes
+
 export async function log(args: { entityType: 'PRODUCT' | 'SETTING'; entityId: string; action: 'created' | 'updated' | 'deleted'; description: string; userId: string | undefined }): Promise<void> {
+  writes += 1
   await logActivity({ ...args, tag: 'inventory', resolveUser: false })
 }
 

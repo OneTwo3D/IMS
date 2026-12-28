@@ -364,6 +364,36 @@ export async function reorderMedia(productId: string, orderedIds: string[], expe
   return result
 }
 
+/** A picture's alt text as it may be stored: one line of at most 500 characters. Cut between characters, not between the two halves of one. */
+export function cleanAlt(alt: string | null | undefined): string {
+  const cleaned = alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim() ?? ''
+  return /^[\s\S]{0,500}/u.exec(cleaned)![0]
+}
+
+/**
+ * THE IMPORT'S WAY TO THE ALT TEXTS, and nobody else's. The shop's text of a language replaces the stored one while WooCommerce masters it (English: `media`, the others: `translations`), judged
+ * under the product's lock. A language the shop gives no text for stays. True where the row was written.
+ */
+export async function setImportedAlt(productId: string, mediaId: string, alt: Partial<Record<ShopLocale, string>>): Promise<boolean> {
+  return db.$transaction(async (tx) => {
+    if (!(await lockProductRow(tx, productId))) return false
+    const setting = await tx.setting.findUnique({ where: { key: PRODUCT_MASTER_SETTING }, select: { value: true } })
+    const masters = parseProductMasterMap(setting?.value)
+    const row = await tx.productMedia.findFirst({ where: { id: mediaId, productId }, select: { alt: true } })
+    if (!row) return false
+    const next = { ...(row.alt as Partial<Record<ShopLocale, string>>) }
+    let changed = false
+    for (const locale of SHOP_LOCALES) {
+      const text = cleanAlt(alt[locale])
+      if (!text || next[locale] === text || masters[locale === SOURCE_LOCALE ? 'media' : 'translations'] === 'ims') continue
+      next[locale] = text
+      changed = true
+    }
+    if (changed) await tx.productMedia.update({ where: { id: mediaId }, data: { alt: next } })
+    return changed
+  }, TRANSACTION)
+}
+
 /** The pictures of a product that lack alt text in some language, with those languages. */
 export async function missingAlt(productId: string): Promise<{ mediaId: string; locales: ShopLocale[] }[]> {
   const pictures = await db.productMedia.findMany({ where: { productId, kind: 'image' }, orderBy: ORDER, select: { id: true, alt: true } })

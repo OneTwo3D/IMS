@@ -52,11 +52,23 @@ const published = (fields: CopyFields): CopyFields => ({
 })
 
 export async function publishProduct(args: { productId: string; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
-  const { productId, userId, now } = args
   const masters = await getProductMasterMap()
   if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) {
     return { ok: false, code: 'not_master', message: 'Not published: WooCommerce is still the master of every group of product fields.' }
   }
+  return publish(args, false)
+}
+
+/**
+ * THE IMPORT'S WAY TO A FIRST PUBLICATION, and nobody else's: no screen or action calls it. It is not refused while WooCommerce masters every group, and it writes only for a product that has no
+ * publication at all.
+ */
+export async function publishImportedProduct(args: { productId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  return publish({ ...args, userId: null }, true)
+}
+
+async function publish(args: { productId: string; userId: string | null; now: Date }, onlyFirst: boolean): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  const { productId, userId, now } = args
   return db.$transaction(async (tx): Promise<CopyResult<{ version: number; changed: boolean }>> => {
     if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
     const copies = await tx.productCopy.findMany({ where: { productId } })
@@ -66,6 +78,7 @@ export async function publishProduct(args: { productId: string; userId: string; 
     }
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { catalogueVisible: true, discontinuedRule: true, successorProductId: true } })
     const latest = await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' } })
+    if (latest && onlyFirst) return { ok: true, value: { version: latest.version, changed: false } }
     const previous = latest ? (latest.snapshot as PublishedProduct) : null
 
     const locales: PublishedProduct['locales'] = {}

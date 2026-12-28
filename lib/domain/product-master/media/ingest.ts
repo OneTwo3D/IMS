@@ -6,7 +6,7 @@ import { db } from '@/lib/db'
 import { connectorFetch, ConnectorResponseTooLargeError, type ConnectorDnsLookup } from '@/lib/security/connector-fetch'
 import { isUnsafeHost } from '@/lib/security/external-url-safety'
 import { getProductMasterMap } from '../settings'
-import { MAX_IMAGE_BYTES, storeMedia, usableStorageRoot, type StoreMediaResult } from './store'
+import { cleanAlt, MAX_IMAGE_BYTES, storeMedia, usableStorageRoot, type StoreMediaResult } from './store'
 
 /**
  * A PICTURE BY ITS ADDRESS, for the import. The address is data from another system and is treated as hostile. It is asked through connectorFetch, which connects only to an address it has
@@ -65,7 +65,8 @@ function parseAddress(url: string): URL | null {
 
 export async function ingestMediaFromUrl(
   args: { productId: string; url: string; externalImageId: string | null; alt: string | null },
-  options: { lookup?: ConnectorDnsLookup; timeoutMs?: number } = {},
+  /** `cache`: the bytes by address, so that a picture used by several products of one family is downloaded once. */
+  options: { lookup?: ConnectorDnsLookup; timeoutMs?: number; cache?: Map<string, Buffer> } = {},
 ): Promise<IngestResult> {
   // Pictures the IMS masters are not taken from the shop.
   if ((await getProductMasterMap()).media === 'ims') return { ok: false, code: 'not_master' }
@@ -78,35 +79,38 @@ export async function ingestMediaFromUrl(
   // An address written as such is not looked up, so it is judged here.
   if (isUnsafeHost(host) || (isIP(host) && !isPublicAddress(host))) return { ok: false, code: 'blocked_address' }
 
+  const held = options.cache?.get(url.toString())
   let bytes: Buffer
-  // One budget for connection, redirects and body, held here so that running out of it is known as such.
-  const budget = options.timeoutMs ?? FETCH_TIMEOUT_MS
-  const clock = new AbortController()
-  const timer = setTimeout(() => clock.abort(new Error(`${NAME} request took too long.`)), budget)
-  try {
-    const response = await connectorFetch(url, { method: 'GET', headers: { accept: 'image/*' }, signal: clock.signal }, {
-      connectorName: NAME,
-      lookup: publicOnly(options.lookup ?? systemLookup),
-      privateIpAllowlist: [],
-      env: { ...process.env, CONNECTOR_FETCH_MAX_RESPONSE_BYTES: String(MAX_IMAGE_BYTES), CONNECTOR_FETCH_TIMEOUT_MS: String(budget + 5_000) },
-      hopGate: ({ url: hop, redirectCount }) => {
-        if (redirectCount > MAX_REDIRECTS || (redirectCount > 0 && (hop.protocol !== 'https:' || hop.host !== url.host))) throw new Refused('redirect_refused')
-        return null
-      },
-    })
-    if (response.status !== 200) return { ok: false, code: 'fetch_failed' }
-    bytes = Buffer.from(await response.arrayBuffer())
-  } catch (error) {
-    if (error instanceof Refused) return { ok: false, code: error.code }
-    if (error instanceof ConnectorResponseTooLargeError) return { ok: false, code: 'too_large' }
-    return { ok: false, code: clock.signal.aborted ? 'timeout' : 'fetch_failed' }
-  } finally {
-    clearTimeout(timer)
+  if (held) bytes = held
+  else {
+    // One budget for connection, redirects and body, held here so that running out of it is known as such.
+    const budget = options.timeoutMs ?? FETCH_TIMEOUT_MS
+    const clock = new AbortController()
+    const timer = setTimeout(() => clock.abort(new Error(`${NAME} request took too long.`)), budget)
+    try {
+      const response = await connectorFetch(url, { method: 'GET', headers: { accept: 'image/*' }, signal: clock.signal }, {
+        connectorName: NAME,
+        lookup: publicOnly(options.lookup ?? systemLookup),
+        privateIpAllowlist: [],
+        env: { ...process.env, CONNECTOR_FETCH_MAX_RESPONSE_BYTES: String(MAX_IMAGE_BYTES), CONNECTOR_FETCH_TIMEOUT_MS: String(budget + 5_000) },
+        hopGate: ({ url: hop, redirectCount }) => {
+          if (redirectCount > MAX_REDIRECTS || (redirectCount > 0 && (hop.protocol !== 'https:' || hop.host !== url.host))) throw new Refused('redirect_refused')
+          return null
+        },
+      })
+      if (response.status !== 200) return { ok: false, code: 'fetch_failed' }
+      bytes = Buffer.from(await response.arrayBuffer())
+    } catch (error) {
+      if (error instanceof Refused) return { ok: false, code: error.code }
+      if (error instanceof ConnectorResponseTooLargeError) return { ok: false, code: 'too_large' }
+      return { ok: false, code: clock.signal.aborted ? 'timeout' : 'fetch_failed' }
+    } finally {
+      clearTimeout(timer)
+    }
+    options.cache?.set(url.toString(), bytes)
   }
 
-  // Cut between characters, not between the two halves of one.
-  const cleaned = args.alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim() ?? ''
-  const alt = /^[\s\S]{0,500}/u.exec(cleaned)![0] || null
+  const alt = cleanAlt(args.alt) || null
   const result: StoreMediaResult = await storeMedia(
     { productId: args.productId, kind: 'image', bytes, userId: null },
     { sourceUrl: url.toString(), externalImageId: args.externalImageId, alt },

@@ -91,7 +91,14 @@ const hash = z.string().regex(/^[0-9a-f]{64}$/, 'the SHA-256 of the English text
 const named = (value: { locale: ShopLocale; sourceHash?: string | null }) => value.locale === SOURCE_LOCALE || value.sourceHash !== undefined
 const UNNAMED = { path: ['sourceHash'], message: 'say which English text this translation was made from (null if there was none)' }
 const draftSchema = z.object({ ...versioned, fields: copyFieldsSchema, origin: z.enum(['person', 'machine']).default('person'), sourceHash: hash.nullable().optional() }).refine(named, UNNAMED)
-const importSchema = z.object({ ...target, fields: copyFieldsSchema, userId: z.string().min(1).optional(), sourceHash: hash.nullable().optional() }).refine(named, UNNAMED)
+const importSchema = z.object({
+  ...target,
+  fields: copyFieldsSchema,
+  userId: z.string().min(1).optional(),
+  sourceHash: hash.nullable().optional(),
+  origin: z.enum(['imported', 'machine', 'person']).default('imported'),
+  approve: z.boolean().default(false),
+}).refine(named, UNNAMED)
 const stateSchema = z.object({ ...versioned, to: z.enum(['IN_REVIEW', 'APPROVED', 'DRAFT']), sourceHash: hash.optional() })
 
 type Refusal = Extract<CopyResult<never>, { ok: false }>
@@ -130,7 +137,7 @@ function viewOf(copy: ProductCopy, englishHash: string | null): ProductCopyView 
 }
 
 /** The fields that differ, as groupOfField names them (`seo.<key>` for a search field). Nothing stored counts as every field empty. */
-function changedFields(before: CopyFields, after: CopyFields): string[] {
+export function changedFields(before: CopyFields, after: CopyFields): string[] {
   const differs = (a: unknown, b: unknown) => canonicalJson(a) !== canonicalJson(b)
   return [
     ...COPY_FIELD_KEYS.filter((key) => key !== 'seo' && differs(before[key], after[key])),
@@ -187,8 +194,12 @@ async function writeCopy(args: {
   origin: CopyOrigin
   /** The English text a translation was made from. Not used for the English copy. */
   sourceHash: string | null | undefined
-  /** Judged under the lock. `unchanged` keeps the stored copy as it is. */
-  judge: (current: ProductCopy | null) => Refusal | 'unchanged' | { fields: CopyFields }
+  /** The copy is stored as approved, with no approver: only the import asks. */
+  approve?: boolean
+  /** Judged under the lock. `unchanged` keeps the stored copy as it is; `rehash` only records the English text a translation was made from. */
+  judge: (current: ProductCopy | null, english: string | null) => Refusal | 'unchanged' | 'rehash' | { fields: CopyFields }
+  /** Told when a row was written. */
+  written?: () => void
 }): Promise<CopyResult<ProductCopyView>> {
   const { productId, locale, userId, origin } = args
   const translation = locale !== SOURCE_LOCALE
@@ -198,8 +209,14 @@ async function writeCopy(args: {
     return await db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
       if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
       const current = await copyOf(tx, productId, locale)
-      const verdict = args.judge(current)
-      if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, await englishHash(tx, productId)) }
+      const before = await englishHash(tx, productId)
+      const verdict = args.judge(current, before)
+      if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
+      if (verdict === 'rehash') {
+        const rehashed = await tx.productCopy.update({ where: { id: current!.id }, data: { sourceHash: args.sourceHash, stale: args.sourceHash !== before, version: { increment: 1 } } })
+        args.written?.()
+        return { ok: true, value: viewOf(rehashed, before) }
+      }
       if ('ok' in verdict) return verdict
       const { fields } = verdict
       slug = fields.slug
@@ -213,19 +230,20 @@ async function writeCopy(args: {
       const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
       const data = {
         ...fields,
-        state: 'DRAFT' as CopyState,
+        state: (args.approve ? 'APPROVED' : 'DRAFT') as CopyState,
         origin,
         lockedByPerson: origin === 'person',
         stale: translation && sourceHash !== english,
         sourceHash,
         approvedById: null,
-        approvedAt: null,
+        approvedAt: args.approve ? new Date() : null,
         updatedById: userId,
       }
       const saved = current
         ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
         : await tx.productCopy.create({ data: { ...data, productId, locale } })
       if (!translation) await markTranslations(tx, productId, english!)
+      args.written?.()
       return { ok: true, value: viewOf(saved, english) }
     })
   } catch (error) {
@@ -270,34 +288,52 @@ function keeping(fields: CopyFields, stored: CopyFields, names: readonly string[
   return result
 }
 
+/** The fields as they would be stored (sanitised, lines joined), or null where they are refused. */
+export function storedForm(fields: CopyFields): CopyFields | null {
+  const parsed = copyFieldsSchema.safeParse(fields)
+  return parsed.success ? parsed.data : null
+}
+
 /**
  * THE IMPORT'S WAY IN, and nobody else's: no screen or action calls it. It writes what WooCommerce masters: of a copy that exists, a field whose group the IMS masters keeps its value and is named in
- * `keptFields`; a copy that does not exist yet is created whole. It never replaces a copy a person has edited. Run again with the same input it writes nothing.
+ * `keptFields`; a copy that does not exist yet is created whole. It never replaces a copy a person has edited. Run again with the same input it writes nothing (`written` false).
+ *
+ * `origin`: `machine` for a translation that still is what the machine wrote, `person` for one somebody has edited (it is then locked), else `imported`. `approve`: stored as approved. `sourceHash`:
+ * the English text a translation was made from, null where that is not the present one (the copy is then stale).
  */
-export async function saveImportedCopy(args: { productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null }): Promise<CopyResult<ProductCopyView & { keptFields: string[] }>> {
+export async function saveImportedCopy(args: {
+  productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null; origin?: 'imported' | 'machine' | 'person'; approve?: boolean
+}): Promise<CopyResult<ProductCopyView & { keptFields: string[]; written: boolean }>> {
   const parsed = importSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, fields, userId, sourceHash } = parsed.data
+  const { productId, locale, fields, userId, sourceHash, origin, approve } = parsed.data
   const masters = await getProductMasterMap()
   let keptFields: string[] = []
+  let written = false
   const result = await writeCopy({
     productId,
     locale,
     fields,
     userId: userId ?? null,
-    origin: 'imported',
+    origin,
     sourceHash,
-    judge: (current) => {
+    approve,
+    written: () => { written = true },
+    judge: (current, english) => {
+      written = false
       if (!current) return { fields }
       const stored = fieldsOf(current)
       keptFields = changedFields(stored, fields).filter((field) => masters[groupOfField(field, locale)!] === 'ims')
-      const written = keeping(fields, stored, keptFields)
-      if (changedFields(stored, written).length === 0) return 'unchanged'
+      const next = keeping(fields, stored, keptFields)
+      if (changedFields(stored, next).length === 0) {
+        // The same text, now known to be made from the present English: the mark goes. No text changes, so a lock does not stand in the way.
+        return locale !== SOURCE_LOCALE && sourceHash && sourceHash === english && current.sourceHash !== sourceHash ? 'rehash' : 'unchanged'
+      }
       if (current.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so the import does not replace it.')
-      return { fields: written }
+      return { fields: next }
     },
   })
-  return result.ok ? { ok: true, value: { ...result.value, keptFields } } : result
+  return result.ok ? { ok: true, value: { ...result.value, keptFields, written } } : result
 }
 
 /**

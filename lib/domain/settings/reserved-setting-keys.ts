@@ -61,6 +61,7 @@ const CART_ENGINE_SETTING_KEYS = [['cart_currency_surcharges', 'currency surchar
 
 /** Which system masters each group of product fields. A literal: the owning module (lib/domain/product-master/settings.ts) loads the settings store. */
 const PRODUCT_MASTER_SETTING_KEY = 'product_master_groups'
+const PRODUCT_MASTER_ONCE_IMS_SETTING_KEY = 'product_master_groups_once_ims'
 
 /**
  * Families whose keys are BUILT at run time and so can never appear in any exact list.
@@ -117,6 +118,10 @@ const RESERVED_SETTING_KEY_REASONS: ReadonlyMap<string, string> = new Map([
   [
     PRODUCT_MASTER_SETTING_KEY,
     `${PRODUCT_MASTER_SETTING_KEY} records which system is the master of each group of product fields. Only the product master cut-over writes it, and that is not built yet; no settings screen or command writes it.`,
+  ],
+  [
+    PRODUCT_MASTER_ONCE_IMS_SETTING_KEY,
+    `${PRODUCT_MASTER_ONCE_IMS_SETTING_KEY} records which groups of product fields the IMS has ever mastered. Only the product master cut-over writes it, and that is not built yet; no settings screen or command writes it.`,
   ],
   ...CART_ENGINE_SETTING_KEYS.map(([key, holds]) => [
     key,

@@ -1,0 +1,61 @@
+import { db } from '@/lib/db'
+import { getProductMasterMap, getOnceImsGroups } from '../settings'
+
+/** WHAT THE IMS HOLDS of everything an import compares with, read once, in bulk. */
+export type ImportState = Awaited<ReturnType<typeof readState>>
+export type StoredProduct = ImportState['products'][number]
+
+export const CONNECTOR = 'woocommerce'
+
+const PRODUCT = { id: true, sku: true, name: true, type: true, parentId: true, barcode: true, categoryId: true, catalogueVisible: true, brandId: true, lifecycleStatus: true } as const
+
+export async function readState(skus: readonly string[], gtins: readonly string[]) {
+  const options = await db.product.findMany({
+    where: { options: { some: {} }, parentId: null, lifecycleStatus: { not: 'ARCHIVED' } },
+    select: { ...PRODUCT, options: { select: { name: true, values: true, sortOrder: true } }, variants: { where: { lifecycleStatus: { not: 'ARCHIVED' } }, select: PRODUCT, orderBy: { sku: 'asc' } } },
+    orderBy: { sku: 'asc' },
+  })
+  const named = await db.product.findMany({ where: { sku: { in: [...skus] } }, select: PRODUCT })
+  const products = [...new Map([...named, ...options, ...options.flatMap((row) => row.variants)].map((row) => [row.id, row])).values()]
+  const ids = products.map((row) => row.id)
+  const [copies, media, assignments, categoryLinks, tagLinks, brands, tags, attributes, categories, categoryCopies, links, barcodes] = await Promise.all([
+    db.productCopy.findMany({ where: { productId: { in: ids } } }),
+    db.productMedia.findMany({ where: { productId: { in: ids }, kind: 'image' }, select: { id: true, productId: true, sourceUrl: true, externalImageId: true, alt: true } }),
+    db.productAttributeAssignment.findMany({ where: { productId: { in: ids } } }),
+    db.productCategoryLink.findMany({ where: { productId: { in: ids } }, select: { productId: true, categoryId: true } }),
+    db.productTagLink.findMany({ where: { productId: { in: ids } }, select: { productId: true, tagId: true } }),
+    db.brand.findMany(),
+    db.productTag.findMany(),
+    db.productAttribute.findMany({ include: { values: true } }),
+    db.productCategory.findMany({ select: { id: true, name: true, nameNormalized: true } }),
+    db.productCategoryCopy.findMany(),
+    db.shoppingTermLink.findMany({ where: { connector: CONNECTOR } }),
+    db.product.findMany({ where: { barcode: { in: [...gtins] } }, select: { id: true, sku: true, barcode: true } }),
+  ])
+  // The slugs of other products' copies, which a copy of the same language may not take.
+  const slugs = await db.productCopy.findMany({ select: { productId: true, locale: true, slug: true } })
+  const byProduct = <T extends { productId: string }>(rows: T[]) => {
+    const map = new Map<string, T[]>()
+    for (const row of rows) map.set(row.productId, [...(map.get(row.productId) ?? []), row])
+    return map
+  }
+  return {
+    masters: await getProductMasterMap(),
+    onceIms: await getOnceImsGroups(),
+    products,
+    optionParents: options,
+    copies: byProduct(copies),
+    media: byProduct(media),
+    assignments: byProduct(assignments),
+    categoryLinks: byProduct(categoryLinks),
+    tagLinks: byProduct(tagLinks),
+    brands,
+    tags,
+    attributes,
+    categories,
+    categoryCopies,
+    links,
+    barcodes,
+    slugs,
+  }
+}

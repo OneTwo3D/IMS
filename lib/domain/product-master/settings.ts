@@ -1,5 +1,5 @@
 import { getSettingValue } from '@/lib/settings-store'
-import { parseProductMasterMap, type ProductMasterMap } from './groups'
+import { parseProductMasterMap, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
 
 /** The switch of the product editor. Off by default, on only for the exact string `true`; registered in lib/domain/settings/system-switches.ts. */
 export const PRODUCT_EDITOR_SWITCH_KEY = 'product_editor_enabled'
@@ -13,4 +13,24 @@ export async function isProductEditorEnabled(): Promise<boolean> {
 
 export async function getProductMasterMap(): Promise<ProductMasterMap> {
   return parseProductMasterMap(await getSettingValue(PRODUCT_MASTER_SETTING))
+}
+
+/**
+ * THE GROUPS THE IMS HAS EVER MASTERED, as a JSON list of group names. Written by whatever writes `product_master_groups` (the cut-over; not built yet) and by nothing else, and never shortened:
+ * the import overwrites rows of a group that went back to WooCommerce only on an explicit confirmation.
+ */
+export const PRODUCT_MASTER_ONCE_IMS_SETTING = 'product_master_groups_once_ims'
+
+/** No setting stored: no group has been. A value that cannot be read counts as every group, so that nothing is overwritten by mistake. */
+export async function getOnceImsGroups(): Promise<ProductMasterGroup[]> {
+  const value = await getSettingValue(PRODUCT_MASTER_ONCE_IMS_SETTING)
+  if (value === null || value === undefined || value === '') return []
+  let stored: unknown = null
+  try {
+    stored = JSON.parse(value)
+  } catch {
+    // Unreadable.
+  }
+  if (!Array.isArray(stored) || !stored.every((name) => (PRODUCT_MASTER_GROUPS as readonly unknown[]).includes(name))) return [...PRODUCT_MASTER_GROUPS]
+  return PRODUCT_MASTER_GROUPS.filter((group) => stored.includes(group))
 }

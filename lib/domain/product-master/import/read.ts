@@ -50,7 +50,8 @@ export type WooAttributeRead = {
 
 export type WooProductRead = {
   externalId: string
-  locale: ShopLocale
+  /** Null only for a variation the shop has filed under no language: it is read as its parent's, and listed. */
+  locale: ShopLocale | null
   /** `simple`, `variable`, `variation` or another product type of the shop. */
   type: string
   parentExternalId: string | null
@@ -156,7 +157,7 @@ const term = z.strictObject({
 
 const product = z.strictObject({
   id: externalId,
-  locale: z.enum(SHOP_LOCALES),
+  locale: z.enum(SHOP_LOCALES).nullable(),
   type: z.string().min(1).max(40),
   parent_id: externalId.nullable(),
   status: z.string().min(1).max(40),
@@ -267,6 +268,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
       const parsed = product.safeParse(answer.data.product)
       if (!parsed.success) return invalid(subject, parsed.error)
       const p = parsed.data
+      if (p.locale === null && p.type !== 'variation') return { ok: false, code: 'unreadable', message: `${subject}: the answer of the shop does not hold what it should in locale.` }
       // Another product's answer would be taken over as this one's.
       if (p.id !== id) return failed('unreadable', subject)
       return {
