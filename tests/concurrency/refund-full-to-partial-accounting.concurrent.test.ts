@@ -247,6 +247,32 @@ test('unshipped, the reversal never queued, the full refund deleted: the stuck U
   }))
 })
 
+test('a parked reversal is named once, by its own finding: only what is stuck beyond it is called stranded', { skip }, async () => {
+  await withShopOrder({ stock: 0 }, (s) => withRefundDelete(s, async () => {
+    await s.batch()
+    await fullRefundThenDelete(s)
+    await refundShipping(s)
+    const refund = await s.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId, deletedAt: null }, select: { id: true } })
+    const amounts = async () => {
+      const all = await findings(s)
+      const parked = all.find((finding) => finding.code === 'sales_order_refund_unearned_reversal_parked')
+      const stranded = all.find((finding) => finding.code === 'sales_order_deferred_revenue_stranded')
+      return {
+        parked: (parked?.details as { unearnedReversalParkedAmount?: number } | undefined)?.unearnedReversalParkedAmount,
+        stranded: (stranded?.details as { openAmount?: number } | undefined)?.openAmount,
+      }
+    }
+    const park = (amount: number | null, reversed: number) => s.db.salesOrderRefund.update({ where: { id: refund.id }, data: { unearnedReversalParkedAmount: amount, unearnedReversedAmount: reversed } })
+    await park(50, 0)
+    assert.deepEqual(await amounts(), { parked: 50, stranded: undefined }, 'a journal by hand would post what the release posts')
+    await park(30, 0)
+    assert.deepEqual(await amounts(), { parked: 30, stranded: 20 })
+    // Released for less than was parked (the balance is measured again then): the rest is stranded.
+    await park(null, 25)
+    assert.deepEqual(await amounts(), { parked: undefined, stranded: 25 })
+  }))
+})
+
 /** A2 posts, then the allocation record is lost: a full refund cannot prove the basis and keeps the A2 mark. */
 async function batchThenLoseAllocationRecord(s: ShopRefundScenario) {
   await s.batch()

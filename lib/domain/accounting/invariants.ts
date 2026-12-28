@@ -668,6 +668,9 @@ function strandedDeferredRevenue(order: StrandedDeferralRow): number {
   const recognised = order.shipments
     .filter((shipment) => shipment.shipmentJournalDate != null)
     .reduce((sum, shipment) => sum + decimalToNumber(shipment.revenueRecognizedAmount), 0)
+  // A PARKED reversal is still in Unearned Revenue, but not stranded: it is reported on its own (critical, with its amount) by
+  // sales_order_refund_unearned_reversal_parked, and "Confirm in Xero" posts it. Counting it here too would ask for a journal
+  // by hand that the release then posts a second time. Once released it counts at the amount that was really reversed.
   const givenBack = order.refunds.reduce((sum, refund) => sum + decimalToNumber(refund.unearnedReversedAmount ?? 0) + decimalToNumber(refund.unearnedReversalParkedAmount ?? 0), 0)
   return Math.round((decimalToNumber(order.unearnedRevenueAmount) - decimalToNumber(order.revenueDeferralUnwoundAmount ?? 0) - recognised - givenBack) * 100) / 100
 }
