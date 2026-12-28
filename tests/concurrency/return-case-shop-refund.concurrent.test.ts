@@ -1211,6 +1211,104 @@ test('store credit: with the Sales Invoices switch and the parity switch off, th
   }))
 })
 
+const moneyMarker = (payload: unknown) => (payload as { imsRefundMoneyCheck?: { givenBackForeign: string; orderId: string; currency: string } } | null)?.imsRefundMoneyCheck
+
+/** A refund parked for another reason on an order part paid with store credit, and "Record manually" for its row. */
+async function parkedForAnotherReason(w: CaseRefundWorld, shop: Shop) {
+  const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
+  await partPaidRefund(w, 'OPEN')
+  const id = wcId()
+  assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
+  const [park] = await parks(w)
+  return { id, park: park!, record: () => recordRefundParkManually(park!.id, [{ lineId: w.lines[0]!, lineKind: 'sale', grossAmountForeign: 24 }], 'checked in the shop') }
+}
+
+test('store credit: money figures shown for another order or currency acknowledge nothing and are not carried over', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      const { id, park, record } = await parkedForAnotherReason(w, shop)
+      assert.equal((await record()).success, false)
+      const tamper = async (change: { orderId?: string; currency?: string }) => {
+        const [now] = await parks(w)
+        const payload = now!.payload as Record<string, unknown>
+        await w.db.shoppingSyncLog.update({ where: { id: park.id }, data: { payload: { ...payload, imsRefundMoneyCheck: { ...moneyMarker(payload)!, ...change } } as never } })
+      }
+      for (const change of [{ orderId: 'another-order' }, { currency: 'EUR' }]) {
+        await tamper(change)
+        const refused = await record()
+        assert.equal(refused.success, false, `${JSON.stringify(change)} ${JSON.stringify(refused)}`)
+        assert.equal((await liveRefunds(w)).length, 1)
+        // What the refusal stamps is this order's and this currency's.
+        const stamped = moneyMarker((await parks(w))[0]!.payload)!
+        assert.deepEqual([stamped.orderId, stamped.currency], [w.s.orderId, 'GBP'])
+      }
+      await tamper({ orderId: 'another-order' })
+      await w.db.shoppingSyncLog.update({ where: { id: park.id }, data: { status: 'PENDING' } })
+      assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
+      const [rewritten] = await parks(w)
+      assert.equal(moneyMarker(rewritten!.payload), undefined)
+      assert.doesNotMatch(rewritten!.errorMessage ?? '', /49\.00/)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+/** Runs "Record manually" while the order is locked, and writes `change` to the row before letting it on: after its first read, before its own write. */
+async function recordAcrossARewrite(w: CaseRefundWorld, record: () => Promise<{ success: boolean }>, parkId: string, change: Record<string, unknown>) {
+  let running: Promise<{ success: boolean }> | undefined
+  await w.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${w.s.orderId} FOR UPDATE`
+    const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`
+    running = record()
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      const [{ blocked }] = await w.db.$queryRaw<Array<{ blocked: number }>>`SELECT count(*)::int AS blocked FROM pg_stat_activity WHERE datname = current_database() AND ${pid}::int = ANY (pg_blocking_pids(pid))`
+      if (blocked > 0) break
+      assert.ok(Date.now() < deadline, 'PRECONDITION NOT REACHED: nothing waited for the order lock')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    await tx.shoppingSyncLog.update({ where: { id: parkId }, data: change as never })
+  }, { timeout: 30_000 })
+  return running!
+}
+
+test('store credit: a refused Record manually keeps what the sync wrote to the row meanwhile', { skip }, async () => {
+  const { CASE_PARK_MARK, STORE_CREDIT_PARK_MARK } = await import('@/lib/domain/sales/shop-refund-question')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      const { park, record } = await parkedForAnotherReason(w, shop)
+      const newer = `Newer words from the sync: part of it ${STORE_CREDIT_PARK_MARK}. ${CASE_PARK_MARK}`
+      const refused = await recordAcrossARewrite(w, record, park.id, { errorMessage: newer, payload: { ...(park.payload as object), readAgain: true } })
+      assert.equal(refused.success, false, JSON.stringify(refused))
+      const [now] = await parks(w)
+      assert.match(now!.errorMessage ?? '', /49\.00 GBP in money/)
+      assert.ok(now!.errorMessage!.endsWith(`It was parked because: ${newer}`), now!.errorMessage!)
+      assert.equal((now!.payload as { readAgain?: boolean }).readAgain, true)
+      assert.equal(moneyMarker(now!.payload)?.givenBackForeign, '49.00')
+      // Refused again, the reason is still said once.
+      assert.equal((await record()).success, true)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a refused Record manually writes nothing to a row that is no longer open', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    try {
+      const { park, record } = await parkedForAnotherReason(w, shop)
+      const refused = await recordAcrossARewrite(w, record, park.id, { status: 'SYNCED', errorMessage: 'closed meanwhile' })
+      assert.equal(refused.success, false, JSON.stringify(refused))
+      const row = await w.db.shoppingSyncLog.findUniqueOrThrow({ where: { id: park.id } })
+      assert.equal(row.errorMessage, 'closed meanwhile')
+      assert.equal(moneyMarker(row.payload), undefined)
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
 test('store credit: a refund parked for another reason is refused with the money figures before it is recorded, again when they have grown', { skip }, async () => {
   const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
   await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
@@ -1237,7 +1335,9 @@ test('store credit: a refund parked for another reason is refused with the money
       assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'handled-unapplied-resolvable')
       await w.db.shoppingSyncLog.update({ where: { id: park!.id }, data: { status: 'PENDING' } })
       assert.equal((await shop.deliver(unitsRefund(id, 2))).outcome, 'quarantined-refusal')
-      assert.equal(((await parks(w))[0]!.payload as { imsRefundMoneyCheck?: { givenBackForeign: string } }).imsRefundMoneyCheck?.givenBackForeign, '49.00')
+      assert.equal(moneyMarker((await parks(w))[0]!.payload)?.givenBackForeign, '49.00')
+      // The row's words are the sync's new ones, and the person still reads the figure in them.
+      assert.match((await parks(w))[0]!.errorMessage ?? '', /49\.00 GBP in money/)
 
       await pay(5)
       await refusedWith(/54\.00 GBP in money/)

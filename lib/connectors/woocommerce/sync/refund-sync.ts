@@ -2,7 +2,7 @@
  * WooCommerce → IMS refund sync.
  */
 
-import { readRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
+import { readRefundMoneyCheck, withoutRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
 import { cancelledOrderParkMessage, findUnfinishedCancelledRefund, UNFINISHED_REFUND_PARK_MARK, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import type { RefundUnitSplit } from '@/lib/domain/sales/refund-service'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -721,7 +721,7 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
   // Settled by a person meanwhile (under this lock): no new park, or the question would be asked again.
   if (await isShopRefundSettledOutside(tx, input.soId, input.externalId)) return
 
-  const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
+  const rows = await tx.$queryRaw<Array<{ id: string; currency: string }>>`SELECT id, currency FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
   if (rows.length === 0) return
 
   // The order row lock SERIALIZES every park write for this refund's order, so the findFirst reliably
@@ -737,9 +737,16 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
     }
     // A question a return case asks stays until it is answered: a refused "separate refund" says why on the case and leaves the row as it was.
     if (existing.status === 'QUARANTINED' && existing.errorMessage?.includes(CASE_PARK_MARK) && !input.errorMessage.includes(CASE_PARK_MARK)) return
-    // A money figure already shown to a person stays on the row when the shop's refund is read again.
-    const shown = readRefundMoneyCheck(existing.payload)
-    const kept = data.payload !== undefined && !readRefundMoneyCheck(data.payload) ? { ...data, payload: withRefundMoneyCheck(data.payload, shown) } : data
+    // A money figure already shown to a person stays on the row, and in its words, when the shop's refund is read again. One shown for another order or currency does not.
+    const of = { orderId: input.soId, currency: rows[0]!.currency }
+    const shown = readRefundMoneyCheck(existing.payload, of)
+    const payload = data.payload !== undefined ? data.payload : existing.payload
+    let kept: typeof data = data
+    if (shown && !readRefundMoneyCheck(data.payload, of)) {
+      kept = { ...data, errorMessage: `${input.errorMessage} Already shown on this row: ${shown.givenBackForeign} ${shown.currency} in money would have been paid back on this order.`, payload: withRefundMoneyCheck(payload, { ...shown, parkedFor: input.errorMessage }) as never }
+    } else if (!readRefundMoneyCheck(payload, of) && withoutRefundMoneyCheck(payload) !== payload) {
+      kept = { ...data, payload: withoutRefundMoneyCheck(payload) as never }
+    }
     await tx.shoppingSyncLog.update({ where: { id: existing.id }, data: kept })
   } else {
     await tx.shoppingSyncLog.create({ data })
@@ -2065,7 +2072,7 @@ export async function syncWcRefund(
         // Record-manually path reconciles the credit note it raises against the GROSS amount in this
         // payload; a park without it has no figure to check against, so the completion path it advertises
         // cannot run. This is the non-uniform-tax refusal — the commonest quarantine there is.
-        payload: withRefundMoneyCheck(wcRefund, result.moneyBackAboveTotal ? { givenBackForeign: result.moneyBackAboveTotal } : null),
+        payload: withRefundMoneyCheck(wcRefund, result.moneyBackAboveTotal ? { givenBackForeign: result.moneyBackAboveTotal, orderId: so.id, currency: so.currency } : null),
       })
       // A quarantine is a refusal only an operator can clear; a FAILED park is this order's own
       // retryable state and a later delivery may well apply it.

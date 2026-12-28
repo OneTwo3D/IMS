@@ -419,6 +419,15 @@ test('a verified reassign moves the park to its true owner and makes it retryabl
   assert.equal(row.id, 'log-1')
 })
 
+test('money figures shown on the wrong order do not go with the park to the right one', async () => {
+  const recover = await loadAction()
+  const refund = { id: 7001, amount: '24.00' }
+  state.parks = [parkRow({ payload: { ...refund, imsRefundMoneyCheck: { code: 'refund_money_above_order_total', givenBackForeign: '49.00', orderId: 'order-B', currency: 'GBP' } } })]
+  const result = await recover('log-1', { observedOrderId: 'order-B', outcome: 'REASSIGN', wcOrderId: 1001 })
+  assert.equal(result.success, true, JSON.stringify(result))
+  assert.deepEqual(stored().payload, refund)
+})
+
 test('the reassign is serialized on the SAME per-refund key the refund create and park create take', async () => {
   const recover = await loadAction()
   await recover('log-1', { observedOrderId: 'order-B', outcome: 'REASSIGN', wcOrderId: 1001 })

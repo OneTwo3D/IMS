@@ -145,18 +145,31 @@ export type RefundMoneyCheck = {
   code: 'refund_money_above_order_total'
   /** The money that would have been paid back, as shown, order currency. */
   givenBackForeign: string
+  /** The order and currency the figure was worked out for: on any other it acknowledges nothing. */
+  orderId: string
+  currency: string
   /** The message the row carried for another reason, kept beside the money one. */
   parkedFor?: string
 }
 const MONEY_CHECK_KEY = 'imsRefundMoneyCheck'
 
-export function readRefundMoneyCheck(payload: unknown): RefundMoneyCheck | null {
+/** The figure on a parked row, where it was shown for this order in this currency. */
+export function readRefundMoneyCheck(payload: unknown, of: { orderId: string; currency: string }): RefundMoneyCheck | null {
   const check = (payload as { [MONEY_CHECK_KEY]?: RefundMoneyCheck } | null | undefined)?.[MONEY_CHECK_KEY]
-  return check?.code === 'refund_money_above_order_total' && typeof check.givenBackForeign === 'string' ? check : null
+  if (check?.code !== 'refund_money_above_order_total' || typeof check.givenBackForeign !== 'string') return null
+  return check.orderId === of.orderId && check.currency === of.currency ? check : null
 }
 
 /** `payload` with that record on it; unchanged where there is none to put. */
 export function withRefundMoneyCheck<T>(payload: T, check: Omit<RefundMoneyCheck, 'code'> | null): T {
   if (!check || payload === null || typeof payload !== 'object') return payload
   return { ...payload, [MONEY_CHECK_KEY]: { code: 'refund_money_above_order_total', ...check } }
+}
+
+/** `payload` with no such record on it. */
+export function withoutRefundMoneyCheck<T>(payload: T): T {
+  if (payload === null || typeof payload !== 'object' || !(MONEY_CHECK_KEY in payload)) return payload
+  const rest = { ...(payload as Record<string, unknown>) }
+  delete rest[MONEY_CHECK_KEY]
+  return rest as T
 }

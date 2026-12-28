@@ -639,6 +639,8 @@ export function refundParkRecoveryNote(
  * IMS has of what WooCommerce sent. Destroying it as a side effect of correcting the order link
  * would throw away evidence about a refund whose money has already left the business.
  *
+ * The one thing the caller takes out of it is IMS's own record of a money figure shown to a person, which was worked out for the order the park leaves.
+ *
  * The row keeps its id, so the exception inbox shows one row that MOVED rather than one that
  * vanished and another that appeared — and the partial unique index is untouched, because it is
  * keyed on (connector, externalId), neither of which changes.
