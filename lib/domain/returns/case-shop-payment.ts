@@ -23,6 +23,7 @@ import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { netForPaidGross } from '@/lib/domain/sales/refund-paid-gross'
 import { settledOutsideImsNote, SETTLED_OUTSIDE_IMS_NOTE_PREFIX } from '@/lib/domain/sales/refund-cn-parity'
 import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
@@ -32,7 +33,7 @@ import {
   finishSettledRefund, prepareRefundSettlement, queueSettledRefundAccounting, recordRefundSettlementTx, SettlementRefused, SETTLEMENT_TX_OPTIONS,
 } from '@/lib/domain/sales/refund-settlement'
 import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, SHOP_REFUND_REST_PAID_EVENT, STORE_CREDIT_PARK_MARK, readCaseShopState, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
-import { closeShopRefundTask, readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
+import { closeShopRefundTask, readRefundGrossForeign, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 
 export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE'
 
@@ -150,28 +151,36 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
       const asked = refund.paidGrossForeign != null ? toDecimal(refund.paidGrossForeign) : await readRefundGrossForeign(tx, refundId, postedCodes)
       if (!asked) throw new SettlementRefused('The amount including VAT cannot be worked out for this refund.')
       const amount = paid.amount.toDecimalPlaces(digits)
-      const equal = amount.equals(asked)
+      // The money part of it, which is all a shop refund pays where store credit pays the rest.
+      const storeCredit = await readOrderStoreCredit(tx, orderId, refundId)
+      const due = splitRefund(storeCredit, asked)?.money ?? asked
+      // More money than was paid for the order cannot be this refund's payment: the rest of such an order is store credit.
+      if (waiting && storeCredit && storeCredit.credit.gt(0) && amount.gt(storeCredit.moneyLeft)) {
+        throw new SettlementRefused(`Part of this order was paid with store credit, so no more than ${storeCredit.moneyLeft.toFixed(digits)} ${refund.order.currency} can be paid back in money for this refund. Check the WooCommerce refund; if it is a separate one, answer that it is a separate refund. Nothing was changed.`)
+      }
+      const equal = amount.equals(due)
       const overstated = input.answer === 'ONLY_THIS'
       // Only a refund recorded as paid IN THE SHOP (still expecting its shop refund, as the page reads it): one paid from the bank
       // was paid whatever the shop says it paid. Read under the order lock.
-      if (overstated && !(!waiting && amount.lt(asked) && (await readCaseShopState(tx, orderId))?.paidInShop.some((entry) => entry.refundId === refundId))) {
+      if (overstated && !(!waiting && amount.lt(due) && (await readCaseShopState(tx, orderId))?.paidInShop.some((entry) => entry.refundId === refundId))) {
         throw new SettlementRefused('This answer is for a refund recorded as paid in the shop with more than the shop paid.')
       }
-      if (!waiting && !equal && !overstated) throw new SettlementRefused(`This refund is already recorded as paid with ${asked.toFixed(digits)} including VAT. Nothing was changed.`)
+      if (!waiting && !equal && !overstated) throw new SettlementRefused(`This refund is already recorded as paid with ${due.toFixed(digits)} including VAT. Nothing was changed.`)
       correction = overstated
-        ? withLedgerCheck(`The refund is recorded as paid with ${asked.toFixed(digits)} ${refund.order.currency} and only ${amount.toFixed(digits)} was paid: nothing was booked again. Correct the credit note and the payment in the accounting system by ${asked.sub(amount).toFixed(digits)} ${refund.order.currency}.`)
+        ? withLedgerCheck(`The refund is recorded as paid with ${due.toFixed(digits)} ${refund.order.currency} and only ${amount.toFixed(digits)} was paid: nothing was booked again. Correct the credit note and the payment in the accounting system by ${due.sub(amount).toFixed(digits)} ${refund.order.currency}.`)
         : undefined
-      if (input.answer === 'REST_FOLLOWS' && !(waiting && amount.lt(asked))) throw new SettlementRefused('A rest follows only when less was paid than was requested.')
+      if (input.answer === 'REST_FOLLOWS' && !(waiting && amount.lt(due))) throw new SettlementRefused('A rest follows only when less was paid than was requested.')
 
       const linked = await tx.salesOrderRefund.updateMany({ where: { id: refundId, externalRefundId: null, deletedAt: null }, data: { externalRefundId: wcRefundId } })
       if (linked.count === 0) throw new SettlementRefused(GONE)
       await closeShopRefundTask(tx, refundId, input.actorId)
+      await refreshShopRefundSplits(tx, orderId)
       await tx.shoppingSyncLog.updateMany({
         where: { ...activeRefundParkWhere(), externalId: String(wcRefundId), entityId: orderId },
         data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
       })
       // What a "only this was paid" leaves unpaid is kept, so that the rest is not credited again if it is paid later.
-      const shortGross = overstated ? { shortGross: asked.sub(amount).toFixed(digits) } : {}
+      const shortGross = overstated ? { shortGross: due.sub(amount).toFixed(digits) } : {}
       await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_LINKED_EVENT, now: new Date(), actorId: input.actorId, data: { refundId, externalRefundId: wcRefundId, ...shortGross } })
 
       let queue = false
@@ -195,8 +204,8 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
         tag: 'sync',
         action: 'wc_refund_confirmed_settles_ims_refund',
         level: correction ? 'WARNING' : 'INFO',
-        description: `WooCommerce refund ${wcRefundId} (${amount.toFixed(digits)} ${refund.order.currency}) was confirmed by a person on return case ${found.number} as the payment of its refund of ${asked.toFixed(digits)}.`
-          + (input.answer === 'REST_FOLLOWS' ? ` A second request is made for the remaining ${asked.sub(amount).toFixed(digits)}.` : '')
+        description: `WooCommerce refund ${wcRefundId} (${amount.toFixed(digits)} ${refund.order.currency}) was confirmed by a person on return case ${found.number} as the payment of its refund of ${due.toFixed(digits)}.`
+          + (input.answer === 'REST_FOLLOWS' ? ` A second request is made for the remaining ${asked.sub(amount).toFixed(digits)}${asked.gt(due) ? `: ${due.sub(amount).toFixed(digits)} in money and ${asked.sub(due).toFixed(digits)} in store credit` : ''}.` : '')
           + (waiting ? ' No second credit note was raised.' : ' Nothing was booked again.')
           + (correction ? ` ${correction}` : ''),
         metadata: { shoppingSyncLogId: input.parkId, externalRefundId: wcRefundId, imsRefundId: refundId, returnCaseId: input.caseId },

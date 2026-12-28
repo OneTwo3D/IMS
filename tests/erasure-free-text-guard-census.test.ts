@@ -98,7 +98,8 @@ const WRITERS: Record<string, Record<string, number>> = {
     // Stamps `deferralAdjustmentRef`, a daily-batch journal reference: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
     'lib/connectors/xero/daily-sync.ts': 1,
     // Sets `externalRefundId` (a WooCommerce refund id) when a person confirms a storefront refund settles an IMS refund: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
-    'lib/domain/sales/shop-refund-tasks.ts': 1,
+    // The second write stores the confirmed amount in `paidGrossForeign` where store credit counts: an amount, pinned all the same.
+    'lib/domain/sales/shop-refund-tasks.ts': 2,
     // Set `externalRefundId` when a shop refund is matched to a case's refund, and `returnCaseId` on the second request: ids, no free text.
     'lib/domain/sales/shop-refund-case-link.ts': 1,
     'lib/domain/returns/case-shop-payment.ts': 1,

@@ -6,6 +6,7 @@
  * charged on shipping. A fee: at its fee line's VAT. Goodwill: at the order's average VAT.
  */
 import { currencyMinorUnits, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { countedStoreCredit, orderRefundTotals } from '@/lib/domain/sales/refund-remaining'
 
 export type MoneyLine = {
   /** Units that count: approved, or asked for while undecided (never more than the line has). */
@@ -26,6 +27,8 @@ export type MoneyAmount = {
 
 export type MoneyOrder = {
   totalForeign: DecimalInput
+  storeCreditForeign: unknown
+  storeCreditAssessment: unknown
   taxForeign: DecimalInput
   shippingForeign: DecimalInput
   taxRatePercent: DecimalInput | null
@@ -74,7 +77,7 @@ export function returnCaseMoney(lines: readonly MoneyLine[], amounts: readonly M
   const amountGross = amounts.map((amount) => {
     const rate = amount.kind === 'SHIPPING' ? shippingRate
       : amount.kind === 'FEE' && amount.feeLine ? rateOf(amount.feeLine.taxForeign, amount.feeLine.totalForeign)
-        : rateOf(order.taxForeign, toDecimal(order.totalForeign).sub(toDecimal(order.taxForeign)))
+        : rateOf(order.taxForeign, orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net)
     return gross(toDecimal(amount.agreedNet), rate)
   })
   const total = [...itemGross, ...amountGross].reduce((sum, value) => sum.add(value), ZERO)

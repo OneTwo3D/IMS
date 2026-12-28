@@ -1,5 +1,6 @@
 'use server'
 
+import { readRefundMoneyCheck, withoutRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
 import { giftCardAdvice } from '@/lib/domain/sales/gift-card-refund-rules'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import {
@@ -3798,6 +3799,7 @@ export async function recordRefundParkManually(
 
     const restockedUnits = refundLines.reduce((sum, line) => sum + line.qty, 0)
     const { createRefund } = await import('@/app/actions/sales')
+    const moneyShown = readRefundMoneyCheck(park.payload, { orderId: order.id, currency: order.currency })
     const result = await createRefund(
       order.id,
       // `grossForeign` is carried alongside for the audit record only — the ledger takes net.
@@ -3830,6 +3832,9 @@ export async function recordRefundParkManually(
         enforcePerTargetBalances: true,
         // An operator recording a parked storefront refund has looked at it: a live removal credit note on the order does not block it (the ceilings still apply).
         acknowledgeRemovalCreditNote: true,
+        shopRefundAmountForeign: parkedGross.toNumber(),
+        // Only what the row has already shown the person is acknowledged: the writer refuses a higher figure, and the row then shows it.
+        ...(moneyShown ? { moneyAboveTotalSeenForeign: Number(moneyShown.givenBackForeign) } : {}),
         // Codex r4 #2: and fence the POSTING identity to the one the gross was converted at. The
         // ledger re-resolves and re-prices each target under the same lock and refuses the whole
         // credit note if either has moved, so the two reads can never disagree in a committed refund.
@@ -3837,6 +3842,28 @@ export async function recordRefundParkManually(
       },
     )
     if (!result.success) {
+      const figure = result.moneyBackAboveTotal
+      if (figure) {
+        // The row is read again under the locks the refund sync writes it under (the refund's, then the order's), so what it wrote meanwhile stays.
+        await db.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${park.externalId}`}))`
+          const [locked] = await tx.$queryRaw<Array<{ currency: string }>>`SELECT currency FROM "sales_orders" WHERE id = ${park.entityId} FOR UPDATE`
+          if (!locked) return
+          const where = { id: park.id, ...REFUND_PARK_WHERE, entityId: park.entityId, status: 'QUARANTINED' as const }
+          const row = await tx.shoppingSyncLog.findFirst({ where, select: { errorMessage: true, payload: true } })
+          if (!row) return
+          const of = { orderId: park.entityId!, currency: locked.currency }
+          const shown = readRefundMoneyCheck(row.payload, of)
+          const parkedFor = shown ? shown.parkedFor : row.errorMessage ?? undefined
+          await tx.shoppingSyncLog.updateMany({
+            where,
+            data: {
+              errorMessage: `${result.error}${parkedFor ? ` It was parked because: ${parkedFor}` : ''}`,
+              payload: withRefundMoneyCheck(row.payload, { ...of, givenBackForeign: figure, ...(parkedFor ? { parkedFor } : {}) }) as never,
+            },
+          })
+        })
+      }
       // The park stays QUARANTINED and visible — the operator can fix the allocation and try again.
       return { success: false, error: result.error ?? 'The refund could not be recorded.' }
     }
@@ -4364,6 +4391,13 @@ export async function recoverRefundSyncPark(
       // The fence's second half, and the only write. Conditioned on the park still being on the order
       // the operator judged AND still actionable, so a concurrent resolve, retry or re-park is not
       // overwritten by a conclusion formed about the row as it was.
+      // A money figure shown for the order the park leaves is not one for the order it goes to.
+      let moved = {}
+      if (assertion.outcome === 'REASSIGN') {
+        const row = await tx.shoppingSyncLog.findFirst({ where: { ...activeRefundParkWhere(), id: park.id }, select: { payload: true } })
+        const payload = withoutRefundMoneyCheck(row?.payload)
+        if (payload !== row?.payload) moved = { payload: payload as never }
+      }
       const updated = await tx.shoppingSyncLog.updateMany({
         where: {
           // o3d-272i: the shared park predicate, which is also the one REFUND_PARK_WHERE listed this
@@ -4377,7 +4411,7 @@ export async function recoverRefundSyncPark(
           entityId: park.entityId,
         },
         data: assertion.outcome === 'REASSIGN'
-          ? buildRefundParkReassignData(targetOrderId as string, note, now)
+          ? { ...buildRefundParkReassignData(targetOrderId as string, note, now), ...moved }
           : buildRefundParkDismissData(note, now),
       })
       if (updated.count !== 1) {

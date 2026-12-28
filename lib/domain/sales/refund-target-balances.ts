@@ -15,6 +15,7 @@
  * gets a named, immediate refusal instead of a generic one. One implementation, so the two can't drift.
  */
 
+import { countedStoreCredit, orderRefundTotals, type StoreCreditFacts } from '@/lib/domain/sales/refund-remaining'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 /** Half a currency minor unit — these are penny comparisons on 2dp figures. */
@@ -228,12 +229,17 @@ export function publicRefundLineRefusal(lines: readonly { lineId?: string | null
   return null
 }
 
+/** What the order was paid before VAT in its own currency: money plus counted store credit (`orderRefundTotals`), less VAT, never below 0. */
+export function netPaidForeign(order: { totalForeign: DecimalInput; taxForeign: DecimalInput } & StoreCreditFacts): number {
+  return orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net.toNumber()
+}
+
 /**
  * Whether an operator refund's NET, in the order currency, would pass what the order was paid before VAT in that currency (the column a
  * foreign credit note posts), with every earlier refund row counted. ONE rule for the refund writer and for what the order page offers.
  */
-export function exceedsNetPaidForeign(order: { totalForeign: number; taxForeign: number }, priorNetForeign: number, newNetForeign: number): boolean {
-  return priorNetForeign + newNetForeign > Math.max(0, order.totalForeign - order.taxForeign) + REFUND_TARGET_BALANCE_EPSILON
+export function exceedsNetPaidForeign(order: Parameters<typeof netPaidForeign>[0], priorNetForeign: number, newNetForeign: number): boolean {
+  return priorNetForeign + newNetForeign > netPaidForeign(order) + REFUND_TARGET_BALANCE_EPSILON
 }
 
 /** One minor unit of the currency, and never less than the half penny (0.005) that both checks allow any currency: a unit of 0.001 is finer. */

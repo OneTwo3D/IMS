@@ -2,6 +2,7 @@
 
 import { db } from '@/lib/db'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { refundSplitText } from '@/lib/domain/sales/refund-split-text'
 import { SHOP_REFUND_CONNECTOR } from '@/lib/domain/sales/shop-refund-tasks'
 import type { WmsOperatorTaskPayload } from '@/lib/domain/wms/operator-tasks'
 
@@ -32,7 +33,9 @@ function describe(task: { id: string; orderId: string; queryText: string; payloa
     orderId: task.orderId,
     orderNumber: task.order.orderNumber ?? task.orderId,
     creditNoteNumber: refund?.creditNoteNumber ?? null,
-    amountText: refund ? (refund.grossForeign !== null ? `${refund.grossForeign} ${refund.currency}` : `${refund.netForeign} ${refund.currency} before tax`) : '',
+    amountText: !refund ? ''
+      : refund.moneyForeign !== undefined && refund.storeCreditForeign !== undefined ? refundSplitText(`${refund.moneyForeign} ${refund.currency}`, `${refund.storeCreditForeign} ${refund.currency}`)
+        : refund.grossForeign !== null ? `${refund.grossForeign} ${refund.currency}` : `${refund.netForeign} ${refund.currency} before tax`,
     queryText: task.queryText,
     createdAt: task.createdAt.toISOString(),
   }

@@ -15,6 +15,43 @@ export function fullRefundAllowance(orderTotal: DecimalInput): Decimal {
 
 const MAX_ALLOWANCE = '0.05'
 
+/** The store credit fields of an order: `storeCreditForeign` is gross, in the order currency. */
+export type StoreCreditFacts = { storeCreditForeign: unknown; storeCreditAssessment: unknown }
+
+/**
+ * THE STORE CREDIT THAT COUNTS as part of what the order sold, in its own currency. Only credit the WooCommerce import ASSESSED counts: it is the
+ * only one proved to be a payment on top of `totalForeign` (order-evidence.ts). Credit held for review or never assessed counts as nothing, which
+ * keeps the lower refund ceiling (`uncountedStoreCreditReason` says why).
+ */
+export function countedStoreCredit(order: StoreCreditFacts): Decimal {
+  return order.storeCreditAssessment === 'ASSESSED' ? positiveCredit(order.storeCreditForeign) : toDecimal(0)
+}
+
+/** Why the order's store credit is not in what can be refunded, as a sentence; null where it has none or it counts. */
+export function uncountedStoreCreditReason(order: StoreCreditFacts, currency?: string | null): string | null {
+  const credit = positiveCredit(order.storeCreditForeign)
+  if (credit.isZero() || order.storeCreditAssessment === 'ASSESSED') return null
+  const why = order.storeCreditAssessment === 'REVIEW_REQUIRED' ? 'the order is held for store-credit review' : 'the import never assessed it'
+  return `The order's store credit of ${credit.toFixed(2)}${currency ? ` ${currency}` : ''} is not counted in what can be refunded, because ${why}.`
+}
+
+function positiveCredit(value: unknown): Decimal {
+  const credit = toDecimal((value ?? 0) as DecimalInput)
+  return credit.gt(0) ? credit : toDecimal(0)
+}
+
+/**
+ * WHAT AN ORDER SOLD, AND WHAT OF IT CAME AS MONEY. `total` includes VAT and is what was left to pay after store credit; `tax` is the VAT on all of
+ * it; `storeCredit` is the COUNTED credit (`countedStoreCredit`) in the same currency. Refunds (credit notes) may reach `gross`, or `net` without
+ * VAT; money may reach only `money`, and what is above it goes back as store credit.
+ */
+export function orderRefundTotals(order: { total: DecimalInput; tax: DecimalInput | null | undefined; storeCredit: DecimalInput }) {
+  const money = toDecimal(order.total)
+  const gross = money.plus(toDecimal(order.storeCredit))
+  const net = gross.minus(toDecimal(order.tax ?? 0))
+  return { net: net.lt(0) ? toDecimal(0) : net, gross, money }
+}
+
 /**
  * An order in its own currency. Lines, shipping and refund rows are without VAT; `totalForeign` includes VAT and is what was left to pay after
  * store credit, `storeCreditForeign` (gross, never negative); `refunds` holds every refund not deleted.

@@ -214,6 +214,7 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
           taxBase: true,
           storeCreditForeign: true,
           storeCreditAssessment: true,
+          fxRateToBase: true,
           customer: { select: { gdprAnonymisedAt: true } },
         },
       },
@@ -263,7 +264,7 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
 
   // The other refunds on the order: the status must be recomputable after this one goes.
   const remaining = await tx.salesOrderRefund.findMany({ where: { orderId: refund.orderId, id: { not: refund.id }, deletedAt: null }, select: { totalBase: true, totalsBasis: true } })
-  const dispositionAfter = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
+  const dispositionAfter = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, orderStoreCreditForeign: order.storeCreditForeign, orderStoreCreditAssessment: order.storeCreditAssessment, orderFxRateToBase: order.fxRateToBase, remaining })
   if (dispositionAfter === null) refusals.push(refundDeleteRefusals.legacyBasis())
   // IMS's own withdrawal is not held to this: refusing it would let a credit note for money that was received go out.
   else if (!opts.removalWithdrawal && isFullyShippedTerminalStatus(order.status)
@@ -671,11 +672,13 @@ export async function deleteSalesOrderRefund(
       await tx.salesOrderRefund.update({ where: { id: refund.id }, data: { deletedAt: now, deletedById: input.actorUserId, deleteReason: input.reason } })
 
       // ---- 6. THE ORDER'S REFUND STATUS, from the refunds that remain ----
-      const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: refund.orderId }, select: { totalBase: true, taxBase: true } })
+      const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: refund.orderId }, select: { totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true } })
       const remaining = await tx.salesOrderRefund.findMany({ where: { orderId: refund.orderId, deletedAt: null }, select: { totalBase: true, totalsBasis: true } })
-      const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
+      const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, orderStoreCreditForeign: order.storeCreditForeign, orderStoreCreditAssessment: order.storeCreditAssessment, orderFxRateToBase: order.fxRateToBase, remaining })
       if (disposition === null) throw new RefundDeleteRefused([refundDeleteRefusals.legacyBasis()])
       await tx.salesOrder.update({ where: { id: refund.orderId }, data: { refundStatus: disposition } })
+      // No `refreshShopRefundSplits` here: only an order carrying store credit has a money / credit split on its open shop refund
+      // tasks, and evaluateRefundDeletion refuses those (storeCreditOrder). Lifting that refusal needs the refresh added here.
       // Its units and money are on the order again.
       await restageReturnCasesOfOrder(tx, refund.orderId, { code: 'order_refunded', now }, { onlyIfChanged: true })
 

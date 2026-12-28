@@ -1,5 +1,8 @@
 'use server'
 
+import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
+import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
+import { readOrderStoreCredit, readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { CANCELLED_ORDER_CHARGEBACK_MESSAGE, findUnfinishedCancelledRefund } from '@/lib/domain/sales/cancelled-order-refund'
 import { awaitingShopPaymentRefusal, isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
@@ -417,6 +420,8 @@ export type SoDetail = SoRow & {
   refundShippingLeft?: number
   /** Marked fully refunded with this much NET still left (order currency); 0 otherwise. */
   refundAmountLeft?: number
+  /** An order paid partly with store credit: what a refund may still pay in money, and why the credit is not counted where it is not. */
+  refundMoney?: { creditForeign: number; moneyLeftForeign: number; notCounted: string | null } | null
   /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
   refundWaitingAccounting?: boolean
   /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
@@ -1117,6 +1122,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       ...SO_SELECT,
       // What is left to refund is measured without VAT (refundLeftToOffer).
       taxBase: true,
+      storeCreditAssessment: true,
       customerId: true,
       updatedAt: true,
       discountTaxSplit: true,
@@ -1252,6 +1258,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const partlyShipped = await isOrderPartlyShipped(db, id)
   const refundBeforeCancel = await readRefundBeforeCancel(db, id)
   const refundLeft = refundLeftToOffer(so, so.refunds)
+  const storeCredit = await readOrderStoreCredit(db, id)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
@@ -1260,6 +1267,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     refundBeforeCancel,
     refundShippingLeft: refundLeft.shipping,
     refundAmountLeft: refundLeft.amountLeft,
+    refundMoney: storeCredit ? { creditForeign: storeCredit.credit.toNumber(), moneyLeftForeign: storeCredit.moneyLeft.toNumber(), notCounted: storeCredit.notCounted } : null,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     handLinkedStatusHold: handLinkedStatusHoldRow
@@ -4376,6 +4384,10 @@ export async function createRefund(
     paymentRemovalRecordId?: string
     /** The operator confirms this refund is not the money removed from the payment, so the order's live removal credit note does not block it (see `createSalesOrderRefund`). */
     acknowledgeRemovalCreditNote?: boolean
+    /** The money a storefront refund states (internal callers only; see `createSalesOrderRefund`). */
+    shopRefundAmountForeign?: number
+    /** The money figure shown to the person recording a parked storefront refund (internal callers only; see `createSalesOrderRefund`). */
+    moneyAboveTotalSeenForeign?: number
     /** A person records a parked storefront refund on a cancelled order (internal callers only; see `createSalesOrderRefund`). */
     recordOnCancelledOrder?: { parkId: string }
     /**
@@ -4449,6 +4461,7 @@ export async function createRefund(
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
+  moneyBackAboveTotal?: string
   cancelledOrder?: true
   /** The failure was an exception (a lock timeout, a dropped connection) that a later attempt may not meet. Absent on every deliberate refusal. */
   transient?: true
@@ -4569,6 +4582,8 @@ export async function createRefund(
       chargeback: options?.chargeback,
       paymentRemovalRecordId: options?.paymentRemovalRecordId,
       acknowledgeRemovalCreditNote: options?.acknowledgeRemovalCreditNote === true,
+      ...(isInternal && options?.shopRefundAmountForeign !== undefined ? { shopRefundAmountForeign: options.shopRefundAmountForeign } : {}),
+      ...(isInternal && options?.moneyAboveTotalSeenForeign !== undefined ? { moneyAboveTotalSeenForeign: options.moneyAboveTotalSeenForeign } : {}),
       // o3d-j625: derived from the chart read above, NOT resolved a second time. Staging stamps this
       // value onto the allocation pin (`allocationProvedOnConnector`) and stamps the chart's own
       // connector onto every staged request; two independent reads could make those two disagree for
@@ -6334,6 +6349,8 @@ export async function addPayment(input: {
           fxRateToBase: true,
           paidAt: true,
           invoiceNumber: true,
+          storeCreditForeign: true,
+          storeCreditAssessment: true,
         },
       })
       if (!so) return { error: 'Order not found' }
@@ -6377,6 +6394,14 @@ export async function addPayment(input: {
         where: { orderId: input.orderId, refundId },
         select: { amount: true, currency: true },
       })
+      // AN ORDER PAID PARTLY WITH STORE CREDIT: its refunds together pay no more money than was paid for it. The rest is store credit.
+      if (refundId && countedStoreCredit(so).gt(0)) {
+        const money = await readRefundMoneyPaidBack(tx, input.orderId, { refundId, amount: input.amount })
+        if (money.gt(toDecimal(so.totalForeign).plus('0.005'))) {
+          return { error: `Part of this order was paid with store credit, so no more than ${toDecimal(so.totalForeign).toFixed(2)} ${so.currency} can be paid back in money. Give the rest as store credit.` }
+        }
+      }
+
       const totalPaid = existingPayments.reduce<Decimal>((sum, payment) => {
         if (payment.currency !== so.currency) return sum
         return addMoney(sum, payment.amount)
@@ -6453,6 +6478,8 @@ export async function addPayment(input: {
         // when they are not it is the stored one that is the receipt.
         select: { id: true, paidAt: true, amount: true },
       })
+      // Money recorded as paid on one refund is no longer money the order's other open shop tasks may ask for.
+      if (refundId && countedStoreCredit(so).gt(0)) await refreshShopRefundSplits(tx, input.orderId)
 
       // o3d-psrx — THE RECEIPT AND `paidAt` COMMIT TOGETHER, AND SOMETHING NOW DEPENDS ON THAT.
       //
@@ -6869,7 +6896,11 @@ async function removePaymentAndSettlePaidAt(
   },
 ): Promise<boolean> {
   await tx.payment.delete({ where: { id: input.paymentId } })
-  if (input.refundId) return false
+  if (input.refundId) {
+    // That money is no longer known to be paid: what the order's other open shop tasks may ask for in money follows.
+    await refreshShopRefundSplits(tx, input.orderId)
+    return false
+  }
   const remainingPayments = await tx.payment.findMany({
     where: { orderId: input.orderId, refundId: null },
     select: { amount: true, currency: true },

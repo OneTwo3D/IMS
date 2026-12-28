@@ -82,7 +82,7 @@ const ROW_SELECT = {
   id: true, number: true, kind: true, source: true, stage: true, outcome: true, receivedAt: true, decidedAt: true, rejectedAt: true, refundDueAt: true, openQuestion: true,
   order: {
     select: {
-      id: true, status: true, paidAt: true, storeCreditForeign: true, payments: { where: { refundId: null }, take: 1, select: { id: true } },
+      id: true, status: true, paidAt: true, storeCreditForeign: true, storeCreditAssessment: true, payments: { where: { refundId: null }, take: 1, select: { id: true } },
       orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
       totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
     },
