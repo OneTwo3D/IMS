@@ -33,9 +33,10 @@ async function deps() {
 type Deps = Awaited<ReturnType<typeof deps>>
 
 /** 3 units for 6000.00 (or `unitPrice` each), shipping 5.99. `refundedUnits` of them are refunded; the shipping is not. */
-async function seed(d: Deps, tag: string, refundedUnits: number, unitPrice = 2000) {
+async function seed(d: Deps, tag: string, refundedUnits: number, unitPrice = 2000, storeCredit = 0) {
   const goods = 3 * unitPrice
-  const total = Math.round((goods + 5.99) * 100) / 100
+  // Store credit is a payment: the stored order total is what was left to pay after it.
+  const total = Math.round((goods + 5.99 - storeCredit) * 100) / 100
   const warehouse = await d.db.warehouse.create({ data: { code: tag, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const connection = await d.db.wmsConnection.create({ data: { connector: 'mintsoft', label: tag, active: true }, select: { id: true } })
   await d.db.externalWmsBinding.create({
@@ -49,6 +50,7 @@ async function seed(d: Deps, tag: string, refundedUnits: number, unitPrice = 200
       orderNumber: `RG-${tag}`, status: 'PROCESSING', paidAt: new Date('2026-06-10T00:00:00Z'), shipFromWarehouseId: warehouse.id, customerName: 'Pat Example', customerEmail: 'pat@example.com', currency: 'GBP',
       shippingAddress: { line1: '1 Test Street', city: 'Leeds', postcode: 'LS1 1AA', country: 'GB' },
       shippingForeign: 5.99, shippingBase: 5.99, subtotalForeign: goods, totalForeign: total, subtotalBase: goods, totalBase: total,
+      ...(storeCredit > 0 ? { storeCreditForeign: storeCredit, storeCreditAssessment: 'ASSESSED' as const } : {}),
       lines: { create: [{ description: 'Widget', sku: `P-${tag}`, productId: product.id, qty: 3, unitPriceForeign: unitPrice, unitPriceBase: unitPrice, totalForeign: goods, totalBase: goods, taxRateId: rate.id }] },
     },
     select: { id: true, lines: { select: { id: true } } },
@@ -222,4 +224,35 @@ test('a parked order that is now fully refunded or cancelled leaves Sync > Excep
   assert.equal(await listed(), true, 'the warehouse holds an order')
   await link({ externalOrderId: null, state: 'DEAD_LETTER' })
   assert.equal(await listed(), true, 'a failed push is not a payload that never built')
+  await link({ state: 'VALIDATION_FAILED' })
+  // Sent by hand (or otherwise gone): the warehouse will never be sent it, so there is nothing left to do on the row.
+  for (const status of ['SHIPPED', 'DELIVERED', 'COMPLETED']) {
+    await order({ status })
+    assert.equal(await listed(), false, status)
+    await link({ dispatchedCallFloor: 1 })
+    assert.equal(await listed(), true, `${status}, a create may have been sent`)
+    await link({ dispatchedCallFloor: 0 })
+  }
+  await order({ status: 'PROCESSING' })
+  assert.equal(await listed(), true, 'still to be sent: listed')
+})
+
+test('store credit is a payment, not a discount: a goodwill amount below the goods value is still sent, one that covers them is held', { skip }, async (t) => {
+  const d = await deps()
+  // Goods 300.00, shipping 5.99, 280.00 paid by store credit: 25.99 left to pay.
+  const unsent = await seed(d, `rg${randomUUID().slice(0, 8)}`, 0, 100, 280)
+  const sent = await seed(d, `rg${randomUUID().slice(0, 8)}`, 0, 100, 280)
+  // 3.00 of credit, so that an amount for all the goods still leaves the order partly refunded.
+  const covered = await seed(d, `rg${randomUUID().slice(0, 8)}`, 0, 100, 3)
+  for (const s of [unsent, sent, covered]) t.after(() => cleanup(d, s))
+  await sweepOnce(d)
+  await d.db.wmsOrderPushLink.deleteMany({ where: { orderId: { in: [unsent.orderId, covered.orderId] } } })
+  await refundAmount(d, unsent.orderId, 20)
+  await refundAmount(d, sent.orderId, 20)
+  await refundAmount(d, covered.orderId, 300)
+  const { created } = await sweepOnce(d)
+  assert.deepEqual(created.get(unsent.orderId)?.map((line) => line.quantity), [3])
+  assert.deepEqual(await tasksOf(d, sent.orderId), [])
+  assert.equal(created.has(covered.orderId), false)
+  assert.match((await linkOf(d, covered.orderId))?.lastError ?? '', /cover the value of the goods still to be sent/)
 })

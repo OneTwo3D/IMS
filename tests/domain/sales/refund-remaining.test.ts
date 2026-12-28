@@ -62,8 +62,8 @@ test('an order marked fully refunded with money left is worded as money still to
 type Line = { salesOrderLineId?: string | null; qty: number; lineKind?: string | null; totalForeign: number }
 const amount = (totalForeign: number, extra: Partial<Line> = {}): Line => ({ qty: 0, lineKind: 'sale', totalForeign, ...extra })
 const unit = (qty: number, totalForeign: number): Line => ({ salesOrderLineId: 'g', qty, lineKind: 'sale', totalForeign })
-const covers = (refunds: Line[], opts: { total?: number; fee?: number; shipped?: number } = {}) => amountsCoverUnshippedGoods({
-  totalForeign: opts.total ?? 105.99 + (opts.fee ?? 0), taxForeign: 0, shippingForeign: 5.99,
+const covers = (refunds: Line[], opts: { total?: number; fee?: number; shipped?: number; storeCredit?: number } = {}) => amountsCoverUnshippedGoods({
+  totalForeign: opts.total ?? 105.99 + (opts.fee ?? 0), taxForeign: 0, shippingForeign: 5.99, storeCreditForeign: opts.storeCredit ?? 0,
   lines: [
     { id: 'g', sku: 'G', qty: 4, totalForeign: 100, wclcFeeKind: null },
     ...(opts.fee ? [{ id: 'f', sku: null, qty: 1, totalForeign: opts.fee, wclcFeeKind: 'surcharge' }] : []),
@@ -94,4 +94,11 @@ test('units, shipments, an order discount, fees and shipping or discount rows', 
   assert.equal(covers([amount(95), amount(10, { salesOrderLineId: 'f' })], { fee: 10 }), false)
   assert.equal(covers([amount(100, { lineKind: 'shipping' })]), false)
   assert.equal(covers([amount(100, { lineKind: 'discount' })]), false)
+})
+
+test('store credit is a payment: it is put back before the goods are valued', () => {
+  // 80.00 of the 105.99 was paid by store credit, so the stored total is 25.99.
+  const paidByCredit = { total: 25.99, storeCredit: 80 }
+  assert.equal(covers([amount(20)], paidByCredit), false)
+  assert.equal(covers([amount(100)], paidByCredit), true)
 })

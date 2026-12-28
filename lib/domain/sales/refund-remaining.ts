@@ -15,9 +15,13 @@ export function fullRefundAllowance(orderTotal: DecimalInput): Decimal {
 
 const MAX_ALLOWANCE = '0.05'
 
-/** An order in its own currency, its money without VAT except the total; `refunds` holds every refund not deleted. */
+/**
+ * An order in its own currency. Lines, shipping and refund rows are without VAT; `totalForeign` includes VAT and is what was left to pay after
+ * store credit, `storeCreditForeign` (gross, never negative); `refunds` holds every refund not deleted.
+ */
 export type AmountCoverOrder = {
   totalForeign?: unknown
+  storeCreditForeign?: unknown
   taxForeign?: unknown
   shippingForeign?: unknown
   lines: ReadonlyArray<FeeLineCandidate & { id?: string; qty: unknown; totalForeign: unknown }>
@@ -51,7 +55,8 @@ export function amountsCoverUnshippedGoods(order: AmountCoverOrder, shippedByLin
 
   const sum = (values: Decimal[]) => values.reduce((total, value) => total.plus(value), money(0))
   const listed = sum(goods.map((line) => money(line.totalForeign)))
-  const orderValue = money(order.totalForeign).minus(money(order.taxForeign))
+  // Store credit is a payment, not a discount: it is put back, or the goods would look cheaper than what was charged for them.
+  const orderValue = money(order.totalForeign).plus(money(order.storeCreditForeign)).minus(money(order.taxForeign))
   const forGoods = orderValue.minus(money(order.shippingForeign)).minus(sum(fees.map((line) => money(line.totalForeign))))
   const charged = forGoods.lt(listed) ? forGoods : listed
   if (listed.lte(0) || charged.lte(0)) return false

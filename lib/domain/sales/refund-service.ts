@@ -5270,7 +5270,7 @@ async function refundedAmountsCoverGoods(tx: Prisma.TransactionClient, orderId: 
   const order = await tx.salesOrder.findUnique({
     where: { id: orderId },
     select: {
-      totalForeign: true, taxForeign: true, shippingForeign: true,
+      totalForeign: true, storeCreditForeign: true, taxForeign: true, shippingForeign: true,
       lines: { select: { id: true, sku: true, qty: true, totalForeign: true, wclcFeeKind: true, productId: true, externalLineItemId: true } },
       refunds: { where: { deletedAt: null }, select: { lines: { select: { salesOrderLineId: true, qty: true, lineKind: true, totalForeign: true } } } },
     },

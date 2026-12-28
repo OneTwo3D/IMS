@@ -360,10 +360,13 @@ export const WMS_PUSH_UNVERIFIED_PARKED_WHERE = {
   externalOrderId: { not: null },
   attempts: { gte: WMS_VERIFY_EXHAUSTED_ATTEMPTS },
 }
-/** A parked payload with nothing left for anyone to do: its order is cancelled or fully refunded and nothing of it ever reached the warehouse. */
+/**
+ * A parked payload with nothing left for anyone to do: nothing of its order ever reached the warehouse, and the order is one the push will not
+ * send as it stands (cancelled, fully refunded, or already shipped, delivered or completed by another route). It is listed again if that changes.
+ */
 const WMS_PUSH_MOOT_PARKED_WHERE = {
   state: 'VALIDATION_FAILED' as const,
   ...NO_REMOTE_WMS_CALL_COLUMNS,
-  order: { OR: [{ status: 'CANCELLED' as const }, { refundStatus: 'FULL' as const }] },
+  order: { OR: [{ status: { in: ['CANCELLED', 'SHIPPED', 'DELIVERED', 'COMPLETED'] as Array<'CANCELLED' | 'SHIPPED' | 'DELIVERED' | 'COMPLETED'> } }, { refundStatus: 'FULL' as const }] },
 }
 export const WMS_PUSH_INBOX_WHERE = { OR: [{ state: { in: [...BLOCKED_WMS_PUSH_STATES] }, NOT: WMS_PUSH_MOOT_PARKED_WHERE }, WMS_PUSH_NOTICE_WHERE, WMS_PUSH_UNVERIFIED_PARKED_WHERE] }

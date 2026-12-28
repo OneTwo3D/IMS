@@ -4,5 +4,6 @@
 - Such an order now reads **Partially refunded** until the rest is refunded. Orders already marked fully refunded with more left are reported by the daily refund check as money still to refund; nothing is changed by itself.
 - The warehouse push does not create an order with no items when every unit has been refunded but the order is not fully refunded.
 - Money refunded without items that covers the goods still to be sent: a new warehouse order is not created (send by hand with Create Shipments, or refund the rest and cancel); an order already at the warehouse gets a task asking to cancel it if the goods must not go. Smaller amounts change nothing.
-- A parked order that is cancelled or fully refunded and never reached the warehouse no longer shows under Sync > Exceptions.
+- Store credit used on an order counts as payment when judging whether such amounts cover the goods.
+- A parked order that never reached the warehouse no longer shows under Sync > Exceptions once it is cancelled, fully refunded, shipped, delivered or completed.
 - No migration.
