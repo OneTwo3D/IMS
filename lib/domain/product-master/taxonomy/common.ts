@@ -7,6 +7,7 @@ import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { normalizeProductCategoryName } from '@/lib/products/category-name'
 import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
+import type { IMPORT_DOOR } from '../import/door'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type ShopLocale } from '../copy/types'
 import type { ProductMasterMap } from '../groups'
 import { getProductMasterMap } from '../settings'
@@ -18,7 +19,7 @@ import { getProductMasterMap } from '../settings'
  * LOCK ORDER: the rows of the things assigned (brand, tag, category, attribute, value), then the product. A delete locks its row FOR UPDATE and counts afterwards, so that what comes into use at
  * the same moment is either counted or refused.
  */
-export type TaxonomyCode = Extract<CopyResult<never>, { ok: false }>['code'] | 'name_taken' | 'in_use' | 'variation_guard'
+export type TaxonomyCode = Extract<CopyResult<never>, { ok: false }>['code'] | 'name_taken' | 'in_use' | 'variation_guard' | 'ims_master'
 export type TaxonomyResult<T> = { ok: true; value: T } | { ok: false; code: TaxonomyCode; message: string }
 type Refusal = Extract<TaxonomyResult<never>, { ok: false }>
 
@@ -72,6 +73,28 @@ export async function taxonomyHeld(): Promise<Refusal | null> {
   return heldByWoo(await getProductMasterMap(), true)
 }
 
+/**
+ * ONE SETTER, TWO DOORS. A person (the default) is refused what WooCommerce masters (`heldByWoo`). The import is the other way round: it is refused what the IMS masters, and of a save that
+ * has parts of both it writes the rest and names what it kept (`keptByIms`). Everything else (validation, locks, guards) is the same for both.
+ */
+export type Door = 'person' | typeof IMPORT_DOOR
+
+/** Of what a save would change, what the IMS masters. */
+export function keptByIms(masters: ProductMasterMap, shared: boolean, languages: readonly ShopLocale[] = []): { shared: boolean; languages: ShopLocale[] } {
+  return {
+    shared: (shared || languages.includes(SOURCE_LOCALE)) && masters.taxonomy === 'ims',
+    languages: languages.filter((locale) => masters[locale === SOURCE_LOCALE ? 'taxonomy' : 'translations'] === 'ims'),
+  }
+}
+
+export const imsMaster = () => refuse('ims_master', 'Not imported: the IMS is the master of what would change.')
+
+/** For what has no language (what a product holds): a person is refused `now`; the import only where something would change (`onChange`), so that a repeat that changes nothing is no refusal. */
+export async function taxonomyGate(door: Door): Promise<{ now: Refusal | null; onChange: Refusal | null }> {
+  if (door === 'person') return { now: await taxonomyHeld(), onChange: null }
+  return { now: null, onChange: (await getProductMasterMap()).taxonomy === 'ims' ? imsMaster() : null }
+}
+
 export async function lockRows(tx: Prisma.TransactionClient, table: 'brands' | 'product_tags' | 'product_categories' | 'product_attributes' | 'product_attribute_values' | 'products', ids: readonly string[], mode: 'UPDATE' | 'NO KEY UPDATE' | 'SHARE' | 'KEY SHARE'): Promise<string[]> {
   if (ids.length === 0) return []
   const rows = await tx.$queryRawUnsafe<{ id: string }[]>(`SELECT id FROM "${table}" WHERE id = ANY($1::text[]) ORDER BY id FOR ${mode}`, [...ids])
@@ -80,7 +103,7 @@ export async function lockRows(tx: Prisma.TransactionClient, table: 'brands' | '
 
 export const products = (count: number) => `${count} product${count === 1 ? '' : 's'}`
 
-export async function log(args: { entityType: 'PRODUCT' | 'SETTING'; entityId: string; action: 'created' | 'updated' | 'deleted'; description: string; userId: string }): Promise<void> {
+export async function log(args: { entityType: 'PRODUCT' | 'SETTING'; entityId: string; action: 'created' | 'updated' | 'deleted'; description: string; userId: string | undefined }): Promise<void> {
   await logActivity({ ...args, tag: 'inventory', resolveUser: false })
 }
 

@@ -154,3 +154,8 @@
 - The product form, the CSV imports, the WooCommerce import and the deletion of a category keep the primary category among a product's category links once it has any: the old primary's link is replaced, and clearing the category is refused on the product form and in Edit by CSV while the product is in other categories. The WooCommerce import never clears the category of a product that has category links.
 - Two database migrations: the new tables with `products.brandId`, and an index on it built without blocking writes.
 - A save, a CSV import row or an Edit by CSV row that names a category deleted in the meantime is refused saying so; in Edit by CSV the other rows of the batch are still saved. A delete of a brand, tag, attribute or value that is tried again and then refused no longer logs a deletion.
+
+### What the product import stands on (built, not used yet)
+
+- Helper plugin 1.8.0 with three signed reads for product data, translations and terms; no program calls them yet. The plugin on the shop is not updated by a release.
+- Links between the shop's terms and the brands, tags, categories, attributes and values of the IMS (one database migration, a new table), and a way for the import to write them and what products hold without overwriting what the IMS masters.

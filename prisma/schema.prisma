@@ -1179,6 +1179,24 @@ model Brand {
   @@map("brands")
 }
 
+/// Which term of a shop stands for which brand, tag, category, attribute or attribute value of the IMS. Written by the import only (lib/domain/product-master/import).
+/// `kind` is one of brand, tag, category, attribute, value (database check); `externalTermId` is the shop's term id, and for an attribute its taxonomy name. No foreign key can
+/// point at five tables, so a database trigger on each of them removes the links of a deleted row.
+model ShoppingTermLink {
+  id             String   @id @default(cuid())
+  connector      String
+  kind           String
+  locale         String
+  externalTermId String   @map("external_term_id")
+  imsId          String   @map("ims_id")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([connector, kind, externalTermId])
+  @@index([kind, imsId])
+  @@map("shopping_term_links")
+}
+
 /// A tag of the webshop. `name` is the English name; `copy`, per language: name (not for English), slug, description, seo.
 model ProductTag {
   id             String           @id @default(cuid())

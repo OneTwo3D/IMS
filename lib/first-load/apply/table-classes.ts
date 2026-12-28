@@ -168,6 +168,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   shopping_customer_links: { kind: 'MUST_BE_EMPTY', reason: 'storefront links, logs and webhook events' },
   shopping_order_links: { kind: 'MUST_BE_EMPTY', reason: 'storefront links, logs and webhook events' },
   shopping_product_links: { kind: 'MUST_BE_EMPTY', reason: 'storefront links, logs and webhook events' },
+  shopping_term_links: { kind: 'MUST_BE_EMPTY', reason: 'links of webshop terms to the taxonomy, written by the product import; a first load writes none' },
   shopping_status_mappings: { kind: 'CONFIG_ALLOWED', reason: 'storefront connector status mapping configuration; seeded' },
   shopping_sync_logs: { kind: 'MUST_BE_EMPTY', reason: 'storefront links, logs and webhook events' },
   shopping_tax_rate_mappings: { kind: 'CONFIG_ALLOWED', reason: 'storefront connector tax-rate mapping configuration' },

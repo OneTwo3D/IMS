@@ -1,5 +1,5 @@
 import { db } from '@/lib/db'
-import { done, id, lockRows, log, refuse, taxonomyHeld, transaction, type TaxonomyResult } from './common'
+import { done, id, lockRows, log, refuse, taxonomyGate, transaction, type Door, type TaxonomyResult } from './common'
 import { deleteTerm, saveTerm, type TermCopy, type TermInput, type TermKind } from './terms'
 
 /** BRANDS. `logoMediaKey` is filled by nothing yet: the media store holds pictures of products only. */
@@ -7,18 +7,18 @@ export type BrandView = { id: string; name: string; copy: TermCopy; productCount
 
 const BRAND: TermKind = { noun: 'brand', logged: 'brand', table: 'brands', rows: (tx) => tx.brand, used: (tx, brandId) => tx.product.count({ where: { brandId } }) }
 
-export async function saveBrand(input: TermInput, userId: string): Promise<TaxonomyResult<{ id: string }>> {
-  return saveTerm(BRAND, input, userId)
+export async function saveBrand(input: TermInput, userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> {
+  return saveTerm(BRAND, input, userId, door)
 }
 
 export async function deleteBrand(brandId: string, userId: string): Promise<TaxonomyResult<void>> {
   return deleteTerm(BRAND, brandId, userId)
 }
 
-export async function setProductBrand(productId: string, brandId: string | null, userId: string): Promise<TaxonomyResult<void>> {
+export async function setProductBrand(productId: string, brandId: string | null, userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<void>> {
   if (brandId !== null && !id.safeParse(brandId).success) return refuse('invalid', 'There is no such brand.')
-  const held = await taxonomyHeld()
-  if (held) return held
+  const gate = await taxonomyGate(door)
+  if (gate.now) return gate.now
   let changed = false
   const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
     changed = false
@@ -27,6 +27,7 @@ export async function setProductBrand(productId: string, brandId: string | null,
     if (!found) return refuse('invalid', 'There is no such brand.')
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { brandId: true } })
     if (product.brandId === brandId) return done
+    if (gate.onChange) return gate.onChange
     // Past Prisma on purpose: a brand does not move the product's `updatedAt`, which would make an open CSV edit refuse the row and list it for the scanners.
     await tx.$executeRaw`UPDATE "products" SET "brandId" = ${brandId} WHERE "id" = ${productId}`
     changed = true

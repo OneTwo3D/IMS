@@ -57,7 +57,7 @@ const LINKED_BY_REFERENCE_ID = ['EmailOutbox', 'Notification', 'PushEvent', 'Ema
   'Cart', 'CartLine',
   // no customer or order link: product text shown in the webshop, listed so that every column has a verdict
   'ProductCopy', 'ProductPublication', 'ProductMedia',
-  'Brand', 'ProductTag', 'ProductTagLink', 'ProductCategoryLink', 'ProductCategoryCopy', 'ProductAttribute', 'ProductAttributeValue', 'ProductAttributeAssignment']
+  'Brand', 'ProductTag', 'ProductTagLink', 'ProductCategoryLink', 'ProductCategoryCopy', 'ProductAttribute', 'ProductAttributeValue', 'ProductAttributeAssignment', 'ShoppingTermLink']
 
 test('every table with a relation path to Customer or SalesOrder is classified, column by column, and a new linked table fails here', () => {
   const models = parseModels()

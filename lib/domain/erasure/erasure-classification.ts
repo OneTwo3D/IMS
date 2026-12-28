@@ -412,6 +412,7 @@ ERASURE_CLASSIFICATION.ProductMedia = {
 // Brands, tags, category pages, attributes and what products hold of them: words about goods. No customer is linked to any of it.
 ERASURE_CLASSIFICATION.Brand = { erased: [], notPersonal: ['id', 'name', 'nameNormalized', 'copy', 'logoMediaKey'], retained: {} }
 ERASURE_CLASSIFICATION.ProductTag = { erased: [], notPersonal: ['id', 'name', 'nameNormalized', 'copy'], retained: {} }
+ERASURE_CLASSIFICATION.ShoppingTermLink = { erased: [], notPersonal: ['id', 'connector', 'kind', 'locale', 'externalTermId', 'imsId'], retained: {} }
 ERASURE_CLASSIFICATION.ProductTagLink = { erased: [], notPersonal: ['productId', 'tagId'], retained: {} }
 ERASURE_CLASSIFICATION.ProductCategoryLink = { erased: [], notPersonal: ['productId', 'categoryId'], retained: {} }
 ERASURE_CLASSIFICATION.ProductCategoryCopy = { erased: [], notPersonal: ['id', 'categoryId', 'locale', 'name', 'slug', 'description', 'seo'], retained: {} }
