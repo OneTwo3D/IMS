@@ -513,7 +513,7 @@ test('a money half still owed says rest_owed; an automated cancel is not refused
       assert.match(tasks[0]!.queryText, /Do not pay the rest/)
       assert.equal(tasks[0]!.status, 'OPEN')
       // The cron's refusal points at the task on the order, which exists; it is raised once.
-      assert.match(await m.rest.requestOwedCaseRest(w.db, done.caseId) ?? '', /the task under Sync > Exceptions says how/)
+      assert.match(await m.rest.requestOwedCaseRest(w.db, done.caseId) ?? '', /under Sync > Exceptions, the task says how/)
       assert.equal((await restTasks(w)).length, 1)
       const [intent] = await m.rest.readOwedCaseRests(w.db, done.caseId)
       await m.rest.dropOwedCaseRest({ caseId: done.caseId, ref: intent!.ref, actorId: null })
