@@ -11,8 +11,10 @@ import { withWorld, type World, type WorldOptions } from './return-case-goods-in
 
 export const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 
+const SIGNED_IN = { id: 'case-refund-test', email: 'case-refund-test@example.test' }
+
 export function mockRequestEnvironment() {
-  const user = async () => ({ user: { id: 'case-refund-test', email: 'case-refund-test@example.test' } })
+  const user = async () => ({ user: SIGNED_IN })
   mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined, unstable_cache: (fn: unknown) => fn } })
   mock.module('next/headers', { namedExports: { headers: async () => new Headers(), cookies: async () => ({ get: () => undefined, getAll: () => [], has: () => false }) } })
   mock.module('@/lib/auth/server', { namedExports: { requirePermission: user, requireInternalUser: user, requireRole: user, requireFreshPermission: user, requireAuth: user, freshAuthFailureResult: () => null } })
@@ -175,6 +177,8 @@ export async function withScheme(w: CaseRefundWorld, scheme: 'IOSS' | 'EAS', bod
 export async function withCaseRefunds(options: WorldOptions & OrderMoney, body: (world: CaseRefundWorld) => Promise<void>) {
   await withWorld({ ...options, caseKind: 'none' }, async (w) => {
     const { db } = w
+    // The signed-in user has a row, so what is logged in their name is kept instead of failing its foreign key.
+    await db.user.upsert({ where: { id: SIGNED_IN.id }, create: { ...SIGNED_IN, name: 'staff', passwordHash: 'x' }, update: {} })
     const before = new Map((await db.setting.findMany({ where: { key: { in: Object.keys(SETTINGS) } } })).map((row) => [row.key, row.value]))
     for (const [key, value] of Object.entries(SETTINGS)) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
     const retireRate = await priceOrder(w, options)
