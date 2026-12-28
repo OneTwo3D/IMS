@@ -136,13 +136,16 @@ async function lostFiles(root: string, row: ProductMedia): Promise<FileOfRow[]> 
 }
 
 /** A repeat of the same bytes fills in what the row does not have yet and overwrites nothing. Under the product's lock, on the row as it is now. */
+/** The addresses remembered beside the first; the newest stay. A shop that changes its addresses on every read would else grow the list on every run. */
+const MAX_SOURCE_ALIASES = 10
+
 async function fill(tx: Prisma.TransactionClient, existing: ProductMedia, source: MediaSource | undefined): Promise<void> {
   if (!source) return
   const alt = existing.alt as Partial<Record<ShopLocale, string>>
   const data = {
     ...(existing.sourceUrl === null ? { sourceUrl: source.sourceUrl } : {}),
     // The same bytes under another address: remembered, so that the import does not download them again.
-    ...(existing.sourceUrl !== null && existing.sourceUrl !== source.sourceUrl && !existing.sourceAliases.includes(source.sourceUrl) ? { sourceAliases: [...existing.sourceAliases, source.sourceUrl] } : {}),
+    ...(existing.sourceUrl !== null && existing.sourceUrl !== source.sourceUrl && !existing.sourceAliases.includes(source.sourceUrl) ? { sourceAliases: [...existing.sourceAliases, source.sourceUrl].slice(-MAX_SOURCE_ALIASES) } : {}),
     ...(existing.externalImageId === null && source.externalImageId !== null ? { externalImageId: source.externalImageId } : {}),
     ...(source.alt && !alt[SOURCE_LOCALE] ? { alt: { ...alt, [SOURCE_LOCALE]: source.alt } } : {}),
   }

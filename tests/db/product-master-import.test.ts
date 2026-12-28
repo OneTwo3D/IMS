@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { randomInt, randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import type { LookupAddress } from 'node:dns'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -1032,6 +1033,504 @@ test('the import of product master data', { skip }, async (t) => {
       const last = await db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId: c.ids.simple, locale: 'de' } } })
       assert.equal(last.name, saved.ok ? `Typed ${round}` : 'Shop again de', `round ${round}`)
     }
+  })
+
+  /* ---- what the second review found ---- */
+
+  const shown = async (productId: string) => (await import('@/lib/domain/product-master/copy/publish')).isShownToPublic(productId)
+  const hiddenSince = async (productId: string) => (await db.product.findUniqueOrThrow({ where: { id: productId }, select: { shopHiddenSince: true } })).shopHiddenSince
+  const slugsOf = async (ids: readonly string[], locale = 'en') => Promise.all(ids.map(async (id) => (await db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId: id, locale } } })).slug))
+  const images = (url: string | null) => [{ id: '5', url, alt: null }]
+
+  await t.test('N1 (R266): a picture that was not fetched or is no picture holds the publication; too large, a type we do not take and gone do not', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    w.shop.family({ sku: w.sku('A'), images: images(`https://cdn.other.test/wp-content/uploads/${w.RUN}-c.png`) }, ['en'])
+    pictures.set(`/wp-content/uploads/${w.RUN}-c.png`, await plain(40, 30, { r: 9, g: 9, b: 9 }).png().toBuffer())
+    const unnamed = await w.run()
+    assert.equal(await publications(id), 0, 'published without the picture of an unnamed host')
+    assert.ok(listedUnder(unnamed.run.notPublished, w.sku('A')).some((line) => /picture/.test(line.detail)))
+    await w.run({ pictureHosts: ['cdn.other.test'] })
+    assert.equal((await latest(id) as unknown as { mediaIds: string[] }).mediaIds.length, 1)
+
+    const cases: [string, (at: string) => void, boolean][] = [
+      ['nofile', () => {}, false],
+      ['redirect', (at) => { redirects.set(at, 'https://elsewhere.example.test/x.png') }, false],
+      ['corrupt', (at) => { pictures.set(at, Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.from('broken')])) }, false],
+      ['maintenance', (at) => { pictures.set(at, Buffer.from('<!DOCTYPE html><html><body>Briefly unavailable</body></html>')) }, false],
+      ['gone', (at) => { pictures.delete(at) }, true],
+      ['bmp', (at) => { pictures.set(at, Buffer.concat([Buffer.from('BM'), Buffer.alloc(60)])) }, true],
+      ['large', (at) => { pictures.set(at, Buffer.alloc(21 * 1024 * 1024, 1)) }, true],
+    ]
+    for (const [name, arrange, published] of cases) {
+      const x = await world()
+      const product = await x.make('A')
+      const url = name === 'nofile' ? null : await x.picture(name, 11)
+      if (url) arrange(new URL(url).pathname)
+      x.shop.family({ sku: x.sku('A'), images: images(url) }, ['en'])
+      const result = await x.run()
+      assert.equal(await publications(product), published ? 1 : 0, name)
+      const listed = [...result.run.skipped, ...result.run.failed, ...result.findings.picturesWithoutFile]
+      assert.ok(listed.some((line) => line.subject.startsWith(`${x.sku('A')} `)), `${name} is not listed`)
+    }
+  })
+
+  await t.test('N2 (R265): the import withdraws what the shop no longer shows, and brings it back', async () => {
+    const w = await world()
+    const [a, b] = [await w.make('A'), await w.make('B')]
+    w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    w.shop.family({ sku: w.sku('B') }, ['en'])
+    await w.run()
+    assert.deepEqual([await shown(a), await hiddenSince(a)], [true, null])
+    const publication = await latest(a)
+    const { setCopyState } = await import('@/lib/domain/product-master/copy/service')
+    const en = (await copies(a)).en!
+    await setCopyState({ productId: a, locale: 'en', to: 'DRAFT', expectedVersion: en.version, userId: 'person' })
+    await setCopyState({ productId: a, locale: 'en', to: 'APPROVED', expectedVersion: en.version + 1, userId: 'person' })
+    for (const raw of raws(w.shop, w.sku('A'))) raw.status = 'draft'
+    for (const raw of raws(w.shop, w.sku('B'))) raw.password_protected = true
+
+    const plan = await planProductMasterImport(w.shop.port())
+    assert.equal(listedUnder(plan.findings.withdrawn, w.sku('A')).length, 1)
+    // A step of B fails as well: the withdrawal does not wait for it.
+    for (const raw of raws(w.shop, w.sku('B')) as unknown as { images: unknown[] }[]) raw.images = images(await w.picture('later', 12))
+    const result = await w.run({ ingest: async () => ({ ok: false, code: 'timeout' }) })
+    assert.ok(result.run.failed.length > 0)
+    assert.equal(listedUnder(result.findings.withdrawn, w.sku('A')).length, 1)
+    assert.deepEqual([await shown(a), await shown(b)], [false, false])
+    assert.deepEqual(await latest(a), publication)
+    const since = await hiddenSince(a)
+    assert.ok(since)
+    const second = await w.run()
+    assert.equal(second.findings.withdrawn.length, 0)
+    assert.equal(second.needsPerson, 0)
+    assert.deepEqual(await hiddenSince(a), since)
+
+    for (const raw of raws(w.shop, w.sku('A'))) raw.status = 'publish'
+    // Another master of the copy: neither set nor cleared.
+    await masters(['content'])
+    await w.run()
+    assert.deepEqual(await hiddenSince(a), since)
+    for (const raw of raws(w.shop, w.sku('B'))) raw.password_protected = false
+    await w.run()
+    assert.ok(await hiddenSince(b))
+    await set('product_master_groups', {})
+    const back = await w.run()
+    assert.deepEqual([await shown(a), await shown(b)], [true, true])
+    assert.equal(listedUnder(back.findings.returned, w.sku('A')).length, 1)
+    assert.equal(back.needsPerson, 0)
+  })
+
+  await t.test('N2 (R265): a product a complete list lacks, a variation that is off and the variations of a draft parent are withdrawn; an incomplete list withdraws nothing', async () => {
+    const w = await variableShop()
+    const id = await w.make('Z')
+    w.shop.family({ sku: w.sku('Z') }, ['en'])
+    await w.run()
+    const off = (Object.values(w.shop.shop.products) as Raw[]).filter((raw) => raw.sku === w.sku('V2') && raw.locale === null)
+    off[0]!.status = 'private'
+    await w.run()
+    assert.deepEqual([await shown(w.ids.parent), await shown(w.ids.v1), await shown(w.ids.v2)], [true, true, false])
+    for (const raw of raws(w.shop, w.sku('V'), 'en')) raw.status = 'draft'
+    await w.run()
+    assert.deepEqual([await shown(w.ids.parent), await shown(w.ids.v1)], [false, false])
+    const zed = raws(w.shop, w.sku('Z')).map((raw) => (raw as unknown as { id: string }).id)
+    w.shop.shop.groups = (w.shop.shop.groups as { members: { id: string }[] }[]).filter((group) => !group.members.some((member) => zed.includes(member.id)))
+    for (const each of zed) delete w.shop.shop.products[each]
+    const unread = await planProductMasterImport(w.shop.port((route, answer) => (route.route === 'product' ? { ok: false, code: 'unreadable' } : answer)))
+    assert.equal(unread.findings.withdrawn.length, 0)
+    const result = await w.run()
+    assert.equal(listedUnder(result.findings.withdrawn, w.sku('Z')).length, 1)
+    assert.equal(await shown(id), false)
+  })
+
+  await t.test('N3: a swap of slugs is one transaction; a copy a person locked moves nothing; no temporary slug is committed', async () => {
+    const w = await world()
+    const ids = [await w.make('A'), await w.make('B')]
+    const [a, b] = [w.shop.family({ sku: w.sku('A') }, ['en', 'de']), w.shop.family({ sku: w.sku('B') }, ['en', 'de'])]
+    await w.run()
+    const name = `a5b_seen_${w.RUN.replaceAll('-', '_')}`
+    await db.$executeRawUnsafe(`CREATE TABLE ${name} (slug text)`)
+    // Asked at commit: what the row holds then.
+    await db.$executeRawUnsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${name} SELECT slug FROM product_copies WHERE id = NEW.id AND slug LIKE 'moving-%'; RETURN NULL; END $$`)
+    await db.$executeRawUnsafe(`CREATE CONSTRAINT TRIGGER ${name} AFTER UPDATE ON "product_copies" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${name}()`)
+    const swap = () => {
+      for (const locale of ['en', 'de'] as const) {
+        const [x, y] = [w.shop.raw(a[locale]!).slug, w.shop.raw(b[locale]!).slug]
+        w.shop.raw(a[locale]!).slug = y
+        w.shop.raw(b[locale]!).slug = x
+      }
+    }
+    try {
+      const before = await slugsOf(ids)
+      const versions = async () => (await db.productCopy.findMany({ where: { productId: { in: ids }, locale: 'en' }, orderBy: { productId: 'asc' } })).map((copy) => copy.version)
+      const old = await versions()
+      swap()
+      const result = await w.run()
+      assert.deepEqual(result.run.failed, [])
+      assert.deepEqual(await slugsOf(ids), [...before].reverse())
+      assert.ok((await versions()).every((version, index) => version > old[index]!))
+      assert.deepEqual(await db.$queryRawUnsafe(`SELECT * FROM ${name}`), [])
+
+      // A person takes one of the two in hand while the run goes on: after its plan, before the swap.
+      const brand = w.shop.term('pwb-brand', { en: `${w.RUN} Late` })
+      assert.ok(brand.en)
+      const lock = `${name}_lock`
+      await db.$executeRawUnsafe(`CREATE FUNCTION ${lock}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE product_copies SET "lockedByPerson" = true WHERE "productId" = '${ids[1]}'; RETURN NULL; END $$`)
+      await db.$executeRawUnsafe(`CREATE TRIGGER ${lock} AFTER INSERT ON "brands" FOR EACH STATEMENT EXECUTE FUNCTION ${lock}()`)
+      const held = await slugsOf(ids)
+      swap()
+      try {
+        const stopped = await w.run()
+        assert.deepEqual(await slugsOf(ids), held)
+        assert.deepEqual(await slugsOf(ids, 'de'), [`${w.sku('B').toLowerCase()}-de`, `${w.sku('A').toLowerCase()}-de`])
+        assert.ok(stopped.run.keptByPerson.some((line) => /slug/.test(line.detail)), JSON.stringify(stopped.run))
+      } finally {
+        await db.$executeRawUnsafe(`DROP TRIGGER ${lock} ON "brands"`)
+        await db.$executeRawUnsafe(`DROP FUNCTION ${lock}()`)
+      }
+      assert.deepEqual(await db.$queryRawUnsafe(`SELECT * FROM ${name}`), [])
+
+      // The database refuses the write: the run goes on, nothing is moved.
+      await db.productCopy.updateMany({ where: { productId: ids[1] }, data: { lockedByPerson: false } })
+      await db.$executeRawUnsafe(`CREATE FUNCTION ${lock}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$`)
+      await db.$executeRawUnsafe(`CREATE TRIGGER ${lock} BEFORE UPDATE OF slug ON "product_copies" FOR EACH ROW WHEN (NEW.slug = '${held[1]}') EXECUTE FUNCTION ${lock}()`)
+      try {
+        const faulted = await w.run()
+        assert.ok(faulted.applied >= 2)
+        assert.ok(faulted.run.failed.length > 0)
+        assert.deepEqual(await slugsOf(ids), held)
+      } finally {
+        await db.$executeRawUnsafe(`DROP TRIGGER ${lock} ON "product_copies"`)
+        await db.$executeRawUnsafe(`DROP FUNCTION ${lock}()`)
+      }
+      assert.deepEqual(await db.$queryRawUnsafe(`SELECT * FROM ${name}`), [])
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER ${name} ON "product_copies"`)
+      await db.$executeRawUnsafe(`DROP FUNCTION ${name}()`)
+      await db.$executeRawUnsafe(`DROP TABLE ${name}`)
+    }
+  })
+
+  await t.test("N3: a person's save beside a swap of slugs, ten times: both move or neither, and the save is never lost", async () => {
+    const { saveCopyDraft, fieldsOf } = await import('@/lib/domain/product-master/copy/service')
+    for (let round = 0; round < 10; round += 1) {
+      const w = await world()
+      const ids = [await w.make('A'), await w.make('B')]
+      const [a, b] = [w.shop.family({ sku: w.sku('A') }, ['en']), w.shop.family({ sku: w.sku('B') }, ['en'])]
+      await w.run()
+      const before = await slugsOf(ids)
+      w.shop.raw(a.en!).slug = before[1]
+      w.shop.raw(b.en!).slug = before[0]
+      await masters(['content'])
+      const stored = await db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId: ids[1]!, locale: 'en' } } })
+      const [result, saved] = await Promise.all([
+        w.run(),
+        (async () => {
+          await new Promise((resolve) => setTimeout(resolve, round * 4))
+          return saveCopyDraft({ productId: ids[1]!, locale: 'en', fields: { ...fieldsOf(stored), name: `Typed ${round}` }, expectedVersion: stored.version, userId: 'person' })
+        })(),
+      ])
+      const after = await slugsOf(ids)
+      assert.ok(after.join() === before.join() || after.join() === [...before].reverse().join(), `round ${round}: ${after}`)
+      const copy = (await copies(ids[1]!)).en!
+      if (saved.ok) assert.deepEqual([copy.name, copy.lockedByPerson], [`Typed ${round}`, true], `round ${round}`)
+      else assert.equal(saved.code, 'conflict', `round ${round}: ${saved.message}`)
+      if (after.join() === before.join()) assert.ok(result.run.keptByPerson.length + result.run.failed.length > 0, `round ${round}: nothing moved and nothing said`)
+      await set('product_master_groups', {})
+    }
+  })
+
+  await t.test('N3: a temporary slug that is there is listed, and is not published', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    await db.productCopy.create({ data: { productId: id, locale: 'en', name: 'x', slug: 'x', seo: {}, specs: [], state: 'APPROVED', lockedByPerson: true } })
+    const copy = (await copies(id)).en!
+    await db.productCopy.update({ where: { id: copy.id }, data: { slug: `moving-${copy.id}` } })
+    w.shop.family({ sku: w.sku('A') }, ['en'])
+    const result = await w.run()
+    assert.equal(listedUnder(result.findings.temporarySlugs, w.sku('A')).length, 1)
+    assert.ok(result.needsPerson > 0)
+    assert.equal(await publications(id), 0)
+    const { publishImportedProduct } = await import('@/lib/domain/product-master/copy/publish')
+    assert.equal((await publishImportedProduct({ productId: id, now: new Date() })).ok, false)
+  })
+
+  await t.test('N4 (R267): an address another publication holds is not published again, also not by two publishes at once', async () => {
+    const w = await world()
+    const a = await w.make('A')
+    const shopA = w.shop.family({ sku: w.sku('A') }, ['en'])
+    await w.run()
+    const taken = w.shop.raw(shopA.en!).slug as string
+    w.shop.raw(shopA.en!).slug = `${taken}-new`
+    const b = await w.make('B')
+    w.shop.family({ sku: w.sku('B') }, ['en'], () => ({ slug: taken }))
+    const result = await w.run()
+    assert.deepEqual(await slugsOf([a, b]), [`${taken}-new`, taken])
+    assert.equal(await publications(b), 0)
+    assert.ok(listedUnder(result.run.notPublished, w.sku('B')).some((line) => line.detail.includes(w.sku('A'))), JSON.stringify(result.run.notPublished))
+    const { publishImportedProduct, publishProduct } = await import('@/lib/domain/product-master/copy/publish')
+    const refused = await publishImportedProduct({ productId: b, now: new Date() })
+    assert.equal(refused.ok ? 'ok' : refused.code, 'address_taken')
+    await masters(['content'])
+    const person = await publishProduct({ productId: b, userId: 'person', now: new Date() })
+    assert.equal(person.ok ? 'ok' : person.code, 'address_taken')
+
+    await masters(['taxonomy'])
+    for (let round = 0; round < 10; round += 1) {
+      const x = await world()
+      const [one, two] = [await x.make('A'), await x.make('B')]
+      const slug = `${x.RUN}-address`
+      await db.productCopy.create({ data: { productId: one, locale: 'en', name: 'one', slug, seo: {}, specs: [], state: 'APPROVED' } })
+      await Promise.all([
+        publishProduct({ productId: one, userId: 'person', now: new Date() }),
+        (async () => {
+          await new Promise((resolve) => setTimeout(resolve, round % 4))
+          // As every writer of a slug does it: under the product's lock.
+          const { saveImportedCopy } = await import('@/lib/domain/product-master/copy/service')
+          const fields = { shortDescription: null, description: null, specs: [], seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } }
+          assert.equal((await saveImportedCopy({ productId: one, locale: 'en', fields: { ...fields, name: 'one', slug: `${slug}-moved` }, approve: true })).ok, true)
+          assert.equal((await saveImportedCopy({ productId: two, locale: 'en', fields: { ...fields, name: 'two', slug }, approve: true })).ok, true)
+          await publishProduct({ productId: two, userId: 'person', now: new Date() })
+        })(),
+      ])
+      const held = [await latest(one), await latest(two)].flatMap((snapshot) => (snapshot ? [(snapshot.locales.en as { slug: string }).slug] : []))
+      assert.equal(new Set(held).size, held.length, `round ${round}: ${held}`)
+    }
+    await set('product_master_groups', {})
+  })
+
+  await t.test('N5: a slug held by a product outside the selection is said by the plan and does not fail the run', async () => {
+    const w = await world()
+    const ids = [await w.make('A'), await w.make('B')]
+    const [a, b] = [w.shop.family({ sku: w.sku('A') }, ['en']), w.shop.family({ sku: w.sku('B') }, ['en'])]
+    await w.run()
+    const before = await slugsOf(ids)
+    w.shop.raw(a.en!).slug = before[1]
+    w.shop.raw(b.en!).slug = `${before[1]}-moved`
+    const result = await w.run({ onlySkus: [w.sku('A')] })
+    assert.deepEqual(result.run.failed, [])
+    assert.ok(result.findings.slugTaken.some((line) => line.subject.startsWith(`${w.sku('A')} `) && line.detail.includes(w.sku('B'))), JSON.stringify(result.findings.slugTaken))
+    assert.deepEqual(await slugsOf(ids), before)
+  })
+
+  await t.test('N7: an older plugin is refused once, before the first product, in words', async () => {
+    const w = await world()
+    await w.make('A')
+    w.shop.family({ sku: w.sku('A') }, ['en'])
+    w.shop.asked.length = 0
+    await assert.rejects(w.run({}, (route, answer) => {
+      if (route.route === 'terms' && answer.ok) delete (answer.value as { helper_version?: string }).helper_version
+      return answer
+    }), (error: Error) => error instanceof ImportRefused && /older than 1\.8\.1/.test(error.message))
+    assert.deepEqual(w.shop.asked.map((route) => route.route), ['terms'])
+  })
+
+  await t.test('N8, N10: a skipped English copy leaves the translations as they are; a draft carries no approval', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    await w.run()
+    const before = (await copies(id)).de!
+    const other = await w.make('X')
+    await db.productCopy.create({ data: { productId: other, locale: 'en', name: 'x', slug: `${w.RUN}-x`, seo: {}, specs: [] } })
+    w.shop.raw(ids.en!).slug = `${w.RUN}-x`
+    w.shop.raw(ids.de!).name = 'Neu'
+    await w.run()
+    assert.deepEqual((await copies(id)).de, before)
+
+    const x = await world()
+    const draft = await x.make('A')
+    const shop = x.shop.family({ sku: x.sku('A') }, ['en'])
+    await x.run()
+    x.shop.raw(shop.en!).status = 'draft'
+    await x.run()
+    const restated = (await copies(draft)).en!
+    assert.deepEqual([restated.state, restated.approvedAt, restated.approvedById], ['DRAFT', null, null])
+    x.shop.raw(shop.en!).name = 'Renamed'
+    await x.run()
+    const saved = (await copies(draft)).en!
+    assert.deepEqual([saved.name, saved.state, saved.approvedAt, saved.approvedById], ['Renamed', 'DRAFT', null, null])
+  })
+
+  await t.test('N9: an English copy a person approved counts, locked or not; one a person left as a draft holds the publication and says so', async () => {
+    const { saveCopyDraft, setCopyState, fieldsOf } = await import('@/lib/domain/product-master/copy/service')
+    for (const approved of [true, false]) {
+      const w = await world()
+      const id = await w.make('A')
+      const ids = w.shop.family({ sku: w.sku('A') }, ['en'])
+      await w.run()
+      await db.productPublication.deleteMany({ where: { productId: id } })
+      await masters(['content', 'seo'])
+      const copy = await db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId: id, locale: 'en' } } })
+      const saved = await saveCopyDraft({ productId: id, locale: 'en', fields: { ...fieldsOf(copy), name: 'By hand' }, expectedVersion: copy.version, userId: 'person' })
+      assert.ok(saved.ok)
+      if (approved) assert.equal((await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: copy.version + 1, userId: 'person' })).ok, true)
+      await set('product_master_groups', {})
+      w.shop.raw(ids.en!).name = 'From the shop'
+      const result = await w.run()
+      assert.equal(await publications(id), approved ? 1 : 0, `approved ${approved}`)
+      if (!approved) assert.ok(listedUnder(result.run.notPublished, w.sku('A')).some((line) => /person/.test(line.detail) && /draft/.test(line.detail)), JSON.stringify(result.run.notPublished))
+    }
+  })
+
+  await t.test('N11: the remembered other addresses of a picture are limited', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const url = await w.picture('p', 13)
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en'])
+    for (let run = 0; run < 14; run += 1) {
+      pictures.set(`${new URL(url).pathname}?v=${run}`, pictures.get(new URL(url).pathname)!)
+      // Another id each time as well: with the same id the address is not fetched again.
+      w.shop.raw(ids.en!).images = [{ id: String(run + 1), url: `${url}?v=${run}`, alt: null }]
+      await w.run()
+    }
+    const rows = await db.productMedia.findMany({ where: { productId: id } })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]!.sourceAliases.length, 10)
+    assert.ok(rows[0]!.sourceAliases.includes(`${url}?v=13`))
+  })
+
+  const cliBase = (w: Awaited<ReturnType<typeof world>>, say: string[]) => ({ stdout: { log: (line: string) => { say.push(line) } }, stderr: { error: (line: string) => { say.push(line) } }, port: () => w.shop.port(), shopHosts: async () => ['shop.example.test'], enabled: async () => true, maintenance: async () => ({ enabled: false }), ingest, disconnect: async () => {} })
+
+  await t.test('N12, M14, N14: the report stays JSON and is replaced whole; a bad host in the setting is left out and named', async () => {
+    const w = await world()
+    w.shop.family({ sku: w.sku('NOPE'), name: 'See https://a.example.test/p?q="x' }, ['en'], () => ({ name: 'See https://a.example.test/p?q="x' }))
+    const report = path.join(root, `${w.RUN}.json`)
+    const kept = `${report}.kept`
+    await writeFile(report, 'old', { mode: 0o644 })
+    await link(report, kept)
+    await db.setting.upsert({ where: { key: 'product_import_picture_hosts' }, create: { key: 'product_import_picture_hosts', value: 'media.example.test,https://bad.example.test/,localhost' }, update: { value: 'media.example.test,https://bad.example.test/,localhost' } })
+    const say: string[] = []
+    try {
+      await runImportCli({ ...cliBase(w, say), argv: ['--report', report] })
+    } finally {
+      await db.setting.deleteMany({ where: { key: 'product_import_picture_hosts' } })
+    }
+    const written = JSON.parse(await readFile(report, 'utf8')) as { orphans: { name: string }[] }
+    assert.equal(written.orphans[0]!.name, 'See https://a.example.test/p"x')
+    // Written beside and renamed: the file that was there was never cut short.
+    assert.equal(await readFile(kept, 'utf8'), 'old')
+    assert.equal((await stat(report)).mode & 0o777, 0o600)
+    assert.ok(say.some((line) => line.includes('https://bad.example.test/') && line.includes('localhost')), say.join('\n'))
+    const { getProductImportPictureHosts } = await import('@/lib/domain/product-master/settings')
+    assert.ok(Array.isArray(await getProductImportPictureHosts()))
+  })
+
+  await t.test('N13: the setters take the product lock before the settings lock', async () => {
+    const { setImportedVisibility, setImportedBarcode } = await import('@/lib/domain/product-master/import/apply')
+    const w = await world()
+    const id = await w.make('A')
+    await set('product_master_groups', {})
+    for (const call of [() => setImportedVisibility(id, false), () => setImportedBarcode(id, '4006381333931')]) {
+      let running: Promise<unknown> | null = null
+      await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${id} FOR UPDATE`
+        running = call()
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '2s'`)
+        // Waiting for the product, the setter holds nothing on the map.
+        await tx.$executeRaw`UPDATE "settings" SET "value" = "value" WHERE "key" = 'product_master_groups'`
+      })
+      assert.equal(((await running!) as { ok: boolean }).ok, true)
+    }
+    await db.product.update({ where: { id }, data: { barcode: null } })
+  })
+
+  await t.test('M5, M21: own attributes of a parent that the shop no longer has, and reordered pictures, are listed', async () => {
+    const w = await world()
+    await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en'])
+    const [front, back] = [await w.picture('f', 14), await w.picture('b', 15)]
+    w.shop.raw(ids.en!).attributes = [w.shop.uses(`${w.RUN} Nozzle`, ['0.4'])]
+    w.shop.raw(ids.en!).images = [{ id: '1', url: front, alt: null }, { id: '2', url: back, alt: null }]
+    await w.run()
+    w.shop.raw(ids.en!).attributes = []
+    w.shop.raw(ids.en!).images = [{ id: '2', url: back, alt: null }, { id: '1', url: front, alt: null }]
+    const result = await w.run()
+    const details = listedUnder(result.findings.keptNotInShop, w.sku('A')).map((line) => line.detail).join(' | ')
+    assert.match(details, /Nozzle/)
+    assert.match(details, /order/)
+  })
+
+  await t.test('M7: no pairing with the only one left, and an attribute without a partner is listed', async () => {
+    const w = await world()
+    await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    w.shop.raw(ids.en!).attributes = [w.shop.uses(`${w.RUN} Feel`, ['Soft'], true)]
+    w.shop.raw(ids.de!).attributes = [w.shop.uses(`${w.RUN} Haptik`, ['Weich'], true)]
+    const result = await w.run()
+    const attribute = await db.productAttribute.findFirstOrThrow({ where: { code: `${w.RUN}-feel` }, include: { values: true } })
+    assert.equal((attribute.label as { de?: string }).de, undefined)
+    assert.equal((attribute.values[0]!.label as { de?: string }).de, undefined)
+    assert.ok(listedUnder(result.findings.translationsNotPaired, w.sku('A')).some((line) => /Feel/.test(line.detail)))
+    // The same key, one value each, another text: not the same value for being alone.
+    const x = await world()
+    await x.make('A')
+    const one = x.shop.family({ sku: x.sku('A') }, ['en', 'de'])
+    x.shop.raw(one.en!).attributes = [x.shop.uses(`${x.RUN} Grip`, ['Rough'], true)]
+    x.shop.raw(one.de!).attributes = [{ ...x.shop.uses(`${x.RUN} Grip`, ['Rau'], true), name: 'Griff' }]
+    await x.run()
+    const grip = await db.productAttribute.findFirstOrThrow({ where: { code: `${x.RUN}-grip` }, include: { values: true } })
+    assert.deepEqual([(grip.label as { de?: string }).de, (grip.values[0]!.label as { de?: string }).de], ['Griff', undefined])
+  })
+
+  await t.test('M17: values of a text attribute of a product need no code and are not listed', async () => {
+    const w = await world()
+    await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en'])
+    w.shop.raw(ids.en!).attributes = [w.shop.uses(`${w.RUN} Note`, ['***'])]
+    const result = await w.run()
+    assert.deepEqual(result.findings.noCode, [])
+  })
+
+  await t.test('M18: the category the sync chose meanwhile stays; the map is read in the transaction that writes a copy', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const category = w.shop.term('product_cat', { en: `${w.RUN} Shelf` })
+    w.shop.family({ sku: w.sku('A'), category_ids: [category.en], primary_category_id: category.en, images: images(await w.picture('p', 16)) }, ['en'])
+    const { buildProductCategoryPathNormalized } = await import('@/lib/products/categories')
+    const nameNormalized = buildProductCategoryPathNormalized([`${w.RUN} Shelf`])
+    let synced = ''
+    await w.run({ ingest: async (args, options) => {
+      // Between the plan and the write, the sync files the product under a category of the same path made anew.
+      await db.productCategory.updateMany({ where: { nameNormalized }, data: { nameNormalized: `${nameNormalized} old` } })
+      synced = (await db.productCategory.create({ data: { name: `${w.RUN} Shelf`, nameNormalized }, select: { id: true } })).id
+      await db.product.update({ where: { id }, data: { categoryId: synced } })
+      return ingest(args, options)
+    } })
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id } })).categoryId, synced)
+
+    const { saveImportedCopy, fieldsOf } = await import('@/lib/domain/product-master/copy/service')
+    const x = await world()
+    const product = await x.make('A')
+    await set('product_master_groups', {})
+    const fields = { name: 'n', slug: `${x.RUN}-n`, shortDescription: null, description: null, specs: [], seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } }
+    assert.ok(fieldsOf)
+    let running: Promise<Awaited<ReturnType<typeof saveImportedCopy>>> | null = null
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE "settings" SET "value" = ${JSON.stringify({ content: 'ims' })} WHERE "key" = 'product_master_groups'`
+      running = saveImportedCopy({ productId: product, locale: 'en', fields, approve: true })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+    })
+    const late = await running!
+    assert.equal(late.ok ? 'ok' : late.code, 'not_master')
+  })
+
+  await t.test('M17 (kill): a run ended by SIGKILL in the middle of apply is completed by the next, and then nothing is left to write', async () => {
+    const clean = await catalogue()
+    await clean.run()
+    const c = await catalogue()
+    const file = path.join(root, `${c.RUN}-shop.json`)
+    await writeFile(file, JSON.stringify(c.shop.shop))
+    const child = spawn(process.execPath, ['--import', 'tsx', 'tests/support/product-master-import-killed.ts', file], { env: process.env, stdio: 'ignore' })
+    const signal = await new Promise<string | null>((resolve) => child.on('exit', (_, by) => resolve(by)))
+    assert.equal(signal, 'SIGKILL')
+    const all = (w: typeof c) => Object.values(w.ids)
+    assert.notDeepEqual(await shape(all(c)), await shape(all(clean)))
+    const next = await c.run()
+    assert.deepEqual([next.run.failed, next.run.busy], [[], []])
+    assert.deepEqual(await shape(all(c)), await shape(all(clean)))
+    assert.equal((await c.run()).written, 0)
   })
 
   await t.test('M20: the picture cache has a limit, and drops the oldest first', async () => {

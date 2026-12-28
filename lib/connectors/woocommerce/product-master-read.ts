@@ -1,5 +1,5 @@
 /**
- * THE SIGNED TRANSPORT OF THE PRODUCT IMPORT'S READS (lib/domain/product-master/import/read.ts): the helper plugin's three product master routes, plugin 1.8.0 or later.
+ * THE SIGNED TRANSPORT OF THE PRODUCT IMPORT'S READS (lib/domain/product-master/import/read.ts): the helper plugin's three product master routes, plugin 1.8.1 or later.
  *
  * NO SHOP DATA IS CHANGED: each request is a GET through `helperRead` (cart-reference.ts), signed like the cart reference reads and held to HELPER_READ_ALLOWLIST (aelia-rates.ts); nothing here has
  * a method or a body. The plugin notes each signed read's one-time number in the shop's options table for a short time.

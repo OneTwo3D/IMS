@@ -68,7 +68,14 @@ async function pages<P extends { pages: number; total: number; refused: Refused[
 export async function readShop(port: ProductMasterReadPort, pause: Pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))): Promise<ShopSnapshot> {
   const snapshot: ShopSnapshot = { groups: [], terms: [], refusedGroups: [], refusedTerms: [], attributes: [], shortcodes: [], products: new Map(), failures: [], incomplete: [] }
 
-  const terms = await pages('Product terms', (page) => patiently(pause, () => port.terms(page)), (page) => page.terms, (term) => term.externalId, snapshot)
+  let tooOld = false
+  const terms = await pages('Product terms', (page) => patiently(pause, async () => {
+    const answer = await port.terms(page)
+    if (!answer.ok && answer.code === 'helper_too_old') tooOld = true
+    return answer
+  }), (page) => page.terms, (term) => term.externalId, snapshot)
+  // Nothing else is asked of a plugin that cannot answer it.
+  if (tooOld) return snapshot
   snapshot.terms = terms.rows
   snapshot.refusedTerms = terms.refused
   snapshot.attributes = terms.first?.attributes ?? []

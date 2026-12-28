@@ -4,8 +4,8 @@ import type { Prisma, ProductCopy } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
-import { groupOfField } from '../groups'
-import { getProductMasterMap } from '../settings'
+import { groupOfField, type ProductMasterMap } from '../groups'
+import { getProductMasterMap, mastersIn } from '../settings'
 import { safePublicAddress, sanitiseDescriptionHtml } from './sanitise'
 import {
   COPY_FIELD_KEYS,
@@ -154,6 +154,13 @@ export function sourceHashOf(fields: CopyFields): string {
   return sha256Hex(canonicalJson({ name, shortDescription, description, specs, seo: { titleOverride: seo.titleOverride, description: seo.description } }))
 }
 
+/**
+ * The name a copy was moved to while two slugs were swapped, by an earlier import that committed it between two steps. Nothing writes it any more; a copy that still has one is listed by the
+ * import and is not published.
+ */
+export const TEMPORARY_SLUG_PREFIX = 'moving-'
+export const isTemporarySlug = (slug: string): boolean => /^moving-c[a-z0-9]{24}$/.test(slug)
+
 /** Locks the product row until the transaction ends. False where there is no such product. NO KEY: rows that only refer to the product (order lines, stock movements) are not held up. */
 export async function lockProductRow(tx: Prisma.TransactionClient, productId: string): Promise<boolean> {
   const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
@@ -199,7 +206,7 @@ async function writeCopy(args: {
   /** Only the import gives it: stored as approved (with no approver) or as a draft. A state a person has set stays. */
   approve?: boolean
   /** Judged under the lock. `unchanged` keeps the stored copy as it is; `rehash` only records the English text a translation was made from. */
-  judge: (current: ProductCopy | null, english: string | null) => Refusal | 'unchanged' | 'rehash' | { restate: CopyState; rehash: boolean } | { fields: CopyFields }
+  judge: (current: ProductCopy | null, english: string | null, masters: ProductMasterMap) => Refusal | 'unchanged' | 'rehash' | { restate: CopyState; rehash: boolean } | { fields: CopyFields }
   /** Told when a row was written. */
   written?: () => void
 }): Promise<CopyResult<ProductCopyView>> {
@@ -212,7 +219,8 @@ async function writeCopy(args: {
       if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
       const current = await copyOf(tx, productId, locale)
       const before = await englishHash(tx, productId)
-      const verdict = args.judge(current, before)
+      // Read after the product's lock, the order every writer takes them in.
+      const verdict = args.judge(current, before, await mastersIn(tx))
       if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
       if (verdict === 'rehash') {
         const rehashed = await tx.productCopy.update({ where: { id: current!.id }, data: { sourceHash: args.sourceHash, stale: args.sourceHash !== before, version: { increment: 1 } } })
@@ -223,7 +231,7 @@ async function writeCopy(args: {
       if ('restate' in verdict) {
         const restated = await tx.productCopy.update({
           where: { id: current!.id },
-          data: { state: verdict.restate, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, stale: args.sourceHash !== before }) },
+          data: { state: verdict.restate, approvedById: null, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, stale: args.sourceHash !== before }) },
         })
         args.written?.()
         return { ok: true, value: viewOf(restated, before) }
@@ -238,16 +246,17 @@ async function writeCopy(args: {
       const english = translation ? await englishHash(tx, productId) : sourceHashOf(fields)
       const worked = !current || sourceHashOf(fieldsOf(current)) !== sourceHashOf(fields)
       const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
+      // What a person set back to draft (or sent to review) stays so, whatever the shop says.
+      const state = (args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState
       const data = {
         ...fields,
-        // What a person set back to draft (or sent to review) stays so, whatever the shop says.
-        state: (args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState,
+        state,
         origin,
         lockedByPerson: origin === 'person',
         stale: translation && sourceHash !== english,
         sourceHash,
         approvedById: null,
-        approvedAt: args.approve ? new Date() : null,
+        approvedAt: state === 'APPROVED' ? new Date() : null,
         // An import keeps the mark that a person has had the copy in hand.
         updatedById: userId ?? (args.approve !== undefined ? (current?.updatedById ?? null) : null),
       }
@@ -321,7 +330,6 @@ export async function saveImportedCopy(args: {
   const parsed = importSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, fields, userId, sourceHash, origin, approve } = parsed.data
-  const masters = await getProductMasterMap()
   let keptFields: string[] = []
   let written = false
   const result = await writeCopy({
@@ -333,7 +341,7 @@ export async function saveImportedCopy(args: {
     sourceHash,
     approve,
     written: () => { written = true },
-    judge: (current, english) => {
+    judge: (current, english, masters) => {
       written = false
       const imsHeld = (field: string) => masters[groupOfField(field, locale)!] === 'ims'
       const language = locale === SOURCE_LOCALE ? 'content' : 'translations'

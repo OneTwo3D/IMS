@@ -124,7 +124,7 @@ export async function importProductTags(args: { productId: string; tagIds: strin
 }
 
 /** No category at all changes nothing, whatever the product has: its category and its links stay, and `kept` names `categories`. */
-export async function importProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId?: string }): Promise<Imported> {
+export async function importProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId?: string; keepPrimaryPath?: string }): Promise<Imported> {
   return keptOf(await setProductCategories({ ...args, userId: args.userId }, IMPORT_DOOR))
 }
 

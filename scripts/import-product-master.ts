@@ -1,4 +1,4 @@
-import { open, type FileHandle } from 'node:fs/promises'
+import { chmod, open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
 import { db } from '@/lib/db'
@@ -8,7 +8,7 @@ import { signedProductMasterTransport } from '@/lib/connectors/woocommerce/produ
 import { applyProductMasterImport, APPLY_LISTS, ImportRefused, type ApplyOptions, type ImportReport } from '@/lib/domain/product-master/import/apply'
 import { PLAN_LISTS, planProductMasterImport, withoutQueries, withWww, type Finding, type ImportPlan } from '@/lib/domain/product-master/import/plan'
 import { productMasterReadPort, type ProductMasterReadPort } from '@/lib/domain/product-master/import/read'
-import { getProductImportPictureHosts, isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+import { getProductImportPictureHostSetting, isProductEditorEnabled } from '@/lib/domain/product-master/settings'
 import { getMaintenanceModeState } from '@/lib/maintenance-mode'
 
 /**
@@ -16,8 +16,8 @@ import { getMaintenanceModeState } from '@/lib/maintenance-mode'
  * `npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--report <file>]`
  *
  * The import of product master data from WooCommerce (docs/product-master.md). Without --apply it writes nothing to the database. It only reads the shop. Refused while the product editor is
- * off, in maintenance mode, or while another run is going. The screen gets counts and the first few lines of each list; --report writes every line to a file, which is opened before anything
- * is done and, with --apply, written as the run goes.
+ * off, in maintenance mode, or while another run is going. The screen gets counts and the first few lines of each list; --report writes every line to a file, which is tried before anything
+ * is done and, with --apply, written as the run goes: beside it first and then renamed over it, so that the file there is always a whole report.
  * Exit codes: 0 done (with --plan: the plan is whole), 3 usage or refused (an incomplete read refuses --apply), 4 something was busy (run again), 5 something failed, the run was stopped or
  * the plan of --plan is incomplete, 6 done, but something was left out that stays out until a person puts it right. With more than one: 5, then 4, then 6.
  */
@@ -113,13 +113,17 @@ export async function runImportCli(options: ImportCliOptions = {}): Promise<numb
     return 3
   }
   let lock: Awaited<ReturnType<typeof acquirePinnedAdvisoryLockOrNull>> = null
-  let file: FileHandle | null = null
-  /** The whole file again, so that what is there is always one complete report. */
+  let file: string | null = null
+  const beside = () => `${file}.writing`
+  /** The whole report beside the file, then renamed over it. */
   const write = async (content: unknown) => {
     if (!file) return
-    const text = `${withoutQueries(JSON.stringify(content, null, 2))}\n`
-    await file.truncate(0)
-    await file.write(text, 0)
+    // Each text cleaned before it becomes JSON: cleaned afterwards, an escaped quote could be cut in two.
+    const text = `${JSON.stringify(content, (_, value: unknown) => (typeof value === 'string' ? withoutQueries(value) : value), 2)}\n`
+    await rm(beside(), { force: true })
+    await writeFile(beside(), text, { flag: 'wx', mode: 0o600 })
+    await chmod(beside(), 0o600)
+    await rename(beside(), file)
   }
   let latest: (() => ImportReport) | null = null
   const stop = new AbortController()
@@ -141,19 +145,25 @@ export async function runImportCli(options: ImportCliOptions = {}): Promise<numb
     }
     if (args.report !== undefined) {
       try {
-        // A report that was there is kept until there is something to put in its place.
-        file = await open(args.report, 'r+').catch((error: NodeJS.ErrnoException) => {
+        // Tried now: the folder takes a new file, and what is there is a file. A report that was there is kept until there is one to put in its place.
+        const there = await stat(args.report).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error
-          return open(args.report!, 'wx', 0o600)
+          return null
         })
-        await file.chmod(0o600)
+        if (there && !there.isFile()) throw new Error('not a file')
+        file = args.report
+        await (await open(beside(), 'w', 0o600)).close()
+        await rm(beside())
       } catch {
+        file = null
         stderr.error(`Refused: the report file cannot be written: ${args.report}`)
         return 3
       }
     }
     const port = (options.port ?? (() => productMasterReadPort(signedProductMasterTransport())))()
-    const hosts = { shopHosts: await (options.shopHosts ?? connectedShopHosts)(), pictureHosts: await (options.pictureHosts ?? getProductImportPictureHosts)() }
+    const named = options.pictureHosts ? { hosts: await options.pictureHosts(), invalid: [] } : await getProductImportPictureHostSetting()
+    if (named.invalid.length > 0) stderr.error(`Left out of product_import_picture_hosts, because it is no host name: ${named.invalid.join(', ')}`)
+    const hosts = { shopHosts: await (options.shopHosts ?? connectedShopHosts)(), pictureHosts: named.hosts }
     const report = async (content: ImportPlan | ImportReport) => {
       if (!file) return
       await write(content)
@@ -208,7 +218,6 @@ export async function runImportCli(options: ImportCliOptions = {}): Promise<numb
   } finally {
     process.removeListener('SIGINT', onSignal)
     process.removeListener('SIGTERM', onSignal)
-    await file?.close()
     await lock?.release()
     if (options.disconnect) await options.disconnect()
     else await db.$disconnect()

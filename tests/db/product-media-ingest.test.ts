@@ -144,10 +144,12 @@ test('fetching a product picture', { skip }, async (t) => {
   await t.test('what answers is judged by its bytes, its size and its status', async () => {
     const id = await product('answers')
     for (const [answer, expected] of [
-      [{ body: Buffer.from('<html>no</html>'), headers: { 'content-type': 'image/jpeg' } }, 'bad_type'],
+      [{ body: Buffer.from('<html>no</html>'), headers: { 'content-type': 'image/jpeg' } }, 'not_a_picture'],
       [{ body: SVG, headers: { 'content-type': 'image/png' } }, 'bad_type'],
-      [{ body: PDF }, 'bad_type'],
-      [{ body: Buffer.alloc(0) }, 'bad_type'],
+      [{ body: PDF }, 'not_a_picture'],
+      [{ body: Buffer.alloc(0) }, 'not_a_picture'],
+      // A picture format that is not taken is a picture.
+      [{ body: Buffer.concat([Buffer.from('BM'), Buffer.alloc(60)]) }, 'bad_type'],
       [{ status: 404, body: await plain().png().toBuffer() }, 'gone'],
       [{ status: 410 }, 'gone'],
       [{ status: 500 }, 'fetch_failed'],

@@ -27,7 +27,7 @@ export type ProductCopyView = CopyFields & { productId: string; locale: ShopLoca
   currentSourceHash: string | null
 }
 
-export type CopyResult<T> = { ok: true; value: T } | { ok: false; code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master'; message: string }
+export type CopyResult<T> = { ok: true; value: T } | { ok: false; code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master' | 'address_taken'; message: string }
 
 export type PublishedProduct = {
   productId: string

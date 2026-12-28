@@ -2,14 +2,14 @@ import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { PUBLISHED_GROUPS, publishImportedProduct } from '../copy/publish'
-import { lockProductRow, saveImportedCopy } from '../copy/service'
+import { lockProductRow, saveImportedCopy, TEMPORARY_SLUG_PREFIX } from '../copy/service'
 import { SOURCE_LOCALE } from '../copy/types'
-import { PRODUCT_MASTER_GROUPS } from '../groups'
+import { groupOfField, PRODUCT_MASTER_GROUPS } from '../groups'
 import { ingestMediaFromUrl } from '../media/ingest'
 import { setImportedAlt, usableStorageRoot } from '../media/store'
-import { mastersIn, taxonomyWrites, transaction, type TaxonomyResult } from '../taxonomy/common'
+import { lockRows, mastersIn, taxonomyWrites, transaction, type TaxonomyResult } from '../taxonomy/common'
 import type { AttributeAssignmentInput } from '../taxonomy/attributes'
-import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, withoutQueries, type AttributeIntent, type FamilyIntent, type Finding, type Holding, type ImportAnalysis, type ImportPlan, type ItemIntent, type PlanOptions } from './plan'
+import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, selectedFamilies, withoutQueries, type AttributeIntent, type FamilyIntent, type Finding, type Holding, type ImportAnalysis, type ImportPlan, type ItemIntent, type PlanOptions, type SlugMove, type Visibility } from './plan'
 import type { ProductMasterReadPort } from './read'
 import { CONNECTOR } from './state'
 import { importAttribute, importAttributeValue, importBrand, importCategory, importCategoryText, importProductAttributes, importProductBrand, importProductCategories, importProductTags, importTag } from './taxonomy'
@@ -21,8 +21,6 @@ import { removeLinksOfGoneTerms } from './term-links'
  */
 
 export type ApplyOptions = PlanOptions & {
-  limit?: number
-  onlySkus?: readonly string[]
   /** The groups the IMS once mastered whose rows may be overwritten, by name (R253). */
   confirmOnceIms?: readonly string[]
   now?: () => Date
@@ -77,8 +75,11 @@ const busyError = (error: unknown) => {
   const record = error as { code?: unknown; meta?: { code?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown } } } } | null
   return [record?.code, record?.meta?.code, record?.meta?.driverAdapterError?.cause?.originalCode].some((code) => PASSING.includes(code as string))
 }
-/** A picture with one of these will not be taken by running again. */
-const REFUSED_FOR_GOOD = new Set(['too_large', 'bad_type', 'unreadable', 'gone', 'bad_url', 'redirect_refused'])
+/** Refused for good: too large, a type of picture that is not taken, or gone from the shop. Listed, and the product is published without it (R266). */
+const DOES_NOT_HOLD = new Set(['too_large', 'bad_type', 'gone'])
+/** Running again does not help either, but the picture can be put right: it holds the first publication back (R266). */
+const HOLDS_FOR_GOOD = new Set(['unreadable', 'bad_url', 'redirect_refused'])
+const refusedForGood = (code: string) => DOES_NOT_HOLD.has(code) || HOLDS_FOR_GOOD.has(code)
 const CACHE_BYTES = 100 * 1024 * 1024
 
 /** Picture bytes by address, the oldest dropped beyond `limit`. */
@@ -187,7 +188,7 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
     const missing = [...wanted].filter((sku) => !intents.families.some((family) => family.sku === sku))
     if (missing.length > 0) throw new ImportRefused(`No product to import with the SKU ${missing.join(', ')} (a variant is imported with its parent; the plan says why a product is left out).`, plan)
   }
-  const families = intents.families.filter((family) => !wanted || wanted.has(family.sku)).slice(0, options.limit)
+  const families = selectedFamilies(intents.families, options)
   const pictures = families.some((family) => [family, ...family.variants].some((item) => item.pictures.length > 0))
   if (pictures && state.masters.media === 'woo' && !(await usableStorageRoot())) throw new ImportRefused('PRODUCT_MEDIA_STORAGE_DIR is not set to a folder that exists, so no picture could be stored.', plan)
 
@@ -201,59 +202,69 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
     run: r.run,
   })
   options.started?.(report)
+  // First, so that no failure further on leaves a product shown that the shop has withdrawn.
+  const now = (options.now ?? (() => new Date()))()
+  for (const each of intents.visibility) {
+    await r.step(each.subject, 'shop visibility', () => setShopVisibility(each, now), { wrote: (changed) => changed })
+  }
   const ids = await applyTaxonomy(r, analysis)
   const seen: Pictures = { cache: new PictureCache(), failed: new Map(), hosts: pictureHostsOf(options) }
-  const freed = await freeSlugs(analysis, families)
-  try {
-    for (const family of families) {
-      if (options.signal?.aborted) {
-        endedEarly = true
-        break
-      }
-      try {
-        await applyFamily(r, analysis, ids, family, seen, options)
-        r.counts.applied += 1
-      } catch (error) {
-        r.note('failed', `${family.sku} (${family.name})`, errorName(error))
-      }
-      await options.progress?.()
+  for (const moves of intents.slugMoves) {
+    await r.step(moves.map((move) => move.subject).join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves), { person: true, wrote: () => true })
+  }
+  for (const family of families) {
+    if (options.signal?.aborted) {
+      endedEarly = true
+      break
     }
-  } finally {
-    await restoreSlugs(r, freed)
+    try {
+      await applyFamily(r, analysis, ids, family, seen, options)
+      r.counts.applied += 1
+    } catch (error) {
+      r.note('failed', `${family.sku} (${family.name})`, errorName(error))
+    }
+    await options.progress?.()
   }
   return report()
 }
 
-type Freed = { id: string; slug: string; moving: string }
-
 /**
- * A slug that one product gives up and another takes in this run (M6): the holder's copy is moved out of the way first, to a name that says so, and gets its own new slug when its turn
- * comes. A run that is stopped in between leaves that name, which the next run replaces.
+ * SLUGS THAT CAN ONLY MOVE TOGETHER (M6): a swap, or one product taking what another gives up. One transaction, every product locked, every copy and master judged again: all move or none.
+ * The slugs are unique per language, so each copy is first given a name of its own; that name never leaves the transaction.
  */
-async function freeSlugs({ state }: ImportAnalysis, families: readonly FamilyIntent[]): Promise<Freed[]> {
-  const items = families.flatMap((family) => [family, ...family.variants])
-  const wanted = new Map<string, string>(items.flatMap((item) => item.copies.map((copy) => [`${copy.locale}\n${copy.fields.slug}`, item.productId] as const)))
-  const freed: Freed[] = []
-  for (const item of items) {
-    for (const held of state.copies.get(item.productId) ?? []) {
-      const taker = wanted.get(`${held.locale}\n${held.slug}`)
-      if (taker === undefined || taker === item.productId || !item.copies.some((copy) => copy.locale === held.locale && copy.fields.slug !== held.slug)) continue
-      const moving = `moving-${held.id}`
-      if ((await db.$executeRaw`UPDATE "product_copies" SET "slug" = ${moving} WHERE "id" = ${held.id} AND "slug" = ${held.slug}`) > 0) freed.push({ id: held.id, slug: held.slug, moving })
-    }
+async function moveSlugs(moves: readonly SlugMove[]): Promise<TaxonomyResult<void>> {
+  try {
+    return await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+      await lockRows(tx, 'products', [...new Set(moves.map((move) => move.productId))], 'NO KEY UPDATE')
+      const masters = await mastersIn(tx)
+      const held: { id: string; to: string }[] = []
+      for (const move of moves) {
+        const copy = await tx.productCopy.findUnique({ where: { productId_locale: { productId: move.productId, locale: move.locale } }, select: { id: true, slug: true, lockedByPerson: true } })
+        if (copy?.lockedByPerson) return { ok: false, code: 'conflict', message: `a person has edited the ${move.locale} copy of ${move.subject}, so no slug is moved` }
+        if (copy?.slug !== move.from) return { ok: false, code: 'busy', message: `the ${move.locale} slug of ${move.subject} has changed meanwhile` }
+        if (masters[groupOfField('slug', move.locale)!] !== 'woo') return { ok: false, code: 'ims_master', message: 'The IMS is the master.' }
+        held.push({ id: copy.id, to: move.to })
+      }
+      for (const copy of held) await tx.productCopy.update({ where: { id: copy.id }, data: { slug: `${TEMPORARY_SLUG_PREFIX}${copy.id}` } })
+      for (const copy of held) await tx.productCopy.update({ where: { id: copy.id }, data: { slug: copy.to, version: { increment: 1 } } })
+      return { ok: true, value: undefined }
+    })
+  } catch (error) {
+    if (!isUniqueConstraintViolation(error)) throw error
+    return { ok: false, code: 'slug_taken', message: 'another product has taken one of the slugs meanwhile, so no slug is moved' }
   }
-  return freed
 }
 
-/** A holder whose own new slug was not written after all gets its old one back, where that is still free. */
-async function restoreSlugs(r: Runner, freed: readonly Freed[]) {
-  for (const each of freed) {
-    try {
-      await db.$executeRaw`UPDATE "product_copies" SET "slug" = ${each.slug} WHERE "id" = ${each.id} AND "slug" = ${each.moving}`
-    } catch (error) {
-      r.note('failed', `slug ${each.slug}`, `a copy is left under ${each.moving}, run again: ${errorName(error)}`)
-    }
-  }
+/** The mark that the shop does not show a product (R265), while WooCommerce masters `content`. Past Prisma on purpose: it does not move the product's `updatedAt`. */
+async function setShopVisibility({ productId, hidden }: Visibility, now: Date): Promise<TaxonomyResult<boolean>> {
+  return transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
+    if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
+    if ((await mastersIn(tx)).content === 'ims') return { ok: false, code: 'ims_master', message: 'The IMS is the master.' }
+    const changed = hidden
+      ? await tx.$executeRaw`UPDATE "products" SET "shop_hidden_since" = ${now} WHERE "id" = ${productId} AND "shop_hidden_since" IS NULL`
+      : await tx.$executeRaw`UPDATE "products" SET "shop_hidden_since" = NULL WHERE "id" = ${productId} AND "shop_hidden_since" IS NOT NULL`
+    return { ok: true, value: changed > 0 }
+  })
 }
 
 type Ids = {
@@ -397,18 +408,16 @@ async function applyCategories(r: Runner, analysis: ImportAnalysis, ids: Ids, fa
   const { productId } = family
   const categoryIds = keys.map((key) => ids.category.get(key))
   if (categoryIds.some((categoryId) => !categoryId)) return lacking(r, analysis, productId, subject, 'the categories are not written: not every one was imported')
-  const stored = await db.product.findUniqueOrThrow({ where: { id: productId }, select: { categoryId: true, category: { select: { nameNormalized: true } }, _count: { select: { categoryLinks: true } } } })
   if (categoryIds.length === 0) {
+    const stored = await db.product.findUniqueOrThrow({ where: { id: productId }, select: { categoryId: true, _count: { select: { categoryLinks: true } } } })
     if (stored._count.categoryLinks > 0 || stored.categoryId) r.note('keptCategories', subject, 'categories')
     return
   }
-  let primaryCategoryId = ids.category.get(primary!)!
+  const primaryCategoryId = ids.category.get(primary!)!
   // After a rename in the shop the WooCommerce sync files the product under the category at the shop's new path, while the linked one keeps its name: what the sync chose stays, or the two
   // would move it back and forth.
-  if (stored.categoryId && stored.categoryId !== primaryCategoryId && stored.category?.nameNormalized === analysis.intents.categories.find((category) => category.key === primary)?.path) {
-    primaryCategoryId = stored.categoryId
-  }
-  await r.step(subject, 'categories', () => importProductCategories({ productId, categoryIds: [...new Set([...(categoryIds as string[]), primaryCategoryId])], primaryCategoryId }), { item: productId })
+  const keepPrimaryPath = analysis.intents.categories.find((category) => category.key === primary)?.path
+  await r.step(subject, 'categories', () => importProductCategories({ productId, categoryIds: [...new Set([...(categoryIds as string[]), primaryCategoryId])], primaryCategoryId, keepPrimaryPath }), { item: productId })
 }
 
 async function applyFamily(r: Runner, analysis: ImportAnalysis, ids: Ids, family: FamilyIntent, seen: Pictures, options: ApplyOptions) {
@@ -475,7 +484,7 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
   const { productId } = item
   if ((await db.productPublication.count({ where: { productId } })) > 0) return
   const problems = [...new Set([...item.incompleteFor, ...(r.blocked.get(productId) ?? []), ...(item === family ? [] : [...family.incompleteFor, ...(r.blocked.get(family.productId) ?? [])])])]
-  if (problems.length === 0 && english !== 'approved') problems.push('the English copy is not approved')
+  if (problems.length === 0 && english !== 'approved') problems.push(english === 'draft_by_person' ? 'the English copy was left as a draft by a person' : 'the English copy is not approved')
   if (problems.length > 0) {
     r.note('notPublished', subject, problems.join('; '))
     return
@@ -485,7 +494,7 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
     const result = await publishImportedProduct({ productId, now: (options.now ?? (() => new Date()))() })
     if (result.ok) return result
     // Judged again in the writing transaction: what the IMS holds may have changed during the run.
-    if (result.code !== 'invalid' && result.code !== 'not_master') return result
+    if (result.code !== 'invalid' && result.code !== 'not_master' && result.code !== 'address_taken') return result
     held = result.message
     return { ok: true as const, value: { version: 0, changed: false } }
   }, { wrote: (value) => value.changed })
@@ -494,7 +503,7 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
 }
 
 /** `none`: the shop gives no English text of the product's own. */
-type English = 'approved' | 'not' | 'none'
+type English = 'approved' | 'not' | 'draft_by_person' | 'none'
 
 /** Copies, pictures and barcode of a product or a variant. */
 async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent, subject: string, seen: Pictures, options: ApplyOptions): Promise<English> {
@@ -506,6 +515,8 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
     const isSource = copy.locale === SOURCE_LOCALE
     if (isSource) english = 'not'
     if (!isSource && englishFailed) { r.note('failed', subject, `${copy.locale} copy: not saved because the English copy was not`); continue }
+    // Made from an English text the IMS did not take: a translation that is there stays as it is.
+    if (!isSource && item.englishSkipped && state.copies.get(productId)?.some((held) => held.locale === copy.locale)) continue
     const sourceHash: string | null | undefined = isSource ? undefined : copy.sourceCurrent && source?.whole ? source.hash : null
     // Translations of an English text the IMS did not take are not approved.
     const approve = copy.approve && !item.englishSkipped
@@ -521,6 +532,13 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
       source = { hash: saved.value.currentSourceHash, whole: saved.value.keptFields.length === 0 }
       if (saved.value.state === 'APPROVED') english = 'approved'
     }
+  }
+
+  // A person's approval counts, whatever the shop's text says since, and whether or not the copy is locked.
+  if (english === 'not') {
+    const held = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale: SOURCE_LOCALE } }, select: { state: true, updatedById: true } })
+    if (held?.state === 'APPROVED') english = 'approved'
+    else if (held?.updatedById) english = 'draft_by_person'
   }
 
   if (item.pictures.length > 0 && state.masters.media === 'ims') r.note('keptByIms', subject, 'pictures')
@@ -548,26 +566,27 @@ async function applyPictures(r: Runner, item: ItemIntent, subject: string, seen:
     if (!mediaId) {
       const what = `picture ${picture.file}`
       let code = seen.failed.get(picture.url)
+      /** A refusal for good is `skipped`; what may pass is `failed`, by the step itself at the first try. */
+      const refused = (why: string, listed: boolean) => {
+        if (refusedForGood(why)) r.note('skipped', subject, `${what}: ${why}`)
+        else if (!listed) r.note('failed', subject, `${what}: ${why}`)
+        if (!DOES_NOT_HOLD.has(why)) r.block(productId, `${what} is not there (${why})`)
+      }
       if (code === undefined) {
         const taken = await r.step<{ mediaId: string; deduplicated: boolean; restored?: boolean } | { refused: string }>(subject, what, async () => {
           const result = await ingest({ productId, url: picture.url, externalImageId: picture.externalImageId, alt: picture.alt.en ?? null }, { cache: seen.cache, allowedHosts: seen.hosts })
           if (result.ok) return { ok: true as const, value: result }
-          // One that will not be taken by running again is listed and holds nothing back.
-          return REFUSED_FOR_GOOD.has(result.code) ? { ok: true as const, value: { refused: result.code as string } } : { ok: false as const, code: result.code }
+          return refusedForGood(result.code) ? { ok: true as const, value: { refused: result.code as string } } : { ok: false as const, code: result.code }
         }, { wrote: (value) => !('refused' in value) && (!value.deduplicated || value.restored === true), item: productId })
         if (taken.ok && !('refused' in taken.value)) mediaId = taken.value.mediaId
         else {
           code = taken.ok ? (taken.value as { refused: string }).refused : taken.code
           seen.failed.set(picture.url, code)
-          if (REFUSED_FOR_GOOD.has(code)) r.note('skipped', subject, `${what}: ${code}`)
+          refused(code, !taken.ok)
           if (!mediaId) continue
         }
       } else {
-        if (REFUSED_FOR_GOOD.has(code)) r.note('skipped', subject, `${what}: ${code}`)
-        else {
-          r.note('failed', subject, `${what}: ${code}`)
-          r.block(productId, what)
-        }
+        refused(code, false)
         continue
       }
     }
@@ -579,10 +598,10 @@ async function applyPictures(r: Runner, item: ItemIntent, subject: string, seen:
 }
 
 /** While WooCommerce masters `content`. Past Prisma on purpose: it does not move the product's `updatedAt`. */
-async function setImportedVisibility(productId: string, visible: boolean): Promise<TaxonomyResult<boolean>> {
+export async function setImportedVisibility(productId: string, visible: boolean): Promise<TaxonomyResult<boolean>> {
   return transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
-    const masters = await mastersIn(tx)
     if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
+    const masters = await mastersIn(tx)
     const row = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { catalogueVisible: true } })
     if (row.catalogueVisible === visible) return { ok: true, value: false }
     if (masters.content === 'ims') return { ok: false, code: 'ims_master', message: 'The IMS is the master.' }
@@ -592,12 +611,12 @@ async function setImportedVisibility(productId: string, visible: boolean): Promi
 }
 
 /** Only where the IMS has no barcode, while WooCommerce masters `identifiers`. */
-async function setImportedBarcode(productId: string, barcode: string): Promise<TaxonomyResult<boolean>> {
+export async function setImportedBarcode(productId: string, barcode: string): Promise<TaxonomyResult<boolean>> {
   try {
     return await transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
-      const masters = await mastersIn(tx)
       await lockProductBarcodes(tx, [barcode])
       if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
+      const masters = await mastersIn(tx)
       const row = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { barcode: true } })
       if (row.barcode) return { ok: true, value: false }
       if (masters.identifiers === 'ims') return { ok: false, code: 'ims_master', message: 'The IMS is the master.' }

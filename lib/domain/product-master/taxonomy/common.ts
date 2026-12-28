@@ -9,8 +9,10 @@ import { normalizeProductCategoryName } from '@/lib/products/category-name'
 import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
 import { IMPORT_DOOR } from '../import/door'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type ShopLocale } from '../copy/types'
-import { parseProductMasterMap, type ProductMasterMap } from '../groups'
-import { getProductMasterMap, PRODUCT_MASTER_SETTING } from '../settings'
+import type { ProductMasterMap } from '../groups'
+import { getProductMasterMap, mastersIn } from '../settings'
+
+export { mastersIn }
 
 /**
  * WHAT THE TAXONOMY SERVICES SHARE (brands, tags, categories, attributes). Text is cleaned by the rules of the product's own copy (copy/service.ts): one line, the description sanitiser, the
@@ -85,15 +87,6 @@ export type Door = 'person' | typeof IMPORT_DOOR
 
 /** The mark and nothing else is the import: any other value is asked as a person is. */
 export const isImport = (door: Door): boolean => door === IMPORT_DOOR
-
-/**
- * The map as a save judges by it: read inside its transaction, the row held against a change until the save commits. A map that was never stored has no row to hold; it reads as WooCommerce
- * mastering everything.
- */
-export async function mastersIn(tx: Prisma.TransactionClient): Promise<ProductMasterMap> {
-  const rows = await tx.$queryRaw<{ value: string }[]>`SELECT "value" FROM "settings" WHERE "key" = ${PRODUCT_MASTER_SETTING} FOR SHARE`
-  return parseProductMasterMap(rows[0]?.value)
-}
 
 /** Of what a save would change, what the IMS masters. */
 export function keptByIms(masters: ProductMasterMap, shared: boolean, languages: readonly ShopLocale[] = []): { shared: boolean; languages: ShopLocale[] } {

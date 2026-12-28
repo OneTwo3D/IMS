@@ -931,6 +931,8 @@ model Product {
   predecessors    Product[]   @relation("ProductSuccessor")
   /// Counts the changes of the product's media set (a file added, the order changed): what a reorder names as the version it saw.
   mediaVersion    Int         @default(0) @map("media_version")
+  /// Since when the shop has not shown the product (draft, private, password, gone), set by the product import while WooCommerce masters `content`. Null: not withdrawn.
+  shopHiddenSince DateTime?   @map("shop_hidden_since")
 
   // Media
   imageUrl        String?     // primary image URL (can be imported from WooCommerce)

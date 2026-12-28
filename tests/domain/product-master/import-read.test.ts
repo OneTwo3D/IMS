@@ -95,7 +95,7 @@ test('a term that does not hold what it should is named and left out; names lose
 })
 
 test('page 1 of the terms without the shortcode names fails, so that no shortcode is read as text', async () => {
-  const transport: ProductMasterTransport = async () => ({ ok: true, value: { ok: true, default_language: 'en', page: 1, pages: 1, total: 0, terms: [], attributes: [] } })
+  const transport: ProductMasterTransport = async () => ({ ok: true, value: { ok: true, default_language: 'en', page: 1, pages: 1, total: 0, terms: [], helper_version: '1.8.1', attributes: [] } })
   const read = await productMasterReadPort(transport).terms(1)
   assert.equal(!read.ok && read.code, 'unreadable')
 })
@@ -149,7 +149,7 @@ test('the allowlist lets the product read carry one id and nothing else', () => 
 
 test('a shop with an older helper plugin is refused by the version it needs; the plugin\'s own failure is unreadable', async () => {
   const old = await fake(() => json({ code: 'rest_no_route' }, 404)).port.translationGroups(1)
-  assert.deepEqual(old, { ok: false, code: 'helper_too_old', message: 'Translation groups, page 1: The onetwoInventory Helper plugin of the shop is older than 1.8.0, which the product import needs, or is not active.' })
+  assert.deepEqual(old, { ok: false, code: 'helper_too_old', message: 'Translation groups, page 1: The onetwoInventory Helper plugin of the shop is older than 1.8.1, which the product import needs, or is not active.' })
   const failed = await fake(() => json({ code: 'oti_pm_product_unreadable' }, 500)).port.product('5')
   assert.equal(!failed.ok && failed.code, 'unreadable')
   const refused = await fake(() => json({}, 401)).port.terms(1)

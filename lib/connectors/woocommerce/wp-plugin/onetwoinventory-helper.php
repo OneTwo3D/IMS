@@ -6,7 +6,7 @@
  *              buttons to WooCommerce, and accepts FX rate pushes from IMS so
  *              the storefront's multi-currency display matches the rates used
  *              in IMS and Xero.
- * Version:     1.8.0
+ * Version:     1.8.1
  * Author:      One Two Enterprises Ltd
  * Requires PHP: 7.4
  * Requires at least: 6.0
@@ -1210,7 +1210,7 @@ if (!function_exists('oti_handle_incumbents')) {
         }
         return new WP_REST_Response([
             'ok'            => true,
-            'plugin_version' => '1.8.0',
+            'plugin_version' => '1.8.1',
             'generated_at'  => time(),
             'bridge'        => [
                 'slug'                   => OTI_BRIDGE_PLUGIN_SLUG,
@@ -2098,6 +2098,7 @@ if (!function_exists('oti_handle_pm_terms')) {
         }
         $out = ['ok' => true, 'default_language' => oti_pm_default_language(), 'page' => $page, 'pages' => (int) ceil(count($all) / OTI_PM_TERMS_PER_PAGE), 'total' => count($all), 'terms' => $terms];
         if ($page === 1) {
+            $out['helper_version'] = '1.8.1';
             $attributes = oti_pm_rows("SELECT attribute_name, attribute_label, attribute_type, attribute_orderby FROM {$wpdb->prefix}woocommerce_attribute_taxonomies ORDER BY attribute_name ASC");
             if ($attributes === null) {
                 return oti_pm_unreadable('terms');

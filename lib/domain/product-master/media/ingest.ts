@@ -6,6 +6,7 @@ import { db } from '@/lib/db'
 import { connectorFetch, ConnectorResponseTooLargeError, type ConnectorDnsLookup } from '@/lib/security/connector-fetch'
 import { isUnsafeHost } from '@/lib/security/external-url-safety'
 import { getProductMasterMap } from '../settings'
+import { sniffMediaType } from './derivatives'
 import { cleanAlt, MAX_IMAGE_BYTES, storeMedia, usableStorageRoot, type StoreMediaResult } from './store'
 
 /**
@@ -21,7 +22,7 @@ const NAME = 'Product picture'
 
 export type IngestCode =
   | 'bad_url' | 'blocked_address' | 'redirect_refused' | 'fetch_failed' | 'gone' | 'timeout'
-  | 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'too_slow' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed'
+  | 'too_large' | 'bad_type' | 'not_a_picture' | 'scan_failed' | 'unreadable' | 'too_slow' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed'
 export type IngestResult = { ok: true; mediaId: string; deduplicated: boolean; restored?: boolean } | { ok: false; code: IngestCode }
 
 /** Public unicast only: on top of the connector rules, the special IPv4 block and every IPv6 range outside global unicast, or that carries an IPv4 address inside. */
@@ -61,6 +62,15 @@ function parseAddress(url: string): URL | null {
   }
   parsed.hash = ''
   return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port ? parsed : null
+}
+
+/** The first bytes of the picture formats there are, taken or not: what starts otherwise is not a picture, and a picture of a type that is not taken is `bad_type`. */
+function looksLikeAPicture(bytes: Buffer): boolean {
+  if (sniffMediaType(bytes, 'image')) return true
+  const start = bytes.subarray(0, 1000).toString('latin1')
+  return ['BM', 'II*\x00', 'MM\x00*', '\x00\x00\x01\x00', '\xff\x0a', '8BPS'].some((magic) => start.startsWith(magic))
+    || start.slice(4, 8) === 'ftyp'
+    || /^\s*(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE svg[^>]*>\s*)?<svg[\s/>]/i.test(start)
 }
 
 export async function ingestMediaFromUrl(
@@ -109,6 +119,8 @@ export async function ingestMediaFromUrl(
     } finally {
       clearTimeout(timer)
     }
+    // Whatever answers 200 and is no picture of any kind (a maintenance page) may be another thing tomorrow.
+    if (!looksLikeAPicture(bytes)) return { ok: false, code: 'not_a_picture' }
     options.cache?.set(url.toString(), bytes)
   }
 

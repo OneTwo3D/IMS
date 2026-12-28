@@ -6,7 +6,7 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 /**
  * WHAT THE PRODUCT IMPORT READS FROM THE SHOP, as a port with no way to write.
  *
- * A port is built over a transport that answers with the raw objects of the helper plugin's three product master routes (plugin 1.8.0 or later): the signed one is
+ * A port is built over a transport that answers with the raw objects of the helper plugin's three product master routes (plugin 1.8.1 or later): the signed one is
  * lib/connectors/woocommerce/product-master-read.ts, the fixed one here (`fixtureProductMasterTransport`). Every answer is validated strictly. A translation group or a term that does not hold
  * what it should is left out of its page and named in `refused`; a product that does not is a failure that names it. So one bad record does not end a run. No failure repeats a value of the
  * answer, only the names of the fields.
@@ -14,7 +14,7 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
  * Text is as the shop stores it: descriptions are not sanitised here (copy/sanitise.ts does that on the way in), and product text is data, never an instruction.
  */
 
-export const REQUIRED_HELPER_VERSION = '1.8.0'
+export const REQUIRED_HELPER_VERSION = '1.8.1'
 
 export type ProductMasterFailure = 'not_configured' | 'unreachable' | 'unauthorised' | 'unreadable' | 'helper_too_old' | 'not_found'
 export type PortRead<T> = { ok: true; value: T } | { ok: false; code: ProductMasterFailure; message: string; transient?: boolean }
@@ -142,6 +142,7 @@ const termsPage = z.strictObject({
   terms: z.array(z.unknown()).max(1000),
   attributes: z.array(z.strictObject({ taxonomy, label: short, type: short, order_by: short })).max(1000).optional(),
   shortcodes: z.array(z.string().min(1).max(200)).max(5000).optional(),
+  helper_version: z.string().max(20).optional(),
 })
 const term = z.strictObject({
   id: externalId,
@@ -204,6 +205,8 @@ const FAILURES: Record<Exclude<ProductMasterFailure, 'not_found'>, string> = {
   unreadable: 'The answer of the shop could not be read.',
   helper_too_old: `The onetwoInventory Helper plugin of the shop is older than ${REQUIRED_HELPER_VERSION}, which the product import needs, or is not active.`,
 }
+
+const atLeast = (version: string | undefined, required: string) => version !== undefined && version.localeCompare(required, 'en', { numeric: true }) >= 0
 
 /** The fields an answer got wrong. Never a value. */
 const fields = (error: z.ZodError) => [...new Set(error.issues.map((issue) => (issue.code === 'unrecognized_keys' ? [...issue.path, ...issue.keys] : issue.path).join('.') || 'answer'))].slice(0, 10).join(', ')
@@ -316,6 +319,8 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
       const parsed = termsPage.safeParse(read.value)
       if (!parsed.success) return invalid(subject, parsed.error)
       const data = parsed.data
+      // Asked on the first page, before any product: an older plugin answers in another shape, and would be refused once for every product.
+      if (page === 1 && !atLeast(data.helper_version, REQUIRED_HELPER_VERSION)) return failed('helper_too_old', subject)
       // Without the attribute list and the shortcode names the import would read every attribute as unknown and every shortcode as text.
       if (data.page !== page || (page === 1 && (!data.attributes || !data.shortcodes))) return failed('unreadable', subject)
       const terms: WooTermRead[] = []
@@ -373,6 +378,6 @@ export function fixtureProductMasterTransport(shop: ProductMasterFixtures): Prod
     const paged = { ok: true, default_language: SOURCE_LOCALE, page: request.page, pages: Math.ceil(rows.length / size), total: rows.length }
     const slice = structuredClone(rows.slice((request.page - 1) * size, request.page * size))
     if (request.route === 'translation-groups') return { ok: true, value: { ...paged, groups: slice } }
-    return { ok: true, value: { ...paged, terms: slice, ...(request.page === 1 ? { attributes: structuredClone(shop.attributes), shortcodes: [...shop.shortcodes] } : {}) } }
+    return { ok: true, value: { ...paged, terms: slice, ...(request.page === 1 ? { helper_version: REQUIRED_HELPER_VERSION, attributes: structuredClone(shop.attributes), shortcodes: [...shop.shortcodes] } : {}) } }
   }
 }

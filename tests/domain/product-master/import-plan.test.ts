@@ -14,7 +14,7 @@ process.env.DATABASE_URL ??= 'postgresql://nobody@127.0.0.1:1/none'
 const emptyState = (): ImportState => ({
   masters: { content: 'woo', seo: 'woo', translations: 'woo', media: 'woo', taxonomy: 'woo', identifiers: 'woo' } as ImportState['masters'],
   onceIms: [], products: [], optionParents: [], copies: new Map(), media: new Map(), assignments: new Map(), categoryLinks: new Map(), tagLinks: new Map(),
-  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [],
+  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [],
 })
 let state = emptyState()
 mock.module('@/lib/domain/product-master/import/state', { namedExports: { readState: async () => state, CONNECTOR: 'woocommerce' } })
@@ -24,7 +24,7 @@ const load = () => import('@/lib/domain/product-master/import/plan')
 
 /** A product of the IMS, as the state holds it. */
 function stored(sku: string, over: Record<string, unknown> = {}) {
-  const row = { id: `id-${sku}`, sku, name: sku, type: 'SIMPLE', parentId: null, barcode: null, categoryId: null, catalogueVisible: true, brandId: null, lifecycleStatus: 'ACTIVE', ...over }
+  const row = { id: `id-${sku}`, sku, name: sku, type: 'SIMPLE', parentId: null, barcode: null, categoryId: null, catalogueVisible: true, brandId: null, lifecycleStatus: 'ACTIVE', shopHiddenSince: null, ...over }
   state.products.push(row as unknown as ImportState['products'][number])
   return row
 }
@@ -288,7 +288,7 @@ test("a product's own attributes: stored differences and the translations that d
   state.attributes.push({ id: 'at1', code: 'length', label: { en: 'Length' }, type: 'list', usedForVariations: true, values: [] } as never)
   const german = ['Länge', 'Länge', 'Laenge']
   for (const [index, sku] of ['A', 'B', 'C'].entries()) {
-    shop.family({ sku, attributes: [shop.uses('Length', ['1 m'])] }, ['en', 'de'], (locale) => (locale === 'de' ? { attributes: [shop.uses(german[index]!, ['1 m'])] } : {}))
+    shop.family({ sku, attributes: [shop.uses('Length', ['1 m'])] }, ['en', 'de'], (locale) => (locale === 'de' ? { attributes: [{ ...shop.uses('Length', ['1 m']), name: german[index]! }] } : {}))
   }
   const result = await plan(shop)
   listed(result, 'ownTranslationsDiffer', 'Länge (2), Laenge (1)')

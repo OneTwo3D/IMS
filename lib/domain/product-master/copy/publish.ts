@@ -5,7 +5,7 @@ import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '../groups'
 import { getProductMasterMap } from '../settings'
 import { mastersIn } from '../taxonomy/common'
 import { sanitiseDescriptionHtml } from './sanitise'
-import { fieldsOf, lockProductRow, shareImageRefusal } from './service'
+import { fieldsOf, isTemporarySlug, lockProductRow, shareImageRefusal } from './service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct, type ShopLocale } from './types'
 
 /**
@@ -55,6 +55,43 @@ const published = (fields: CopyFields): CopyFields => ({
   description: fields.description === null ? null : sanitiseDescriptionHtml(fields.description),
 })
 
+/**
+ * Whether an address these languages would be published at is held by the newest publication of another product (R267).
+ *
+ * Race-free without a lock of its own: a publication takes an address from the product's own live copy, under the product's lock, or carries it over from its previous publication, which
+ * this check then already sees. Two products cannot hold one live slug at once, so the other one can only have taken it after our copy left it, which needs our lock.
+ */
+async function addressHolder(tx: Prisma.TransactionClient, productId: string, locales: PublishedProduct['locales']): Promise<{ sku: string; name: string; slug: string; locale: ShopLocale } | null> {
+  for (const locale of SHOP_LOCALES) {
+    const slug = locales[locale]?.slug
+    if (!slug) continue
+    const rows = await tx.$queryRaw<{ sku: string; name: string }[]>`
+      SELECT p."sku", p."name" FROM "product_publications" held JOIN "products" p ON p."id" = held."productId"
+      WHERE held."productId" <> ${productId} AND held."snapshot" -> 'locales' -> ${locale} ->> 'slug' = ${slug}
+        AND NOT EXISTS (SELECT 1 FROM "product_publications" newer WHERE newer."productId" = held."productId" AND newer."version" > held."version")
+      LIMIT 1`
+    if (rows[0]) return { ...rows[0], slug, locale }
+  }
+  return null
+}
+
+/**
+ * WHETHER A PRODUCT MAY BE SHOWN TO THE PUBLIC, the one answer for every page that shows one: it has a publication, the shop has not stopped showing it (R265), and neither it nor its parent
+ * is archived.
+ */
+export async function isShownToPublic(productId: string): Promise<boolean> {
+  const found = await db.product.count({
+    where: {
+      id: productId,
+      publications: { some: {} },
+      shopHiddenSince: null,
+      lifecycleStatus: { not: 'ARCHIVED' },
+      OR: [{ parentId: null }, { parent: { is: { lifecycleStatus: { not: 'ARCHIVED' }, shopHiddenSince: null } } }],
+    },
+  })
+  return found > 0
+}
+
 export async function publishProduct(args: { productId: string; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
   const masters = await getProductMasterMap()
   if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) {
@@ -103,6 +140,10 @@ async function publish(args: { productId: string; userId: string | null; now: Da
     if (withoutPicture.length > 0) {
       return { ok: false, code: 'invalid', message: `Not published. seo.shareImageMediaId: the share picture is not a picture of this product (any more) in the copy in ${withoutPicture.join(', ')}.` }
     }
+    const temporary = SHOP_LOCALES.filter((locale) => isTemporarySlug(locales[locale]?.slug ?? ''))
+    if (temporary.length > 0) return { ok: false, code: 'invalid', message: `Not published: the copy in ${temporary.map((locale) => LOCALE_NAMES[locale]).join(', ')} has a temporary slug. Give it its own.` }
+    const holder = await addressHolder(tx, productId, locales)
+    if (holder) return { ok: false, code: 'address_taken', message: `Not published: the published page of ${holder.sku} (${holder.name}) has the address ${holder.slug} in ${LOCALE_NAMES[holder.locale]}.` }
     const content: Omit<PublishedProduct, 'version'> = {
       productId,
       catalogueVisible: product.catalogueVisible,

@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import { isTemporarySlug, TEMPORARY_SLUG_PREFIX } from '../copy/service'
 import { getProductMasterMap, getOnceImsGroups } from '../settings'
 
 /** WHAT THE IMS HOLDS of everything an import compares with, read once, in bulk. */
@@ -7,7 +8,7 @@ export type StoredProduct = ImportState['products'][number]
 
 export const CONNECTOR = 'woocommerce'
 
-const PRODUCT = { id: true, sku: true, name: true, type: true, parentId: true, barcode: true, categoryId: true, catalogueVisible: true, brandId: true, lifecycleStatus: true } as const
+const PRODUCT = { id: true, sku: true, name: true, type: true, parentId: true, barcode: true, categoryId: true, catalogueVisible: true, brandId: true, lifecycleStatus: true, shopHiddenSince: true } as const
 
 export async function readState(skus: readonly string[], gtins: readonly string[]) {
   const options = await db.product.findMany({
@@ -20,7 +21,7 @@ export async function readState(skus: readonly string[], gtins: readonly string[
   const ids = products.map((row) => row.id)
   const [copies, media, assignments, categoryLinks, tagLinks, brands, tags, attributes, categories, categoryCopies, links, barcodes] = await Promise.all([
     db.productCopy.findMany({ where: { productId: { in: ids } } }),
-    db.productMedia.findMany({ where: { productId: { in: ids }, kind: 'image' }, select: { id: true, productId: true, sourceUrl: true, sourceAliases: true, externalImageId: true, alt: true } }),
+    db.productMedia.findMany({ where: { productId: { in: ids }, kind: 'image' }, select: { id: true, productId: true, sourceUrl: true, sourceAliases: true, externalImageId: true, alt: true, position: true }, orderBy: { position: 'asc' } }),
     db.productAttributeAssignment.findMany({ where: { productId: { in: ids } } }),
     db.productCategoryLink.findMany({ where: { productId: { in: ids } }, select: { productId: true, categoryId: true } }),
     db.productTagLink.findMany({ where: { productId: { in: ids } }, select: { productId: true, tagId: true } }),
@@ -34,6 +35,9 @@ export async function readState(skus: readonly string[], gtins: readonly string[
   ])
   // The slugs of other products' copies, which a copy of the same language may not take.
   const slugs = await db.productCopy.findMany({ select: { productId: true, locale: true, slug: true } })
+  // Every product the webshop could show: one the shop no longer has is withdrawn.
+  const webshop = await db.product.findMany({ where: { OR: [{ publications: { some: {} } }, { copies: { some: {} } }, { shopHiddenSince: { not: null } }] }, select: PRODUCT, orderBy: { sku: 'asc' } })
+  const temporarySlugs = (await db.productCopy.findMany({ where: { slug: { startsWith: TEMPORARY_SLUG_PREFIX } }, select: { slug: true, locale: true, product: { select: { sku: true, name: true } } }, orderBy: { slug: 'asc' } })).filter((row) => isTemporarySlug(row.slug))
   const byProduct = <T extends { productId: string }>(rows: T[]) => {
     const map = new Map<string, T[]>()
     for (const row of rows) map.set(row.productId, [...(map.get(row.productId) ?? []), row])
@@ -57,5 +61,7 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     links,
     barcodes,
     slugs,
+    webshop,
+    temporarySlugs,
   }
 }
