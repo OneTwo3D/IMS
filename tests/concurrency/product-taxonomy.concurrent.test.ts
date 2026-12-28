@@ -455,9 +455,12 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
     ]
     for (const [index, entry] of cases.entries()) {
       // The first try does its work and then loses a deadlock; before the second one the thing comes into use.
+      // Set by hand: the client offers `$transaction` through a proxy, which `mock.method` cannot take hold of.
+      const client = db as unknown as { $transaction: unknown }
+      const original = client.$transaction
       const real = db.$transaction.bind(db) as (...args: unknown[]) => Promise<unknown>
       let tries = 0
-      const spy = t.mock.method(db, '$transaction', async (work: (tx: unknown) => Promise<unknown>) => {
+      client.$transaction = async (work: (tx: unknown) => Promise<unknown>) => {
         tries += 1
         if (tries > 1) return real(work)
         await assert.rejects(real(async (tx: unknown) => {
@@ -466,13 +469,50 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
         }), /rolled back/)
         await entry.use()
         throw Object.assign(new Error('deadlock'), { code: 'P2034' })
-      })
-      const result = await entry.remove()
-      spy.mock.restore()
+      }
+      const result = await entry.remove().finally(() => { client.$transaction = original })
       assert.equal(tries, 2, `case ${index}`)
       assert.equal(!result.ok && result.code, 'in_use', `case ${index}`)
       assert.equal(await db.activityLog.count({ where: { entityId: entry.id, action: 'deleted' } }), 0, `case ${index}`)
       await entry.unuse?.()
     }
+  })
+
+  await t.test('a term link against the deletion of its row, and twice at once: no link to nothing and one link per term', async () => {
+    const links = await import('@/lib/domain/product-master/import/term-links')
+    const connector = `${tag}-shop`
+    const link = (imsId: string, externalTermId: string) => links.linkTerm({ connector, kind: 'brand', locale: 'en', externalTermId, imsId })
+    const made = async (name: string) => {
+      const brand = await brands.saveBrand({ name: `${tag} ${name}` }, user)
+      assert.ok(brand.ok)
+      return brand.value.id
+    }
+
+    // The link waits for a deletion that is under way, and is then refused.
+    const gone = await made('L-gone')
+    let linking: ReturnType<typeof link> | undefined
+    await db.$transaction(async (tx) => {
+      await tx.brand.delete({ where: { id: gone } })
+      linking = link(gone, 'gone')
+      await blocked()
+    })
+    const refusedLink = await linking!
+    assert.equal(!refusedLink.ok && refusedLink.code, 'not_found')
+
+    for (let round = 0; round < 10; round++) {
+      const id = await made(`L${round}`)
+      await warm()
+      const [linked, deleted] = await Promise.all([link(id, `r${round}`), brands.deleteBrand(id, user)])
+      assert.ok(deleted.ok, `round ${round}`)
+      assert.ok(linked.ok || linked.code === 'not_found', `round ${round}: ${JSON.stringify(linked)}`)
+      assert.equal(await db.shoppingTermLink.count({ where: { connector, imsId: id } }), 0, `round ${round}`)
+
+      const twice = await made(`T${round}`)
+      await warm()
+      const both = await Promise.all([link(twice, `t${round}`), link(twice, `t${round}`)])
+      assert.deepEqual(both.map((result) => result.ok && result.value.written).sort(), [false, true], `round ${round}`)
+      assert.equal(await db.shoppingTermLink.count({ where: { connector, imsId: twice } }), 1, `round ${round}`)
+    }
+    await db.shoppingTermLink.deleteMany({ where: { connector } })
   })
 })
