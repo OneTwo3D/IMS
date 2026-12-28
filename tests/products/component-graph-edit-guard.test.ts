@@ -544,7 +544,7 @@ test('o3d-4kfh r5 (finding 1): updateProduct guards KIT-ness BEFORE it writes th
 
 test('o3d-4kfh r5 (finding 1): the CSV row update guards KIT-ness before its product.update too', async () => {
   const source = await readFile(IMPORT_ACTIONS, 'utf8')
-  const at = source.indexOf('const outcome: RenameOutcome = await db.$transaction')
+  const at = source.indexOf('const outcome: RenameOutcome = await retryOnceOnDeadlock(() => db.$transaction')
   assert.notEqual(at, -1)
   const body = source.slice(at, at + 5700)
 
@@ -609,7 +609,7 @@ test('o3d-4kfh r6 (finding 1): all six graph-mutation sites bump the version aft
     {
       label: 'CSV row update (KIT-ness)',
       source: importSource,
-      anchor: 'const outcome: RenameOutcome = await db.$transaction',
+      anchor: 'const outcome: RenameOutcome = await retryOnceOnDeadlock(() => db.$transaction',
       length: 7300,
       write: 'await tx.product.update(',
     },
