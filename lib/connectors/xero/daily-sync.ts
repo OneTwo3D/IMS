@@ -2964,10 +2964,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         // post no revenue leg: the invoice already put the revenue in Sales.
         const costedOnShipment = firstShipment.order.revenueDeferredDate === null
         // One whose full refund cleared the mark is never deferred again: nothing is left to hold back from a later deferral.
-        const deferredBase = isDeferralMarkCleared(firstShipment.order)
-          ? 0
-          : costedOnShipment
-          ? revenueDeferralAmount({ id: orderId, ...firstShipment.order })
+        const deferredBase = costedOnShipment
+          ? (isDeferralMarkCleared(firstShipment.order) ? 0 : revenueDeferralAmount({ id: orderId, ...firstShipment.order }))
           : Number(firstShipment.order.unearnedRevenueAmount ?? firstShipment.order.totalBase)
         const orderLineTotal = firstShipment.order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)
         const requirementsByLine = new Map(
