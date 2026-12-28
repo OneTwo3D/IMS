@@ -610,17 +610,17 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/accounting/daily-batch-group-b-lock.ts',
-    figures: ['revenueDeferredDate'],
+    figures: ['revenueDeferredDate', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
-      'o3d-c08y r2. It carries Group B’s SELECTION clause (of which revenueDeferredDate is one condition) and locks the cost layers the window references, so the batch can re-read its figures under the lock. It computes no figure and publishes none — the only thing it can cause is that a window is refused and retried next run. The figures Group B then posts are the ledger postings already declared under xero/daily-sync.ts.',
+      'o3d-c08y r2. It carries Group B’s SELECTION clause (of which revenueDeferredDate is one condition) and locks the cost layers the window references, so the batch can re-read its figures under the lock. It computes no figure and publishes none (`unearnedRevenueAmount` is only tested for being there, to say which pass takes a shipment) — the only thing it can cause is that a window is refused and retried next run. The figures Group B then posts are the ledger postings already declared under xero/daily-sync.ts.',
   },
   {
     file: 'lib/domain/accounting/daily-batch-preview.ts',
-    figures: ['revenueDeferredDate', 'totalRevenue'],
+    figures: ['revenueDeferredDate', 'totalRevenue', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
-      'Ledger posting preview.',
+      'Ledger posting preview. `unearnedRevenueAmount` is only a selection condition (not yet deferred), the same as the batch applies.',
   },
   {
     file: 'lib/domain/accounting/pre-cutoff-row-exit.ts',
