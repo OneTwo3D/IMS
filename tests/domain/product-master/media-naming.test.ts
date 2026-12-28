@@ -37,6 +37,15 @@ test('slugs are made from a name, and numbers follow the highest one taken', () 
   assert.equal(nextMediaNumber(['p/a/b/x_02.jpg', 'p/a/c/y_11.pdf', 'p/a/d/z_03.png']), 12)
 })
 
+test('no address is made that cannot exist: a width of a download, or a key that is not one of the store', () => {
+  const env = { PRODUCT_MEDIA_PUBLIC_BASE_URL: 'https://media.example.test' }
+  for (const ext of ['pdf', 'zip']) {
+    assert.ok(publicMediaUrl({ storageKey: `p/pid/mid/a_01.${ext}` }, undefined, undefined, env).endsWith(`a_01.${ext}`))
+    assert.throws(() => publicMediaUrl({ storageKey: `p/pid/mid/a_01.${ext}` }, 640, undefined, env), /picture/i, ext)
+  }
+  for (const storageKey of ['../x.png', 'p/a/../b_01.png', 'x', 'p/pid/mid/a_01-640.webp']) assert.throws(() => publicMediaUrl({ storageKey }, undefined, undefined, env), Error, storageKey)
+})
+
 test('a public address comes from the configured base, and is never made up', () => {
   const media = { storageKey: 'p/pid/mid/a_01.png' }
   const env = { PRODUCT_MEDIA_PUBLIC_BASE_URL: 'https://media.example.test/m/' }

@@ -16,6 +16,9 @@ const EXTENSIONS = ['jpg', 'png', 'webp', 'avif', 'gif', 'pdf', 'zip'] as const
 const SLUG = /^[a-z0-9-]{1,200}$/
 const STORAGE_KEY = new RegExp(`^p/[A-Za-z0-9_-]{1,100}/[A-Za-z0-9-]{1,100}/[a-z0-9-]{1,200}_\\d{2,9}(-(${IMAGE_WIDTHS.join('|')}))?\\.(${EXTENSIONS.join('|')})$`)
 
+/** The key of a stored file itself, not of a smaller copy: what a row holds. */
+const ORIGINAL_KEY = new RegExp(`^p/[A-Za-z0-9_-]{1,100}/[A-Za-z0-9-]{1,100}/[a-z0-9-]{1,200}_\\d{2,9}\\.(${EXTENSIONS.join('|')})$`)
+
 export function mediaFileName(args: { slug: string; position: number; ext: string }): string {
   if (!SLUG.test(args.slug)) throw new Error('A media file name needs a slug of a-z, 0-9 and hyphens, 1 to 200 characters.')
   if (!Number.isInteger(args.position) || args.position < 1) throw new Error('A media file number is a whole number from 1.')
@@ -80,6 +83,8 @@ export function publicMediaUrl(media: { storageKey: string }, width?: ImageWidth
   if (format === 'avif') throw new Error('The media store makes no avif derivatives.')
   if (format && !width) throw new Error('A format is asked together with a width: the original has its own.')
   const base = publicBase(env)
+  if (!ORIGINAL_KEY.test(media.storageKey)) throw new Error('This is not the storage key of a stored file.')
+  if (width && /\.(pdf|zip)$/.test(media.storageKey)) throw new Error('Only a picture has smaller copies: a download has no width.')
   const key = width ? derivativeName(media.storageKey, width, format ?? 'webp') : media.storageKey
   return `${base}/${key.split('/').map(encodeURIComponent).join('/')}`
 }
