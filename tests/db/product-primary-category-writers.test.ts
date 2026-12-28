@@ -110,7 +110,8 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     const other = await category('form-other')
     await db.productCategoryLink.create({ data: { productId: with_.id, categoryId: other.id } })
     const refusedClear = await updateProduct(with_.id, {}, form(with_.sku, ''))
-    assert.match(JSON.stringify(refusedClear), /still in other webshop categories/)
+    // At the category field, and saying what can be done; no advice to reload.
+    assert.deepEqual(refusedClear, { errors: { categoryName: ["The product is also in other webshop categories: choose one of the product's webshop categories as its category, or remove those first."] } })
     assert.deepEqual(await state(with_.id), { primary: to.id, links: [other.id, to.id].sort() })
     // With only the primary linked it clears, and so does a product without links.
     await db.productCategoryLink.delete({ where: { productId_categoryId: { productId: with_.id, categoryId: other.id } } })
@@ -142,22 +143,22 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     assert.deepEqual(await state(without.id), { primary: to.id, links: [] })
     const cleared = await edit([product, held], null)
     assert.equal(cleared.written, 1, JSON.stringify(cleared))
-    assert.match(JSON.stringify(cleared), /still in other webshop categories/)
+    assert.deepEqual(cleared.refusals?.map((refusal) => refusal.id), [held.id])
+    assert.match(cleared.refusals![0]!.message, /remove those first$/)
     assert.deepEqual(await state(product.id), { primary: null, links: [] })
     assert.deepEqual(await state(held.id), { primary: from.id, links: [from.id, kept.id].sort() })
   })
 
-  await t.test('a script, and a writer that clears without a person', async () => {
+  await t.test('a script, and a writer that finds no category', async () => {
     const to = await category('script')
     const [product, without] = [await linked(), await plain()]
     for (const row of [product, without]) await setPrimaryCategory(db, row.id, to.id)
     assert.deepEqual(await state(product.id), { primary: to.id, links: [to.id] })
     assert.deepEqual(await state(without.id), { primary: to.id, links: [] })
-    // The next remaining link, in the order of the ids, becomes the primary.
-    const others = [(await category('next-a')).id, (await category('next-b')).id].sort()
-    await db.productCategoryLink.createMany({ data: others.map((categoryId) => ({ productId: product.id, categoryId })) })
-    await setPrimaryCategory(db, product.id, null)
-    assert.deepEqual(await state(product.id), { primary: others[0]!, links: others })
+    // Finding nothing leaves a product with any link alone, its primary's own included; without links the primary is cleared.
+    for (const row of [product, without]) await setPrimaryCategory(db, row.id, null)
+    assert.deepEqual(await state(product.id), { primary: to.id, links: [to.id] })
+    assert.deepEqual(await state(without.id), { primary: null, links: [] })
   })
 
   await t.test('the WooCommerce import, parent and variation', async () => {
@@ -178,6 +179,24 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     assert.deepEqual(await state(bare.id), { primary: woo, links: [] })
   })
 
+  await t.test('the WooCommerce import whose categories the mirror does not know, twice', async () => {
+    const base = 8_000_000 + randomInt(1_000_000)
+    wcCategories = []
+    const only = await linked({ externalProductId: BigInt(base + 1) })
+    const more = await linked({ externalProductId: BigInt(base + 2) })
+    await db.productCategoryLink.create({ data: { productId: more.id, categoryId: kept.id } })
+    const bare = await plain({ externalProductId: BigInt(base + 3), categoryId: from.id })
+    const common = { status: 'publish', type: 'simple', regular_price: '0', attributes: [], images: [], meta_data: [], dimensions: {}, categories: [{ id: base + 999 }] }
+    for (let round = 0; round < 2; round++) {
+      for (const [index, row] of [only, more, bare].entries()) {
+        assert.equal((await syncWcProductToIms({ ...common, id: base + 1 + index, sku: row.sku, name: row.name } as never)).success, true)
+      }
+      assert.deepEqual(await state(only.id), { primary: from.id, links: [from.id] }, `round ${round}`)
+      assert.deepEqual(await state(more.id), { primary: from.id, links: [from.id, kept.id].sort() }, `round ${round}`)
+      assert.deepEqual(await state(bare.id), { primary: null, links: [] }, `round ${round}`)
+    }
+  })
+
   await t.test('deleting the primary category moves it, and the link, to the parent', async () => {
     const top = await category('top')
     const child = await category('child', top.id)
@@ -196,6 +215,13 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     assert.equal((await deleteCategory({ id: gone.id })).ok, true)
     assert.deepEqual(await state(with_.id), { primary: from.id, links: [from.id] })
     assert.deepEqual(await state(bare.id), { primary: null, links: [] })
+    // Of several links left, the first in the order of the ids.
+    const last = await category('gone-last')
+    const several = await linked({ categoryId: last.id })
+    const others = [from.id, kept.id].sort()
+    await db.productCategoryLink.createMany({ data: [last.id, kept.id].map((categoryId) => ({ productId: several.id, categoryId })) })
+    assert.equal((await deleteCategory({ id: last.id })).ok, true)
+    assert.deepEqual(await state(several.id), { primary: others[0]!, links: others })
   })
 
   await t.test('every file that writes a product category calls the linking helper', () => {

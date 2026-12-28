@@ -14,20 +14,28 @@ export const attributeDraftOf = (row: AttributeView): AttributeDraft => ({
   id: row.id, code: row.code, label: row.label, type: row.type, unit: row.unit ?? '', usedForVariations: row.usedForVariations, filterable: row.filterable, swatchKind: row.swatchKind, position: String(row.position),
 })
 
-export function attributeInputOf(draft: AttributeDraft): AttributeInput {
+/** An emptied position is not 0: saved so, it would move the row to the front. */
+const emptyPosition = 'The position is empty.'
+
+export function attributeInputOf(draft: AttributeDraft): Payload<AttributeInput> {
+  if (!draft.position.trim()) return { ok: false, message: emptyPosition }
   // Only a list has variations and swatches: a box ticked before the type was changed does not go along.
   const list = draft.type === 'list'
   return {
-    id: draft.id, code: draft.code, label: draft.label, type: draft.type, unit: draft.unit || null, filterable: draft.filterable, position: Number(draft.position),
-    usedForVariations: list && draft.usedForVariations, swatchKind: list ? draft.swatchKind : 'none',
+    ok: true,
+    value: {
+      id: draft.id, code: draft.code, label: draft.label, type: draft.type, unit: draft.unit || null, filterable: draft.filterable, position: Number(draft.position),
+      usedForVariations: list && draft.usedForVariations, swatchKind: list ? draft.swatchKind : 'none',
+    },
   }
 }
 
 export const valueDraftOf = (row: AttributeValueView): ValueDraft => ({ id: row.id, code: row.code, label: row.label, swatchHex: row.swatchHex ?? '', position: String(row.position) })
 
-export const valueInputOf = (draft: ValueDraft, attributeId: string): AttributeValueInput => ({
-  id: draft.id, attributeId, code: draft.code, label: draft.label, swatchHex: draft.swatchHex || null, position: Number(draft.position),
-})
+export function valueInputOf(draft: ValueDraft, attributeId: string): Payload<AttributeValueInput> {
+  if (!draft.position.trim()) return { ok: false, message: emptyPosition }
+  return { ok: true, value: { id: draft.id, attributeId, code: draft.code, label: draft.label, swatchHex: draft.swatchHex || null, position: Number(draft.position) } }
+}
 
 /** The web page of a brand or category in one language, as typed. */
 export type TermDraft = { slug: string; description: string; titleOverride: string; seoDescription: string; noindex: boolean; canonicalOverride: string; focusKeyphrase: string }

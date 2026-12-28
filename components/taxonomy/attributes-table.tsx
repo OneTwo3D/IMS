@@ -70,8 +70,16 @@ export function AttributesTable({ attributes }: { attributes: AttributeView[] })
     })
   }
 
-  const save = () => run(() => saveAttribute(attributeInputOf(editing!)), () => setEditing(null))
-  const saveValue = () => run(() => saveAttributeValue(valueInputOf(value!, valuesOf!)), () => setValue(null))
+  const save = () => {
+    const input = attributeInputOf(editing!)
+    if (!input.ok) return setError(input.message)
+    run(() => saveAttribute(input.value), () => setEditing(null))
+  }
+  const saveValue = () => {
+    const input = valueInputOf(value!, valuesOf!)
+    if (!input.ok) return setError(input.message)
+    run(() => saveAttributeValue(input.value), () => setValue(null))
+  }
   const remove = () => run(
     () => (deleting!.kind === 'attribute' ? deleteAttribute(deleting!.id) : deleteAttributeValue(deleting!.id)),
     () => setDeleting(null),

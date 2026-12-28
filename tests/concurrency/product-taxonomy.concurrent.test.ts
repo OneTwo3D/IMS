@@ -14,6 +14,8 @@ const session = { user: { id: `taxc-action-${randomUUID()}`, role: 'ADMIN' } }
 mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => session, requireInternalUser: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null } })
 mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
+mock.module('next/navigation', { namedExports: { redirect: (url: string) => { throw new Error(`REDIRECT ${url}`) } } })
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => undefined, pushProductMetadata: async () => ({ success: true }) } })
 
 test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
   config({ path: '.env.local', quiet: true })
@@ -28,10 +30,13 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
   const previous = await db.setting.findUnique({ where: { key: SETTING } })
   const value = '{"taxonomy":"ims","translations":"ims"}'
   await db.setting.upsert({ where: { key: SETTING }, create: { key: SETTING, value }, update: { value } })
+  // The actions record the session's user.
+  await db.user.create({ data: { id: session.user.id, email: `${tag}-action@example.test`, name: 'Taxonomy', passwordHash: 'x' } })
   const { id: user } = await db.user.create({ data: { email: `${tag}@example.test`, name: 'Taxonomy', passwordHash: 'x' }, select: { id: true } })
   t.after(async () => {
     await db.activityLog.deleteMany({ where: { userId: user } })
-    await db.user.delete({ where: { id: user } })
+    await db.activityLog.deleteMany({ where: { userId: session.user.id } })
+    await db.user.deleteMany({ where: { id: { in: [user, session.user.id] } } })
     const mine = { startsWith: tag }
     await db.product.deleteMany({ where: { sku: mine, parentId: { not: null } } })
     await db.product.deleteMany({ where: { sku: mine } })
@@ -251,5 +256,125 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
       if (!deleted.ok) assert.equal(deleted.code, 'in_use')
       if (!set.ok) assert.equal(set.code, 'invalid')
     }
+  })
+
+  await t.test('a writer that moves a product into a category below the one being deleted', async () => {
+    const { deleteCategory } = await import('@/app/actions/categories')
+    const { updateProduct } = await import('@/app/actions/products')
+    const { importProductsCsv } = await import('@/app/actions/import')
+    const { setPrimaryCategory } = await import('@/lib/products/primary-category-link')
+    const { createProductCsvStore } = await import('@/lib/products/csv-roundtrip/store')
+    const { PRODUCT_CSV_COLUMNS } = await import('@/lib/products/csv-roundtrip/columns')
+    const writers = {
+      form: async (id: string, child: { id: string; name: string }) => {
+        const { sku } = await db.product.findUniqueOrThrow({ where: { id }, select: { sku: true } })
+        const data = new FormData()
+        for (const [key, value] of Object.entries({ sku, name: tag, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', categoryName: child.name })) data.set(key, value)
+        await assert.rejects(updateProduct(id, {}, data), /REDIRECT/)
+      },
+      csvImport: async (id: string, child: { id: string; name: string }) => {
+        const { sku } = await db.product.findUniqueOrThrow({ where: { id }, select: { sku: true } })
+        const data = new FormData()
+        data.set('file', new File([`sku,category\n${sku},${child.name}`], 'p.csv', { type: 'text/csv' }))
+        data.set('mode', 'execute')
+        await importProductsCsv(data)
+      },
+      csvEdit: async (id: string, child: { id: string }) => {
+        const row = await db.product.findUniqueOrThrow({ where: { id } })
+        const column = PRODUCT_CSV_COLUMNS.find((candidate) => candidate.key === 'category')!
+        const written = await createProductCsvStore(db).writeBatch([{ id, sku: row.sku, expectedUpdatedAt: row.updatedAt, changes: [{ column: 'category', field: 'categoryId', value: child.id }] } as never], [column])
+        assert.equal(written.written, 1, JSON.stringify(written))
+      },
+      script: (id: string, child: { id: string }) => setPrimaryCategory(db, id, child.id),
+    }
+    for (const [name, write] of Object.entries(writers)) {
+      const make = async (label: string, parentId: string | null = null) => db.productCategory.create({ data: { name: `${tag}-${name}-${label}`, nameNormalized: `${tag}-${name}-${label}`.toLowerCase(), parentId }, select: { id: true, name: true } })
+      const gone = await make('gone')
+      const child = await make('child', gone.id)
+      const productId = await product()
+      await db.product.update({ where: { id: productId }, data: { categoryId: gone.id } })
+      const both = await holding(
+        (tx) => tx.$queryRaw`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`,
+        async () => {
+          const writing = write(productId, child)
+          await blocked(1)
+          const deleting = deleteCategory({ id: gone.id })
+          await blocked(2)
+          return { writing, deleting }
+        },
+      )
+      await both.writing
+      assert.deepEqual((await both.deleting).ok, true, name)
+      assert.equal((await db.product.findUniqueOrThrow({ where: { id: productId } })).categoryId, child.id, name)
+    }
+  })
+
+  await t.test('a deadlock of parent and variant against the deletion is tried once more', async () => {
+    const { deleteCategory } = await import('@/app/actions/categories')
+    const gone = (await db.productCategory.create({ data: { name: `${tag}-family`, nameNormalized: `${tag}-family` } })).id
+    const attribute = await attributes.saveAttribute({ code: `${tag}-fam`, label: { en: 'f' }, type: 'text', usedForVariations: false, filterable: false, swatchKind: 'none', position: 0 }, user)
+    assert.ok(attribute.ok)
+    // The variant first, so that its id sorts before its parent's: the deletion locks in that order, the save the parent first.
+    const variant = await product({ type: 'VARIANT' })
+    const parent = await product({ type: 'VARIABLE' })
+    assert.ok(variant < parent)
+    await db.product.update({ where: { id: variant }, data: { parentId: parent, categoryId: gone } })
+    await db.product.update({ where: { id: parent }, data: { categoryId: gone } })
+    const both = await holding(
+      (tx) => tx.$queryRaw`SELECT id FROM "products" WHERE id = ${variant} FOR NO KEY UPDATE`,
+      async () => {
+        const deleting = deleteCategory({ id: gone })
+        await blocked(1)
+        const saving = attributes.setProductAttributes(variant, [{ attributeId: attribute.value.id, text: { en: 'x' } }], user)
+        await blocked(2)
+        return { deleting, saving }
+      },
+    )
+    const [deleted, saved] = await Promise.all([both.deleting, both.saving])
+    assert.deepEqual([deleted.ok, saved.ok], [true, true], JSON.stringify([deleted, saved]))
+  })
+
+  await t.test('a CSV import row that loses a deadlock is tried once more, and the rows after it are imported', async () => {
+    const { importProductsCsv } = await import('@/app/actions/import')
+    const category = await db.productCategory.create({ data: { name: `${tag}-dl`, nameNormalized: `${tag}-dl` } })
+    const [first, second] = [await product(), await product()]
+    const skus = await Promise.all([first, second].map(async (id) => (await db.product.findUniqueOrThrow({ where: { id } })).sku))
+    const data = new FormData()
+    data.set('file', new File([`sku,category\n${skus.map((sku) => `${sku},${category.name}`).join('\n')}`], 'p.csv', { type: 'text/csv' }))
+    data.set('mode', 'execute')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let ready!: () => void
+    const started = new Promise<void>((resolve) => { ready = resolve })
+    // Holds the product, then wants the category the import row has locked: the row, which waited first, is the victim.
+    const holder = db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${first} FOR NO KEY UPDATE`
+      ready()
+      await gate
+      await tx.$queryRaw`SELECT id FROM "product_categories" WHERE id = ${category.id} FOR UPDATE`
+    }, { timeout: 30_000 })
+    await started
+    const importing = importProductsCsv(data)
+    await blocked(1)
+    release()
+    await holder
+    await importing
+    for (const id of [first, second]) assert.equal((await db.product.findUniqueOrThrow({ where: { id } })).categoryId, category.id)
+  })
+
+  await t.test('the clearing without a person is decided on the links as they are under the lock', async () => {
+    const { setPrimaryCategory } = await import('@/lib/products/primary-category-link')
+    const category = (await db.productCategory.create({ data: { name: `${tag}-late-link`, nameNormalized: `${tag}-late-link` } })).id
+    const productId = await product()
+    await db.product.update({ where: { id: productId }, data: { categoryId: category } })
+    const running = await holding(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
+        await tx.productCategoryLink.create({ data: { productId, categoryId: category } })
+      },
+      () => held(setPrimaryCategory(db, productId, null)),
+    )
+    await running.save
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: productId } })).categoryId, category)
   })
 })

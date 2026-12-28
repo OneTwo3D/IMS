@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
+import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { normalizeProductCategoryName } from '@/lib/products/category-name'
 import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
@@ -94,4 +95,5 @@ export async function settle<T>(save: () => Promise<TaxonomyResult<T>>): Promise
   }
 }
 
-export const transaction = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) => db.$transaction(work)
+/** Tried once more after a deadlock: a save here does nothing outside its transaction. */
+export const transaction = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) => retryOnceOnDeadlock(() => db.$transaction(work))

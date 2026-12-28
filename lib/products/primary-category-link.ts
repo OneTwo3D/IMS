@@ -3,22 +3,41 @@ import { Prisma, type PrismaClient } from '@/app/generated/prisma/client'
 /**
  * `Product.categoryId` IS THE PRIMARY CATEGORY, AND ONE OF THE PRODUCT'S CATEGORY LINKS once it has any. A writer of `categoryId` on an existing product reads the primary first
  * (`readPrimaryCategories`, which locks the rows) and, after its write and in the same transaction, calls `movePrimaryCategories`: the link of the old primary goes, the new one comes, other links stay.
- * A writer that clears the primary takes the next link left, in the order of the category ids. A writer with a person in front of it (the product form, Edit by CSV) refuses the clearing instead
- * (`STILL_IN_OTHER_CATEGORIES`). A product without links is untouched by all of this. A new product has no links.
+ *
+ * CLEARING. A writer with a person in front of it (the product form, Edit by CSV) refuses it while the product is in other categories (`STILL_IN_OTHER_CATEGORIES`). A writer without a person that
+ * finds no category (the WooCommerce import, a script) leaves primary and links as they are while the product has any link (`leaveLinkedUncleared`). Only the deletion of a category moves the
+ * primary to the next link, in the order of the category ids. A product without links is untouched by all of this. A new product has no links.
  */
 type Client = Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>
 
-export const STILL_IN_OTHER_CATEGORIES = 'The product is still in other webshop categories: one of them has to be chosen as its category.'
+/** Without a full stop: callers put it into their own sentence. */
+export const STILL_IN_OTHER_CATEGORIES = "The product is also in other webshop categories: choose one of the product's webshop categories as its category, or remove those first"
 
-/** `others`: the links to categories other than the primary. */
-export type PrimaryBefore = { id: string; from: string | null; others: number }
+/** `others`: the links to categories other than the primary; `links`: all of them. */
+export type PrimaryBefore = { id: string; from: string | null; others: number; links: number }
 
-export async function readPrimaryCategories(client: Client, productIds: readonly string[]): Promise<PrimaryBefore[]> {
+/**
+ * Locks the categories the write is going to name, then the products: categories first is the order a save and the deletion of a category lock in, so a product moved below a category that is
+ * being deleted does not deadlock with the deletion. The links are read after the product is locked, so that they are those of this moment.
+ */
+export async function readPrimaryCategories(client: Client, productIds: readonly string[], targetCategoryIds: readonly unknown[]): Promise<PrimaryBefore[]> {
   if (productIds.length === 0) return []
+  const targets = targetCategoryIds.filter((id): id is string => typeof id === 'string')
+  if (targets.length > 0) await client.$queryRaw`SELECT "id" FROM "product_categories" WHERE "id" = ANY(${targets}::text[]) ORDER BY "id" FOR KEY SHARE`
+  await client.$queryRaw`SELECT "id" FROM "products" WHERE "id" = ANY(${[...productIds]}::text[]) ORDER BY "id" FOR NO KEY UPDATE`
   return client.$queryRaw<PrimaryBefore[]>`
     SELECT p."id", p."categoryId" AS "from",
-      (SELECT COUNT(*)::int FROM "product_category_links" l WHERE l."productId" = p."id" AND l."categoryId" IS DISTINCT FROM p."categoryId") AS "others"
-    FROM "products" p WHERE p."id" = ANY(${[...productIds]}::text[]) ORDER BY p."id" FOR NO KEY UPDATE`
+      (SELECT COUNT(*)::int FROM "product_category_links" l WHERE l."productId" = p."id" AND l."categoryId" IS DISTINCT FROM p."categoryId") AS "others",
+      (SELECT COUNT(*)::int FROM "product_category_links" l WHERE l."productId" = p."id") AS "links"
+    FROM "products" p WHERE p."id" = ANY(${[...productIds]}::text[]) ORDER BY p."id"`
+}
+
+/** The write of a writer without a person: an empty category is left out while the product has any link, and then nothing is moved either. */
+export function leaveLinkedUncleared<D extends { categoryId?: unknown }>(data: D, before: PrimaryBefore[]): { data: D; before: PrimaryBefore[] } {
+  if (data.categoryId !== null || !before.some((row) => row.links > 0)) return { data, before }
+  const kept = { ...data }
+  delete kept.categoryId
+  return { data: kept, before: [] }
 }
 
 const link = (client: Client, which: Prisma.Sql) => client.$executeRaw`
@@ -35,6 +54,7 @@ export async function movePrimaryCategories(client: Client, before: readonly Pic
   await client.$executeRaw`
     DELETE FROM "product_category_links" l USING unnest(${ids}::text[], ${froms}::text[]) AS m("id", "from"), "products" p
     WHERE l."productId" = m."id" AND p."id" = m."id" AND l."categoryId" = m."from" AND p."categoryId" IS DISTINCT FROM m."from"`
+  // Reached by the deletion of a category only: the other writers either refuse to clear or leave the category.
   const had = before.filter((row) => row.from !== null).map((row) => row.id)
   await client.$executeRaw`
     UPDATE "products" p SET "updatedAt" = ${new Date()},
@@ -45,9 +65,10 @@ export async function movePrimaryCategories(client: Client, before: readonly Pic
 /** A script's write of one product's category. */
 export async function setPrimaryCategory(db: Pick<PrismaClient, '$transaction'>, productId: string, categoryId: string | null): Promise<void> {
   await db.$transaction(async (tx) => {
-    const before = await readPrimaryCategories(tx, [productId])
-    await tx.product.update({ where: { id: productId }, data: { categoryId } })
-    await movePrimaryCategories(tx, before)
+    const write = leaveLinkedUncleared({ categoryId }, await readPrimaryCategories(tx, [productId], [categoryId]))
+    if (write.data.categoryId === undefined) return
+    await tx.product.update({ where: { id: productId }, data: write.data })
+    await movePrimaryCategories(tx, write.before)
   })
 }
 

@@ -257,7 +257,7 @@ export async function setProductAttributes(productId: string, assignments: Attri
     if (!family) return refuse('not_found', 'There is no such product.')
     if (family.parentId) await lockRows(tx, 'products', [family.parentId], 'NO KEY UPDATE')
     if ((await lockRows(tx, 'products', [productId], 'NO KEY UPDATE')).length === 0) return refuse('not_found', 'There is no such product.')
-    const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { parentId: true, type: true } })
+    const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { parentId: true } })
     if (product.parentId !== family.parentId) return refuse('conflict', 'Not saved: the product was moved to another parent in the meantime. The save can be repeated.')
 
     const attributes = new Map((await tx.productAttribute.findMany({ where: { id: { in: named } } })).map((row) => [row.id, row]))
@@ -281,8 +281,9 @@ export async function setProductAttributes(productId: string, assignments: Attri
     }
 
     const stored = await tx.productAttributeAssignment.findMany({ where: { productId, attributeId: { in: named } } })
-    const variant = product.type === 'VARIANT' && product.parentId !== null
-    const children = await tx.productAttributeAssignment.findMany({ where: { attributeId: { in: named }, product: { parentId: productId, type: 'VARIANT' } }, select: { attributeId: true, valueId: true } })
+    // Any product under a parent is a variant of it: a bundle or a manufactured one too.
+    const variant = product.parentId !== null
+    const children = await tx.productAttributeAssignment.findMany({ where: { attributeId: { in: named }, product: { parentId: productId } }, select: { attributeId: true, valueId: true } })
     const parents = variant ? await tx.productAttributeAssignment.findMany({ where: { productId: product.parentId!, attributeId: { in: named } }, select: { attributeId: true, valueId: true } }) : []
     const carried = new Map<string, Held & { variants: number }>()
     for (const row of children) {

@@ -732,6 +732,8 @@ function parseLeadTimeOverride(value: string | null | undefined): number | null 
 
 /** A SIMPLE <-> NON_INVENTORY change refused inside the write transaction. */
 class StockTrackingChangeRefusedError extends Error {}
+/** Shown at the category field: reloading would not help. */
+class CategoryStillLinkedError extends Error {}
 
 const PRODUCT_TYPE_NAMES: Record<ProductDetail['type'], string> = {
   SIMPLE: 'Simple',
@@ -1104,8 +1106,8 @@ export async function updateProduct(
       }
     }
 
-    const primaryBefore = await readPrimaryCategories(tx, [id])
-    if (categoryId === null && primaryBefore[0]?.from && primaryBefore[0].others > 0) throw new RefusalError(STILL_IN_OTHER_CATEGORIES)
+    const primaryBefore = await readPrimaryCategories(tx, [id], [categoryId])
+    if (categoryId === null && primaryBefore[0]?.from && primaryBefore[0].others > 0) throw new CategoryStillLinkedError(`${STILL_IN_OTHER_CATEGORIES}.`)
 
     await tx.product.update({
       where: { id },
@@ -1226,6 +1228,7 @@ export async function updateProduct(
     if (error instanceof BomRecipeRefusedError) {
       return { message: error.message }
     }
+    if (error instanceof CategoryStillLinkedError) return { errors: { categoryName: [error.message] } }
     if (error instanceof ProductStructureChangedError) {
       return { message: `${error.message} Reload the product and try again.` }
     }

@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 
 import { db } from '@/lib/db'
+import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import { copyCategoryLinks, linkPrimaryCategoryOf, lockCategoryForDeletion, movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
@@ -107,7 +108,7 @@ export async function renameCategory(input: { id: string; name: string }): Promi
   }
 
   try {
-    await db.$transaction(async (tx) => {
+    await retryOnceOnDeadlock(() => db.$transaction(async (tx) => {
       const target = await tx.productCategory.findUnique({
         where: { id: idParse.data },
         select: { id: true, name: true, parentId: true },
@@ -127,7 +128,7 @@ export async function renameCategory(input: { id: string; name: string }): Promi
       }
 
       await renameSubtree(tx, target.id, cleaned, options)
-    })
+    }))
     await logActivity({
       entityType: 'SETTING',
       entityId: idParse.data,
@@ -160,7 +161,7 @@ export async function moveCategory(input: {
   if (!idParse.success) return { ok: false, error: 'Missing id' }
 
   try {
-    await db.$transaction(async (tx) => {
+    await retryOnceOnDeadlock(() => db.$transaction(async (tx) => {
       const target = await tx.productCategory.findUnique({
         where: { id: idParse.data },
         select: { id: true, name: true, parentId: true },
@@ -192,7 +193,7 @@ export async function moveCategory(input: {
         const nameNormalized = buildProductCategoryPathNormalized(segments)
         await tx.productCategory.update({ where: { id }, data: { nameNormalized } })
       }
-    })
+    }))
     await logActivity({
       entityType: 'SETTING',
       entityId: idParse.data,
@@ -216,7 +217,7 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
   try {
     let promotedChildren = 0
     let reassignedProducts = 0
-    await db.$transaction(async (tx) => {
+    await retryOnceOnDeadlock(() => db.$transaction(async (tx) => {
       await lockCategoryForDeletion(tx, idParse.data)
       const target = await tx.productCategory.findUnique({
         where: { id: idParse.data },
@@ -239,7 +240,7 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
 
       // Reassign products linked to the deleted category to its parent (may be null).
       const holders = await tx.product.findMany({ where: { categoryId: target.id }, select: { id: true } })
-      const primaryBefore = await readPrimaryCategories(tx, holders.map((row) => row.id))
+      const primaryBefore = await readPrimaryCategories(tx, holders.map((row) => row.id), [target.parentId])
       const updated = await tx.product.updateMany({
         where: { categoryId: target.id },
         data: { categoryId: target.parentId },
@@ -273,7 +274,7 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
           await tx.productCategory.update({ where: { id }, data: { nameNormalized } })
         }
       }
-    })
+    }))
     await logActivity({
       entityType: 'SETTING',
       entityId: idParse.data,

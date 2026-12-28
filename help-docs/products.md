@@ -70,7 +70,7 @@ Brands, tags, categories and attributes of the product editor are built but swit
 - A brand, attribute or value that products use is not deleted. The message names the number of products.
 - A logo or a picture swatch cannot be uploaded yet.
 - A product that is in webshop categories has one of them as its category. Changing its category replaces that one; the other webshop categories stay.
-- The category of such a product is not cleared on the product form or with Edit by CSV while it is also in other webshop categories. The message says so, and one of them has to be chosen. Where the shop import or the deletion of a category clears it, the next of those categories takes its place.
+- The category of such a product is not cleared on the product form or with Edit by CSV while it is also in other webshop categories. The message says so, and one of them has to be chosen. The shop import never clears the category of a product that is in webshop categories. When a category is deleted and has no parent, the next of the product's webshop categories takes its place.
 
 ## What happens after Apply
 

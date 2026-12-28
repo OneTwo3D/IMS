@@ -5,6 +5,7 @@ import { parseComponentsCell } from '@/lib/domain/import/component-recipe-cell'
 import { parseTransferDispatchedAt } from '@/lib/domain/import/transfer-dispatch-date'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import { movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { csvDiagnosticsErrors, parseCsvDiagnosed, parseCsvValidated } from '@/lib/csv'
 import { ProductType, type Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
@@ -617,7 +618,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         let effectiveStructure: EffectiveStructure | null = null
         if (!preview) {
           let resolvedCategoryId: string | null = null
-          const outcome: RenameOutcome = await db.$transaction(async (tx) => {
+          // A row that loses a deadlock is tried once more: nothing of it has happened outside the transaction.
+          const outcome: RenameOutcome = await retryOnceOnDeadlock(() => db.$transaction(async (tx): Promise<RenameOutcome> => {
             // o3d-zjsb5.9 round 2: the GRAPH lock FIRST, then the per-SKU locks — the same order
             // pass 2 and the editor use, which is what keeps the two lock families deadlock-free.
             // This transaction now reconciles the BOM recipe on a type change, so it is a
@@ -697,7 +699,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             if (categoryName) {
               resolvedCategoryId = await resolveImportedCategoryId(categoryName, tx)
             }
-            const primaryBefore = categoryName && resolvedCategoryId ? await readPrimaryCategories(tx, [existingProduct.id]) : []
+            const primaryBefore = categoryName && resolvedCategoryId ? await readPrimaryCategories(tx, [existingProduct.id], [resolvedCategoryId]) : []
             await tx.product.update({
               where: { id: existingProduct.id },
               data: {
@@ -765,7 +767,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                 parentId: revalidated.normalizedParentId,
               },
             }
-          })
+          }))
           // Returned, never thrown: this loop has no per-row catch, so a throw would discard
           // every remaining row over one contended product.
           if (outcome.conflict === 'in-flight-sales') {

@@ -70,7 +70,7 @@ test('product taxonomy', { skip }, async (t) => {
   t.beforeEach(() => masters(PRODUCT_MASTER_GROUPS))
 
   let serial = 0
-  const product = async (data: { type?: 'SIMPLE' | 'VARIABLE' | 'VARIANT'; parentId?: string; categoryId?: string } = {}) => {
+  const product = async (data: { type?: 'SIMPLE' | 'VARIABLE' | 'VARIANT' | 'KIT' | 'BOM'; parentId?: string; categoryId?: string } = {}) => {
     serial += 1
     const created = await db.product.create({ data: { sku: `${RUN}-${serial}`, name: `${RUN} ${serial}`, ...data }, select: { id: true } })
     ids.products.push(created.id)
@@ -288,18 +288,19 @@ test('product taxonomy', { skip }, async (t) => {
     ok(await s.deleteAttribute(id, user))
   })
 
-  await t.test('the variation guard', async () => {
-    const colour = await attribute('v-colour', 'list', { usedForVariations: true })
-    const size = await attribute('v-size', 'list', { usedForVariations: true })
-    const note = await attribute('v-note', 'text')
+  // A bundle or a manufactured product under a variable parent is a variant too.
+  for (const childType of ['VARIANT', 'KIT', 'BOM'] as const) await t.test(`the variation guard, ${childType} variant`, async () => {
+    const colour = await attribute(`v-colour-${childType.toLowerCase()}`, 'list', { usedForVariations: true })
+    const size = await attribute(`v-size-${childType.toLowerCase()}`, 'list', { usedForVariations: true })
+    const note = await attribute(`v-note-${childType.toLowerCase()}`, 'text')
     const [red, blue, big] = [await value(colour, 'red'), await value(colour, 'blue'), await value(size, 'big')]
     const parent = await product({ type: 'VARIABLE' })
-    const variant = await product({ type: 'VARIANT', parentId: parent })
+    const variant = await product({ type: childType, parentId: parent })
     ok(await s.setProductAttributes(parent, [{ attributeId: colour, valueId: red }, { attributeId: colour, valueId: blue }, { attributeId: size, valueId: big }, { attributeId: note, text: { en: 'n' } }], user))
     ok(await s.setProductAttributes(variant, [{ attributeId: colour, valueId: red }], user))
 
     // From the parent: not while a variant carries a value of it.
-    assert.match(refused(await s.setProductAttributes(parent, [{ attributeId: colour }], user), 'variation_guard'), /v-colour/)
+    assert.match(refused(await s.setProductAttributes(parent, [{ attributeId: colour }], user), 'variation_guard'), new RegExp(`v-colour-${childType}`, 'i'))
     // Nothing of the refused save is written.
     refused(await s.setProductAttributes(parent, [{ attributeId: note }, { attributeId: colour }], user), 'variation_guard')
     assert.equal(await db.productAttributeAssignment.count({ where: { productId: parent } }), 4)
@@ -330,13 +331,21 @@ test('product taxonomy', { skip }, async (t) => {
     const id = await attribute('screen', 'list', { swatchKind: 'colour' })
     await value(id, 'one')
     const row = (await s.listAttributes()).find((candidate) => candidate.id === id)!
-    ok(await s.saveAttribute(p.attributeInputOf({ ...p.attributeDraftOf(row), filterable: true, position: '4' }), user))
+    const input_ = (draft: Parameters<typeof p.attributeInputOf>[0]) => { const built = p.attributeInputOf(draft); assert.ok(built.ok); return built.value }
+    ok(await s.saveAttribute(input_({ ...p.attributeDraftOf(row), filterable: true, position: '4' }), user))
+    // An emptied position is refused, not saved as 0.
+    for (const position of ['', '  ']) {
+      assert.match((p.attributeInputOf({ ...p.attributeDraftOf(row), position }) as { message: string }).message, /position/i)
+      assert.match((p.valueInputOf({ code: 'x', label: { en: 'x' }, swatchHex: '', position }, id) as { message: string }).message, /position/i)
+    }
     assert.equal((await db.productAttribute.findUniqueOrThrow({ where: { id } })).position, 4)
     const valueRow = (await s.listAttributes()).find((candidate) => candidate.id === id)!.values[0]!
-    ok(await s.saveAttributeValue(p.valueInputOf({ ...p.valueDraftOf(valueRow), position: '2' }, id), user))
+    const builtValue = p.valueInputOf({ ...p.valueDraftOf(valueRow), position: '2' }, id)
+    assert.ok(builtValue.ok)
+    ok(await s.saveAttributeValue(builtValue.value, user))
     // A type without values sends neither variations nor a swatch.
-    assert.deepEqual(p.attributeInputOf({ ...p.attributeDraftOf(row), type: 'text', usedForVariations: true }).usedForVariations, false)
-    assert.equal(p.attributeInputOf({ ...p.attributeDraftOf(row), type: 'text' }).swatchKind, 'none')
+    assert.equal(input_({ ...p.attributeDraftOf(row), type: 'text', usedForVariations: true }).usedForVariations, false)
+    assert.equal(input_({ ...p.attributeDraftOf(row), type: 'text' }).swatchKind, 'none')
 
     const brandId = await brand('screen')
     const listed = async () => (await s.listBrands()).find((candidate) => candidate.id === brandId)!
