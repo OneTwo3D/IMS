@@ -70,7 +70,7 @@ function refundsWholeInvoice(refund: ReversingRefund, order: OrderAmounts, invoi
 
 /**
  * The `orderTotal` a credit note carries: the invoice's own, for a chargeback, or for the order's single FULL refund when that refund's amount is the invoice total.
- * "FULL" alone is not enough: it is reached from 99.9% of the net total, and from what was paid after store credit.
+ * "FULL" alone is not enough: a rounding allowance of the net total may still be left, and the net total is of what was paid after store credit.
  */
 export async function fullReversalOrderTotal(
   client: InvoiceSyncRowReader,

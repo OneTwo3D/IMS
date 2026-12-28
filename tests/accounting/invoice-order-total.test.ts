@@ -98,7 +98,7 @@ test('the newest CONFIRMED_POSTED update decides, over an older invoice', async 
   assert.equal(await invoicePostedOrderTotal(r, 'o1'), 0.06)
 })
 
-// "FULL" is reached from 99.9% of the net total, and from what was paid after store credit: neither means the refund is the invoice's total.
+// "FULL" may leave a rounding allowance of the net total, and is judged on what was paid after store credit: neither means the refund is the invoice's total.
 test('goods refunded and a small shipping charge kept: the note posts its own total, not the invoice\'s', async () => {
   // Order 6004.80: goods 5000 and shipping 4, VAT 1000.80. Refunded 6000.00: the goods and their VAT.
   const result = await carried(readerWith([{ orderTotal: 6004.8 }]), order([refund('r1', { net: 5000 })], { taxForeign: 1000.8, totalForeign: 6004.8 }))
