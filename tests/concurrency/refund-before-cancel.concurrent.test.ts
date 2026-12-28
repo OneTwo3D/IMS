@@ -32,7 +32,7 @@ const actions = () => import('@/app/actions/sales')
 const VAT = 0.2
 const round2 = (value: number) => Math.round(value * 100) / 100 + 0
 
-type Options = { unpaid?: true; unpaidUnnumbered?: true; noInvoice?: true; link?: 'imported' | 'hand'; cases?: true; batchLater?: true }
+type Options = { unpaid?: true; unpaidUnnumbered?: true; noInvoice?: true; link?: 'imported' | 'hand'; cases?: true; batchLater?: true; large?: true }
 
 async function withOrder(options: Options, body: (s: ShopRefundScenario) => Promise<void>) {
   const s = await shopRefundScenario(await openShopRefundRig(), {})
@@ -54,6 +54,17 @@ async function withOrder(options: Options, body: (s: ShopRefundScenario) => Prom
         ...(unpaid ? { paidAt: null, status: 'PENDING_PAYMENT' as const } : {}),
       },
     })
+    // Goods 6,000.00 and shipping 5.99, no discount: VAT 1,201.20, gross 7,207.19. The shipping is under 0.1% of the order.
+    if (options.large) {
+      await db.salesOrderLine.updateMany({ where: { orderId: s.orderId }, data: { unitPriceForeign: 1200, unitPriceBase: 1200, totalForeign: 6000, totalBase: 6000, taxForeign: 1200, taxBase: 1200 } })
+      await db.salesOrder.update({
+        where: { id: s.orderId },
+        data: {
+          subtotalForeign: 6000, subtotalBase: 6000, shippingForeign: 5.99, shippingBase: 5.99, discountAmount: 0,
+          taxForeign: 1201.2, taxBase: 1201.2, totalForeign: 7207.19, totalBase: 7207.19,
+        },
+      })
+    }
     if (!options.noInvoice) {
       await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: s.orderId, payload: {} } })
     }
@@ -192,6 +203,40 @@ test('part of the goods, then the rest, then the shipping: cancelled only after 
     const again = await (await actions()).createRefund(s.orderId, [{ lineId: null, productId: null, description: 'Shipping', qty: 0, totalForeign: 6, totalBase: 6, lineKind: 'shipping' }], 'twice')
     assert.equal(again.success, false, 'the server gives the shipping back once')
     await cancelAndClose(s)
+  })
+})
+
+test('a small shipping charge on a large order keeps it open: Cancel waits for it, and the page offers it', { skip }, async () => {
+  await withOrder({ large: true }, async (s) => {
+    await refund(s, 5, false)
+    const shown = await page(s)
+    assert.equal(shown.order.refundStatus, 'PARTIAL', 'the goods alone are not a full refund')
+    assert.equal(shown.offered, true)
+    assert.equal(shown.shippingLeft, 5.99)
+    assert.match((await cancel(s)).error ?? '', /Refund the order in full first/)
+    await refund(s, 0, true)
+    assert.equal((await page(s)).order.refundStatus, 'FULL')
+    const cancelled = await cancel(s)
+    assert.equal(cancelled.success, true, cancelled.error)
+  })
+})
+
+test('return cases switched on after the goods were refunded: a case still gives the shipping back', { skip }, async () => {
+  await withOrder({ large: true }, async (s) => {
+    await refund(s, 5, false)
+    await s.db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value: 'true' }, update: { value: 'true' } })
+    const service = await import('@/lib/domain/returns/service')
+    const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+    const opened = await service.openReturnCase({ orderId: s.orderId, kind: 'REFUND_ONLY', idempotencyKey: `ship-${s.orderId}`, amounts: [{ kind: 'SHIPPING', agreedNet: 5.99 }] }, 'SUPPORT', new Date())
+    try {
+      await service.approveReturnCase(opened.id, { actorId: null }, new Date())
+      const proposal = await previewCaseRefund(opened.id)
+      assert.deepEqual([proposal.totalForeign, proposal.rows.map((row) => row.kind)], [5.99, ['shipping']])
+    } finally {
+      await s.db.returnCaseEvent.deleteMany({ where: { caseId: opened.id } })
+      await s.db.returnCaseAmount.deleteMany({ where: { caseId: opened.id } })
+      await s.db.returnCase.deleteMany({ where: { id: opened.id } })
+    }
   })
 })
 

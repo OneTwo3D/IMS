@@ -1,7 +1,7 @@
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { fullRefundAllowance } from '@/lib/domain/sales/refund-remaining'
 
-export const FULL_REFUND_RATIO = '0.999'
-
+/** Whether the net left to refund is within the rounding allowance. */
 export function isFullRefundAmount(refundedTotal: DecimalInput, orderTotal: DecimalInput): boolean {
-  return toDecimal(refundedTotal).gte(toDecimal(orderTotal).mul(FULL_REFUND_RATIO))
+  return toDecimal(orderTotal).sub(toDecimal(refundedTotal)).lte(fullRefundAllowance(orderTotal))
 }

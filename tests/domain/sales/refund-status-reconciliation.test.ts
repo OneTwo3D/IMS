@@ -39,7 +39,7 @@ test('clean refund disposition rows produce no findings', () => {
         id: 'order-2',
         orderNumber: 'SO-2',
         refundStatus: 'FULL',
-        refunds: [{ id: 'refund-2', creditNoteNumber: 'CN-2', totalBase: '99.90', refundedAt: REFUNDED_AT }],
+        refunds: [{ id: 'refund-2', creditNoteNumber: 'CN-2', totalBase: '99.95', refundedAt: REFUNDED_AT }],
       }),
     ],
   })
@@ -56,7 +56,7 @@ test('refund disposition reconciliation pins full-refund threshold and zero-tota
         orderNumber: 'SO-THRESHOLD',
         refundStatus: 'FULL',
         totalBase: '100.00',
-        refunds: [{ id: 'refund-threshold', creditNoteNumber: 'CN-THRESHOLD', totalBase: '99.90', refundedAt: REFUNDED_AT }],
+        refunds: [{ id: 'refund-threshold', creditNoteNumber: 'CN-THRESHOLD', totalBase: '99.95', refundedAt: REFUNDED_AT }],
       }),
       order({
         id: 'order-zero-total',

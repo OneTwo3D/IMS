@@ -16,7 +16,6 @@ import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib
 import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
-import { FULL_REFUND_RATIO } from '@/lib/domain/sales/refund-thresholds'
 import { raiseWmsOperatorTask } from '@/lib/domain/wms/operator-tasks'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { finishCaseShopRefund } from '@/lib/domain/returns/case-shop-payment-rest'
@@ -565,7 +564,7 @@ export function resolveMonetaryRefundVatRate(order: MonetaryRefundBasisOrder): M
   //
   // Codex r1 #2: the tolerance used to be `0.02 + 0.2% of net`, which on a £10,000 net order accepted
   // ±£20.02 — wide enough to admit a header of 19.8% or 20.2% against £2,000 of recorded VAT, i.e. the
-  // exact mis-scaling this guard exists to catch. It is now the MINIMUM of three DERIVED bounds:
+  // exact mis-scaling this guard exists to catch. It is now the MINIMUM of two DERIVED bounds:
   //
   //   1. Rounding exposure — 0.005 per independently-rounded VAT component, + 0.0002 for the two
   //      Decimal(18,4) conversions under netOrderBase. This is the largest gap plain per-penny
@@ -573,15 +572,12 @@ export function resolveMonetaryRefundVatRate(order: MonetaryRefundBasisOrder): M
   //   2. The cumulative-refund ceiling — an accepted rate converts a full gross refund to
   //      net + δ/(1+rate); `refundWouldExceedOrderTotal` allows only REFUND_TOTAL_EPSILON (£0.011) of
   //      slack over the net order total, so δ may never exceed 0.011 × (1 + rate).
-  //   3. The FULL classification — `isFullRefundAmount` needs ≥ 99.9% of the net total, so on the
-  //      short side δ may never exceed (1 − FULL_REFUND_RATIO) × net × (1 + rate). This binds below
-  //      about £11 of net, where the fixed £0.011 is the looser of the two.
   //
-  // (2) and (3) are the hard cap: no basis this function accepts can, by itself, push a full monetary
-  // refund over the ceiling or leave it short of FULL. Where genuine per-line rounding is larger than
-  // that cap (≈3+ taxable components all rounding maximally the same way) NO single header rate can
-  // convert the refund safely, so it is refused and quarantined rather than accepted on a basis the
-  // downstream thresholds cannot carry.
+  // (2) is the hard cap: no basis this function accepts can, by itself, push a full monetary refund over the
+  // ceiling or leave it short of FULL (`fullRefundAllowance` is never below the same £0.011, so the short side
+  // is covered too). Where genuine per-line rounding is larger than that cap (≈3+ taxable components all
+  // rounding maximally the same way) NO single header rate can convert the refund safely, so it is refused and
+  // quarantined rather than accepted on a basis the downstream thresholds cannot carry.
   //
   // Worked, on a 13-component order (12 lines + shipping) at 20%:
   //   accepted   — the largest discrepancy admitted is £0.0132 (bound 2), i.e. a recorded rate within
@@ -597,8 +593,7 @@ export function resolveMonetaryRefundVatRate(order: MonetaryRefundBasisOrder): M
     .mul(countTaxableComponents(order))
     .add(BASE_CONVERSION_SLACK)
   const overRefundCap = toDecimal(REFUND_TOTAL_EPSILON).mul(grossMultiplier)
-  const fullClassificationCap = toDecimal(1).sub(toDecimal(FULL_REFUND_RATIO)).mul(netOrderBase).mul(grossMultiplier)
-  const tolerance = minDecimal(roundingExposure, overRefundCap, fullClassificationCap)
+  const tolerance = minDecimal(roundingExposure, overRefundCap)
 
   const impliedTax = netOrderBase.mul(rate)
   if (impliedTax.sub(taxBase).abs().gt(tolerance)) {
