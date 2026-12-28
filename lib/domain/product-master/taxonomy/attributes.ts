@@ -4,8 +4,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { canonicalJson } from '@/lib/first-load/snapshot'
 import { SHOP_LOCALES, type ShopLocale } from '../copy/types'
-import { getProductMasterMap } from '../settings'
-import { attributeText, done, heldByWoo, id, invalid, labels, lockRows, log, products, refuse, settle, taxonomyHeld, transaction, imsMaster, keptByIms, taxonomyGate, type Door, type TaxonomyResult } from './common'
+import { attributeText, done, heldByWoo, id, invalid, labels, lockRows, log, products, refuse, settle, taxonomyHeld, transaction, imsMaster, isImport, keptByIms, mastersIn, taxonomyGate, type Door, type TaxonomyResult } from './common'
 
 /**
  * ATTRIBUTES, their values, and what a product holds of them. An attribute has a type, and a product's assignment holds exactly the thing that fits it (also a database check):
@@ -51,17 +50,18 @@ export type AttributeValueInput = z.input<typeof valueSchema>
 
 /**
  * Through the import's door an attribute that exists keeps what WooCommerce does not know (unit, filterable, the kind of swatch), the labels the import does not name, and, of the rest,
- * what the IMS masters; and an import without an id takes the attribute that has the code.
+ * what the IMS masters. An import without an id takes the attribute that has the code, unless its English label is another one. `own`: the attribute is one a product names in its own words
+ * (it has no term of the shop); taking an attribute that is there, it leaves its English spelling and its position.
  */
-export async function saveAttribute(input: AttributeInput, userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> {
+export async function saveAttribute(input: AttributeInput, userId: string | undefined, door: Door = 'person', own = false): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> {
   const parsed = attributeSchema.safeParse(input)
   if (!parsed.success) return invalid(parsed.error)
   const { id: attributeId, ...data } = parsed.data
   const unit = data.type === 'number' ? data.unit : null
-  const masters = await getProductMasterMap()
   let written: 'created' | 'updated' | null = null
   const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> => {
     written = null
+    const masters = await mastersIn(tx)
     // FOR UPDATE: an assignment being made waits (it takes the row FOR SHARE), so "used" cannot change under this save.
     if (attributeId) await lockRows(tx, 'product_attributes', [attributeId], 'UPDATE')
     let current = attributeId ? await tx.productAttribute.findUnique({ where: { id: attributeId } }) : null
@@ -70,19 +70,27 @@ export async function saveAttribute(input: AttributeInput, userId: string | unde
     const holder = await tx.productAttribute.findUnique({ where: { code: data.code } })
     const sameAs = (row: NonNullable<typeof holder>) => canonicalJson({ code: row.code, label: row.label, type: row.type, unit: row.unit, usedForVariations: row.usedForVariations, filterable: row.filterable, swatchKind: row.swatchKind, position: row.position }) === canonicalJson(next)
     if (holder && holder.id !== current?.id) {
-      if (attributeId || (door === 'person' && !sameAs(holder))) return refuse('name_taken', `There is already an attribute with the code ${data.code}.`)
-      current = holder
+      const taken = () => refuse('name_taken', `There is already an attribute with the code ${data.code}.`)
+      if (attributeId || (!isImport(door) && !sameAs(holder))) return taken()
+      // Taken by its code: locked as a given id is, and read again, so that nothing is written over a save made meanwhile.
+      await lockRows(tx, 'product_attributes', [holder.id], 'UPDATE')
+      current = await tx.productAttribute.findUnique({ where: { id: holder.id } })
+      if (!current || current.code !== data.code) return refuse('conflict', 'Not saved: the attribute was changed in the meantime. The save can be repeated.')
+      if (!isImport(door) && !sameAs(current)) return taken()
+      const other = isImport(door) ? otherLabel(current.label as Labels, data.label) : null
+      if (other) return refuse('name_taken', `There is already an attribute with the code ${data.code} named ${other}, so ${data.label.en} is not imported over it.`)
     }
-    if (current && door !== 'person') {
+    if (current && isImport(door)) {
       const swatchKind = data.type === 'list' ? (current.swatchKind as SwatchKind) : 'none'
       next = { ...next, unit: data.type === 'number' ? current.unit : null, filterable: current.filterable, swatchKind, label: { ...(current.label as Labels), ...data.label } }
+      if (own && !attributeId) next = { ...next, position: current.position, label: { ...next.label, en: (current.label as Labels).en! } }
     }
     if (current && sameAs(current)) return { ok: true, value: { id: current.id } }
     let values = { ...next, label: next.label as Prisma.InputJsonValue }
     const onlyOtherLanguages = current && canonicalJson({ ...current, label: null, createdAt: null, updatedAt: null }) === canonicalJson({ ...current, ...values, label: null, createdAt: null, updatedAt: null })
     const changedLanguages = SHOP_LOCALES.filter((locale) => (current?.label as Labels | undefined)?.[locale] !== next.label[locale])
     const kept: string[] = []
-    if (door === 'person') {
+    if (!isImport(door)) {
       const held = heldByWoo(masters, !onlyOtherLanguages, changedLanguages)
       if (held) return held
     } else {
@@ -100,7 +108,7 @@ export async function saveAttribute(input: AttributeInput, userId: string | unde
         kept.push('settings')
       }
       next = { ...next, label }
-      if (current && sameAs(current)) return imsMaster()
+      if (current && sameAs(current)) return { ok: true, value: { id: current.id, kept } }
       values = { ...next, label: label as Prisma.InputJsonValue }
     }
     if (current && (current.code !== next.code || current.type !== next.type || current.usedForVariations !== next.usedForVariations)) {
@@ -138,15 +146,18 @@ export async function deleteAttribute(attributeId: string, userId: string): Prom
   return result
 }
 
-/** Through the import's door: as `saveAttribute`; a colour the import does not give stays. */
-export async function saveAttributeValue(input: AttributeValueInput, userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> {
+/** An English label that is not the one asked for, compared without surrounding space and letter case. */
+const otherLabel = (stored: Labels, asked: Labels) => (stored.en && stored.en.trim().toLowerCase() !== asked.en?.trim().toLowerCase() ? stored.en : null)
+
+/** Through the import's door: as `saveAttribute` (`own`: the value has no term of the shop); a colour the import does not give stays. */
+export async function saveAttributeValue(input: AttributeValueInput, userId: string | undefined, door: Door = 'person', own = false): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> {
   const parsed = valueSchema.safeParse(input)
   if (!parsed.success) return invalid(parsed.error)
   const { id: valueId, attributeId, ...data } = parsed.data
-  const masters = await getProductMasterMap()
   let written: 'created' | 'updated' | null = null
   const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> => {
     written = null
+    const masters = await mastersIn(tx)
     await lockRows(tx, 'product_attributes', [attributeId], 'SHARE')
     const attribute = await tx.productAttribute.findUnique({ where: { id: attributeId } })
     if (!attribute) return refuse('not_found', 'There is no such attribute.')
@@ -159,10 +170,20 @@ export async function saveAttributeValue(input: AttributeValueInput, userId: str
     let next = data
     const sameAs = (row: NonNullable<typeof holder>) => canonicalJson({ code: row.code, label: row.label, swatchHex: row.swatchHex, position: row.position }) === canonicalJson(next)
     if (holder && holder.id !== current?.id) {
-      if (valueId || (door === 'person' && !sameAs(holder))) return refuse('name_taken', `The attribute already has a value with the code ${data.code}.`)
-      current = holder
+      const taken = () => refuse('name_taken', `The attribute already has a value with the code ${data.code}.`)
+      if (valueId || (!isImport(door) && !sameAs(holder))) return taken()
+      // As for an attribute: locked, and read again.
+      await lockRows(tx, 'product_attribute_values', [holder.id], 'UPDATE')
+      current = await tx.productAttributeValue.findUnique({ where: { id: holder.id } })
+      if (!current || current.code !== data.code) return refuse('conflict', 'Not saved: the value was changed in the meantime. The save can be repeated.')
+      if (!isImport(door) && !sameAs(current)) return taken()
+      const other = isImport(door) ? otherLabel(current.label as Labels, data.label) : null
+      if (other) return refuse('name_taken', `The attribute already has a value with the code ${data.code} named ${other}, so ${data.label.en} is not imported over it.`)
     }
-    if (current && door !== 'person') next = { ...data, swatchHex: data.swatchHex ?? current.swatchHex, label: { ...(current.label as Labels), ...data.label } }
+    if (current && isImport(door)) {
+      next = { ...data, swatchHex: data.swatchHex ?? current.swatchHex, label: { ...(current.label as Labels), ...data.label } }
+      if (own && !valueId) next = { ...next, position: current.position, label: { ...next.label, en: (current.label as Labels).en! } }
+    }
     if (current && sameAs(current)) return { ok: true, value: { id: current.id } }
     if (current && current.code !== next.code) {
       const used = await usedBy(tx, { valueId: current.id })
@@ -171,7 +192,7 @@ export async function saveAttributeValue(input: AttributeValueInput, userId: str
     const shared = !current || current.code !== next.code || current.swatchHex !== next.swatchHex || current.position !== next.position
     const changedLanguages = SHOP_LOCALES.filter((locale) => (current?.label as Labels | undefined)?.[locale] !== next.label[locale])
     const kept: string[] = []
-    if (door === 'person') {
+    if (!isImport(door)) {
       const held = heldByWoo(masters, shared, changedLanguages)
       if (held) return held
     } else {
@@ -189,7 +210,7 @@ export async function saveAttributeValue(input: AttributeValueInput, userId: str
         next = { ...next, code: current!.code, swatchHex: current!.swatchHex, position: current!.position }
         kept.push('settings')
       }
-      if (current && sameAs(current)) return imsMaster()
+      if (current && sameAs(current)) return { ok: true, value: { id: current.id, kept } }
     }
     const values = { ...next, label: next.label as Prisma.InputJsonValue }
     const saved = current
@@ -369,7 +390,8 @@ export async function setProductAttributes(productId: string, assignments: Attri
       number: row.number?.toFixed() ?? null, yesNo: row.yesNo, linkedProductId: row.linkedProductId,
     }))
     if (canonicalRows(current) === canonicalRows([...wanted.values()])) return done
-    if (gate.onChange) return gate.onChange
+    const barred = await gate.onChange(tx)
+    if (barred) return barred
     await tx.productAttributeAssignment.deleteMany({ where: { productId, attributeId: { in: named } } })
     await tx.productAttributeAssignment.createMany({
       data: [...wanted.values()].map((row) => ({ ...row, productId, text: (row.text as Prisma.InputJsonValue | null) ?? Prisma.DbNull })),

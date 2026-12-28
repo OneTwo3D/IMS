@@ -95,6 +95,9 @@ try:
 except Exception as error:
     print(json.dumps({'error': str(error)}))`
 
+/** Every way of writing that a handler, or a class it calls, could reach for. Each one that is called is noted. */
+const WRITERS = ['update_option', 'add_option', 'delete_option', 'set_transient', 'delete_transient', 'set_site_transient', 'update_post_meta', 'add_post_meta', 'delete_post_meta', 'update_term_meta', 'add_term_meta', 'delete_term_meta', 'update_metadata', 'wp_insert_post', 'wp_update_post', 'wp_delete_post', 'wp_insert_term', 'wp_update_term', 'wp_delete_term', 'wp_set_object_terms', 'wp_set_post_terms']
+
 const STUBS = (path: string, options: { translator?: string; shortcodes?: string[]; yoast?: unknown; fail?: string } = {}) => `
 const OTI_FX_NAMESPACE = 'oti/v1';
 define('ARRAY_A', 'ARRAY_A');
@@ -114,6 +117,8 @@ class FakeWpdb { public $posts = 'wp_posts'; public $postmeta = 'wp_postmeta'; p
     return $answer['rows']; }
 }
 $wpdb = new FakeWpdb();
+$writes = [];
+${WRITERS.map((name) => `function ${name}() { $GLOBALS['writes'][] = '${name}'; return true; }`).join('\n')}
 function pll_default_language() { return 'en'; }
 function wp_get_attachment_url($id) { return $id === 999 ? false : 'https://shop.example/u/' . $id . '.jpg'; }
 function get_post_meta($id, $key, $single = false) { global $wpdb; $rows = $wpdb->get_results($wpdb->prepare("SELECT meta_value FROM wp_postmeta WHERE post_id = %d AND meta_key = %s", $id, $key)); return $rows ? $rows[0]['meta_value'] : ''; }
@@ -129,7 +134,7 @@ function call(shop: Shop, handler: string, params: Record<string, string>, optio
 ${phpFunction('oti_cart_translation_groups')}
 ${MODULE}
 $resp = ${handler}(new WP_REST_Request(json_decode(${JSON.stringify(JSON.stringify(params))}, true)));
-echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'status' => $resp instanceof WP_Error ? $resp->status : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'queries' => $wpdb->queries], JSON_THROW_ON_ERROR);`) as unknown as { code: number | string; status: number; data: Parsed | null; queries: string[] }
+echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'status' => $resp instanceof WP_Error ? $resp->status : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'queries' => $wpdb->queries, 'writes' => $writes], JSON_THROW_ON_ERROR);`) as unknown as { code: number | string; status: number; data: Parsed | null; queries: string[]; writes: string[] }
   } finally {
     drop()
   }
@@ -195,6 +200,40 @@ test('no handler writes anything, and none reads an order, customer or user', ()
     '->users', '->usermeta', 'wc_get_order', 'get_userdata', 'get_user', 'wc_order', 'shop_order', '_billing', '_shipping',
   ]) assert.ok(!code.includes(forbidden), forbidden)
   for (const query of code.matchAll(/"(SELECT [^"]*)"/g)) assert.match(query[1]!, /FROM \{\$wpdb->(posts|postmeta|terms|term_taxonomy|term_relationships|termmeta|prefix\}woocommerce_attribute_taxonomies)\}?/)
+})
+
+test('running the handlers calls nothing that writes and sends nothing but SELECT', () => {
+  const runs = [
+    call(groupShop, 'oti_handle_pm_translation_groups', { page: '1' }),
+    call(productShop, 'oti_handle_pm_product', { id: '10' }, { translator: TRANSLATOR(true, 'h1') }),
+    call(productShop, 'oti_handle_pm_product', { id: '21' }),
+    call(termShop, 'oti_handle_pm_terms', { page: '1' }, { shortcodes: ['video'] }),
+  ]
+  for (const run of runs) {
+    assert.equal(run.code, 200)
+    assert.deepEqual(run.writes, [])
+    assert.ok(run.queries.length > 0 && run.queries.every((query) => query.startsWith('SELECT ')), run.queries.join('\n'))
+  }
+})
+
+test('one product reads the languages and translation groups of its own group, not of the whole shop', () => {
+  const run = call(productShop, 'oti_handle_pm_product', { id: '10' })
+  const all = run.queries.filter((query) => /tt\.taxonomy = '(language|term_language|post_translations)'/.test(query))
+  assert.ok(all.length >= 2, 'PRECONDITION: the language and group reads ran')
+  for (const query of all) assert.match(query, /object_id (IN \(|= )/)
+})
+
+test("a variation's choice is the term of its own language where one slug stands in several", () => {
+  const shop: Shop = {
+    ...productShop,
+    // A German term with the slug of the English one, and the lower id.
+    terms: [...productShop.terms!, [39, 'pa_colour', 'blue', 'Blau']],
+    filed: [...productShop.filed!, [39, TERM_LANG.de], [40, TERM_LANG.en], [21, LANG.en]],
+  }
+  const chosen = (s: Shop) => call(s, 'oti_handle_pm_product', { id: '21' }).data!.product.variation_values[0].term_id
+  assert.equal(chosen(shop), '40')
+  // No term in the variation's language: the oldest.
+  assert.equal(chosen({ ...shop, filed: [...productShop.filed!, [39, TERM_LANG.de], [40, TERM_LANG.fr], [21, LANG.en]] }), '39')
 })
 
 // --- translation groups ---

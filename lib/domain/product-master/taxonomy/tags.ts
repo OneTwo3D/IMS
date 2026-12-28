@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { db } from '@/lib/db'
-import { done, id, idList, invalid, lockRows, log, refuse, taxonomyGate, transaction, type Door, type TaxonomyResult } from './common'
+import { done, id, idList, invalid, lockRows, log, isImport, refuse, taxonomyGate, transaction, type Door, type TaxonomyResult } from './common'
 import { deleteTerm, saveTerm, type TermCopy, type TermInput, type TermKind } from './terms'
 
 /** TAGS. `name` is the English name; the other languages give theirs in `copy`. */
@@ -19,7 +19,7 @@ export async function deleteTag(tagId: string, userId: string): Promise<Taxonomy
 
 /** The product's tags become exactly these. */
 export async function setProductTags(args: { productId: string; tagIds: string[]; userId: string | undefined }, door: Door = 'person'): Promise<TaxonomyResult<void>> {
-  const parsed = z.object({ productId: id, tagIds: idList, userId: id.optional() }).safeParse(args)
+  const parsed = z.object({ productId: id, tagIds: idList, userId: isImport(door) ? id.optional() : id }).safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, userId } = parsed.data
   const tagIds = [...new Set(parsed.data.tagIds)].sort()
@@ -33,7 +33,8 @@ export async function setProductTags(args: { productId: string; tagIds: string[]
     if (found.length !== tagIds.length) return refuse('invalid', 'One of the tags does not exist.')
     const stored = (await tx.productTagLink.findMany({ where: { productId }, select: { tagId: true } })).map((row) => row.tagId).sort()
     if (stored.join() === tagIds.join()) return done
-    if (gate.onChange) return gate.onChange
+    const barred = await gate.onChange(tx)
+    if (barred) return barred
     await tx.productTagLink.deleteMany({ where: { productId } })
     await tx.productTagLink.createMany({ data: tagIds.map((tagId) => ({ productId, tagId })) })
     changed = true

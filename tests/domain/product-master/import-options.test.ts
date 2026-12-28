@@ -35,7 +35,8 @@ test('a name that reads as two combinations is given no values', () => {
 
 test('options that cannot keep every value apart are refused by name', () => {
   for (const [options, word] of [
-    [[option('Material', 'PLA,PLA+')], 'PLA+'],
+    [[option('Material', 'PLA,PLA!')], 'PLA!'],
+    [[option('Colour', 'x'), option('Size', 'S', 1), option('size', 'M', 2)], 'size:'],
     [[option('Size', ' , ')], 'Size'],
     [[option('Size', 'S'), option('size!', 'M', 1)], 'size!'],
     [[option('Grade', '★')], '★'],
@@ -47,6 +48,19 @@ test('options that cannot keep every value apart are refused by name', () => {
   }
 })
 
+test('a plus that a code would lose is written plus, whatever else the product offers', () => {
+  const codes = (values: string) => mapped(attributesFromOptions('P', [option('Material', values)], [])).attributes[0]!.values.map((value) => value.code)
+  assert.deepEqual(codes('PLA,PLA+'), ['pla', 'pla-plus'])
+  assert.deepEqual(codes('PLA+'), ['pla-plus'])
+  assert.deepEqual(codes('C++,A+B'), ['c-plus-plus', 'a-b'])
+})
+
+test('variants whose names read as one combination are given no values, and are listed', () => {
+  const result = mapped(attributesFromOptions('P', [option('Colour', 'Red,Blue')], [variant('S1', 'P - Red'), variant('S2', 'P — Red'), variant('S3', 'P - Blue')]))
+  assert.deepEqual(result.repeated, ['S1', 'S2'])
+  assert.deepEqual(result.variants.map((one) => one.values?.[0]?.value ?? null), [null, null, 'blue'])
+})
+
 test('a product without options has no attributes and reads no variant', () => {
-  assert.deepEqual(attributesFromOptions('P', [], [variant('S1', 'P - Red')]), { ok: true, attributes: [], variants: [{ sku: 'S1', values: null }] })
+  assert.deepEqual(attributesFromOptions('P', [], [variant('S1', 'P - Red')]), { ok: true, attributes: [], repeated: [], variants: [{ sku: 'S1', values: null }] })
 })

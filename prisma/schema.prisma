@@ -1182,6 +1182,7 @@ model Brand {
 /// Which term of a shop stands for which brand, tag, category, attribute or attribute value of the IMS. Written by the import only (lib/domain/product-master/import).
 /// `kind` is one of brand, tag, category, attribute, value (database check); `externalTermId` is the shop's term id, and for an attribute its taxonomy name. No foreign key can
 /// point at five tables, so a database trigger on each of them removes the links of a deleted row.
+/// Prisma sees neither the check nor the triggers: only the migrations make them (`prisma db push` would leave them out), and a function that merges rows has to move their links itself.
 model ShoppingTermLink {
   id             String   @id @default(cuid())
   connector      String

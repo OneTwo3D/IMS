@@ -7,13 +7,19 @@ import { saveTag, setProductTags } from '../taxonomy/tags'
 import type { TermInput, TermSeo } from '../taxonomy/terms'
 import type { ShopLocale } from '../copy/types'
 import { IMPORT_DOOR } from './door'
-import { linkTerm, readTermLinks, type ExternalTerm, type TermLinkKind } from './term-links'
+import { linkTerm, prepareLink, readTermLinks, type ExternalTerm, type TermLinkKind } from './term-links'
 
 /**
  * THE IMPORT'S WAY INTO THE TAXONOMY, and nobody else's. Each entry is the setter a person uses, asked through the import's door (taxonomy/common.ts): the same validation, locks and guards,
- * exempt from `not_master` while WooCommerce is the master, refused what the IMS masters. A repeat with the same input writes nothing.
+ * exempt from `not_master` while WooCommerce is the master. What the IMS masters is not written. A repeat with the same input writes nothing.
+ *
+ * EVERY ENTRY SAYS WHAT IT KEPT (`kept`): an answer that is ok may have written only a part, or nothing, so a caller counts it.
  */
+export type Imported = TaxonomyResult<{ kept: string[] }>
 export type ImportedTerm = TaxonomyResult<{ id: string; kept: string[] }>
+
+/** A setter's answer as an entry's. */
+const keptOf = (result: TaxonomyResult<void | { kept: string[] }>): Imported => (result.ok ? { ok: true, value: { kept: (result.value || undefined)?.kept ?? [] } } : result)
 
 type Saved = TaxonomyResult<{ id: string; kept?: string[] }>
 
@@ -71,7 +77,7 @@ export async function importAttribute(args: { connector: string; taxonomy: strin
   return importTerm({
     connector, kind: 'attribute', terms: taxonomy === null ? [] : [{ locale: 'en', externalTermId: taxonomy }],
     holder: () => db.productAttribute.findUnique({ where: { code: attribute.code }, select: { id: true } }),
-    save: (id) => saveAttribute({ ...attribute, id }, userId, IMPORT_DOOR),
+    save: (id) => saveAttribute({ ...attribute, id }, userId, IMPORT_DOOR, taxonomy === null),
   })
 }
 
@@ -80,36 +86,36 @@ export async function importAttributeValue(args: { connector: string; terms: rea
   return importTerm({
     connector, kind: 'value', terms,
     holder: () => db.productAttributeValue.findUnique({ where: { attributeId_code: { attributeId: value.attributeId, code: value.code } }, select: { id: true } }),
-    save: (id) => saveAttributeValue({ ...value, id }, userId, IMPORT_DOOR),
+    save: (id) => saveAttributeValue({ ...value, id }, userId, IMPORT_DOOR, terms.length === 0),
   })
 }
 
-/** The page text of a category in one language, and the link of the shop's term in that language. The category itself is the mirrored `ProductCategory`. */
+/**
+ * The page text of a category in one language, and the link of the shop's term in that language, in one transaction: a term that is linked to another category leaves the text as it is.
+ * The category itself is the mirrored `ProductCategory`.
+ */
 export async function importCategoryText(args: {
   connector: string; externalTermId: string; categoryId: string; locale: ShopLocale
   name: string; slug: string; description: string | null; seo?: TermSeo; userId?: string
-}): Promise<TaxonomyResult<void>> {
+}): Promise<Imported> {
   const { connector, externalTermId, userId, ...text } = args
-  const saved = await saveCategoryCopy(text, userId, IMPORT_DOOR)
-  if (!saved.ok) return saved
-  const link = await linkTerm({ connector, kind: 'category', locale: text.locale, externalTermId, imsId: text.categoryId })
-  return link.ok ? saved : link
+  return keptOf(await saveCategoryCopy(text, userId, IMPORT_DOOR, (tx) => prepareLink(tx, { connector, kind: 'category', locale: text.locale, externalTermId, imsId: text.categoryId })))
 }
 
-export async function importProductBrand(args: { productId: string; brandId: string | null; userId?: string }): Promise<TaxonomyResult<void>> {
-  return setProductBrand(args.productId, args.brandId, args.userId, IMPORT_DOOR)
+export async function importProductBrand(args: { productId: string; brandId: string | null; userId?: string }): Promise<Imported> {
+  return keptOf(await setProductBrand(args.productId, args.brandId, args.userId, IMPORT_DOOR))
 }
 
-export async function importProductTags(args: { productId: string; tagIds: string[]; userId?: string }): Promise<TaxonomyResult<void>> {
-  return setProductTags({ ...args, userId: args.userId }, IMPORT_DOOR)
+export async function importProductTags(args: { productId: string; tagIds: string[]; userId?: string }): Promise<Imported> {
+  return keptOf(await setProductTags({ ...args, userId: args.userId }, IMPORT_DOOR))
 }
 
-/** No category at all leaves a product that is in categories as it is. */
-export async function importProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId?: string }): Promise<TaxonomyResult<void>> {
-  return setProductCategories({ ...args, userId: args.userId }, IMPORT_DOOR)
+/** No category at all changes nothing, whatever the product has: its category and its links stay, and `kept` names `categories`. */
+export async function importProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId?: string }): Promise<Imported> {
+  return keptOf(await setProductCategories({ ...args, userId: args.userId }, IMPORT_DOOR))
 }
 
 /** The attributes named here get exactly what is given for them (`setProductAttributes`). A variant takes only what its parent holds, so the parent is written first. */
-export async function importProductAttributes(args: { productId: string; assignments: AttributeAssignmentInput[]; userId?: string }): Promise<TaxonomyResult<void>> {
-  return setProductAttributes(args.productId, args.assignments, args.userId, IMPORT_DOOR)
+export async function importProductAttributes(args: { productId: string; assignments: AttributeAssignmentInput[]; userId?: string }): Promise<Imported> {
+  return keptOf(await setProductAttributes(args.productId, args.assignments, args.userId, IMPORT_DOOR))
 }

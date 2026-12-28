@@ -5,18 +5,19 @@ import { db } from '@/lib/db'
 import { canonicalJson } from '@/lib/first-load/snapshot'
 import { SHOP_LOCALES, type ShopLocale } from '../copy/types'
 import { getProductMasterMap } from '../settings'
-import { description, done, EMPTY_TERM_SEO, heldByWoo, id, idList, invalid, lockRows, log, name, refuse, settle, slugSchema, termSeo, transaction, imsMaster, keptByIms, taxonomyGate, type Door, type TaxonomyResult } from './common'
+import { description, done, EMPTY_TERM_SEO, heldByWoo, id, idList, invalid, lockRows, log, name, refuse, settle, slugSchema, termSeo, transaction, isImport, keptByIms, mastersIn, taxonomyGate, type Door, type TaxonomyResult } from './common'
 import type { TermSeo } from './terms'
 
 /** THE CATEGORIES A PRODUCT IS SHOWN IN, and each category's page per language. The tree itself is `ProductCategory` (app/actions/categories.ts). */
-const setSchema = z.object({ productId: id, categoryIds: idList, primaryCategoryId: id.nullable(), userId: id.optional() })
+const setSchema = z.object({ productId: id, categoryIds: idList, primaryCategoryId: id.nullable(), userId: id })
+const importSetSchema = setSchema.extend({ userId: id.optional() })
 const copySchema = z.strictObject({ categoryId: id, locale: z.enum(SHOP_LOCALES), name, slug: slugSchema, description, seo: termSeo.default(EMPTY_TERM_SEO) })
 
 export type CategoryCopyView = { locale: ShopLocale; name: string; slug: string; description: string | null; seo: TermSeo }
 
 /** The product's categories become exactly these; the primary, one of them, is written to `Product.categoryId`. */
-export async function setProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId: string | undefined }, door: Door = 'person'): Promise<TaxonomyResult<void>> {
-  const parsed = setSchema.safeParse(args)
+export async function setProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId: string | undefined }, door: Door = 'person'): Promise<TaxonomyResult<void | { kept: string[] }>> {
+  const parsed = (isImport(door) ? importSetSchema : setSchema).safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, primaryCategoryId, userId } = parsed.data
   const categoryIds = [...new Set(parsed.data.categoryIds)].sort()
@@ -26,17 +27,18 @@ export async function setProductCategories(args: { productId: string; categoryId
   const gate = await taxonomyGate(door)
   if (gate.now) return gate.now
   let changed = false
-  const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+  const result = await transaction(async (tx): Promise<TaxonomyResult<void | { kept: string[] }>> => {
     changed = false
     const found = await lockRows(tx, 'product_categories', categoryIds, 'KEY SHARE')
     if ((await lockRows(tx, 'products', [productId], 'NO KEY UPDATE')).length === 0) return refuse('not_found', 'There is no such product.')
     if (found.length !== categoryIds.length) return refuse('invalid', 'One of the categories does not exist.')
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { categoryId: true, categoryLinks: { select: { categoryId: true } } } })
     const linksSame = product.categoryLinks.map((link) => link.categoryId).sort().join() === categoryIds.join()
+    // The import finding no category takes nothing away, whether or not the product has category links, and says so.
+    if (isImport(door) && categoryIds.length === 0) return { ok: true, value: { kept: ['categories'] } }
     if (linksSame && product.categoryId === primaryCategoryId) return done
-    // The import finding no category takes nothing away from a product that is in categories (lib/products/primary-category-link.ts).
-    if (door !== 'person' && categoryIds.length === 0 && product.categoryLinks.length > 0) return done
-    if (gate.onChange) return gate.onChange
+    const barred = await gate.onChange(tx)
+    if (barred) return barred
     if (!linksSame) {
       await tx.productCategoryLink.deleteMany({ where: { productId } })
       await tx.productCategoryLink.createMany({ data: categoryIds.map((categoryId) => ({ productId, categoryId })) })
@@ -50,26 +52,42 @@ export async function setProductCategories(args: { productId: string; categoryId
   return result
 }
 
-export async function saveCategoryCopy(input: { categoryId: string; locale: ShopLocale; name: string; slug: string; description: string | null; seo?: TermSeo }, userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<void>> {
+/** What is written with a category's text, in its transaction: asked first, so that a refusal leaves the text as it is, and written once the text is as it should be. */
+export type Alongside = (tx: Prisma.TransactionClient) => Promise<TaxonomyResult<() => Promise<unknown>>>
+
+export async function saveCategoryCopy(input: { categoryId: string; locale: ShopLocale; name: string; slug: string; description: string | null; seo?: TermSeo }, userId: string | undefined, door: Door = 'person', alongside?: Alongside): Promise<TaxonomyResult<void | { kept: string[] }>> {
   const parsed = copySchema.safeParse(input)
   if (!parsed.success) return invalid(parsed.error)
-  const { categoryId, locale, ...fields } = parsed.data
-  const masters = await getProductMasterMap()
+  const { categoryId, locale, ...given } = parsed.data
   let changed = false
-  const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<void>> => {
+  const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<void | { kept: string[] }>> => {
     changed = false
+    const masters = await mastersIn(tx)
     if ((await lockRows(tx, 'product_categories', [categoryId], 'NO KEY UPDATE')).length === 0) return refuse('not_found', 'There is no such category.')
+    const beside = alongside ? await alongside(tx) : null
+    if (beside && !beside.ok) return beside
     const current = await tx.productCategoryCopy.findUnique({ where: { categoryId_locale: { categoryId, locale } } })
     const stored = current && { name: current.name, slug: current.slug, description: current.description, seo: current.seo }
-    if (stored && canonicalJson(stored) === canonicalJson(fields)) return done
-    const held = door === 'person' ? heldByWoo(masters, false, [locale]) : keptByIms(masters, false, [locale]).languages.length > 0 ? imsMaster() : null
-    if (held) return held
+    // Search fields that the import does not give stay.
+    const fields = isImport(door) && input.seo === undefined && current ? { ...given, seo: current.seo as TermSeo } : given
+    const finish = async (value: { kept: string[] } | undefined): Promise<TaxonomyResult<void | { kept: string[] }>> => {
+      if (beside) await beside.value()
+      return { ok: true, value }
+    }
+    if (stored && canonicalJson(stored) === canonicalJson(fields)) return finish(undefined)
+    if (isImport(door)) {
+      // What the IMS masters is not written; the category is there to be linked.
+      if (keptByIms(masters, false, [locale]).languages.length > 0) return finish({ kept: [locale] })
+    } else {
+      const held = heldByWoo(masters, false, [locale])
+      if (held) return held
+    }
     const holder = await tx.productCategoryCopy.findUnique({ where: { locale_slug: { locale, slug: fields.slug } } })
     if (holder && holder.categoryId !== categoryId) return refuse('slug_taken', `Another category already uses the slug ${fields.slug} in this language.`)
     const data = { ...fields, seo: fields.seo as Prisma.InputJsonValue }
     await tx.productCategoryCopy.upsert({ where: { categoryId_locale: { categoryId, locale } }, create: { categoryId, locale, ...data }, update: data })
     changed = true
-    return done
+    return finish(undefined)
   }))
   if (changed) await log({ entityType: 'SETTING', entityId: categoryId, action: 'updated', description: `Saved the webshop text of a product category (${locale})`, userId })
   return result

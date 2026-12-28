@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { config } from 'dotenv'
 
-import type { ProductMasterGroup } from '@/lib/domain/product-master/groups'
+import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '@/lib/domain/product-master/groups'
 
 /**
  * THE IMPORT'S WAY INTO THE TAXONOMY AND THE TERM LINKS against a real database (lib/domain/product-master/import/). GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
@@ -21,6 +21,8 @@ async function setup() {
   return {
     db,
     ...(await import('@/lib/domain/product-master/taxonomy/brands')),
+    ...(await import('@/lib/domain/product-master/taxonomy/tags')),
+    ...(await import('@/lib/domain/product-master/taxonomy/categories')),
     ...(await import('@/lib/domain/product-master/taxonomy/attributes')),
     ...(await import('@/lib/domain/product-master/import/taxonomy')),
     ...(await import('@/lib/domain/product-master/import/term-links')),
@@ -114,10 +116,16 @@ test('the import of the taxonomy', { skip }, async (t) => {
     assert.deepEqual(mixed.kept, ['de'])
     assert.equal((await stored()).name, `${RUN} Borealis Two`)
     assert.equal(((await stored()).copy as { de: { slug: string } }).de.slug, `${RUN}-borealis-de`)
-    refused(await s.importBrand({ ...input, name: `${RUN} Borealis Two`, copy: { de: textIn('borealis-neu') } }), 'ims_master')
+    // Again, and with nothing but the kept part: the same answer, with the id.
+    assert.deepEqual(ok(await s.importBrand({ ...input, name: `${RUN} Borealis Two`, copy: { de: textIn('borealis-neu') } })), { id, kept: ['de'] })
+    // A row that is there is linked even when nothing of it is written.
+    await db.shoppingTermLink.deleteMany({ where: { connector: shop, imsId: id } })
+    assert.deepEqual(ok(await s.importBrand({ ...input, name: `${RUN} Borealis Two`, copy: { de: textIn('borealis-neu') } })), { id, kept: ['de'] })
+    assert.deepEqual(await linksTo(id), ['brand en b2'])
 
     await masters(['taxonomy'])
-    refused(await s.importBrand({ ...input, name: `${RUN} Borealis Three` }), 'ims_master')
+    assert.deepEqual(ok(await s.importBrand({ ...input, name: `${RUN} Borealis Three`, copy: {} })), { id, kept: ['name'] })
+    assert.equal((await stored()).name, `${RUN} Borealis Two`)
     refused(await s.importBrand({ connector: shop, terms: terms(['en', 'b3']), name: `${RUN} New` }), 'ims_master')
     assert.equal(await db.brand.count({ where: { name: `${RUN} New` } }), 0)
   })
@@ -136,7 +144,7 @@ test('the import of the taxonomy', { skip }, async (t) => {
     ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v1']), value: { ...value, swatchHex: null } }))
     assert.equal((await db.productAttributeValue.findUniqueOrThrow({ where: { id: red.id } })).swatchHex, '#ff0000')
     await masters(['taxonomy'])
-    refused(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v1']), value: { ...value, position: 9 } }), 'ims_master')
+    assert.deepEqual(ok(await s.importAttributeValue({ connector: shop, terms: terms(['en', 'v1']), value: { ...value, position: 9 } })), { id: red.id, kept: ['settings'] })
     assert.equal((await db.productAttributeValue.findUniqueOrThrow({ where: { id: red.id } })).position, 1)
   })
 
@@ -147,8 +155,90 @@ test('the import of the taxonomy', { skip }, async (t) => {
     ok(await s.importCategoryText(text))
     assert.deepEqual(await linksTo(categoryId), ['category de c1'])
     await masters(['translations'])
-    refused(await s.importCategoryText({ ...text, name: 'Set' }), 'ims_master')
+    await db.shoppingTermLink.deleteMany({ where: { connector: shop, imsId: categoryId } })
+    assert.deepEqual(ok(await s.importCategoryText({ ...text, name: 'Set' })), { kept: ['de'] })
+    assert.equal((await db.productCategoryCopy.findFirstOrThrow({ where: { categoryId, locale: 'de' } })).name, 'Bausatz')
+    assert.deepEqual(await linksTo(categoryId), ['category de c1'])
+    assert.deepEqual(ok(await s.importCategoryText(text)), { kept: [] })
+  })
+
+  await t.test('a category term that is linked elsewhere writes no text, in the wrong category or any other', async () => {
+    const [mine, other] = [await category('Linked'), await category('Other')]
+    const text = { connector: shop, externalTermId: `${RUN}-c2`, categoryId: mine, locale: 'en' as const, name: 'Linked', slug: `${RUN}-linked`, description: null }
     ok(await s.importCategoryText(text))
+    refused(await s.importCategoryText({ ...text, categoryId: other, name: 'Wrong', slug: `${RUN}-wrong` }), 'conflict')
+    assert.equal(await db.productCategoryCopy.count({ where: { categoryId: other } }), 0)
+    assert.deepEqual(await linksTo(other), [])
+    // A text that is refused links nothing.
+    refused(await s.importCategoryText({ ...text, externalTermId: `${RUN}-c3`, categoryId: other }), 'slug_taken')
+    assert.deepEqual(await linksTo(other), [])
+  })
+
+  await t.test('search fields the import does not give stay', async () => {
+    const kept = { ...seo, description: 'by hand' }
+    const input = { connector: shop, terms: terms(['en', 'b5']), name: `${RUN} Seo` }
+    const { id } = ok(await s.importBrand({ ...input, copy: { en: { ...textIn('seo'), seo: kept } } }))
+    ok(await s.importBrand({ ...input, copy: { en: { slug: `${RUN}-seo-2`, description: null } } }))
+    assert.deepEqual(((await db.brand.findUniqueOrThrow({ where: { id } })).copy as { en: unknown }).en, { slug: `${RUN}-seo-2`, description: null, seo: kept })
+    const categoryId = await category('Seo')
+    const text = { connector: shop, externalTermId: `${RUN}-c4`, categoryId, locale: 'en' as const, name: 'S', slug: `${RUN}-cat-seo`, description: null }
+    ok(await s.importCategoryText({ ...text, seo: kept }))
+    ok(await s.importCategoryText({ ...text, name: 'T' }))
+    assert.deepEqual((await db.productCategoryCopy.findFirstOrThrow({ where: { categoryId } })).seo, kept)
+  })
+
+  await t.test('rows found by code are not renamed: another English label is refused, and what a product names itself leaves the spelling and position', async () => {
+    const attribute = { code: `${RUN}-material`, label: { en: 'Material' }, type: 'list' as const, usedForVariations: false, filterable: false, swatchKind: 'none' as const, unit: null, position: 2 }
+    const { id } = ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute }))
+    const again = { ...attribute, label: { en: ' MATERIAL ', de: 'Werkstoff' }, position: 7 }
+    assert.deepEqual(ok(await s.importAttribute({ connector: shop, taxonomy: null, attribute: again })), { id, kept: [] })
+    const stored = await db.productAttribute.findUniqueOrThrow({ where: { id } })
+    assert.deepEqual([stored.position, stored.label], [2, { en: 'Material', de: 'Werkstoff' }])
+    const other = refused(await s.importAttribute({ connector: shop, taxonomy: null, attribute: { ...attribute, label: { en: 'Matter' } } }), 'name_taken')
+    assert.ok(other.includes('Material') && other.includes('Matter'), other)
+    refused(await s.importAttribute({ connector: shop, taxonomy: `${RUN}-pa_material`, attribute: { ...attribute, label: { en: 'Matter' } } }), 'name_taken')
+
+    // Two products whose own values come to one code.
+    const value = { attributeId: id, code: 'pla-matte', label: { en: 'PLA matte' }, position: 0 }
+    const first = ok(await s.importAttributeValue({ connector: shop, terms: [], value }))
+    const read = () => db.productAttributeValue.findUniqueOrThrow({ where: { id: first.id } })
+    const before = await read()
+    refused(await s.importAttributeValue({ connector: shop, terms: [], value: { ...value, label: { en: 'PLA-matte' }, position: 3 } }), 'name_taken')
+    assert.deepEqual(ok(await s.importAttributeValue({ connector: shop, terms: [], value: { ...value, label: { en: 'pla MATTE' }, position: 3 } })), { id: first.id, kept: [] })
+    assert.deepEqual(await read(), before, 'nothing of it was written')
+  })
+
+  await t.test('only the mark itself opens the import door', async () => {
+    refused(await s.saveBrand({ name: `${RUN} Forged` }, 'x', 'import' as never), 'not_master')
+    refused(await s.saveBrand({ name: `${RUN} Forged` }, 'x', Symbol('product import') as never), 'not_master')
+    assert.equal(await db.brand.count({ where: { name: `${RUN} Forged` } }), 0)
+  })
+
+  await t.test('the map is the one stored when the save writes, and a switch waits for a save under way', async () => {
+    const { id } = ok(await s.importBrand({ connector: shop, terms: terms(['en', 'b6']), name: `${RUN} Held` }))
+    let pending: ReturnType<typeof s.importBrand> | undefined
+    await db.$transaction(async (tx) => {
+      await tx.setting.update({ where: { key: SETTING }, data: { value: '{"taxonomy":"ims"}' } })
+      pending = s.importBrand({ connector: shop, terms: terms(['en', 'b6']), name: `${RUN} Held Two` })
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    })
+    assert.deepEqual(ok(await pending!), { id, kept: ['name'] })
+    assert.equal((await db.brand.findUniqueOrThrow({ where: { id } })).name, `${RUN} Held`)
+  })
+
+  await t.test('links of terms that a complete list no longer has are removed, and nothing for a list that is short', async () => {
+    const own = `${shop}-gone`
+    const brandId = ok(await s.importBrand({ connector: shop, terms: terms(['en', 'b7']), name: `${RUN} Listed` })).id
+    for (const externalTermId of ['1', '2', '3']) ok(await s.linkTerm({ connector: own, kind: 'brand', locale: 'en', externalTermId, imsId: brandId }))
+    const left = async () => (await db.shoppingTermLink.findMany({ where: { connector: own }, orderBy: { externalTermId: 'asc' } })).map((row) => row.externalTermId)
+    const gone = { connector: own, kinds: ['brand' as const, 'tag' as const] }
+    refused(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: ['1'], total: 2 }), 'conflict')
+    refused(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: ['1', '1'], total: 2 }), 'conflict')
+    refused(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: [], total: 0 }), 'conflict')
+    assert.deepEqual(await left(), ['1', '2', '3'])
+    assert.deepEqual(ok(await s.removeLinksOfGoneTerms({ ...gone, externalTermIds: ['1', '3'], total: 2 })), { removed: 1 })
+    assert.deepEqual(await left(), ['1', '3'])
+    await db.shoppingTermLink.deleteMany({ where: { connector: own } })
   })
 
   await t.test('what a product holds is written, refused only where an IMS-mastered product would change, and keeps the variation guard', async () => {
@@ -166,16 +256,20 @@ test('the import of the taxonomy', { skip }, async (t) => {
       await s.importProductAttributes({ productId: parent, assignments: [{ attributeId: axis, valueId: value }] }),
     ]
     refused(await s.importProductAttributes({ productId: variant, assignments: [{ attributeId: axis, valueId: value }] }), 'variation_guard')
-    for (const result of await write()) ok(result)
+    for (const result of await write()) assert.deepEqual(ok(result), { kept: [] })
     ok(await s.importProductAttributes({ productId: variant, assignments: [{ attributeId: axis, valueId: value }] }))
     refused(await s.importProductAttributes({ productId: parent, assignments: [{ attributeId: axis }] }), 'variation_guard')
     const read = () => db.product.findUniqueOrThrow({ where: { id: parent }, select: { brandId: true, categoryId: true, updatedAt: true, categoryLinks: { select: { categoryId: true } }, tagLinks: { select: { tagId: true } } } })
     const written = await read()
     assert.deepEqual([written.brandId, written.categoryId, written.categoryLinks.length, written.tagLinks.length], [brand, second, 2, 1])
 
-    // No category found: the product in categories is left as it is.
-    ok(await s.importProductCategories({ productId: parent, categoryIds: [], primaryCategoryId: null }))
+    // No category found: the product in categories is left as it is, and the answer says so.
+    assert.deepEqual(ok(await s.importProductCategories({ productId: parent, categoryIds: [], primaryCategoryId: null })), { kept: ['categories'] })
     assert.deepEqual(await read(), written)
+    // So is a product that has a category and no links.
+    const unlinked = await product({ categoryId: first })
+    assert.deepEqual(ok(await s.importProductCategories({ productId: unlinked, categoryIds: [], primaryCategoryId: null })), { kept: ['categories'] })
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: unlinked } })).categoryId, first)
 
     await masters(['taxonomy'])
     for (const result of await write()) ok(result)
@@ -184,6 +278,13 @@ test('the import of the taxonomy', { skip }, async (t) => {
     refused(await s.importProductCategories({ productId: parent, categoryIds: [first], primaryCategoryId: first }), 'ims_master')
     refused(await s.importProductAttributes({ productId: variant, assignments: [{ attributeId: axis }] }), 'variation_guard')
     assert.deepEqual(await read(), written)
+  })
+
+  await t.test('a person still saves with a user, the import without one', async () => {
+    await masters(PRODUCT_MASTER_GROUPS)
+    const productId = await product()
+    refused(await s.setProductTags({ productId, tagIds: [], userId: undefined }), 'invalid')
+    refused(await s.setProductCategories({ productId, categoryIds: [], primaryCategoryId: null, userId: undefined }), 'invalid')
   })
 
   await t.test('a link goes with its row, however the row is deleted', async () => {

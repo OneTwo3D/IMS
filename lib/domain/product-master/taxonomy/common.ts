@@ -7,10 +7,10 @@ import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { normalizeProductCategoryName } from '@/lib/products/category-name'
 import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
-import type { IMPORT_DOOR } from '../import/door'
+import { IMPORT_DOOR } from '../import/door'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type ShopLocale } from '../copy/types'
-import type { ProductMasterMap } from '../groups'
-import { getProductMasterMap } from '../settings'
+import { parseProductMasterMap, type ProductMasterMap } from '../groups'
+import { getProductMasterMap, PRODUCT_MASTER_SETTING } from '../settings'
 
 /**
  * WHAT THE TAXONOMY SERVICES SHARE (brands, tags, categories, attributes). Text is cleaned by the rules of the product's own copy (copy/service.ts): one line, the description sanitiser, the
@@ -79,6 +79,18 @@ export async function taxonomyHeld(): Promise<Refusal | null> {
  */
 export type Door = 'person' | typeof IMPORT_DOOR
 
+/** The mark and nothing else is the import: any other value is asked as a person is. */
+export const isImport = (door: Door): boolean => door === IMPORT_DOOR
+
+/**
+ * The map as a save judges by it: read inside its transaction, the row held against a change until the save commits. A map that was never stored has no row to hold; it reads as WooCommerce
+ * mastering everything.
+ */
+export async function mastersIn(tx: Prisma.TransactionClient): Promise<ProductMasterMap> {
+  const rows = await tx.$queryRaw<{ value: string }[]>`SELECT "value" FROM "settings" WHERE "key" = ${PRODUCT_MASTER_SETTING} FOR SHARE`
+  return parseProductMasterMap(rows[0]?.value)
+}
+
 /** Of what a save would change, what the IMS masters. */
 export function keptByIms(masters: ProductMasterMap, shared: boolean, languages: readonly ShopLocale[] = []): { shared: boolean; languages: ShopLocale[] } {
   return {
@@ -90,9 +102,9 @@ export function keptByIms(masters: ProductMasterMap, shared: boolean, languages:
 export const imsMaster = () => refuse('ims_master', 'Not imported: the IMS is the master of what would change.')
 
 /** For what has no language (what a product holds): a person is refused `now`; the import only where something would change (`onChange`), so that a repeat that changes nothing is no refusal. */
-export async function taxonomyGate(door: Door): Promise<{ now: Refusal | null; onChange: Refusal | null }> {
-  if (door === 'person') return { now: await taxonomyHeld(), onChange: null }
-  return { now: null, onChange: (await getProductMasterMap()).taxonomy === 'ims' ? imsMaster() : null }
+export async function taxonomyGate(door: Door): Promise<{ now: Refusal | null; onChange: (tx: Prisma.TransactionClient) => Promise<Refusal | null> }> {
+  if (!isImport(door)) return { now: await taxonomyHeld(), onChange: async () => null }
+  return { now: null, onChange: async (tx) => ((await mastersIn(tx)).taxonomy === 'ims' ? imsMaster() : null) }
 }
 
 export async function lockRows(tx: Prisma.TransactionClient, table: 'brands' | 'product_tags' | 'product_categories' | 'product_attributes' | 'product_attribute_values' | 'products', ids: readonly string[], mode: 'UPDATE' | 'NO KEY UPDATE' | 'SHARE' | 'KEY SHARE'): Promise<string[]> {

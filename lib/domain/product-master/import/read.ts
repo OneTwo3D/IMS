@@ -210,7 +210,10 @@ const idOf = (value: unknown, pick: (record: Record<string, unknown>) => unknown
   return externalId.safeParse(found).success ? (found as string) : 'unknown'
 }
 
-const camelSeo = (value: z.output<typeof seo>): WooSeo => ({ title: value.title, description: value.description, focusKeyphrase: value.focus_keyphrase, noindex: value.noindex, canonical: value.canonical })
+// WordPress stores some characters of plain text (names, labels, values) as HTML entities. HTML fields, slugs and addresses stay as they are.
+const plain = (value: string | null) => (value === null ? null : decodeHtmlEntities(value))
+
+const camelSeo = (value: z.output<typeof seo>): WooSeo => ({ title: plain(value.title), description: plain(value.description), focusKeyphrase: plain(value.focus_keyphrase), noindex: value.noindex, canonical: value.canonical })
 
 /** A group as one English source and at most one copy per language, or why it is not one. */
 function groupOf(members: z.output<typeof group>['members']): WooTranslationGroup | string {
@@ -278,18 +281,19 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           menuOrder: p.menu_order,
           sku: p.sku,
           gtin: p.gtin,
-          name: p.name,
+          name: decodeHtmlEntities(p.name),
           slug: p.slug,
           shortDescriptionHtml: p.short_description,
           descriptionHtml: p.description,
-          images: p.images.map((image) => ({ externalImageId: image.id, url: image.url, alt: image.alt })),
+          images: p.images.map((image) => ({ externalImageId: image.id, url: image.url, alt: plain(image.alt) })),
           categoryExternalIds: p.category_ids,
           primaryCategoryExternalId: p.primary_category_id,
           brandExternalIds: p.brand_ids,
           primaryBrandExternalId: p.primary_brand_id,
           tagExternalIds: p.tag_ids,
-          attributes: p.attributes.map(({ term_ids, ...attribute }) => ({ ...attribute, termExternalIds: term_ids })),
-          variationValues: p.variation_values.map(({ term_id, ...value }) => ({ ...value, termExternalId: term_id })),
+          attributes: p.attributes.map(({ term_ids, ...attribute }) => ({ ...attribute, name: decodeHtmlEntities(attribute.name), values: attribute.values.map(decodeHtmlEntities), termExternalIds: term_ids })),
+          // A taxonomy attribute's value is a slug; another's is the text the product lists.
+          variationValues: p.variation_values.map(({ term_id, ...value }) => ({ ...value, value: value.taxonomy === null ? decodeHtmlEntities(value.value) : value.value, termExternalId: term_id })),
           variationExternalIds: p.variation_ids,
           swatches: p.swatches ?? null,
           seo: camelSeo(p.seo),
@@ -321,7 +325,6 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           groupExternalId: t.group,
           parentExternalId: t.parent_id,
           slug: t.slug,
-          // WordPress stores some characters of a term name as HTML entities.
           name: decodeHtmlEntities(t.name),
           description: t.description,
           order: t.order,
@@ -337,7 +340,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           total: data.total,
           terms,
           refused,
-          attributes: data.attributes?.map(({ order_by, ...attribute }) => ({ ...attribute, orderBy: order_by })) ?? null,
+          attributes: data.attributes?.map(({ order_by, ...attribute }) => ({ ...attribute, label: decodeHtmlEntities(attribute.label), orderBy: order_by })) ?? null,
           shortcodes: data.shortcodes ?? null,
         },
       }

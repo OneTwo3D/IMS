@@ -3,8 +3,7 @@ import { z } from 'zod'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { canonicalJson } from '@/lib/first-load/snapshot'
 import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
-import { getProductMasterMap } from '../settings'
-import { description, done, heldByWoo, id, invalid, lockRows, log, name as englishName, normalised, products, refuse, settle, slugSchema, taxonomyHeld, termSeo, EMPTY_TERM_SEO, oneLine, transaction, imsMaster, keptByIms, type Door, type TaxonomyResult } from './common'
+import { description, done, heldByWoo, id, invalid, lockRows, log, name as englishName, normalised, products, refuse, settle, slugSchema, taxonomyHeld, termSeo, EMPTY_TERM_SEO, oneLine, transaction, imsMaster, isImport, keptByIms, mastersIn, type Door, type TaxonomyResult } from './common'
 
 /**
  * WHAT BRANDS AND TAGS SHARE: an English name, and a copy per language held as one JSON object (a language that a save does not name stays, null removes it). A tag's copy names the tag in the
@@ -83,10 +82,10 @@ export async function saveTerm(kind: TermKind, input: TermInput, userId: string 
   const dead = deadName(kind, data.copy)
   if (dead) return refuse('invalid', `copy.${dead}.name: a ${kind.noun} has no name of its own there`)
   const nameNormalized = normalised(data.name)
-  const masters = await getProductMasterMap()
   let written: 'created' | 'updated' | null = null
   const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<{ id: string; kept?: string[] }>> => {
     written = null
+    const masters = await mastersIn(tx)
     const rows = kind.rows(tx)
     if (data.id) await lockRows(tx, kind.table, [data.id], 'NO KEY UPDATE')
     let current = data.id ? await rows.findUnique({ where: { id: data.id } }) : null
@@ -94,16 +93,29 @@ export async function saveTerm(kind: TermKind, input: TermInput, userId: string 
     const holder = await rows.findUnique({ where: { nameNormalized } })
     if (holder && holder.id !== current?.id) {
       // The same create sent again finds what it made. The import takes what has the name, whatever its spelling and texts.
-      const same = !data.id && (door !== 'person' || (holder.name === data.name && mergeCopy(holder.copy as TermCopy, data.copy).changed.length === 0))
-      if (!same) return refuse('name_taken', `There is already a ${kind.noun} named ${holder.name}.`)
-      current = holder
+      const same = (row: Term) => !data.id && (isImport(door) || (row.name === data.name && mergeCopy(row.copy as TermCopy, data.copy).changed.length === 0))
+      const taken = () => refuse('name_taken', `There is already a ${kind.noun} named ${holder.name}.`)
+      if (!same(holder)) return taken()
+      // Taken by name: locked as a given id is, and read again, so that nothing is written over a save made meanwhile.
+      await lockRows(tx, kind.table, [holder.id], 'NO KEY UPDATE')
+      current = await rows.findUnique({ where: { id: holder.id } })
+      if (!current || current.nameNormalized !== nameNormalized) return refuse('conflict', `Not saved: the ${kind.noun} was changed in the meantime. The save can be repeated.`)
+      if (!same(current)) return taken()
     }
-    const { copy, changed } = mergeCopy((current?.copy ?? {}) as TermCopy, data.copy)
+    const named = { ...data.copy }
+    if (isImport(door)) {
+      // Search fields that the import does not give stay.
+      for (const locale of SHOP_LOCALES) {
+        const stored = (current?.copy as TermCopy | undefined)?.[locale]
+        if (stored && named[locale] && input.copy?.[locale]?.seo === undefined) named[locale] = { ...named[locale]!, seo: stored.seo }
+      }
+    }
+    const { copy, changed } = mergeCopy((current?.copy ?? {}) as TermCopy, named)
     const renamed = current?.name !== data.name
     if (current && !renamed && changed.length === 0) return { ok: true, value: { id: current.id } }
     let nameWritten = { name: data.name, nameNormalized }
     const kept: string[] = []
-    if (door === 'person') {
+    if (!isImport(door)) {
       const held = heldByWoo(masters, !current || renamed, changed)
       if (held) return held
     } else {
@@ -119,7 +131,8 @@ export async function saveTerm(kind: TermKind, input: TermInput, userId: string 
         else delete copy[locale]
         kept.push(locale)
       }
-      if (current && nameWritten.name === current.name && ims.languages.length === changed.length) return kept.length > 0 ? imsMaster() : { ok: true, value: { id: current.id } }
+      // Nothing but what the IMS masters: the row is there to be used and linked, and nothing of it is written.
+      if (current && nameWritten.name === current.name && ims.languages.length === changed.length) return { ok: true, value: { id: current.id, ...(kept.length > 0 ? { kept } : {}) } }
     }
     const slug = await takenSlug(tx, kind.table, copy, current?.id)
     if (slug) return refuse('slug_taken', `Another ${kind.noun} already uses the slug ${slug}.`)

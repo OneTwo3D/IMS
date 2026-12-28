@@ -27,7 +27,8 @@ export async function setProductBrand(productId: string, brandId: string | null,
     if (!found) return refuse('invalid', 'There is no such brand.')
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { brandId: true } })
     if (product.brandId === brandId) return done
-    if (gate.onChange) return gate.onChange
+    const barred = await gate.onChange(tx)
+    if (barred) return barred
     // Past Prisma on purpose: a brand does not move the product's `updatedAt`, which would make an open CSV edit refuse the row and list it for the scanners.
     await tx.$executeRaw`UPDATE "products" SET "brandId" = ${brandId} WHERE "id" = ${productId}`
     changed = true

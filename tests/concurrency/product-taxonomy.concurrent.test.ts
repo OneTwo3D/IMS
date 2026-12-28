@@ -515,4 +515,51 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
     }
     await db.shoppingTermLink.deleteMany({ where: { connector } })
   })
+
+  await t.test('an import that takes a row by name or code waits for a save of it under way, and writes nothing over it', async () => {
+    const imports = await import('@/lib/domain/product-master/import/taxonomy')
+    const connector = `${tag}-adopt`
+    // WooCommerce masters the taxonomy, the IMS the other languages: a person may save German while an import runs.
+    await db.setting.update({ where: { key: SETTING }, data: { value: '{"translations":"ims"}' } })
+    const german = { de: { slug: `${tag}-adopt-de`, description: null, seo: { titleOverride: null, description: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } } }
+    const made = await db.brand.create({ data: { name: `${tag} Adopt`, nameNormalized: `${tag} adopt` } })
+    const attribute = await db.productAttribute.create({ data: { code: `${tag}-adopt`, label: { en: 'Adopt' }, type: 'list', position: 0 } })
+    const held = await db.productAttributeValue.create({ data: { attributeId: attribute.id, code: 'v', label: { en: 'V' } } })
+
+    /** The person's save holds the row; the import is started, waits, and goes on when the save has committed. */
+    const against = async <T>(save: (tx: Parameters<Parameters<typeof db.$transaction>[0]>[0]) => Promise<unknown>, run: () => Promise<T>): Promise<T> => {
+      let pending: Promise<T> | undefined
+      await db.$transaction(async (tx) => {
+        await save(tx)
+        pending = run()
+        await blocked()
+      })
+      return pending!
+    }
+
+    const brand = await against(
+      (tx) => tx.brand.update({ where: { id: made.id }, data: { copy: german } }),
+      () => imports.importBrand({ connector, terms: [{ locale: 'en', externalTermId: 'b' }], name: `${tag} ADOPT` }),
+    )
+    assert.ok(brand.ok, JSON.stringify(brand))
+    const stored = await db.brand.findUniqueOrThrow({ where: { id: made.id } })
+    assert.deepEqual([stored.name, stored.copy], [`${tag} ADOPT`, german])
+
+    const imported = await against(
+      (tx) => tx.productAttribute.update({ where: { id: attribute.id }, data: { label: { en: 'Adopt', de: 'Von Hand' } } }),
+      () => imports.importAttribute({ connector, taxonomy: null, attribute: { code: `${tag}-adopt`, label: { en: 'Adopt' }, type: 'list', usedForVariations: true, filterable: false, swatchKind: 'none', unit: null, position: 0 } }),
+    )
+    assert.ok(imported.ok, JSON.stringify(imported))
+    assert.deepEqual((await db.productAttribute.findUniqueOrThrow({ where: { id: attribute.id } })).label, { en: 'Adopt', de: 'Von Hand' })
+
+    const valued = await against(
+      (tx) => tx.productAttributeValue.update({ where: { id: held.id }, data: { label: { en: 'V', de: 'Von Hand' } } }),
+      () => imports.importAttributeValue({ connector, terms: [], value: { attributeId: attribute.id, code: 'v', label: { en: 'V' }, swatchHex: '#000000' } }),
+    )
+    assert.ok(valued.ok, JSON.stringify(valued))
+    const last = await db.productAttributeValue.findUniqueOrThrow({ where: { id: held.id } })
+    assert.deepEqual([last.label, last.swatchHex], [{ en: 'V', de: 'Von Hand' }, '#000000'])
+    await db.shoppingTermLink.deleteMany({ where: { connector } })
+    await db.setting.update({ where: { key: SETTING }, data: { value } })
+  })
 })

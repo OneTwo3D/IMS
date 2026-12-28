@@ -22,22 +22,36 @@ export async function readTermLinks(connector: string, kind: TermLinkKind, exter
   return new Map(rows.map((row) => [row.externalTermId, { imsId: row.imsId, locale: row.locale }]))
 }
 
+const linkWhere = ({ connector, kind, externalTermId }: TermLink) => ({ connector_kind_externalTermId: { connector, kind, externalTermId } })
+const elsewhere = ({ kind, externalTermId }: TermLink) => refuse('conflict', `The ${kind} term ${externalTermId} of the shop is linked to another ${kind}.`)
+
 /**
- * Links a shop term to a row of the IMS. Linked like this already, it writes nothing. A term that is linked to another row is refused: a link is how a renamed term is still found, so it does
- * not move by itself.
+ * A link written inside the caller's transaction, for a row the caller holds: first whether it may be made (a refusal, so that nothing else is written either), then the function that writes it.
+ * Linked like this already, it writes nothing. A term that is linked to another row is refused: a link is how a renamed term is still found, so it does not move by itself.
  */
-export async function linkTerm(link: TermLink): Promise<TaxonomyResult<{ written: boolean }>> {
+export async function prepareLink(tx: Prisma.TransactionClient, link: TermLink): Promise<TaxonomyResult<() => Promise<boolean>>> {
   const { connector, kind, locale, externalTermId, imsId } = link
   if (!connector || !externalTermId) return refuse('invalid', 'A link names a connector and a term of the shop.')
+  const current = await tx.shoppingTermLink.findUnique({ where: linkWhere(link) })
+  if (current && current.imsId !== imsId) return elsewhere(link)
+  return {
+    ok: true,
+    value: async () => {
+      if (current?.locale === locale) return false
+      if (current) await tx.shoppingTermLink.update({ where: { id: current.id }, data: { locale } })
+      else await tx.shoppingTermLink.create({ data: { connector, kind, locale, externalTermId, imsId } })
+      return true
+    },
+  }
+}
+
+export async function linkTerm(link: TermLink): Promise<TaxonomyResult<{ written: boolean }>> {
+  const { kind, imsId } = link
   const save = () => transaction(async (tx: Prisma.TransactionClient): Promise<TaxonomyResult<{ written: boolean }>> => {
     // Held against deletion until the link is committed: the delete then waits, and its trigger sees the link.
     if ((await lockRows(tx, TABLE[kind], [imsId], 'KEY SHARE')).length === 0) return refuse('not_found', `The ${kind} to link is not there.`)
-    const current = await tx.shoppingTermLink.findUnique({ where: { connector_kind_externalTermId: { connector, kind, externalTermId } } })
-    if (current && current.imsId !== imsId) return refuse('conflict', `The ${kind} term ${externalTermId} of the shop is linked to another ${kind}.`)
-    if (current?.locale === locale) return { ok: true, value: { written: false } }
-    if (current) await tx.shoppingTermLink.update({ where: { id: current.id }, data: { locale } })
-    else await tx.shoppingTermLink.create({ data: { connector, kind, locale, externalTermId, imsId } })
-    return { ok: true, value: { written: true } }
+    const prepared = await prepareLink(tx, link)
+    return prepared.ok ? { ok: true, value: { written: await prepared.value() } } : prepared
   })
   try {
     return await save()
@@ -45,4 +59,16 @@ export async function linkTerm(link: TermLink): Promise<TaxonomyResult<{ written
     if (!isUniqueConstraintViolation(error)) throw error
     return save()
   }
+}
+
+/**
+ * Removes the links of terms the shop no longer has, so that a term deleted and made again is not refused for ever. `externalTermIds` is the COMPLETE list of the shop's terms of these
+ * kinds and `total` the number the shop says there are: where the two differ (a page missing, a term refused), or the list is empty, nothing is removed. Called by nothing yet.
+ */
+export async function removeLinksOfGoneTerms(args: { connector: string; kinds: readonly TermLinkKind[]; externalTermIds: readonly string[]; total: number }): Promise<TaxonomyResult<{ removed: number }>> {
+  const { connector, kinds, total } = args
+  const present = [...new Set(args.externalTermIds)]
+  if (present.length === 0 || present.length !== total) return refuse('conflict', `No link removed: ${present.length} terms received of ${total}.`)
+  const { count } = await db.shoppingTermLink.deleteMany({ where: { connector, kind: { in: [...kinds] }, externalTermId: { notIn: present } } })
+  return { ok: true, value: { removed: count } }
 }

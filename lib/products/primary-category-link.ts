@@ -7,6 +7,7 @@ import { Prisma, type PrismaClient } from '@/app/generated/prisma/client'
  * CLEARING. A writer with a person in front of it (the product form, Edit by CSV) refuses it while the product is in other categories (`STILL_IN_OTHER_CATEGORIES`). A writer without a person that
  * finds no category (the WooCommerce import, a script) leaves primary and links as they are while the product has any link (`leaveLinkedUncleared`). Only the deletion of a category moves the
  * primary to the next link, in the order of the category ids. A product without links is untouched by all of this. A new product has no links.
+ * The product import (lib/domain/product-master/import) goes further: finding no category it changes nothing, links or not.
  */
 type Client = Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>
 

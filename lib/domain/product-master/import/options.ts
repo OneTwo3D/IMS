@@ -9,11 +9,18 @@ import { combinationKey, countVariantCombinations, createCombinationReader, MAX_
 export type OptionRow = { name: string; values: string; sortOrder: number }
 export type OptionAttribute = { code: string; label: string; position: number; values: { code: string; label: string; position: number }[] }
 export type OptionVariant = { sku: string; values: { attribute: string; value: string }[] | null }
-export type OptionsAsAttributes = { ok: true; attributes: OptionAttribute[]; variants: OptionVariant[] } | { ok: false; why: string }
+/** `repeated`: the variants whose names read as the same combination; none of them is given values. */
+export type OptionsAsAttributes = { ok: true; attributes: OptionAttribute[]; variants: OptionVariant[]; repeated: string[] } | { ok: false; why: string }
 
-/** Lower case a-z, 0-9 and hyphens, accents dropped: the form an attribute's or a value's code has. */
-const codeOf = (label: string) =>
+const slug = (label: string) =>
   label.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9_]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 200)
+
+/**
+ * Lower case a-z, 0-9 and hyphens, accents dropped: the form an attribute's or a value's code has. A `+` that would be lost, leaving the code of the text without it, is written `plus`
+ * ("PLA+" is `pla-plus`). It depends on the text alone, so not on which product is read first.
+ */
+const codeOf = (label: string) =>
+  label.includes('+') && slug(label) === slug(label.replaceAll('+', '')) ? slug(label.replaceAll('+', ' plus ')) : slug(label)
 
 /** The labels with their codes, the same label (in any letter case) once; or the label that cannot have a code of its own. */
 function coded(labels: readonly string[]): { code: string; label: string; position: number }[] | string {
@@ -36,7 +43,8 @@ export function attributesFromOptions(parentName: string, options: readonly Opti
   if (ordered.length > MAX_VARIANT_ATTRIBUTES || countVariantCombinations(lists) > MAX_VARIANT_COMBINATIONS) return { ok: false, why: 'more options or combinations than a product can have' }
 
   const names = coded(ordered.map((option) => option.name))
-  if (typeof names === 'string' || names.length !== ordered.length) return { ok: false, why: `${typeof names === 'string' ? names : ordered[0]!.name}: the option names do not give one code each` }
+  const twice = ordered.find((option, index) => ordered.findIndex((other) => other.name.toLowerCase() === option.name.toLowerCase()) < index)
+  if (typeof names === 'string' || twice) return { ok: false, why: `${typeof names === 'string' ? names : twice!.name}: the option names do not give one code each` }
   const attributes: OptionAttribute[] = []
   for (const [index, name] of names.entries()) {
     const values = coded(lists[index]!)
@@ -47,21 +55,25 @@ export function attributesFromOptions(parentName: string, options: readonly Opti
   const axes = attributes.map((attribute) => attribute.values.map((value) => value.label))
   const combinations = attributes.length === 0 ? [] : variantCombinations(axes)
   const read = createCombinationReader(parentName, axes)
+  const readings = variants.map((variant) => {
+    const match = read([variant]).match
+    const hits = combinations.map((combination) => ({ combination, found: match(combination) })).filter((hit) => hit.found !== null)
+    // A name that reads as two combinations answers for both, the second as a look-alike: neither is taken.
+    return { sku: variant.sku, exact: hits.length === 1 && 'exists' in hits[0]!.found! ? hits[0]!.combination : null }
+  })
+  const count = new Map<string, number>()
+  for (const { exact } of readings) if (exact) count.set(combinationKey(exact), (count.get(combinationKey(exact)) ?? 0) + 1)
+  const isRepeated = (exact: string[] | null) => exact !== null && count.get(combinationKey(exact))! > 1
   return {
     ok: true,
     attributes,
-    variants: variants.map((variant) => {
-      const match = read([variant]).match
-      const hits = combinations.map((combination) => ({ combination, found: match(combination) })).filter((hit) => hit.found !== null)
-      // A name that reads as two combinations answers for both, the second as a look-alike: neither is taken.
-      const exact = hits.length === 1 && 'exists' in hits[0]!.found! ? hits[0]!.combination : null
-      return {
-        sku: variant.sku,
-        values: exact && exact.map((label, index) => {
-          const attribute = attributes[index]!
-          return { attribute: attribute.code, value: attribute.values.find((value) => combinationKey([value.label]) === combinationKey([label]))!.code }
-        }),
-      }
-    }),
+    repeated: readings.filter(({ exact }) => isRepeated(exact)).map(({ sku }) => sku),
+    variants: readings.map(({ sku, exact }) => ({
+      sku,
+      values: exact && !isRepeated(exact) ? exact.map((label, index) => {
+        const attribute = attributes[index]!
+        return { attribute: attribute.code, value: attribute.values.find((value) => combinationKey([value.label]) === combinationKey([label]))!.code }
+      }) : null,
+    })),
   }
 }

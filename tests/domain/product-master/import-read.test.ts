@@ -155,3 +155,24 @@ test('a shop with an older helper plugin is refused by the version it needs; the
   const refused = await fake(() => json({}, 401)).port.terms(1)
   assert.equal(!refused.ok && refused.code, 'unauthorised')
 })
+
+test('plain text is read without its HTML entities wherever it comes; HTML stays as it is', async () => {
+  const encoded = 'Nuts &amp; bolts'
+  const read = value(await port({
+    products: {
+      '7': product('7', {
+        name: encoded, description: '<p>a &amp; b</p>', images: [{ id: '9', url: null, alt: encoded }],
+        attributes: [{ key: 'thread', taxonomy: null, name: encoded, term_ids: [], values: [encoded], position: 0, visible: true, variation: true }],
+        variation_values: [{ key: 'thread', taxonomy: null, term_id: null, value: encoded }],
+        seo: { ...seo, title: encoded, description: encoded, focus_keyphrase: encoded },
+      }),
+    },
+  }).product('7'))
+  const plain = 'Nuts & bolts'
+  assert.deepEqual(
+    [read.name, read.images[0]!.alt, read.attributes[0]!.name, read.attributes[0]!.values[0], read.variationValues[0]!.value, read.seo.title, read.seo.description, read.seo.focusKeyphrase, read.descriptionHtml],
+    [plain, plain, plain, plain, plain, plain, plain, plain, '<p>a &amp; b</p>'],
+  )
+  const terms = value(await port({ terms: [term('1', { seo: { ...seo, title: encoded } })], attributes: [{ taxonomy: 'pa_colour', label: encoded, type: 'select', order_by: 'name' }] }).terms(1))
+  assert.deepEqual([terms.terms[0]!.name, terms.terms[0]!.seo.title, terms.attributes![0]!.label], [plain, plain, plain])
+})

@@ -1618,7 +1618,8 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
  * What the IMS needs to import the product data: the translation groups of the products, one product or variation at a time, and every
  * product term with the attribute list and the names of the registered shortcodes. Signed like the cart reference reads.
  *
- * NOTHING IS WRITTEN BUT THE NONCE CLAIM. Everything is read from the database with SELECT, post and term meta, `get_option`,
+ * THIS CODE WRITES NOTHING BUT THE NONCE CLAIM. WordPress and Polylang may fill their own caches while they are asked, as on any page
+ * view; no shop data changes. Everything is read from the database with SELECT, post and term meta, `get_option`,
  * `get_post` and `wp_get_attachment_url`. No WooCommerce product object or attribute helper and no `get_terms` is used: those can
  * store transients while reading. No order, customer or user is read, and no price or stock.
  */
@@ -1679,11 +1680,15 @@ if (!function_exists('oti_pm_plain')) {
 }
 
 if (!function_exists('oti_pm_languages')) {
-    /** Polylang's language of each post (`language`) or term (`term_language`, whose slugs begin `pll_`), by object id. */
-    function oti_pm_languages($taxonomy)
+    /**
+     * Polylang's language of each post (`language`) or term (`term_language`, whose slugs begin `pll_`), by object id: of all, or of the
+     * ids given.
+     */
+    function oti_pm_languages($taxonomy, $ids = null)
     {
         global $wpdb;
-        $rows = oti_pm_rows($wpdb->prepare("SELECT tr.object_id, t.slug FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tt.taxonomy = %s", $taxonomy));
+        $only = $ids === null ? '' : ' AND tr.object_id IN (' . implode(',', array_map('intval', $ids ?: [0])) . ')';
+        $rows = oti_pm_rows($wpdb->prepare("SELECT tr.object_id, t.slug FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tt.taxonomy = %s", $taxonomy) . $only);
         if ($rows === null) {
             return null;
         }
@@ -1705,11 +1710,15 @@ if (!function_exists('oti_pm_default_language')) {
 }
 
 if (!function_exists('oti_pm_groups')) {
-    /** The translation group of each known id (oti_cart_translation_groups), read from the group rows. Null where they cannot be read. */
-    function oti_pm_groups($taxonomy, array $known)
+    /**
+     * The translation group of each known id (oti_cart_translation_groups), read from the group rows: all of them, or those of one
+     * object. Null where they cannot be read.
+     */
+    function oti_pm_groups($taxonomy, array $known, $of = 0)
     {
         global $wpdb;
-        $rows = oti_pm_rows($wpdb->prepare("SELECT tr.object_id, tt.term_taxonomy_id, tt.taxonomy, tt.description FROM {$wpdb->term_taxonomy} tt INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tt.taxonomy = %s", $taxonomy));
+        $only = $of > 0 ? $wpdb->prepare(" AND tt.term_taxonomy_id IN (SELECT term_taxonomy_id FROM {$wpdb->term_relationships} WHERE object_id = %d)", $of) : '';
+        $rows = oti_pm_rows($wpdb->prepare("SELECT tr.object_id, tt.term_taxonomy_id, tt.taxonomy, tt.description FROM {$wpdb->term_taxonomy} tt INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tt.taxonomy = %s", $taxonomy) . $only);
         return $rows === null ? null : oti_cart_translation_groups($rows, $taxonomy, $known, oti_pm_default_language());
     }
 }
@@ -1826,7 +1835,9 @@ if (!function_exists('oti_handle_pm_product')) {
 
         $rows = oti_pm_rows($wpdb->prepare("SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id = %d ORDER BY meta_id ASC", $id));
         $terms = oti_pm_rows($wpdb->prepare("SELECT tt.taxonomy, tt.term_id, t.slug, t.name FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tr.object_id = %d ORDER BY tr.term_order ASC, t.name ASC, tt.term_id ASC", $id));
-        $languages = oti_pm_languages('language');
+        // The product and those filed in its translation group: no other language is looked up.
+        $mates = oti_pm_rows($wpdb->prepare("SELECT tr.object_id FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = 'post_translations' AND tr.term_taxonomy_id IN (SELECT term_taxonomy_id FROM {$wpdb->term_relationships} WHERE object_id = %d)", $id));
+        $languages = $mates === null ? null : oti_pm_languages('language', array_merge([$id], array_column($mates, 'object_id')));
         if ($rows === null || $terms === null || $languages === null) {
             return oti_pm_unreadable('product');
         }
@@ -1942,11 +1953,16 @@ if (!function_exists('oti_handle_pm_product')) {
             $is_taxonomy = strpos($key, 'pa_') === 0;
             $term_id = null;
             if ($is_taxonomy && $value !== '') {
-                $match = oti_pm_rows($wpdb->prepare("SELECT t.term_id FROM {$wpdb->terms} t INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id WHERE tt.taxonomy = %s AND t.slug = %s", $key, $value));
-                if ($match === null) {
+                // One slug can stand in several languages: the term of the variation's language, else the oldest.
+                $match = oti_pm_rows($wpdb->prepare("SELECT t.term_id FROM {$wpdb->terms} t INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id WHERE tt.taxonomy = %s AND t.slug = %s ORDER BY t.term_id ASC", $key, $value));
+                $of_terms = $match === null ? null : oti_pm_languages('term_language', array_column($match, 'term_id'));
+                if ($of_terms === null) {
                     return oti_pm_unreadable('product');
                 }
-                $term_id = $match ? (string) (int) $match[0]['term_id'] : null;
+                $same = array_values(array_filter($match, static function ($row) use ($of_terms, $languages, $id) {
+                    return isset($languages[$id]) && ($of_terms[(int) $row['term_id']] ?? null) === $languages[$id];
+                }));
+                $term_id = $match ? (string) (int) ($same ?: $match)[0]['term_id'] : null;
             }
             $choices[] = ['key' => (string) $key, 'taxonomy' => $is_taxonomy ? (string) $key : null, 'term_id' => $term_id, 'value' => (string) $value];
         }
@@ -1962,7 +1978,7 @@ if (!function_exists('oti_handle_pm_product')) {
             }
         }
 
-        $groups = oti_pm_groups('post_translations', [$id => true] + array_fill_keys(array_keys($languages), true));
+        $groups = oti_pm_groups('post_translations', [$id => true] + array_fill_keys(array_keys($languages), true), $id);
         if ($groups === null) {
             return oti_pm_unreadable('product');
         }
