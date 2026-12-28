@@ -7,10 +7,10 @@ import test from 'node:test'
  * NO SCREEN OR ACTION REACHES THE IMPORT'S DOORS. The setters of the taxonomy open them only for `IMPORT_DOOR`, which lives with the import's entries in lib/domain/product-master/import/.
  * The application (app/, components/, lib/, the job entry points) therefore imports nothing of that folder, directly or through another module of it: a script does.
  */
-const ROOT = path.resolve(import.meta.dirname, '../../..')
+const ROOT = process.cwd()
 const FOLDER = 'lib/domain/product-master/import'
-/** The setters themselves name the door to compare with it: a type, and nothing is opened by it. */
-const TYPE_ONLY = /^import type \{ IMPORT_DOOR \} from '\.\.\/import\/door'$/
+/** A type is gone when the code runs and opens nothing: the setters name the mark to compare with it, and the connector names the transport it implements. */
+const TYPE_ONLY = /^import type \{[^}]*\} from '[^']+'$/
 
 function sources(directory: string): string[] {
   return readdirSync(path.join(ROOT, directory), { withFileTypes: true }).flatMap((entry) => {

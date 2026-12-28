@@ -2045,7 +2045,8 @@ if (!function_exists('oti_handle_pm_terms')) {
         $swatches = [];
         foreach ($swatch_rows as $row) {
             $key = (string) $row['meta_key'];
-            if (preg_match('/swatch|colou?r/i', $key) && strpos($key, '_wpch_') !== 0) {
+            // The term order of an attribute named after a colour (order_pa_colour) is read as the order, not as a swatch.
+            if (preg_match('/swatch|colou?r/i', $key) && strpos($key, '_wpch_') !== 0 && strpos($key, 'order') !== 0) {
                 $swatches[(int) $row['term_id']][$key] = oti_pm_plain((string) $row['meta_value']);
             }
         }
