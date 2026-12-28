@@ -21,7 +21,7 @@ const NAME = 'Product picture'
 
 export type IngestCode =
   | 'bad_url' | 'blocked_address' | 'redirect_refused' | 'fetch_failed' | 'timeout'
-  | 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed'
+  | 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'too_slow' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed'
 export type IngestResult = { ok: true; mediaId: string; deduplicated: boolean; restored?: boolean } | { ok: false; code: IngestCode }
 
 /** Public unicast only: on top of the connector rules, the special IPv4 block and every IPv6 range outside global unicast, or that carries an IPv4 address inside. */

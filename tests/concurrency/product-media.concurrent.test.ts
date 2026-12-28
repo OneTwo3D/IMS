@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { plain } from '@/tests/support/product-media-fixtures'
+import { assertSameBytes, plain } from '@/tests/support/product-media-fixtures'
 
 /** SEVERAL UPLOADS OF ONE PRODUCT AT ONCE (lib/domain/product-master/media/store.ts). GATED on RUN_DB_CONCURRENCY_TESTS. */
 const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
@@ -18,7 +18,10 @@ test('pictures stored at once', { skip }, async (t) => {
   process.env.PRODUCT_MEDIA_STORAGE_DIR = root
   const RUN = `media-conc-${randomUUID().slice(0, 8)}`
   const ids: string[] = []
+  const staff = await db.user.create({ data: { email: `staff-${RUN}@example.test`, name: 'Staff', passwordHash: 'x' } })
   t.after(async () => {
+    await db.activityLog.deleteMany({ where: { userId: staff.id } })
+    await db.user.delete({ where: { id: staff.id } })
     await db.product.deleteMany({ where: { id: { in: ids } } })
     await rm(root, { recursive: true, force: true })
   })
@@ -53,7 +56,7 @@ test('pictures stored at once', { skip }, async (t) => {
       const results = await Promise.all([store(id, bytes), store(id, bytes), store(id, bytes)])
       assert.ok(results.every((result) => result.ok && result.deduplicated), JSON.stringify(results))
       assert.equal(results.filter((result) => result.ok && result.restored).length, 1)
-      assert.deepEqual(await readFile(path.join(root, row!.storageKey)), before)
+      assertSameBytes(await readFile(path.join(root, row!.storageKey)), before)
       assert.equal((await readdir(path.dirname(path.join(root, row!.storageKey)))).length, 7)
     }
   })
@@ -67,7 +70,7 @@ test('pictures stored at once', { skip }, async (t) => {
       assert.ok(first.every((result) => result.ok))
       const { items, version } = await listProductMedia(id)
       const third = await plain(40, 30).png().toBuffer()
-      const [added, ordered] = await Promise.all([store(id, third), reorderMedia(id, items.map((item) => item.id).reverse(), version, 'nobody')])
+      const [added, ordered] = await Promise.all([store(id, third), reorderMedia(id, items.map((item) => item.id).reverse(), version, staff.id)])
       assert.equal(added.ok, true)
       assert.ok(ordered.ok || ordered.code === 'conflict', JSON.stringify(ordered))
       const after = await listProductMedia(id)

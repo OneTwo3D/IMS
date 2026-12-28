@@ -3,7 +3,7 @@ import test from 'node:test'
 import sharp from 'sharp'
 
 import { inspectImage, prepareImage, sniffMediaType, MAX_IMAGE_PIXELS } from '@/lib/domain/product-master/media/derivatives'
-import { PDF, PLACE, SVG, ZIP, animatedGif, giantPng, located, noise, plain } from '@/tests/support/product-media-fixtures'
+import { PDF, PLACE, SVG, ZIP, animatedGif, assertSameBytes, giantPng, located, noise, plain } from '@/tests/support/product-media-fixtures'
 
 const pixels = (bytes: Buffer) => sharp(bytes).raw().toBuffer()
 
@@ -13,7 +13,7 @@ async function prepared(bytes: Buffer) {
   const inspected = await inspectImage(bytes, type!)
   assert.equal(inspected.ok, true, JSON.stringify(inspected))
   const result = await prepareImage(bytes, type!)
-  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.ok, true, result.ok ? '' : result.code)
   return (result as Extract<typeof result, { ok: true }>).image
 }
 
@@ -49,7 +49,7 @@ test('a JPEG, PNG, WebP or GIF loses its location and other metadata and keeps i
     assert.equal(source.includes(PLACE), true, `PRECONDITION ${format}`)
     const image = await prepared(source)
     await assertClean(image.bytes)
-    assert.deepEqual(await pixels(image.bytes), await pixels(source), `${format} pixels changed`)
+    assertSameBytes(await pixels(image.bytes), await pixels(source), `${format} pixels changed`)
     assert.deepEqual([image.width, image.height], [64, 48])
   }
 })

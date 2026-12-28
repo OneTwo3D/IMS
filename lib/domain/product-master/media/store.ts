@@ -41,7 +41,7 @@ const TRANSACTION = { maxWait: 10_000, timeout: 30_000 } as const
 export type MediaKind = 'image' | 'download'
 export type StoreMediaResult =
   | { ok: true; mediaId: string; deduplicated: boolean; restored?: boolean }
-  | { ok: false; code: 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed' }
+  | { ok: false; code: 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'too_slow' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed' }
 type Refusal = Extract<StoreMediaResult, { ok: false }>
 
 export type StoreMediaArgs = { productId: string; kind: MediaKind; bytes: Buffer; userId: string | null }
@@ -239,8 +239,14 @@ async function store(args: StoreMediaArgs, source: MediaSource | undefined, opti
               for (const file of lost) await rename(path.join(from, file.staged), path.join(folder, file.name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
               await flushFolders(folder, ...parents.reverse(), root)
             })
+            let row = existing
             if (lost.some((file) => file.staged === 'original')) {
-              await tx.productMedia.update({ where: { id: existing.id }, data: { bytes: original.length, width: image?.width ?? null, height: image?.height ?? null } })
+              row = await tx.productMedia.update({ where: { id: existing.id }, data: { bytes: original.length, width: image?.width ?? null, height: image?.height ?? null } })
+            }
+            const still = await lostFiles(root, row)
+            if (still.length > 0) {
+              console.error(`[product-media] not every file of ${existing.id} could be put back: ${still.map((file) => file.name).join(', ')}`)
+              return { refused: 'storage_failed' as const }
             }
           }
           await fill(tx, existing, source)
@@ -304,7 +310,11 @@ async function store(args: StoreMediaArgs, source: MediaSource | undefined, opti
       const left = placed as { folder: string; storageKey: string } | null
       if (left && !committed) {
         // The commit may have happened although its answer was lost: the folder goes only where the row is certainly not there.
-        const absent = await db.productMedia.findUnique({ where: { storageKey: left.storageKey }, select: { id: true } }).then((found) => found === null, () => false)
+        // Read behind the product's lock: a commit that is still under way holds it, and is waited for.
+        const absent = await db.$transaction(async (tx) => {
+          await lockProductRow(tx, productId)
+          return (await tx.productMedia.findUnique({ where: { storageKey: left.storageKey }, select: { id: true } })) === null
+        }, TRANSACTION).catch(() => false)
         if (absent) await remove(left.folder)
       }
     }

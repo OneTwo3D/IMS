@@ -5,12 +5,14 @@ import { PRODUCT_MASTER_GROUPS } from '../groups'
 import { getProductMasterMap } from '../settings'
 import { sanitiseDescriptionHtml } from './sanitise'
 import { fieldsOf, lockProductRow, shareImageRefusal } from './service'
-import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct } from './types'
+import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct, type ShopLocale } from './types'
 
 /**
  * PUBLISHING: the approved copies and the product's webshop facts, frozen as the next `product_publications` row. A row is never changed afterwards; the webshop shows the newest one. A
  * language whose copy is not APPROVED keeps what the previous publication held for it. A publish that would hold what the newest one already holds writes nothing.
  */
+
+const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
 
 /** The product's pictures and then its downloads, each in its order (the media store). */
 async function mediaPart(tx: Prisma.TransactionClient, productId: string): Promise<Pick<PublishedProduct, 'mediaIds'>> {
@@ -48,14 +50,17 @@ export async function publishProduct(args: { productId: string; userId: string; 
     const previous = latest ? (latest.snapshot as PublishedProduct) : null
 
     const locales: PublishedProduct['locales'] = {}
+    const withoutPicture: string[] = []
     for (const locale of SHOP_LOCALES) {
       const copy = copies.find((row) => row.locale === locale)
       const fields = copy?.state === 'APPROVED' ? fieldsOf(copy) : previous?.locales[locale]
       if (!fields) continue
       // Also for a language carried over from the previous publication: its picture may have gone since.
-      const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
-      if (noPicture) return noPicture
+      if (await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)) withoutPicture.push(LOCALE_NAMES[locale])
       locales[locale] = published(fields)
+    }
+    if (withoutPicture.length > 0) {
+      return { ok: false, code: 'invalid', message: `Not published. seo.shareImageMediaId: the share picture is not a picture of this product (any more) in the copy in ${withoutPicture.join(', ')}.` }
     }
     const content: Omit<PublishedProduct, 'version'> = {
       productId,

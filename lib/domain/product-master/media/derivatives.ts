@@ -1,6 +1,6 @@
 import sharp, { type Sharp } from 'sharp'
 
-import { stripGif, stripJpegScans, stripPng, stripWebp } from './metadata'
+import { stripGif, stripJpeg, stripPng, stripWebp } from './metadata'
 import { IMAGE_WIDTHS, type ImageWidth } from './naming'
 
 /**
@@ -14,10 +14,16 @@ import { IMAGE_WIDTHS, type ImageWidth } from './naming'
 export const MAX_IMAGE_PIXELS = 50_000_000
 /** Longest side, the limit of WebP. */
 export const MAX_IMAGE_SIDE = 16_383
+/**
+ * The longest one step of decoding or encoding may run. The library ends a step that takes longer, at its next report of progress, so a runaway picture does not hold the turn for ever
+ * (turn.ts). Four times the slowest picture within the limits as measured (a 49 megapixel AVIF, encoded anew: under 5 minutes on a loaded server). Reading a header has no such limit, and
+ * the encoding of an AVIF reports no progress, so it runs to its end. The turn is held until the step has ended.
+ */
+export const PICTURE_STEP_SECONDS = 1200
 
 export type MediaType = { mime: string; ext: 'jpg' | 'png' | 'webp' | 'avif' | 'gif' | 'pdf' | 'zip' }
 export type PreparedImage = { bytes: Buffer; width: number; height: number; derivatives: { width: ImageWidth; format: 'webp' | 'jpeg'; bytes: Buffer }[] }
-export type ImageRefusal = { ok: false; code: 'too_large' | 'unreadable' }
+export type ImageRefusal = { ok: false; code: 'too_large' | 'unreadable' | 'too_slow' }
 
 const at = (bytes: Buffer, offset: number, text: string) => bytes.subarray(offset, offset + text.length).toString('latin1') === text
 
@@ -47,7 +53,7 @@ function isStillAvif(bytes: Buffer): boolean {
 }
 
 const animatable = (type: MediaType) => type.ext === 'gif' || type.ext === 'webp'
-const open = (bytes: Buffer, animated: boolean): Sharp => sharp(bytes, { animated, failOn: 'error', limitInputPixels: MAX_IMAGE_PIXELS })
+const open = (bytes: Buffer, animated: boolean, seconds: number): Sharp => sharp(bytes, { animated, failOn: 'error', limitInputPixels: MAX_IMAGE_PIXELS }).timeout({ seconds })
 
 /** Reads the header only: nothing is decoded before the size is known to be within the limits. */
 type Inspected = { ok: true; frames: number; orientation: number; space: string | undefined; depth: string | undefined; bits: number | undefined }
@@ -64,41 +70,11 @@ export async function inspectImage(bytes: Buffer, type: MediaType): Promise<Insp
   }
 }
 
-const pixelsOf = (bytes: Buffer) => open(bytes, false).raw().toBuffer()
-
-/**
- * A JPEG without the bytes that follow what its last scan needs. A decoder passes over them, so they can hold anything; they look like compressed data, and only decoding tells them apart. The
- * longest tail without which every pixel is the same is cut off: one decode more for a file that has none.
- */
-async function stripJpegFully(bytes: Buffer): Promise<Buffer | null> {
-  const stripped = stripJpegScans(bytes)
-  if (!stripped || stripped.lastScanData === null) return stripped?.bytes ?? null
-  const { bytes: whole, lastScanData } = stripped
-  const end = whole.length - 2
-  const without = (count: number) => Buffer.concat([whole.subarray(0, end - count), whole.subarray(end)])
-  const pixels = await pixelsOf(whole)
-  const same = async (count: number) => pixelsOf(without(count)).then((other) => other.equals(pixels), () => false)
-  const most = end - lastScanData - 1
-  let spare = 0
-  let needed = most + 1
-  for (let count = 1; count <= most; count *= 2) {
-    if (!(await same(count))) { needed = count; break }
-    spare = count
-  }
-  while (needed - spare > 1) {
-    const middle = Math.floor((spare + needed) / 2)
-    if (await same(middle)) spare = middle
-    else needed = middle
-  }
-  return spare === 0 ? whole : without(spare)
-}
-
-type Stripper = (bytes: Buffer) => Buffer | null | Promise<Buffer | null>
-const STRIPPERS: Partial<Record<MediaType['ext'], Stripper>> = { jpg: stripJpegFully, png: stripPng, webp: stripWebp, gif: stripGif }
+const STRIPPERS: Partial<Record<MediaType['ext'], (bytes: Buffer) => Buffer | null>> = { jpg: stripJpeg, png: stripPng, webp: stripWebp, gif: stripGif }
 
 /** Encodes anew, the rotation applied and nothing carried over but the colour profile. */
-async function encodeUpright(bytes: Buffer, type: MediaType, { space, depth, bits }: Inspected): Promise<Buffer> {
-  let image = open(bytes, false).autoOrient().keepIccProfile()
+async function encodeUpright(bytes: Buffer, type: MediaType, { space, depth, bits }: Inspected, seconds: number): Promise<Buffer> {
+  let image = open(bytes, false, seconds).autoOrient().keepIccProfile()
   const avifDepth = bits === 10 || bits === 12 ? bits : undefined
   if (space === 'cmyk') image = image.toColourspace('cmyk')
   else if (depth === 'ushort') image = image.toColourspace(space === 'grey16' || space === 'b-w' ? 'grey16' : 'rgb16')
@@ -109,7 +85,7 @@ async function encodeUpright(bytes: Buffer, type: MediaType, { space, depth, bit
 }
 
 /** The picture as it is stored and its smaller copies. The caller has run inspectImage. */
-export async function prepareImage(bytes: Buffer, type: MediaType): Promise<{ ok: true; image: PreparedImage } | ImageRefusal> {
+export async function prepareImage(bytes: Buffer, type: MediaType, seconds: number = PICTURE_STEP_SECONDS): Promise<{ ok: true; image: PreparedImage } | ImageRefusal> {
   const inspected = await inspectImage(bytes, type)
   if (!inspected.ok) return inspected
   const { frames, orientation } = inspected
@@ -117,23 +93,25 @@ export async function prepareImage(bytes: Buffer, type: MediaType): Promise<{ ok
   if (frames > 1 && orientation !== 1) return { ok: false, code: 'unreadable' }
   try {
     const strip = orientation === 1 ? STRIPPERS[type.ext] : undefined
-    const stored = strip ? await strip(bytes) : await encodeUpright(bytes, type, inspected)
+    const stored = strip ? strip(bytes) : await encodeUpright(bytes, type, inspected, seconds)
     if (!stored) return { ok: false, code: 'unreadable' }
 
-    const meta = await open(stored, animatable(type)).metadata()
+    const meta = await open(stored, animatable(type), seconds).metadata()
     if (meta.exif || meta.xmp || meta.iptc) return { ok: false, code: 'unreadable' }
     const width = meta.width!
     const height = meta.pageHeight ?? meta.height!
     // Decodes every frame once, so that a cut-off or damaged file is found here also where no smaller copy is made.
-    await open(stored, animatable(type)).stats()
+    // (In one channel, to keep the memory small; the library's statistics could not be given a time limit.)
+    await open(stored, animatable(type), seconds).removeAlpha().toColourspace('b-w').raw().toBuffer()
 
     const derivatives: PreparedImage['derivatives'] = []
     for (const target of IMAGE_WIDTHS.filter((entry) => entry <= width)) {
-      derivatives.push({ width: target, format: 'webp', bytes: await open(stored, frames > 1).resize({ width: target }).webp({ quality: 82 }).toBuffer() })
-      derivatives.push({ width: target, format: 'jpeg', bytes: await open(stored, false).resize({ width: target }).flatten({ background: '#ffffff' }).jpeg({ quality: 82, mozjpeg: true }).toBuffer() })
+      derivatives.push({ width: target, format: 'webp', bytes: await open(stored, frames > 1, seconds).resize({ width: target }).webp({ quality: 82 }).toBuffer() })
+      derivatives.push({ width: target, format: 'jpeg', bytes: await open(stored, false, seconds).resize({ width: target }).flatten({ background: '#ffffff' }).jpeg({ quality: 82, mozjpeg: true }).toBuffer() })
     }
     return { ok: true, image: { bytes: stored, width, height, derivatives } }
-  } catch {
-    return { ok: false, code: 'unreadable' }
+  } catch (error) {
+    // The library says `timeout: NN% complete`.
+    return { ok: false, code: error instanceof Error && /\btimeout\b/.test(error.message) ? 'too_slow' : 'unreadable' }
   }
 }

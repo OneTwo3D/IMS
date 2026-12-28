@@ -14,7 +14,7 @@ export const runtime = 'nodejs'
  */
 const MAX_UPLOAD_BODY_BYTES = 10 * 1024 * 1024
 
-const STATUS = { too_large: 413, bad_type: 415, scan_failed: 422, unreadable: 422, not_found: 404, not_configured: 503, not_master: 409, busy: 503, storage_failed: 500 } as const
+const STATUS = { too_large: 413, bad_type: 415, scan_failed: 422, unreadable: 422, too_slow: 422, not_found: 404, not_configured: 503, not_master: 409, busy: 503, storage_failed: 500 } as const
 /** Next keeps whole chunks up to its limit, so a body it cut ends at the limit or somewhat below it. */
 const CUT_MARGIN_BYTES = 1024 * 1024
 const refuse = (status: number, code: string, message: string) => NextResponse.json({ code, error: message }, { status })
@@ -43,6 +43,9 @@ export async function POST(req: Request) {
   if (file.size > (kind === 'image' ? MAX_IMAGE_BYTES : MAX_DOWNLOAD_BYTES)) return refuse(413, 'too_large', tooLarge)
 
   const result = await storeMedia({ productId, kind, bytes: Buffer.from(await file.arrayBuffer()), userId: session.user.id }, undefined, { expectMaster: 'ims' })
-  if (!result.ok) return refuse(STATUS[result.code], result.code, `The file was not stored (${result.code}).`)
+  if (!result.ok) {
+    const message = result.code === 'too_slow' ? 'The picture took too long to process and was not stored. Make it smaller and try again.' : `The file was not stored (${result.code}).`
+    return refuse(STATUS[result.code], result.code, message)
+  }
   return NextResponse.json({ mediaId: result.mediaId, deduplicated: result.deduplicated, ...(result.restored ? { restored: true } : {}) })
 }

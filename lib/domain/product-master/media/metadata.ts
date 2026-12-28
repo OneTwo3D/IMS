@@ -4,7 +4,7 @@ import { crc32, deflateSync, inflateSync } from 'node:zlib'
  * TAKING THE METADATA OUT OF A PICTURE WITHOUT TOUCHING ITS PIXELS: the file is rewritten from its own parts, and only the parts that are needed to show the picture are kept. Location, camera,
  * author and comments go, with anything after the end of the picture. What stays is the colour profile (where it is a well formed ICC profile), the animation of a GIF or WebP and its loop, and
  * what a decoder needs; small fields are written from their known values or kept only at their proper length. An animated PNG loses its frames and stays as its still picture. The compressed
- * picture data itself, and the inside of a colour profile or of a decoding table, are not examined.
+ * picture data itself (in a JPEG with whatever stands directly after it), and the inside of a colour profile or of a decoding table, are not examined.
  * Each function answers null for a file it cannot read through; such a file is refused.
  */
 
@@ -17,24 +17,27 @@ const isIccProfile = (profile: Buffer) => profile.length >= 132 && profile.readU
 const isDecodingMarker = (marker: number) => (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc8) || marker === 0xda || marker === 0xdb || marker === 0xdd || marker === 0xde || marker === 0xdf
 
 /**
- * JPEG. Also answers where the data of the last scan begins (or null), for the caller that can decode: bytes between the data a scan needs and the next marker look like data and can only be
- * told apart by decoding (derivatives.ts). Written into one buffer: a file of millions of empty markers costs no more than any other.
+ * JPEG. The compressed data of a scan is copied whole, to the next marker: it is never cut, since only a decoder knows where the picture in it ends, and a wrong guess damages the picture.
+ * Bytes inside it, or directly after it and before the end marker, are therefore not examined. Written into one buffer: a file of millions of empty markers costs no more than any other.
  */
-export function stripJpegScans(bytes: Buffer): { bytes: Buffer; lastScanData: number | null } | null {
+export function stripJpeg(bytes: Buffer): Buffer | null {
   if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null
   // Never longer than the input: parts are copied, or written shorter.
   const out = Buffer.allocUnsafe(bytes.length)
   let length = bytes.copy(out, 0, 0, 2)
   const icc: { at: number; size: number; sequence: number; count: number }[] = []
-  let lastScan: { from: number; to: number } | null = null
+  let lastScanEnd: number | null = null
   let i = 2
   while (i + 1 < bytes.length) {
     if (bytes[i] !== 0xff) return null
     const marker = bytes[i + 1]!
     if (marker === 0xff) { i += 1; continue }
     if (marker === 0xd9) {
-      // Nothing is needed between the last scan and the end.
-      if (lastScan) length = lastScan.to
+      // Nothing is needed between the last scan and the end. A profile segment noted there goes with it.
+      if (lastScanEnd !== null) {
+        length = lastScanEnd
+        while (icc.length > 0 && icc[icc.length - 1]!.at >= length) icc.pop()
+      }
       out[length] = 0xff
       out[length + 1] = 0xd9
       length += 2
@@ -80,8 +83,8 @@ export function stripJpegScans(bytes: Buffer): { bytes: Buffer; lastScanData: nu
         next += 1
       }
       if (next + 1 >= bytes.length) return null
-      lastScan = { from: length, to: length + next - i }
       length += bytes.copy(out, length, i, next)
+      lastScanEnd = length
       i = next
     }
   }
@@ -90,7 +93,6 @@ export function stripJpegScans(bytes: Buffer): { bytes: Buffer; lastScanData: nu
   // The colour profile may be split over segments: they are kept together or not at all.
   const ordered = [...icc].sort((a, b) => a.sequence - b.sequence)
   const whole = ordered.length <= 255 && ordered.every((part, n) => part.sequence === n + 1 && part.count === ordered.length)
-  let dropped = 0
   if (icc.length > 0 && !(whole && isIccProfile(Buffer.concat(ordered.map((part) => out.subarray(part.at + 18, part.at + part.size)))))) {
     let write = icc[0]!.at
     for (let n = 0; n < icc.length; n += 1) {
@@ -98,15 +100,10 @@ export function stripJpegScans(bytes: Buffer): { bytes: Buffer; lastScanData: nu
       const to = icc[n + 1]?.at ?? length
       out.copy(out, write, from, to)
       write += to - from
-      dropped += icc[n]!.size
     }
     length = write
   }
-  return { bytes: out.subarray(0, length), lastScanData: lastScan ? lastScan.from - dropped : null }
-}
-
-export function stripJpeg(bytes: Buffer): Buffer | null {
-  return stripJpegScans(bytes)?.bytes ?? null
+  return out.subarray(0, length)
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -274,11 +271,24 @@ export function stripGif(bytes: Buffer): Buffer | null {
     }
     return -1
   }
-  /** The content of such a run, which afterBlocks has passed. */
-  const blocks = (from: number): Buffer[] => {
-    const found: Buffer[] = []
-    for (let at = from; bytes[at] !== 0; at += 1 + bytes[at]!) found.push(bytes.subarray(at + 1, at + 1 + bytes[at]!))
-    return found
+  // Both walk a run that afterBlocks has passed, without a buffer for each block: a file can hold millions of them.
+  /** Where the content of the loop block begins, or -1. */
+  const loopBlock = (from: number): number => {
+    for (let at = from; bytes[at] !== 0; at += 1 + bytes[at]!) {
+      if (bytes[at]! >= 3 && bytes[at + 1] === 1) return at + 1
+    }
+    return -1
+  }
+  /** The content of all the blocks in one buffer. */
+  const joined = (from: number): Buffer => {
+    let size = 0
+    for (let at = from; bytes[at] !== 0; at += 1 + bytes[at]!) size += bytes[at]!
+    const content = Buffer.allocUnsafe(size)
+    let written = 0
+    for (let at = from; bytes[at] !== 0; at += 1 + bytes[at]!) {
+      for (let byte = at + 1; byte <= at + bytes[at]!; byte += 1) content[written++] = bytes[byte]!
+    }
+    return content
   }
   while (i < bytes.length) {
     const start = i
@@ -302,13 +312,13 @@ export function stripGif(bytes: Buffer): Buffer | null {
       } else if (label === 0xff && bytes[start + 2] === 11) {
         const name = bytes.toString('latin1', start + 3, start + 14)
         if (GIF_LOOPS.has(name)) {
-          const loop = blocks(start + 14).find((block) => block.length >= 3 && block[0] === 1)
-          if (loop) {
+          const loop = loopBlock(start + 14)
+          if (loop >= 0) {
             length += bytes.copy(out, length, start, start + 14)
-            out.set([3, 1, loop[1]!, loop[2]!, 0], length)
+            out.set([3, 1, bytes[loop + 1]!, bytes[loop + 2]!, 0], length)
             length += 5
           }
-        } else if (name === 'ICCRGBG1012' && isIccProfile(Buffer.concat(blocks(start + 14)))) {
+        } else if (name === 'ICCRGBG1012' && isIccProfile(joined(start + 14))) {
           length += bytes.copy(out, length, start, i)
         }
       }

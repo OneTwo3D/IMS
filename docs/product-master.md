@@ -82,12 +82,14 @@ Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per fi
 - The same bytes for the same product are stored once; a repeat answers with the same id. A caller knows a picture by that `mediaId`: two pictures of the shop with the same bytes are one row here, which keeps the first shop id.
 - A repeat looks at the row's files: the original at its recorded size, every smaller copy there and not empty. What is gone or short is made again from the uploaded bytes and put back under the same key, and the answer says `restored: true`. A sound file is never written again.
 - One picture is prepared at a time in each process. An upload that waits more than 60 seconds is refused (`busy`).
+- Each step of decoding or encoding a picture may run 20 minutes; a picture that takes longer is refused (`too_slow`). The limit is noticed only while the library reports progress: reading a header and encoding an AVIF are not ended by it. The slowest picture within the limits that was tried, a 49 million pixel AVIF, took under 5 minutes.
+- A repeat that cannot put every file back is refused (`storage_failed`) and the reason logged.
 - A folder or disk that cannot be written is refused with `storage_failed`, and the reason is logged.
 
 **What is stored.** A picture loses its location, camera data, comments and other metadata, and anything after the end of the picture.
 
 - JPEG, PNG, WebP and GIF keep their compressed pixels unchanged. Of the rest of the file only the parts needed to show the picture are kept, small fields at their proper length or written from their known values.
-- In a JPEG, bytes behind what the last scan needs are cut off (found by decoding). What is inside the compressed picture data and inside decoding tables is not examined.
+- The compressed picture data is never cut or changed. Bytes inside it, or in a JPEG directly after it and before the end marker, are not examined, and neither is the inside of a decoding table.
 - The colour profile stays where it is a well formed ICC profile, and its own content is kept as it is. A PNG's profile name is replaced.
 - The animation of a GIF or WebP stays. An animated PNG is stored as its still picture.
 - A picture with a rotation note is turned and encoded anew, and an AVIF is always encoded anew. A 16-bit PNG and a 10 or 12-bit AVIF keep their depth. The smaller copies are always 8-bit.
@@ -102,7 +104,7 @@ A download is stored as it was uploaded, with whatever its own format says about
 
 - `POST /api/product-media` (multipart: `productId`, `kind` = `image` or `download`, one `file`): needs `inventory.edit`, and `media` mastered by the IMS. The body is limited to 10 MB, the most the web layer passes on to a route; a larger body is refused with `too_large`.
 - `GET /api/product-media/[id]` (`?width=640&format=jpeg`): the staff preview, for a signed-in user with `inventory`.
-- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `not_found`, `not_configured`, `not_master`, `busy`, `storage_failed`.
+- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `too_slow`, `not_found`, `not_configured`, `not_master`, `busy`, `storage_failed`.
 
 Both routes answer 404 while `product_editor_enabled` is off.
 

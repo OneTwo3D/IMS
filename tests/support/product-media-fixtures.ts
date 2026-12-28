@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import sharp from 'sharp'
 
 /** Pictures made for the media store tests. PLACE stands for where a photograph was taken: it must not survive storing. */
@@ -58,3 +59,8 @@ export async function giantPng(width: number, height: number): Promise<Buffer> {
 export const PDF = Buffer.from('%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n')
 export const ZIP = Buffer.concat([Buffer.from('PK\x05\x06', 'latin1'), Buffer.alloc(18)])
 export const SVG = Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>')
+
+/** Never deepEqual on pictures: a failing one prints a difference that takes gigabytes. */
+export function assertSameBytes(actual: Buffer | undefined, expected: Buffer | undefined, label = 'bytes'): void {
+  assert.ok(actual === expected || (actual !== undefined && expected !== undefined && actual.equals(expected)), `${label}: the bytes differ (${actual?.length} and ${expected?.length})`)
+}

@@ -91,7 +91,7 @@ test('upload: one file for one product, a body within what the web layer passes 
   assert.equal((await upload(1, undefined, 11 * 1024 * 1024)).status, 413)
   assert.equal((await upload(1, undefined, 10, { 'content-length': String(20 * 1024 * 1024) })).status, 413)
   assert.equal(state.stored.length, 0)
-  for (const [code, status] of [['too_large', 413], ['bad_type', 415], ['scan_failed', 422], ['unreadable', 422], ['not_found', 404], ['not_configured', 503], ['not_master', 409], ['busy', 503], ['storage_failed', 500]] as const) {
+  for (const [code, status] of [['too_large', 413], ['bad_type', 415], ['scan_failed', 422], ['unreadable', 422], ['not_found', 404], ['not_configured', 503], ['not_master', 409], ['busy', 503], ['storage_failed', 500], ['too_slow', 422]] as const) {
     state.answer = { ok: false, code }
     const response = await upload(1)
     assert.equal(response.status, status, code)
