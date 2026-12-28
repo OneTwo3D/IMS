@@ -118,6 +118,7 @@ export async function computeDailyBatchA1A2Preview(): Promise<DailyBatchA1A2Prev
     where: {
       paidAt: { not: null },
       revenueDeferredDate: null,
+      unearnedRevenueAmount: null,
       accountingInvoiceId: { not: null },
       status: { notIn: ['CANCELLED', 'DRAFT'] },
       refundStatus: { not: 'FULL' },

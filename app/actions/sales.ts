@@ -6,6 +6,8 @@ import { readOrderStoreCredit, readRefundMoneyPaidBack } from '@/lib/domain/sale
 import { CANCELLED_ORDER_CHARGEBACK_MESSAGE, findUnfinishedCancelledRefund } from '@/lib/domain/sales/cancelled-order-refund'
 import { awaitingShopPaymentRefusal, isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { wasRevenueDeferred } from '@/lib/domain/accounting/revenue-deferral-state'
+import { groupBWillCostDispatched } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
@@ -4182,10 +4184,10 @@ async function readReturnExchangeEnabled(): Promise<boolean> {
   return returnExchangeEnabledFromSetting(row?.value)
 }
 
-const EXCHANGE_BOOKED_AHEAD_SELECT = { revenueDeferredDate: true, inventoryAllocatedDate: true } as const
+const EXCHANGE_BOOKED_AHEAD_SELECT = { revenueDeferredDate: true, unearnedRevenueAmount: true, inventoryAllocatedDate: true } as const
 
-function exchangeBookedAhead(row: { revenueDeferredDate: Date | null; inventoryAllocatedDate: Date | null }): boolean {
-  return row.revenueDeferredDate !== null || row.inventoryAllocatedDate !== null
+function exchangeBookedAhead(row: { revenueDeferredDate: Date | null; unearnedRevenueAmount: unknown; inventoryAllocatedDate: Date | null }): boolean {
+  return wasRevenueDeferred(row) || row.inventoryAllocatedDate !== null
 }
 
 type PreparedWriteOk = Extract<Awaited<ReturnType<typeof prepareSalesOrderWrite>>, { ok: true }>
@@ -5036,6 +5038,8 @@ export async function raiseChargebackForReversedOrder(
       externalOrderNumber: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, totalBase: true } },
       shipments: { select: { status: true, shipmentJournalDate: true } },
+      revenueDeferredDate: true,
+      inventoryAllocatedDate: true,
       refunds: { where: { deletedAt: null }, select: { id: true } }, // a soft-deleted refund is not a prior refund
     },
   })
@@ -5049,6 +5053,10 @@ export async function raiseChargebackForReversedOrder(
   // Defer until every shipped shipment is journaled: surface an error so the poller
   // holds paidAt and re-attempts after the next Group B run posts the COGS.
   if (order.shipments.some((s) => s.status === 'SHIPPED' && s.shipmentJournalDate == null)) {
+    // No batch pass will ever journal it (`loadOrdersNeitherPassCosts`): waiting would hold paidAt and the poll cursor for good.
+    if (order.accountingInvoiceId !== null && !groupBWillCostDispatched(order)) {
+      return { raised: false, manualResolutionRequired: true, error: withLedgerCheck('shipped quantity is not costed by any daily batch pass (the order kept its inventory allocation stamp without its revenue deferral stamp), so no chargeback was raised: book its cost of goods sold by journal and raise the credit note by hand') }
+    }
     return { raised: false, error: 'shipped quantity not yet journaled by the daily batch — deferring chargeback until COGS is posted' }
   }
 

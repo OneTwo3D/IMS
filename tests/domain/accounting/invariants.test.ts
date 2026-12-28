@@ -507,6 +507,28 @@ test('posted shipment amount checks report revenue and COGS gaps independently',
   assert.equal(cogsOnlyCodes.includes('shipment_posted_missing_cogs_amount'), false)
 })
 
+test('a shipment costed straight from Inventory with no revenue is excused only when the deferral mark was already cleared', () => {
+  const reported = (refunds: Array<{ createdAt: string; unearnedReversedAmount: number | null; unearnedReversalParkedAmount: number | null }>, order: Record<string, unknown> = {}) => {
+    const rows = cleanRows()
+    const shipment = rows.postedShipments[0]
+    rows.postedShipments[0] = {
+      ...shipment,
+      revenueRecognizedAmount: 0,
+      cogsRelievedFromInventoryAt: '2026-05-08T12:00:00Z',
+      order: { ...shipment.order, revenueDeferredDate: null, unearnedRevenueAmount: 100, refunds, ...order },
+    }
+    return evaluateAccountingInvariantRows(rows).some((finding) => finding.code === 'shipment_posted_missing_revenue_amount')
+  }
+  const before = '2026-05-07T12:00:00Z'
+  const after = '2026-05-09T12:00:00Z'
+  assert.equal(reported([{ createdAt: before, unearnedReversedAmount: 100, unearnedReversalParkedAmount: null }]), false, 'costed after the full refund')
+  assert.equal(reported([{ createdAt: before, unearnedReversedAmount: 0, unearnedReversalParkedAmount: 100 }]), false, 'costed after a full refund whose reversal is parked')
+  assert.equal(reported([{ createdAt: after, unearnedReversedAmount: 100, unearnedReversalParkedAmount: null }]), true, 'costed before payment, refunded in full later')
+  assert.equal(reported([{ createdAt: before, unearnedReversedAmount: 0, unearnedReversalParkedAmount: null }, { createdAt: after, unearnedReversedAmount: 100, unearnedReversalParkedAmount: null }]), true, 'an early partial refund took nothing back: the order was not deferred yet')
+  assert.equal(reported([]), true, 'no refund on record')
+  assert.equal(reported([{ createdAt: before, unearnedReversedAmount: 40, unearnedReversalParkedAmount: null }], { revenueDeferredDate: A1_DATE }), true, 'the mark still stands')
+})
+
 test('A1 and A2 stages require live daily batch sync evidence', () => {
   const rows = cleanRows()
   rows.syncLogs = rows.syncLogs.filter((log) => (
