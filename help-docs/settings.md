@@ -539,6 +539,12 @@ The cart engine also reads `cart_free_shipping_methods` (default `[]`): a JSON a
 
 Both values are set with `npm run settings:set -- --key <key> --value '<JSON>' --by <name> --reason "<text>" --yes --confirm-admin`; without `--yes` it is a dry run. The value is checked by the same rules that read it, an invalid one is refused and nothing is written, and it is stored written out again from what was read (so a key given twice keeps the last value). `npm run settings:get -- --key <key>` shows it and says when the stored value cannot be read.
 
+### Product editor (built, switched off)
+
+The switch `product_editor_enabled` (off by default) is for the product editor inside IMS, which is being built. It is an administrator switch with no settings screen: it is set on the server with `npm run settings:set ... --yes --confirm-admin`. No screen or job uses it yet, so turning it on changes nothing.
+
+Which system is the master of each group of product fields is kept in `product_master_groups`. Every group is mastered by WooCommerce, and neither a settings screen nor `settings:set` can change that.
+
 ### Cron jobs
 
 The system relies on scheduled jobs to keep external systems in sync and to maintain data hygiene. They are managed on **Settings > System > Scheduler**: each job has an on/off switch and a frequency, grouped by area (System, WooCommerce, Xero, Mintsoft and WMS groups only appear when that plugin is on). Change what you need and press **Save & Apply**; the system writes the schedule into the server's crontab. Each cron endpoint requires the `CRON_SECRET` bearer header in the request.

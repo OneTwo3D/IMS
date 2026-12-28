@@ -59,6 +59,9 @@ const LEASE_SETTING_KEYS = ['mintsoft_auth_lock'] as const
  */
 const CART_ENGINE_SETTING_KEYS = [['cart_currency_surcharges', 'currency surcharges'], ['cart_free_shipping_methods', 'free shipping methods'], ['cart_eu_fee_settings', 'EU customs fee settings']] as const
 
+/** Which system masters each group of product fields. A literal: the owning module (lib/domain/product-master/settings.ts) loads the settings store. */
+const PRODUCT_MASTER_SETTING_KEY = 'product_master_groups'
+
 /**
  * Families whose keys are BUILT at run time and so can never appear in any exact list.
  *
@@ -111,6 +114,10 @@ const RESERVED_SETTING_KEY_REASONS: ReadonlyMap<string, string> = new Map([
     key,
     `${key} is a lease, not a setting. Its value is a claim one process holds; writing it by hand hands the same claim to two.`,
   ] as [string, string]),
+  [
+    PRODUCT_MASTER_SETTING_KEY,
+    `${PRODUCT_MASTER_SETTING_KEY} records which system is the master of each group of product fields. Only the product master cut-over writes it, and that is not built yet; no settings screen or command writes it.`,
+  ],
   ...CART_ENGINE_SETTING_KEYS.map(([key, holds]) => [
     key,
     `${key} holds the cart engine's ${holds}. Set it with npm run settings:set, which checks the value; no settings screen writes it yet.`,

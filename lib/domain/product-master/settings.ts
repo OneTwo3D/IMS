@@ -1,0 +1,16 @@
+import { getSettingValue } from '@/lib/settings-store'
+import { parseProductMasterMap, type ProductMasterMap } from './groups'
+
+/** The switch of the product editor. Off by default, on only for the exact string `true`; registered in lib/domain/settings/system-switches.ts. */
+export const PRODUCT_EDITOR_SWITCH_KEY = 'product_editor_enabled'
+
+/** Which system masters each group, as a JSON object. Not a switch and not a preference: no generic settings writer may write it. */
+export const PRODUCT_MASTER_SETTING = 'product_master_groups'
+
+export async function isProductEditorEnabled(): Promise<boolean> {
+  return (await getSettingValue(PRODUCT_EDITOR_SWITCH_KEY)) === 'true'
+}
+
+export async function getProductMasterMap(): Promise<ProductMasterMap> {
+  return parseProductMasterMap(await getSettingValue(PRODUCT_MASTER_SETTING))
+}

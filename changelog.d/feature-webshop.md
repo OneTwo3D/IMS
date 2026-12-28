@@ -140,3 +140,7 @@
 - A refusal for a wrong scheme posting type now says that the queued posting keeps the type it was built with, and what to do instead of retrying it.
 - A paid webshop order that has not been shipped can be refunded and then cancelled, and a single refund of the whole order queues a credit note that totals what the invoice totals. The refusal of a refund on a cancelled order now says to credit only what is not credited yet, to return the rest of the money the way it was paid (in the shop, for an order from a shop), and no longer assumes the order has a task. The refusal of a credit note after a change of EU VAT settings now says which accounts and tax types a hand posting uses.
 - The webshop checkout runbook and the Sales help now say that a failed invoice is not posted by waiting, and what to do if it turns out to be in the accounting system.
+
+### Product editor (built, switched off)
+
+- A switch for the product editor inside IMS, `product_editor_enabled` (off), and the map that says which system is the master of each group of product fields. Every group is mastered by WooCommerce and nothing uses the map yet.
