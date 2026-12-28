@@ -26,7 +26,7 @@ async function load() {
 }
 
 type LineSpec = { net: string; tax: string; rate: string; qty?: number }
-type OrderSpec = { lines: LineSpec[]; total: string; tax: string; currency?: string; fx?: number }
+type OrderSpec = { lines: LineSpec[]; total: string; tax: string; currency?: string; fx?: number; shipping?: string; discount?: string }
 
 async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
   const deps = await load()
@@ -72,6 +72,7 @@ async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
         orderNumber: `RA-${randomUUID().slice(0, 8)}`, status: 'SHIPPED', currency: spec.currency ?? 'GBP', fxRateToBase: D(fx), pricesIncludeVat: false,
         taxRateName: header.name, taxRatePercent: D(spec.lines[0]!.rate),
         subtotalForeign: D(net), subtotalBase: base(net), taxForeign: D(spec.tax), taxBase: base(spec.tax), totalForeign: D(spec.total), totalBase: base(spec.total),
+        shippingForeign: D(spec.shipping ?? 0), shippingBase: base(spec.shipping ?? '0'), discountAmount: D(spec.discount ?? 0),
         lines: { create: lineData },
       },
       select: { id: true, lines: { select: { id: true, totalForeign: true }, orderBy: { id: 'asc' } } },
@@ -90,12 +91,17 @@ async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
     const result = await refund(orderId, picks)
     assert.equal(result.success, true, result.success ? '' : result.error)
   }
+  const refundShipping = (orderId: string, net: number) => createSalesOrderRefund(db, {
+    orderId,
+    lines: [{ lineId: null, productId: null, description: 'Shipping', qty: 0, totalForeign: net, totalBase: net, lineKind: 'shipping' as const }],
+    reason: 'rounding', creditNotePrefix: `CNRA${sfx}-`, ...refundSafeguards({ isInternal: false }),
+  })
   /** The stored net of the order's live refunds, in the order's currency. */
   const refundedNet = async (orderId: string) => {
     const rows = await db.salesOrderRefundLine.findMany({ where: { refund: { orderId, deletedAt: null } }, select: { totalForeign: true } })
     return rows.reduce((sum, r) => sum.add(r.totalForeign), D(0))
   }
-  return { ...deps, order, refund, accept, refundedNet }
+  return { ...deps, order, refund, refundShipping, accept, refundedNet }
 }
 
 const L2499: LineSpec = { net: '20.83', tax: '4.16', rate: '0.2' }
@@ -176,16 +182,52 @@ test('[db] an overpayment beyond rounding is still refused: over the order, when
   assert.match(result.success === false ? result.error : '', /including VAT, would exceed what the order was paid/)
 })
 
-test('[db] the allowance does not add up over many refunds: single units under a wrong tax code stop within a penny', { skip }, async (t) => {
+test('[db] BHD: a line of 10.02 + 2.00 (0.004 over) is refunded, as under the former half penny of 0.005', { skip }, async (t) => {
   const s = await scenario(t)
-  const o = await s.order({ lines: [{ net: '5.00', tax: '0', rate: '0.2', qty: 100 }], total: '5.00', tax: '0' })
+  const o = await s.order({ lines: [{ net: '10.02', tax: '2.00', rate: '0.2' }], total: '12.02', tax: '2.00', currency: 'BHD', fx: 2 })
+  await s.accept(o.id, all(o))
+})
+
+// The two bounds are held apart below, so that either one growing with the number of refunds fails on its own.
+test('[db] the line allowance does not add up over many refunds: single units under a wrong tax code stop within a penny', { skip }, async (t) => {
+  const s = await scenario(t)
+  // A second line that is never refunded: the order total stays far above the refunds, so only the line's own bound can refuse.
+  const o = await s.order({ lines: [{ net: '5.00', tax: '0', rate: '0.2', qty: 100 }, { net: '100.00', tax: '20.00', rate: '0.2' }], total: '125.00', tax: '20.00' })
+  const lineId = o.lines.find((l) => Number(l.totalForeign) === 5)!.id
   let accepted = 0
   let refusal = ''
   while (accepted < 100) {
-    const result = await s.refund(o.id, all(o))
+    const result = await s.refund(o.id, [{ lineId, qty: 1 }])
     if (!result.success) { refusal = result.error; break }
     accepted += 1
   }
-  assert.match(refusal, /more than the 5\.00 it was paid|would exceed what the order was paid/)
-  assert.ok((await s.refundedNet(o.id)).mul('1.2').lte('5.01'), `refunded ${accepted} units`)
+  assert.match(refusal, /more than the 5\.00 it was paid/)
+  // 83 units come to 4.98 with VAT; the 84th would make 5.04 on a line paid 5.00.
+  assert.equal(accepted, 83)
+})
+
+test('[db] the order allowance does not add up over many refunds, and counts shipping once however many refunds it takes', { skip }, async (t) => {
+  const s = await scenario(t)
+  // Shipping of 0.30 was charged no VAT and posts at 20 %. No line bound covers shipping: only the order's can refuse.
+  const o = await s.order({ lines: [{ net: '10.00', tax: '2.00', rate: '0.2' }], total: '12.30', tax: '2.00', shipping: '0.30' })
+  await s.accept(o.id, all(o))
+  let accepted = 0
+  let refusal = ''
+  while (accepted < 30) {
+    const result = await s.refundShipping(o.id, 0.01)
+    if (!result.success) { refusal = result.error; break }
+    accepted += 1
+  }
+  assert.match(refusal, /including VAT, would exceed what the order was paid/)
+  assert.equal(accepted, 26)
+})
+
+test('[db] the order allowance counts a discount rate once however many refunds reverse it', { skip }, async (t) => {
+  const s = await scenario(t)
+  // 20 units of 1.00 less a discount of 2.00 comes to 21.60 with VAT; the order was paid 3p less.
+  const o = await s.order({ lines: [{ net: '20.00', tax: '4.00', rate: '0.2', qty: 20 }], total: '21.57', tax: '3.57', discount: '2.00' })
+  for (let unit = 1; unit <= 19; unit += 1) await s.accept(o.id, all(o))
+  const last = await s.refund(o.id, all(o))
+  assert.equal(last.success, false)
+  assert.match(last.success === false ? last.error : '', /including VAT, would exceed what the order was paid/)
 })

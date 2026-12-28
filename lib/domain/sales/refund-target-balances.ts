@@ -228,25 +228,30 @@ export function publicRefundLineRefusal(lines: readonly { lineId?: string | null
   return null
 }
 
+/** One minor unit of the currency, and never less than the half penny (0.005) that both checks allow any currency: a unit of 0.001 is finer. */
+function leastRoundingAllowance(minorUnits: number): number {
+  return Math.max(10 ** -minorUnits, REFUND_TARGET_BALANCE_EPSILON)
+}
+
 /**
  * HOW FAR THE REFUNDS OF AN ORDER, VAT INCLUDED, MAY PASS WHAT IT WAS PAID AS ROUNDING. An order stores each part's net and VAT rounded on
  * their own, so a part's net grossed up again can come to half a minor unit, grossed up at its rate, more than was paid for it (20.83 at 20%
- * is 24.996 against 24.99). The allowance is that figure for each DISTINCT part refunded (order line, shipping, discount rate), and one minor
- * unit at least. Refunding a part in several steps adds nothing to it: the parts' nets are capped on their own.
+ * is 24.996 against 24.99). The allowance is that figure for each DISTINCT part refunded (order line, shipping, discount rate), and never less
+ * than `leastRoundingAllowance`. Refunding a part in several steps adds nothing to it: the parts' nets are capped on their own.
  */
 export function refundRoundingAllowance(partRates: Iterable<number>, minorUnits: number): number {
   const unit = 10 ** -minorUnits
   let total = 0
   for (const rate of partRates) total += (unit / 2) * (1 + Math.max(0, rate))
-  return Math.max(unit, total)
+  return Math.max(leastRoundingAllowance(minorUnits), total)
 }
 
 /**
  * The first order line whose refunds, once the credit note is GROSSED UP, would exceed what the customer paid for it (its stored net plus
  * its stored VAT). The grossing rate is the higher of the line's own charged rate and the rate of the tax code the credit note posts it
  * under (`postedRate`, null when that code cannot be priced), so a code worth more than the line was charged at cannot return more than
- * was paid. Net refunds are already capped per line; this closes the gap a differing posting rate would open. One minor unit of the order's
- * currency is allowed as rounding (see `refundRoundingAllowance`), however many refunds the line has had.
+ * was paid. Net refunds are already capped per line; this closes the gap a differing posting rate would open. `leastRoundingAllowance`
+ * is allowed as rounding, however many refunds the line has had.
  */
 export function findGrossOverPaidBalance(input: {
   orderLines: readonly { id: string; description?: string | null; totalForeign?: DecimalInput; taxForeign?: DecimalInput }[]
@@ -256,7 +261,7 @@ export function findGrossOverPaidBalance(input: {
   /** Decimal places of the order's currency. */
   minorUnits: number
 }): { label: string; refundedGross: Decimal; paidGross: Decimal } | null {
-  const allowance = toDecimal(1).div(toDecimal(10).pow(input.minorUnits))
+  const allowance = toDecimal(leastRoundingAllowance(input.minorUnits))
   const net = new Map<string, Decimal>()
   const add = (id: string, value: DecimalInput) => net.set(id, (net.get(id) ?? toDecimal(0)).add(toDecimal(value)))
   for (const prior of input.priorRefundLines) if (prior.salesOrderLineId && prior.lineKind !== 'discount') add(prior.salesOrderLineId, prior.totalForeign ?? 0)
