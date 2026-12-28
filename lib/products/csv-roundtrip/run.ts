@@ -124,14 +124,14 @@ export async function runProductCsvEdit(args: ProductCsvEditArgs): Promise<Produ
     const updates = pending
     pending = []
     try {
-      const { written, staleIds, barcodeConflicts = [] } = await store.writeBatch(updates, columns, { markWarehouse: args.markWarehouse })
+      const { written, staleIds, refusals = [] } = await store.writeBatch(updates, columns, { markWarehouse: args.markWarehouse })
       const stale = new Set(staleIds)
       result.written += written
       result.changedProducts += written
       for (const update of updates) {
         if (stale.has(update.id)) noteError(`Row (${update.sku}): this product was changed in IMS while the import was running, so nothing was changed for it. Download the file again and re-apply your edits`)
       }
-      const refused = new Map(barcodeConflicts.map((conflict) => [conflict.id, conflict.message]))
+      const refused = new Map(refusals.map((conflict) => [conflict.id, conflict.message]))
       for (const update of updates) {
         const message = refused.get(update.id)
         if (message) noteError(`Row (${update.sku}): ${message}. Nothing was changed for this product`)

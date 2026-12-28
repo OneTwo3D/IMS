@@ -145,3 +145,12 @@
 
 - A switch for the product editor inside IMS, `product_editor_enabled` (off), and the map that says which system is the master of each group of product fields. Every group is mastered by WooCommerce and nothing uses the map yet; until the push reads it, the WooCommerce product direction setting alone decides what is sent to WooCommerce. Weight, the dimensions and the US tariff code belong to the customs group.
 - The working copy of a product's text per language, with approval, and publication into unchangeable versions. Descriptions are sanitised on every save; square brackets that are not a known shortcode stay. A translation is marked stale when the English text it was made from has changed. Built and not reachable from any screen.
+- A store for product pictures and downloads: PNG, JPEG, WebP, AVIF and GIF pictures (location and other metadata removed, smaller copies made), PDF and ZIP downloads, an upload and a staff preview route that answer 404 while the switch is off, and a guarded fetch by address for the import. New environment settings `PRODUCT_MEDIA_STORAGE_DIR` and `PRODUCT_MEDIA_PUBLIC_BASE_URL`; publications now name a product's pictures and downloads. Uploading the same file again puts back files that were lost; approval and publication are refused while a copy names a share picture that is gone.
+
+### Brands, tags, category links and attributes (built, switched off)
+
+- Brands, product tags, the categories a product is shown in (the category of a product stays the reporting category and is the primary one), a webshop text for each category per language, and typed product attributes with values and colour swatches. A publication now names them.
+- While `product_editor_enabled` is off, the new screens under Inventory and the category's webshop text are not shown, and every action answers not found. While WooCommerce masters this data, saves are refused.
+- The product form, the CSV imports, the WooCommerce import and the deletion of a category keep the primary category among a product's category links once it has any: the old primary's link is replaced, and clearing the category is refused on the product form and in Edit by CSV while the product is in other categories. The WooCommerce import never clears the category of a product that has category links.
+- Two database migrations: the new tables with `products.brandId`, and an index on it built without blocking writes.
+

@@ -529,6 +529,14 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated user with inventory.edit permission (price columns also need inventory.prices).',
   },
+  '/api/product-media': {
+    access: 'authenticated',
+    reason: 'Requires an authenticated user with inventory.edit permission; 404 while product_editor_enabled is off; the file type is decided from the bytes and the storage name is chosen by the server.',
+  },
+  '/api/product-media/[id]': {
+    access: 'authenticated',
+    reason: 'Staff preview of a stored product picture or download: requires an authenticated user with inventory permission; 404 while product_editor_enabled is off; the file is found by row id, never by name.',
+  },
   '/api/credit-note/[id]': {
     access: 'authenticated',
     reason: 'Requires an authenticated user with sales permission.',

@@ -1,10 +1,10 @@
 # Product master (built, switched off)
 
-The IMS is being made the place where product data is edited. It takes over from WooCommerce one group of fields at a time. What exists so far is the switch, the map of fields to groups, and the working copy and publication of a product's text: no screen, job or push uses them yet, and every group is mastered by WooCommerce.
+The IMS is being made the place where product data is edited. It takes over from WooCommerce one group of fields at a time. What exists so far is the switch, the map of fields to groups, the working copy and publication of a product's text, the store for its pictures and downloads, and brands, tags, category links and attributes. Only the brand and attribute screens and the webshop text of a category use any of it, and only while the switch is on; no job or push does, and every group is mastered by WooCommerce.
 
 ## The switch
 
-`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens are to answer not found, and its jobs to do nothing, while it is off; none of them exists yet.
+`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens answer not found, and its jobs are to do nothing, while it is off. The screens built so far are **Inventory > Brands** and **Inventory > Attributes**; no job exists yet.
 
 ## Master groups
 
@@ -64,7 +64,70 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 - Scripts, styles, frames, videos and drawings go with their content; any other tag goes and its text stays.
 - A shortcode is recognised by its name: those WordPress and WooCommerce register, `gswpts_table` (kept), and any further names the caller gives, exactly as written (`[Video]` is not `[video]`). Brackets in two different blocks or across an empty line are not a pair, and their text stays. The tags of a known one that is not kept are removed and the enclosed text stays; a link or picture whose address holds one is refused. All other square brackets stay as written, so printer configuration such as `[stepper_z]` is untouched. `findShortcodes` lists the removed names and, separately, unknown brackets that look like a shortcode.
 
-**Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. Pictures, brand, categories, tags and attributes are published empty until their stores exist.
+**Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. A publication names the product's pictures and then its downloads by id, in their order. It also names the brand, the categories and the primary one, the tags and the attributes (by id, a list value by its id; a text attribute carries its text per language, a number, a yes or no and a linked product their value). A change to any of these alone makes a new publication. Alt texts and titles are not copied into the publication.
+
+**The share picture** (`seo.shareImageMediaId`) is a picture of the same product; any other id is refused with `invalid`.
+
+## Brands, tags, categories and attributes
+
+Code: `lib/domain/product-master/taxonomy/`, actions in `app/actions/product-taxonomy.ts`. Every action needs `inventory.edit` and answers `not_found` while the switch is off. Refusals carry a code: those of the working copy, and `name_taken`, `in_use` and `variation_guard`.
+
+- **Brands** (`brands`; a product has at most one, `products.brandId`) and **tags** (`product_tags`, `product_tag_links`): one English name each, unique without regard to case and accents, and per language a slug, a description and search fields. A slug is unique per language within its kind.
+- **Categories.** The tree stays `ProductCategory`. `product_category_links` holds the categories a product is shown in, and `product_category_copies` each category's webshop name, slug, description and search fields per language, edited on the category screen. `products.categoryId` stays the reporting category and is the primary one of the links.
+- **The primary stays among the links.** When the product form, the product CSV import, Edit by CSV, the WooCommerce import, the deletion of a category or the primary category backfill script moves the primary of a product that has links, the link of the old primary goes and the new one is added; other links stay. Clearing the category is refused by the product form and Edit by CSV while the product is in other categories. The WooCommerce import and a script that find no category leave the category and the links of a product with any link as they are; the import comes to that only when the shop product has categories and the mirror knows none of them (one created within the five minutes the mirror is cached, say), and a shop product without categories changes nothing. Only the deletion of a category moves the primary to the next link left, in the order of the category ids. A product without links is untouched by all of this.
+- **Deleting a category** removes its webshop texts in every language, and runs one at a time, after or before any save that assigns the category or one below it.
+- **Attributes** have a type: `list` (values, with a colour swatch where the attribute asks for one; only a list is used for variations), `text` (one line of at most 2,000 characters per language, in at least one language, not necessarily English; a language without one is absent from the publication), `number` (the unit belongs to the attribute), `yes_no` or `product` (a link to another product; deleting that product removes the assignment). The code, the type and the use for variations cannot change once a product uses the attribute, nor the code of a value in use.
+- **Setting a product's attributes** changes only the attributes named: what is given replaces what the attribute held, an entry with nothing empties it, and an attribute that is not named stays.
+- **Variation guard**, for an attribute used for variations: a variant cannot empty it and takes only a value its parent has; a parent keeps every value one of its variants carries.
+- **Order.** A publication lists attributes by attribute position, then id, so moving an attribute gives each product holding it a new version at its next publication.
+- **`updatedAt`.** Brand, tags, category links and attributes do not move `products.updatedAt`; a change of the primary category does.
+- **Delete.** A brand, tag, attribute or value in use is not deleted; the refusal names the number of products.
+- **Who may write.** What a product holds, and everything English, is in the `taxonomy` group; names and descriptions in the other languages are in `translations`. While WooCommerce masters the group, saves are refused with `not_master`. There is no import way in yet, so these tables are filled by nothing.
+- **Not built.** Picture logos and picture swatches cannot be uploaded (the media store holds product pictures only), so a picture swatch shows as missing. Tags have no screen; it comes with the product editor screens. The earlier product options and the values of variants are not moved into attributes. No record links these rows to WooCommerce terms.
+
+## Pictures and downloads
+
+Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per file. A picture or download belongs to one product.
+
+**Two settings of the installation**, both environment variables. `PRODUCT_MEDIA_STORAGE_DIR` is an absolute folder that exists and that IMS can write; without it nothing is stored (`not_configured`), and there is no default. `PRODUCT_MEDIA_PUBLIC_BASE_URL` is the address under which that folder is served to the public. IMS only writes the folder: it uploads nowhere and does not serve the public copy. Without the public address `publicMediaUrl` throws `ProductMediaNotConfigured` (code `public_address_not_set`).
+
+**What is accepted.** The type is decided from the bytes, never from the file name or the declared type.
+
+- Pictures: PNG, JPEG, WebP, AVIF, GIF, at most 20 MB, 50 million pixels (all frames of an animation counted) and 16383 pixels on a side. **An AVIF may hold 16 million pixels at most** (for example 4000 x 4000), because it is always encoded anew; a larger one is refused (`too_large`), and the same picture saved as JPEG, PNG or WebP is taken up to the general limit. SVG is refused.
+- Downloads: PDF and ZIP (which includes the office formats), at most 50 MB.
+- Where a file scanner is configured (`FILE_SCAN_MODE`), a file it does not pass is refused (`scan_failed`).
+- The same bytes for the same product are stored once; a repeat answers with the same id. A caller knows a picture by that `mediaId`: two pictures of the shop with the same bytes are one row here, which keeps the first shop id.
+- A repeat looks at the row's files: the original at its recorded size, every smaller copy there and not empty. What is gone or short is made again from the uploaded bytes and put back under the same key, and the answer says `restored: true`. A sound file is never written again.
+- One picture is prepared at a time in each process. An upload that waits more than 60 seconds is refused (`busy`).
+- Each step of decoding or encoding a picture may run 5 minutes; a picture that takes longer is refused (`too_slow`). The limit is noticed only while the library reports progress: reading a header and encoding an AVIF are not ended by it.
+- A repeat that cannot put every file back is refused (`storage_failed`) and the reason logged.
+- A folder or disk that cannot be written is refused with `storage_failed`, and the reason is logged.
+
+**What is stored.** A picture loses its location, camera data, comments and other metadata, and anything after the end of the picture.
+
+- JPEG, PNG, WebP and GIF keep their compressed pixels unchanged. Of the rest of the file only the parts needed to show the picture are kept, small fields at their proper length or written from their known values.
+- The compressed picture data is never cut or changed. Bytes inside it, or in a JPEG directly after it and before the end marker, are not examined, and neither is the inside of a decoding table.
+- The colour profile stays where it is a well formed ICC profile, and its own content is kept as it is. A PNG's profile name is replaced.
+- The animation of a GIF or WebP stays. An animated PNG is stored as its still picture.
+- A picture with a rotation note is turned and encoded anew, and an AVIF is always encoded anew. A 16-bit PNG and a 10 or 12-bit AVIF keep their depth. The smaller copies are always 8-bit.
+
+A download is stored as it was uploaded, with whatever its own format says about it.
+
+**Files.** `p/<productId>/<folder>/<slug>_NN.<ext>`: the slug of the English copy (else made from the product name), a number counted per product, one folder per file. Beside a picture lie copies at 160, 320, 640, 960 and 1600 pixels wide, in webp and jpeg, only for widths not larger than the picture. There are no AVIF copies.
+
+**Order.** `position` counts pictures and downloads each from 1. `reorderMedia` names every file of the product and the version it saw (`products.media_version`), which each added file and each new order raises (without moving the product's `updatedAt`). A new order is recorded in the activity log. It is refused with `not_master` while WooCommerce masters `media`. `missingAlt` lists the pictures without alt text in a language.
+
+**Ways in.**
+
+- `POST /api/product-media` (multipart: `productId`, `kind` = `image` or `download`, one `file`): needs `inventory.edit`, and `media` mastered by the IMS. The body is limited to 10 MB, the most the web layer passes on to a route; a larger body is refused with `too_large`.
+- `GET /api/product-media/[id]` (`?width=640&format=jpeg`): the staff preview, for a signed-in user with `inventory`.
+- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `too_slow`, `not_found`, `not_configured`, `not_master`, `busy`, `storage_failed`.
+
+Both routes answer 404 while `product_editor_enabled` is off.
+
+Deleting a product deletes its rows; the files stay in the folder. Nothing yet compares the folder with the rows: files of deleted products, and folders left by a process that was stopped mid-upload, stay until such a sweep exists.
+
+Approving a copy and publishing are refused (`invalid`, naming `seo.shareImageMediaId`) while the share picture it names is no longer a picture of the product.
 
 **Catalogue visibility and discontinued products.** `catalogueVisible` (on by default) false means the product is in no listing, search or sitemap while its page still answers. `discontinuedRule` is `keep`, `redirect` or `gone`, with an optional successor, never the product itself; deleting the successor clears the link and leaves the rule.
 

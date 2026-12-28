@@ -1,0 +1,99 @@
+import { z } from 'zod'
+
+import type { Prisma } from '@/app/generated/prisma/client'
+import { logActivity } from '@/lib/activity-log'
+import { db } from '@/lib/db'
+import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
+import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
+import { normalizeProductCategoryName } from '@/lib/products/category-name'
+import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
+import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type ShopLocale } from '../copy/types'
+import type { ProductMasterMap } from '../groups'
+import { getProductMasterMap } from '../settings'
+
+/**
+ * WHAT THE TAXONOMY SERVICES SHARE (brands, tags, categories, attributes). Text is cleaned by the rules of the product's own copy (copy/service.ts): one line, the description sanitiser, the
+ * address rule. Names compare without case and accents (lib/products/category-name.ts).
+ *
+ * LOCK ORDER: the rows of the things assigned (brand, tag, category, attribute, value), then the product. A delete locks its row FOR UPDATE and counts afterwards, so that what comes into use at
+ * the same moment is either counted or refused.
+ */
+export type TaxonomyCode = Extract<CopyResult<never>, { ok: false }>['code'] | 'name_taken' | 'in_use' | 'variation_guard'
+export type TaxonomyResult<T> = { ok: true; value: T } | { ok: false; code: TaxonomyCode; message: string }
+type Refusal = Extract<TaxonomyResult<never>, { ok: false }>
+
+export const refuse = (code: TaxonomyCode, message: string): Refusal => ({ ok: false, code, message })
+export const invalid = (error: z.ZodError): Refusal => refuse('invalid', error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '))
+export const done = { ok: true, value: undefined } as const
+
+const shape = copyFieldsSchema.shape
+export const oneLine = shape.name
+export const slugSchema = shape.slug
+export const description = shape.description
+/** The search fields of a brand, tag or category page: those of a product's copy, without the share picture. */
+export const termSeo = shape.seo.omit({ shareImageMediaId: true })
+export const EMPTY_TERM_SEO = { titleOverride: null, description: null, noindex: false, canonicalOverride: null, focusKeyphrase: null }
+export const id = z.string().min(1).max(200)
+export const idList = z.array(id).max(1000)
+
+export const name = shape.name.pipe(z.string().refine((value) => normalizeProductCategoryName(value) !== '', 'give a name'))
+export const normalised = normalizeProductCategoryName
+
+const perLanguage = (max: number) =>
+  z.partialRecord(z.enum(SHOP_LOCALES), z.string()).transform((value, context) => {
+    const result: Partial<Record<ShopLocale, string>> = {}
+    const text = oneLineOfAtMost(max).pipe(z.string().min(1))
+    for (const locale of SHOP_LOCALES) {
+      if (!value[locale]?.trim()) continue
+      const cleaned = text.safeParse(value[locale])
+      if (cleaned.success) result[locale] = cleaned.data
+      else context.addIssue({ code: 'custom', path: [locale], message: cleaned.error.issues[0]!.message })
+    }
+    return result
+  })
+
+/** A label per language: English is required, an empty one is left out. */
+export const labels = perLanguage(500).refine((value) => value[SOURCE_LOCALE], { path: [SOURCE_LOCALE], message: 'the English text is required' })
+/** The text of a text attribute: one line per language, at least one language. */
+export const attributeText = perLanguage(2000).refine((value) => Object.keys(value).length > 0, 'give a text in at least one language')
+
+/**
+ * Who masters it (groups.ts): what a product holds and everything English is `taxonomy`; the other languages are `translations`. `languages` names the languages a save changes, `shared`
+ * whether it changes anything that has no language.
+ */
+export function heldByWoo(masters: ProductMasterMap, shared: boolean, languages: readonly ShopLocale[] = []): Refusal | null {
+  const held = new Set<string>()
+  if ((shared || languages.includes(SOURCE_LOCALE)) && masters.taxonomy === 'woo') held.add('brands, categories, tags and attributes')
+  if (languages.some((locale) => locale !== SOURCE_LOCALE) && masters.translations === 'woo') held.add('translations')
+  return held.size > 0 ? refuse('not_master', `Not saved: WooCommerce is still the master of ${[...held].join(' and ')}.`) : null
+}
+
+export async function taxonomyHeld(): Promise<Refusal | null> {
+  return heldByWoo(await getProductMasterMap(), true)
+}
+
+export async function lockRows(tx: Prisma.TransactionClient, table: 'brands' | 'product_tags' | 'product_categories' | 'product_attributes' | 'product_attribute_values' | 'products', ids: readonly string[], mode: 'UPDATE' | 'NO KEY UPDATE' | 'SHARE' | 'KEY SHARE'): Promise<string[]> {
+  if (ids.length === 0) return []
+  const rows = await tx.$queryRawUnsafe<{ id: string }[]>(`SELECT id FROM "${table}" WHERE id = ANY($1::text[]) ORDER BY id FOR ${mode}`, [...ids])
+  return rows.map((row) => row.id)
+}
+
+export const products = (count: number) => `${count} product${count === 1 ? '' : 's'}`
+
+export async function log(args: { entityType: 'PRODUCT' | 'SETTING'; entityId: string; action: 'created' | 'updated' | 'deleted'; description: string; userId: string }): Promise<void> {
+  await logActivity({ ...args, tag: 'inventory', resolveUser: false })
+}
+
+/** A save whose unique index was taken between check and write answers with the code of the check, not with a crash. */
+export async function settle<T>(save: () => Promise<TaxonomyResult<T>>): Promise<TaxonomyResult<T>> {
+  try {
+    return await save()
+  } catch (error) {
+    if (!isUniqueConstraintViolation(error)) throw error
+    // The other save has committed: the checks of this one see it now.
+    return save()
+  }
+}
+
+/** Tried once more after a deadlock: a save here does nothing outside its transaction. */
+export const transaction = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) => retryOnceOnDeadlock(() => db.$transaction(work))

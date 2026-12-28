@@ -1118,6 +1118,8 @@ const DATABASE_EXECUTION_PATHS: Record<string,
   // The CRM identity report (o3d-t6lg8): its only raw statement is the constant `SET TRANSACTION READ ONLY`; it reads and writes no plugin key.
   'lib/domain/crm/identity-report.ts': 'runtime-assembled-sql',
   'lib/domain/erasure/reconcile-free-text.ts': 'runtime-assembled-sql', // table and column names come from a constant list; it writes no plugin key
+  'lib/domain/product-master/taxonomy/common.ts': 'runtime-assembled-sql', // row locks: the table and lock mode come from a closed type, the ids are a parameter; it writes nothing
+  'lib/domain/product-master/taxonomy/terms.ts': 'runtime-assembled-sql', // a slug lookup: the table and language come from closed lists, the values are parameters; it writes nothing
   // o3d-zjsb5.9 r13. The duplicate-recipe repair's logic, discovered here because `readServerIdentity`
   // issues raw SELECTs. Read to classify: it constructs NO client of its own -- every statement runs on
   // the transaction client the caller passes, which is the app's own pooled client. Its SQL is CONSTANT

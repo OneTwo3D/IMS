@@ -42,6 +42,8 @@ const line = (max: number) =>
     .refine((value) => !HIDDEN.test(value), 'holds a control or text direction character')
 const optionalLine = (max: number) => line(max).nullable().transform((value) => value || null)
 
+export const oneLineOfAtMost = line
+
 /** Markup with neither text nor a picture says nothing: stored as no description. */
 function contentOrNull(markup: string): string | null {
   if (markup.includes('<img ')) return markup
@@ -63,7 +65,7 @@ const canonical = optionalLine(2000).transform((value, context) => {
   return z.NEVER
 })
 
-const copyFieldsSchema = z.strictObject({
+export const copyFieldsSchema = z.strictObject({
   name: line(500).pipe(z.string().min(1)),
   slug: z.string().regex(/^[a-z0-9-]{1,200}$/, 'lower case a-z, 0-9 and hyphens, 1 to 200 characters'),
   shortDescription: html,
@@ -171,6 +173,12 @@ async function markTranslations(tx: Prisma.TransactionClient, productId: string,
   await tx.productCopy.updateMany({ where: { ...translations, stale: true, sourceHash: current }, data: { stale: false } })
 }
 
+/** The refusal where a share picture is named that is not a picture of the product (any more). Judged under the product's lock. */
+export async function shareImageRefusal(tx: Prisma.TransactionClient, productId: string, share: string | null): Promise<Refusal | null> {
+  if (!share || (await tx.productMedia.count({ where: { id: share, productId, kind: 'image' } })) > 0) return null
+  return refuse('invalid', 'seo.shareImageMediaId: there is no picture of this product with that id.')
+}
+
 async function writeCopy(args: {
   productId: string
   locale: ShopLocale
@@ -195,6 +203,8 @@ async function writeCopy(args: {
       if ('ok' in verdict) return verdict
       const { fields } = verdict
       slug = fields.slug
+      const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
+      if (noPicture) return noPicture
       const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug } }, select: { productId: true } })
       if (holder && holder.productId !== productId) return slugTaken(slug)
 
@@ -306,6 +316,8 @@ export async function setCopyState(args: { productId: string; locale: ShopLocale
     const english = await englishHash(tx, productId)
     const seen = approving && locale !== SOURCE_LOCALE && sourceHash !== undefined && sourceHash !== current.sourceHash ? sourceHash : null
     if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
+    const noPicture = approving ? await shareImageRefusal(tx, productId, fieldsOf(current).seo.shareImageMediaId) : null
+    if (noPicture) return noPicture
     const saved = await tx.productCopy.update({
       where: { id: current.id },
       data: {

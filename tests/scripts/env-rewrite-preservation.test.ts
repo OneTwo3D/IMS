@@ -350,6 +350,8 @@ test('re-run: the carry list is the ONLY path — property check over many innoc
     names: ["Acme Ltd,O'Neil & Sons", 'Demo Company (UK)'], origin: ['https://shop.example.test', 'https://shop.example.test/', 'http://localhost:3000', 'http://[::1]:3000'],
     iso_utc: ['2026-10-01T09:00Z', '2026-10-01T09:00:00Z', '2026-10-01T09:00:00.123Z'],
     mintsoft_grant: ['https://api.mintsoft.co.uk|89', 'https://x.test/base | 5', 'https://x.test|5|login=a.b@c'],
+    abs_path: ['/var/lib/onetwoinventory/product-media', '/srv/media/', '/mnt/a_b.c-d'],
+    public_url: ['https://media.example.test', 'https://media.example.test/m/', 'http://localhost:8080/product-media'],
   }
   const bad: Record<string, string[]> = {
     bool: ['maybe', 'definitely-maybe', '2'], int: ['12a', '-1', '1e3', '12345678901234567'], number: ['1e3', '-1'],
@@ -360,6 +362,8 @@ test('re-run: the carry list is the ONLY path — property check over many innoc
     names: ['a%2Fb', 'a=b', 'a\\b'], origin: ['ftp://x', 'https://u:p@h', 'https://h/path', 'https://h?x=1'],
     iso_utc: ['yesterday', '2026-10-01 09:00', '2026-10-01', '2026-10-01T09:00:00+01:00'],
     mintsoft_grant: ['https://x.test', 'https://x.test|0', 'https://x.test|05', 'ftp://x|5', 'https://x.test|5|logon=a'],
+    abs_path: ['relative/dir', '/', '/a b', '/a$(id)', 'QWxhZGRpbjpvcGVu', '/a=b', '/a%2Fb'],
+    public_url: ['ftp://x', 'https://u:p@h/m', 'https://h/m?x=1', 'https://h/m#x', '/relative', 'https://h/a b'],
   }
   let checks = 0
   for (const shape of Object.keys(ok)) {
@@ -820,6 +824,8 @@ test('re-run: AUDIT — every value the application accepts for a listed setting
     ['WC_WEBHOOK_INBOX_STALE_PROCESSING_MS', 'lib/connectors/shopping-webhook-inbox.ts parsePositiveIntegerEnv', ['300000']],
     ['WC_PENDING_FX_ORDER_NOTIFY_THRESHOLD', 'lib/connectors/woocommerce/sync/order-import.ts parsePositiveIntegerEnv', ['25']],
     ['XERO_ACCOUNTING_OUTBOX_ENABLED', 'lib/connectors/xero/sync-processor.ts isXeroAccountingOutboxEnabled (false|0|off disable)', ['false', '0', 'off', 'true', 'FALSE']],
+    ['PRODUCT_MEDIA_STORAGE_DIR', 'lib/domain/product-master/media/naming.ts mediaStorageRoot (trim, absolute)', ['/var/lib/onetwoinventory/product-media', '/srv/media/']],
+    ['PRODUCT_MEDIA_PUBLIC_BASE_URL', 'lib/domain/product-master/media/naming.ts publicBase (http or https, no user, query or fragment)', ['https://media.example.test', 'https://media.example.test/m/']],
   ]
   const shapes = new Map([...(/^declare -A ENV_PRESERVE_SHAPES=\(([\s\S]*?)^\)$/m.exec(INSTALL)?.[1] ?? '').matchAll(/\[([A-Z0-9_]+)\]=(\w+)/g)].map((m) => [m[1], m[2]]))
   const security = new Set((/^ENV_PRESERVE_SECURITY_KEYS=\(([\s\S]*?)^\)$/m.exec(INSTALL)?.[1] ?? '').split(/\s+/).filter(Boolean))

@@ -89,8 +89,8 @@ test(
       ], [nameColumn, barcodeColumn])
       assert.equal(raced.written, 1)
       assert.deepEqual(raced.staleIds, [])
-      assert.deepEqual(raced.barcodeConflicts?.map((conflict) => conflict.id), [bystander.id])
-      assert.ok(raced.barcodeConflicts?.[0].message.includes(a.sku), 'the message names the product that has the barcode')
+      assert.deepEqual(raced.refusals?.map((conflict) => conflict.id), [bystander.id])
+      assert.ok(raced.refusals?.[0].message.includes(a.sku), 'the message names the product that has the barcode')
       assert.equal((await read(b.id)).name, 'Landed')
       assert.equal((await read(bystander.id)).barcode, null)
 
@@ -99,7 +99,7 @@ test(
       const outcome = await store.writeBatch([
         { id: b.id, sku: b.sku, expectedUpdatedAt: new Date(fresh.updatedAt.getTime() - 5_000), changes: [{ column: 'name', label: 'Name', field: 'name', from: '', to: 'Stale', value: 'Stale' }] },
       ], [{ key: 'name', label: 'Name', group: 'Basics', kind: 'text', nullable: false, requires: null, field: 'name' }])
-      assert.deepEqual(outcome, { written: 0, staleIds: [b.id], barcodeConflicts: [] })
+      assert.deepEqual(outcome, { written: 0, staleIds: [b.id], refusals: [] })
       assert.equal((await db.product.findUniqueOrThrow({ where: { id: b.id } })).name, 'Landed')
     } finally {
       await db.product.deleteMany({ where: { sku: { startsWith: tag } } })

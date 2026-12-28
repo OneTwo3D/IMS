@@ -1,0 +1,113 @@
+'use client'
+
+import { useState, useTransition } from 'react'
+import { Languages } from 'lucide-react'
+
+import { getCategoryCopies, removeCategoryCopy, saveCategoryCopy } from '@/app/actions/product-taxonomy'
+import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+
+import { LocaleTabs } from './locale-tabs'
+import { categoryCopyInputOf, draftOf, EMPTY_DRAFT, LOCALE_NAMES, type TermDraft } from './payloads'
+import { TermFields } from './term-fields'
+
+type Draft = TermDraft & { name: string }
+
+/** A category's webshop page, one language at a time. Shown on the category tree only while the product editor is switched on. */
+export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: string; categoryName: string }) {
+  const [drafts, setDrafts] = useState<Record<ShopLocale, Draft> | null>(null)
+  const [open, setOpen] = useState(false)
+  const [locale, setLocale] = useState<ShopLocale>('en')
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const [pending, startTransition] = useTransition()
+  const [saved, setSaved] = useState<readonly ShopLocale[]>([])
+  const [removing, setRemoving] = useState(false)
+
+  function load() {
+    setOpen(true)
+    setMessage(null)
+    setDrafts(null)
+    startTransition(async () => {
+      const result = await getCategoryCopies(categoryId)
+      if (!result.ok) return setMessage({ ok: false, text: result.message })
+      setSaved(result.value.map((row) => row.locale))
+      setDrafts(Object.fromEntries(SHOP_LOCALES.map((entry) => {
+        const copy = result.value.find((row) => row.locale === entry)
+        return [entry, { ...draftOf(copy), name: copy?.name ?? (entry === 'en' ? categoryName : '') }]
+      })) as Record<ShopLocale, Draft>)
+    })
+  }
+
+  function save() {
+    const input = categoryCopyInputOf(categoryId, locale, drafts![locale])
+    if (!input.ok) return setMessage({ ok: false, text: input.message })
+    setMessage(null)
+    startTransition(async () => {
+      const result = await saveCategoryCopy(input.value)
+      if (result.ok) setSaved((before) => [...before.filter((entry) => entry !== locale), locale])
+      setMessage(result.ok ? { ok: true, text: `${LOCALE_NAMES[locale]} saved.` } : { ok: false, text: result.message })
+    })
+  }
+
+  function remove() {
+    startTransition(async () => {
+      const result = await removeCategoryCopy(categoryId, locale)
+      setRemoving(false)
+      if (!result.ok) return setMessage({ ok: false, text: result.message })
+      setSaved((before) => before.filter((entry) => entry !== locale))
+      setDrafts((before) => before && { ...before, [locale]: { ...EMPTY_DRAFT, name: locale === 'en' ? categoryName : '' } })
+      setMessage({ ok: true, text: `${LOCALE_NAMES[locale]} removed.` })
+    })
+  }
+
+  return (
+    <>
+      <Button size="icon" variant="ghost" className="h-7 w-7" title="Webshop texts" aria-label={`Webshop texts of ${categoryName}`} onClick={load}>
+        <Languages className="h-3.5 w-3.5" />
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Webshop texts of &ldquo;{categoryName}&rdquo;</DialogTitle>
+            <DialogDescription>Each language is saved on its own.</DialogDescription>
+          </DialogHeader>
+          {drafts ? (
+            <LocaleTabs locale={locale} onChange={(next) => { setLocale(next); setMessage(null) }}>
+              {(entry) => {
+                const set = (draft: Draft) => setDrafts({ ...drafts, [entry]: draft })
+                return (
+                  <>
+                    <div className="space-y-1">
+                      <Label htmlFor={`category-${entry}-name`}>Name</Label>
+                      <Input id={`category-${entry}-name`} value={drafts[entry].name} onChange={(event) => set({ ...drafts[entry], name: event.target.value })} />
+                    </div>
+                    <TermFields idPrefix={`category-${entry}`} draft={drafts[entry]} onChange={(draft) => set({ ...draft, name: drafts[entry].name })} />
+                  </>
+                )
+              }}
+            </LocaleTabs>
+          ) : null}
+          {message ? <p role={message.ok ? 'status' : 'alert'} className={message.ok ? 'text-sm' : 'text-sm text-destructive'}>{message.text}</p> : null}
+          <DialogFooter showCloseButton>
+            {saved.includes(locale) ? <Button variant="outline" disabled={pending} onClick={() => setRemoving(true)}>Remove {LOCALE_NAMES[locale]}</Button> : null}
+            <Button disabled={pending || !drafts} onClick={save}>Save {LOCALE_NAMES[locale]}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <ConfirmDialog
+        open={removing}
+        onOpenChange={setRemoving}
+        title={`Remove the ${LOCALE_NAMES[locale]} text of "${categoryName}"?`}
+        description={<p>The category then has no webshop page in this language.</p>}
+        confirmLabel="Remove"
+        destructive
+        pending={pending}
+        onConfirm={remove}
+      />
+    </>
+  )
+}

@@ -1,5 +1,6 @@
 import { AccessDenied } from '@/components/auth/access-denied'
 import { authorizePage } from '@/lib/auth/server'
+import { hasPermission } from '@/lib/permissions'
 import type { Metadata } from 'next'
 import { SlidersHorizontal, FolderTree, Undo2 } from 'lucide-react'
 import { Card } from '@/components/ui/card'
@@ -16,6 +17,7 @@ import { getGoodsInWarehouseStatus } from '@/lib/domain/inventory/goods-in-wareh
 import { SCANNED_RETURN_REASON_KEY } from '@/lib/domain/inventory/scanned-return-setup'
 import { canAddStock, canReduceStock } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { getSettingValue } from '@/lib/settings-store'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
 import { PO_SHORT_WRITE_OFF_REASON_KEY } from '@/lib/domain/purchasing/po-short-write-off-setup'
 import { GoodsInWarehouseSetting, PoShortWriteOffReasonSetting, ScannedReturnReasonSetting } from '@/components/settings/goods-in-warehouse-setting'
 
@@ -30,6 +32,7 @@ export default async function InventorySettingsPage() {
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
 
   const pluginState = await getIntegrationPluginState()
+  const webshopTexts = await isProductEditorEnabled().catch(() => false)
   const [reasons, returnReasons, supplierReturnReasons, warehouses, accountCodes, categories, goodsInWarehouse, scannedReturnReasonId, poShortWriteOffReasonId] = await Promise.all([
     getAdjustmentReasons(),
     getReturnReasons(),
@@ -95,7 +98,7 @@ export default async function InventorySettingsPage() {
           can be reused under different parents. Deleting a category promotes its
           children one level up and reassigns its products to the parent.
         </p>
-        <CategoriesTree categories={categories} />
+        <CategoriesTree categories={categories} webshopTexts={webshopTexts} editWebshopTexts={webshopTexts && hasPermission(gate.session.user.role, 'inventory.edit')} />
       </Card>
 
       <Card className="p-6">

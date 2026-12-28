@@ -403,3 +403,18 @@ ERASURE_CLASSIFICATION.ProductCopy = {
   retained: {},
 }
 ERASURE_CLASSIFICATION.ProductPublication = { erased: [], notPersonal: ['id', 'snapshot', 'snapshotHash', 'publishedById'], retained: {} }
+// Product pictures and downloads, their texts in the shop's languages and where the shop had them: nothing about a person.
+ERASURE_CLASSIFICATION.ProductMedia = {
+  erased: [],
+  notPersonal: ['id', 'productId', 'kind', 'storageKey', 'bytesSha256', 'mime', 'alt', 'title', 'sourceUrl', 'externalImageId'],
+  retained: {},
+}
+// Brands, tags, category pages, attributes and what products hold of them: words about goods. No customer is linked to any of it.
+ERASURE_CLASSIFICATION.Brand = { erased: [], notPersonal: ['id', 'name', 'nameNormalized', 'copy', 'logoMediaKey'], retained: {} }
+ERASURE_CLASSIFICATION.ProductTag = { erased: [], notPersonal: ['id', 'name', 'nameNormalized', 'copy'], retained: {} }
+ERASURE_CLASSIFICATION.ProductTagLink = { erased: [], notPersonal: ['productId', 'tagId'], retained: {} }
+ERASURE_CLASSIFICATION.ProductCategoryLink = { erased: [], notPersonal: ['productId', 'categoryId'], retained: {} }
+ERASURE_CLASSIFICATION.ProductCategoryCopy = { erased: [], notPersonal: ['id', 'categoryId', 'locale', 'name', 'slug', 'description', 'seo'], retained: {} }
+ERASURE_CLASSIFICATION.ProductAttribute = { erased: [], notPersonal: ['id', 'code', 'label', 'type', 'unit', 'swatchKind'], retained: {} }
+ERASURE_CLASSIFICATION.ProductAttributeValue = { erased: [], notPersonal: ['id', 'attributeId', 'code', 'label', 'swatchHex', 'swatchMediaKey'], retained: {} }
+ERASURE_CLASSIFICATION.ProductAttributeAssignment = { erased: [], notPersonal: ['id', 'productId', 'attributeId', 'attributeType', 'valueId', 'text', 'linkedProductId'], retained: {} }

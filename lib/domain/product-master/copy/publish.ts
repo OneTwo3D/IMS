@@ -1,19 +1,47 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { PRODUCT_MASTER_GROUPS } from '../groups'
 import { getProductMasterMap } from '../settings'
 import { sanitiseDescriptionHtml } from './sanitise'
-import { fieldsOf, lockProductRow } from './service'
-import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct } from './types'
+import { fieldsOf, lockProductRow, shareImageRefusal } from './service'
+import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct, type ShopLocale } from './types'
 
 /**
  * PUBLISHING: the approved copies and the product's webshop facts, frozen as the next `product_publications` row. A row is never changed afterwards; the webshop shows the newest one. A
  * language whose copy is not APPROVED keeps what the previous publication held for it. A publish that would hold what the newest one already holds writes nothing.
  */
 
-/** The parts of a publication that have no tables yet, so they are published empty: media (the media store) and brand, categories, tags and attributes (the taxonomy) are read here. */
-async function mediaAndTaxonomyParts(): Promise<Pick<PublishedProduct, 'mediaIds' | 'brandId' | 'categoryIds' | 'primaryCategoryId' | 'tagIds' | 'attributes'>> {
-  return { mediaIds: [], brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [] }
+const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
+
+/** The product's pictures and then its downloads, each in its order (the media store). */
+async function mediaPart(tx: Prisma.TransactionClient, productId: string): Promise<Pick<PublishedProduct, 'mediaIds'>> {
+  const rows = await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true } })
+  return { mediaIds: rows.map((row) => row.id) }
+}
+
+/**
+ * Brand, categories, tags and attributes (the taxonomy), in a fixed order (position, then id) so that an unchanged product reads the same every time. The primary category is always among the
+ * categories, also for a product that has no links of its own yet.
+ */
+async function taxonomyParts(tx: Prisma.TransactionClient, productId: string): Promise<Pick<PublishedProduct, 'brandId' | 'categoryIds' | 'primaryCategoryId' | 'tagIds' | 'attributes'>> {
+  const product = await tx.product.findUniqueOrThrow({
+    where: { id: productId },
+    select: { brandId: true, categoryId: true, categoryLinks: { select: { categoryId: true } }, tagLinks: { select: { tagId: true } } },
+  })
+  const rows = await tx.productAttributeAssignment.findMany({
+    where: { productId },
+    orderBy: [{ attribute: { position: 'asc' } }, { attributeId: 'asc' }, { value: { position: 'asc' } }, { valueId: 'asc' }],
+    select: { attributeId: true, valueId: true, text: true, number: true, yesNo: true, linkedProductId: true },
+  })
+  const categories = new Set([...product.categoryLinks.map((link) => link.categoryId), ...(product.categoryId ? [product.categoryId] : [])])
+  return {
+    brandId: product.brandId,
+    categoryIds: [...categories].sort(),
+    primaryCategoryId: product.categoryId,
+    tagIds: product.tagLinks.map((link) => link.tagId).sort(),
+    attributes: rows.map((row) => ({ ...row, text: row.text as PublishedProduct['attributes'][number]['text'], number: row.number?.toFixed() ?? null })),
+  }
 }
 
 /** Sanitised again on the way out: stored text is cleaned on every write, and what the public sees does not depend on that alone. */
@@ -41,16 +69,24 @@ export async function publishProduct(args: { productId: string; userId: string; 
     const previous = latest ? (latest.snapshot as PublishedProduct) : null
 
     const locales: PublishedProduct['locales'] = {}
+    const withoutPicture: string[] = []
     for (const locale of SHOP_LOCALES) {
       const copy = copies.find((row) => row.locale === locale)
       const fields = copy?.state === 'APPROVED' ? fieldsOf(copy) : previous?.locales[locale]
-      if (fields) locales[locale] = published(fields)
+      if (!fields) continue
+      // Also for a language carried over from the previous publication: its picture may have gone since.
+      if (await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)) withoutPicture.push(LOCALE_NAMES[locale])
+      locales[locale] = published(fields)
+    }
+    if (withoutPicture.length > 0) {
+      return { ok: false, code: 'invalid', message: `Not published. seo.shareImageMediaId: the share picture is not a picture of this product (any more) in the copy in ${withoutPicture.join(', ')}.` }
     }
     const content: Omit<PublishedProduct, 'version'> = {
       productId,
       catalogueVisible: product.catalogueVisible,
       locales,
-      ...(await mediaAndTaxonomyParts()),
+      ...(await mediaPart(tx, productId)),
+      ...(await taxonomyParts(tx, productId)),
       // The values the database allows are these three (a check constraint).
       discontinued: product.discontinuedRule ? { rule: product.discontinuedRule as 'keep' | 'redirect' | 'gone', targetProductId: product.successorProductId } : null,
     }

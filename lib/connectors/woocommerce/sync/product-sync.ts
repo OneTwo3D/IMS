@@ -11,6 +11,7 @@ import { readProductIdentifierSplitEnabled } from '@/lib/domain/products/identif
 import { planWcIdentifierWrite, wcIdentifierSnapshot, wcResponseConfirmsMpn } from './product-identifiers'
 import { after } from 'next/server'
 import { db } from '@/lib/db'
+import { leaveLinkedUncleared, movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
 import { isWcProductPullExcluded, loadWcProductPullExclusions, normaliseExcludedSku, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
@@ -1206,7 +1207,7 @@ export async function syncWcProductToIms(
             }
 
             // Category — link to mirrored IMS category for the deepest WC category
-            // referenced by this product. If WC dropped all categories, clear the link.
+            // referenced by this product. Null: the product has shop categories and the mirror knows none of them (one with no categories leaves this undefined). A product with category links is then left as it is.
             if (imsCategoryId !== undefined) updateData.categoryId = imsCategoryId
 
             return updateData
@@ -1908,15 +1909,19 @@ async function updateProductGuardingOwnership(
    */
   options: { requireTransformable?: boolean } = {},
 ): Promise<void> {
+  const write = leaveLinkedUncleared(data, data.categoryId === undefined ? [] : await readPrimaryCategories(tx, [row.id], [data.categoryId]))
   const { count } = await tx.product.updateMany({
     where: {
       id: row.id,
       OR: [{ externalProductId: null }, { externalProductId: { in: [...claimants] } }],
       ...(options.requireTransformable ? PRODUCT_TRANSFORM_BLOCKER_FREE_WHERE : {}),
     },
-    data,
+    data: write.data,
   })
-  if (count > 0) return
+  if (count > 0) {
+    await movePrimaryCategories(tx, write.before)
+    return
+  }
 
   // Re-read so the error names the claimant that actually won the race rather than the stale one.
   const current = await tx.product.findUnique({

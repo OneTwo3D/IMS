@@ -309,6 +309,21 @@ The refund raises the credit note. **Open until payments send refunds themselves
 
 **Check:** a developer confirms that both are in the release.
 
+### 4.15 Product pictures and downloads
+
+Needed before the product editor or the webshop shows pictures.
+
+- `PRODUCT_MEDIA_STORAGE_DIR` is set to an absolute folder that exists, that IMS can write (under the service's `ProtectSystem=strict` it is also named in `ReadWritePaths=`), and that the backups include.
+- `PRODUCT_MEDIA_PUBLIC_BASE_URL` is set to the address that serves that folder, read only, with folder listing off. The server that serves it:
+  - sends `X-Content-Type-Options: nosniff`;
+  - sets the content type from the file extension;
+  - sends `Content-Disposition: attachment` for `.pdf` and `.zip`;
+  - serves nothing whose path has a part beginning with a dot (uploads are prepared in `.staging-*` folders inside the served folder);
+  - answers under a host name that shares no cookies with the shop or the IMS.
+- The upload route takes at most 10 MB; a larger download needs `experimental.proxyClientMaxBodySize` raised in the application first.
+
+**Check:** a developer uploads one picture and opens its public address.
+
 ## 5. Switching off
 
 ### In the normal way

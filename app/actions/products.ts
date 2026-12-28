@@ -6,6 +6,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
 import { z } from 'zod'
 import { db } from '@/lib/db'
+import { movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
@@ -731,6 +732,8 @@ function parseLeadTimeOverride(value: string | null | undefined): number | null 
 
 /** A SIMPLE <-> NON_INVENTORY change refused inside the write transaction. */
 class StockTrackingChangeRefusedError extends Error {}
+/** Shown at the category field: reloading would not help. */
+class CategoryStillLinkedError extends Error {}
 
 const PRODUCT_TYPE_NAMES: Record<ProductDetail['type'], string> = {
   SIMPLE: 'Simple',
@@ -1103,6 +1106,9 @@ export async function updateProduct(
       }
     }
 
+    const primaryBefore = await readPrimaryCategories(tx, [id], [categoryId])
+    if (categoryId === null && primaryBefore[0]?.from && primaryBefore[0].others > 0) throw new CategoryStillLinkedError(`${STILL_IN_OTHER_CATEGORIES}.`)
+
     await tx.product.update({
       where: { id },
       data: {
@@ -1151,6 +1157,7 @@ export async function updateProduct(
         ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
+    await movePrimaryCategories(tx, primaryBefore)
 
     if (revalidated.clearComponents) {
       // Converting a component-bearing type to a non-component one deletes its components. When
@@ -1221,6 +1228,7 @@ export async function updateProduct(
     if (error instanceof BomRecipeRefusedError) {
       return { message: error.message }
     }
+    if (error instanceof CategoryStillLinkedError) return { errors: { categoryName: [error.message] } }
     if (error instanceof ProductStructureChangedError) {
       return { message: `${error.message} Reload the product and try again.` }
     }

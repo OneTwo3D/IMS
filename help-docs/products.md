@@ -62,6 +62,16 @@ The webshop refuses a product with a price of 0 unless the product is marked **S
 - The product export, **Import CSV** and **Edit by CSV** carry it in the column `soldFree` (TRUE or FALSE). An empty or missing column leaves it unchanged; any other word is reported and changes nothing.
 - Only the webshop uses it. Manual orders, WooCommerce orders, invoices and stock are not affected.
 
+## Brands and attributes (switched off)
+
+Brands, tags, categories and attributes of the product editor are built but switched off. While the switch is off, **Inventory > Brands**, **Inventory > Attributes** and the webshop text of a category are not shown, and WooCommerce stays the master of this data, so saves are refused.
+
+- With the switch on, the screens need the permission to edit products (inventory edit).
+- A brand, attribute or value that products use is not deleted. The message names the number of products.
+- A logo or a picture swatch cannot be uploaded yet.
+- A product that is in webshop categories has one of them as its category. Changing its category replaces that one; the other webshop categories stay.
+- The category of such a product is not cleared on the product form or with Edit by CSV while it is also in other webshop categories. The message says so, and one of them has to be chosen. The shop import never clears the category of a product that is in webshop categories. When a category is deleted and has no parent, the next of the product's webshop categories takes its place.
+
 ## What happens after Apply
 
 Apply saves the changes and records, for each product, that its shop and warehouse sync is owed. It does not contact the shop or the warehouse itself. A background job, **Product Sync After Bulk Edit** (Settings > Scheduled tasks, on by default, every 5 minutes), then hands **25 products per run** to the same follow-up the product editor performs on save: the storefront metadata push, a storefront stock sync (forced for archived products), the warehouse (Mintsoft) product and bundle sync when a warehouse connector is on and you held the sync permission when you applied, and dropping a stale HS-code suggestion. So a large edit reaches the shop and the warehouse over the next sync runs, not instantly: 25 products per run is about 300 an hour, so 1,000 products take around three and a half hours and 20,000 about two and a half days. The result dialog says so. If the job is switched off the products stay waiting until it is switched on. A product that fails five runs in a row is left in the waiting list with its last error for an administrator to look at (the `product_sync_marks` table), and saving it again in the product editor or by CSV resets it.

@@ -40,6 +40,18 @@ export type PublishedProduct = {
   categoryIds: string[]
   primaryCategoryId: string | null
   tagIds: string[]
-  attributes: { attributeId: string; valueId: string | null; text: string | null }[]
+  /**
+   * One entry per value of a list, else one per attribute, in the order of the attributes and their values. Exactly one of valueId, text, number, yesNo and linkedProductId is set, the one
+   * that fits the attribute's type. A publication holds every language, so `text` is per language.
+   */
+  attributes: {
+    attributeId: string
+    valueId: string | null
+    text: Partial<Record<ShopLocale, string>> | null
+    /** A decimal, as a string; the unit is the attribute's. */
+    number: string | null
+    yesNo: boolean | null
+    linkedProductId: string | null
+  }[]
   discontinued: null | { rule: 'keep' | 'redirect' | 'gone'; targetProductId: string | null }
 }
