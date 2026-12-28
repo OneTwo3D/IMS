@@ -5,6 +5,7 @@ import { parseComponentsCell } from '@/lib/domain/import/component-recipe-cell'
 import { parseTransferDispatchedAt } from '@/lib/domain/import/transfer-dispatch-date'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
 import { csvDiagnosticsErrors, parseCsvDiagnosed, parseCsvValidated } from '@/lib/csv'
 import { ProductType, type Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
@@ -706,6 +707,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                 ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
               },
             })
+            if (categoryName && resolvedCategoryId) await linkPrimaryCategories(tx, [existingProduct.id])
             if (revalidated.clearComponents) {
               // Losing KIT-ness was already refused above, before the type moved. BOM -> SIMPLE
               // reaches here unguarded on purpose: fulfilment never expanded that BOM's components.

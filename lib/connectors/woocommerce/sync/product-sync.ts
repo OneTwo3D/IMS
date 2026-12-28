@@ -11,6 +11,7 @@ import { readProductIdentifierSplitEnabled } from '@/lib/domain/products/identif
 import { planWcIdentifierWrite, wcIdentifierSnapshot, wcResponseConfirmsMpn } from './product-identifiers'
 import { after } from 'next/server'
 import { db } from '@/lib/db'
+import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
 import { isWcProductPullExcluded, loadWcProductPullExclusions, normaliseExcludedSku, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
@@ -1916,7 +1917,10 @@ async function updateProductGuardingOwnership(
     },
     data,
   })
-  if (count > 0) return
+  if (count > 0) {
+    if (typeof data.categoryId === 'string') await linkPrimaryCategories(tx, [row.id])
+    return
+  }
 
   // Re-read so the error names the claimant that actually won the race rather than the stale one.
   const current = await tx.product.findUnique({

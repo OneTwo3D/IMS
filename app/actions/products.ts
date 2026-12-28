@@ -6,6 +6,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
 import { z } from 'zod'
 import { db } from '@/lib/db'
+import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
@@ -1151,6 +1152,7 @@ export async function updateProduct(
         ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
+    if (categoryId) await linkPrimaryCategories(tx, [id])
 
     if (revalidated.clearComponents) {
       // Converting a component-bearing type to a non-component one deletes its components. When

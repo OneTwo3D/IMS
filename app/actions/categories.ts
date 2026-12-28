@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 
 import { db } from '@/lib/db'
+import { copyCategoryLinks, linkPrimaryCategoryOf } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import {
@@ -241,6 +242,11 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
         data: { categoryId: target.parentId },
       })
       reassignedProducts = updated.count
+      // The category links follow to the parent too (the deleted category's own go with it); the second call covers a link made just now.
+      if (target.parentId) {
+        await copyCategoryLinks(tx, target.id, target.parentId)
+        await linkPrimaryCategoryOf(tx, target.parentId)
+      }
 
       // Delete the target.
       await tx.productCategory.delete({ where: { id: target.id } })

@@ -1,6 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { barcodeTwinMessage, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { barcodeVariants } from '@/lib/products/scan-code'
+import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
 import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
@@ -234,6 +235,7 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         const rows = await tx.$queryRaw<Array<{ id: string }>>(buildBatchUpdateSql(allowed, columns))
         // The sync the edit owes, recorded in the SAME transaction: the edit and the obligation commit or roll back together,
         // and nothing is pushed to a vendor from here. The product-sync-marks cron drains these in small batches.
+        if (columns.some((column) => column.field === 'categoryId')) await linkPrimaryCategories(tx, rows.map((row) => row.id))
         if (rows.length > 0) await tx.$executeRaw(buildSyncMarkSql(rows.map((row) => row.id), options?.markWarehouse === true))
         return rows
       }, { timeout: 60_000, maxWait: 10_000 })
