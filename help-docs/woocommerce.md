@@ -916,7 +916,7 @@ The four helper-plugin routes are signed with the webhook secret over the timest
 
 ### Product master reads (plugin 1.8.0, for the product import)
 
-Three more `GET` routes of the helper plugin, signed like the cart reference reads (the `page` of the paged ones is signed with the path), from which the product import of the IMS will take its data. No program calls them yet. **They work only with plugin 1.8.0 installed on the store**; the IMS refuses an older version by name. They change nothing in the shop (apart from the one-time number of a signed read) and return no customer, order or user data.
+Three more `GET` routes of the helper plugin, signed like the cart reference reads (the `page` of the paged ones is signed with the path), from which the product import of the IMS (`npm run product-master:import`, run by hand) takes its data. **They work only with plugin 1.8.0 installed on the store**; the IMS refuses an older version by name. They change nothing in the shop (apart from the one-time number of a signed read) and return no customer, order or user data.
 
 | Read | What is returned |
 |---|---|

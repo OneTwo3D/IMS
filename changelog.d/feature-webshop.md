@@ -159,3 +159,7 @@
 
 - Helper plugin 1.8.0 with three signed reads for product data, translations and terms; no program calls them yet. The plugin on the shop is not updated by a release.
 - Links between the shop's terms and the brands, tags, categories, attributes and values of the IMS (one database migration, a new table), and a way for the import to write them and what products hold without overwriting what the IMS masters.
+
+### Import of product master data (built, run by hand)
+
+- `npm run product-master:import` reads products, translations, categories, brands, tags, attributes, search fields and pictures from the shop. Without `--apply` it only reports what it would do and what needs a decision; with it, it writes them into the IMS and makes a first publication. It only reads the shop, is refused while the product editor is off, and needs helper plugin 1.8.0 on the shop.

@@ -31,9 +31,11 @@ Each group has one master, `woo` or `ims`:
 - **Import.** For a group mastered by WooCommerce, the WooCommerce import writes the fields into the IMS. For a group mastered by the IMS, the import leaves them alone, also when somebody edited them in WooCommerce.
 - **Push.** Only a group mastered by the IMS is pushed to WooCommerce.
 
-The import and the push do not yet read the map. Until the push reads it, the WooCommerce product direction setting (`wc_sync_product_direction`) alone decides what is sent to WooCommerce.
+The import of product master data (below) reads the map. The push does not yet. Until the push reads it, the WooCommerce product direction setting (`wc_sync_product_direction`) alone decides what is sent to WooCommerce.
 
 The map is stored in the setting `product_master_groups`, a JSON object of group to `woo` or `ims`. A group that is not named is `woo`. When the setting is absent or cannot be read, every group is `woo`, so nothing is pushed by mistake. No settings screen and no command writes it; the cut-over that will write it is not built yet.
+
+A second setting, `product_master_groups_once_ims`, is a JSON list of the groups the IMS has mastered at some time. The cut-over is to add to it; nothing writes it yet. The import overwrites stored rows of such a group, after it is given back to WooCommerce, only when the group is named to it (below). A list that cannot be read counts as every group.
 
 `identity`, `prices` and `identifiers` cannot be mastered by the IMS while WooCommerce product sync is off (`wc_sync_product_enabled`) or its direction is from WooCommerce (`wc_sync_product_direction` is `from_wc`, unset or unreadable).
 
@@ -85,10 +87,67 @@ Code: `lib/domain/product-master/taxonomy/`, actions in `app/actions/product-tax
 - **Who may write.** What a product holds, and everything English, is in the `taxonomy` group; names and descriptions in the other languages are in `translations`. While WooCommerce masters the group, saves are refused with `not_master`. The import has its own way in (below).
 - **The import's way in** (`lib/domain/product-master/import/taxonomy.ts`). Brands, tags, attributes, values, category texts and what a product holds are written through the same setters as a person's saves, with the same validation, locks and guards, through a second door that no screen or action can ask for. It is not refused with `not_master` while WooCommerce masters a group. What the IMS masters is not written: every entry names it in `kept`, and a brand, tag, attribute, value or category that exists is answered with its id and linked even when nothing of it is written. `ims_master` refuses only a row that would have to be created, and a change to what a product holds. An attribute that exists keeps its unit, whether it is filterable and its kind of swatch; a value keeps a colour the import does not give; languages and search fields the import does not give stay. An import that finds no link takes the row with the same name (brand, tag) or code (attribute, value); an attribute or value whose English label differs, apart from letter case and surrounding space, is refused with `name_taken` and keeps its label. An attribute or value a product names in its own words (it has no term of the shop) creates a row that is missing and changes none that is there, no label in any language, colour, type or position; `kept` names where it differs. The code of an imported attribute or value is made from its English label by one rule (`codeOf`), the same for the old variant options, never from the shop's slug; a linked row keeps its code. What the IMS keeps is taken out before `in_use` and `name_taken` are decided. The import finding no category changes nothing: the product's category and category links stay, and `kept` names them where there were any. A save that changes nothing writes nothing.
 - **Switching a group to `ims`** is done only while no import runs: a map that was never stored has no row that a save could hold against the switch.
-- **Who entered a row is not recorded.** What a person enters is protected by group alone: while the IMS masters a group the import does not write it. A group that goes back from `ims` to `woo` loses that protection. It is made safe outside the setters, and none of this is built yet: whatever writes `product_master_groups` records that a group was once `ims`, and the program that applies the import overwrites existing rows of such a group only after an explicit confirmation, its plan listing those rows and the differences. The writer of `product_master_groups` also has to allow for a map that was never stored: a save in flight holds the stored row against a change, and there is no row to hold before the first one. A primary category set by hand while WooCommerce masters `taxonomy` is replaced by the shop's, as the WooCommerce import does today; the plan of the import lists those products.
+- **Who entered a row is not recorded.** What a person enters is protected by group alone: while the IMS masters a group the import does not write it. A group that goes back from `ims` to `woo` loses that protection. It is made safe outside the setters, and none of this is built yet: whatever writes `product_master_groups` records that a group was once `ims`, and the import overwrites existing rows of such a group only after an explicit confirmation (`--confirm-overwrite`), its plan listing those rows and the differences. The writer of `product_master_groups` also has to allow for a map that was never stored: a save in flight holds the stored row against a change, and there is no row to hold before the first one. A primary category set by hand while WooCommerce masters `taxonomy` is replaced by the shop's, as the WooCommerce import does today; the plan of the import lists those products.
 - **Term links** (`shopping_term_links`): which WooCommerce term is which brand, tag, category, attribute or value, one link per connector, kind and term id, with the term's language; several terms (one per language) name one row. An attribute is linked by its taxonomy name (`pa_...`); an attribute a product names in its own words has no term and no link. A term that is linked does not move to another row (`conflict`), so a term renamed in the shop is still found. Deleting a brand, tag, category, attribute or value, a value with its attribute included, deletes its links (database triggers). Links of terms the shop no longer has are removed by `removeLinksOfGoneTerms`, only against the complete list of terms and only for brands, tags, categories and values; no program calls it yet.
 - **Old variant options.** `attributesFromOptions` (`import/options.ts`) reads a variable product's `product_options` and its variants' names into list attributes used for variations. A variant whose name is not exactly one combination, in whatever order of the options it is read, gets no values (those with several readings are listed with them), neither do variants whose names read as the same combination (they are listed), and options that cannot have one code each are refused. A `+` that a code would lose is written `plus` (`PLA+` is `pla-plus`). It writes nothing.
-- **Not built.** Picture logos and picture swatches cannot be uploaded (the media store holds product pictures only), so a picture swatch shows as missing. Tags have no screen; it comes with the product editor screens. The earlier product options and the values of variants are not moved into attributes. No program runs the import yet, so the tables are filled by nothing.
+- **Not built.** Picture logos and picture swatches cannot be uploaded (the media store holds product pictures only), so a picture swatch shows as missing. Tags have no screen; it comes with the product editor screens. The earlier product options stay as they are; the import reads them into attributes and leaves them in place.
+
+## The import from WooCommerce
+
+`npm run product-master:import` copies the products of the connected shop, with their translations, into the IMS. It only reads the shop (helper plugin 1.8.0 or later, see [WooCommerce](woocommerce.md#product-master-reads-plugin-180-for-the-product-import)). Code: `lib/domain/product-master/import/`, `scripts/import-product-master.ts`.
+
+```bash
+npm run product-master:import -- [--plan] [--report <file>]
+npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--report <file>]
+```
+
+- **Without `--apply` nothing is written to the database.** The screen shows counts and the first five lines of each list; `--report` writes every line to a JSON file readable only by its owner.
+- **It is refused** while `product_editor_enabled` is off, in maintenance mode, and while another run is going. The media store (`PRODUCT_MEDIA_STORAGE_DIR`) has to be set before pictures can be applied.
+- **The shop is read whole first**, every product, variation and term, also with `--limit` and `--product`. When a page or a product cannot be read, or fewer entries arrive than the shop counts, the plan says it is incomplete and `--apply` writes nothing. A product that stays unreadable holds up the whole import until it is put right in the shop. A product the shop answers as gone is only listed.
+- **Order.** Categories, brands, tags, attributes and values, then one product after another, a parent before its variants. Texts are sanitised as on every save; a video, frame, `[video]` or `[embed]` becomes a paragraph holding its address when that is https and the shop's own, YouTube or Vimeo, and is left out otherwise.
+- **What is written.** Products are matched by SKU; none is created. Each language gets a copy, approved: `imported` in English, `machine` for a translation that still is the machine's, else `person` and locked, so the import does not replace it again. A translation of an older English text, or one the shop can say nothing about, is marked outdated. Pictures are fetched once and shared by the languages. A GTIN is stored only where the product has no barcode. A product hidden in the shop is not listed in the webshop; "catalogue only" and "search only" stay visible. Every product with an approved English copy gets a first publication, where the shop masters content, search fields, translations, pictures and taxonomy; later changes are not published by the import.
+- **Old variant options** are read only for variable products the shop does not have.
+- **A second run** with nothing changed writes nothing. A stopped run is started again.
+- **A group the IMS masters is never written.** A group it mastered before is written only when named with `--confirm-overwrite <group>`; without that the run is refused before anything is written.
+- **Not followed:** a picture removed or reordered in the shop, a new file behind an unchanged picture address, and an attribute of a product's own that the shop no longer lists. A category renamed in the shop keeps the IMS category it is linked to, and is listed.
+
+Exit codes: 0 done; 3 refused or wrong usage; 4 something was busy, run again; 5 something was not imported, the plan is incomplete, or the run failed.
+
+### The lists of the plan
+
+Whoever starts the import reads them before `--apply`. "Shop" means the fix is made in WooCommerce and the plan is run again.
+
+| List | What it means | What to do |
+|---|---|---|
+| orphans | A translation group without an English product, with a SKU the IMS does not have, or whose copies have different SKUs | Shop (or add the product to the IMS) |
+| missing languages | Products without a German, French or Spanish copy | Translate in the shop, or accept |
+| `refused` | A record of the shop could not be read and is left out | Shop; developer where the text names a field |
+| `notInIms` | A SKU the IMS cannot match, or matches differently (variant under another parent, two products with one SKU) | Put the SKU right on one side |
+| `nameTaken` | A shop term whose name or code belongs to another one | Rename or merge in the shop |
+| `sameCode`, `noCode`, `equalLabels`, `attributeSameLabel` | Attribute or value labels that cannot be told apart, or give no code | Rename in the shop. Two attributes with one English label are never joined |
+| `attributesRefused`, `ambiguousNames`, `repeatedValues`, `noValues`, `notAssigned` | Variants or products that get no values, or not all of what they hold | Put the options or variant names right; assign by hand where the IMS is the master |
+| `storedDiffers`, `ownTranslationsDiffer` | A stored attribute, or a translation, differs between sources | Check; the most frequent translation is taken |
+| `notImported`, `slugTwoLanguages`, `variationsWithoutLanguage` | Terms or variations the shop holds incompletely | Shop |
+| `noindex`, `visibility`, `unpublishedInShop` | Pages hidden from search engines, catalogue-only or search-only products, products not published | Check that this is meant |
+| `gtinRefused`, `gtinDifferent` | A GTIN that is wrong or taken, or differs from the stored barcode | Check the product itself |
+| `swatches`, `severalBrands` | What is taken only in part | Nothing, unless the choice is wrong |
+| `shortcodesRemoved`, `shortcodesUnknown`, `textLost`, `videos`, `videosLeftOut` | What happens to the text of a description | Read; edit the text in the shop where it matters |
+| `slugChanged`, `slugTaken`, `invalidText` | Addresses written differently, or a copy that cannot be saved | Shop |
+| `picturesWithoutFile`, `picturesOnlyInCopy` | Pictures that are not imported | Upload in the shop |
+| `translationStateUnknown`, `staleTranslations` | Translations marked as edited by a person or outdated | Re-translate, or approve later in the IMS |
+| `categoryRenamed`, `primaryChanges` | The category tree or a primary category differs | Check before applying |
+| `imsDifferences` | What differs for a group the IMS masters or mastered before | Decide before `--confirm-overwrite` |
+
+### The lists of a run
+
+| List | What it means |
+|---|---|
+| `failed` | Not imported; put it right and run again (exit code 5) |
+| `busy` | Something else was writing; run again (exit code 4) |
+| `keptByIms` | The IMS is the master. Not a failure |
+| `ownDiffers` | A product's own attribute differs from the stored one, which stays. Shown on every run |
+| `keptByPerson` | A person has edited that copy. Not a failure |
+| `keptCategories` | The shop gives no category, so the stored ones stay |
 
 ## Pictures and downloads
 
