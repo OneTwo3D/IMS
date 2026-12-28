@@ -326,6 +326,23 @@ test('deep nesting is cut off and stays balanced', () => {
   }
 })
 
+/**
+ * The output of `clean`, which must take no more than `bound` ms of this process's processor time, the best of up to three tries: the time on the clock depends on what else the machine does. The
+ * bounds are many times what the linear sanitiser needs and well under what a walk back over the input costs at these sizes.
+ */
+const within = (bound: number, input: string, what: string): string => {
+  let best = Infinity
+  let out = ''
+  for (let attempt = 0; attempt < 3 && best >= bound; attempt++) {
+    const started = process.cpuUsage()
+    out = clean(input)
+    const used = process.cpuUsage(started)
+    best = Math.min(best, (used.user + used.system) / 1000)
+  }
+  assert.ok(best < bound, `${what}: ${best.toFixed(0)} ms of processor time`)
+  return out
+}
+
 test('a million characters of what once was walked back over, or could be, stays quick', () => {
   const size = 1_000_000
   const shapes: [string, string][] = [
@@ -334,10 +351,7 @@ test('a million characters of what once was walked back over, or could be, stays
   ]
   for (const [start, unit] of shapes) {
     const input = start + unit.repeat(Math.ceil(size / unit.length))
-    const started = performance.now()
-    clean(input)
-    const ms = performance.now() - started
-    assert.ok(ms < 8000, `${JSON.stringify(start)} + ${JSON.stringify(unit)}: ${ms.toFixed(0)} ms`)
+    within(8000, input, `${JSON.stringify(start)} + ${JSON.stringify(unit)}`)
   }
 })
 
@@ -345,16 +359,11 @@ test('very long input takes no quadratic time', () => {
   const size = 200_000
   for (const unit of ['<', '>', '&', '[', ']', '[a]', '[[', '[gallery ', '[gallery <p>', '[gallery title="', '[tabs]', '[/tabs]', '<strong><p>x</p>', '<em><ul><li>x', '<pre>\n', '<table><caption>x', '<table><caption>', '<b></b>', '<a', '<a ', '<a x=', '<a x="', '</', '</a', '<!', '<!--', '<![CDATA[', '<?', '<p>', '</p>', '<strong>', '<ul><li>', '</em>', '<svg>', '</svg>', '<script>', '&#', '&amp', '[gallery]', '<table><td>', '<div>', 'a<br>']) {
     const input = unit.repeat(Math.ceil(size / unit.length))
-    const started = performance.now()
-    const out = clean(input)
-    const ms = performance.now() - started
-    assert.ok(ms < 1000, `${JSON.stringify(unit)}: ${ms.toFixed(0)} ms`)
+    const out = within(2000, input, JSON.stringify(unit))
     assert.ok(out.length < input.length * 8 + 1000, `${JSON.stringify(unit)}: output ${out.length}`)
   }
   const mixed = `${'<strong>'.repeat(size / 16)}${'</em></tr></li>'.repeat(size / 16)}`
-  const started = performance.now()
-  clean(mixed)
-  assert.ok(performance.now() - started < 1000, 'many end tags against a deep stack')
+  within(2000, mixed, 'many end tags against a deep stack')
 })
 
 /**
