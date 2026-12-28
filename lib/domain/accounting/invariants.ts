@@ -250,7 +250,27 @@ type ShipmentAccountingRow = {
     revenueDeferredDate: Date | string | null
     unearnedRevenueAmount?: DecimalLike
     inventoryAllocatedDate: Date | string | null
+    /** Every refund, deleted ones too: a deleted full refund is what cleared the mark. */
+    refunds?: Array<{ createdAt: Date | string; unearnedReversedAmount: DecimalLike; unearnedReversalParkedAmount: DecimalLike }>
   }
+}
+
+/**
+ * Costed straight from Inventory AFTER a full refund cleared the deferral mark, so there was no revenue left to record on it.
+ * A shipment costed straight from Inventory BEFORE the order was deferred looks the same but should carry revenue. The two are
+ * told apart by a refund that had already taken deferred revenue back when the shipment was costed: the order was deferred by
+ * then, and a shipment is only costed this way while the mark is not standing.
+ */
+function costedAfterMarkCleared(shipment: ShipmentAccountingRow): boolean {
+  const costedAt = shipment.cogsRelievedFromInventoryAt
+  if (costedAt == null || !isDeferralMarkCleared({
+    revenueDeferredDate: shipment.order.revenueDeferredDate,
+    unearnedRevenueAmount: shipment.order.unearnedRevenueAmount ?? null,
+  })) return false
+  return (shipment.order.refunds ?? []).some((refund) => (
+    new Date(refund.createdAt) < new Date(costedAt)
+    && decimalToNumber(refund.unearnedReversedAmount ?? 0) + decimalToNumber(refund.unearnedReversalParkedAmount ?? 0) > 0
+  ))
 }
 
 type AccountingSyncLogRow = {
@@ -808,12 +828,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       })
     }
 
-    // Costed on shipment after a full refund cleared the deferral mark: there is no revenue left to record on it.
-    const costedAfterRefund = shipment.cogsRelievedFromInventoryAt != null && isDeferralMarkCleared({
-      revenueDeferredDate: shipment.order.revenueDeferredDate,
-      unearnedRevenueAmount: shipment.order.unearnedRevenueAmount ?? null,
-    })
-    if (decimalToNumber(shipment.revenueRecognizedAmount) <= 0 && !costedAfterRefund) {
+    if (decimalToNumber(shipment.revenueRecognizedAmount) <= 0 && !costedAfterMarkCleared(shipment)) {
       findings.push({
         severity: 'critical',
         code: 'shipment_posted_missing_revenue_amount',
@@ -2023,6 +2038,7 @@ export async function collectAccountingInvariantRows(
             revenueDeferredDate: true,
             unearnedRevenueAmount: true,
             inventoryAllocatedDate: true,
+            refunds: { select: { createdAt: true, unearnedReversedAmount: true, unearnedReversalParkedAmount: true } },
           },
         },
       },

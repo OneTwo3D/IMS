@@ -377,6 +377,23 @@ test('shipments costed before payment count as recognised: nothing is called str
   }))
 })
 
+test('a shipment costed before payment that recorded no revenue is still reported after a full refund is deleted', { skip }, async () => {
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: null } })
+    await s.ship(2)
+    await s.batch()
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: new Date() } })
+    await s.batch()
+    await s.ship()
+    await s.batch()
+    await fullRefundThenDelete(s)
+    assert.ok(!(await codes(s)).includes('shipment_posted_missing_revenue_amount'))
+    const early = await s.db.shipment.updateMany({ where: { orderId: s.orderId, cogsRelievedFromInventoryAt: { not: null } }, data: { revenueRecognizedAmount: 0 } })
+    assert.equal(early.count, 1, 'only the shipment made before payment was costed straight from Inventory')
+    assert.ok((await codes(s)).includes('shipment_posted_missing_revenue_amount'))
+  }))
+})
+
 test('the stuck Unearned amount is still named after the goods are then shipped', { skip }, async () => {
   await withShopOrder({ stock: 0 }, (s) => withRefundDelete(s, async () => {
     await s.batch()
