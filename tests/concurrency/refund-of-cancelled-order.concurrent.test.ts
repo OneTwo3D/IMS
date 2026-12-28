@@ -66,7 +66,11 @@ async function ownRows(db: ShopRefundScenario['db'], orderId: string, startedAt:
   return { OR: [{ type: { in: [...BATCH_TYPES] }, createdAt: { gte: startedAt } }, { referenceId: { in: [orderId, ...refunds.map((refund) => refund.id)] } }] }
 }
 
-async function world(s: ShopRefundScenario, options: { invoicePosted: boolean }) {
+/** `asserted`: an operator settled the invoice as posted with a typed document id; `asserted-not-posted`: as not posted. Both through the settlement action. */
+type InvoicePosted = boolean | 'asserted' | 'asserted-not-posted'
+const typedDocument = (orderId: string) => `DOC-${orderId}`
+
+async function world(s: ShopRefundScenario, options: { invoicePosted: InvoicePosted }) {
   const { db } = s
   await mockRemotes()
   const startedAt = new Date()
@@ -75,7 +79,16 @@ async function world(s: ShopRefundScenario, options: { invoicePosted: boolean })
   await db.salesOrderLine.updateMany({ where: { orderId: s.orderId }, data: { taxRateId: zero.id } })
   const externalOrderId = String(nextExternalId++)
   await db.shoppingOrderLink.create({ data: { orderId: s.orderId, connector: 'woocommerce', externalOrderId } })
-  if (options.invoicePosted) {
+  if (typeof options.invoicePosted === 'string') {
+    await db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
+    const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'FAILED', attemptRevision: 1, referenceType: 'SalesOrder', referenceId: s.orderId, payload: { invoiceNumber: 'posted', lines: [] } }, select: { id: true } })
+    const { settleAccountingSyncRow } = await import('@/app/actions/accounting-settlement')
+    const settled = await settleAccountingSyncRow(row.id, {
+      observedAttemptRevision: 1, observedStatus: 'FAILED',
+      ...(options.invoicePosted === 'asserted' ? { outcome: 'POSTED', externalTransactionId: typedDocument(s.orderId) } : { outcome: 'NOT_POSTED', reason: 'not in the ledger' }),
+    })
+    assert.equal(settled.success, true, JSON.stringify(settled))
+  } else if (options.invoicePosted) {
     await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: s.orderId, payload: { invoiceNumber: 'posted', lines: [] } } })
   } else {
     await db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
@@ -132,7 +145,7 @@ async function world(s: ShopRefundScenario, options: { invoicePosted: boolean })
   return { s, db, startedAt, externalOrderId, actions, INTERNAL_ACTION_BYPASS, nightly, cancelByShop, operatorRefund, deliverShopRefund, shopRefundId, parks, releaseJob, measure, zeroId: zero.id }
 }
 
-async function withOrder(options: { invoicePosted: boolean }, body: (w: World) => Promise<void>) {
+async function withOrder(options: { invoicePosted: InvoicePosted }, body: (w: World) => Promise<void>) {
   const rig = await openShopRefundRig()
   const s = await shopRefundScenario(rig, { ordered: 4 })
   const { db } = s
@@ -436,6 +449,68 @@ for (const [name, shape] of Object.entries(SHAPES)) {
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// AN INVOICE AN OPERATOR RECORDED AS POSTED, by typing its document id. The document is claimed to exist, so a cancellation must not orphan it.
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+const cancelByHand = (w: World) => w.actions.applySalesOrderStatusTransition(w.s.orderId, 'CANCELLED', undefined, { pushStatusToWooCommerce: false })
+const statusOf = async (w: World) => (await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId } })).status
+
+test('a manual cancel is refused for an invoice recorded as posted by an operator, and works after a full refund', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: 'asserted' }, async (w) => {
+    const before = await statusOf(w)
+    const refused = await cancelByHand(w)
+    say(t, 'refused', refused)
+    assert.equal(refused.success, false)
+    assert.match((refused as { error: string }).error, new RegExp(`operator recorded .*xero.*document ${typedDocument(w.s.orderId)}.*Refund the order in full first`))
+    assert.equal(await statusOf(w), before, 'nothing changed')
+    // The step the refusal names: offered on an order with no shop, and it raises the credit note.
+    const { readRefundBeforeCancel } = await import('@/lib/domain/sales/refund-before-cancel')
+    const links = await w.db.shoppingOrderLink.findMany({ where: { orderId: w.s.orderId } })
+    await w.db.shoppingOrderLink.deleteMany({ where: { orderId: w.s.orderId } })
+    assert.equal(await readRefundBeforeCancel(w.db, w.s.orderId), true, 'the order page offers Refund')
+    await w.db.shoppingOrderLink.createMany({ data: links })
+    const made = await w.operatorRefund()
+    assert.equal(made.success, true, JSON.stringify(made))
+    const after = await w.measure()
+    say(t, 'refunded', after)
+    assert.deepEqual([after.creditNotes, after.credited, after.refundStatus], [1, 40, 'FULL'])
+    const cancelled = await cancelByHand(w)
+    assert.equal(cancelled.success, true, JSON.stringify(cancelled))
+    assert.equal(await statusOf(w), 'CANCELLED')
+    assert.deepEqual(await task(w), [])
+  })
+})
+
+test('a shop cancel follows the shop and asks for the operator-recorded invoice to be credited; "Record manually" credits it', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: 'asserted' }, async (w) => {
+    await w.cancelByShop()
+    const [open] = await task(w)
+    say(t, 'task', open)
+    assert.equal(open?.status, 'OPEN')
+    assert.match(open!.queryText, new RegExp(`operator recorded .*xero.*document ${typedDocument(w.s.orderId)}`))
+    assert.equal((await w.deliverShopRefund()).outcome, 'quarantined-refusal')
+    const park = await parkRow(w)
+    const { recordRefundParkManually, getExceptionInboxData } = await exceptions()
+    const row = (await getExceptionInboxData()).refundSyncParks.find((r) => r.id === park.id)!
+    assert.equal(row.noCreditNoteAllowed, false, 'a credit note must be named: the ledger may hold the invoice')
+    const recorded = await recordRefundParkManually(park.id, [{ lineId: w.s.lineId, lineKind: 'sale', grossAmountForeign: 40 }], 'refunded in the shop', { confirmNotAlreadyCredited: true })
+    assert.equal(recorded.success, true, JSON.stringify(recorded))
+    const books = await ledger(w)
+    say(t, 'books', books)
+    assert.equal(books.credited, 40)
+    assert.equal((await task(w))[0]!.status, 'DONE')
+  })
+})
+
+test('an invoice an operator recorded as NOT posted does not block a manual cancel and raises no task', { skip, timeout: 300_000 }, async () => {
+  await withOrder({ invoicePosted: 'asserted-not-posted' }, async (w) => {
+    const cancelled = await cancelByHand(w)
+    assert.equal(cancelled.success, true, JSON.stringify(cancelled))
+    assert.deepEqual(await task(w), [])
+  })
+})
 
 test('Record manually is refused without a posted invoice; "Settled outside IMS" closes the refund with no credit note', { skip, timeout: 300_000 }, async (t) => {
   await withOrder({ invoicePosted: false }, async (w) => {

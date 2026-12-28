@@ -34,25 +34,25 @@ function stubTx(rows: { sync?: { id: string; connector: string; type: string } |
   }
 }
 
-test('posted-invoice detection selects proven ledger facts (never a bare FAILED id) and carves out a verified reversal', async () => {
+test('posted-invoice detection selects proven ledger facts and operator-typed ids (never a bare FAILED id) and carves out a verified reversal', async () => {
   const { tx, calls } = stubTx({ sync: { id: 's1', connector: 'xero', type: 'SALES_INVOICE' } })
   const found = await findPostedSalesInvoiceSync(tx, 'order-1')
   assert.equal(found?.id, 's1')
   const where = JSON.stringify(calls[0].where)
-  // Connector writeback or operator release only: an asserted row or a FAILED row that merely carries an id is not a ledger fact ...
+  // Connector writeback, operator release, or an operator's typed id: a FAILED row that merely carries a connector id is none of these ...
+  assert.match(where, /"settlementBasis":"OPERATOR_ASSERTION"/)
   assert.match(where, /"settlementBasis":"OPERATOR_RELEASE"/)
   assert.match(where, /"status":"SYNCED"/)
   // ... and a row whose cancellation the connector verified is excluded.
   assert.match(where, /"settlementBasis":\{"not":"VERIFIED_REVERSAL"\}/)
 })
 
-test('a WooCommerce invoice number is never read as a posted invoice; only the proven-ledger-fact predicate decides', async () => {
+test('a WooCommerce invoice number is never read as a posted invoice; only the sync rows decide', async () => {
   const { tx, calls } = stubTx({ order: { invoiceNumber: 'INV-7', shoppingLinks: [{ connector: 'woocommerce' }] } })
   assert.equal(await findPostedSalesInvoiceSync(tx, 'order-1'), null)
   assert.equal(calls.length, 1, 'one ledger query and no order-number fallback')
   const where = JSON.stringify(calls[0].where)
   assert.match(where, /"settlementBasis":"OPERATOR_RELEASE"/, 'proven-ledger-fact basis (connector or release)')
-  assert.doesNotMatch(where, /"OPERATOR_ASSERTION"/)
 })
 
 test('the Group B transaction carries explicit maxWait/timeout options', () => {
