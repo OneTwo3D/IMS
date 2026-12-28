@@ -73,6 +73,7 @@ import { resolveSchemePostingSnapshot } from '@/lib/domain/sales/refund-scheme-p
 import {
   RATE_EPSILON,
   chargedShippingMoney,
+  chargedShippingSnapshot,
   creditNoteLineTaxTypeResolver,
   creditNotePostedNet,
   postedCreditNoteAggregateCheck,
@@ -5503,6 +5504,8 @@ export async function createSalesOrderRefund(
         pricesIncludeVat: true,
         discountRestatement: true,
         discountTaxSplit: true,
+        editedInImsAt: true,
+        wcLineBaseline: true,
         revenueDeferredDate: true,
         unearnedRevenueAmount: true,
         revenueDeferralUnwoundAmount: true,
@@ -6589,19 +6592,10 @@ export async function createSalesOrderRefund(
         }),
         postedInvoiceCodes,
       )
-      // Codex r6 #3: a WooCommerce-imported order's total VAT is the plain sum of its components, so
-      // its coupon residual has no VAT netted off it. Read from the order's own provenance.
-      const orderTaxIsSumOfComponents = hasImportedWooLink(so.shoppingLinks)
       // The order's shipping leg, from its own money. IMS stores no shipping-VAT column, so the VAT half
-      // is the money on the order that is on none of its lines — see ChargedShippingSnapshot.
-      const chargedShipping = {
-        currency: so.currency,
-        netForeign: so.shippingForeign,
-        orderTaxForeign: so.taxForeign,
-        lineTaxForeign: so.lines.map((salesLine) => salesLine.taxForeign),
-        orderDiscountAmount: so.discountAmount,
-        orderTaxIsSumOfComponents,
-      }
+      // is the money on the order that is on none of its lines — see chargedShippingSnapshot.
+      const chargedShipping = chargedShippingSnapshot(so)
+      const { orderTaxIsSumOfComponents } = chargedShipping
       const salesLineMoneyById = new Map(so.lines.map((salesLine) => [salesLine.id, salesLine]))
       // An UNLINKED sale amount (a monetary-only storefront refund, an itemised line that matched no
       // IMS line) posts under the order's SINGLE SAFE identity — which exists only because every line
@@ -7737,6 +7731,9 @@ export async function fenceRetryPostedTax(
     taxForeign: DecimalInput
     shippingForeign: DecimalInput
     discountAmount: DecimalInput
+    discountTaxSplit: unknown
+    editedInImsAt: Date | string | null
+    wcLineBaseline: unknown
     /** The order's default rate BY NAME — the poster's last fallback, resolved the same way here. */
     taxRateName: string | null
     /** The posted invoice's id: the retry prices and resolves a line with no snapshot on the codes that invoice was posted with. */
@@ -7747,6 +7744,7 @@ export async function fenceRetryPostedTax(
       productId: string | null
       totalForeign: DecimalInput
       taxForeign: DecimalInput
+      externalLineItemId: unknown
       taxRateId?: string | null
       /** The line's own TaxRate, for the re-derivation the poster does on a line with no snapshot. */
       taxRate: { accountingTaxType: string | null; reverseCharge: boolean | null } | null
@@ -7771,15 +7769,8 @@ export async function fenceRetryPostedTax(
     }),
     postedCodes,
   )
-  const orderTaxIsSumOfComponents = hasImportedWooLink(order.shoppingLinks)
-  const chargedShipping = {
-    currency: order.currency,
-    netForeign: order.shippingForeign,
-    orderTaxForeign: order.taxForeign,
-    lineTaxForeign: order.lines.map((salesLine) => salesLine.taxForeign),
-    orderDiscountAmount: order.discountAmount,
-    orderTaxIsSumOfComponents,
-  }
+  const chargedShipping = chargedShippingSnapshot(order)
+  const { orderTaxIsSumOfComponents } = chargedShipping
   const salesLineMoneyById = new Map(order.lines.map((salesLine) => [salesLine.id, salesLine]))
   const orderGoodsAggregate = {
     netForeign: order.lines.reduce((sum, salesLine) => sum.add(toDecimal(salesLine.totalForeign)), toDecimal(0)),
@@ -8094,6 +8085,9 @@ export async function retrySalesOrderRefundAccounting(
               taxForeign: true,
               shippingForeign: true,
               discountAmount: true,
+              discountTaxSplit: true,
+              editedInImsAt: true,
+              wcLineBaseline: true,
               shoppingLinks: { select: { connector: true, handLinked: true } },
               // o3d-w00 (Codex r10 #2): the order's default rate name and each line's own TaxRate — the
               // two things the credit-note payload builder falls back to for a line with no snapshot.
@@ -8106,6 +8100,7 @@ export async function retrySalesOrderRefundAccounting(
                   productId: true,
                   totalForeign: true,
                   taxForeign: true,
+                  externalLineItemId: true,
                   taxRateId: true,
                   taxRate: { select: { accountingTaxType: true, reverseCharge: true } },
                 },

@@ -148,6 +148,8 @@ import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { giftCardAdviceText, type GiftCardAdvice } from '@/lib/domain/sales/gift-card-refund-rules'
 import { currencyMinorUnits, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 
 /**
  * TaxRate.rate is Decimal(5,4), so two STORED rates that differ by less than half of the last stored
@@ -280,6 +282,11 @@ export type ChargedShippingSnapshot = {
   /** SalesOrder.discountAmount — an order-level discount whose VAT may be netted off orderTaxForeign. */
   orderDiscountAmount?: DecimalInput
   /**
+   * The VAT (order currency) of each group of the stored discount split (SalesOrder.discountTaxSplit), where the order has one: exactly what the IMS order writer took off orderTaxForeign for the
+   * discount, so adding it back leaves the lines' and shipping's VAT, whatever the order's origin. Null when the order stores no split.
+   */
+  discountSplitTaxForeign?: readonly DecimalInput[] | null
+  /**
    * Codex r6 #3: TRUE when `orderTaxForeign` is the plain SUM of every component's VAT — each line's
    * plus each shipping line's — with nothing netted off it. That is what the WooCommerce importer
    * builds (`computeWcOrderForeignTotals`), and it makes the residue shipping's VAT whatever
@@ -410,6 +417,40 @@ function chargedShippingRateFromSnapshot(snapshot: ChargedShippingSnapshot | nul
 }
 
 /**
+ * THE ONE BUILDER of what an order records about its shipping VAT, for every reader of it: the refund writer, the accounting retry and the Sync > Exceptions inbox. Each field of the order is
+ * required, so a caller whose read misses one does not compile.
+ *
+ * `orderTaxIsSumOfComponents` holds for an order the WooCommerce import wrote, and stops holding once its lines are edited in IMS with no discount split stored: the IMS writer prices the whole
+ * order again and takes the discount's VAT off the total at the header rate, so with a discount the shipping VAT can no longer be read, as on an order made in IMS. A line edit shows as the
+ * baseline taken at the first one (wcLineBaseline) or, on a draft (which takes no baseline and whose lines are rewritten), as an IMS edit with no line left that the shop sent.
+ */
+export function chargedShippingSnapshot(order: {
+  currency: string
+  shippingForeign: DecimalInput
+  taxForeign: DecimalInput
+  discountAmount: DecimalInput
+  discountTaxSplit: unknown
+  editedInImsAt: Date | string | null
+  wcLineBaseline: unknown
+  shoppingLinks: readonly ShoppingLinkBasis[]
+  lines: readonly { taxForeign: DecimalInput; externalLineItemId: unknown }[]
+}): ChargedShippingSnapshot {
+  const split = parseDiscountTaxSplit(order.discountTaxSplit)
+  const linesEditedInIms = order.wcLineBaseline != null ||
+    (order.editedInImsAt != null && order.lines.every((line) => line.externalLineItemId == null))
+  return {
+    currency: order.currency,
+    netForeign: order.shippingForeign,
+    orderTaxForeign: order.taxForeign,
+    lineTaxForeign: order.lines.map((line) => line.taxForeign),
+    orderDiscountAmount: order.discountAmount,
+    discountSplitTaxForeign: split ? split.map((entry) => entry.taxForeign) : null,
+    // With a split stored the answer does not depend on this for the shipping leg; it stays true there so that the chargeback's combined shipping-and-discount check, which prices both at one rate, is not newly run on an imported order.
+    orderTaxIsSumOfComponents: hasImportedWooLink(order.shoppingLinks) && !(linesEditedInIms && split == null),
+  }
+}
+
+/**
  * o3d-w00 (Codex r7): the shipping leg's NET and its VAT, before either is turned into a rate.
  *
  * Split out of the rate derivation because the writer's fence compares in money (see
@@ -454,7 +495,9 @@ export function chargedShippingMoney(snapshot: ChargedShippingSnapshot | null | 
   // createSalesOrder does; the WooCommerce importer does not (it sums the components and allocates
   // coupon money into the lines), so on a WC order the residue is shipping's VAT discount or no
   // discount, and refusing there was a false refusal on the commonest kind of order there is.
-  if (!orderDiscount.isZero() && !snapshot.orderTaxIsSumOfComponents) {
+  // A stored split says exactly what the discount's VAT was, so it is added back below and nothing has to be guessed.
+  const splitTax = snapshot.discountSplitTaxForeign ?? null
+  if (splitTax == null && !orderDiscount.isZero() && !snapshot.orderTaxIsSumOfComponents) {
     return {
       ok: false,
       detail:
@@ -465,7 +508,8 @@ export function chargedShippingMoney(snapshot: ChargedShippingSnapshot | null | 
   }
   const lineTax = snapshot.lineTaxForeign.reduce<Decimal>((sum, tax) => sum.add(toDecimal(tax)), toDecimal(0))
   const orderTax = toDecimal(snapshot.orderTaxForeign)
-  const shippingTax = orderTax.sub(lineTax)
+  const discountTax = (splitTax ?? []).reduce<Decimal>((sum, tax) => sum.add(toDecimal(tax)), toDecimal(0))
+  const shippingTax = orderTax.add(discountTax).sub(lineTax)
   if (shippingTax.isNegative()) {
     return {
       ok: false,
