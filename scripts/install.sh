@@ -977,6 +977,8 @@ declare -A ENV_PRESERVE_SHAPES=(
   [WC_WEBHOOK_INBOX_STALE_PROCESSING_MS]=int
   [WC_PENDING_FX_ORDER_NOTIFY_THRESHOLD]=int
   [XERO_ACCOUNTING_OUTBOX_ENABLED]=bool
+  [PRODUCT_MEDIA_STORAGE_DIR]=abs_path
+  [PRODUCT_MEDIA_PUBLIC_BASE_URL]=public_url
 )
 ENV_PRESERVE_MAX_LENGTH=4096
 
@@ -1077,6 +1079,8 @@ ENV_BACKUP_OWNER="root:root"
 #   mintsoft_grant      <base URL>|<ClientId>[|login=<user>]                      [outbound-write-grant.ts]
 #   rate_limit_backend  memory | redis (or empty)                                 [rate-limit.ts]
 #   csp_mode            enforce | report-only | off (or empty)                    [csp.ts]
+#   abs_path            an absolute folder, letters digits . _ - per part         [product-master/media/naming.ts]
+#   public_url          http(s)://host[:port][/path], no query or user            [product-master/media/naming.ts]
 env_value_has_shape() {
   local shape="$1" value="$2" re entry n=0
   local -a entries=()
@@ -1117,6 +1121,8 @@ env_value_has_shape() {
       ;;
     iso_utc) re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,3})?)?Z$'; [[ "${value}" =~ ${re} ]] ;;
     origin) re='^https?://(\[[0-9A-Fa-f:]{2,45}\]|[A-Za-z0-9.-]{1,253})(:[0-9]{1,5})?/?$'; [[ "${value}" =~ ${re} ]] ;;
+    abs_path) re='^(/[A-Za-z0-9._-]{1,100}){1,16}/?$'; [[ "${value}" =~ ${re} ]] ;;
+    public_url) re='^https?://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?$'; [[ "${value}" =~ ${re} ]] ;;
     mintsoft_grant)
       re='^https?://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)? ?\| ?[1-9][0-9]{0,9}( ?\| ?login=[A-Za-z0-9._@+-]{1,128})?$'
       [[ "${value}" =~ ${re} ]]

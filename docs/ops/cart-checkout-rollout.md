@@ -313,7 +313,7 @@ The refund raises the credit note. **Open until payments send refunds themselves
 
 Needed before the product editor or the webshop shows pictures.
 
-- `PRODUCT_MEDIA_STORAGE_DIR` is set to an absolute folder that exists, that IMS can write, and that the backups include.
+- `PRODUCT_MEDIA_STORAGE_DIR` is set to an absolute folder that exists, that IMS can write (under the service's `ProtectSystem=strict` it is also named in `ReadWritePaths=`), and that the backups include.
 - `PRODUCT_MEDIA_PUBLIC_BASE_URL` is set to the address that serves that folder, read only, with folder listing off.
 - The upload route takes at most 10 MB; a larger download needs `experimental.proxyClientMaxBodySize` raised in the application first.
 
