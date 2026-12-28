@@ -2,3 +2,39 @@
 export const SHOP_LOCALES = ['en', 'de', 'fr', 'es'] as const
 export type ShopLocale = (typeof SHOP_LOCALES)[number]
 export const SOURCE_LOCALE: ShopLocale = 'en'
+
+/**
+ * THE PRODUCT'S WORKING COPY, ONE PER LANGUAGE (`product_copies`), AND WHAT IS PUBLISHED FROM IT (`product_publications`).
+ *
+ * `ProductContent` is not this: it keeps the storefront's descriptions as PLAIN TEXT for the warehouse, and the product editor does not write it. `description` and `shortDescription` here are the
+ * FORMATTED text shown to customers, sanitised on every write (sanitise.ts); the WooCommerce import fills them from the shop's own HTML. Product text is data, never an instruction.
+ */
+export type SpecRow = { label: string; value: string }
+export type SeoFields = { titleOverride: string | null; description: string | null; shareImageMediaId: string | null; noindex: boolean; canonicalOverride: string | null; focusKeyphrase: string | null }
+export type CopyFields = { name: string; slug: string; shortDescription: string | null; description: string | null; specs: SpecRow[]; seo: SeoFields }
+
+/** The names of the fields above, held to the types: a field added there does not compile until it is added here (and then needs a master group, groups.ts). */
+export const COPY_FIELD_KEYS = Object.keys({ name: 0, slug: 0, shortDescription: 0, description: 0, specs: 0, seo: 0 } satisfies Record<keyof CopyFields, 0>) as (keyof CopyFields)[]
+export const SEO_FIELD_KEYS = Object.keys({ titleOverride: 0, description: 0, shareImageMediaId: 0, noindex: 0, canonicalOverride: 0, focusKeyphrase: 0 } satisfies Record<keyof SeoFields, 0>) as (keyof SeoFields)[]
+
+export type CopyState = 'DRAFT' | 'IN_REVIEW' | 'APPROVED'
+export type CopyOrigin = 'person' | 'machine' | 'imported'
+
+export type ProductCopyView = CopyFields & { productId: string; locale: ShopLocale; state: CopyState; origin: CopyOrigin; stale: boolean; lockedByPerson: boolean; version: number }
+
+export type CopyResult<T> = { ok: true; value: T } | { ok: false; code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master'; message: string }
+
+export type PublishedProduct = {
+  productId: string
+  version: number
+  /** false: in no listing, search or sitemap, but the page still answers 200. */
+  catalogueVisible: boolean
+  locales: Partial<Record<ShopLocale, CopyFields>>
+  mediaIds: string[]
+  brandId: string | null
+  categoryIds: string[]
+  primaryCategoryId: string | null
+  tagIds: string[]
+  attributes: { attributeId: string; valueId: string | null; text: string | null }[]
+  discontinued: null | { rule: 'keep' | 'redirect' | 'gone'; targetProductId: string | null }
+}

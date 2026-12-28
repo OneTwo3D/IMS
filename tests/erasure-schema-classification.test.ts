@@ -54,7 +54,9 @@ const LINKED_BY_REFERENCE_ID = ['EmailOutbox', 'Notification', 'PushEvent', 'Ema
   // no order link at all: listed so that their operator-typed text keeps a verdict
   'QuarantineHold', 'PurchaseOrderLineShortNote', 'PurchaseOrderLineShortClosing', 'PurchaseOrderLineShortClosingBill', 'PoShortCreditRequest',
   // a shop basket and its lines: `customerId` is a plain column (a foreign key would let a guest's basket block a delete)
-  'Cart', 'CartLine']
+  'Cart', 'CartLine',
+  // no customer or order link: product text shown in the webshop, listed so that every column has a verdict
+  'ProductCopy', 'ProductPublication']
 
 test('every table with a relation path to Customer or SalesOrder is classified, column by column, and a new linked table fails here', () => {
   const models = parseModels()

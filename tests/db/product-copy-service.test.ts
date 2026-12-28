@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test from 'node:test'
+import { config } from 'dotenv'
+
+import type { CopyFields, CopyResult, ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '@/lib/domain/product-master/groups'
+
+/**
+ * THE PRODUCT'S WORKING COPY AND ITS PUBLICATIONS against a real database (lib/domain/product-master/copy/). GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/product-copy-service.test.ts would have been skipped')
+}
+
+async function setup() {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
+  const { db } = await import('@/lib/db')
+  const service = await import('@/lib/domain/product-master/copy/service')
+  const publish = await import('@/lib/domain/product-master/copy/publish')
+  return { db, ...service, ...publish }
+}
+
+const fields = (over: Partial<CopyFields> = {}, seo: Partial<CopyFields['seo']> = {}): CopyFields => ({
+  name: 'A nozzle',
+  slug: 'a-nozzle',
+  shortDescription: '<p>Short</p>',
+  description: '<p>Long</p>',
+  specs: [{ label: 'Thread', value: 'M6' }],
+  ...over,
+  seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null, ...seo },
+})
+
+function ok<T>(result: CopyResult<T>): T {
+  assert.equal(result.ok, true, result.ok ? '' : `${result.code}: ${result.message}`)
+  return (result as { ok: true; value: T }).value
+}
+function refused<T>(result: CopyResult<T>, code: string): string {
+  assert.equal(result.ok, false, 'expected a refusal')
+  const failure = result as { ok: false; code: string; message: string }
+  assert.equal(failure.code, code, failure.message)
+  return failure.message
+}
+
+test('product copy service', { skip }, async (t) => {
+  const { db, saveCopyDraft, saveImportedCopy, setCopyState, sourceHashOf, publishProduct, latestPublication } = await setup()
+  const RUN = `copy-${process.pid}-${randomUUID().slice(0, 8)}`.toLowerCase()
+  const productIds: string[] = []
+  const SETTING = 'product_master_groups'
+  const previous = await db.setting.findUnique({ where: { key: SETTING } })
+  const masters = async (groups: readonly ProductMasterGroup[]) => {
+    const value = JSON.stringify(Object.fromEntries(groups.map((group) => [group, 'ims'])))
+    await db.setting.upsert({ where: { key: SETTING }, create: { key: SETTING, value }, update: { value } })
+  }
+  t.after(async () => {
+    await db.product.deleteMany({ where: { id: { in: productIds } } })
+    await db.setting.deleteMany({ where: { key: SETTING } })
+    if (previous) await db.setting.create({ data: { key: previous.key, value: previous.value } })
+  })
+  t.beforeEach(() => masters(PRODUCT_MASTER_GROUPS))
+
+  const product = async (suffix: string): Promise<string> => {
+    const created = await db.product.create({ data: { sku: `${RUN}-${suffix}`, name: `Stock name ${suffix}` }, select: { id: true } })
+    productIds.push(created.id)
+    return created.id
+  }
+  const slug = (suffix: string) => `${RUN}-${suffix}`
+  const save = (productId: string, locale: ShopLocale, over: Partial<CopyFields>, expectedVersion: number, origin?: 'person' | 'machine', seo: Partial<CopyFields['seo']> = {}) =>
+    saveCopyDraft({ productId, locale, fields: fields({ slug: slug(`${productId}-${locale}`), ...over }, seo), expectedVersion, userId: 'staff-1', ...(origin ? { origin } : {}) })
+  const row = (productId: string, locale: ShopLocale) => db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId, locale } } })
+  const approve = async (productId: string, locale: ShopLocale) => ok(await setCopyState({ productId, locale, to: 'APPROVED', expectedVersion: (await row(productId, locale)).version, userId: 'staff-2' }))
+  const now = new Date('2027-01-05T10:00:00Z')
+  const publishNow = (productId: string) => publishProduct({ productId, userId: 'staff-3', now })
+
+  await t.test('a first save creates version 1 in DRAFT, sanitised, locked by the person', async () => {
+    const id = await product('first')
+    const view = ok(await save(id, 'en', { name: '  A nozzle  ', description: '<p onclick="x()">Long</p><script>x</script>', shortDescription: '<script>only</script>' }, 0))
+    assert.deepEqual([view.version, view.state, view.origin, view.lockedByPerson, view.stale, view.name, view.description, view.shortDescription], [1, 'DRAFT', 'person', true, false, 'A nozzle', '<p>Long</p>', null])
+    assert.equal((await row(id, 'en')).updatedById, 'staff-1')
+  })
+
+  await t.test('a draft save with a stale version is conflict and changes nothing', async () => {
+    const id = await product('stale')
+    ok(await save(id, 'en', {}, 0))
+    assert.equal(ok(await save(id, 'en', { name: 'Second' }, 1)).version, 2)
+    const before = await row(id, 'en')
+    for (const version of [0, 1, 3]) refused(await save(id, 'en', { name: 'Third' }, version), 'conflict')
+    assert.deepEqual(await row(id, 'en'), before)
+    refused(await save(id, 'de', {}, 1), 'conflict')
+    assert.equal(await db.productCopy.count({ where: { productId: id } }), 1, 'a copy that does not exist has version 0')
+  })
+
+  await t.test('a slug already used in the same language is slug_taken; in another language it is allowed', async () => {
+    const [one, two] = [await product('slug-1'), await product('slug-2')]
+    ok(await save(one, 'en', { slug: slug('shared') }, 0))
+    refused(await save(two, 'en', { slug: slug('shared') }, 0), 'slug_taken')
+    assert.equal(await db.productCopy.count({ where: { productId: two } }), 0)
+    ok(await save(two, 'de', { slug: slug('shared') }, 0))
+    ok(await save(one, 'en', { slug: slug('shared'), name: 'Its own slug again' }, 1))
+  })
+
+  await t.test('a slug is lower case a-z, 0-9 and hyphens, 1 to 200 characters; other input is invalid', async () => {
+    const id = await product('slugs')
+    for (const bad of ['', 'A', 'a b', 'a_b', 'a/b', 'ä', 'a%20', 'a\n', 'a'.repeat(201)]) refused(await save(id, 'en', { slug: bad }, 0), 'invalid')
+    refused(await save(id, 'en', { name: '   ' }, 0), 'invalid')
+    refused(await save(id, 'en', { name: 'a\u0000b' }, 0), 'invalid')
+    refused(await save(id, 'en', { specs: [{ label: '', value: 'x' }] }, 0), 'invalid')
+    refused(await saveCopyDraft({ productId: id, locale: 'it' as ShopLocale, fields: fields(), expectedVersion: 0, userId: 'u' }), 'invalid')
+    refused(await saveCopyDraft({ productId: id, locale: 'en', fields: { ...fields(), extra: 1 } as CopyFields, expectedVersion: 0, userId: 'u' }), 'invalid')
+    refused(await saveCopyDraft({ productId: id, locale: 'en', fields: fields(), expectedVersion: 0, userId: 'u', origin: 'imported' as 'person' }), 'invalid')
+    refused(await save('no-such-product', 'en', {}, 0), 'not_found')
+    assert.equal(await db.productCopy.count({ where: { productId: id } }), 0)
+    ok(await save(id, 'en', { slug: `${'a'.repeat(199)}9` }, 0))
+  })
+
+  await t.test("a person's save sets lockedByPerson; a machine save over a locked copy is refused with conflict", async () => {
+    const id = await product('locked')
+    assert.equal(ok(await save(id, 'de', {}, 0, 'machine')).lockedByPerson, false)
+    assert.equal(ok(await save(id, 'de', { name: 'Machine again' }, 1, 'machine')).origin, 'machine')
+    const person = ok(await save(id, 'de', { name: 'Person' }, 2))
+    assert.deepEqual([person.origin, person.lockedByPerson], ['person', true])
+    const before = await row(id, 'de')
+    assert.match(refused(await save(id, 'de', { name: 'Machine over it' }, 3, 'machine'), 'conflict'), /person/)
+    assert.deepEqual(await row(id, 'de'), before)
+  })
+
+  await t.test('setCopyState: approval is recorded and withdrawn, and an edit of an approved copy goes to DRAFT', async () => {
+    const id = await product('state')
+    refused(await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: 0, userId: 'u' }), 'not_found')
+    ok(await save(id, 'en', {}, 0))
+    refused(await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: 7, userId: 'u' }), 'conflict')
+    assert.equal(ok(await setCopyState({ productId: id, locale: 'en', to: 'IN_REVIEW', expectedVersion: 1, userId: 'u' })).version, 2)
+    const approved = await approve(id, 'en')
+    assert.deepEqual([approved.state, approved.version], ['APPROVED', 3])
+    const stored = await row(id, 'en')
+    assert.deepEqual([stored.approvedById, stored.approvedAt instanceof Date], ['staff-2', true])
+    assert.equal((await approve(id, 'en')).version, 3, 'approving what is approved changes nothing')
+    const edited = ok(await save(id, 'en', { name: 'Edited' }, 3))
+    assert.equal(edited.state, 'DRAFT')
+    assert.deepEqual([(await row(id, 'en')).approvedById, (await row(id, 'en')).approvedAt], [null, null])
+  })
+
+  await t.test('saving the English copy with changed translatable fields marks the other three stale and leaves their text and state alone', async () => {
+    const id = await product('source')
+    ok(await save(id, 'en', {}, 0))
+    for (const locale of ['de', 'fr', 'es'] as const) {
+      ok(await save(id, locale, { name: `Name ${locale}` }, 0))
+      await approve(id, locale)
+    }
+    const translations = () => db.productCopy.findMany({ where: { productId: id, locale: { not: 'en' } }, orderBy: { locale: 'asc' } })
+    const before = await translations()
+    const english = await row(id, 'en')
+    assert.deepEqual(before.map((copy) => [copy.stale, copy.sourceHash]), Array(3).fill([false, sourceHashOf(fields({ slug: english.slug }))]))
+
+    ok(await save(id, 'en', {}, 1, undefined, { noindex: true, canonicalOverride: '/x/', shareImageMediaId: 'm1', focusKeyphrase: 'k' }))
+    ok(await save(id, 'en', { slug: slug(`${id}-moved`) }, 2))
+    assert.deepEqual(await translations(), before, 'nothing translatable changed')
+
+    ok(await save(id, 'en', { slug: slug(`${id}-moved`), description: '<p>New</p>' }, 3))
+    const after = await translations()
+    assert.deepEqual(after.map((copy) => [copy.stale, copy.version]), before.map((copy) => [true, copy.version + 1]))
+    assert.deepEqual(after.map((copy) => [copy.name, copy.description, copy.state, copy.sourceHash]), before.map((copy) => [copy.name, copy.description, copy.state, copy.sourceHash]))
+    assert.equal((await row(id, 'en')).stale, false)
+
+    refused(await setCopyState({ productId: id, locale: 'de', to: 'APPROVED', expectedVersion: before[0].version, userId: 'u' }), 'conflict')
+    const resaved = ok(await save(id, 'de', { name: 'Name de 2' }, after[0].version))
+    assert.equal(resaved.stale, false, 'saving a translation brings it up to date')
+    assert.equal((await approve(id, 'fr')).stale, false, 'so does approving it')
+    assert.equal((await row(id, 'fr')).sourceHash, (await row(id, 'de')).sourceHash)
+    assert.equal((await row(id, 'es')).stale, true)
+  })
+
+  await t.test('a change of a field whose group WooCommerce masters is refused with not_master and names the field', async () => {
+    const id = await product('masters')
+    await masters([])
+    assert.match(refused(await save(id, 'en', {}, 0), 'not_master'), /name/)
+    await masters(['content', 'seo'])
+    ok(await save(id, 'en', {}, 0))
+    await masters(['content'])
+    ok(await save(id, 'en', { name: 'Content moves' }, 1))
+    assert.match(refused(await save(id, 'en', { name: 'Content moves', slug: slug('elsewhere') }, 2), 'not_master'), /slug/)
+    assert.match(refused(await save(id, 'en', { name: 'Content moves' }, 2, undefined, { description: 'Meta' }), 'not_master'), /seo\.description/)
+    assert.match(refused(await save(id, 'de', {}, 0), 'not_master'), /name/, 'every German field is in translations')
+    await masters(['translations'])
+    ok(await save(id, 'de', {}, 0))
+    assert.match(refused(await save(id, 'en', { name: 'No' }, 2), 'not_master'), /name/)
+    ok(await save(id, 'en', { name: 'Content moves' }, 2))
+  })
+
+  await t.test('an imported copy: exempt from not_master, repeatable, never over a person', async () => {
+    const id = await product('import')
+    await masters([])
+    const input = { productId: id, locale: 'de' as const, fields: fields({ slug: slug('import'), description: '<p style="x">Importiert</p>' }) }
+    const first = ok(await saveImportedCopy(input))
+    assert.deepEqual([first.origin, first.version, first.state, first.lockedByPerson, first.description], ['imported', 1, 'DRAFT', false, '<p>Importiert</p>'])
+    ok(await setCopyState({ productId: id, locale: 'de', to: 'APPROVED', expectedVersion: 1, userId: 'u' }))
+    const before = await row(id, 'de')
+    assert.equal(ok(await saveImportedCopy(input)).version, 2)
+    assert.deepEqual(await row(id, 'de'), before, 'nothing changed, so nothing is written')
+    const changed = ok(await saveImportedCopy({ ...input, fields: fields({ slug: slug('import'), name: 'Neu' }) }))
+    assert.deepEqual([changed.version, changed.state], [3, 'DRAFT'])
+    await masters(['translations'])
+    ok(await save(id, 'de', { slug: slug('import'), name: 'Von Hand' }, 3))
+    const locked = await row(id, 'de')
+    refused(await saveImportedCopy(input), 'conflict')
+    assert.deepEqual(await row(id, 'de'), locked)
+    ok(await saveImportedCopy({ ...input, fields: fields({ slug: slug('import'), name: 'Von Hand' }) }))
+    refused(await saveImportedCopy({ ...input, locale: 'fr', fields: fields({ slug: 'Not A Slug' }) }), 'invalid')
+  })
+
+  await t.test('publish needs an APPROVED English copy, and takes another language only when APPROVED', async () => {
+    const id = await product('publish')
+    refused(await publishNow('no-such-product'), 'not_found')
+    assert.match(refused(await publishNow(id), 'invalid'), /English/)
+    ok(await save(id, 'en', {}, 0))
+    ok(await save(id, 'de', { name: 'Eine Düse' }, 0))
+    assert.match(refused(await publishNow(id), 'invalid'), /English.*approved/i)
+    await approve(id, 'en')
+    assert.equal(await latestPublication(id), null)
+
+    assert.deepEqual(ok(await publishNow(id)), { version: 1, changed: true })
+    const first = (await latestPublication(id))!
+    assert.deepEqual(Object.keys(first.locales), ['en'], 'the German copy is DRAFT')
+    assert.deepEqual(first.locales.en, fields({ slug: slug(`${id}-en`) }))
+    assert.deepEqual(
+      { ...first, locales: undefined },
+      { productId: id, version: 1, catalogueVisible: true, locales: undefined, mediaIds: [], brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [], discontinued: null },
+    )
+    const stored = await db.productPublication.findUniqueOrThrow({ where: { productId_version: { productId: id, version: 1 } } })
+    assert.deepEqual([stored.publishedById, stored.publishedAt.toISOString()], ['staff-3', now.toISOString()])
+
+    await approve(id, 'de')
+    assert.deepEqual(ok(await publishNow(id)), { version: 2, changed: true })
+    ok(await save(id, 'de', { name: 'Unfertig' }, (await row(id, 'de')).version))
+    assert.deepEqual(ok(await publishNow(id)), { version: 2, changed: false }, 'DRAFT keeps what was published')
+    ok(await setCopyState({ productId: id, locale: 'de', to: 'IN_REVIEW', expectedVersion: (await row(id, 'de')).version, userId: 'u' }))
+    ok(await save(id, 'en', { name: 'Renamed' }, (await row(id, 'en')).version))
+    await approve(id, 'en')
+    assert.deepEqual(ok(await publishNow(id)), { version: 3, changed: true })
+    const third = (await latestPublication(id))!
+    assert.deepEqual([third.version, third.locales.en?.name, third.locales.de?.name], [3, 'Renamed', 'Eine Düse'])
+  })
+
+  await t.test('publish with nothing changed writes no row; catalogueVisible and discontinued alone give a new version', async () => {
+    const id = await product('unchanged')
+    const successor = await product('successor')
+    ok(await save(id, 'en', {}, 0))
+    await approve(id, 'en')
+    ok(await publishNow(id))
+    assert.deepEqual(ok(await publishNow(id)), { version: 1, changed: false })
+    assert.equal(await db.productPublication.count({ where: { productId: id } }), 1)
+
+    await db.product.update({ where: { id }, data: { catalogueVisible: false } })
+    assert.deepEqual(ok(await publishNow(id)), { version: 2, changed: true })
+    assert.equal((await latestPublication(id))!.catalogueVisible, false)
+
+    await db.product.update({ where: { id }, data: { discontinuedRule: 'redirect', successorProductId: successor } })
+    assert.deepEqual(ok(await publishNow(id)), { version: 3, changed: true })
+    assert.deepEqual((await latestPublication(id))!.discontinued, { rule: 'redirect', targetProductId: successor })
+
+    // Deleting the successor clears the link; the rule stays, and what was published stays as it was.
+    await db.product.delete({ where: { id: successor } })
+    const left = await db.product.findUniqueOrThrow({ where: { id }, select: { discontinuedRule: true, successorProductId: true } })
+    assert.deepEqual(left, { discontinuedRule: 'redirect', successorProductId: null })
+    assert.deepEqual(ok(await publishNow(id)), { version: 4, changed: true })
+    assert.deepEqual((await latestPublication(id))!.discontinued, { rule: 'redirect', targetProductId: null })
+  })
+
+  await t.test('publish is refused while every group is woo and allowed from the first moved group on', async () => {
+    const id = await product('nothing-moved')
+    ok(await save(id, 'en', {}, 0))
+    await approve(id, 'en')
+    await masters([])
+    refused(await publishNow(id), 'not_master')
+    assert.equal(await db.productPublication.count({ where: { productId: id } }), 0)
+    await masters(['media'])
+    assert.deepEqual(ok(await publishNow(id)), { version: 1, changed: true })
+  })
+
+  await t.test('nothing here writes product_contents, the product or any WooCommerce row', async () => {
+    const id = await product('untouched')
+    const before = await db.product.findUniqueOrThrow({ where: { id } })
+    const counts = async () => [await db.productContent.count(), await db.shoppingSyncLog.count(), await db.shoppingProductLink.count(), await db.stockSyncJob.count(), await db.productSyncMark.count()]
+    const countsBefore = await counts()
+    ok(await save(id, 'en', {}, 0))
+    ok(await saveImportedCopy({ productId: id, locale: 'de', fields: fields({ slug: slug('untouched') }) }))
+    await approve(id, 'en')
+    ok(await publishNow(id))
+    assert.deepEqual(await db.product.findUniqueOrThrow({ where: { id } }), before)
+    assert.deepEqual(await counts(), countsBefore)
+  })
+
+  await t.test('deleting a product takes its copies and publications with it, and the database refuses a bad rule or itself as successor', async () => {
+    const id = await product('deleted')
+    ok(await save(id, 'en', {}, 0))
+    await approve(id, 'en')
+    ok(await publishNow(id))
+    await assert.rejects(db.product.update({ where: { id }, data: { discontinuedRule: 'vanish' } }))
+    await assert.rejects(db.product.update({ where: { id }, data: { successorProductId: id } }))
+    await db.product.delete({ where: { id } })
+    assert.deepEqual([await db.productCopy.count({ where: { productId: id } }), await db.productPublication.count({ where: { productId: id } })], [0, 0])
+    refused(await publishNow(id), 'not_found')
+  })
+})

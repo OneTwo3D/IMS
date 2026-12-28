@@ -396,3 +396,10 @@ ERASURE_CLASSIFICATION.PurchaseOrderLineShortNote = {
     note: 'operator-typed note on a supplier order line, kept as history like other operator audit text. That it holds no customer detail is a convention, NOT something IMS checks',
   },
 }
+// The product editor's working copy and publications: product text written about goods, and staff ids. No customer is linked to either.
+ERASURE_CLASSIFICATION.ProductCopy = {
+  erased: [],
+  notPersonal: ['id', 'locale', 'name', 'slug', 'shortDescription', 'description', 'specs', 'seo', 'origin', 'sourceHash', 'approvedById', 'updatedById'],
+  retained: {},
+}
+ERASURE_CLASSIFICATION.ProductPublication = { erased: [], notPersonal: ['id', 'snapshot', 'snapshotHash', 'publishedById'], retained: {} }

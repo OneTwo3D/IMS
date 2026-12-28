@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, { beforeEach, mock } from 'node:test'
 
 import { decideWcProductPush } from '@/lib/connectors/woocommerce/sync/product-push-gate'
-import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { COPY_FIELD_KEYS, SEO_FIELD_KEYS, SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import {
   PRODUCT_MASTER_FIELDS,
   PRODUCT_MASTER_GROUPS,
@@ -85,7 +85,7 @@ test('a parsed map is a new object each time', () => {
   assert.equal(parseProductMasterMap(null).content, 'woo')
 })
 
-// The English group of every editable product field. Task A2's CopyFields keys and its SeoFields keys (as `seo.<key>`) are named as literals.
+// The English group of every editable product field, named as literals (the SeoFields keys as `seo.<key>`).
 const ENGLISH: Record<string, ProductMasterGroup> = {
   name: 'content', shortDescription: 'content', description: 'content', specs: 'content', catalogueVisible: 'content',
   slug: 'seo', seo: 'seo', 'seo.titleOverride': 'seo', 'seo.description': 'seo', 'seo.shareImageMediaId': 'seo', 'seo.noindex': 'seo', 'seo.canonicalOverride': 'seo', 'seo.focusKeyphrase': 'seo',
@@ -107,6 +107,14 @@ test('every editable product field maps to exactly one group', () => {
     for (const locale of ['de', 'fr', 'es'] as const) {
       assert.equal(groupOfField(field, locale), PER_LANGUAGE.includes(field) ? 'translations' : group, `${field} in ${locale}`)
     }
+  }
+})
+
+test('every key of CopyFields and SeoFields has a group in every language', () => {
+  assert.deepEqual(COPY_FIELD_KEYS, ['name', 'slug', 'shortDescription', 'description', 'specs', 'seo'])
+  assert.deepEqual(SEO_FIELD_KEYS, ['titleOverride', 'description', 'shareImageMediaId', 'noindex', 'canonicalOverride', 'focusKeyphrase'])
+  for (const locale of SHOP_LOCALES) {
+    for (const field of [...COPY_FIELD_KEYS, ...SEO_FIELD_KEYS.map((key) => `seo.${key}`)]) assert.ok(groupOfField(field, locale), `${field} in ${locale}`)
   }
 })
 

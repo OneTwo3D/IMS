@@ -918,6 +918,15 @@ model Product {
   heightCm        Decimal?    @db.Decimal(10, 2)
   depthCm         Decimal?    @db.Decimal(10, 2)
 
+  /// false: the product is in no listing, search or sitemap of the webshop, but its page still answers.
+  catalogueVisible Boolean    @default(true)
+  /// What the webshop does with the product's page once it is discontinued: keep, redirect or gone. Null: not discontinued.
+  discontinuedRule String?
+  /// The product that replaces this one. Cleared when that product is deleted. Never the product itself (database check).
+  successorProductId String?
+  successor       Product?    @relation("ProductSuccessor", fields: [successorProductId], references: [id], onDelete: SetNull)
+  predecessors    Product[]   @relation("ProductSuccessor")
+
   // Media
   imageUrl        String?     // primary image URL (can be imported from WooCommerce)
   /// Content authored in WooCommerce and held here as the hub copy (descriptions, image references).
@@ -1026,8 +1035,11 @@ model Product {
   hsCodeProposals  HsCodeProposal[]
   wmsReturnsInbox  WmsReturnsInbox[]     @relation("WmsReturnsInboxProduct")
   quarantineHolds       QuarantineHold[]
+  copies                ProductCopy[]
+  publications          ProductPublication[]
 
   @@index([parentId])
+  @@index([successorProductId])
   @@index([categoryId])
   @@index([preferredSupplierId])
   @@index([sku(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_sku_trgm_idx")
@@ -1039,6 +1051,60 @@ model Product {
 /// Product reporting category assigned to products for inventory and CSV reporting.
 /// Categories are auto-created from product forms/imports and preserve the first
 /// display spelling while matching future writes by normalized name.
+enum CopyState {
+  DRAFT
+  IN_REVIEW
+  APPROVED
+}
+
+/// The working copy of a product's text in one language of the webshop (lib/domain/product-master/copy/).
+model ProductCopy {
+  id               String    @id @default(cuid())
+  productId        String
+  locale           String
+  name             String
+  slug             String
+  shortDescription String?
+  description      String?
+  specs            Json      @default("[]")
+  seo              Json      @default("{}")
+  state            CopyState @default(DRAFT)
+  /// person | machine | imported
+  origin           String    @default("person")
+  /// Of a translation: the hash of the English text it was made from.
+  sourceHash       String?
+  /// Of a translation: the English text has changed since.
+  stale            Boolean   @default(false)
+  lockedByPerson   Boolean   @default(false)
+  version          Int       @default(1)
+  approvedById     String?
+  approvedAt       DateTime?
+  updatedById      String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  product          Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, locale])
+  @@unique([locale, slug])
+  @@map("product_copies")
+}
+
+/// What the webshop shows of a product: an immutable snapshot, one more for each publish that changes something.
+model ProductPublication {
+  id            String   @id @default(cuid())
+  productId     String
+  version       Int
+  snapshot      Json
+  snapshotHash  String
+  publishedById String?
+  publishedAt   DateTime
+  product       Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, version])
+  @@index([publishedAt])
+  @@map("product_publications")
+}
+
 model ProductCategory {
   id             String            @id @default(cuid())
   /// Operator-facing display name.

@@ -1,0 +1,68 @@
+import { db } from '@/lib/db'
+import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
+import { PRODUCT_MASTER_GROUPS } from '../groups'
+import { getProductMasterMap } from '../settings'
+import { sanitiseDescriptionHtml } from './sanitise'
+import { fieldsOf, lockProductRow } from './service'
+import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct } from './types'
+
+/**
+ * PUBLISHING: the approved copies and the product's webshop facts, frozen as the next `product_publications` row. A row is never changed afterwards; the webshop shows the newest one. A
+ * language whose copy is not APPROVED keeps what the previous publication held for it. A publish that would hold what the newest one already holds writes nothing.
+ */
+
+/** The parts of a publication that have no tables yet, so they are published empty: media (the media store) and brand, categories, tags and attributes (the taxonomy) are read here. */
+async function mediaAndTaxonomyParts(): Promise<Pick<PublishedProduct, 'mediaIds' | 'brandId' | 'categoryIds' | 'primaryCategoryId' | 'tagIds' | 'attributes'>> {
+  return { mediaIds: [], brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [] }
+}
+
+/** Sanitised again on the way out: stored text is cleaned on every write, and what the public sees does not depend on that alone. */
+const published = (fields: CopyFields): CopyFields => ({
+  ...fields,
+  shortDescription: fields.shortDescription === null ? null : sanitiseDescriptionHtml(fields.shortDescription),
+  description: fields.description === null ? null : sanitiseDescriptionHtml(fields.description),
+})
+
+export async function publishProduct(args: { productId: string; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  const { productId, userId, now } = args
+  const masters = await getProductMasterMap()
+  if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) {
+    return { ok: false, code: 'not_master', message: 'Not published: WooCommerce is still the master of every group of product fields.' }
+  }
+  return db.$transaction(async (tx): Promise<CopyResult<{ version: number; changed: boolean }>> => {
+    if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
+    const copies = await tx.productCopy.findMany({ where: { productId } })
+    const source = copies.find((copy) => copy.locale === SOURCE_LOCALE)
+    if (source?.state !== 'APPROVED') {
+      return { ok: false, code: 'invalid', message: source ? 'The English copy is not approved.' : 'There is no English copy.' }
+    }
+    const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { catalogueVisible: true, discontinuedRule: true, successorProductId: true } })
+    const latest = await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' } })
+    const previous = latest ? (latest.snapshot as PublishedProduct) : null
+
+    const locales: PublishedProduct['locales'] = {}
+    for (const locale of SHOP_LOCALES) {
+      const copy = copies.find((row) => row.locale === locale)
+      const fields = copy?.state === 'APPROVED' ? fieldsOf(copy) : previous?.locales[locale]
+      if (fields) locales[locale] = published(fields)
+    }
+    const content: Omit<PublishedProduct, 'version'> = {
+      productId,
+      catalogueVisible: product.catalogueVisible,
+      locales,
+      ...(await mediaAndTaxonomyParts()),
+      // The values the database allows are these three (a check constraint).
+      discontinued: product.discontinuedRule ? { rule: product.discontinuedRule as 'keep' | 'redirect' | 'gone', targetProductId: product.successorProductId } : null,
+    }
+    const snapshotHash = sha256Hex(canonicalJson(content))
+    if (latest?.snapshotHash === snapshotHash) return { ok: true, value: { version: latest.version, changed: false } }
+    const version = (latest?.version ?? 0) + 1
+    await tx.productPublication.create({ data: { productId, version, snapshot: { ...content, version }, snapshotHash, publishedById: userId, publishedAt: now } })
+    return { ok: true, value: { version, changed: true } }
+  })
+}
+
+export async function latestPublication(productId: string): Promise<PublishedProduct | null> {
+  const latest = await db.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' }, select: { snapshot: true } })
+  return latest ? (latest.snapshot as PublishedProduct) : null
+}
