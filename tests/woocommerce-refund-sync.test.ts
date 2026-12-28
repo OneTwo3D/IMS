@@ -743,9 +743,8 @@ test('a fully reverse-charged order is zero-rated on the FLAG, not on the rate v
 // ---------------------------------------------------------------------------
 // o3d-w00 Codex r1 #2: the reconciliation tolerance. It used to be 0.02 + 0.2% of net, which on a
 // £10,000 net order accepted ±£20.02 — wide enough to admit the very mis-scaling the guard exists to
-// catch. It is now the minimum of three DERIVED bounds: this order's actual penny-rounding exposure
-// (0.005 per component), the cumulative-refund ceiling (REFUND_TOTAL_EPSILON x (1+rate)), and the FULL
-// classification ((1 - FULL_REFUND_RATIO) x net x (1+rate)).
+// catch. It is now the minimum of two DERIVED bounds: this order's actual penny-rounding exposure
+// (0.005 per component) and the cumulative-refund ceiling (REFUND_TOTAL_EPSILON x (1+rate)).
 // ---------------------------------------------------------------------------
 
 test('the tolerance no longer admits the mis-scaled rate the old one did (o3d-w00 Codex r1 #2)', () => {
@@ -815,17 +814,13 @@ test('shipping counts as a penny-rounded component when it was charged (o3d-w00 
   )
 })
 
-test('the FULL-classification bound is what caps a SMALL order (o3d-w00 Codex r1 #2)', () => {
-  // On £5 net, (1 - 0.999) x 5 x 1.2 = 0.006 is tighter than both the 3-component rounding exposure
-  // (0.0152) and the ceiling cap (0.0132). Beyond it a full monetary refund would land under 99.9% of
-  // the net total and the order would stay PARTIALLY_REFUNDED — the exact symptom o3d-w00 is about.
-  // £6.00 gross / £5.00 net. taxBase 0.995 is delta +0.006 exactly; 0.9949 is +0.00612.
-  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 0.995, rate: 0.2, lineCount: 3 })).ok, true)
-  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 0.9949, rate: 0.2, lineCount: 3 })).ok, false)
-  // The cap is (1 - 0.999) x NET x 1.2, and net moves with taxBase, so the other side lands one step
-  // earlier: taxBase 1.0049 is delta -0.00588 against a cap of 0.00599; 1.005 is -0.006 against 0.005994.
-  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 1.0049, rate: 0.2, lineCount: 3 })).ok, true)
-  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 1.005, rate: 0.2, lineCount: 3 })).ok, false)
+test('a SMALL order is capped by the refund ceiling too, in both directions', () => {
+  // On £5 net the 3-component rounding exposure is 0.0152 and the ceiling cap 0.0132. The FULL test allows the same 0.011 net as the ceiling
+  // on an order this small, so it adds no bound of its own. £6.00 gross: delta = 1.2 x (1 - taxBase).
+  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 0.989, rate: 0.2, lineCount: 3 })).ok, true)
+  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 0.9889, rate: 0.2, lineCount: 3 })).ok, false)
+  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 1.011, rate: 0.2, lineCount: 3 })).ok, true)
+  assert.equal(resolveMonetaryRefundVatRate(makeOrder({ grossTotal: 6, taxBase: 1.0111, rate: 0.2, lineCount: 3 })).ok, false)
 })
 
 test('every basis the guard accepts survives BOTH downstream refund thresholds (o3d-w00 Codex r1 #2)', async () => {
@@ -839,9 +834,9 @@ test('every basis the guard accepts survives BOTH downstream refund thresholds (
     // 3 components, +/-0.0132 — the cumulative-refund ceiling cap
     { grossTotal: 120, taxBase: 19.989, rate: 0.2, lineCount: 3 },
     { grossTotal: 120, taxBase: 20.011, rate: 0.2, lineCount: 3 },
-    // a small order, +/-0.006 — the FULL-classification cap
-    { grossTotal: 6, taxBase: 0.995, rate: 0.2, lineCount: 3 },
-    { grossTotal: 6, taxBase: 1.0049, rate: 0.2, lineCount: 3 },
+    // a small order at the same cap, where the FULL test is at its floor
+    { grossTotal: 6, taxBase: 0.989, rate: 0.2, lineCount: 3 },
+    { grossTotal: 6, taxBase: 1.011, rate: 0.2, lineCount: 3 },
     // Codex's high-value order at the cap
     { grossTotal: 12000, taxBase: 1999.989, rate: 0.2, lineCount: 13 },
     { grossTotal: 12000, taxBase: 2000.011, rate: 0.2, lineCount: 13 },

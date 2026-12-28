@@ -3988,16 +3988,16 @@ function unearnedDebit(result: Awaited<ReturnType<typeof createSalesOrderRefund>
     .lines?.find((l) => l.accountCode === accountingSettings.unearnedRevenueAccount && l.debit)?.debit
 }
 
-test('o3d-hqvrp.37: a refund at 99.95% is FULL and sweeps the uncovered unearned remainder', async () => {
+test('o3d-hqvrp.37: a refund 4p short of the net total is FULL and sweeps the uncovered unearned remainder', async () => {
   const state = baseState({
     orders: [{
-      id: 'order-1', externalOrderNumber: null, orderNumber: 'SO-1', status: 'SHIPPED', fxRateToBase: 1, totalBase: 1000.5,
-      revenueDeferredDate: new Date('2026-01-01T00:00:00.000Z'), unearnedRevenueAmount: 1000.5,
+      id: 'order-1', externalOrderNumber: null, orderNumber: 'SO-1', status: 'SHIPPED', fxRateToBase: 1, totalBase: 1000.04,
+      revenueDeferredDate: new Date('2026-01-01T00:00:00.000Z'), unearnedRevenueAmount: 1000.04,
       inventoryAllocatedDate: null, allocationBatchAmount: null,
     }],
     lines: [{ id: 'line-1', orderId: 'order-1', productId: 'product-1', description: 'Product 1', qty: 2, totalBase: 1000 }],
   })
-  // The lines (1000) are refunded in full: 1000 / 1000.5 = 99.95%, classed FULL, so no later batch ever touches the 0.50 (shipping share) left deferred.
+  // The lines (1000) are refunded in full: 0.04 is left, within the rounding allowance, so no later batch ever touches it.
   const result = await createSalesOrderRefund(createClient(state), {
     orderId: 'order-1',
     lines: [{ lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 2, totalBase: 1000 }],
@@ -4005,7 +4005,7 @@ test('o3d-hqvrp.37: a refund at 99.95% is FULL and sweeps the uncovered unearned
   })
   assert.equal(result.success, true)
   assert.equal(state.orders[0].refundStatus, 'FULL')
-  assert.equal(unearnedDebit(result), 1000.5)
+  assert.equal(unearnedDebit(result), 1000.04)
 })
 
 test('o3d-hqvrp.38: refunding the unshipped remainder of a part-shipped order sweeps the shipping/discount share', async () => {

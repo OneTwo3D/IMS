@@ -139,7 +139,9 @@ export { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
-import { raiseWmsOperatorTask, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
+import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
+import { amountsCoverUnshippedGoods } from '@/lib/domain/sales/refund-remaining'
+import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
 import { returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { storeCreditCreditNoteNumber, type RefundParityFactsInput } from '@/lib/domain/sales/refund-cn-parity'
@@ -4646,7 +4648,7 @@ async function stageRefundAccountingReversals(
       // COGS reconciliation has an independent subledger source (the GL gets the 2dp
       // value above; the 6dp-vs-2dp residue is what the reconciliation sweeps).
       cogsReversalBase: roundQuantity(sumCostLayerSnapshot(shipmentRefundSnapshot), 6).toNumber(),
-      // o3d-hqvrp.37/.38: sweep the remainder no later posting can recognise (a 99.9% FULL refund, or the
+      // o3d-hqvrp.37/.38: sweep the remainder no later posting can recognise (a FULL refund short of 100%, or the
       // shipping/discount share once the unshipped remainder has been refunded).
       unearnedReversal,
       // o3d-o97: the lines' own allocation cost, capped by the open balance, PLUS — on a full
@@ -5262,6 +5264,20 @@ export type ReturnCaseRefundRequest = {
 
 /** o3d-k26m.17: the storefront facts the refund sync hands the writer (see `createSalesOrderRefund`'s `refundParity`). */
 export type RefundParityFacts = RefundParityFactsInput
+
+/** `amountsCoverUnshippedGoods` for a stored order, inside the refund's transaction (the refund just written is included). */
+async function refundedAmountsCoverGoods(tx: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  const order = await tx.salesOrder.findUnique({
+    where: { id: orderId },
+    select: {
+      totalForeign: true, storeCreditForeign: true, taxForeign: true, shippingForeign: true,
+      lines: { select: { id: true, sku: true, qty: true, totalForeign: true, wclcFeeKind: true, productId: true, externalLineItemId: true } },
+      refunds: { where: { deletedAt: null }, select: { lines: { select: { salesOrderLineId: true, qty: true, lineKind: true, totalForeign: true } } } },
+    },
+  })
+  if (!order) return false
+  return amountsCoverUnshippedGoods(order, preShippedByLine((await readPreShippedUnits(tx, [orderId])).get(orderId)))
+}
 
 export async function createSalesOrderRefund(
   client: RefundServiceClient,
@@ -7152,21 +7168,27 @@ export async function createSalesOrderRefund(
     // THE WAREHOUSE MUST ACT: a refund of an order already pushed to a warehouse is an operator task ("raise a query"; IMS writes no comment
     // to the warehouse). It is recorded HERE, in the refund's own transaction, so the refund and its task commit together and a failure of
     // either rolls back both: a committed refund can never be left without its task, and a replay (which finds the refund already there)
-    // needs none. An amount-only partial (shipping / discount / goodwill) leaves fulfilment unchanged and needs none. Deduplicated on the
-    // credit note.
+    // needs none. An amount-only partial (shipping / discount / goodwill) leaves fulfilment unchanged and needs none, unless the amounts
+    // given back without items now cover the goods still to be sent (`amountsCoverUnshippedGoods`). Deduplicated on the credit note.
     const wmsLink = await tx.wmsOrderPushLink.findUnique({
       where: { orderId: input.orderId },
       select: { state: true, connector: true, externalOrderId: true, externalOrderNumber: true },
     })
-    if (wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId
-      && (newStatus === 'REFUNDED' || createdRefundLines.some((line) => line.lineKind === 'sale' && line.qty > 0))) {
+    const synced = wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId
+    const coversGoods = Boolean(synced) && newStatus !== 'REFUNDED' && !['SHIPPED', 'DELIVERED', 'COMPLETED'].includes(so.status)
+      && createdRefundLines.some((line) => line.lineKind === 'sale')
+      && await refundedAmountsCoverGoods(tx, input.orderId)
+    const unitsRefunded = createdRefundLines.some((line) => line.lineKind === 'sale' && line.qty > 0)
+    if (wmsLink?.state === 'SYNCED' && wmsLink.externalOrderId && (coversGoods || newStatus === 'REFUNDED' || unitsRefunded)) {
       const orderRef = so.orderNumber ?? input.orderId
       await raiseWmsOperatorTask(tx, {
         connector: wmsLink.connector,
         orderId: input.orderId,
         externalOrderId: wmsLink.externalOrderId,
         reason: 'REFUND_NOTE',
-        queryText: refundNoteQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, newStatus === 'REFUNDED'),
+        queryText: coversGoods
+          ? refundCoversGoodsQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, unitsRefunded)
+          : refundNoteQuery(warehouseOrderRef(wmsLink.externalOrderNumber, wmsLink.externalOrderId), orderRef, creditNoteNumber, newStatus === 'REFUNDED'),
         dedupeBasis: `refund:${creditNoteNumber || createdRefund.id}:${newStatus === 'REFUNDED' ? 'full' : 'partial'}`,
         payload: { orderNumber: orderRef, externalOrderNumber: wmsLink.externalOrderNumber ?? null },
       })
