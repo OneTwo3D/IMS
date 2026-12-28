@@ -146,6 +146,7 @@ import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax
 import { decideManualShippingRate } from '@/lib/tax/manual-order-shipping-rate'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
+import { editedLinesKeptWithoutVat, invoicedGiftCardsOnUpdate } from '@/lib/domain/sales/invoiced-gift-card-update'
 import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
@@ -174,7 +175,7 @@ import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/d
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
   STORED_INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -1338,7 +1339,7 @@ async function discountSplitTaxCodeRefusalFor(
  * (manual override, else the category / destination resolver, else the order default), the inclusive-prices-without-a-rate refusal and the caller's tax assertions. Shared by createSalesOrder and
  * updateSalesOrder so an edited draft is priced by the same path as a fresh one (no second pricing path). Writes nothing.
  */
-async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null }) {
+async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null; linesWithoutVat?: ReadonlySet<number> }) {
   // THE ORDER'S RATE IS THE TABLE RATE (owner ruling 2026-10-25, one rate). There is no typed rate: a foreign order is priced by the central lookup at the moment it is created
   // (end-of-day rule inside getFxRateToBase), and a missing rate REFUSES the order ("Missing <base> FX rate for <cur> on or before <date>"); it is never read as 1:1. The base currency is 1.
   // A CONFIRMED order's edit pins the rate the order was booked at (its invoice, its payment and its base-currency figures were made at it): `pinnedFxRate` replaces the lookup and the form's expected-rate check.
@@ -1422,6 +1423,8 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   const overrideById = new Map(overrideRows.map((r) => [r.id, r]))
 
   const lineResolved: ResolvedTaxRate[] = input.lines.map((l, idx) => {
+    // A gift card of the posted invoice (updateSalesOrder): no rate is chosen for it and it carries no VAT.
+    if (options?.linesWithoutVat?.has(idx)) return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, isCompound: false, reverseCharge: false, reportingCategory: null, components: [], matched: 'exact', warning: null }
     if (l.taxRateId) {
       const row = overrideById.get(l.taxRateId)
       if (row) {
@@ -1518,7 +1521,10 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   // A LIVE order (a create that is not a draft, an edit of a confirmed order) whose split has a group with no tax code is refused here, as it was before the no-rate lines were allowed into the split:
   // its invoice would be refused at the sync processor instead. A draft (a manual draft, every CSV import) still saves; its finalisation is refused the same way. Only an order that carries a split asks.
   if (options?.liveOrder && model.discountTaxSplit) {
-    const refusal = await discountSplitTaxCodeRefusalFor(db, { discountAmount: model.totals.discountAmount, discountTaxSplit: model.discountTaxSplit, taxRateName }, 'live-save', { orderDefaultTaxType: headerTaxType })
+    // The no-rate group needs no code where every line with no rate is a card of the posted invoice, or may be one: the invoice build decides which, under the lock.
+    const cardGroup = (options.linesWithoutVat?.size ?? 0) > 0 && lineResolved.every((r, idx) => r.taxRateId || options.linesWithoutVat!.has(idx))
+    const discountTaxSplit = cardGroup ? model.discountTaxSplit.filter((entry) => entry.taxRateId !== null) : model.discountTaxSplit
+    const refusal = await discountSplitTaxCodeRefusalFor(db, { discountAmount: model.totals.discountAmount, discountTaxSplit, taxRateName }, 'live-save', { orderDefaultTaxType: headerTaxType })
     if (refusal) return { ok: false as const, error: refusal }
   }
   return { ok: true as const, fxRate, vatRate, taxRateName, shippingRateFromGoods, inclVat, model, lineResolved, taxValidation, destCountry, productCategoryById, orderDefaultRate: headerRateRow }
@@ -1932,7 +1938,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       ? await readPostedInvoiceTaxCodes(db, id, preRead.accountingInvoiceId, { reverseChargeSalesTaxType: (await getAccountingSettings()).reverseChargeSalesTaxType, allowPendingUpdate: true })
       : null
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
-    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType })
+    // A line that moved since this read is caught by the stale-edit check under the order lock.
+    const linesWithoutVat = confirmedEdit && preRead.accountingInvoiceId ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
+    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType, linesWithoutVat })
     if (!prepared.ok) return { success: false, error: prepared.error }
     // THE STORED RATE IS GONE (renamed or switched off), shipping is charged and nothing was picked: taking the products' rate must not move the shipping VAT unseen. The same percentage (a rename) saves as ever; a
     // different one is refused on a posted invoice and said on an order without one.
@@ -2189,6 +2197,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (e instanceof SalesInvoiceOriginalDateUnknownError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
+    if (e instanceof SalesInvoiceUncertainGiftCardError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceExtraWithoutTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
@@ -2529,18 +2538,21 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   if (posted && posted.lineCodeByRateId.size === 0 && so.lines.some((l) => l.taxRateId)) postedFallbackReason = 'record-names-no-line-rates'
   const postedAmbiguity = postedCodesAmbiguityRefusal(posted, [...so.lines.map((l) => l.taxRateId), ...(storedDiscountSplit ?? []).map((entry) => entry.taxRateId)])
   if (postedAmbiguity) throw new SalesInvoicePostedCodesAmbiguousError(postedAmbiguity, so.currency)
+  // Gift cards the posted invoice carried stay on No VAT, lines and their share of a split discount (lib/domain/sales/invoiced-gift-card-update.ts).
+  const giftCards = await invoicedGiftCardsOnUpdate(reader, so)
+  const partTaxTypeOf = (entry: DiscountTaxSplitEntry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) ?? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType })
   const discountPartsOrNull = discountSplit
     ? invoiceDiscountParts({
         split: discountSplit,
         lineAmountsIncludeTax,
         totalAmount: discountForeign,
-        taxTypeOf: (entry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) ?? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }),
+        taxTypeOf: partTaxTypeOf,
       })
     : []
   if (discountPartsOrNull === null) throw new SalesInvoiceDiscountSplitError(discountForeign, so.currency)
   // A group with no tax code would reach the sync processor and be refused there ("NOTHING WAS SENT"): refused here, so the create, edit or finalisation that queues it is rolled back with a reason.
   // The same rule the save and the finalisation ask first (discountSplitTaxCodeRefusalFor); this is the backstop under the order's own transaction.
-  const discountSplitCodeRefusal = discountSplit ? discountSplitTaxCodeRefusal(discountSplit.filter((entry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) === null), { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }, 'invoice') : null
+  const discountSplitCodeRefusal = discountSplit ? discountSplitTaxCodeRefusal(discountSplit.filter((entry) => !giftCards.isCardDiscountGroup(entry) && postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) === null), { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }, 'invoice') : null
   if (discountSplitCodeRefusal) throw new SalesInvoiceDiscountSplitTaxCodeError(discountSplitCodeRefusal, so.currency)
   const discountParts = discountPartsOrNull
 
@@ -2660,6 +2672,8 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   const euUpdate = options?.updateInTx && so.accountingInvoiceId && settings.connector === 'xero'
     ? await treatImportedOrderUpdate(reader, { accountingInvoiceId: so.accountingInvoiceId, payload: payload as unknown as TreatablePayload, order: so, feeAccount: settings.euFeeAccount, roundingAccount: settings.roundingDifferenceAccount })
     : null
+  // A document the EU treatment built has decided its own codes.
+  const uncodedMaybeCards = euUpdate?.kind !== 'treated' ? giftCards.apply(payload, discountSplit, partTaxTypeOf) : []
 
   const sentCodes = [...new Set([...payload.lines.map((l) => l.taxType), payload.shippingTaxType, payload.discountTaxType, ...(payload.discountParts ?? []).map((part) => part.taxType)].filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !isNoTaxType(c)))]
   const codeRates = sentCodes.length ? await reader.taxRate.findMany({ where: { accountingTaxType: { in: sentCodes }, active: true }, select: { accountingTaxType: true, rate: true } }) : []
@@ -2749,6 +2763,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
         const outcome = await queueAccountingSyncTxWithOutcome(tx, { ...queueParams, chartConnector: queueParams.chartConnector })
         // Thrown inside the transaction: the row just written goes with the edit.
         if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
+        if (outcome.queued && uncodedMaybeCards.length > 0) throw new SalesInvoiceUncertainGiftCardError(uncodedMaybeCards, so.currency)
         if (outcome.queued && euUpdate?.kind === 'refused') throw new SalesInvoiceEuTreatmentError(euUpdate.reason, so.currency)
         options.onUpdateOutcome?.(outcome)
         return outcome
@@ -3672,8 +3687,11 @@ async function queueRefundAccountingActions(input: {
 
   // A gift card the posted invoice carried as No VAT is marked as one, or the connector would refuse the No VAT line. A sale amount with no line is a card's where every line of the order is one.
   const everyLineIsGiftCard = (orderForCN?.lines.length ?? 0) > 0 && orderForCN!.lines.every((line) => postedCnCodes?.giftCardLineIds?.has(line.id))
+  // The cards' share of a discount split by tax code is one too: its reversal is on No VAT only where the invoice posted that share so.
   const isNoVatGiftCard = (line: { lineId?: string | null; lineKind?: string | null }): boolean =>
-    (line.lineKind ?? 'sale') === 'sale' && creditNoteTaxTypeOf(line) === 'NONE' && (line.lineId ? Boolean(postedCnCodes?.giftCardLineIds?.has(line.lineId)) : everyLineIsGiftCard)
+    creditNoteTaxTypeOf(line) === 'NONE' && (line.lineKind === 'discount'
+      ? postedCnCodes?.orderDefaultDiscountCode === 'NONE' && Boolean(postedCnCodes.giftCardLineIds?.size)
+      : (line.lineKind ?? 'sale') === 'sale' && (line.lineId ? Boolean(postedCnCodes?.giftCardLineIds?.has(line.lineId)) : everyLineIsGiftCard))
 
   // THE RECORDED OBLIGATIONS OF THIS HAND-OFF: the credit note, plus every sync staging recorded.
   // Opened before the first enqueue so the configuration it checks against is the one that held when
@@ -4871,6 +4889,7 @@ export async function createRefund(
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceUncertainGiftCardError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
     if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {
