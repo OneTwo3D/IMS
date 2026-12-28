@@ -933,7 +933,7 @@ for (const firstAnswer of ['REST_PAID', 'SEPARATE'] as const) {
 test('"the rest" and "a separate refund" unordered, and "the rest" against a redelivery: one outcome', { skip }, async () => {
   for (let round = 0; round < ROUNDS; round++) {
     await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
-      const { caseId, rest, parkId } = await restAsked(w, shop)
+      const { caseId, parkId } = await restAsked(w, shop)
       const say = (value: 'REST_PAID' | 'SEPARATE') => answer(w, { caseId, parkId, answer: value })
       await Promise.allSettled(round % 2 === 0 ? [say('REST_PAID'), say('SEPARATE')] : [say('SEPARATE'), say('REST_PAID')])
       await oneWon(w, caseId, `answers ${round}`)
@@ -1247,6 +1247,39 @@ test('store credit: a refund parked for another reason is refused with the money
       assert.equal((await parks(w)).length, 0)
     } finally {
       await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  }))
+})
+
+test('store credit: a refund held for a return case question is refused with the money figures first, then recorded', { skip }, async () => {
+  const { recordRefundParkManually } = await import('@/app/actions/sync-exceptions')
+  const { CASE_PARK_MARK } = await import('@/lib/domain/sales/shop-refund-question')
+  await withCaseRefunds({ ...one, vat: 0.2 }, (w) => withShop(w, async (shop) => {
+    await paidWithCredit(w)
+    await w.batch()
+    await w.db.salesOrderLine.update({ where: { id: w.lines[0]! }, data: { externalLineItemId: 555 } })
+    await w.db.warehouse.update({ where: { id: w.warehouses.A }, data: { defaultReturnWarehouse: true } })
+    // A shop refund of 2 units, imported: 24.00 of the 45.00 is known to be paid back.
+    assert.equal((await shop.deliver(unitsRefund(wcId(), 2))).outcome, 'applied')
+    try {
+      await requested(w, 1) // the case asks for 12.00
+      assert.equal((await shop.deliver(unitsRefund(wcId(), 2))).outcome, 'quarantined-refusal')
+      const [park] = await parks(w)
+      assert.ok(park!.errorMessage?.includes(CASE_PARK_MARK))
+      // As after "Retry Accounting" on the imported refund: nothing stands in the way of another refund.
+      await w.db.salesOrderRefund.updateMany({ where: { orderId: w.s.orderId }, data: { accountingRetryRequired: false } })
+      const record = () => recordRefundParkManually(park!.id, [{ lineId: w.lines[0]!, lineKind: 'sale', grossAmountForeign: 24 }], 'a separate refund')
+      const refused = await record()
+      assert.equal(refused.success, false, JSON.stringify(refused))
+      assert.match((refused as { error?: string }).error ?? '', /48\.00 GBP in money/)
+      const [kept] = await parks(w)
+      assert.match(kept!.errorMessage ?? '', /48\.00 GBP in money/)
+      assert.ok(kept!.errorMessage?.includes(CASE_PARK_MARK), 'the case still shows its question')
+      const recorded = await record()
+      assert.equal(recorded.success, true, JSON.stringify(recorded))
+      assert.equal((await parks(w)).length, 0)
+    } finally {
+      await w.db.wmsOperatorTask.deleteMany({ where: { orderId: w.s.orderId } })
     }
   }))
 })

@@ -6426,7 +6426,7 @@ export async function createSalesOrderRefund(
       const storedForeign = (line: RefundRequestLine) => line.totalForeign ?? Math.round(line.totalBase * fxRate * 10000) / 10000
       const priorNetForeign = existingRefundLines.reduce((sum, line) => sum + refundBoundaryNumber(line.totalForeign), 0)
       const newNetForeign = refundLines.reduce((sum, line) => sum + storedForeign(line), 0)
-      if (exceedsNetPaidForeign({ totalForeign: paidForeign, taxForeign: refundBoundaryNumber(so.taxForeign) }, priorNetForeign, newNetForeign)) {
+      if (exceedsNetPaidForeign(so, priorNetForeign, newNetForeign)) {
         return { error: `Refund total would exceed what the order was paid in its own currency.${creditNotCounted}`, quarantine: true as const } as const
       }
       // Earlier refunds are valued line by line at the rate each was posted at. A line whose rate cannot be established is valued conservatively:

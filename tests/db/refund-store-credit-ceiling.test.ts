@@ -277,3 +277,59 @@ test('[db] a shop refund that states no amount is parked where store credit coun
   const before = await noAmount(await s.order({ qty: 10, assessment: 'REVIEW_REQUIRED' }))
   assert.equal(before.success, true, before.success ? '' : before.error)
 })
+
+/** The order of 60 with a shipping charge: goods 40.00 and shipping 10.00 before VAT, the goods refunded first where asked. */
+async function withShipping(s: Awaited<ReturnType<typeof scenario>>, spec: OrderSpec = {}) {
+  const fx = spec.fx ?? 1
+  const o = await s.order({ ...spec, net: '40' })
+  await s.db.salesOrder.update({ where: { id: o.id }, data: { subtotalForeign: 25, subtotalBase: new s.Prisma.Decimal(25).div(fx).toDecimalPlaces(4), shippingForeign: 10, shippingBase: new s.Prisma.Decimal(10).div(fx).toDecimalPlaces(4) } })
+  return o
+}
+async function offered(s: Awaited<ReturnType<typeof scenario>>, orderId: string) {
+  const { refundLeftToOffer } = await import('../../lib/domain/sales/refund-left-to-offer')
+  const order = await s.db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { refunds: { where: { deletedAt: null }, include: { lines: true } } } })
+  return refundLeftToOffer(order, order.refunds)
+}
+const shippingRefund = (s: Awaited<ReturnType<typeof scenario>>, orderId: string, net: number, fx = 1) => s.createSalesOrderRefund(s.db, {
+  orderId, lines: [{ lineId: null, productId: null, description: 'Shipping', qty: 0, totalForeign: net, totalBase: Math.round((net / fx) * 10000) / 10000, lineKind: 'shipping' as const }],
+  reason: 'shipping', creditNotePrefix: `CNSH${orderId.slice(-6)}-`, ...s.refundSafeguards({ isInternal: false }),
+})
+
+for (const [currency, fx] of [['GBP', 1], ['EUR', 1.15]] as const) {
+  test(`[db] store credit: the shipping offered on a ${currency} order is accepted by the writer to the last penny, and a penny more is not`, { skip }, async (t) => {
+    const s = await scenario(t)
+    const o = await withShipping(s, { currency, fx })
+    await s.accept(o, 1) // the goods, 40.00
+    const { shipping } = await offered(s, o.id)
+    assert.equal(shipping, 10)
+    const more = await shippingRefund(s, o.id, shipping + 0.01, fx)
+    assert.equal(more.success, false)
+    const exact = await shippingRefund(s, o.id, shipping, fx)
+    assert.equal(exact.success, true, exact.success ? '' : exact.error)
+    assert.deepEqual(await s.state(o.id), { net: '50.00', refundStatus: 'FULL' })
+  })
+}
+
+test('[db] an order marked fully refunded at the old ceiling offers what is left, and the refund goes through', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await withShipping(s, { qty: 8 })
+  await s.accept(o, 7) // 35.00, all the old ceiling allowed
+  await s.db.salesOrder.update({ where: { id: o.id }, data: { refundStatus: 'FULL' } })
+  assert.deepEqual(await offered(s, o.id), { shipping: 10, amountLeft: 15 })
+  await s.accept(o, 1)
+  const shipped = await shippingRefund(s, o.id, 10)
+  assert.equal(shipped.success, true, shipped.success ? '' : shipped.error)
+  assert.deepEqual(await s.state(o.id), { net: '50.00', refundStatus: 'FULL' })
+  assert.deepEqual(await offered(s, o.id), { shipping: 0, amountLeft: 0 })
+})
+
+test('[db] store credit that is not assessed: no shipping is offered past the lower ceiling, and the writer refuses it', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await withShipping(s, { assessment: 'REVIEW_REQUIRED' })
+  const whole = await s.refund(o, 1) // 40.00 is past the 35.00 net this order may be credited
+  assert.equal(whole.success, false)
+  assert.deepEqual(await offered(s, o.id), { shipping: 10, amountLeft: 0 })
+  const exact = await shippingRefund(s, o.id, 10)
+  assert.equal(exact.success, true, exact.success ? '' : exact.error)
+  assert.deepEqual(await offered(s, o.id), { shipping: 0, amountLeft: 0 })
+})

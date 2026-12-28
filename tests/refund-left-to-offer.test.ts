@@ -8,7 +8,8 @@ import { allUnitsBeingRefunded, amountLeftNotice } from '@/lib/domain/sales/sale
 
 const row = (totalForeign: number, lineKind: string | null = 'sale', totalBase = totalForeign) => ({ totalForeign, totalBase, lineKind })
 /** Goods 6,000.00 and shipping 5.99: net 6,005.99, VAT 1,201.20. */
-const large = { refundStatus: 'PARTIAL', currency: 'GBP', totalForeign: 7207.19, taxForeign: 1201.2, totalBase: 7207.19, taxBase: 1201.2, shippingForeign: 5.99, fxRateToBase: 1 }
+const noCredit = { storeCreditForeign: 0, storeCreditAssessment: null }
+const large = { ...noCredit, refundStatus: 'PARTIAL', currency: 'GBP', totalForeign: 7207.19, taxForeign: 1201.2, totalBase: 7207.19, taxBase: 1201.2, shippingForeign: 5.99, fxRateToBase: 1 }
 const refundOf = (...lines: ReturnType<typeof row>[]) => ({ totalBase: lines.reduce((sum, line) => sum + line.totalBase, 0), totalsBasis: 'NET', lines })
 
 test('shipping is offered while it is left, whatever the order status', () => {
@@ -32,7 +33,7 @@ test('the shipping offered never passes what is left of the order', () => {
 })
 
 test('an order in another currency: the same, in the order currency', () => {
-  const eur = { refundStatus: 'FULL', currency: 'EUR', totalForeign: 72, taxForeign: 12, totalBase: 62.61, taxBase: 10.44, shippingForeign: 6, fxRateToBase: 1.15 }
+  const eur = { ...noCredit, refundStatus: 'FULL', currency: 'EUR', totalForeign: 72, taxForeign: 12, totalBase: 62.61, taxBase: 10.44, shippingForeign: 6, fxRateToBase: 1.15 }
   assert.deepEqual(refundLeftToOffer(eur, [refundOf(row(54, 'sale', 46.9565))]), { shipping: 6, amountLeft: 5.9955 })
 })
 
@@ -44,7 +45,7 @@ test('an order a penny short of its parts: the shipping offered is what the serv
 
 test('a currency without minor units: whole yen, never above what the server accepts', () => {
   // Rate 190: the net is 10999 against goods 10000 and shipping 1000.
-  const yen = { refundStatus: 'PARTIAL', currency: 'JPY', totalForeign: 13199, taxForeign: 2200, totalBase: 69.4684, taxBase: 11.5789, shippingForeign: 1000, fxRateToBase: 190 }
+  const yen = { ...noCredit, refundStatus: 'PARTIAL', currency: 'JPY', totalForeign: 13199, taxForeign: 2200, totalBase: 69.4684, taxBase: 11.5789, shippingForeign: 1000, fxRateToBase: 190 }
   const goods = refundOf(row(10000, 'sale', 52.6316))
   assert.deepEqual(refundLeftToOffer(yen, [goods]), { shipping: 999, amountLeft: 0 })
   // A charge stored with a fraction of a yen is offered in whole yen, the next one down where rounding up passes the charge.
@@ -83,4 +84,26 @@ test('every unit is being refunded: what the shipping warning asks', () => {
   assert.equal(allUnitsBeingRefunded(lines, prior, sel(0, 0)), false, 'nothing is being refunded')
   // Units paid back from a return case count as gone.
   assert.equal(allUnitsBeingRefunded(lines, [{ salesOrderLineId: 'a', qty: 0, paidUnits: 5 }], sel(0, 1)), true)
+})
+
+/** An order of 60: goods 40.00 and shipping 10.00 before VAT 10.00, paid 45.00 in money and 15.00 with store credit. */
+const credit = { refundStatus: 'PARTIAL', currency: 'GBP', totalForeign: 45, taxForeign: 10, totalBase: 45, taxBase: 10, shippingForeign: 10, fxRateToBase: 1, storeCreditForeign: 15, storeCreditAssessment: 'ASSESSED' }
+
+test('store credit counts in the shipping offered, only where the import assessed it', () => {
+  assert.deepEqual(refundLeftToOffer(credit, []), { shipping: 10, amountLeft: 0 })
+  assert.deepEqual(refundLeftToOffer(credit, [refundOf(row(40))]), { shipping: 10, amountLeft: 0 })
+  for (const storeCreditAssessment of ['REVIEW_REQUIRED', null]) {
+    assert.deepEqual(refundLeftToOffer({ ...credit, storeCreditAssessment }, [refundOf(row(40))]), { shipping: 0, amountLeft: 0 }, String(storeCreditAssessment))
+  }
+})
+
+test('store credit: an order marked fully refunded at the lower ceiling names what is now left', () => {
+  const full = { ...credit, refundStatus: 'FULL' }
+  assert.deepEqual(refundLeftToOffer(full, [refundOf(row(35))]), { shipping: 10, amountLeft: 15 })
+  assert.deepEqual(refundLeftToOffer({ ...full, storeCreditAssessment: 'REVIEW_REQUIRED' }, [refundOf(row(35))]), { shipping: 0, amountLeft: 0 })
+})
+
+test('store credit in another currency, in the order currency', () => {
+  const eur = { ...credit, currency: 'EUR', totalBase: 39.1304, taxBase: 8.6957, fxRateToBase: 1.15 }
+  assert.deepEqual(refundLeftToOffer(eur, [refundOf(row(40, 'sale', 34.7826))]), { shipping: 10, amountLeft: 0 })
 })

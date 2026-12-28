@@ -7,7 +7,7 @@
 import { currencyMinorUnits, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
-import { exceedsNetPaidForeign, findOverAllocatedRefundTarget } from '@/lib/domain/sales/refund-target-balances'
+import { exceedsNetPaidForeign, findOverAllocatedRefundTarget, netPaidForeign } from '@/lib/domain/sales/refund-target-balances'
 import { refundableShippingNet } from '@/lib/domain/sales/sales-order-money-view'
 
 export function refundLeftToOffer(
@@ -47,11 +47,10 @@ function shippingToOffer(
 ): number {
   const prior = priorRows.map((line) => ({ lineKind: line.lineKind, totalForeign: toDecimal(line.totalForeign).toNumber() }))
   const priorNet = prior.reduce((sum, line) => sum + line.totalForeign, 0)
-  const paid = { totalForeign: toDecimal(order.totalForeign).toNumber(), taxForeign: toDecimal(order.taxForeign).toNumber() }
   const accepted = (amount: number) =>
     // The base figure is the one the writer derives for a shipping row.
     !limits.wouldExceed(fx === 1 ? amount : Math.round((amount / fx) * 10000) / 10000)
-    && !exceedsNetPaidForeign(paid, priorNet, amount)
+    && !exceedsNetPaidForeign(order, priorNet, amount)
     && findOverAllocatedRefundTarget({ order: { shippingForeign: order.shippingForeign, lines: [] }, priorRefundLines: prior, allocations: [{ lineKind: 'shipping', netForeign: amount }] }) === null
 
   const digits = currencyMinorUnits(order.currency)
@@ -59,7 +58,7 @@ function shippingToOffer(
   const whole = (value: number) => toDecimal(value).toDecimalPlaces(digits).toNumber()
   const left = refundableShippingNet(toDecimal(order.shippingForeign).toNumber(), prior)
   // Start at the charge left, or where money already given back against no charge (or an order a penny short of its parts) leaves less.
-  let amount = whole(Math.max(0, Math.min(left, leftForeign + REFUND_TOTAL_EPSILON * fx, paid.totalForeign - paid.taxForeign - priorNet)))
+  let amount = whole(Math.max(0, Math.min(left, leftForeign + REFUND_TOTAL_EPSILON * fx, netPaidForeign(order) - priorNet)))
   while (amount > 0 && !accepted(amount)) amount = whole(amount - unit)
   return Math.max(0, amount)
 }
