@@ -1048,9 +1048,6 @@ model Product {
   @@map("products")
 }
 
-/// Product reporting category assigned to products for inventory and CSV reporting.
-/// Categories are auto-created from product forms/imports and preserve the first
-/// display spelling while matching future writes by normalized name.
 enum CopyState {
   DRAFT
   IN_REVIEW
@@ -1105,6 +1102,9 @@ model ProductPublication {
   @@map("product_publications")
 }
 
+/// Product reporting category assigned to products for inventory and CSV reporting.
+/// Categories are auto-created from product forms/imports and preserve the first
+/// display spelling while matching future writes by normalized name.
 model ProductCategory {
   id             String            @id @default(cuid())
   /// Operator-facing display name.

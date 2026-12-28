@@ -4,7 +4,8 @@ import test from 'node:test'
 import { config } from 'dotenv'
 
 import type { CopyFields, CopyResult, ShopLocale } from '@/lib/domain/product-master/copy/types'
-import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '@/lib/domain/product-master/groups'
+import { COPY_FIELD_KEYS, SEO_FIELD_KEYS, SHOP_LOCALES } from '@/lib/domain/product-master/copy/types'
+import { PRODUCT_MASTER_GROUPS, groupOfField, type ProductMasterGroup } from '@/lib/domain/product-master/groups'
 
 /**
  * THE PRODUCT'S WORKING COPY AND ITS PUBLICATIONS against a real database (lib/domain/product-master/copy/). GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
@@ -46,7 +47,7 @@ function refused<T>(result: CopyResult<T>, code: string): string {
 }
 
 test('product copy service', { skip }, async (t) => {
-  const { db, saveCopyDraft, saveImportedCopy, setCopyState, sourceHashOf, publishProduct, latestPublication } = await setup()
+  const { db, fieldsOf, saveCopyDraft, saveImportedCopy, setCopyState, sourceHashOf, publishProduct, latestPublication } = await setup()
   const RUN = `copy-${process.pid}-${randomUUID().slice(0, 8)}`.toLowerCase()
   const productIds: string[] = []
   const SETTING = 'product_master_groups'
@@ -68,8 +69,14 @@ test('product copy service', { skip }, async (t) => {
     return created.id
   }
   const slug = (suffix: string) => `${RUN}-${suffix}`
-  const save = (productId: string, locale: ShopLocale, over: Partial<CopyFields>, expectedVersion: number, origin?: 'person' | 'machine', seo: Partial<CopyFields['seo']> = {}) =>
-    saveCopyDraft({ productId, locale, fields: fields({ slug: slug(`${productId}-${locale}`), ...over }, seo), expectedVersion, userId: 'staff-1', ...(origin ? { origin } : {}) })
+  /** The hash of the English copy as it is now, or null: what a translator has in front of them. */
+  const english = async (productId: string): Promise<string | null> => {
+    const copy = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale: 'en' } } })
+    return copy ? sourceHashOf(fieldsOf(copy)) : null
+  }
+  const save = async (productId: string, locale: ShopLocale, over: Partial<CopyFields>, expectedVersion: number, origin?: 'person' | 'machine', seo: Partial<CopyFields['seo']> = {}) =>
+    saveCopyDraft({ productId, locale, fields: fields({ slug: slug(`${productId}-${locale}`), ...over }, seo), expectedVersion, userId: 'staff-1', ...(origin ? { origin } : {}), ...(locale === 'en' ? {} : { sourceHash: await english(productId) }) })
+  const imported = async (productId: string, locale: ShopLocale, value: CopyFields) => saveImportedCopy({ productId, locale, fields: value, ...(locale === 'en' ? {} : { sourceHash: await english(productId) }) })
   const row = (productId: string, locale: ShopLocale) => db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId, locale } } })
   const approve = async (productId: string, locale: ShopLocale) => ok(await setCopyState({ productId, locale, to: 'APPROVED', expectedVersion: (await row(productId, locale)).version, userId: 'staff-2' }))
   const now = new Date('2027-01-05T10:00:00Z')
@@ -143,72 +150,178 @@ test('product copy service', { skip }, async (t) => {
     assert.deepEqual([(await row(id, 'en')).approvedById, (await row(id, 'en')).approvedAt], [null, null])
   })
 
-  await t.test('saving the English copy with changed translatable fields marks the other three stale and leaves their text and state alone', async () => {
+  await t.test('a translation is stale exactly when the English text it was made from is not the current one', async () => {
     const id = await product('source')
     ok(await save(id, 'en', {}, 0))
+    const first = (await english(id))!
     for (const locale of ['de', 'fr', 'es'] as const) {
-      ok(await save(id, locale, { name: `Name ${locale}` }, 0))
+      const view = ok(await save(id, locale, { name: `Name ${locale}` }, 0))
+      assert.deepEqual([view.stale, view.sourceHash, view.currentSourceHash], [false, first, first])
       await approve(id, locale)
     }
-    const translations = () => db.productCopy.findMany({ where: { productId: id, locale: { not: 'en' } }, orderBy: { locale: 'asc' } })
+    const translations = () => db.productCopy.findMany({ where: { productId: id, locale: { not: 'en' } }, orderBy: { locale: 'asc' }, omit: { updatedAt: true } })
     const before = await translations()
-    const english = await row(id, 'en')
-    assert.deepEqual(before.map((copy) => [copy.stale, copy.sourceHash]), Array(3).fill([false, sourceHashOf(fields({ slug: english.slug }))]))
 
     ok(await save(id, 'en', {}, 1, undefined, { noindex: true, canonicalOverride: '/x/', shareImageMediaId: 'm1', focusKeyphrase: 'k' }))
     ok(await save(id, 'en', { slug: slug(`${id}-moved`) }, 2))
     assert.deepEqual(await translations(), before, 'nothing translatable changed')
 
-    ok(await save(id, 'en', { slug: slug(`${id}-moved`), description: '<p>New</p>' }, 3))
-    const after = await translations()
-    assert.deepEqual(after.map((copy) => [copy.stale, copy.version]), before.map((copy) => [true, copy.version + 1]))
-    assert.deepEqual(after.map((copy) => [copy.name, copy.description, copy.state, copy.sourceHash]), before.map((copy) => [copy.name, copy.description, copy.state, copy.sourceHash]))
-    assert.equal((await row(id, 'en')).stale, false)
+    const changed = ok(await save(id, 'en', { description: '<p>New</p>' }, 3))
+    const second = (await english(id))!
+    assert.deepEqual([changed.sourceHash, changed.currentSourceHash, changed.stale], [null, second, false])
+    assert.deepEqual(await translations(), before.map((copy) => ({ ...copy, stale: true })), 'marked, with text, state, hash and version as they were')
 
-    refused(await setCopyState({ productId: id, locale: 'de', to: 'APPROVED', expectedVersion: before[0].version, userId: 'u' }), 'conflict')
-    const resaved = ok(await save(id, 'de', { name: 'Name de 2' }, after[0].version))
-    assert.equal(resaved.stale, false, 'saving a translation brings it up to date')
-    assert.equal((await approve(id, 'fr')).stale, false, 'so does approving it')
-    assert.equal((await row(id, 'fr')).sourceHash, (await row(id, 'de')).sourceHash)
-    assert.equal((await row(id, 'es')).stale, true)
+    // Taken back: the translations were made from this text after all.
+    ok(await save(id, 'en', {}, 4))
+    assert.deepEqual(await translations(), before)
+    ok(await save(id, 'en', { description: '<p>New</p>' }, 5))
+
+    // A save that changes no translatable field keeps the hash, so the mark stays.
+    const slugOnly = ok(await save(id, 'de', { name: 'Name de', slug: slug(`${id}-neu`) }, (await row(id, 'de')).version, undefined, { noindex: true }))
+    assert.deepEqual([slugOnly.stale, slugOnly.sourceHash, slugOnly.currentSourceHash], [true, first, second])
+    const worked = ok(await save(id, 'de', { name: 'Name de 2' }, slugOnly.version))
+    assert.deepEqual([worked.stale, worked.sourceHash], [false, second])
+
+    // Made from a text that has changed since: saved, and marked.
+    const late = ok(await saveCopyDraft({ productId: id, locale: 'es', fields: fields({ slug: slug(`${id}-es`), name: 'Tarde' }), expectedVersion: (await row(id, 'es')).version, userId: 'u', sourceHash: first }))
+    assert.deepEqual([late.name, late.stale, late.sourceHash], ['Tarde', true, first])
+
+    // Approving without saying which text was seen leaves the mark.
+    const unseen = await approve(id, 'fr')
+    assert.deepEqual([unseen.stale, unseen.sourceHash], [true, first])
+    const version = unseen.version
+    assert.equal(ok(await setCopyState({ productId: id, locale: 'fr', to: 'APPROVED', expectedVersion: version, userId: 'u' })).version, version, 'nothing to change')
+    const old = ok(await setCopyState({ productId: id, locale: 'fr', to: 'APPROVED', expectedVersion: version, userId: 'u', sourceHash: first }))
+    assert.deepEqual([old.stale, old.version], [true, version])
+    const seen = ok(await setCopyState({ productId: id, locale: 'fr', to: 'APPROVED', expectedVersion: version, userId: 'u', sourceHash: second }))
+    assert.deepEqual([seen.stale, seen.sourceHash, seen.version], [false, second, version + 1])
+  })
+
+  await t.test('a translation says which English text it was made from, also the first one, also without an English copy', async () => {
+    const id = await product('no-english')
+    const input = { productId: id, locale: 'de' as const, fields: fields({ slug: slug('no-english') }), expectedVersion: 0, userId: 'u' }
+    assert.match(refused(await saveCopyDraft(input), 'invalid'), /sourceHash/)
+    refused(await saveImportedCopy({ productId: id, locale: 'de', fields: input.fields }), 'invalid')
+    refused(await saveCopyDraft({ ...input, sourceHash: 'not a hash' }), 'invalid')
+    const view = ok(await saveCopyDraft({ ...input, sourceHash: null }))
+    assert.deepEqual([view.stale, view.sourceHash, view.currentSourceHash], [false, null, null])
+
+    // The first English copy: the translation never saw it.
+    ok(await save(id, 'en', {}, 0))
+    assert.equal((await row(id, 'de')).stale, true)
+
+    // A first draft made from a text that changed while it was being made.
+    const worked = (await english(id))!
+    ok(await save(id, 'en', { name: 'Changed meanwhile' }, 1))
+    const first = ok(await saveCopyDraft({ productId: id, locale: 'fr', fields: fields({ slug: slug('no-english-fr') }), expectedVersion: 0, userId: 'u', origin: 'machine', sourceHash: worked }))
+    assert.deepEqual([first.stale, first.sourceHash], [true, worked])
   })
 
   await t.test('a change of a field whose group WooCommerce masters is refused with not_master and names the field', async () => {
     const id = await product('masters')
-    await masters([])
-    assert.match(refused(await save(id, 'en', {}, 0), 'not_master'), /name/)
-    await masters(['content', 'seo'])
-    ok(await save(id, 'en', {}, 0))
-    await masters(['content'])
-    ok(await save(id, 'en', { name: 'Content moves' }, 1))
-    assert.match(refused(await save(id, 'en', { name: 'Content moves', slug: slug('elsewhere') }, 2), 'not_master'), /slug/)
-    assert.match(refused(await save(id, 'en', { name: 'Content moves' }, 2, undefined, { description: 'Meta' }), 'not_master'), /seo\.description/)
-    assert.match(refused(await save(id, 'de', {}, 0), 'not_master'), /name/, 'every German field is in translations')
+    const changes: Record<string, unknown> = {
+      name: 'Other', slug: slug('masters-other'), shortDescription: '<p>Other</p>', description: '<p>Other</p>', specs: [{ label: 'L', value: 'V' }],
+      'seo.titleOverride': 'T', 'seo.description': 'D', 'seo.shareImageMediaId': 'm2', 'seo.noindex': true, 'seo.canonicalOverride': '/c/', 'seo.focusKeyphrase': 'k',
+    }
+    const all = [...COPY_FIELD_KEYS.filter((key) => key !== 'seo'), ...SEO_FIELD_KEYS.map((key) => `seo.${key}`)]
+    assert.deepEqual(Object.keys(changes).sort(), [...all].sort())
+    const changed = (locale: ShopLocale, names: readonly string[]): CopyFields => {
+      const value = fields({ slug: slug(`${id}-${locale}`) })
+      for (const name of names) {
+        if (name.startsWith('seo.')) Object.assign(value.seo, { [name.slice(4)]: changes[name] })
+        else Object.assign(value, { [name]: changes[name] })
+      }
+      return value
+    }
+    const attempt = (locale: ShopLocale, value: CopyFields) => saveCopyDraft({ productId: id, locale, fields: value, expectedVersion: 1, userId: 'u', ...(locale === 'en' ? {} : { sourceHash: null }) })
+    for (const locale of SHOP_LOCALES) {
+      await masters([])
+      for (const name of all) assert.ok((await saveCopyDraft({ productId: id, locale, fields: changed(locale, []), expectedVersion: 0, userId: 'u', sourceHash: null })).ok === false, name)
+      await masters(PRODUCT_MASTER_GROUPS)
+      ok(await save(id, locale, {}, 0))
+
+      for (const name of all) {
+        const group = groupOfField(name, locale)!
+        await masters(PRODUCT_MASTER_GROUPS.filter((other) => other !== group))
+        assert.equal(refused(await attempt(locale, changed(locale, [name])), 'not_master'), `Not saved: WooCommerce is still the master of ${name}.`, `${locale} ${name}`)
+      }
+      await masters([])
+      assert.equal(refused(await attempt(locale, changed(locale, all)), 'not_master'), `Not saved: WooCommerce is still the master of ${all.join(', ')}.`, `${locale}: every held field is named`)
+      assert.equal((await row(id, locale)).version, 1)
+    }
     await masters(['translations'])
-    ok(await save(id, 'de', {}, 0))
-    assert.match(refused(await save(id, 'en', { name: 'No' }, 2), 'not_master'), /name/)
-    ok(await save(id, 'en', { name: 'Content moves' }, 2))
+    ok(await attempt('de', changed('de', all)))
+    await masters(['content'])
+    ok(await attempt('en', changed('en', ['name', 'specs'])))
   })
 
-  await t.test('an imported copy: exempt from not_master, repeatable, never over a person', async () => {
+  await t.test('an imported copy: whole where there is none, repeatable, never over a person', async () => {
     const id = await product('import')
     await masters([])
-    const input = { productId: id, locale: 'de' as const, fields: fields({ slug: slug('import'), description: '<p style="x">Importiert</p>' }) }
-    const first = ok(await saveImportedCopy(input))
-    assert.deepEqual([first.origin, first.version, first.state, first.lockedByPerson, first.description], ['imported', 1, 'DRAFT', false, '<p>Importiert</p>'])
+    const value = fields({ slug: slug('import'), description: '<p style="x">Importiert</p>' })
+    const first = ok(await imported(id, 'de', value))
+    assert.deepEqual([first.origin, first.version, first.state, first.lockedByPerson, first.description, first.keptFields], ['imported', 1, 'DRAFT', false, '<p>Importiert</p>', []])
     ok(await setCopyState({ productId: id, locale: 'de', to: 'APPROVED', expectedVersion: 1, userId: 'u' }))
     const before = await row(id, 'de')
-    assert.equal(ok(await saveImportedCopy(input)).version, 2)
+    assert.equal(ok(await imported(id, 'de', value)).version, 2)
     assert.deepEqual(await row(id, 'de'), before, 'nothing changed, so nothing is written')
-    const changed = ok(await saveImportedCopy({ ...input, fields: fields({ slug: slug('import'), name: 'Neu' }) }))
+    const changed = ok(await imported(id, 'de', fields({ slug: slug('import'), name: 'Neu' })))
     assert.deepEqual([changed.version, changed.state], [3, 'DRAFT'])
-    await masters(['translations'])
+    await masters(PRODUCT_MASTER_GROUPS)
     ok(await save(id, 'de', { slug: slug('import'), name: 'Von Hand' }, 3))
+    await masters([])
     const locked = await row(id, 'de')
-    refused(await saveImportedCopy(input), 'conflict')
+    refused(await imported(id, 'de', value), 'conflict')
     assert.deepEqual(await row(id, 'de'), locked)
-    ok(await saveImportedCopy({ ...input, fields: fields({ slug: slug('import'), name: 'Von Hand' }) }))
-    refused(await saveImportedCopy({ ...input, locale: 'fr', fields: fields({ slug: 'Not A Slug' }) }), 'invalid')
+    ok(await imported(id, 'de', fields({ slug: slug('import'), name: 'Von Hand' })))
+    refused(await imported(id, 'fr', fields({ slug: 'Not A Slug' })), 'invalid')
+  })
+
+  await t.test('the import writes only what WooCommerce masters; a new copy is created whole', async () => {
+    const id = await product('import-masters')
+    await masters(PRODUCT_MASTER_GROUPS)
+    const value = fields({ slug: slug('kept') })
+    assert.deepEqual(ok(await imported(id, 'en', value)).keptFields, [], 'whole, whatever the map says')
+    await approve(id, 'en')
+    const before = await row(id, 'en')
+    const shop = fields({ slug: slug('kept-shop'), name: 'Shop name', description: '<p>Shop</p>' }, { description: 'Shop meta' })
+
+    const none = ok(await imported(id, 'en', shop))
+    assert.deepEqual([none.keptFields, none.version, none.state], [['name', 'slug', 'description', 'seo.description'], 2, 'APPROVED'])
+    assert.deepEqual(await row(id, 'en'), before, 'only held fields differ, so nothing is written')
+
+    await masters(['content'])
+    const some = ok(await imported(id, 'en', shop))
+    assert.deepEqual([some.keptFields, some.name, some.description, some.slug, some.seo.description], [['name', 'description'], value.name, value.description, slug('kept-shop'), 'Shop meta'])
+    assert.equal(some.version, 3)
+
+    // Every field of a translation is in one group, so an IMS-mastered translation is kept whole, the hash and the stale mark with it.
+    await masters([])
+    ok(await imported(id, 'de', fields({ slug: slug('kept-de'), name: 'Deutsch' })))
+    await masters(PRODUCT_MASTER_GROUPS)
+    ok(await save(id, 'en', { slug: slug('kept-shop'), name: 'Changed English' }, some.version, 'machine', { description: 'Shop meta' }))
+    const german = await row(id, 'de')
+    await masters(['translations'])
+    const kept = ok(await imported(id, 'de', fields({ slug: slug('kept-de-shop'), name: 'Aus dem Shop' }, { noindex: true })))
+    assert.deepEqual([kept.keptFields, kept.name, kept.stale], [['name', 'slug', 'seo.noindex'], 'Deutsch', true])
+    assert.deepEqual(await row(id, 'de'), german)
+
+    await masters(['seo'])
+    const other = ok(await imported(id, 'en', fields({ slug: slug('kept-again'), name: 'Shop name 2' }, { description: 'Shop meta 2' })))
+    assert.deepEqual([other.keptFields, other.name, other.slug, other.seo.description], [['slug', 'seo.description'], 'Shop name 2', slug('kept-shop'), 'Shop meta'])
+  })
+
+  await t.test('names, labels and search fields are one line; a canonical address is https or a site path; empty markup is no description', async () => {
+    const id = await product('plain')
+    const view = ok(await save(id, 'en', { name: ' A\n\tnozzle \u00a0x ', specs: [{ label: 'a\r\nb', value: 'c\u2028d' }], description: '<p></p><p>&nbsp; </p><br>', shortDescription: '<p><img src="/a.png"></p>' }, 0, undefined, { titleOverride: 'two\nlines', canonicalOverride: '//example.com/a b' }))
+    assert.deepEqual([view.name, view.specs, view.description, view.shortDescription, view.seo.titleOverride, view.seo.canonicalOverride], ['A nozzle \u00a0x', [{ label: 'a b', value: 'c d' }], null, '<p><img src="/a.png"></p>', 'two lines', 'https://example.com/a%20b'])
+    for (const bad of ['a\u202eb', 'a\u2066b', 'a\u0007b', 'a\u0085b']) {
+      refused(await save(id, 'en', { name: bad }, 1), 'invalid')
+      refused(await save(id, 'en', { specs: [{ label: 'l', value: bad }] }, 1), 'invalid')
+      refused(await save(id, 'en', {}, 1, undefined, { description: bad }), 'invalid')
+    }
+    for (const bad of ['javascript:alert(1)', 'http://example.com/', 'relative', 'mailto:a@b', '/\\evil.com']) refused(await save(id, 'en', {}, 1, undefined, { canonicalOverride: bad }), 'invalid')
+    assert.equal(ok(await save(id, 'en', {}, 1, undefined, { canonicalOverride: '/de/product/x/' })).seo.canonicalOverride, '/de/product/x/')
   })
 
   await t.test('publish needs an APPROVED English copy, and takes another language only when APPROVED', async () => {
@@ -286,7 +399,7 @@ test('product copy service', { skip }, async (t) => {
     const counts = async () => [await db.productContent.count(), await db.shoppingSyncLog.count(), await db.shoppingProductLink.count(), await db.stockSyncJob.count(), await db.productSyncMark.count()]
     const countsBefore = await counts()
     ok(await save(id, 'en', {}, 0))
-    ok(await saveImportedCopy({ productId: id, locale: 'de', fields: fields({ slug: slug('untouched') }) }))
+    ok(await imported(id, 'de', fields({ slug: slug('untouched') })))
     await approve(id, 'en')
     ok(await publishNow(id))
     assert.deepEqual(await db.product.findUniqueOrThrow({ where: { id } }), before)

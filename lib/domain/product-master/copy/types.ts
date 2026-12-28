@@ -20,7 +20,12 @@ export const SEO_FIELD_KEYS = Object.keys({ titleOverride: 0, description: 0, sh
 export type CopyState = 'DRAFT' | 'IN_REVIEW' | 'APPROVED'
 export type CopyOrigin = 'person' | 'machine' | 'imported'
 
-export type ProductCopyView = CopyFields & { productId: string; locale: ShopLocale; state: CopyState; origin: CopyOrigin; stale: boolean; lockedByPerson: boolean; version: number }
+export type ProductCopyView = CopyFields & { productId: string; locale: ShopLocale; state: CopyState; origin: CopyOrigin; stale: boolean; lockedByPerson: boolean; version: number } & {
+  /** The English text this translation was made from; null for the English copy and where there was none. */
+  sourceHash: string | null
+  /** The English copy as it is now, or null where there is none: what a save of a translation made now names. */
+  currentSourceHash: string | null
+}
 
 export type CopyResult<T> = { ok: true; value: T } | { ok: false; code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master'; message: string }
 

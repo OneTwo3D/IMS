@@ -13,7 +13,7 @@ The map is in `lib/domain/product-master/groups.ts` (`groupOfField`), which is t
 | Group | Fields |
 | --- | --- |
 | `identity` | SKU, product type, parent product, lifecycle status, active |
-| `content` | English name, short description, description and specifications; visibility in the catalogue |
+| `content` | English name, short description, description and specifications; visibility in the catalogue; what a discontinued product does and its successor |
 | `media` | pictures, downloads and their English texts |
 | `taxonomy` | brand, categories, primary category, tags, attributes |
 | `seo` | English slug and search fields |
@@ -41,14 +41,28 @@ The map is stored in the setting `product_master_groups`, a JSON object of group
 
 Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per product and language) and `product_publications`. `product_contents`, the plain-text copy kept for the warehouse, is not written by any of it.
 
-**A copy** holds name, slug, short description, description, specifications and search fields, a state (`DRAFT`, `IN_REVIEW`, `APPROVED`), who wrote it (`person`, `machine` or `imported`) and a version. Every save names the version it edited and is refused with `conflict` when the copy has changed since. Every save puts the copy back to `DRAFT`. Refusals carry a code: `not_found`, `conflict`, `invalid`, `slug_taken`, `not_master`.
+**A copy** holds name, slug, short description, description, specifications and search fields, a state (`DRAFT`, `IN_REVIEW`, `APPROVED`), who wrote it (`person`, `machine` or `imported`) and a version. Every save and approval names the version it edited (0 for the first save, when there is no copy yet) and is refused with `conflict` when the copy has changed since. A save that writes something adds 1 to the version and puts the copy back to `DRAFT`; a change of the English copy does not change the version of the translations. Refusals carry a code: `not_found`, `conflict`, `invalid`, `slug_taken`, `not_master`.
 
 - A slug is lower case `a-z`, `0-9` and hyphens, 1 to 200 characters, and unique within its language among the working copies.
-- A save that changes a field whose group WooCommerce masters is refused with `not_master` and names the field. The import has its own way in (`saveImportedCopy`), which is not held to the map.
+- Names, labels, specification values and search fields are one line: line breaks become spaces, and control and text direction characters are refused. A canonical address is an https address or a path on the shop. A description with neither text nor a picture is stored as none.
+- A save that changes a field whose group WooCommerce masters is refused with `not_master` and names the field.
+- The import has its own way in (`saveImportedCopy`). It writes only what WooCommerce masters: of a copy that exists, a field whose group in that language the IMS masters keeps its value and is listed in the answer. A copy that does not exist yet is created whole.
 - A person's save locks the copy: a machine draft and the import do not replace it.
-- When the English name, descriptions, specifications, search title or search description change, the other languages are marked stale. Their text and state stay. Saving or approving a translation clears the mark.
 
-**Descriptions are sanitised** on every save and import (`sanitise.ts`). The sanitiser writes a new document from the input: only `p`, `h2` to `h4`, `ul`, `ol`, `li`, `strong`, `em`, `a` (with `href`), `table`, `thead`, `tbody`, `tr`, `th`, `td`, `br` and `img` (with `src`, `alt`, `width`, `height`) come out. Links may be https, http, mailto, tel or a path on the shop; pictures https or a path on the shop. Scripts, styles, frames and drawings go with their content; any other tag goes and its text stays. Storefront shortcodes are removed, except `gswpts_table`; `findShortcodes` names the removed ones. Bold and italic written as `b` and `i`, and merged table cells, are not kept.
+**Stale translations.** A translation is stale when the English text it was made from is not the current one. The English text is the name, descriptions, specifications, search title and search description.
+
+- Every save and import of a translation says which English text it was made from (`sourceHash`: the `currentSourceHash` of the copy that was read, or null when there was no English copy). Without it the save is refused. It is recorded when one of those texts of the translation changes; a change of the slug or another field keeps the recorded one.
+- Text made from an English text that has changed since is saved and marked stale.
+- A save of the English copy marks and unmarks the translations by the same comparison, so taking an English change back clears the mark. Their text and state stay.
+- Approving a translation can name the English text the approver saw, which is then recorded; without it the mark stays.
+
+**Descriptions are sanitised** on every save and import (`sanitise.ts`). The sanitiser writes a new document from the input.
+
+- Only `p`, `h2` to `h4`, `ul`, `ol`, `li`, `blockquote`, `pre`, `hr`, `br`, `strong`, `em`, `code`, `sup`, `sub`, `del`, `a` (with `href`), `table`, `thead`, `tbody`, `tr`, `th`, `td` (with `colspan` and `rowspan` of 1 to 100) and `img` (with `src`, `alt`, `width`, `height`) come out.
+- `b` becomes `strong`, `i` becomes `em`, `h1` becomes `h2`, `h5` and `h6` become `h4`. A table caption becomes a paragraph before the table, a figure caption a paragraph.
+- Links may be https, http, mailto, tel or a path on the shop; pictures https or a path on the shop. A link to a place on the same page (`#...`) is lost and its text stays; an http picture is lost.
+- Scripts, styles, frames, videos and drawings go with their content; any other tag goes and its text stays.
+- A shortcode is recognised by its name: those WordPress and WooCommerce register, `gswpts_table` (kept), and any further names the caller gives, exactly as written (`[Video]` is not `[video]`). Brackets in two different blocks or across an empty line are not a pair, and their text stays. The tags of a known one that is not kept are removed and the enclosed text stays; a link or picture whose address holds one is refused. All other square brackets stay as written, so printer configuration such as `[stepper_z]` is untouched. `findShortcodes` lists the removed names and, separately, unknown brackets that look like a shortcode.
 
 **Publishing** freezes what is approved into the next publication, which is never changed afterwards. It needs an approved English copy; another language is taken only when approved, and otherwise keeps what the previous publication held. Publishing with nothing changed writes nothing. It is refused while WooCommerce masters every group. Pictures, brand, categories, tags and attributes are published empty until their stores exist.
 

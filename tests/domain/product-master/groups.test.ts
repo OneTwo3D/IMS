@@ -87,7 +87,7 @@ test('a parsed map is a new object each time', () => {
 
 // The English group of every editable product field, named as literals (the SeoFields keys as `seo.<key>`).
 const ENGLISH: Record<string, ProductMasterGroup> = {
-  name: 'content', shortDescription: 'content', description: 'content', specs: 'content', catalogueVisible: 'content',
+  name: 'content', shortDescription: 'content', description: 'content', specs: 'content', catalogueVisible: 'content', discontinuedRule: 'content', successorProductId: 'content',
   slug: 'seo', seo: 'seo', 'seo.titleOverride': 'seo', 'seo.description': 'seo', 'seo.shareImageMediaId': 'seo', 'seo.noindex': 'seo', 'seo.canonicalOverride': 'seo', 'seo.focusKeyphrase': 'seo',
   brandId: 'taxonomy', categoryId: 'taxonomy', categoryIds: 'taxonomy', primaryCategoryId: 'taxonomy', tagIds: 'taxonomy', attributes: 'taxonomy',
   mediaIds: 'media', imageUrl: 'media', downloads: 'media', 'media.alt': 'media', 'media.title': 'media',
