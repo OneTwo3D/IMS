@@ -13,6 +13,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
 import { coverRows, type CaseCover } from '@/lib/domain/returns/case-cover'
+import { owedRests, REST_EVENT_CODES, type RestName } from '@/lib/domain/returns/owed-rest'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -31,6 +32,22 @@ const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNu
  * `undecided`: also requests nobody has decided yet, by what was asked. A "not known" case (goods that came back and nobody
  * asked for anything) claims nothing until it is decided, unless it is `own`.
  */
+/** The money of the rests still owed, as amounts claimed: what will be asked for, its share of the order discount taken off. */
+function owedRestAmounts(events: ReadonlyArray<{ code: string; data: unknown }>) {
+  type Intent = RestName & { lines: Array<{ salesOrderLineId: string | null; shipping: boolean; totalForeign: number }>; discount?: Array<{ foreign: number }> }
+  return owedRests<Intent>(events).flatMap((intent) => {
+    const listed = intent.lines.reduce((sum, line) => sum + line.totalForeign, 0)
+    const paid = listed > 0 ? (listed - (intent.discount ?? []).reduce((sum, part) => sum + part.foreign, 0)) / listed : 0
+    return intent.lines.map((line) => ({
+      kind: line.shipping ? 'SHIPPING' as const : 'GOODWILL' as const,
+      salesOrderLineId: line.shipping ? null : line.salesOrderLineId,
+      agreedNet: line.totalForeign * paid,
+      refundId: null,
+      rest: true,
+    }))
+  })
+}
+
 async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: string; undecided?: boolean; own?: string } = {}) {
   const { exceptRefundId } = options
   const requested: Prisma.ReturnCaseWhereInput = { OR: [{ decidedAt: { not: null } }, { kind: { not: 'UNKNOWN' } }, ...(options.own ? [{ id: options.own }] : [])] }
@@ -47,6 +64,7 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
       },
       amounts: { select: { kind: true, salesOrderLineId: true, agreedNet: true, refundId: true } },
       refunds: { where: { deletedAt: null }, select: { id: true } },
+      events: { where: { code: { in: [...REST_EVENT_CODES] } }, orderBy: [{ at: 'asc' }, { id: 'asc' }], select: { code: true, data: true } },
     },
   })
   if (cases.length === 0) return null
@@ -86,7 +104,11 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
         : line.componentProductId !== null ? 0 : (number(orderLine.totalForeign) * units) / number(orderLine.qty)
       return [{ caseLineId: line.id, salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, route, units, money, discountable: line.agreedNet === null }]
     }),
-    owedAmounts: found.amounts.filter((amount) => !found.refunds.some((refund) => refund.id === amount.refundId)),
+    owedAmounts: [
+      ...found.amounts.filter((amount) => !found.refunds.some((refund) => refund.id === amount.refundId)).map((amount) => ({ ...amount, rest: false })),
+      // A second request still owed is money of this case, though no amount or unit of it is left open.
+      ...owedRestAmounts(found.events),
+    ],
   }))
   return { cases: open, prior, order, orderLines, sent: await readOrderLineUnits(tx, orderId) }
 }
@@ -257,7 +279,7 @@ async function claimedBy(tx: Tx, orderId: string, wanted: (caseId: string) => bo
   for (const entry of claims?.cases ?? []) {
     if (!wanted(entry.id)) continue
     for (const unit of entry.units) add(unit.salesOrderLineId, unit.money * (unit.discountable ? options.moneyPart(unit.salesOrderLineId) : 1))
-    for (const amount of options.amounts ? entry.owedAmounts : []) if (amount.salesOrderLineId) add(amount.salesOrderLineId, number(amount.agreedNet))
+    for (const amount of entry.owedAmounts.filter((owed) => options.amounts || owed.rest)) if (amount.salesOrderLineId) add(amount.salesOrderLineId, number(amount.agreedNet))
   }
   return claimed
 }

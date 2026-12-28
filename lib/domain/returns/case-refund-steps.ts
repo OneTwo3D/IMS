@@ -8,19 +8,20 @@
  * because the refund writer takes no further refund of an order until the one before has been handed to accounting. A stop in between
  * leaves it owed, the case open, and the refund cron to make it.
  */
-import type { Prisma } from '@/app/generated/prisma/client'
+import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import {
-  buildCaseRequest, CHANGED_SINCE_SHOWN, confirmOnRecord, findRequest, fingerprintOf, proposalVersion, proposeCaseRefund,
+  buildCaseRequest, CHANGED_SINCE_SHOWN, confirmOnRecord, findRequest, fingerprintOf, proposalVersion, proposeCaseRefund, shopRefundsThis,
   type CaseRefundProposal, type RequestCaseRefundInput, type RequestCaseRefundResult,
 } from '@/lib/domain/returns/case-refund'
 import { restLines } from '@/lib/domain/returns/case-shop-payment'
 import { requestOwedCaseRest, type RestIntent } from '@/lib/domain/returns/case-shop-payment-rest'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { REST_OWED_EVENT } from '@/lib/domain/returns/owed-rest'
+import { SHOP_MAKES_REFUND } from '@/lib/domain/returns/shop-steps'
 import { overpaidWithVat, readProposalGross } from '@/lib/domain/returns/proposal-gross'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -32,6 +33,10 @@ import { SHOP_REFUND_CONNECTOR } from '@/lib/domain/sales/shop-refund-tasks'
 
 type Tx = Prisma.TransactionClient
 
+/**
+ * THE SHOP'S STEPS run inside the refund's transaction and MAY RUN MORE THAN ONCE (the transaction is tried again after a clash): they must
+ * write only through `tx`, and send or call nothing outside the database.
+ */
 export type CaseRefundStep = (
   tx: Tx,
   refund: {
@@ -151,11 +156,14 @@ export async function makeCaseRefundInTx(tx: Tx, input: {
   }
 
   let booked = proposal
-  let rest: Pick<RestIntent, 'lines' | 'discount'> | null = null
+  let rest: Pick<RestIntent, 'lines' | 'discount' | 'grossForeign'> | null = null
   if (credit) {
     if (!input.issueStoreCredit) throw new ReturnCaseError('invalid_input', 'store credit was named and no step gives it')
     if (await tx.shoppingOrderLink.count({ where: { orderId: input.orderId, connector: SHOP_REFUND_CONNECTOR } }) > 0) refuse(STORE_CREDIT_SHOP_ORDER_REFUSAL)
-    if (credit.lt(gross!)) ({ credited: booked, rest } = await splitForStoreCredit(tx, proposal, toDecimal(gross!), credit, reverseCharge))
+    if (credit.lt(gross!)) {
+      ({ credited: booked, rest } = await splitForStoreCredit(tx, proposal, toDecimal(gross!), credit, reverseCharge))
+      rest.grossForeign = toDecimal(gross!).sub(credit).toFixed(digits)
+    }
   }
 
   let restRef: string | null = null
@@ -223,6 +231,16 @@ export async function finishCaseRefundAfterCommit(input: {
   return warnings.length > 0 ? warnings.join(' ') : undefined
 }
 
+/**
+ * A fault of the database, in the words of a person: the webshop shows this message, and Prisma's own names files and columns. A refusal
+ * and anything a shop step throws pass as they are.
+ */
+export function inPlainWords(error: unknown): unknown {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError || error instanceof Prisma.PrismaClientUnknownRequestError || error instanceof Prisma.PrismaClientValidationError)) return error
+  console.error('[return-cases] the refund transaction failed', error)
+  return new ReturnCaseError('refund_refused', 'Something went wrong in IMS. Nothing was changed: try again.')
+}
+
 /** `requestCaseRefund` with the webshop's steps: one transaction from the case to the refund. */
 export async function requestCaseRefundWithSteps(input: RequestCaseRefundInput, now: Date): Promise<RequestCaseRefundResult> {
   const located = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true, number: true } })
@@ -234,6 +252,8 @@ export async function requestCaseRefundWithSteps(input: RequestCaseRefundInput, 
     await lockSalesOrder(tx, located.orderId)
     const repeat = await findRequest(tx, input)
     if (repeat) return { repeat }
+    // The shop's steps are what `beforeRefund` does: without it they are not done.
+    if (!input.beforeRefund && await shopRefundsThis(tx, input.caseId)) refuse(SHOP_MAKES_REFUND)
     for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
     const rc = writer.accountingSettings.reverseChargeSalesTaxType
@@ -244,7 +264,7 @@ export async function requestCaseRefundWithSteps(input: RequestCaseRefundInput, 
       caseId: input.caseId, caseNumber: located.number, orderId: located.orderId, key: input.idempotencyKey, fingerprint: fingerprintOf(input),
       actorId: input.actorId, proposal, payBeforeGoods: input.payBeforeGoods, now, writer, beforeRefund: input.beforeRefund, issueStoreCredit: input.issueStoreCredit,
     })
-  }, STEPS_TX_OPTIONS)
+  }, STEPS_TX_OPTIONS).catch((error: unknown) => { throw inPlainWords(error) })
   const after = { caseId: input.caseId, caseNumber: located.number, orderId: located.orderId, writer }
   if ('repeat' in made) {
     const warning = await finishCaseRefundAfterCommit({ ...after, result: null })

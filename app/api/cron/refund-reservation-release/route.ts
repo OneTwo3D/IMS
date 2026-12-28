@@ -30,7 +30,7 @@ export async function GET(request: Request) {
   // Return case refunds a shop refund or a person paid, stopped before their entries or their second request. A throw must not stop the drain.
   const shopPayments = await finishCaseShopPayments().catch((error: unknown) => {
     console.error('[return-cases] unfinished shop payments were not completed', error)
-    return { queued: 0, requested: 0, failed: 0, error: 'unfinished shop payments were not completed' }
+    return { queued: 0, requested: 0, failed: 0, waiting: 0, error: 'unfinished shop payments were not completed' }
   })
   const release = await processRefundReservationReleaseOutbox()
   // Separate row/duty: deliver durable unmatched-refund-line WARNINGs without re-running allocation (r10).

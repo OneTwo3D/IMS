@@ -1,5 +1,6 @@
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { partlyCreditedTaskText, readCancelledInvoiceCredit } from '@/lib/domain/sales/cancelled-order-refund'
+import { raiseOwedRestTasks } from '@/lib/domain/returns/owed-rest-task'
 import { caseMoneyCancelRefusal } from '@/lib/domain/returns/cancel-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { MOVED_STOCK_HOLD_REFUSAL, OPEN_MOVED_STOCK_TASK } from '@/lib/domain/wms/moved-stock-hold'
@@ -3477,6 +3478,8 @@ export async function cancelSalesOrderFulfillmentState(
   // Nothing of a cancelled order can still ship, so a return case on it moves on in the same transaction. After the
   // retirement above: an invoice that was never sent does not count as charged (returns/stage.ts).
   await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
+  // An automated cancel cannot be refused for a second refund request still owed (returns/cancel-guard.ts refuses an operator's): it says so.
+  if (input.bypass || input.automated) await raiseOwedRestTasks(tx, input.orderId)
 
   if (postedInvoiceAtCancel) {
     const orderRow = await tx.salesOrder.findUnique({

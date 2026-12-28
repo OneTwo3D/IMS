@@ -6,21 +6,29 @@
  * `requestCaseRefund`, WHICH MUST BE GIVEN THE SAME TWO STEPS, or what the units gave stays valid), and where a whole order was never charged
  * (`cancel_order`: there is nothing to refund, and cancelling the order closes the case). It does not cancel the order itself.
  *
+ * `lines: 'all'` takes the unshipped units (a fee that is a line of the order among them), never shipping: ask for that in `amounts`. The refund covers what was charged: store
+ * credit used to pay the order when it was placed is not returned by it.
+ *
+ * The shop's steps run inside the transaction, may run more than once and must write only through `tx`.
+ *
  * It checks no permission. A caller for staff needs `requireFreshPermission('sales.refund')`, and `sales.process` because it approves.
  */
 import { createHash } from 'node:crypto'
 
 import { Prisma, type ReturnCaseOutcome, type ReturnCaseSource, type ReturnCaseStage } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
-import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { computeAvailability, readCaseClaims, readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { confirmOnRecord, proposeCaseRefund, unbookedSaleRefusal } from '@/lib/domain/returns/case-refund'
 import {
-  finishCaseRefundAfterCommit, makeCaseRefundInTx, readStepInputs, STEPS_TX_OPTIONS, type CaseRefundStep, type StepInputs, type StoreCreditStep,
+  finishCaseRefundAfterCommit, inPlainWords, makeCaseRefundInTx, readStepInputs, STEPS_TX_OPTIONS, type CaseRefundStep, type StepInputs, type StoreCreditStep,
 } from '@/lib/domain/returns/case-refund-steps'
+import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { overpaidWithVat } from '@/lib/domain/returns/proposal-gross'
+import { CANCEL_WITH_REFUND_EVENT } from '@/lib/domain/returns/shop-steps'
 import { approveReturnCaseInTx, openReturnCaseInTx, type ReturnCaseAmountInput } from '@/lib/domain/returns/service'
 import { cancelWouldCloseIt, factsLineIds, neverShippingLineIds, restageReturnCase, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -54,13 +62,20 @@ export type CancelWithRefundResult = {
   outcome: ReturnCaseOutcome | null
   /** Store credit first, then money. */
   refundIds: string[]
-  next: 'none' | 'confirm_stop' | 'cancel_order'
+  /**
+   * `confirm_stop`: somebody has to confirm that the units are not sent. `rest_owed`: the money part of a split refund is not made yet; DO NOT
+   * CANCEL THE ORDER YET (IMS cannot refund a cancelled order). `cancel_order`: never charged, cancel the order. `request_refund`: the units
+   * are stopped and nothing is refunded: call `requestCaseRefund` with the same steps.
+   */
+  next: 'none' | 'confirm_stop' | 'rest_owed' | 'cancel_order' | 'request_refund'
+  /** With `lines: 'all'`: shipping (and any fee) of the order that this cancellation does not refund, without VAT, in the order currency. */
+  notCovered?: string
   replayed: boolean
   /** Recorded, and something after it is still to be done. */
   warning?: string
 }
 
-const EVENT = 'cancel_with_refund'
+const RETRIED_CONSTRAINTS = new Set(['number', 'idempotencyKey', 'return_cases_number_key', 'return_cases_idempotencyKey_key'])
 const NOT_PAID = 'This order was not paid, so no money can go back. Ask for the cancellation without any amount.'
 
 function refuse(message: string): never {
@@ -90,7 +105,7 @@ async function allOpenUnits(tx: Tx, orderId: string): Promise<CancelLine[]> {
 async function findReplay(tx: Tx, input: CancelWithRefundInput, key: string) {
   const found = await tx.returnCase.findUnique({
     where: { idempotencyKey: key },
-    select: { id: true, number: true, orderId: true, events: { where: { code: EVENT }, select: { data: true } } },
+    select: { id: true, number: true, orderId: true, events: { where: { code: CANCEL_WITH_REFUND_EVENT }, select: { data: true } } },
   })
   if (!found) return null
   const asked = found.events[0]?.data as { fingerprint?: string } | null | undefined
@@ -124,7 +139,7 @@ async function cancelInTx(tx: Tx, input: CancelWithRefundInput, key: string, wri
   for (const id of await confirmOnRecord(tx, input.orderId, caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
 
   const done = async (result: Made['result']): Promise<Made> => {
-    await restageReturnCase(tx, caseId, { code: EVENT, now, actorId: input.actorId, data: { fingerprint: fingerprintOf(input) } })
+    await restageReturnCase(tx, caseId, { code: CANCEL_WITH_REFUND_EVENT, now, actorId: input.actorId, data: { fingerprint: fingerprintOf(input), shopSteps: input.beforeRefund !== undefined } })
     return { caseId, caseNumber: opened.number, replayed: false, result }
   }
 
@@ -149,7 +164,40 @@ async function cancelInTx(tx: Tx, input: CancelWithRefundInput, key: string, wri
   return done(result)
 }
 
-const isUniqueViolation = (error: unknown): boolean => error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
+/** A clash of the case number or of the retry key, which the next attempt reads. Any other unique conflict is not helped by trying again. */
+function isCaseClash(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.meta?.modelName !== 'ReturnCase') return false
+  const fields = uniqueConstraintFields(error)
+  return fields !== null && fields.length === 1 && RETRIED_CONSTRAINTS.has(fields[0]!)
+}
+
+/** Shipping (and any fee line the case did not take) of the order that neither the case's amounts nor another refund covers, without VAT, in the order currency. */
+async function uncoveredShippingAndFees(caseId: string, orderId: string): Promise<string | undefined> {
+  const order = await db.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: {
+      currency: true, shippingForeign: true,
+      lines: { select: { id: true, totalForeign: true, externalFeeItemId: true, wclcFeeKind: true } },
+      refunds: { where: { deletedAt: null, OR: [{ returnCaseId: null }, { returnCaseId: { not: caseId } }] }, select: { lines: { select: { lineKind: true, salesOrderLineId: true, totalForeign: true } } } },
+    },
+  })
+  const found = await db.returnCase.findUniqueOrThrow({
+    where: { id: caseId },
+    select: { lines: { select: { salesOrderLineId: true } }, amounts: { select: { kind: true, salesOrderLineId: true, agreedNet: true } } },
+  })
+  const fees = new Set(order.lines.filter((line) => line.externalFeeItemId !== null || line.wclcFeeKind !== null).map((line) => line.id))
+  const sum = (values: DecimalInput[]) => values.reduce<ReturnType<typeof toDecimal>>((total, value) => total.add(toDecimal(value)), toDecimal(0))
+  const charged = sum([order.shippingForeign, ...order.lines.filter((line) => fees.has(line.id)).map((line) => line.totalForeign)])
+  const covered = sum([
+    ...order.refunds.flatMap((refund) => refund.lines)
+      .filter((line) => line.lineKind === 'shipping' || (line.salesOrderLineId !== null && fees.has(line.salesOrderLineId)))
+      .map((line) => line.totalForeign ?? 0),
+    ...found.amounts.filter((amount) => amount.kind === 'SHIPPING' || (amount.salesOrderLineId !== null && fees.has(amount.salesOrderLineId))).map((amount) => amount.agreedNet),
+    ...order.lines.filter((line) => fees.has(line.id) && found.lines.some((own) => own.salesOrderLineId === line.id)).map((line) => line.totalForeign),
+  ])
+  const left = charged.sub(covered)
+  return left.gt(0) ? left.toFixed(currencyMinorUnits(order.currency)) : undefined
+}
 
 export async function cancelWithRefund(input: CancelWithRefundInput, now: Date = new Date()): Promise<CancelWithRefundResult> {
   const key = input.key.trim()
@@ -162,7 +210,7 @@ export async function cancelWithRefund(input: CancelWithRefundInput, now: Date =
       break
     } catch (error) {
       // Two orders that share a case number, or one key used on two orders at once: the next attempt reads what the other wrote.
-      if (!isUniqueViolation(error) || attempt >= 5) throw error
+      if (!isCaseClash(error) || attempt >= 5) throw inPlainWords(error)
     }
   }
 
@@ -177,11 +225,16 @@ export async function cancelWithRefund(input: CancelWithRefundInput, now: Date =
     orderBy: [{ storeCreditRefund: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
     select: { id: true },
   })
+  const restOwed = (await readOwedCaseRests(db, made.caseId)).length > 0
   const next = found.stage === 'STOPPING' ? 'confirm_stop'
-    : cancelWouldCloseIt(found, await neverShippingLineIds(db as never, factsLineIds([found]))) ? 'cancel_order'
-      : 'none'
+    : restOwed ? 'rest_owed'
+      : cancelWouldCloseIt(found, await neverShippingLineIds(db as never, factsLineIds([found]))) ? 'cancel_order'
+        : found.stage === 'REFUND_DUE' && refunds.length === 0 ? 'request_refund'
+          : 'none'
+  const notCovered = input.lines === 'all' ? await uncoveredShippingAndFees(made.caseId, input.orderId) : undefined
   return {
     caseId: made.caseId, number: made.caseNumber, stage: found.stage, outcome: found.outcome,
-    refundIds: refunds.map((refund) => refund.id), next, replayed: made.replayed, ...(warning ? { warning } : {}),
+    refundIds: refunds.map((refund) => refund.id), next, replayed: made.replayed,
+    ...(notCovered ? { notCovered } : {}), ...(warning ? { warning } : {}),
   }
 }

@@ -10,12 +10,13 @@ import { createHash } from 'node:crypto'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import type { db as appDb } from '@/lib/db'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { OWED_REST_TASK, owedRestTaskKey, raiseOwedRestTasks } from '@/lib/domain/returns/owed-rest-task'
 import { owedRests, REST_DROPPED_EVENT, REST_EVENT_CODES, REST_OWED_EVENT, restKey, restName, type RestName } from '@/lib/domain/returns/owed-rest'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { finishSettledRefund, REFUND_SETTLED_NOT_QUEUED_WARNING } from '@/lib/domain/sales/refund-settlement'
-import type { RefundRequestLine, ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
+import { REFUND_UNRESOLVED_ACCOUNTING_REFUSAL, type RefundRequestLine, type ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 
 type Client = typeof appDb
@@ -30,7 +31,18 @@ export type RestLine = {
   totalBase: number
 }
 /** `discount`: the share of the order discount the rest reverses, per tax rate where it was taxed per rate. */
-export type RestIntent = RestName & { fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }> }
+export type RestIntent = RestName & {
+  fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }>
+  /** What it comes to with VAT, where known when recorded: the task of a cancelled order says it. */
+  grossForeign?: string
+}
+
+/**
+ * How long a rest held back only by the earlier refund's unposted accounting counts as waiting. A journal of the nightly batch can take a day
+ * and one missed night a second; after that something is stuck (or accounting sync is switched off) and it counts as failed.
+ */
+const REST_WAITS_FOR_ACCOUNTING_MS = 48 * 60 * 60 * 1000
+const REST_WAITING = 'The request for the rest waits for the accounting of the earlier refund. IMS makes it by itself.'
 
 async function readRestEvents(client: Pick<Client, 'returnCaseEvent'>, caseId: string) {
   return client.returnCaseEvent.findMany({
@@ -64,20 +76,33 @@ export async function dropOwedCaseRest(input: RestName & { caseId: string; actor
       const made = events.some((event) => event.code === 'refund_requested' && (event.data as { key?: string } | null)?.key === restKey(name))
       throw new ReturnCaseError('refund_refused', made ? 'The rest has already been requested. Withdraw that request instead.' : 'This case has changed. Reload the page.')
     }
+    // The task a cancelled order got for it is settled with it.
+    await tx.wmsOperatorTask.updateMany({
+      where: { orderId: found.orderId, connector: OWED_REST_TASK.connector, reason: OWED_REST_TASK.reason, externalOrderId: owedRestTaskKey(input.caseId, name), status: 'OPEN' },
+      data: { status: 'DONE', doneAt: new Date(), doneBy: input.actorId },
+    })
     await restageReturnCase(tx, input.caseId, { code: REST_DROPPED_EVENT, now: new Date(), actorId: input.actorId, data: input.wcRefundId === undefined ? { ref: name } : { wcRefundId: input.wcRefundId } })
     return 'dropped'
   }, { maxWait: 10_000, timeout: 30_000 })
 }
 
-/** Make them. Returns why one could not be made yet, or undefined. */
-export async function requestOwedCaseRest(client: Client, caseId: string, name?: number | string): Promise<string | undefined> {
+/** Make them. `problem`: why one could not be made yet. `waiting`: every such one only waits for the earlier refund's accounting. */
+export async function requestOwedCaseRestOutcome(client: Client, caseId: string, name?: number | string): Promise<{ problem?: string; waiting: boolean }> {
   const owed = (await readOwedCaseRests(client, caseId)).filter((intent) => name === undefined || restName(intent) === String(name))
-  let problem: string | undefined
-  for (const intent of owed) problem = await requestRest(client, caseId, intent) ?? problem
-  return problem
+  const problems: Array<{ problem: string; waiting: boolean }> = []
+  for (const intent of owed) {
+    const outcome = await requestRest(client, caseId, intent)
+    if (outcome) problems.push(outcome)
+  }
+  const worst = problems.find((entry) => !entry.waiting) ?? problems[0]
+  return { ...(worst ? { problem: worst.problem } : {}), waiting: problems.length > 0 && problems.every((entry) => entry.waiting) }
 }
 
-async function requestRest(client: Client, caseId: string, intent: RestIntent): Promise<string | undefined> {
+export async function requestOwedCaseRest(client: Client, caseId: string, name?: number | string): Promise<string | undefined> {
+  return (await requestOwedCaseRestOutcome(client, caseId, name)).problem
+}
+
+async function requestRest(client: Client, caseId: string, intent: RestIntent): Promise<{ problem: string; waiting: boolean } | undefined> {
   const found = await client.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: { orderId: true, number: true } })
   const lines: RefundRequestLine[] = intent.lines.map((line) => ({
     lineId: line.salesOrderLineId,
@@ -114,8 +139,24 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
     returnCaseRequest: request,
   })
   if (result.success) return undefined
-  if (!(await readOwedCaseRests(client, caseId)).some((owed) => restName(owed) === restName(intent))) return undefined
-  return `The request for the rest is not made yet: ${result.error ?? 'the refund was not created'}`
+  // Read again under the refund writer's locks, so that a request being made at the same moment is seen before anything is said.
+  const after = await client.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
+    await lockSalesOrder(tx, found.orderId)
+    if (!(await readOwedCaseRests(tx, caseId)).some((owed) => restName(owed) === restName(intent))) return null
+    const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: found.orderId }, select: { status: true } })
+    // Cancelled some way that raised no task: raised now, so that the refusal's "the task on this order" is there.
+    if (order.status === 'CANCELLED') await raiseOwedRestTasks(tx, found.orderId)
+    const recorded = await tx.returnCaseEvent.findMany({ where: { caseId, code: REST_OWED_EVENT }, select: { at: true, data: true } })
+    return { since: recorded.find((event) => restName(event.data as RestName | null) === restName(intent))?.at }
+  }, { maxWait: 10_000, timeout: 30_000 })
+  if (!after) return undefined
+  if (result.error === REFUND_UNRESOLVED_ACCOUNTING_REFUSAL && after.since && Date.now() - after.since.getTime() < REST_WAITS_FOR_ACCOUNTING_MS) {
+    return { problem: REST_WAITING, waiting: true }
+  }
+  // An unexpected fault carries the database's own text: it is in the activity log, and is not passed on.
+  const why = 'transient' in result && result.transient ? 'something went wrong in IMS. IMS tries again by itself' : result.error ?? 'the refund was not created'
+  return { problem: `The request for the rest is not made yet: ${why}`, waiting: false }
 }
 
 /** A later delivery of a shop refund that is linked already: finish what a stop after the link left undone. */
@@ -131,9 +172,9 @@ export async function finishCaseShopRefund(client: Client, wcRefundId: number): 
  * THE BACKSTOP, run by the refund cron: payments recorded whose entries were never queued, and second requests never made. A shop refund's
  * redelivery does the same, but a person's answer may have no redelivery.
  */
-export async function finishCaseShopPayments(client?: Client): Promise<{ queued: number; requested: number; failed: number }> {
+export async function finishCaseShopPayments(client?: Client): Promise<{ queued: number; requested: number; failed: number; waiting: number }> {
   const db = client ?? (await import('@/lib/db')).db
-  const result = { queued: 0, requested: 0, failed: 0 }
+  const result = { queued: 0, requested: 0, failed: 0, waiting: 0 }
   // All of them, not a first batch: ones that keep failing would otherwise hide every newer or older one for good.
   const unqueued = await db.salesOrderRefund.findMany({
     where: { deletedAt: null, accountingRetryRequired: true, accountingWarning: REFUND_SETTLED_NOT_QUEUED_WARNING },
@@ -157,8 +198,10 @@ export async function finishCaseShopPayments(client?: Client): Promise<{ queued:
     try {
       const owed = await readOwedCaseRests(db, caseId)
       if (owed.length === 0) continue
-      if (await requestOwedCaseRest(db, caseId)) result.failed += 1
-      else result.requested += owed.length
+      const outcome = await requestOwedCaseRestOutcome(db, caseId)
+      if (!outcome.problem) result.requested += owed.length
+      else if (outcome.waiting) result.waiting += 1
+      else result.failed += 1
     } catch (error) {
       failed(`the rest of return case ${caseId}`, error)
     }

@@ -8,6 +8,7 @@ import { lineDiscountShares } from '@/lib/domain/returns/case-refund-money'
 import { customerReturnCases } from '@/lib/domain/returns/customer-view'
 import { caseWorkFacts, type ReturnCaseContext } from '@/lib/domain/returns/list'
 import { returnCaseLateReasons, returnCaseNextStep } from '@/lib/domain/returns/next-step'
+import { shopMakesRefund } from '@/lib/domain/returns/shop-steps'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
@@ -213,6 +214,8 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     today,
     shopPayments,
     restsOwed,
+    /** The webshop makes this case's refund; the page offers it to a person only as "without the shop's steps". */
+    shopMakesRefund: shopMakesRefund(row.events),
     refunds: payments.map(({ refund, payment }) => {
       const gross = payment.paid ? payment.paidGrossForeign : grossOfRefund.get(refund.id) ?? null
       return {

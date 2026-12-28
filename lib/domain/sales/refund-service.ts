@@ -516,6 +516,7 @@ export type ReturnExchangeHook = {
   apply(tx: Prisma.TransactionClient, context: { refundId: string; creditNoteNumber: string }): Promise<{ addedNetBase: number }>
 }
 
+export const REFUND_UNRESOLVED_ACCOUNTING_REFUSAL = 'A previous refund on this order has unresolved accounting and must be retried before another refund can be created.'
 export const STORE_CREDIT_SHOP_ORDER_REFUSAL = 'Store credit for a WooCommerce order is given in WooCommerce, not in IMS.'
 
 /** Thrown inside the refund transaction to roll it back when a cancelled order's refund is refused after its rows were written. */
@@ -6327,7 +6328,7 @@ export async function createSalesOrderRefund(
     // two sources consistent. Idempotent replays of an existing refund returned earlier,
     // so this only blocks genuinely-new refunds.
     if (existingRefunds.some((refund) => refund.accountingRetryRequired)) {
-      return { error: 'A previous refund on this order has unresolved accounting and must be retried before another refund can be created.' } as const
+      return { error: REFUND_UNRESOLVED_ACCOUNTING_REFUSAL } as const
     }
     // o3d-w00 / o3d-n8p (Codex): the NET ceiling is only sound when EVERY existing refund on this order
     // stores NET totals (totalsBasis='NET'). A NULL-basis row is legacy/unknown — its stored total may be

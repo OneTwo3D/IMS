@@ -446,7 +446,7 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
   }
 }
 
-const requestSchema = choicesSchema.extend({ requestKey: z.string().min(8).max(100), version: z.string().min(1).max(100) })
+const requestSchema = choicesSchema.extend({ requestKey: z.string().min(8).max(100), version: z.string().min(1).max(100), withoutShopSteps: z.boolean().optional() })
 
 export async function requestCaseRefundAction(caseId: string, input: z.input<typeof requestSchema>): Promise<ReturnCaseActionResult> {
   const { session, failure } = await freshMoneySession('request_refund')
@@ -467,6 +467,8 @@ export async function requestCaseRefundAction(caseId: string, input: z.input<typ
       amounts,
       payBeforeGoods,
       actorId: session.user.id,
+      // Confirmed on the form: `sales.refund` was checked above.
+      withoutShopSteps: parsed.data.withoutShopSteps,
     })
     return {
       caseId,

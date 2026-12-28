@@ -18,6 +18,7 @@ import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import { CANCEL_WITH_REFUND_EVENT, REFUND_WITHOUT_SHOP_STEPS_EVENT, SHOP_MAKES_REFUND, shopMakesRefund } from '@/lib/domain/returns/shop-steps'
 import { deadCaseLineIds, readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { coverRows, orderRoom } from '@/lib/domain/returns/case-cover'
 import type { CaseRefundStep, StoreCreditStep } from '@/lib/domain/returns/case-refund-steps'
@@ -631,6 +632,11 @@ export type RequestCaseRefundInput = CaseRefundOptions & {
   /** The webshop's own parts of the refund, run in the refund's transaction (case-refund-steps.ts). It must pass the same ones it passed to `cancelWithRefund`. */
   beforeRefund?: CaseRefundStep
   issueStoreCredit?: StoreCreditStep
+  /**
+   * A person refunds a case the webshop makes the refund of, without its steps: store credit and gift cards of the shop are then not handled.
+   * Needs `actorId`; the caller has checked `sales.refund`. Recorded on the case.
+   */
+  withoutShopSteps?: boolean
 }
 
 export type RequestCaseRefundResult = {
@@ -740,6 +746,11 @@ export function buildCaseRequest(
   return { lines, request }
 }
 
+/** Whether the webshop makes this case's refund (shop-steps.ts). */
+export async function shopRefundsThis(tx: Prisma.TransactionClient, caseId: string): Promise<boolean> {
+  return shopMakesRefund(await tx.returnCaseEvent.findMany({ where: { caseId, code: CANCEL_WITH_REFUND_EVENT }, select: { code: true, data: true } }))
+}
+
 /** Request the refund the case can request now. */
 export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date = new Date()): Promise<RequestCaseRefundResult> {
   if (!input.idempotencyKey.trim()) throw new ReturnCaseError('invalid_input', 'no retry key')
@@ -758,6 +769,9 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     await lockSalesOrder(tx, located.orderId)
     const repeat = await findRequest(tx, input)
     if (repeat) return { repeat }
+    const shops = await shopRefundsThis(tx, input.caseId)
+    if (shops && !input.withoutShopSteps) refuse(SHOP_MAKES_REFUND)
+    if (shops && !input.actorId) refuse("Only a person can refund without the shop's steps.")
     const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true } })
     for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
@@ -765,17 +779,20 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     if (unfit) refuse(unfit)
     // With the VAT on it: a rate changed since it was shown changes the figure the person agreed to.
     if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })) refuse(CHANGED_SINCE_SHOWN)
-    return { number: found.number, proposal }
+    return { number: found.number, proposal, shops }
   }, TX_OPTIONS)
   if ('repeat' in prepared) return prepared.repeat!
-  const { proposal, number: caseNumber } = prepared
+  const { proposal, number: caseNumber, shops } = prepared
 
   const asked = approvedPart(proposal)
   let createdId: string | null = null
   let underLock: string | null = null
   const { lines, request } = buildCaseRequest(proposal, {
     caseId: input.caseId, key: input.idempotencyKey, fingerprint: fingerprintOf(input), actorId: input.actorId, payBeforeGoods: input.payBeforeGoods, now,
-    beforeStage: async (_tx, refundId) => { createdId = refundId },
+    beforeStage: async (tx, refundId) => {
+      createdId = refundId
+      if (shops) await restageReturnCase(tx, input.caseId, { code: REFUND_WITHOUT_SHOP_STEPS_EVENT, now, actorId: input.actorId, data: { refundId } })
+    },
   })
   request.check = async (tx) => {
     underLock = null
