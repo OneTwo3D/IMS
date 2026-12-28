@@ -26,7 +26,7 @@ const CROSS_BORDER = {
   duty: { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } },
 }
 
-type Spec = { country: string; items: Array<{ price: string; quantity: number }>; codes?: string[]; deps?: Partial<DepsOptions>; patch?: { customerType: 'business'; vatNumber: string }; queuedOnly?: boolean }
+type Spec = { country: string; items: Array<{ price: string; quantity: number }>; codes?: string[]; deps?: Partial<DepsOptions>; patch?: { customerType: 'business'; vatNumber: string }; queuedOnly?: boolean; giftCard?: boolean }
 
 test('a paid, unshipped webshop order is refunded and then cancelled', { skip }, async (t) => {
   const realAuth = await import('@/lib/auth/server')
@@ -87,15 +87,17 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
   })
 
   /** An order made by the checkout: basket, start, payment, completion; then, unless `queuedOnly`, its queued invoice marked as the poster leaves a posted one. */
-  async function postedOrder({ country, items, codes, deps: over = {}, patch = undefined, queuedOnly = false }: Spec) {
+  async function postedOrder({ country, items, codes, deps: over = {}, patch = undefined, queuedOnly = false, giftCard = false }: Spec) {
     const bought = []
     for (const spec of items) bought.push({ ...(await item(spec.price, 1000)), quantity: spec.quantity })
+    const card = giftCard ? await item('25.00', 0, { taxCategory: 'ZERO' }) : null
+    if (card) bought.push({ ...card, quantity: 1 })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
     const cart = await basket(bought.map((p) => ({ productId: p.id, quantity: p.quantity })), { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...(codes ? { codes } : {}), ...patch })
     const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
     const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
     const now = new Date()
-    const using = deps({ overrides: CROSS_BORDER, ...over })
+    const using = deps({ overrides: CROSS_BORDER, ...(card ? { virtual: [card.id] } : {}), ...over })
     const priced = await quote(cartToQuoteInput(cart.view, now), using)
     assert.equal(priced.status, 'complete', JSON.stringify(priced))
     const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
@@ -270,6 +272,24 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     const { note } = await refund(made, 1000, true)
     // IMS never read that document, so nothing of it (its total included) is carried onto the credit note.
     assert.equal(note.orderTotal, undefined)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'FULL')
+    await cancelled(made)
+  })
+
+  await t.test('a hand-recorded invoice on an IOSS order with a gift card: the stamp still gives the credit note its treatment and the card No VAT', async () => {
+    const made = await postedOrder({ country: 'DE', items: [{ price: '10.00', quantity: 2 }], giftCard: true, queuedOnly: true })
+    assert.equal(made.order.euVatRegime, 'IOSS')
+    await db.accountingSyncLog.update({ where: { id: made.invoiceRowId }, data: { status: 'SYNCED', externalTransactionId: `typed-${made.order.id}`, settlementBasis: 'OPERATOR_ASSERTION' } })
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, select: { accountingInvoiceId: true } })).accountingInvoiceId, null)
+    const result = await cancel(made)
+    assert.equal(result.success, false)
+    assert.match(result.error ?? '', new RegExp(`document typed-${made.order.id}`))
+    const { note, total } = await refund(made, 1000, true)
+    const treated = note as typeof note & { _euVatTreatment?: { document?: string }; lines: Array<{ quantity: number; unitAmount: number; taxType?: string; noTaxKind?: string }> }
+    assert.equal(treated._euVatTreatment?.document, 'credit-note')
+    assert.deepEqual(treated.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax').map((l) => [l.quantity * l.unitAmount, l.taxType]), [[25, 'NONE']])
+    assert.equal(note.orderTotal, undefined)
+    assert.equal(total, made.total, 'the credit note totals the order')
     assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'FULL')
     await cancelled(made)
   })
