@@ -69,7 +69,11 @@ rewrite what past orders appear to have been billed:
 - **shipping**: IMS stores no shipping-VAT column, so it is the VAT the order records over and above
   all of its lines (`SalesOrder.taxForeign` − Σ `SalesOrderLine.taxForeign`). `SalesOrder.taxRatePercent`
   is deliberately NOT used — it is the order's *header* default, which is shipping's rate only on a
-  uniformly taxed order.
+  uniformly taxed order. An order that stores a discount split (`SalesOrder.discountTaxSplit`) had the
+  discount's VAT taken off that total, so the split's VAT is added back first. A WooCommerce-imported
+  order whose lines were edited in IMS with a discount and **no** split is read like an order made in IMS:
+  its shipping VAT cannot be separated from the discount's. The refund writer, the accounting retry and
+  this inbox all take these figures from one function, `chargedShippingSnapshot`.
 
 Where the two cannot be shown to agree, the target is refused rather than converted at a rate that will
 not be used:
@@ -142,7 +146,8 @@ Two deliberate limits, so they are not mistaken for oversights:
   accounting tax codes at all. Gating on plugin *activation* alone would quarantine refunds on a store
   that has deliberately switched credit-note posting off;
 - a **shipping** leg whose VAT is inseparable (an order-level discount whose VAT `createSalesOrder`
-  netted off the same total, on a non-WooCommerce order) is left unchecked rather than refused **on a
+  netted off the same total and stored in no split, on an order made in IMS or a WooCommerce order whose
+  lines were edited there) is left unchecked rather than refused **on a
   non-chargeback refund**: IMS holds no record of what shipping bore there, so there is nothing to
   check against and no remedy to name. An order-level **discount** refund line is out of the per-leg
   fence for the same reason — on a chargeback the two are checked together, as above.

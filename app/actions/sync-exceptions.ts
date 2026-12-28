@@ -1,7 +1,6 @@
 'use server'
 
 import { giftCardAdvice } from '@/lib/domain/sales/gift-card-refund-rules'
-import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import {
   cancelledOrderNeedsNoCreditNote, findOrderUnfinishedCancelledRefund, findUnfinishedCancelledRefund, parkPayloadWithSettlement, readParkedRefundGross, settleCancelledInvoiceTask,
@@ -154,6 +153,7 @@ import { currencyMinorUnits, roundQuantity, toDecimal, type Decimal } from '@/li
 import {
   buildTaxTypeRateIndex,
   chargedRateFromLineSnapshot,
+  chargedShippingSnapshot,
   chargedRateFromShippingSnapshot,
   resolveOrderUniformTaxIdentity,
   resolvePostedRefundTaxIdentity,
@@ -384,25 +384,6 @@ type RefundPostingTaxContext = {
    * exactly as createSalesOrderRefund resolves it (`{ name, active: true }`, no usedFor filter).
    */
   activeTaxTypeByName: Map<string, string | null>
-}
-
-/**
- * o3d-w00 (Codex r6 #3): whether this order's `taxForeign` is the plain SUM of its components' VAT,
- * with nothing netted off it for an order-level discount — which is what makes
- * `taxForeign − Σ line.taxForeign` shipping's VAT even on a discounted order.
- *
- * The WooCommerce importer builds it that way (computeWcOrderForeignTotals sums the line tax it writes
- * and the shipping tax lines, and allocates coupon money INTO the lines — o3d-y14), and a WC-imported
- * order is created WITH its ShoppingOrderLink in the same write, so the link's presence is the writer's
- * own mark. `createSalesOrder` instead SUBTRACTS the order discount's VAT from the same total, and it
- * creates no link — the same discriminator the Xero payment poller reads as "a manual order"
- * (`shoppingLinks: { none: {} }`).
- *
- * Fails closed: any other provenance (no link, or a link from a connector whose import arithmetic is
- * not known to be a plain sum) keeps the conservative reading and a discounted order is still refused.
- */
-function orderTaxIsSumOfComponents(shoppingLinks: readonly ShoppingLinkBasis[]): boolean {
-  return hasImportedWooLink(shoppingLinks)
 }
 
 async function loadRefundPostingTaxContext(): Promise<RefundPostingTaxContext> {
@@ -1827,10 +1808,14 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             // is netted off the same total and would otherwise be mistaken for shipping's.
             taxForeign: true,
             discountAmount: true,
+            discountTaxSplit: true,
+            editedInImsAt: true,
+            wcLineBaseline: true,
             lines: {
               select: {
                 id: true,
                 productId: true,
+                externalLineItemId: true,
                 description: true,
                 sku: true,
                 // The line's own money snapshot: the NET it was sold at and the VAT taken on it. Codex
@@ -1907,14 +1892,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
     })
     // What the ORDER says its shipping leg was charged (Codex r5 #1): the net shipping charge, and the
     // VAT the order records over and above every one of its lines. IMS has no shipping-VAT column.
-    const chargedShipping = {
-      currency: order.currency,
-      netForeign: order.shippingForeign,
-      orderTaxForeign: order.taxForeign,
-      lineTaxForeign: order.lines.map((line) => line.taxForeign),
-      orderDiscountAmount: order.discountAmount,
-      orderTaxIsSumOfComponents: orderTaxIsSumOfComponents(order.shoppingLinks),
-    }
+    const chargedShipping = chargedShippingSnapshot(order)
     const targets: RefundParkAllocationTarget[] = order.lines.map((line) => {
       // o3d-w00 (Codex r3 #1): the rate the credit note will RE-GROSS this line at, resolved from the
       // accounting tax identity it will post under — NOT the line's nominal TaxRate.rate. Where the two
@@ -3534,7 +3512,10 @@ export async function recordRefundParkManually(
         // off that same total and would otherwise be counted as shipping's.
         taxForeign: true,
         discountAmount: true,
-        // Codex r6 #3: the writer's own mark — see orderTaxIsSumOfComponents.
+        discountTaxSplit: true,
+        editedInImsAt: true,
+        wcLineBaseline: true,
+        // Codex r6 #3: the writer's own mark — see chargedShippingSnapshot.
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {
@@ -3693,14 +3674,7 @@ export async function recordRefundParkManually(
     const shippingTaxType = postedShippingTaxType(postedCodes) ?? orderDefaultTaxType
     // What the ORDER says its shipping leg was charged (Codex r5 #1) — its own money, not the header
     // default rate, which is shipping's rate only on a uniformly taxed order.
-    const chargedShipping = {
-      currency: order.currency,
-      netForeign: order.shippingForeign,
-      orderTaxForeign: order.taxForeign,
-      lineTaxForeign: order.lines.map((line) => line.taxForeign),
-      orderDiscountAmount: order.discountAmount,
-      orderTaxIsSumOfComponents: orderTaxIsSumOfComponents(order.shoppingLinks),
-    }
+    const chargedShipping = chargedShippingSnapshot(order)
     const refundLines: {
       lineId: string | null
       productId: string | null
