@@ -42,7 +42,7 @@ const php = (program: string) => {
 
 /** A shop: posts and their meta, terms with their taxonomies, what is filed where, and the attribute list. */
 type Shop = {
-  posts?: [id: number, type: string, status: string, parent: number, title: string, extra?: Partial<{ name: string; excerpt: string; content: string; menuOrder: number; modified: string }>][]
+  posts?: [id: number, type: string, status: string, parent: number, title: string, extra?: Partial<{ name: string; excerpt: string; content: string; menuOrder: number; modified: string; password: string }>][]
   meta?: [post: number, key: string, value: string][]
   terms?: [id: number, taxonomy: string, slug: string, name: string, extra?: Partial<{ parent: number; description: string }>][]
   filed?: [object: number, term: number][]
@@ -54,7 +54,7 @@ function database(shop: Shop): { path: string; drop: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'pm-shop-'))
   const path = join(dir, 'shop.db')
   const db = new DatabaseSync(path)
-  db.exec(`CREATE TABLE wp_posts (ID INTEGER, post_type TEXT, post_status TEXT, post_parent INTEGER, post_title TEXT, post_name TEXT, post_excerpt TEXT, post_content TEXT, menu_order INTEGER, post_modified_gmt TEXT);
+  db.exec(`CREATE TABLE wp_posts (ID INTEGER, post_type TEXT, post_status TEXT, post_parent INTEGER, post_title TEXT, post_name TEXT, post_excerpt TEXT, post_content TEXT, menu_order INTEGER, post_modified_gmt TEXT, post_password TEXT DEFAULT '');
     CREATE TABLE wp_postmeta (meta_id INTEGER PRIMARY KEY, post_id INTEGER, meta_key TEXT, meta_value TEXT);
     CREATE TABLE wp_terms (term_id INTEGER, name TEXT, slug TEXT);
     CREATE TABLE wp_term_taxonomy (term_taxonomy_id INTEGER, term_id INTEGER, taxonomy TEXT, description TEXT, parent INTEGER);
@@ -62,7 +62,7 @@ function database(shop: Shop): { path: string; drop: () => void } {
     CREATE TABLE wp_termmeta (meta_id INTEGER PRIMARY KEY, term_id INTEGER, meta_key TEXT, meta_value TEXT);
     CREATE TABLE wp_woocommerce_attribute_taxonomies (attribute_name TEXT, attribute_label TEXT, attribute_type TEXT, attribute_orderby TEXT)`)
   for (const [id, type, status, parent, title, extra] of shop.posts ?? []) {
-    db.prepare('INSERT INTO wp_posts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, type, status, parent, title, extra?.name ?? `p-${id}`, extra?.excerpt ?? '', extra?.content ?? '', extra?.menuOrder ?? 0, extra?.modified ?? '2026-01-02 03:04:05')
+    db.prepare('INSERT INTO wp_posts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, type, status, parent, title, extra?.name ?? `p-${id}`, extra?.excerpt ?? '', extra?.content ?? '', extra?.menuOrder ?? 0, extra?.modified ?? '2026-01-02 03:04:05', extra?.password ?? '')
   }
   for (const [post, key, value] of shop.meta ?? []) db.prepare('INSERT INTO wp_postmeta (post_id, meta_key, meta_value) VALUES (?, ?, ?)').run(post, key, value)
   for (const [id, taxonomy, slug, name, extra] of shop.terms ?? []) {
@@ -319,7 +319,7 @@ test('the product route gives the product as the shop stores it, and nothing of 
   const out = call(productShop, 'oti_handle_pm_product', { id: '10' })
   assert.equal(out.code, 200, JSON.stringify(out))
   assert.deepEqual(out.data!.product, {
-    id: '10', locale: 'en', type: 'variable', parent_id: null, status: 'publish', visibility: 'hidden', menu_order: 3, sku: 'W-1', gtin: '5012345678900',
+    id: '10', locale: 'en', type: 'variable', parent_id: null, status: 'publish', password_protected: false, visibility: 'hidden', menu_order: 3, sku: 'W-1', gtin: '5012345678900',
     name: 'Widget', slug: 'widget', short_description: '<p>short</p>', description: '<p>long [sc]</p>',
     images: [{ id: '900', url: 'https://shop.example/u/900.jpg', alt: 'Front' }, { id: '901', url: 'https://shop.example/u/901.jpg', alt: null }, { id: '999', url: null, alt: null }],
     category_ids: ['30', '31'], primary_category_id: '31', brand_ids: ['35'], primary_brand_id: null, tag_ids: ['36'],

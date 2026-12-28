@@ -25,6 +25,18 @@ const HOPELESS = new Set(['not_configured', 'unauthorised', 'helper_too_old'])
 const UNREACHABLE_IN_A_ROW = 5
 const MAX_PAGES = 10_000
 
+/** A read that failed in a way that may pass is made again, this many times in all. */
+const READ_TRIES = 3
+export type Pause = (ms: number) => Promise<void>
+
+async function patiently<T>(pause: Pause, read: () => Promise<PortRead<T>>): Promise<PortRead<T>> {
+  for (let attempt = 1; ; attempt += 1) {
+    const answer = await read()
+    if (answer.ok || !answer.transient || attempt >= READ_TRIES) return answer
+    await pause(1000 * attempt)
+  }
+}
+
 /** Every page of a paged read: its rows, or why the list is not whole. Each row is counted once, by its id, so that a list that moved between two pages does not pass as whole. */
 async function pages<P extends { pages: number; total: number; refused: Refused[] }, T>(
   what: string,
@@ -53,18 +65,21 @@ async function pages<P extends { pages: number; total: number; refused: Refused[
   return { rows: [...rows.values()], refused, first }
 }
 
-export async function readShop(port: ProductMasterReadPort): Promise<ShopSnapshot> {
+export async function readShop(port: ProductMasterReadPort, pause: Pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))): Promise<ShopSnapshot> {
   const snapshot: ShopSnapshot = { groups: [], terms: [], refusedGroups: [], refusedTerms: [], attributes: [], shortcodes: [], products: new Map(), failures: [], incomplete: [] }
 
-  const terms = await pages('Product terms', (page) => port.terms(page), (page) => page.terms, (term) => term.externalId, snapshot)
+  const terms = await pages('Product terms', (page) => patiently(pause, () => port.terms(page)), (page) => page.terms, (term) => term.externalId, snapshot)
   snapshot.terms = terms.rows
   snapshot.refusedTerms = terms.refused
   snapshot.attributes = terms.first?.attributes ?? []
   snapshot.shortcodes = terms.first?.shortcodes ?? []
 
-  const groups = await pages('Translation groups', (page) => port.translationGroups(page), (page) => page.groups, (group) => (group.source ?? group.copies[0]!).externalId, snapshot)
+  const groups = await pages('Translation groups', (page) => patiently(pause, () => port.translationGroups(page)), (page) => page.groups, (group) => (group.source ?? group.copies[0]!).externalId, snapshot)
   snapshot.groups = groups.rows
   snapshot.refusedGroups = groups.refused
+  // "The shop has no such product" may only be read from a list that is whole and was understood.
+  if (groups.refused.length > 0) snapshot.incomplete.push(`Translation groups: ${groups.refused.length} could not be read.`)
+  if (groups.first && groups.rows.length === 0) snapshot.incomplete.push('Translation groups: the shop lists no products at all.')
 
   let unreachable = 0
   let stopped = false
@@ -72,7 +87,7 @@ export async function readShop(port: ProductMasterReadPort): Promise<ShopSnapsho
     if (stopped) return null
     const held = snapshot.products.get(externalId)
     if (held) return held
-    const answer = await port.product(externalId)
+    const answer = await patiently(pause, () => port.product(externalId))
     if (answer.ok) {
       unreachable = 0
       snapshot.products.set(externalId, answer.value)
@@ -93,7 +108,8 @@ export async function readShop(port: ProductMasterReadPort): Promise<ShopSnapsho
       for (const variation of read?.variationExternalIds ?? []) await product(variation)
     }
   }
-  const unread = snapshot.failures.filter((failure) => !failure.gone).length
-  if (unread > 0) snapshot.incomplete.push(`${unread} product${unread === 1 ? '' : 's'} could not be read.`)
+  // One the shop lists and then says it does not have counts too: its old options must not be read instead.
+  const unread = snapshot.failures.length
+  if (unread > 0) snapshot.incomplete.push(`${unread} product${unread === 1 ? '' : 's'} could not be read, or the shop says it does not have ${unread === 1 ? 'it' : 'them'}.`)
   return snapshot
 }

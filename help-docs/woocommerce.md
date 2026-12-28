@@ -921,7 +921,7 @@ Three more `GET` routes of the helper plugin, signed like the cart reference rea
 | Read | What is returned |
 |---|---|
 | `GET /wp-json/oti/v1/product-master/translation-groups?page=` | The products that are not in the trash, grouped with their translations: the English one and the copies, ids and language codes. 100 groups per page |
-| `GET /wp-json/oti/v1/product-master/product/<id>` | One product or variation: type, parent, status, visibility, SKU, GTIN, texts, pictures, categories, brands, tags, attributes and variation values, swatch settings, search fields, the time of the last change, and, for a translated copy where the translation helper plugin is active, whether it still equals its machine translation and whether that was made from the present English text |
+| `GET /wp-json/oti/v1/product-master/product/<id>` | One product or variation: type, parent, status, whether it has a password (never the password), visibility, SKU, GTIN, texts, pictures, categories, brands, tags, attributes and variation values, swatch settings, search fields, the time of the last change, and, for a translated copy where the translation helper plugin is active, whether it still equals its machine translation and whether that was made from the present English text |
 | `GET /wp-json/oti/v1/product-master/terms?page=` | Categories, brands, tags and attribute values with language, translation group, parent, names, description, order, swatch settings and search fields, 200 per page; the first page also lists the attributes and the names of the registered shortcodes |
 
 ### Recording for the cart replay (schema 2)

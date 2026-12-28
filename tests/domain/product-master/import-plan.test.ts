@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
 
-import { fixtureShop, LANGS } from '@/tests/support/product-master-import-shop'
+import { fixtureShop } from '@/tests/support/product-master-import-shop'
 import type { ImportState } from '@/lib/domain/product-master/import/state'
 
 /**
@@ -127,13 +128,13 @@ test('a page that fails, a page that comes back short and a product that cannot 
   assert.equal(unread.findings.refused.length, 1)
 })
 
-test('a product the shop no longer has is listed and leaves the plan complete', async () => {
+test('a product the shop lists and then says it does not have makes the plan incomplete', async () => {
   const shop = world()
   stored('A')
   const ids = shop.family({ sku: 'A' }, ['en', 'de'])
   delete shop.shop.products[ids.de!]
   const result = await plan(shop)
-  assert.equal(result.complete, true)
+  assert.equal(result.complete, false)
   listed(result, 'refused', `product ${ids.de}`)
   assert.deepEqual(result.missingLocales[0]!.locales, ['de', 'fr', 'es'])
 })
@@ -213,6 +214,9 @@ test('old variant options of products the shop does not have: ambiguous, repeate
   }
   parent('KIT', [option('Primary', 'Red,Black'), option('Accent', 'Red,Black', 1)], ['KIT - Red Black', 'KIT - Red Red', 'KIT - Red Red', 'KIT - Green'])
   parent('BAD', [option('Material', 'PLA,PLA!')], [])
+  // A shop with no product at all is not believed: old options are read only beside a whole, non-empty list.
+  stored('OTHER')
+  shop.family({ sku: 'OTHER' }, ['en'])
   const result = await plan(shop)
   listed(result, 'ambiguousNames', /KIT-1 \(of KIT\): reads, or may read, as /)
   listed(result, 'repeatedValues', 'KIT-2')
@@ -308,8 +312,9 @@ test('a group the IMS masters or once mastered: the rows that differ are listed,
   listed(result, 'imsDifferences', /taxonomy: brand/)
 })
 
-test('every list has a meaning', async () => {
+test('every list of the plan and of a run is explained in the documentation', async () => {
   const { PLAN_LISTS } = await load()
-  assert.ok(Object.values(PLAN_LISTS).every((meaning) => meaning.length > 10))
-  assert.equal(LANGS.length, 4)
+  const { APPLY_LISTS } = await import('@/lib/domain/product-master/import/apply')
+  const docs = readFileSync(new URL('../../../docs/product-master.md', import.meta.url), 'utf8')
+  for (const list of [...Object.keys(PLAN_LISTS), ...Object.keys(APPLY_LISTS)]) assert.ok(docs.includes(`\`${list}\``), `${list} is not in docs/product-master.md`)
 })

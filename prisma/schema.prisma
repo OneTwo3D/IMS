@@ -1134,6 +1134,8 @@ model ProductMedia {
   /// Per language
   title           Json     @default("{}")
   sourceUrl       String?
+  /// Other addresses the shop has for the same bytes.
+  sourceAliases   String[] @default([]) @map("source_aliases")
   externalImageId String?
   createdAt       DateTime @default(now())
   product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)

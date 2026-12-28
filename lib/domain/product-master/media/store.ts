@@ -141,6 +141,8 @@ async function fill(tx: Prisma.TransactionClient, existing: ProductMedia, source
   const alt = existing.alt as Partial<Record<ShopLocale, string>>
   const data = {
     ...(existing.sourceUrl === null ? { sourceUrl: source.sourceUrl } : {}),
+    // The same bytes under another address: remembered, so that the import does not download them again.
+    ...(existing.sourceUrl !== null && existing.sourceUrl !== source.sourceUrl && !existing.sourceAliases.includes(source.sourceUrl) ? { sourceAliases: [...existing.sourceAliases, source.sourceUrl] } : {}),
     ...(existing.externalImageId === null && source.externalImageId !== null ? { externalImageId: source.externalImageId } : {}),
     ...(source.alt && !alt[SOURCE_LOCALE] ? { alt: { ...alt, [SOURCE_LOCALE]: source.alt } } : {}),
   }

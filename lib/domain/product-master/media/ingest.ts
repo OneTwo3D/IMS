@@ -11,7 +11,7 @@ import { cleanAlt, MAX_IMAGE_BYTES, storeMedia, usableStorageRoot, type StoreMed
 /**
  * A PICTURE BY ITS ADDRESS, for the import. The address is data from another system and is treated as hostile. It is asked through connectorFetch, which connects only to an address it has
  * judged in the request's own DNS lookup (so an answer that changes between check and use does not get through) and judges every redirect again. Narrower here: https on the usual port, public
- * addresses only (no allowance for private connector addresses), redirects only to the same host, at most MAX_IMAGE_BYTES and FETCH_TIMEOUT_MS. What answers is judged by its bytes alone.
+ * addresses only (no allowance for private connector addresses), redirects only to the same host (or, where `allowedHosts` is given, to one of those), at most MAX_IMAGE_BYTES and FETCH_TIMEOUT_MS. What answers is judged by its bytes alone.
  */
 
 export const FETCH_TIMEOUT_MS = 30_000
@@ -20,7 +20,7 @@ const MAX_REDIRECTS = 3
 const NAME = 'Product picture'
 
 export type IngestCode =
-  | 'bad_url' | 'blocked_address' | 'redirect_refused' | 'fetch_failed' | 'timeout'
+  | 'bad_url' | 'blocked_address' | 'redirect_refused' | 'fetch_failed' | 'gone' | 'timeout'
   | 'too_large' | 'bad_type' | 'scan_failed' | 'unreadable' | 'too_slow' | 'not_found' | 'not_configured' | 'not_master' | 'busy' | 'storage_failed'
 export type IngestResult = { ok: true; mediaId: string; deduplicated: boolean; restored?: boolean } | { ok: false; code: IngestCode }
 
@@ -66,7 +66,7 @@ function parseAddress(url: string): URL | null {
 export async function ingestMediaFromUrl(
   args: { productId: string; url: string; externalImageId: string | null; alt: string | null },
   /** `cache`: the bytes by address, so that a picture used by several products of one family is downloaded once. */
-  options: { lookup?: ConnectorDnsLookup; timeoutMs?: number; cache?: Map<string, Buffer> } = {},
+  options: { lookup?: ConnectorDnsLookup; timeoutMs?: number; cache?: Map<string, Buffer>; allowedHosts?: ReadonlySet<string> } = {},
 ): Promise<IngestResult> {
   // Pictures the IMS masters are not taken from the shop.
   if ((await getProductMasterMap()).media === 'ims') return { ok: false, code: 'not_master' }
@@ -76,6 +76,8 @@ export async function ingestMediaFromUrl(
   const url = parseAddress(args.url)
   if (!url) return { ok: false, code: 'bad_url' }
   const host = url.hostname.replace(/^\[(.*)]$/, '$1')
+  const allowed = (hop: URL) => (options.allowedHosts ? options.allowedHosts.has(hop.hostname) && !hop.port : hop.host === url.host)
+  if (options.allowedHosts && !options.allowedHosts.has(url.hostname)) return { ok: false, code: 'bad_url' }
   // An address written as such is not looked up, so it is judged here.
   if (isUnsafeHost(host) || (isIP(host) && !isPublicAddress(host))) return { ok: false, code: 'blocked_address' }
 
@@ -94,11 +96,11 @@ export async function ingestMediaFromUrl(
         privateIpAllowlist: [],
         env: { ...process.env, CONNECTOR_FETCH_MAX_RESPONSE_BYTES: String(MAX_IMAGE_BYTES), CONNECTOR_FETCH_TIMEOUT_MS: String(budget + 5_000) },
         hopGate: ({ url: hop, redirectCount }) => {
-          if (redirectCount > MAX_REDIRECTS || (redirectCount > 0 && (hop.protocol !== 'https:' || hop.host !== url.host))) throw new Refused('redirect_refused')
+          if (redirectCount > MAX_REDIRECTS || (redirectCount > 0 && (hop.protocol !== 'https:' || !allowed(hop)))) throw new Refused('redirect_refused')
           return null
         },
       })
-      if (response.status !== 200) return { ok: false, code: 'fetch_failed' }
+      if (response.status !== 200) return { ok: false, code: response.status === 404 || response.status === 410 ? 'gone' : 'fetch_failed' }
       bytes = Buffer.from(await response.arrayBuffer())
     } catch (error) {
       if (error instanceof Refused) return { ok: false, code: error.code }

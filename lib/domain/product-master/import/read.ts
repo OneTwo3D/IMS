@@ -17,13 +17,13 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 export const REQUIRED_HELPER_VERSION = '1.8.0'
 
 export type ProductMasterFailure = 'not_configured' | 'unreachable' | 'unauthorised' | 'unreadable' | 'helper_too_old' | 'not_found'
-export type PortRead<T> = { ok: true; value: T } | { ok: false; code: ProductMasterFailure; message: string }
+export type PortRead<T> = { ok: true; value: T } | { ok: false; code: ProductMasterFailure; message: string; transient?: boolean }
 export type Refused = { externalId: string; why: string }
 
 export type ProductMasterRoute = { route: 'translation-groups'; page: number } | { route: 'product'; externalId: string } | { route: 'terms'; page: number }
 
 /** One signed read of the shop, or its stand-in: the `ok: true` object of the route. It has no method, body or anything else that could change the shop. */
-export type ProductMasterTransport = (route: ProductMasterRoute) => Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; code: Exclude<ProductMasterFailure, 'not_found'> }>
+export type ProductMasterTransport = (route: ProductMasterRoute) => Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; code: Exclude<ProductMasterFailure, 'not_found'>; transient?: boolean }>
 
 export type WooTranslationGroup = {
   /** The English product of the group, or null where it has none. */
@@ -56,6 +56,8 @@ export type WooProductRead = {
   type: string
   parentExternalId: string | null
   status: string
+  /** The shop shows it only to who has the password. The password itself is never read. */
+  passwordProtected: boolean
   visibility: 'visible' | 'catalog' | 'search' | 'hidden'
   menuOrder: number
   sku: string | null
@@ -161,6 +163,7 @@ const product = z.strictObject({
   type: z.string().min(1).max(40),
   parent_id: externalId.nullable(),
   status: z.string().min(1).max(40),
+  password_protected: z.boolean(),
   visibility: z.enum(['visible', 'catalog', 'search', 'hidden']),
   menu_order: z.number().int(),
   sku: optional,
@@ -233,14 +236,14 @@ function groupOf(members: z.output<typeof group>['members']): WooTranslationGrou
 }
 
 export function productMasterReadPort(transport: ProductMasterTransport): ProductMasterReadPort {
-  const failed = (code: keyof typeof FAILURES, subject: string) => ({ ok: false as const, code, message: `${subject}: ${FAILURES[code]}` })
+  const failed = (code: keyof typeof FAILURES, subject: string, transient?: boolean) => ({ ok: false as const, code, message: `${subject}: ${FAILURES[code]}`, ...(transient && { transient }) })
   const invalid = (subject: string, error: z.ZodError) => ({ ok: false as const, code: 'unreadable' as const, message: `${subject}: the answer of the shop does not hold what it should in ${fields(error)}.` })
 
   return {
     async translationGroups(page) {
       const subject = `Translation groups, page ${page}`
       const read = await transport({ route: 'translation-groups', page })
-      if (!read.ok) return failed(read.code, subject)
+      if (!read.ok) return failed(read.code, subject, read.transient)
       const parsed = groupsPage.safeParse(read.value)
       if (!parsed.success) return invalid(subject, parsed.error)
       if (parsed.data.page !== page) return failed('unreadable', subject)
@@ -261,7 +264,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
       const subject = `Product ${id}`
       if (!externalId.safeParse(id).success) return { ok: false, code: 'unreadable', message: 'The product id is not a number.' }
       const read = await transport({ route: 'product', externalId: id })
-      if (!read.ok) return failed(read.code, subject)
+      if (!read.ok) return failed(read.code, subject, read.transient)
       const answer = productAnswer.safeParse(read.value)
       if (!answer.success) return invalid(subject, answer.error)
       if (answer.data.product === null) return { ok: false, code: 'not_found', message: `${subject}: the shop has no such product.` }
@@ -279,6 +282,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           type: p.type,
           parentExternalId: p.parent_id,
           status: p.status,
+          passwordProtected: p.password_protected,
           visibility: p.visibility,
           menuOrder: p.menu_order,
           sku: p.sku,
@@ -308,7 +312,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
     async terms(page) {
       const subject = `Product terms, page ${page}`
       const read = await transport({ route: 'terms', page })
-      if (!read.ok) return failed(read.code, subject)
+      if (!read.ok) return failed(read.code, subject, read.transient)
       const parsed = termsPage.safeParse(read.value)
       if (!parsed.success) return invalid(subject, parsed.error)
       const data = parsed.data

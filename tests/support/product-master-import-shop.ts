@@ -16,7 +16,7 @@ export function fixtureShop(firstId = 1000) {
   const product = (over: Raw = {}): string => {
     const id = nextId()
     shop.products[id] = {
-      id, locale: 'en', type: 'simple', parent_id: null, status: 'publish', visibility: 'visible', menu_order: 0, sku: null, gtin: null, name: `Product ${id}`, slug: `product-${id}`,
+      id, locale: 'en', type: 'simple', parent_id: null, status: 'publish', password_protected: false, visibility: 'visible', menu_order: 0, sku: null, gtin: null, name: `Product ${id}`, slug: `product-${id}`,
       short_description: '', description: '', images: [], category_ids: [], primary_category_id: null, brand_ids: [], primary_brand_id: null, tag_ids: [],
       attributes: [], variation_values: [], variation_ids: [], swatches: null, seo: { ...NO_SEO }, machine: null, modified_gmt: null, ...over,
     }

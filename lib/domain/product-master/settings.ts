@@ -34,3 +34,10 @@ export async function getOnceImsGroups(): Promise<ProductMasterGroup[]> {
   if (!Array.isArray(stored) || !stored.every((name) => (PRODUCT_MASTER_GROUPS as readonly unknown[]).includes(name))) return [...PRODUCT_MASTER_GROUPS]
   return PRODUCT_MASTER_GROUPS.filter((group) => stored.includes(group))
 }
+
+/** Hosts besides the shop's own that the product import may fetch pictures from; none unless named (lib/domain/settings/system-switches.ts). */
+export const PRODUCT_IMPORT_PICTURE_HOSTS_SETTING = 'product_import_picture_hosts'
+
+export async function getProductImportPictureHosts(): Promise<string[]> {
+  return ((await getSettingValue(PRODUCT_IMPORT_PICTURE_HOSTS_SETTING)) ?? '').split(',').map((host) => host.trim().toLowerCase()).filter(Boolean)
+}

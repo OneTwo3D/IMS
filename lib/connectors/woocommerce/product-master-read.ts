@@ -14,8 +14,9 @@ const PAGE_TIMEOUT_MS = 60_000
 const PRODUCT_TIMEOUT_MS = 30_000
 
 export function signedProductMasterTransport(deps: CartReferenceDeps = {}): ProductMasterTransport {
+  const asking = { ...deps, markTransient: true }
   return (request) =>
     request.route === 'product'
-      ? helperRead(`${PRODUCT_MASTER_PRODUCT_PATH}/${request.externalId}`, {}, deps, PRODUCT_TIMEOUT_MS)
-      : helperRead(request.route === 'terms' ? PRODUCT_MASTER_TERMS_PATH : PRODUCT_MASTER_GROUPS_PATH, { page: String(request.page) }, deps, PAGE_TIMEOUT_MS)
+      ? helperRead(`${PRODUCT_MASTER_PRODUCT_PATH}/${request.externalId}`, {}, asking, PRODUCT_TIMEOUT_MS)
+      : helperRead(request.route === 'terms' ? PRODUCT_MASTER_TERMS_PATH : PRODUCT_MASTER_GROUPS_PATH, { page: String(request.page) }, asking, PAGE_TIMEOUT_MS)
 }

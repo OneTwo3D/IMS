@@ -1,3 +1,4 @@
+import { canonicalJson } from '@/lib/first-load/snapshot'
 import { barcodeVariants, gtinCheck } from '@/lib/products/scan-code'
 import { buildProductCategoryPathNormalized, cleanProductCategoryName } from '@/lib/products/categories'
 import { findShortcodes, safePublicAddress, sanitiseDescriptionHtml } from '../copy/sanitise'
@@ -43,7 +44,7 @@ export const PLAN_LISTS = {
   variationsWithoutLanguage: 'variations without a language (read as their parent\'s)',
   noindex: 'pages the shop keeps out of search engines (noindex)',
   visibility: 'products the shop shows only in the catalogue or only in search (kept visible: the IMS has one flag)',
-  unpublishedInShop: 'products that are not published in the shop (they get a first publication here all the same)',
+  unpublishedInShop: 'products, variants and languages that are not public in the shop, or archived in the IMS (texts that are not public are saved as drafts; no publication)',
   gtinRefused: 'GTINs that are not stored',
   gtinDifferent: 'GTINs that differ from the barcode the IMS holds (the barcode stays)',
   swatches: 'swatch settings found (only a plain colour of a value is taken)',
@@ -63,8 +64,13 @@ export const PLAN_LISTS = {
   categoryRenamed: 'categories the shop names differently from the IMS tree (the linked IMS category is kept)',
   primaryChanges: 'products whose primary category would change',
   imsDifferences: 'for groups the IMS masters or once mastered: the rows that differ from the shop',
+  pictureHosts: 'pictures at a host that is neither the shop nor a named one (not fetched)',
+  translationsNotPaired: "translations of a product's own values that cannot be matched to the English ones (left out)",
+  keptNotInShop: 'what the IMS holds and the shop no longer has (it stays)',
 } as const
 export type PlanList = keyof typeof PLAN_LISTS
+/** The lists whose entries were left out and stay out until a person has put something right (in the shop or in the IMS). With the orphans and the pictures refused for good. */
+export const NEEDS_PERSON: readonly PlanList[] = ['refused', 'notInIms', 'nameTaken', 'sameCode', 'noCode', 'equalLabels', 'attributeSameLabel', 'attributesRefused', 'ambiguousNames', 'repeatedValues', 'noValues', 'notAssigned', 'notImported', 'slugTaken', 'invalidText', 'gtinRefused', 'picturesWithoutFile', 'pictureHosts']
 
 export type OrphanReason = 'no_english_source' | 'sku_unknown_to_ims' | 'sku_differs_between_copies'
 export type ImportPlan = {
@@ -84,6 +90,8 @@ export type ImportPlan = {
   /** Groups the IMS masters now (never written), and groups it once mastered that WooCommerce masters again (written only after confirmation, by name). */
   imsGroups: ProductMasterGroup[]
   confirmationNeeded: ProductMasterGroup[]
+  /** Translations that are locked as edited by a person because the shop cannot say where they come from. */
+  lockedUnknownOrigin: number
   findings: Record<PlanList, Finding[]>
 }
 
@@ -99,7 +107,8 @@ export type AttributeIntent = {
 }
 /** `values`: the keys of the attribute's values. */
 export type Holding = { attribute: string; values: string[] } | { attribute: string; text: Labels }
-export type CopyIntent = { locale: ShopLocale; fields: CopyFields; origin: 'imported' | 'machine' | 'person'; sourceCurrent: boolean }
+/** `approve`: false for a language that is not public in the shop: it is saved as a draft. */
+export type CopyIntent = { locale: ShopLocale; fields: CopyFields; origin: 'imported' | 'machine' | 'person'; sourceCurrent: boolean; approve: boolean; unknownOrigin: boolean }
 export type PictureIntent = { url: string; externalImageId: string; file: string; alt: Labels }
 export type ItemIntent = {
   sku: string; name: string; productId: string
@@ -114,6 +123,12 @@ export type ItemIntent = {
   tags?: string[]
   categories?: { keys: string[]; primary: string | null }
   holds: Holding[]
+  /** Public in the shop and not archived in the IMS (R260): only then is a first publication made. */
+  publishable: boolean
+  /** What the plan left out of the product: while there is any, no first publication is made (R261). */
+  incompleteFor: string[]
+  /** The shop has an English text, and the IMS does not take it: the translations are not approved without it. */
+  englishSkipped: boolean
 }
 export type FamilyIntent = ItemIntent & { variants: ItemIntent[]; inShop: boolean }
 export type ImportIntents = { brands: TermIntent[]; tags: TermIntent[]; categories: CategoryIntent[]; attributes: AttributeIntent[]; families: FamilyIntent[] }
@@ -121,14 +136,35 @@ export type ImportIntents = { brands: TermIntent[]; tags: TermIntent[]; categori
 export type ImportAnalysis = { plan: ImportPlan; intents: ImportIntents; snapshot: ShopSnapshot; state: ImportState }
 
 export type PlanOptions = {
-  /** Host names of the shop's own media: a video there may be embedded. */
+  /** Host names of the shop's own media: a video there may be embedded, and pictures are fetched from there (with and without www). */
   shopHosts?: readonly string[]
+  /** Further hosts pictures may be fetched from. */
+  pictureHosts?: readonly string[]
+  /** Test seam: the pause before a read is made again. */
+  pause?: (ms: number) => Promise<void>
 }
 
 const named = (sku: string, name: string) => `${sku} (${name})`
 const lower = (text: string | undefined) => (text ?? '').trim().toLowerCase()
 const file = (url: string) => url.split(/[?#]/)[0]!.split('/').pop() || 'picture'
 const hex = /^#[0-9a-fA-F]{6}$/
+
+/** Each host as named and with or without `www.`. */
+export function withWww(hosts: readonly string[]): string[] {
+  return [...new Set(hosts.flatMap((host) => {
+    const name = host.trim().toLowerCase()
+    return name ? [name, name.startsWith('www.') ? name.slice(4) : `www.${name}`] : []
+  }))]
+}
+/** The hosts pictures are fetched from (R264): the shop's own, and the ones named in addition. */
+export const pictureHostsOf = (options: PlanOptions): ReadonlySet<string> => new Set([...withWww(options.shopHosts ?? []), ...(options.pictureHosts ?? []).map((host) => host.trim().toLowerCase())])
+
+/** An address in a list carries no query and no fragment: they can hold a token. */
+export const withoutQueries = (text: string): string => text.replace(/(https?:(?:\\?\/){2}[^\s"'<>?#]+)[?#][^\s"'<>,)]*/g, '$1')
+
+/** The shop shows it to everybody: published, with no password. Any other state, known or not, is not public. */
+const isPublic = (read: WooProductRead) => read.status === 'publish' && !read.passwordProtected
+const stateOf = (read: WooProductRead) => (read.passwordProtected ? 'password protected' : read.status)
 
 /** A picture's address as the media store keeps it (media/ingest.ts): normalised, without a fragment. */
 function address(url: string): string {
@@ -138,6 +174,14 @@ function address(url: string): string {
     return parsed.toString()
   } catch {
     return url
+  }
+}
+
+const hostOf = (url: string): string | null => {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return null
   }
 }
 
@@ -189,7 +233,7 @@ function clashes<T>(items: readonly T[], keyOf: (item: T) => string, settled: (i
 }
 
 export async function analyseProductMasterImport(port: ProductMasterReadPort, options: PlanOptions = {}): Promise<ImportAnalysis> {
-  const snapshot = await readShop(port)
+  const snapshot = await readShop(port, options.pause)
   const all = [...snapshot.products.values()]
   const skus = [...new Set(all.flatMap((read) => read.sku?.trim() || []))]
   const gtins = [...new Set(all.flatMap((read) => (read.gtin ? barcodeVariants(read.gtin.trim()) : [])))]
@@ -204,7 +248,8 @@ export async function planProductMasterImport(port: ProductMasterReadPort, optio
 function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOptions): { plan: ImportPlan; intents: ImportIntents } {
   const findings = Object.fromEntries(Object.keys(PLAN_LISTS).map((list) => [list, []])) as unknown as Record<PlanList, Finding[]>
   const noted = new Set<string>()
-  const note = (list: PlanList, subject: string, detail: string) => {
+  const note = (list: PlanList, said: string, told: string) => {
+    const [subject, detail] = [withoutQueries(said), withoutQueries(told)]
     const key = `${list}\n${subject}\n${detail}`
     if (noted.has(key)) return
     noted.add(key)
@@ -215,6 +260,9 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   for (const refused of snapshot.refusedTerms) note('refused', `term ${refused.externalId}`, refused.why)
   for (const failure of snapshot.failures) note('refused', `product ${failure.externalId}`, failure.why)
 
+  /** By product id: what was left out of it. */
+  const incompleteFor = new Map<string, Set<string>>()
+  const holdBack = (productId: string, why: string) => incompleteFor.set(productId, (incompleteFor.get(productId) ?? new Set()).add(why))
   const storedBySku = new Map(state.products.map((row) => [row.sku.trim(), row]))
   const linkId = new Map(state.links.map((row) => [`${row.kind}\n${row.externalTermId}`, row]))
   // A link to a term the shop no longer has is removed before anything is applied, where the list of terms is whole.
@@ -376,9 +424,10 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     own.set(code, entry)
     return entry
   }
+  const codeless: { entry: Own; value: string }[] = []
   const ownValue = (entry: Own, value: string) => {
     const code = codeOf(value)
-    if (!code) { note('noCode', value, `a value of ${[...entry.names.values()][0]}`); return }
+    if (!code) { codeless.push({ entry, value }); return }
     const labels = entry.values.get(code) ?? new Map<string, string>()
     if (!labels.has(lower(value))) labels.set(lower(value), value)
     entry.values.set(code, labels)
@@ -390,17 +439,60 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     counts.set(text, (counts.get(text) ?? 0) + 1)
     votes.set(key, counts)
   }
-  /** The translated product's own attributes paired with the English ones: by their order, and only where there are as many. */
-  const paired = (member: Member) => {
-    const english = member.read.attributes.filter((attribute) => attribute.taxonomy === null)
-    return [...member.copies].flatMap(([locale, read]) => {
-      const translated = read.attributes.filter((attribute) => attribute.taxonomy === null)
-      return translated.length === english.length ? english.map((attribute, index) => ({ locale, english: attribute, translated: translated[index]! })) : []
+  const variationsOf = (read: WooProductRead) => read.variationExternalIds.flatMap((id) => snapshot.products.get(id) ?? [])
+  type Read = { read: WooProductRead; copies: ReadonlyMap<ShopLocale, WooProductRead> }
+  type OwnAttribute = WooProductRead['attributes'][number]
+  /**
+   * A translated product's own attributes paired with the English ones, by identity: the same key, or the only one left on each side. Never by position. A value is paired through the
+   * variations of one SKU (which value the English one chose, and which the translated one), or is written the same, or is the only one.
+   */
+  const paired = ({ read, copies }: Read) => {
+    const english = read.attributes.filter((attribute) => attribute.taxonomy === null)
+    return [...copies].flatMap(([locale, copy]) => {
+      const translated = copy.attributes.filter((attribute) => attribute.taxonomy === null)
+      const pairs = english.flatMap((attribute) => { const found = translated.find((other) => other.key === attribute.key); return found ? [{ english: attribute, translated: found }] : [] })
+      const left = [english.filter((attribute) => !pairs.some((pair) => pair.english === attribute)), translated.filter((attribute) => !pairs.some((pair) => pair.translated === attribute))] as const
+      if (left[0].length === 1 && left[1].length === 1) pairs.push({ english: left[0][0]!, translated: left[1][0]! })
+      const bySku = new Map(variationsOf(copy).map((variation) => [variation.sku?.trim() ?? '', variation]))
+      const chosen = (variation: WooProductRead, attribute: OwnAttribute) => variation.variationValues.find((choice) => choice.taxonomy === null && choice.key === attribute.key)?.value || undefined
+      return pairs.map((pair) => {
+        const found = new Map<string, Set<string>>()
+        const say = (from: string, to: string) => found.set(codeOf(from), (found.get(codeOf(from)) ?? new Set()).add(to))
+        for (const variation of variationsOf(read)) {
+          const other = variation.sku?.trim() ? bySku.get(variation.sku.trim()) : undefined
+          const [from, to] = [chosen(variation, pair.english), other && chosen(other, pair.translated)]
+          if (from && to) say(from, to)
+        }
+        for (const value of pair.english.values) {
+          if (found.has(codeOf(value))) continue
+          if (pair.translated.values.includes(value)) say(value, value)
+          else if (pair.english.values.length === 1 && pair.translated.values.length === 1) say(value, pair.translated.values[0]!)
+        }
+        const values = new Map([...found].flatMap(([code, texts]) => (texts.size === 1 ? [[code, [...texts][0]!] as const] : [])))
+        return { locale, ...pair, values }
+      })
     })
   }
-  const variationsOf = (read: WooProductRead) => read.variationExternalIds.flatMap((id) => snapshot.products.get(id) ?? [])
-  for (const member of members) {
-    for (const attribute of member.read.attributes) {
+  /** Every product the shop has in English, whether or not the IMS has it: what an attribute of a product's own becomes is decided over all of them (R259). */
+  const everyone: Read[] = snapshot.groups.flatMap((group) => {
+    const read = group.source && snapshot.products.get(group.source.externalId)
+    if (!read) return []
+    return [{ read, copies: new Map(group.copies.flatMap((copy) => { const found = snapshot.products.get(copy.externalId); return found ? [[copy.locale as ShopLocale, found] as const] : [] })) }]
+  })
+  /** What a product the IMS has holds: only that is written. By `code` and `code\nvalue code`. */
+  const needed = new Set<string>()
+  const need = (read: WooProductRead) => {
+    for (const attribute of read.attributes.filter((each) => each.taxonomy === null)) {
+      const code = codeOf(attribute.name)
+      needed.add(code)
+      const chosen = variationsOf(read).flatMap((variation) => variation.variationValues.filter((choice) => choice.key === attribute.key && choice.taxonomy === null && choice.value).map((choice) => choice.value))
+      for (const value of [...attribute.values, ...chosen]) needed.add(`${code}\n${codeOf(value)}`)
+    }
+  }
+  for (const member of members) need(member.read)
+  const unpaired: { code: string; subject: string; detail: string }[] = []
+  for (const product of everyone) {
+    for (const attribute of product.read.attributes) {
       if (attribute.taxonomy !== null) {
         const shop = byTaxonomy.get(attribute.taxonomy)
         if (shop && attribute.variation) shop.usedForVariations = true
@@ -410,14 +502,16 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       if (!entry) continue
       entry.used ||= attribute.variation
       for (const value of attribute.values) ownValue(entry, value)
-      for (const variation of variationsOf(member.read)) {
+      for (const variation of variationsOf(product.read)) {
         for (const choice of variation.variationValues) if (choice.key === attribute.key && choice.taxonomy === null && choice.value) ownValue(entry, choice.value)
       }
     }
-    for (const { locale, english, translated } of paired(member)) {
+    for (const { locale, english, translated, values } of paired(product)) {
       const code = codeOf(english.name)
       vote(`${code}\n\n${locale}`, translated.name)
-      if (translated.values.length === english.values.length) for (const [index, value] of english.values.entries()) vote(`${code}\n${codeOf(value)}\n${locale}`, translated.values[index]!)
+      for (const [value, text] of values) vote(`${code}\n${value}\n${locale}`, text)
+      const missing = english.values.filter((value) => !values.has(codeOf(value)))
+      if (missing.length > 0 && translated.values.length > 0) unpaired.push({ code, subject: `${named(product.read.sku?.trim() || 'no SKU', product.read.name)} ${locale}`, detail: `${english.name}: ${missing.join(', ')}` })
     }
   }
 
@@ -426,7 +520,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   type Mapped = { parent: StoredProduct; result: Extract<ReturnType<typeof attributesFromOptions>, { ok: true }>; variants: StoredProduct[] }
   const mapped: Mapped[] = []
   for (const parent of state.optionParents) {
-    if (parent.type !== 'VARIABLE' || shopSkus.has(parent.sku.trim())) continue
+    // Only where the shop's complete list really lacks the product and each of its variants: their names say nothing where the shop can be read.
+    if (snapshot.incomplete.length > 0 || parent.type !== 'VARIABLE' || [parent, ...parent.variants].some((each) => shopSkus.has(each.sku.trim()))) continue
     const result = attributesFromOptions(parent.name, parent.options, parent.variants)
     if (!result.ok) { note('attributesRefused', named(parent.sku, parent.name), result.why); continue }
     for (const attribute of result.attributes) {
@@ -434,6 +529,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       if (!entry) continue
       entry.used = true
       for (const value of attribute.values) ownValue(entry, value.label)
+      needed.add(entry.code)
+      for (const value of attribute.values) needed.add(`${entry.code}\n${codeOf(value.label)}`)
     }
     mapped.push({ parent, result, variants: parent.variants })
   }
@@ -464,16 +561,21 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   }
 
   const ownIntents: AttributeIntent[] = []
-  for (const entry of own.values()) {
+  for (const [order, entry] of [...own.values()].entries()) {
     const stored = state.attributes.find((row) => row.code === entry.code)
     const storedLabel = lower((stored?.label as Labels | undefined)?.en)
     const names = [...entry.names.values()]
     const label = entry.names.get(storedLabel) ?? (names.length === 1 ? names[0]! : null)
     if (names.length > 1) note('sameCode', names.join(' and '), label ? `${label} is stored; the others are not imported` : 'none of them is imported')
     const shop = shopAttributes.find((attribute) => !attribute.skip && attributeCode(attribute) === entry.code)
+    if (entry.used || shop) {
+      for (const each of codeless.filter((value) => value.entry === entry)) note('noCode', each.value, `a value of ${names[0]}`)
+      for (const each of unpaired.filter((value) => value.code === entry.code)) note('translationsNotPaired', each.subject, each.detail)
+    }
+    if (!needed.has(entry.code)) continue
     const intent: AttributeIntent = {
       key: `own:${entry.code}`, taxonomy: null, label: { en: label ?? names[0]! }, type: entry.used || shop ? 'list' : 'text', usedForVariations: entry.used, swatchKind: 'none',
-      position: shopAttributes.length + ownIntents.length, skip: label ? null : 'two names give one code', storedId: stored?.id ?? null, values: new Map(),
+      position: shopAttributes.length + order, skip: label ? null : 'two names give one code', storedId: stored?.id ?? null, values: new Map(),
     }
     for (const locale of SHOP_LOCALES) {
       const translated = locale === SOURCE_LOCALE ? undefined : mostFrequent(`${entry.code}\n\n${locale}`, `attribute ${intent.label.en} ${locale}`)
@@ -482,6 +584,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     if (intent.type === 'list') {
       const storedValues = state.attributes.find((row) => row.id === stored?.id)?.values ?? []
       for (const [index, [code, labels]] of [...entry.values].entries()) {
+        if (!needed.has(`${entry.code}\n${code}`)) continue
         const texts = [...labels.values()]
         const held = storedValues.find((value) => value.code === code)
         const text = labels.get(lower((held?.label as Labels | undefined)?.en)) ?? (texts.length === 1 ? texts[0]! : null)
@@ -556,9 +659,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     return code
   }
 
-  const plannedSlugs = new Map<string, string>()
-  for (const row of state.slugs) plannedSlugs.set(`${row.locale}\n${row.slug}`, row.productId)
-  const copyOfRead = (stored: StoredProduct, locale: ShopLocale, read: WooProductRead, parts: { short: string | null; description: string | null; seo: boolean }): CopyIntent | null => {
+    const copyOfRead = (stored: StoredProduct, locale: ShopLocale, read: WooProductRead, parts: { short: string | null; description: string | null; seo: boolean; approve: boolean }): CopyIntent | null => {
     const subject = `${named(stored.sku, read.name)} ${locale}`
     const slug = slugFrom(read.slug) || slugFrom(`${read.name} ${stored.sku}`)
     if (read.slug && slug !== read.slug) note('slugChanged', subject, `${read.slug} is written ${slug}`)
@@ -582,22 +683,27 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         focusKeyphrase: parts.seo ? line(read.seo.focusKeyphrase) : null,
       },
     })
-    if (!fields) { note('invalidText', subject, 'the name, the slug or a search field is refused'); return null }
-    const holder = plannedSlugs.get(`${locale}\n${fields.slug}`)
-    if (holder !== undefined && holder !== stored.id) { note('slugTaken', subject, fields.slug); return null }
-    plannedSlugs.set(`${locale}\n${fields.slug}`, stored.id)
+    if (!fields) {
+      note('invalidText', subject, 'the name, the slug or a search field is refused')
+      holdBack(stored.id, `the ${locale} copy is not saved (a text is refused)`)
+      return null
+    }
     if (parts.seo && fields.seo.noindex) note('noindex', subject, 'noindex')
-    if (locale === SOURCE_LOCALE) return { locale, fields, origin: 'imported', sourceCurrent: false }
+    const approve = parts.approve
+    if (locale === SOURCE_LOCALE) return { locale, fields, origin: 'imported', sourceCurrent: false, approve, unknownOrigin: false }
     if (!read.machine) note('translationStateUnknown', subject, 'the shop says nothing about it')
     else if (!read.machine.sourceCurrent) note('staleTranslations', subject, 'made from an older English text')
-    return { locale, fields, origin: read.machine?.untouched ? 'machine' : 'person', sourceCurrent: read.machine?.sourceCurrent ?? false }
+    return { locale, fields, origin: read.machine?.untouched ? 'machine' : 'person', sourceCurrent: read.machine?.sourceCurrent ?? false, approve, unknownOrigin: !read.machine }
   }
 
+  const allowedHosts = pictureHostsOf(options)
   const picturesOf = (subject: string, read: WooProductRead, copies: ReadonlyMap<ShopLocale, WooProductRead>): PictureIntent[] => {
     const pictures: PictureIntent[] = []
     for (const image of read.images) {
       if (!image.url) { note('picturesWithoutFile', subject, `shop picture ${image.externalImageId}`); continue }
       const url = address(image.url)
+      const host = hostOf(url)
+      if (host !== null && !allowedHosts.has(host)) { note('pictureHosts', host, `${subject}: ${file(image.url)}`); continue }
       if (pictures.some((picture) => picture.url === url)) continue
       const alt: Labels = {}
       if (cleanAlt(image.alt)) alt.en = cleanAlt(image.alt)
@@ -617,17 +723,24 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const attributeOfKey = new Map(attributes.map((attribute) => [attribute.key, attribute]))
   /** The holdings of a parent or a simple product; an attribute that cannot be matched whole is not written. */
   const holdingsOf = (subject: string, member: Member): Holding[] => {
+    const translations = paired(member)
     const values = new Map<string, Set<string> | null>()
     const texts = new Map<string, Labels>()
     for (const attribute of member.read.attributes) {
       const key = attribute.taxonomy ?? `own:${codeOf(attribute.name)}`
       const intent = attributeOfKey.get(key)
-      const unmatched = (why: string) => { note('notAssigned', subject, `attribute ${attribute.taxonomy ? (intent?.label.en ?? attribute.taxonomy) : attribute.name}: ${why}`); values.set(key, null); texts.delete(key) }
+      const unmatched = (why: string) => {
+        const what = `attribute ${attribute.taxonomy ? (intent?.label.en ?? attribute.taxonomy) : attribute.name}`
+        note('notAssigned', subject, `${what}: ${why}`)
+        holdBack(member.stored.id, `${what} is not written`)
+        values.set(key, null)
+        texts.delete(key)
+      }
       if (!intent || intent.skip) { unmatched(intent?.skip ?? 'it is not an attribute of the shop'); continue }
       if (values.get(key) === null) continue
       if (intent.type === 'text') {
         const text: Labels = { en: attribute.values.join(', ') }
-        for (const { locale, english, translated } of paired(member)) if (english === attribute && translated.values.length > 0) text[locale] = translated.values.join(', ')
+        for (const { locale, english, translated } of translations) if (english === attribute && translated.values.length > 0) text[locale] = translated.values.join(', ')
         if (!text.en) continue
         if (Object.values(text).some((each) => each.length > 2000)) { unmatched('the text is longer than 2,000 characters'); continue }
         texts.set(key, text)
@@ -644,20 +757,22 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       ...[...texts].map(([attribute, text]): Holding => ({ attribute, text })),
     ]
   }
-  /** What a variation chose, by the variation the shop has: its values, never its name. */
+  /** What a variation chose, by the variation the shop has: its values, never its name. All of them, or none (M4). */
   const choicesOf = (subject: string, parent: WooProductRead, variation: WooProductRead): Holding[] => {
     const holds: Holding[] = []
+    let whole = variation.variationValues.length >= parent.attributes.filter((each) => each.variation).length
+    if (!whole && variation.variationValues.length > 0) note('noValues', subject, 'the shop gives a value for only some of the attributes: none is written')
     for (const choice of variation.variationValues) {
       const attribute = parent.attributes.find((each) => each.key === choice.key)
       const key = choice.taxonomy ?? (attribute ? `own:${codeOf(attribute.name)}` : '')
       const intent = attributeOfKey.get(key)
       const what = intent?.label.en ?? choice.key
-      if (!choice.value) { note('noValues', subject, `any ${what}: the variation stands for every value`); continue }
+      if (!choice.value) { note('noValues', subject, `any ${what}: the variation stands for every value, so no value is written`); whole = false; continue }
       const value = choice.taxonomy ? (choice.termExternalId ? valueOfTerm.get(choice.termExternalId)?.value : undefined) : codeOf(choice.value)
-      if (!intent || intent.skip || intent.type !== 'list' || value === undefined || !intent.values.get(value) || intent.values.get(value)!.skip) { note('noValues', subject, `the value of ${what} cannot be matched`); continue }
+      if (!intent || intent.skip || intent.type !== 'list' || value === undefined || !intent.values.get(value) || intent.values.get(value)!.skip) { note('noValues', subject, `the value of ${what} cannot be matched, so no value is written`); whole = false; continue }
       holds.push({ attribute: key, values: [value] })
     }
-    return holds
+    return whole ? holds : []
   }
 
   const brandOfTerm = new Map(brands.flatMap((brand) => brand.terms.map((term) => [term.externalTermId, brand] as const)))
@@ -674,30 +789,35 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     for (const [locale, each] of versions) {
       texts.set(locale, { short: each.shortDescriptionHtml ? clean(`${subject} ${locale} short description`, each.shortDescriptionHtml) : null, description: each.descriptionHtml ? clean(`${subject} ${locale} description`, each.descriptionHtml) : null })
     }
+    const open = isPublic(read)
+    const archived = stored.lifecycleStatus === 'ARCHIVED'
     const intents = SHOP_LOCALES.flatMap((locale) => {
       const each = locale === SOURCE_LOCALE ? read : copies.get(locale)
-      const intent = each && copyOfRead(stored, locale, each, { ...texts.get(locale)!, seo: true })
+      const intent = each && copyOfRead(stored, locale, each, { ...texts.get(locale)!, seo: true, approve: open && isPublic(each) })
       return intent ? [intent] : []
     })
     if (read.visibility === 'catalog' || read.visibility === 'search') note('visibility', subject, read.visibility)
-    if (read.status !== 'publish') note('unpublishedInShop', subject, read.status)
+    for (const [locale, each] of versions) if (!isPublic(each)) note('unpublishedInShop', `${subject} ${locale}`, stateOf(each))
+    if (archived) note('unpublishedInShop', subject, 'archived in the IMS')
     for (const [locale, each] of versions) if (each.swatches !== null && each.swatches !== undefined) note('swatches', `${subject} ${locale}`, JSON.stringify(each.swatches).slice(0, 300))
 
     const brandIds = read.primaryBrandExternalId ? [read.primaryBrandExternalId, ...read.brandExternalIds] : read.brandExternalIds
     if (read.brandExternalIds.length > 1) note('severalBrands', subject, read.brandExternalIds.map((id) => brandOfTerm.get(id)?.name ?? id).join(', '))
     const brand = brandIds.length === 0 ? null : brandOfTerm.get(brandIds[0]!)
-    if (brandIds.length > 0 && (!brand || brand.skip)) note('notAssigned', subject, 'the brand cannot be imported')
+    if (brandIds.length > 0 && (!brand || brand.skip)) { note('notAssigned', subject, 'the brand cannot be imported'); holdBack(stored.id, 'the brand is not written') }
     const productTags = read.tagExternalIds.map((id) => tagOfTerm.get(id))
-    if (productTags.some((tag) => !tag || tag.skip)) note('notAssigned', subject, 'the tags: not every one can be imported')
+    if (productTags.some((tag) => !tag || tag.skip)) { note('notAssigned', subject, 'the tags: not every one can be imported'); holdBack(stored.id, 'the tags are not written') }
     const categoryKeys = read.categoryExternalIds.filter((id) => categoryByKey.has(id))
     const wholeCategories = categoryKeys.length === read.categoryExternalIds.length
-    if (!wholeCategories) note('notAssigned', subject, 'the categories: not every one can be imported')
+    if (!wholeCategories) { note('notAssigned', subject, 'the categories: not every one can be imported'); holdBack(stored.id, 'the categories are not written') }
     const primary = read.primaryCategoryExternalId && categoryKeys.includes(read.primaryCategoryExternalId)
       ? read.primaryCategoryExternalId
       : [...categoryKeys].sort((a, b) => depthOf(b) - depthOf(a) || a.localeCompare(b))[0] ?? null
     if (wholeCategories && primary !== null) {
       const next = categoryByKey.get(primary)!
-      if (next.storedId === null || next.storedId !== stored.categoryId) note('primaryChanges', subject, `from ${state.categories.find((row) => row.id === stored.categoryId)?.nameNormalized ?? 'none'} to ${next.path}`)
+      // One filed under the category at the shop's own path (the WooCommerce sync does that after a rename) is left there.
+      const where = state.categories.find((row) => row.id === stored.categoryId)?.nameNormalized
+      if (next.storedId === null || (next.storedId !== stored.categoryId && where !== next.path)) note('primaryChanges', subject, `from ${state.categories.find((row) => row.id === stored.categoryId)?.nameNormalized ?? 'none'} to ${next.path}`)
     }
 
     // Variations: matched by SKU, with their own text only where it differs from the parent's.
@@ -716,23 +836,43 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       seen.add(sku)
       const translated = new Map([...translatedBySku].flatMap(([locale, map]) => { const found = map.get(sku); return found ? [[locale, found] as const] : [] }))
       for (const [locale, each] of translated) if (each.locale === null) note('variationsWithoutLanguage', `${what} ${locale}`, `of ${stored.sku}`)
+      let englishSkipped = false
       const variantCopies = SHOP_LOCALES.flatMap((locale) => {
         const each = locale === SOURCE_LOCALE ? variation : translated.get(locale)
         if (!each?.descriptionHtml) return []
         const description = clean(`${what} ${locale} description`, each.descriptionHtml)
         if (description === null || description === texts.get(locale)?.description) return []
-        const intent = copyOfRead(row, locale, each, { short: null, description, seo: false })
+        const parentInLanguage = locale === SOURCE_LOCALE ? read : copies.get(locale)
+        const approve = open && isPublic(variation) && isPublic(each) && parentInLanguage !== undefined && isPublic(parentInLanguage)
+        const intent = copyOfRead(row, locale, each, { short: null, description, seo: false, approve })
+        if (!intent && locale === SOURCE_LOCALE) englishSkipped = true
         return intent ? [intent] : []
       })
       const holds = choicesOf(what, read, variation)
-      if (holds.length === 0) note('noValues', what, variation.variationValues.length === 0 ? 'the shop gives no value for it' : 'none of its values can be written')
+      for (const [locale, each] of [[SOURCE_LOCALE, variation] as const, ...translated]) if (!isPublic(each)) note('unpublishedInShop', `${what} ${locale}`, stateOf(each))
+      if (!open) note('unpublishedInShop', what, `its parent is ${stateOf(read)}`)
+      if (archived || row.lifecycleStatus === 'ARCHIVED') note('unpublishedInShop', what, 'archived in the IMS')
+      if (holds.length === 0) holdBack(row.id, 'it has no values')
+      if (holds.length === 0) note('noValues', what, variation.variationValues.length === 0 ? 'the shop gives no value for it' : 'none of its values is written')
       else {
         const key = holds.map((hold) => `${hold.attribute}=${'values' in hold ? hold.values.join() : ''}`).sort().join(' ')
         combinations.set(key, [...(combinations.get(key) ?? []), sku])
       }
-      variants.push({ sku, name: variation.name, productId: row.id, copies: variantCopies, catalogueVisible: null, barcode: barcodeFor(what, variation.gtin, row), pictures: picturesOf(what, variation, translated), lists: [], holds })
+      const barcode = barcodeFor(what, variation.gtin, row)
+      variants.push({
+        sku, name: variation.name, productId: row.id, copies: variantCopies, catalogueVisible: null, barcode, pictures: picturesOf(what, variation, translated), lists: [], holds,
+        publishable: open && isPublic(variation) && !archived && row.lifecycleStatus !== 'ARCHIVED',
+        incompleteFor: [], englishSkipped,
+      })
     }
-    for (const same of combinations.values()) if (same.length > 1) note('repeatedValues', subject, same.join(', '))
+    for (const same of combinations.values()) {
+      if (same.length < 2) continue
+      note('repeatedValues', subject, `${same.join(', ')}: the same values, so none of them gets any`)
+      for (const variant of variants.filter((each) => same.includes(each.sku))) {
+        variant.holds = []
+        holdBack(variant.productId, 'it has the same values as another variant')
+      }
+    }
     for (const row of state.products.filter((each) => each.parentId === stored.id && !seen.has(each.sku.trim()) && each.lifecycleStatus !== 'ARCHIVED')) {
       note('noValues', named(row.sku, row.name), 'the shop has no such variation')
     }
@@ -747,6 +887,9 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       ...(productTags.every((tag) => tag && !tag.skip) ? { tags: productTags.map((tag) => tag!.key) } : {}),
       ...(wholeCategories ? { categories: { keys: categoryKeys, primary } } : {}),
       holds: holdingsOf(subject, member),
+      publishable: open && !archived,
+      incompleteFor: [],
+      englishSkipped: !intents.some((intent) => intent.locale === SOURCE_LOCALE),
       variants,
     })
   }
@@ -772,15 +915,68 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const items = result.variants.map((variant): ItemIntent => {
       const row = variants.find((each) => each.sku === variant.sku)!
       if (!variant.values) note('noValues', named(row.sku, row.name), result.repeated.includes(row.sku) ? 'another variant reads as the same values' : result.ambiguous.some((each) => each.sku === row.sku) ? 'its name has more than one reading' : 'its name is no combination of the options')
-      return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
+      return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
     })
     families.push({
-      sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [],
+      sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false,
       holds: result.attributes.flatMap((attribute) => holding(attribute.code, attribute.values.map((value) => value.code)) ?? []),
       variants: items,
     })
   }
   families.sort((a, b) => a.sku.localeCompare(b.sku))
+  const items = families.flatMap((family) => [family, ...family.variants])
+
+  // Slugs are judged as they will be after the run (M6): one that its holder gives up is free. apply.ts moves the holder out of the way first.
+  const slugKey = (locale: string, slug: string) => `${locale}\n${slug}`
+  const holder = new Map(state.slugs.map((row) => [slugKey(row.locale, row.slug), row.productId]))
+  const current = new Map(state.slugs.map((row) => [`${row.productId}\n${row.locale}`, row.slug]))
+  const movable = (productId: string, locale: ShopLocale) => {
+    const held = state.copies.get(productId)?.find((copy) => copy.locale === locale)
+    return held !== undefined && !held.lockedByPerson && state.masters[groupOfField('slug', locale)!] === 'woo'
+  }
+  const refuseSlug = (item: ItemIntent, copy: CopyIntent) => {
+    note('slugTaken', `${named(item.sku, copy.fields.name)} ${copy.locale}`, copy.fields.slug)
+    holdBack(item.productId, `the ${copy.locale} copy is not saved (its slug is taken)`)
+    item.copies.splice(item.copies.indexOf(copy), 1)
+    if (copy.locale === SOURCE_LOCALE) item.englishSkipped = true
+  }
+  const claimed = new Map<string, string>()
+  for (const item of items) {
+    for (const copy of [...item.copies]) {
+      const key = slugKey(copy.locale, copy.fields.slug)
+      if ((claimed.get(key) ?? item.productId) !== item.productId) refuseSlug(item, copy)
+      else claimed.set(key, item.productId)
+    }
+  }
+  const byProduct = new Map(items.map((item) => [item.productId, item]))
+  for (let settled = false; !settled;) {
+    settled = true
+    for (const item of items) {
+      for (const copy of [...item.copies]) {
+        const by = holder.get(slugKey(copy.locale, copy.fields.slug))
+        if (by === undefined || by === item.productId) continue
+        const next = byProduct.get(by)?.copies.find((each) => each.locale === copy.locale)
+        if (next && next.fields.slug !== current.get(`${by}\n${copy.locale}`) && movable(by, copy.locale)) continue
+        refuseSlug(item, copy)
+        settled = false
+      }
+    }
+  }
+  for (const item of items) item.incompleteFor = [...(incompleteFor.get(item.productId) ?? [])]
+
+  // What the IMS holds and the shop no longer has stays (M5, M21).
+  for (const family of families.filter((each) => each.inShop)) {
+    for (const item of [family, ...family.variants]) {
+      const subject = named(item.sku, item.name)
+      const media = (state.media.get(item.productId) ?? []).filter((row) => row.sourceUrl !== null && !item.pictures.some((picture) => picture.url === row.sourceUrl || row.sourceAliases.includes(picture.url)))
+      for (const row of media) note('keptNotInShop', subject, `picture ${file(row.sourceUrl!)}`)
+      if (item === family) continue
+      const kept = new Set((state.assignments.get(item.productId) ?? []).map((row) => row.attributeId))
+      for (const hold of item.holds) kept.delete(attributes.find((attribute) => attribute.key === hold.attribute)?.storedId ?? '')
+      for (const attributeId of kept) note('keptNotInShop', subject, `value of ${(state.attributes.find((row) => row.id === attributeId)?.label as Labels | undefined)?.en ?? attributeId}`)
+      for (const copy of state.copies.get(item.productId) ?? []) if (!item.copies.some((each) => each.locale === copy.locale)) note('keptNotInShop', subject, `its own ${copy.locale} copy`)
+    }
+  }
 
   const intents: ImportIntents = { brands, tags, categories, attributes, families }
   const imsGroups = [...new Set(Object.entries(state.masters).filter(([, master]) => master === 'ims').map(([group]) => group as ProductMasterGroup))]
@@ -788,7 +984,6 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   differences(intents, state, new Set([...imsGroups, ...state.onceIms]), note)
 
   const inShop = families.filter((family) => family.inShop)
-  const items = families.flatMap((family) => [family, ...family.variants])
   const plan: ImportPlan = {
     complete: snapshot.incomplete.length === 0,
     incomplete: snapshot.incomplete,
@@ -808,6 +1003,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     values: attributes.reduce((count, attribute) => count + (attribute.skip ? 0 : [...attribute.values.values()].filter((value) => !value.skip).length), 0),
     imsGroups,
     confirmationNeeded,
+    lockedUnknownOrigin: items.flatMap((item) => item.copies).filter((copy) => copy.unknownOrigin).length,
     findings,
   }
   return { plan, intents }
@@ -820,31 +1016,46 @@ function differences(intents: ImportIntents, state: ImportState, watched: Readon
   const language = (locale: ShopLocale, english: ProductMasterGroup): ProductMasterGroup => (locale === SOURCE_LOCALE ? english : 'translations')
   const ids = (rows: readonly (string | null | undefined)[]) => rows.map((row) => row ?? 'new').sort().join()
 
+  const other = (held: unknown, next: unknown) => canonicalJson(held ?? null) !== canonicalJson(next ?? null)
   for (const [kind, list, rows] of [['brand', intents.brands, state.brands], ['tag', intents.tags, state.tags]] as const) {
     for (const intent of list) {
+      if (intent.skip) continue
       const row = rows.find((each) => each.id === intent.storedId)
-      if (!row || intent.skip) continue
+      if (!row) { differs('taxonomy', `${kind} ${intent.name}`, 'new'); continue }
       if (row.name !== intent.name) differs('taxonomy', `${kind} ${row.name}`, `name ${intent.name}`)
       for (const [locale, copy] of Object.entries(intent.copy) as [ShopLocale, NonNullable<TermIntent['copy'][ShopLocale]>][]) {
         const held = (row.copy as TermCopy)[locale]
-        if (held?.slug !== copy.slug || held?.description !== copy.description || held?.name !== copy.name) differs(language(locale, 'taxonomy'), `${kind} ${row.name}`, `${locale} page`)
+        if (!held) differs(language(locale, 'taxonomy'), `${kind} ${row.name}`, `${locale} page: new`)
+        else if (other(held.slug, copy.slug) || other(held.description, copy.description) || other(held.name, copy.name) || other(held.seo, copy.seo)) differs(language(locale, 'taxonomy'), `${kind} ${row.name}`, `${locale} page`)
       }
     }
   }
   for (const category of intents.categories) {
+    if (category.storedId === null) differs('taxonomy', `category ${category.name}`, 'new')
     for (const text of category.texts) {
       const held = state.categoryCopies.find((copy) => copy.categoryId === category.storedId && copy.locale === text.locale)
-      if (held && (held.name !== text.name || held.slug !== text.slug || held.description !== text.description)) differs(language(text.locale, 'taxonomy'), `category ${category.name}`, `${text.locale} page`)
+      if (!held) differs(language(text.locale, 'taxonomy'), `category ${category.name}`, `${text.locale} page: new`)
+      else if (held.name !== text.name || held.slug !== text.slug || other(held.description, text.description) || other(held.seo, text.seo)) differs(language(text.locale, 'taxonomy'), `category ${category.name}`, `${text.locale} page`)
     }
   }
   for (const attribute of intents.attributes) {
+    if (attribute.skip) continue
     const row = state.attributes.find((each) => each.id === attribute.storedId)
-    if (!row || attribute.skip || !attribute.taxonomy) continue
-    for (const locale of SHOP_LOCALES) if (attribute.label[locale] && (row.label as Labels)[locale] !== attribute.label[locale]) differs(language(locale, 'taxonomy'), `attribute ${(row.label as Labels).en}`, `label ${locale}`)
+    if (!row) { differs('taxonomy', `attribute ${attribute.label.en}`, 'new'); continue }
+    if (!attribute.taxonomy) continue
+    const name = (row.label as Labels).en
+    for (const locale of SHOP_LOCALES) if (attribute.label[locale] && (row.label as Labels)[locale] !== attribute.label[locale]) differs(language(locale, 'taxonomy'), `attribute ${name}`, `label ${locale}`)
+    if (row.position !== attribute.position) differs('taxonomy', `attribute ${name}`, 'position')
+    if (row.swatchKind !== attribute.swatchKind) differs('taxonomy', `attribute ${name}`, 'swatch kind')
+    if (row.usedForVariations !== attribute.usedForVariations) differs('taxonomy', `attribute ${name}`, 'use for variations')
     for (const value of attribute.values.values()) {
+      if (value.skip) continue
       const held = row.values.find((each) => each.id === value.storedId)
-      if (!held || value.skip) continue
-      for (const locale of SHOP_LOCALES) if (value.label[locale] && (held.label as Labels)[locale] !== value.label[locale]) differs(language(locale, 'taxonomy'), `value ${(held.label as Labels).en} of ${(row.label as Labels).en}`, `label ${locale}`)
+      if (!held) { differs('taxonomy', `value ${value.label.en} of ${name}`, 'new'); continue }
+      const what = `value ${(held.label as Labels).en} of ${name}`
+      for (const locale of SHOP_LOCALES) if (value.label[locale] && (held.label as Labels)[locale] !== value.label[locale]) differs(language(locale, 'taxonomy'), what, `label ${locale}`)
+      if (held.swatchHex !== value.swatchHex) differs('taxonomy', what, 'swatch')
+      if (held.position !== value.position) differs('taxonomy', what, 'position')
     }
   }
 
@@ -858,9 +1069,10 @@ function differences(intents: ImportIntents, state: ImportState, watched: Readon
     const subject = named(item.sku, item.name)
     for (const copy of item.copies) {
       const held = state.copies.get(item.productId)?.find((each) => each.locale === copy.locale)
-      if (!held) continue
+      if (!held) { differs(copy.locale === SOURCE_LOCALE ? 'content' : 'translations', `${subject} ${copy.locale}`, 'new copy'); continue }
       for (const field of changedFields(fieldsOf(held), copy.fields)) differs(groupOfField(field, copy.locale)!, `${subject} ${copy.locale}`, field)
     }
+    if (item.barcode !== null) differs('identifiers', subject, `barcode set to ${item.barcode}`)
     if (item.catalogueVisible !== null && row.catalogueVisible !== item.catalogueVisible) differs('content', subject, 'catalogueVisible')
     if (item.brand !== undefined && row.brandId !== (item.brand === null ? null : (brandId.get(item.brand) ?? 'new'))) differs('taxonomy', subject, 'brand')
     if (item.tags && ids((state.tagLinks.get(row.id) ?? []).map((link) => link.tagId)) !== ids([...new Set(item.tags)].map((key) => tagId.get(key)))) differs('taxonomy', subject, 'tags')
@@ -871,14 +1083,18 @@ function differences(intents: ImportIntents, state: ImportState, watched: Readon
     for (const hold of item.holds) {
       const attribute = attributeByKey.get(hold.attribute)!
       const rows = (state.assignments.get(row.id) ?? []).filter((each) => each.attributeId === attribute.storedId)
-      if (rows.length === 0) continue
+      if (rows.length === 0) { differs('taxonomy', subject, `attribute ${attribute.label.en}: nothing is stored`); continue }
       const same = 'values' in hold
         ? ids(rows.map((each) => each.valueId)) === ids(hold.values.map((key) => attribute.values.get(key)!.storedId))
         : SHOP_LOCALES.every((locale) => (rows[0]!.text as Labels | null)?.[locale] === hold.text[locale])
       if (!same) differs('taxonomy', subject, `attribute ${attribute.label.en}`)
     }
+    for (const attribute of intents.attributes) {
+      if (!attribute.taxonomy || !('inShop' in item) || !item.inShop || item.lists.includes(attribute.key) || item.holds.some((hold) => hold.attribute === attribute.key)) continue
+      if ((state.assignments.get(row.id) ?? []).some((each) => each.attributeId === attribute.storedId)) differs('taxonomy', subject, `attribute ${attribute.label.en} is emptied`)
+    }
     for (const picture of item.pictures) {
-      const held = state.media.get(row.id)?.find((each) => each.sourceUrl === picture.url)
+      const held = state.media.get(row.id)?.find((each) => each.sourceUrl === picture.url || each.sourceAliases.includes(picture.url))
       if (!held) { differs('media', subject, `picture ${picture.file}`); continue }
       for (const locale of SHOP_LOCALES) if (picture.alt[locale] && (held.alt as Labels)[locale] !== picture.alt[locale]) differs(language(locale, 'media'), subject, `alt text ${locale} of ${picture.file}`)
     }

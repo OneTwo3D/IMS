@@ -1,8 +1,9 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
-import { PRODUCT_MASTER_GROUPS } from '../groups'
+import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '../groups'
 import { getProductMasterMap } from '../settings'
+import { mastersIn } from '../taxonomy/common'
 import { sanitiseDescriptionHtml } from './sanitise'
 import { fieldsOf, lockProductRow, shareImageRefusal } from './service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type PublishedProduct, type ShopLocale } from './types'
@@ -13,6 +14,9 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type Pub
  */
 
 const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
+
+/** The groups whose fields a publication holds: the import publishes only while WooCommerce masters all of them. */
+export const PUBLISHED_GROUPS: readonly ProductMasterGroup[] = ['content', 'seo', 'translations', 'media', 'taxonomy']
 
 /** The product's pictures and then its downloads, each in its order (the media store). */
 async function mediaPart(tx: Prisma.TransactionClient, productId: string): Promise<Pick<PublishedProduct, 'mediaIds'>> {
@@ -61,7 +65,7 @@ export async function publishProduct(args: { productId: string; userId: string; 
 
 /**
  * THE IMPORT'S WAY TO A FIRST PUBLICATION, and nobody else's: no screen or action calls it. It is not refused while WooCommerce masters every group, and it writes only for a product that has no
- * publication at all.
+ * publication at all. What the IMS holds is judged again here: a product (or its parent) that is archived, or a group the IMS has become the master of, gets no publication.
  */
 export async function publishImportedProduct(args: { productId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
   return publish({ ...args, userId: null }, true)
@@ -76,7 +80,12 @@ async function publish(args: { productId: string; userId: string | null; now: Da
     if (source?.state !== 'APPROVED') {
       return { ok: false, code: 'invalid', message: source ? 'The English copy is not approved.' : 'There is no English copy.' }
     }
-    const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { catalogueVisible: true, discontinuedRule: true, successorProductId: true } })
+    const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { catalogueVisible: true, discontinuedRule: true, successorProductId: true, lifecycleStatus: true, parent: { select: { lifecycleStatus: true } } } })
+    if (onlyFirst) {
+      if (product.lifecycleStatus === 'ARCHIVED' || product.parent?.lifecycleStatus === 'ARCHIVED') return { ok: false, code: 'invalid', message: 'The product is archived.' }
+      const masters = await mastersIn(tx)
+      if (PUBLISHED_GROUPS.some((group) => masters[group] !== 'woo')) return { ok: false, code: 'not_master', message: 'The IMS is the master of part of what would be published.' }
+    }
     const latest = await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' } })
     if (latest && onlyFirst) return { ok: true, value: { version: latest.version, changed: false } }
     const previous = latest ? (latest.snapshot as PublishedProduct) : null

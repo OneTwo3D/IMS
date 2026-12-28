@@ -20,7 +20,7 @@ export async function readState(skus: readonly string[], gtins: readonly string[
   const ids = products.map((row) => row.id)
   const [copies, media, assignments, categoryLinks, tagLinks, brands, tags, attributes, categories, categoryCopies, links, barcodes] = await Promise.all([
     db.productCopy.findMany({ where: { productId: { in: ids } } }),
-    db.productMedia.findMany({ where: { productId: { in: ids }, kind: 'image' }, select: { id: true, productId: true, sourceUrl: true, externalImageId: true, alt: true } }),
+    db.productMedia.findMany({ where: { productId: { in: ids }, kind: 'image' }, select: { id: true, productId: true, sourceUrl: true, sourceAliases: true, externalImageId: true, alt: true } }),
     db.productAttributeAssignment.findMany({ where: { productId: { in: ids } } }),
     db.productCategoryLink.findMany({ where: { productId: { in: ids } }, select: { productId: true, categoryId: true } }),
     db.productTagLink.findMany({ where: { productId: { in: ids } }, select: { productId: true, tagId: true } }),

@@ -11,7 +11,7 @@ import { fixtureProductMasterTransport, productMasterReadPort, type ProductMaste
 
 const seo = { title: null, description: null, focus_keyphrase: null, noindex: false, canonical: null }
 const product = (id: string, over: Record<string, unknown> = {}) => ({
-  id, locale: 'en', type: 'simple', parent_id: null, status: 'publish', visibility: 'visible', menu_order: 0, sku: 'S-1', gtin: null, name: 'A', slug: 'a', short_description: '', description: '<p>x</p>',
+  id, locale: 'en', type: 'simple', parent_id: null, status: 'publish', password_protected: false, visibility: 'visible', menu_order: 0, sku: 'S-1', gtin: null, name: 'A', slug: 'a', short_description: '', description: '<p>x</p>',
   images: [{ id: '9', url: 'https://shop.example/a.jpg', alt: null }], category_ids: ['3'], primary_category_id: '3', brand_ids: [], primary_brand_id: null, tag_ids: [],
   attributes: [{ key: 'pa_colour', taxonomy: 'pa_colour', name: 'pa_colour', term_ids: ['4'], values: [], position: 0, visible: true, variation: true }],
   variation_values: [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id: '4', value: 'red' }], variation_ids: [], swatches: null, seo, machine: { untouched: true, source_current: false }, modified_gmt: null, ...over,

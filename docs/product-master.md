@@ -101,17 +101,22 @@ npm run product-master:import -- [--plan] [--report <file>]
 npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--report <file>]
 ```
 
-- **Without `--apply` nothing is written to the database.** The screen shows counts and the first five lines of each list; `--report` writes every line to a JSON file readable only by its owner.
+- **Without `--apply` nothing is written to the database.** The screen shows counts and the first five lines of each list; `--report` writes every line to a JSON file readable only by its owner. The file is opened before anything is done (a file that cannot be written refuses the run), written as `--apply` goes, and written also when the run is stopped (`endedEarly`). No address in a list carries its query or fragment.
 - **It is refused** while `product_editor_enabled` is off, in maintenance mode, and while another run is going. The media store (`PRODUCT_MEDIA_STORAGE_DIR`) has to be set before pictures can be applied.
-- **The shop is read whole first**, every product, variation and term, also with `--limit` and `--product`. When a page or a product cannot be read, or fewer entries arrive than the shop counts, the plan says it is incomplete and `--apply` writes nothing. A product that stays unreadable holds up the whole import until it is put right in the shop. A product the shop answers as gone is only listed.
-- **Order.** Categories, brands, tags, attributes and values, then one product after another, a parent before its variants. Texts are sanitised as on every save; a video, frame, `[video]` or `[embed]` becomes a paragraph holding its address when that is https and the shop's own, YouTube or Vimeo, and is left out otherwise.
-- **What is written.** Products are matched by SKU; none is created. Each language gets a copy, approved: `imported` in English, `machine` for a translation that still is the machine's, else `person` and locked, so the import does not replace it again. A translation of an older English text, or one the shop can say nothing about, is marked outdated. Pictures are fetched once and shared by the languages. A GTIN is stored only where the product has no barcode. A product hidden in the shop is not listed in the webshop; "catalogue only" and "search only" stay visible. Every product with an approved English copy gets a first publication, where the shop masters content, search fields, translations, pictures and taxonomy; later changes are not published by the import.
-- **Old variant options** are read only for variable products the shop does not have.
+- **The shop is read whole first**, every product, variation and term, also with `--limit` and `--product`. A read that times out, breaks off, or is answered 429 or 5xx is made again, three times in all. The plan is **incomplete**, and `--apply` writes nothing, when a page or a product cannot be read, a translation group is refused, the shop lists a product and then says it has none, it lists no product at all, or fewer entries arrive than it counts. A product that stays unreadable holds up the whole import until it is put right in the shop.
+- **What is decided over the whole shop.** Whether an attribute of a product's own is a list or a text, whether it is used for variations, and its translations are decided over every product the shop has in English, matched in the IMS or not. Only what a matched product holds is written.
+- **Order.** Categories, brands, tags, attributes and values, then one product after another, a parent before its variants. A fault in one of them ends that one only. Texts are sanitised as on every save; a video, frame, `[video]` or `[embed]` becomes a paragraph holding its address when that is https and the shop's own, YouTube or Vimeo, and is left out otherwise. `--limit` takes the first products by SKU, the same ones each time; with `--limit` or `--product` the categories, brands, tags and attributes are still written in full.
+- **What is written.** Products are matched by SKU; none is created. Each language gets a copy: `imported` in English, `machine` for a translation that still is the machine's, else `person` and locked, so the import does not replace its text again (the plan counts the ones locked only because the shop cannot say where they come from). A translation of an older English text, or one the shop can say nothing about, is marked outdated. A GTIN is stored only where the product has no barcode. A product hidden in the shop is not listed in the webshop; "catalogue only" and "search only" stay visible.
+- **Approved or draft.** A copy is approved only for a language that is public in the shop: status `publish` with no password, for the product, its translation and, of a variant, the parent. Anything else (draft, private, pending, password, any other status) is saved as a draft, and so are the translations where the English text is not taken. A copy nobody in the IMS has touched follows the shop from one run to the next; **a state a person has set stays**.
+- **First publication.** Made only for a product that is public in the shop and not archived in the IMS (the variant and its parent), with an approved English copy, and complete: nothing of it was left out by the plan, and no step of it or of its parent failed, was busy or was refused. Otherwise it is listed under `notPublished`, and a later run that completes it makes the publication. A picture refused for good (too large, wrong type, gone from the shop) does not hold it back. A variant with no text of its own gets none. It is made only where the shop masters content, search fields, translations, pictures and taxonomy, which is judged again, with the archived state, in the transaction that writes it. Later changes are not published by the import.
+- **Pictures** are fetched once and shared by the languages, **only from the shop's own host** (with and without `www.`) and the hosts named in the setting `product_import_picture_hosts` (empty unless set: `npm run settings:set -- --key product_import_picture_hosts --value <host,host> ...`), also after a redirect. An address that gives nothing is tried once in a run. Two addresses with the same bytes are one picture, and the second is remembered.
+- **Old variant options** are read only for variable products that the shop's complete list really lacks, variants included.
+- **Slugs** are judged as they are after the run, so two products can exchange them in one run. A run stopped in between can leave a copy under `moving-<id>`; the next run gives it its own.
+- **Where the IMS is the master, nothing is written and nothing is created**: no copy of a language whose text it masters, no category, brand, tag, attribute, picture or barcode. A new copy takes no search fields while the IMS masters `seo` (it takes the slug, which a copy cannot be without). What is left out is listed under `keptByIms`. A group it mastered before is written only when named with `--confirm-overwrite <group>`; without that the run is refused before anything is written.
 - **A second run** with nothing changed writes nothing. A stopped run is started again.
-- **A group the IMS masters is never written.** A group it mastered before is written only when named with `--confirm-overwrite <group>`; without that the run is refused before anything is written.
-- **Not followed:** a picture removed or reordered in the shop, a new file behind an unchanged picture address, and an attribute of a product's own that the shop no longer lists. A category renamed in the shop keeps the IMS category it is linked to, and is listed.
+- **Not followed:** a picture removed or reordered in the shop, a new file behind an unchanged picture address, a value or a text of its own that a variant no longer has. These stay and are listed under `keptNotInShop` (a new file behind the same address cannot be seen). A category renamed in the shop keeps the IMS category it is linked to, and is listed; where the WooCommerce product sync has since filed a product under the category at the shop's new name, the import leaves that as the primary category.
 
-Exit codes: 0 done; 3 refused or wrong usage; 4 something was busy, run again; 5 something was not imported, the plan is incomplete, or the run failed.
+Exit codes: 0 done (with `--plan`: the plan is whole); 3 refused or wrong usage, also `--apply` on an incomplete read; 4 something was busy, run again; 5 something failed, the run was stopped, or the plan of `--plan` is incomplete; 6 done, but something was left out that stays out until a person puts it right (the entries of `refused`, `notInIms`, `nameTaken`, `sameCode`, `noCode`, `equalLabels`, `attributeSameLabel`, `attributesRefused`, `ambiguousNames`, `repeatedValues`, `noValues`, `notAssigned`, `notImported`, `slugTaken`, `invalidText`, `gtinRefused`, `picturesWithoutFile`, `pictureHosts`, the orphans, and `skipped` of the run). With more than one: 5, then 4, then 6. What is kept (by the IMS or a person) leaves 0.
 
 ### The lists of the plan
 
@@ -125,28 +130,33 @@ Whoever starts the import reads them before `--apply`. "Shop" means the fix is m
 | `notInIms` | A SKU the IMS cannot match, or matches differently (variant under another parent, two products with one SKU) | Put the SKU right on one side |
 | `nameTaken` | A shop term whose name or code belongs to another one | Rename or merge in the shop |
 | `sameCode`, `noCode`, `equalLabels`, `attributeSameLabel` | Attribute or value labels that cannot be told apart, or give no code | Rename in the shop. Two attributes with one English label are never joined |
-| `attributesRefused`, `ambiguousNames`, `repeatedValues`, `noValues`, `notAssigned` | Variants or products that get no values, or not all of what they hold | Put the options or variant names right; assign by hand where the IMS is the master |
+| `attributesRefused`, `ambiguousNames`, `repeatedValues`, `noValues`, `notAssigned` | Variants or products that get no values, or not all of what they hold. A variant with only some of its values, or the same values as another, gets none | Put the options or variant names right; assign by hand where the IMS is the master |
 | `storedDiffers`, `ownTranslationsDiffer` | A stored attribute, or a translation, differs between sources | Check; the most frequent translation is taken |
+| `translationsNotPaired` | A translated value of a product's own attribute that cannot be matched to an English one (by the variations, by being written the same, or by being the only one) | Shop, or translate in the IMS later |
 | `notImported`, `slugTwoLanguages`, `variationsWithoutLanguage` | Terms or variations the shop holds incompletely | Shop |
-| `noindex`, `visibility`, `unpublishedInShop` | Pages hidden from search engines, catalogue-only or search-only products, products not published | Check that this is meant |
+| `noindex`, `visibility`, `unpublishedInShop` | Pages hidden from search engines, catalogue-only or search-only products, products, variants and languages that are not public (by status) or archived | Check that this is meant |
 | `gtinRefused`, `gtinDifferent` | A GTIN that is wrong or taken, or differs from the stored barcode | Check the product itself |
 | `swatches`, `severalBrands` | What is taken only in part | Nothing, unless the choice is wrong |
 | `shortcodesRemoved`, `shortcodesUnknown`, `textLost`, `videos`, `videosLeftOut` | What happens to the text of a description | Read; edit the text in the shop where it matters |
 | `slugChanged`, `slugTaken`, `invalidText` | Addresses written differently, or a copy that cannot be saved | Shop |
 | `picturesWithoutFile`, `picturesOnlyInCopy` | Pictures that are not imported | Upload in the shop |
+| `pictureHosts` | Pictures at another host than the shop's and the named ones, by host | Name the host in `product_import_picture_hosts` if it is meant, else put the picture into the shop |
+| `keptNotInShop` | What the IMS holds and the shop no longer has | Remove by hand if it should go |
 | `translationStateUnknown`, `staleTranslations` | Translations marked as edited by a person or outdated | Re-translate, or approve later in the IMS |
 | `categoryRenamed`, `primaryChanges` | The category tree or a primary category differs | Check before applying |
-| `imsDifferences` | What differs for a group the IMS masters or mastered before | Decide before `--confirm-overwrite` |
+| `imsDifferences` | Everything the import would change in a group the IMS masters or mastered before, also what it would add or empty | Decide before `--confirm-overwrite` |
 
 ### The lists of a run
 
 | List | What it means |
 |---|---|
 | `failed` | Not imported; put it right and run again (exit code 5) |
-| `busy` | Something else was writing; run again (exit code 4) |
+| `busy` | Something else was writing, or the database ended the save; run again (exit code 4) |
+| `notPublished` | No first publication yet, with what holds it back |
+| `skipped` | A picture refused for good (exit code 6) |
 | `keptByIms` | The IMS is the master. Not a failure |
 | `ownDiffers` | A product's own attribute differs from the stored one, which stays. Shown on every run |
-| `keptByPerson` | A person has edited that copy. Not a failure |
+| `keptByPerson` | A person has edited that copy, or set its state. Not a failure |
 | `keptCategories` | The shop gives no category, so the stored ones stay |
 
 ## Pictures and downloads
@@ -160,7 +170,7 @@ Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per fi
 - Pictures: PNG, JPEG, WebP, AVIF, GIF, at most 20 MB, 50 million pixels (all frames of an animation counted) and 16383 pixels on a side. **An AVIF may hold 16 million pixels at most** (for example 4000 x 4000), because it is always encoded anew; a larger one is refused (`too_large`), and the same picture saved as JPEG, PNG or WebP is taken up to the general limit. SVG is refused.
 - Downloads: PDF and ZIP (which includes the office formats), at most 50 MB.
 - Where a file scanner is configured (`FILE_SCAN_MODE`), a file it does not pass is refused (`scan_failed`).
-- The same bytes for the same product are stored once; a repeat answers with the same id. A caller knows a picture by that `mediaId`: two pictures of the shop with the same bytes are one row here, which keeps the first shop id.
+- The same bytes for the same product are stored once; a repeat answers with the same id. A caller knows a picture by that `mediaId`: two pictures of the shop with the same bytes are one row here, which keeps the first shop id and remembers the other addresses (`source_aliases`).
 - A repeat looks at the row's files: the original at its recorded size, every smaller copy there and not empty. What is gone or short is made again from the uploaded bytes and put back under the same key, and the answer says `restored: true`. A sound file is never written again.
 - One picture is prepared at a time in each process. An upload that waits more than 60 seconds is refused (`busy`).
 - Each step of decoding or encoding a picture may run 5 minutes; a picture that takes longer is refused (`too_slow`). The limit is noticed only while the library reports progress: reading a header and encoding an AVIF are not ended by it.
@@ -185,7 +195,7 @@ A download is stored as it was uploaded, with whatever its own format says about
 
 - `POST /api/product-media` (multipart: `productId`, `kind` = `image` or `download`, one `file`): needs `inventory.edit`, and `media` mastered by the IMS. The body is limited to 10 MB, the most the web layer passes on to a route; a larger body is refused with `too_large`.
 - `GET /api/product-media/[id]` (`?width=640&format=jpeg`): the staff preview, for a signed-in user with `inventory`.
-- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only, reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `too_slow`, `not_found`, `not_configured`, `not_master`, `busy`, `storage_failed`.
+- `ingestMediaFromUrl` is the import's way, refused with `not_master` once the IMS masters `media`. It asks https on port 443 only, public addresses only (checked in the request's own DNS lookup and on every redirect), follows redirects to the same host only (for the import: to the hosts it may fetch from), reads at most 20 MB in at most 30 seconds, and judges the answer by its bytes. Its codes: `bad_url`, `blocked_address`, `redirect_refused`, `fetch_failed`, `gone` (404 or 410), `timeout`, `too_large`, `bad_type`, `scan_failed`, `unreadable`, `too_slow`, `not_found`, `not_configured`, `not_master`, `busy`, `storage_failed`.
 
 Both routes answer 404 while `product_editor_enabled` is off.
 

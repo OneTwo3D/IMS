@@ -186,6 +186,8 @@ export async function shareImageRefusal(tx: Prisma.TransactionClient, productId:
   return refuse('invalid', 'seo.shareImageMediaId: there is no picture of this product with that id.')
 }
 
+const setByPerson = (copy: ProductCopy) => copy.state !== 'APPROVED' && copy.updatedById !== null
+
 async function writeCopy(args: {
   productId: string
   locale: ShopLocale
@@ -194,10 +196,10 @@ async function writeCopy(args: {
   origin: CopyOrigin
   /** The English text a translation was made from. Not used for the English copy. */
   sourceHash: string | null | undefined
-  /** The copy is stored as approved, with no approver: only the import asks. */
+  /** Only the import gives it: stored as approved (with no approver) or as a draft. A state a person has set stays. */
   approve?: boolean
   /** Judged under the lock. `unchanged` keeps the stored copy as it is; `rehash` only records the English text a translation was made from. */
-  judge: (current: ProductCopy | null, english: string | null) => Refusal | 'unchanged' | 'rehash' | { fields: CopyFields }
+  judge: (current: ProductCopy | null, english: string | null) => Refusal | 'unchanged' | 'rehash' | { restate: CopyState; rehash: boolean } | { fields: CopyFields }
   /** Told when a row was written. */
   written?: () => void
 }): Promise<CopyResult<ProductCopyView>> {
@@ -218,6 +220,14 @@ async function writeCopy(args: {
         return { ok: true, value: viewOf(rehashed, before) }
       }
       if ('ok' in verdict) return verdict
+      if ('restate' in verdict) {
+        const restated = await tx.productCopy.update({
+          where: { id: current!.id },
+          data: { state: verdict.restate, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, stale: args.sourceHash !== before }) },
+        })
+        args.written?.()
+        return { ok: true, value: viewOf(restated, before) }
+      }
       const { fields } = verdict
       slug = fields.slug
       const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
@@ -230,14 +240,16 @@ async function writeCopy(args: {
       const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
       const data = {
         ...fields,
-        state: (args.approve ? 'APPROVED' : 'DRAFT') as CopyState,
+        // What a person set back to draft (or sent to review) stays so, whatever the shop says.
+        state: (args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState,
         origin,
         lockedByPerson: origin === 'person',
         stale: translation && sourceHash !== english,
         sourceHash,
         approvedById: null,
         approvedAt: args.approve ? new Date() : null,
-        updatedById: userId,
+        // An import keeps the mark that a person has had the copy in hand.
+        updatedById: userId ?? (args.approve !== undefined ? (current?.updatedById ?? null) : null),
       }
       const saved = current
         ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
@@ -295,10 +307,12 @@ export function storedForm(fields: CopyFields): CopyFields | null {
 }
 
 /**
- * THE IMPORT'S WAY IN, and nobody else's: no screen or action calls it. It writes what WooCommerce masters: of a copy that exists, a field whose group the IMS masters keeps its value and is named in
- * `keptFields`; a copy that does not exist yet is created whole. It never replaces a copy a person has edited. Run again with the same input it writes nothing (`written` false).
+ * THE IMPORT'S WAY IN, and nobody else's: no screen or action calls it. It writes what WooCommerce masters: a field whose group the IMS masters keeps its value and is named in
+ * `keptFields`. Where the IMS masters the text of the language (`content`, or `translations`) no copy is created; a new copy takes no search fields while the IMS masters `seo` (it takes the slug,
+ * which a copy cannot be without). It never replaces a copy a person has edited. Run again with the same input it writes nothing (`written` false).
  *
- * `origin`: `machine` for a translation that still is what the machine wrote, `person` for one somebody has edited (it is then locked), else `imported`. `approve`: stored as approved. `sourceHash`:
+ * `origin`: `machine` for a translation that still is what the machine wrote, `person` for one somebody has edited (it is then locked), else `imported`. `approve`: stored as approved, or with false as a draft;
+ * a copy nobody in the IMS has touched follows it also where its text is unchanged. `sourceHash`:
  * the English text a translation was made from, null where that is not the present one (the copy is then stale).
  */
 export async function saveImportedCopy(args: {
@@ -321,14 +335,23 @@ export async function saveImportedCopy(args: {
     written: () => { written = true },
     judge: (current, english) => {
       written = false
-      if (!current) return { fields }
+      const imsHeld = (field: string) => masters[groupOfField(field, locale)!] === 'ims'
+      const language = locale === SOURCE_LOCALE ? 'content' : 'translations'
+      if (!current) {
+        if (imsHeld('name')) return refuse('not_master', `Not imported: the IMS is the master of ${language}.`)
+        keptFields = changedFields(EMPTY_FIELDS, fields).filter((field) => field !== 'slug' && imsHeld(field))
+        return { fields: keeping(fields, EMPTY_FIELDS, keptFields) }
+      }
       const stored = fieldsOf(current)
-      keptFields = changedFields(stored, fields).filter((field) => masters[groupOfField(field, locale)!] === 'ims')
+      keptFields = changedFields(stored, fields).filter(imsHeld)
       const next = keeping(fields, stored, keptFields)
       if (changedFields(stored, next).length === 0) {
         // The same text, now known to be made from the present English: the mark goes. No text changes, so a lock does not stand in the way.
         // Not where the IMS masters translations: such a copy is kept whole, the mark with it.
-        return locale !== SOURCE_LOCALE && masters.translations === 'woo' && sourceHash && sourceHash === english && current.sourceHash !== sourceHash ? 'rehash' : 'unchanged'
+        const rehash = Boolean(locale !== SOURCE_LOCALE && masters.translations === 'woo' && sourceHash && sourceHash === english && current.sourceHash !== sourceHash)
+        const target: CopyState = approve ? 'APPROVED' : 'DRAFT'
+        if (args.approve !== undefined && current.updatedById === null && current.state !== target && masters[language] === 'woo') return { restate: target, rehash }
+        return rehash ? 'rehash' : 'unchanged'
       }
       if (current.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so the import does not replace it.')
       return { fields: next }
