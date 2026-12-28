@@ -253,6 +253,36 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   })
 
+  await t.test('an edit saved through the order form keeps the card on No VAT on the order\'s invoice update', async (t) => {
+    const { updateSalesOrder } = await import('@/app/actions/sales')
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    t.after(() => db.user.deleteMany({ where: { id: STAFF } }))
+    // The two routes without a fee line: an EU scheme order carries fee lines, which the order form refuses to edit.
+    for (const spec of [{ country: 'GB' }, { country: 'US' }]) {
+      const made = await ordered(spec)
+      await post(made)
+      const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
+      const address = { ...(stored.shippingAddress as Record<string, string>), line1: '2 Test Street' }
+      const saved = await updateSalesOrder(stored.id, {
+        customerName: stored.customerName!, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
+        billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: false, shippingForeign: Number(stored.shippingForeign),
+        ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+        lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })),
+      } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+      assert.equal(saved.success, true, `${spec.country}: ${saved.error}`)
+      const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE' } })
+      const payload = update.payload as unknown as Payload
+      onNoVat(payload, [50])
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [], spec.country)
+      const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
+      assert.deepEqual([after.totalForeign.toFixed(2), after.taxForeign.toFixed(2)], [stored.totalForeign.toFixed(2), stored.taxForeign.toFixed(2)])
+      if (process.env.M7_DUMP) {
+        const { appendFileSync } = await import('node:fs')
+        appendFileSync(process.env.M7_DUMP, `${JSON.stringify({ country: spec.country, payload, lines: after.lines.map((l) => [l.qty.toString(), l.taxForeign.toString(), l.taxRateId === null]) })}\n`)
+      }
+    }
+  })
+
   await t.test('an invoice built again keeps the card on No VAT', async () => {
     for (const spec of [{ country: 'GB' }, { country: 'DE' }]) {
       const made = await ordered(spec)
