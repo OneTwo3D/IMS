@@ -1155,7 +1155,7 @@ The full unified-FX rollout plan is tracked in `docs/todo/unified-fx-rates-plan.
 
 When enabled, the nightly cron job runs three groups in sequence:
 
-- **Group A1 — Revenue Deferral**: Any paid order that hasn't been deferred yet. Prevents Xero from showing inflated revenue before goods ship. With the unpaid-invoice switch on (below), also any unpaid order whose invoice IMS posted as AUTHORISED after the switch went on.
+- **Group A1 — Revenue Deferral**: Any paid order that hasn't been deferred yet. Prevents Xero from showing inflated revenue before goods ship. With the unpaid-invoice switch on (below), also any unpaid order whose invoice IMS posted as AUTHORISED after the switch went on. An order is deferred only once: one that was deferred, then refunded in full, and later stops being fully refunded (a further refund leaves something, or the refund is deleted) is not deferred again, and goods it still has to send are costed on shipment (**DR COGS / CR Inventory**).
 - **Group A2 — Inventory Reclassification**: Allocated orders only. Moves stock value from Available to Allocated on the balance sheet.
 - **Group B — Shipment Recognition**: Per-shipment. Recognises revenue and books COGS using FIFO cost layer consumption.
 

@@ -906,6 +906,8 @@ export async function createPendingSyncLog(
 export const A1_PAID_ORDER_WHERE = {
   paidAt: { not: null },
   revenueDeferredDate: null,
+  // Deferred once, never again: a full refund clears `revenueDeferredDate` (the stored amount stays), and an order can stop being FULL afterwards.
+  unearnedRevenueAmount: null,
   accountingInvoiceId: { not: null },
   status: { notIn: ['CANCELLED', 'DRAFT'] },
   refundStatus: { not: 'FULL' },
@@ -2667,7 +2669,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         where: excludedShipmentIds.size > 0 || unrecordedReturnOrders.length > 0
           ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds, ...unrecordedReturnOrders.map((order) => order.orderId)] } }] }
           : groupBShipmentWhere(mode),
-        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
+        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, unearnedRevenueAmount: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
         orderBy: { createdAt: 'asc' },
         take: passLimit + 1,
       }), passLimit)

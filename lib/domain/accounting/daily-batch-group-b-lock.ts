@@ -138,14 +138,16 @@ export function groupBShipmentBelongsToPass(
   shipment: {
     shippedAt?: Date | null
     createdAt: Date
-    order: { revenueDeferredDate: Date | null; paidAt: Date | null; refundStatus?: string | null } | null | undefined
+    order: { revenueDeferredDate: Date | null; unearnedRevenueAmount: unknown; paidAt: Date | null; refundStatus?: string | null } | null | undefined
   },
 ): boolean {
   const order = shipment.order
   if (!order) return false
   if (mode === 'paid') return order.revenueDeferredDate !== null
   if (order.revenueDeferredDate !== null) return false
+  // Group A1 never defers an order twice: one whose full refund cleared the mark (with none recorded to restore) is costed here, like a fully refunded one.
   return order.refundStatus === 'FULL'
+    || order.unearnedRevenueAmount != null
     || shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
 }
 

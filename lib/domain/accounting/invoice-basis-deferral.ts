@@ -58,6 +58,8 @@ export async function readInvoiceBasisDeferralSwitch(client: SettingReader): Pro
 export const UNPAID_INVOICE_BASIS_A1_WHERE = {
   paidAt: null,
   revenueDeferredDate: null,
+  // Deferred once, never again: a full refund clears `revenueDeferredDate` (the stored amount stays), and an order can stop being FULL afterwards.
+  unearnedRevenueAmount: null,
   accountingInvoiceId: { not: null },
   status: { notIn: ['CANCELLED', 'DRAFT'] },
   refundStatus: { not: 'FULL' },
