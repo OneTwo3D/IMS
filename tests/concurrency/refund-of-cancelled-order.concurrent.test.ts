@@ -550,7 +550,7 @@ test('the texts: the cancellation task names Record manually, and the chargeback
     assert.equal(told.length, 1)
     assert.match(told[0]!.description ?? '', /The payment was taken back on a cancelled order\. IMS recorded nothing; credit the invoice by hand\./)
     const refused = await w.operatorRefund()
-    assert.match(refused.error ?? '', /This order is cancelled, so IMS cannot refund it\. Nothing was saved\. If its invoice is in the accounting system, credit it there by hand; if the order has a task for that, the task says how\. If the customer paid and has not been paid back, return the money at the payment provider\./)
+    assert.match(refused.error ?? '', /This order is cancelled, so IMS cannot refund it\. Nothing was saved\. If its invoice is in the accounting system, credit there by hand whatever is not credited yet; if the order has a task for that, the task says how\. If the customer paid and has not had all of it back, return the rest the way it was paid \(in the shop, for an order from a shop\)\./)
   })
 })
 

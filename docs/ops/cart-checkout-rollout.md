@@ -294,6 +294,10 @@ A paid webshop order that has not been shipped is refunded first and cancelled a
 2. Once the order shows **Fully refunded**, set it to **Cancelled**.
 3. Return the money to the customer at the payment provider.
 
+Part refunds can together credit a few pence more or less than the invoice, so refund everything in one refund; if parts were already refunded, compare the credit notes with the invoice. While the order is being picked or packed, tell the warehouse to stop before you refund. With return cases switched on, the order page does not offer Refund this way: use **Open return or refund** on the order; the case's refund raises the credit note when it is marked as paid, and only an order refunded in full can then be cancelled.
+
+**Invoice not in the accounting system yet** (queued, failed or being sent): **Refund** is not offered. Either wait until the invoice has been posted and then follow the steps above, or set the order to **Cancelled** now (IMS then does not send the invoice) and return the money at once at the payment provider: nothing in IMS reminds anyone, and a cancelled order cannot be refunded in IMS. While the invoice is being sent, Cancel is refused for at most 15 minutes. If the invoice shows as failed, check first that it is not in the accounting system: IMS does not check.
+
 The refund raises the credit note. **Open until payments send refunds themselves (the payments plan):** IMS does not pay the customer, and no task tells staff to, so the money is returned by hand at the payment provider.
 
 **Check:** refund and cancel a paid, unshipped order of the walk-through: the credit note is raised for the invoice's total, the order is cancelled, and the money is returned at the payment provider.
