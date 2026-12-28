@@ -5,7 +5,7 @@ import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { normalizeProductCategoryName } from '@/lib/products/category-name'
-import { copyFieldsSchema } from '../copy/service'
+import { copyFieldsSchema, oneLineOfAtMost } from '../copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type ShopLocale } from '../copy/types'
 import type { ProductMasterMap } from '../groups'
 import { getProductMasterMap } from '../settings'
@@ -38,20 +38,23 @@ export const idList = z.array(id).max(1000)
 export const name = shape.name.pipe(z.string().refine((value) => normalizeProductCategoryName(value) !== '', 'give a name'))
 export const normalised = normalizeProductCategoryName
 
-/** A label per language: English is required, an empty one is left out. */
-export const labels = z
-  .partialRecord(z.enum(SHOP_LOCALES), z.string())
-  .transform((value, context) => {
+const perLanguage = (max: number) =>
+  z.partialRecord(z.enum(SHOP_LOCALES), z.string()).transform((value, context) => {
     const result: Partial<Record<ShopLocale, string>> = {}
+    const text = oneLineOfAtMost(max).pipe(z.string().min(1))
     for (const locale of SHOP_LOCALES) {
-      if (value[locale] === undefined) continue
-      const text = oneLine.safeParse(value[locale])
-      if (text.success) result[locale] = text.data
-      else if (value[locale].trim()) context.addIssue({ code: 'custom', path: [locale], message: text.error.issues[0]!.message })
+      if (!value[locale]?.trim()) continue
+      const cleaned = text.safeParse(value[locale])
+      if (cleaned.success) result[locale] = cleaned.data
+      else context.addIssue({ code: 'custom', path: [locale], message: cleaned.error.issues[0]!.message })
     }
-    if (!result[SOURCE_LOCALE]) context.addIssue({ code: 'custom', path: [SOURCE_LOCALE], message: 'the English text is required' })
     return result
   })
+
+/** A label per language: English is required, an empty one is left out. */
+export const labels = perLanguage(500).refine((value) => value[SOURCE_LOCALE], { path: [SOURCE_LOCALE], message: 'the English text is required' })
+/** The text of a text attribute: one line per language, at least one language. */
+export const attributeText = perLanguage(2000).refine((value) => Object.keys(value).length > 0, 'give a text in at least one language')
 
 /**
  * Who masters it (groups.ts): what a product holds and everything English is `taxonomy`; the other languages are `translations`. `languages` names the languages a save changes, `shared`

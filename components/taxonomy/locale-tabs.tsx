@@ -5,7 +5,7 @@ import { Tabs } from '@base-ui/react/tabs'
 
 import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 
-export const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
+import { LOCALE_NAMES } from './payloads'
 
 /** One tab per language of the webshop, the same panel for each. */
 export function LocaleTabs({ locale, onChange, children }: { locale: ShopLocale; onChange: (locale: ShopLocale) => void; children: (locale: ShopLocale) => ReactNode }) {

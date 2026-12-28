@@ -1,5 +1,6 @@
 import { AccessDenied } from '@/components/auth/access-denied'
 import { authorizePage } from '@/lib/auth/server'
+import { hasPermission } from '@/lib/permissions'
 import type { Metadata } from 'next'
 import { SlidersHorizontal, FolderTree, Undo2 } from 'lucide-react'
 import { Card } from '@/components/ui/card'
@@ -97,7 +98,7 @@ export default async function InventorySettingsPage() {
           can be reused under different parents. Deleting a category promotes its
           children one level up and reassigns its products to the parent.
         </p>
-        <CategoriesTree categories={categories} webshopTexts={webshopTexts} />
+        <CategoriesTree categories={categories} webshopTexts={webshopTexts} editWebshopTexts={webshopTexts && hasPermission(gate.session.user.role, 'inventory.edit')} />
       </Card>
 
       <Card className="p-6">

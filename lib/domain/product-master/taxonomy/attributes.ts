@@ -5,7 +5,7 @@ import { db } from '@/lib/db'
 import { canonicalJson } from '@/lib/first-load/snapshot'
 import { SHOP_LOCALES, type ShopLocale } from '../copy/types'
 import { getProductMasterMap } from '../settings'
-import { done, heldByWoo, id, invalid, labels, lockRows, log, products, refuse, settle, taxonomyHeld, transaction, type TaxonomyResult } from './common'
+import { attributeText, done, heldByWoo, id, invalid, labels, lockRows, log, products, refuse, settle, taxonomyHeld, transaction, type TaxonomyResult } from './common'
 
 /**
  * ATTRIBUTES, their values, and what a product holds of them. An attribute has a type, and a product's assignment holds exactly the thing that fits it (also a database check):
@@ -31,6 +31,11 @@ const attributeSchema = z.strictObject({
   filterable: z.boolean(),
   swatchKind: z.enum(SWATCH_KINDS),
   position,
+}).superRefine((value, context) => {
+  // Only a list has values to choose between.
+  if (value.type === 'list') return
+  if (value.usedForVariations) context.addIssue({ code: 'custom', path: ['usedForVariations'], message: 'only a list of values can be used for variations' })
+  if (value.swatchKind !== 'none') context.addIssue({ code: 'custom', path: ['swatchKind'], message: 'only a list of values has swatches' })
 })
 const valueSchema = z.strictObject({
   id: id.optional(),
@@ -69,9 +74,9 @@ export async function saveAttribute(input: AttributeInput, userId: string): Prom
     const changedLanguages = SHOP_LOCALES.filter((locale) => (current?.label as Labels | undefined)?.[locale] !== data.label[locale])
     const held = heldByWoo(masters, !onlyOtherLanguages, changedLanguages)
     if (held) return held
-    if (current && (current.type !== data.type || current.usedForVariations !== data.usedForVariations)) {
-      const used = (await tx.productAttributeAssignment.findMany({ where: { attributeId: current.id }, distinct: ['productId'], select: { productId: true } })).length
-      if (used > 0) return refuse('in_use', `The type and the use for variations cannot change: the attribute is in use by ${products(used)}.`)
+    if (current && (current.code !== data.code || current.type !== data.type || current.usedForVariations !== data.usedForVariations)) {
+      const used = await usedBy(tx, { attributeId: current.id })
+      if (used > 0) return refuse('in_use', `The code, the type and the use for variations cannot change: the attribute is in use by ${products(used)}.`)
       if (current.type !== data.type && (await tx.productAttributeValue.count({ where: { attributeId: current.id } })) > 0) {
         return refuse('in_use', 'The type cannot change while the attribute has values.')
       }
@@ -115,6 +120,8 @@ export async function saveAttributeValue(input: AttributeValueInput, userId: str
     const attribute = await tx.productAttribute.findUnique({ where: { id: attributeId } })
     if (!attribute) return refuse('not_found', 'There is no such attribute.')
     if (attribute.type !== 'list') return refuse('invalid', 'Only an attribute of the type list has values.')
+    // FOR UPDATE: an assignment of this value waits, so its code cannot change while it comes into use.
+    if (valueId) await lockRows(tx, 'product_attribute_values', [valueId], 'UPDATE')
     let current = valueId ? await tx.productAttributeValue.findUnique({ where: { id: valueId } }) : null
     if (valueId && current?.attributeId !== attributeId) return refuse('not_found', 'There is no such value.')
     const holder = await tx.productAttributeValue.findUnique({ where: { attributeId_code: { attributeId, code: data.code } } })
@@ -124,6 +131,10 @@ export async function saveAttributeValue(input: AttributeValueInput, userId: str
       current = holder
     }
     if (current && sameAs(current)) return { ok: true, value: { id: current.id } }
+    if (current && current.code !== data.code) {
+      const used = await usedBy(tx, { valueId: current.id })
+      if (used > 0) return refuse('in_use', `The code cannot change: the value is in use by ${products(used)}.`)
+    }
     const shared = !current || current.code !== data.code || current.swatchHex !== data.swatchHex || current.position !== data.position
     const held = heldByWoo(masters, shared, SHOP_LOCALES.filter((locale) => (current?.label as Labels | undefined)?.[locale] !== data.label[locale]))
     if (held) return held
@@ -153,27 +164,40 @@ export async function deleteAttributeValue(valueId: string, userId: string): Pro
   return result
 }
 
-/** What a product and its variants hold, as the guard compares it: attribute ids. */
+/** One thing held: an attribute, and for a list the value. */
+export type Held = { attributeId: string; valueId: string | null }
+
+/** What a product, its parent and its variants hold, as the guard compares it. */
 export type VariantAttributes = {
   /** The product is a variant of another. */
   variant: boolean
-  /** The attributes the product holds something for. */
-  held: readonly string[]
-  /** Those of them that are used for variations. */
+  held: readonly Held[]
+  /** The attributes that are used for variations. */
   forVariations: readonly string[]
-  /** The attributes a variant of this product holds something for. */
-  carriedByVariants: readonly string[]
+  /** What variants of this product hold, with the number of variants. */
+  carriedByVariants: readonly (Held & { variants: number })[]
+  /** What the parent of a variant holds. */
+  parentHeld: readonly Held[]
 }
 
+export type VariationVerdict = { ok: true } | { ok: false; why: string; reason: 'emptied' | 'carried' | 'not_on_parent'; valueId: string | null; variants: number }
+
 /**
- * WooCommerce deletes what a variation save does not send (the shop's variation-attribute-guard module). Here a save leaves what it does not name, and what it EMPTIES on purpose is refused
- * where the attribute is used for variations: on a variant that holds it, and on a parent while a variant carries a value of it. `why` is the attribute's id.
+ * WooCommerce deletes what a variation save does not send (the shop's variation-attribute-guard module). Here a save leaves what it does not name, and for an attribute used for variations:
+ * a variant cannot empty it; a variant takes only a value its parent has; and a parent keeps every value one of its variants carries. `why` is the attribute's id.
  */
-export function variationAttributeGuard(before: VariantAttributes, after: VariantAttributes): { ok: true } | { ok: false; why: string } {
-  const emptied = before.held.find(
-    (attributeId) => !after.held.includes(attributeId) && before.forVariations.includes(attributeId) && (before.variant || before.carriedByVariants.includes(attributeId)),
-  )
-  return emptied === undefined ? { ok: true } : { ok: false, why: emptied }
+export function variationAttributeGuard(before: VariantAttributes, after: VariantAttributes): VariationVerdict {
+  const guarded = (row: Held) => before.forVariations.includes(row.attributeId)
+  const among = (rows: readonly Held[], wanted: Held) => rows.some((row) => row.attributeId === wanted.attributeId && row.valueId === wanted.valueId)
+  const no = (reason: 'emptied' | 'carried' | 'not_on_parent', row: Held, variants = 0): VariationVerdict => ({ ok: false, why: row.attributeId, reason, valueId: row.valueId, variants })
+  if (before.variant) {
+    const emptied = before.held.find((row) => guarded(row) && !after.held.some((kept) => kept.attributeId === row.attributeId))
+    if (emptied) return no('emptied', emptied)
+    const foreign = after.held.find((row) => guarded(row) && !among(before.held, row) && !among(before.parentHeld, row))
+    if (foreign) return no('not_on_parent', foreign)
+  }
+  const carried = before.carriedByVariants.find((row) => guarded(row) && among(before.held, row) && !among(after.held, row))
+  return carried ? no('carried', carried, carried.variants) : { ok: true }
 }
 
 const assignmentSchema = z.array(z.strictObject({
@@ -197,7 +221,7 @@ const canonicalRows = (rows: readonly Row[]) => canonicalJson([...rows].sort((a,
 /** One entry of a save as the row it becomes, `'empty'` for an entry that only names the attribute, or why it is refused. */
 function toRow(entry: AttributeAssignmentInput, attribute: { code: string; type: string }, productId: string): Row | 'empty' | string {
   const type = attribute.type as AttributeType
-  const given = Object.entries(entry).filter(([key, value]) => key !== 'attributeId' && value !== undefined && value !== '')
+  const given = Object.entries(entry).filter(([key, value]) => key !== 'attributeId' && value !== undefined)
   if (given.length === 0) return 'empty'
   if (given.length > 1 || given[0]![0] !== HOLDS[type]) return `${attribute.code}: an attribute of the type ${type} holds ${HOLDS[type]} and nothing else`
   const row: Row = { attributeId: entry.attributeId, attributeType: type, valueId: null, text: null, number: null, yesNo: null, linkedProductId: null }
@@ -208,8 +232,7 @@ function toRow(entry: AttributeAssignmentInput, attribute: { code: string; type:
     return DECIMAL.test(number) ? { ...row, number: new Prisma.Decimal(number).toFixed() } : `${attribute.code}: ${number} is not a number with at most 6 decimals`
   }
   if (type === 'product') return entry.linkedProductId === productId ? `${attribute.code}: a product cannot be linked to itself` : { ...row, linkedProductId: entry.linkedProductId! }
-  if (Object.values(entry.text!).every((value) => !value.trim())) return 'empty'
-  const text = labels.safeParse(entry.text)
+  const text = attributeText.safeParse(entry.text)
   return text.success ? { ...row, text: text.data } : `${attribute.code}: ${text.error.issues.map((issue) => issue.message).join(', ')}`
 }
 
@@ -234,6 +257,8 @@ export async function setProductAttributes(productId: string, assignments: Attri
     if (!family) return refuse('not_found', 'There is no such product.')
     if (family.parentId) await lockRows(tx, 'products', [family.parentId], 'NO KEY UPDATE')
     if ((await lockRows(tx, 'products', [productId], 'NO KEY UPDATE')).length === 0) return refuse('not_found', 'There is no such product.')
+    const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { parentId: true, type: true } })
+    if (product.parentId !== family.parentId) return refuse('conflict', 'Not saved: the product was moved to another parent in the meantime. The save can be repeated.')
 
     const attributes = new Map((await tx.productAttribute.findMany({ where: { id: { in: named } } })).map((row) => [row.id, row]))
     const valueIds = parsed.data.flatMap((entry) => entry.valueId ?? [])
@@ -255,22 +280,36 @@ export async function setProductAttributes(productId: string, assignments: Attri
       wanted.set(rowKey(row), row)
     }
 
-    const stored = await tx.productAttributeAssignment.findMany({ where: { productId }, include: { attribute: { select: { code: true, usedForVariations: true } } } })
-    const carried = await tx.productAttributeAssignment.findMany({ where: { product: { parentId: productId } }, distinct: ['attributeId'], select: { attributeId: true } })
-    const kept = stored.filter((row) => !named.includes(row.attributeId))
-    const state: VariantAttributes = {
-      variant: family.parentId !== null,
-      held: [...new Set(stored.map((row) => row.attributeId))],
-      forVariations: stored.filter((row) => row.attribute.usedForVariations).map((row) => row.attributeId),
-      carriedByVariants: carried.map((row) => row.attributeId),
+    const stored = await tx.productAttributeAssignment.findMany({ where: { productId, attributeId: { in: named } } })
+    const variant = product.type === 'VARIANT' && product.parentId !== null
+    const children = await tx.productAttributeAssignment.findMany({ where: { attributeId: { in: named }, product: { parentId: productId, type: 'VARIANT' } }, select: { attributeId: true, valueId: true } })
+    const parents = variant ? await tx.productAttributeAssignment.findMany({ where: { productId: product.parentId!, attributeId: { in: named } }, select: { attributeId: true, valueId: true } }) : []
+    const carried = new Map<string, Held & { variants: number }>()
+    for (const row of children) {
+      const key = `${row.attributeId}\n${row.valueId ?? ''}`
+      carried.set(key, { attributeId: row.attributeId, valueId: row.valueId, variants: (carried.get(key)?.variants ?? 0) + 1 })
     }
-    const verdict = variationAttributeGuard(state, { ...state, held: [...new Set([...kept, ...wanted.values()].map((row) => row.attributeId))] })
+    const state: VariantAttributes = {
+      variant,
+      held: stored.map(({ attributeId, valueId }) => ({ attributeId, valueId })),
+      forVariations: named.filter((attributeId) => attributes.get(attributeId)?.usedForVariations),
+      carriedByVariants: [...carried.values()],
+      parentHeld: parents,
+    }
+    const verdict = variationAttributeGuard(state, { ...state, held: [...wanted.values()] })
     if (!verdict.ok) {
-      const code = stored.find((row) => row.attributeId === verdict.why)!.attribute.code
-      return refuse('variation_guard', `Not saved: ${code} is used for variations and ${state.variant ? 'this variant holds a value of it' : 'a variant carries a value of it'}.`)
+      const code = attributes.get(verdict.why)!.code
+      const value = verdict.valueId === null ? null : await tx.productAttributeValue.findUnique({ where: { id: verdict.valueId }, select: { code: true, label: true } })
+      const what = value ? `the value ${(value.label as Labels).en ?? value.code} of ${code}` : code
+      const why = verdict.reason === 'emptied'
+        ? `${code} is used for variations and this variant holds a value of it`
+        : verdict.reason === 'carried'
+          ? `${verdict.variants} variant${verdict.variants === 1 ? ' carries' : 's carry'} ${what}, so the parent keeps it`
+          : `the parent of this variant does not have ${what}`
+      return refuse('variation_guard', `Not saved: ${why}.`)
     }
 
-    const current: Row[] = stored.filter((row) => named.includes(row.attributeId)).map((row) => ({
+    const current: Row[] = stored.map((row) => ({
       attributeId: row.attributeId, attributeType: row.attributeType as AttributeType, valueId: row.valueId, text: row.text as Labels | null,
       number: row.number?.toFixed() ?? null, yesNo: row.yesNo, linkedProductId: row.linkedProductId,
     }))

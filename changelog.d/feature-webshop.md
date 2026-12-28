@@ -151,6 +151,6 @@
 
 - Brands, product tags, the categories a product is shown in (the category of a product stays the reporting category and is the primary one), a webshop text for each category per language, and typed product attributes with values and colour swatches. A publication now names them.
 - While `product_editor_enabled` is off, the new screens under Inventory and the category's webshop text are not shown, and every action answers not found. While WooCommerce masters this data, saves are refused.
-- The product form, the CSV imports, the WooCommerce import and the deletion of a category keep the primary category among a product's category links once it has any.
+- The product form, the CSV imports, the WooCommerce import and the deletion of a category keep the primary category among a product's category links once it has any: the old primary's link is replaced, and clearing the category is refused on the product form and in Edit by CSV while the product is in other categories.
 - Two database migrations: the new tables with `products.brandId`, and an index on it built without blocking writes.
 

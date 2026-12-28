@@ -11,7 +11,7 @@ import { readProductIdentifierSplitEnabled } from '@/lib/domain/products/identif
 import { planWcIdentifierWrite, wcIdentifierSnapshot, wcResponseConfirmsMpn } from './product-identifiers'
 import { after } from 'next/server'
 import { db } from '@/lib/db'
-import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
+import { movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
 import { isWcProductPullExcluded, loadWcProductPullExclusions, normaliseExcludedSku, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
@@ -1909,6 +1909,7 @@ async function updateProductGuardingOwnership(
    */
   options: { requireTransformable?: boolean } = {},
 ): Promise<void> {
+  const primaryBefore = data.categoryId === undefined ? [] : await readPrimaryCategories(tx, [row.id])
   const { count } = await tx.product.updateMany({
     where: {
       id: row.id,
@@ -1918,7 +1919,7 @@ async function updateProductGuardingOwnership(
     data,
   })
   if (count > 0) {
-    if (typeof data.categoryId === 'string') await linkPrimaryCategories(tx, [row.id])
+    await movePrimaryCategories(tx, primaryBefore)
     return
   }
 

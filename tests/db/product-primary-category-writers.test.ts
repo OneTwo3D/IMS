@@ -40,6 +40,7 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
   const { syncWcProductToIms } = await import('@/lib/connectors/woocommerce/sync/product-sync')
   const { createProductCsvStore } = await import('@/lib/products/csv-roundtrip/store')
   const { PRODUCT_CSV_COLUMNS } = await import('@/lib/products/csv-roundtrip/columns')
+  const { setPrimaryCategory } = await import('@/lib/products/primary-category-link')
 
   const RUN = `PL-${process.pid}-${randomUUID().slice(0, 8)}`
   const categoryIds: string[] = []
@@ -66,6 +67,8 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     return { id: created.id, name }
   }
   const from = await category('from')
+  /** A second category a product may also be in. */
+  const kept = await category('kept')
   let serial = 0
   /** A product whose links are its primary, `from`. */
   const linked = async (data: Record<string, unknown> = {}) => {
@@ -74,9 +77,9 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     await db.productCategoryLink.create({ data: { productId: product.id, categoryId: from.id } })
     return product
   }
-  const plain = async () => {
+  const plain = async (data: Record<string, unknown> = {}) => {
     serial += 1
-    return db.product.create({ data: { sku: `${RUN}-${serial}`, name: `${RUN} item ${serial}` } })
+    return db.product.create({ data: { sku: `${RUN}-${serial}`, name: `${RUN} item ${serial}`, ...data } })
   }
   const state = async (id: string) => {
     const row = await db.product.findUniqueOrThrow({ where: { id }, select: { categoryId: true, categoryLinks: { select: { categoryId: true } } } })
@@ -100,27 +103,61 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     for (const product of [with_, without]) {
       await assert.rejects(updateProduct(product.id, {}, form(product.sku, to.name)), /REDIRECT/)
     }
-    assert.deepEqual(await state(with_.id), { primary: to.id, links: [from.id, to.id].sort() })
+    // The old primary goes, the new one comes; other links stay.
+    assert.deepEqual(await state(with_.id), { primary: to.id, links: [to.id] })
     assert.deepEqual(await state(without.id), { primary: to.id, links: [] })
-    // Cleared: no primary, the links stay.
-    await assert.rejects(updateProduct(with_.id, {}, form(with_.sku, '')), /REDIRECT/)
-    assert.deepEqual(await state(with_.id), { primary: null, links: [from.id, to.id].sort() })
+    // Cleared while the product is in another category: refused, nothing changed.
+    const other = await category('form-other')
+    await db.productCategoryLink.create({ data: { productId: with_.id, categoryId: other.id } })
+    const refusedClear = await updateProduct(with_.id, {}, form(with_.sku, ''))
+    assert.match(JSON.stringify(refusedClear), /still in other webshop categories/)
+    assert.deepEqual(await state(with_.id), { primary: to.id, links: [other.id, to.id].sort() })
+    // With only the primary linked it clears, and so does a product without links.
+    await db.productCategoryLink.delete({ where: { productId_categoryId: { productId: with_.id, categoryId: other.id } } })
+    for (const product of [with_, without]) {
+      await assert.rejects(updateProduct(product.id, {}, form(product.sku, '')), /REDIRECT/)
+      assert.deepEqual(await state(product.id), { primary: null, links: [] })
+    }
   })
 
   await t.test('the CSV import', async () => {
     const to = await category('import')
-    const product = await linked()
-    await csv(`sku,category\n${product.sku},${to.name}`)
-    assert.deepEqual(await state(product.id), { primary: to.id, links: [from.id, to.id].sort() })
+    const [product, without] = [await linked(), await plain()]
+    await db.productCategoryLink.create({ data: { productId: product.id, categoryId: kept.id } })
+    await csv(`sku,category\n${product.sku},${to.name}\n${without.sku},${to.name}`)
+    assert.deepEqual(await state(product.id), { primary: to.id, links: [kept.id, to.id].sort() })
+    assert.deepEqual(await state(without.id), { primary: to.id, links: [] })
   })
 
   await t.test('the CSV edit', async () => {
     const to = await category('csv-edit')
-    const product = await linked()
+    const [product, without, held] = [await linked(), await plain(), await linked()]
+    await db.productCategoryLink.create({ data: { productId: held.id, categoryId: kept.id } })
     const column = PRODUCT_CSV_COLUMNS.find((candidate) => candidate.key === 'category')!
-    const written = await createProductCsvStore(db).writeBatch([{ id: product.id, sku: product.sku, expectedUpdatedAt: product.updatedAt, changes: [{ column: 'category', field: 'categoryId', value: to.id }] } as never], [column])
-    assert.equal(written.written, 1, JSON.stringify(written))
-    assert.deepEqual(await state(product.id), { primary: to.id, links: [from.id, to.id].sort() })
+    const edit = async (rows: { id: string; sku: string }[], value: string | null) => createProductCsvStore(db).writeBatch(
+      await Promise.all(rows.map(async (row) => ({ id: row.id, sku: row.sku, expectedUpdatedAt: (await db.product.findUniqueOrThrow({ where: { id: row.id } })).updatedAt, changes: [{ column: 'category', field: 'categoryId', value }] }) as never)), [column])
+    const written = await edit([product, without], to.id)
+    assert.equal(written.written, 2, JSON.stringify(written))
+    assert.deepEqual(await state(product.id), { primary: to.id, links: [to.id] })
+    assert.deepEqual(await state(without.id), { primary: to.id, links: [] })
+    const cleared = await edit([product, held], null)
+    assert.equal(cleared.written, 1, JSON.stringify(cleared))
+    assert.match(JSON.stringify(cleared), /still in other webshop categories/)
+    assert.deepEqual(await state(product.id), { primary: null, links: [] })
+    assert.deepEqual(await state(held.id), { primary: from.id, links: [from.id, kept.id].sort() })
+  })
+
+  await t.test('a script, and a writer that clears without a person', async () => {
+    const to = await category('script')
+    const [product, without] = [await linked(), await plain()]
+    for (const row of [product, without]) await setPrimaryCategory(db, row.id, to.id)
+    assert.deepEqual(await state(product.id), { primary: to.id, links: [to.id] })
+    assert.deepEqual(await state(without.id), { primary: to.id, links: [] })
+    // The next remaining link, in the order of the ids, becomes the primary.
+    const others = [(await category('next-a')).id, (await category('next-b')).id].sort()
+    await db.productCategoryLink.createMany({ data: others.map((categoryId) => ({ productId: product.id, categoryId })) })
+    await setPrimaryCategory(db, product.id, null)
+    assert.deepEqual(await state(product.id), { primary: others[0]!, links: others })
   })
 
   await t.test('the WooCommerce import, parent and variation', async () => {
@@ -133,8 +170,12 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     const synced = await syncWcProductToIms({ ...common, id: base + 1, sku: parent.sku, name: parent.name, type: 'variable', variations: [base + 2], categories: [{ id: base }] } as never)
     assert.equal(synced.success, true, JSON.stringify(synced))
     const woo = (await db.productCategory.findUniqueOrThrow({ where: { nameNormalized: `${RUN} woo`.toLowerCase() } })).id
-    assert.deepEqual(await state(parent.id), { primary: woo, links: [from.id, woo].sort() })
-    assert.deepEqual(await state(variant.id), { primary: woo, links: [from.id, woo].sort() })
+    assert.deepEqual(await state(parent.id), { primary: woo, links: [woo] })
+    assert.deepEqual(await state(variant.id), { primary: woo, links: [woo] })
+    // A product without links gets none from the import.
+    const bare = await plain({ externalProductId: BigInt(base + 3) })
+    assert.equal((await syncWcProductToIms({ ...common, id: base + 3, sku: bare.sku, name: bare.name, type: 'simple', categories: [{ id: base }] } as never)).success, true)
+    assert.deepEqual(await state(bare.id), { primary: woo, links: [] })
   })
 
   await t.test('deleting the primary category moves it, and the link, to the parent', async () => {
@@ -148,6 +189,13 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     assert.equal(result.ok, true, JSON.stringify(result))
     assert.deepEqual(await state(product.id), { primary: top.id, links: [from.id, top.id].sort() })
     assert.deepEqual(await state(secondary.id), { primary: from.id, links: [from.id, top.id].sort() })
+    // A top category goes: the product takes its next link, a product without links none.
+    const gone = await category('gone')
+    const [with_, bare] = [await linked({ categoryId: gone.id }), await plain({ categoryId: gone.id })]
+    await db.productCategoryLink.create({ data: { productId: with_.id, categoryId: gone.id } })
+    assert.equal((await deleteCategory({ id: gone.id })).ok, true)
+    assert.deepEqual(await state(with_.id), { primary: from.id, links: [from.id] })
+    assert.deepEqual(await state(bare.id), { primary: null, links: [] })
   })
 
   await t.test('every file that writes a product category calls the linking helper', () => {
@@ -155,6 +203,6 @@ test('the primary category stays linked, whichever writer moves it', { skip }, a
     for (const file of [
       'app/actions/products.ts', 'app/actions/import.ts', 'app/actions/categories.ts', 'lib/products/csv-roundtrip/store.ts',
       'lib/connectors/woocommerce/sync/product-sync.ts', 'scripts/backfill-wc-primary-category.ts',
-    ]) assert.match(readFileSync(file, 'utf8'), /await linkPrimaryCategor/, file)
+    ]) assert.match(readFileSync(file, 'utf8'), /await (movePrimaryCategories|setPrimaryCategory)\(/, file)
   })
 })

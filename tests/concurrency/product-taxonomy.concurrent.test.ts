@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
 /**
@@ -9,6 +9,11 @@ import { config } from 'dotenv'
  * other. Gated behind RUN_DB_CONCURRENCY_TESTS=1.
  */
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
+
+const session = { user: { id: `taxc-action-${randomUUID()}`, role: 'ADMIN' } }
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => session, requireInternalUser: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null } })
+mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
+mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 
 test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
   config({ path: '.env.local', quiet: true })
@@ -112,11 +117,139 @@ test('product taxonomy under concurrency', { skip: !RUN }, async (t) => {
         attributes.setProductAttributes(parent, [{ attributeId: colourId }], user),
         attributes.setProductAttributes(variant, [assignment], user),
       ])
-      assert.ok(carried.ok, `round ${round}`)
-      // Either the parent emptied first, or the variant carried first and the removal is refused.
-      const left = await db.productAttributeAssignment.count({ where: { productId: parent } })
-      assert.equal(left, removed.ok ? 0 : 1, `round ${round}`)
-      if (!removed.ok) assert.equal(removed.code, 'variation_guard')
+      // Exactly one goes through: the parent emptied first and the variant may not take the value, or the variant carried first and the parent keeps it.
+      assert.deepEqual(codes([removed, carried]), ['ok', 'variation_guard'], `round ${round}`)
+      assert.equal(await db.productAttributeAssignment.count({ where: { productId: parent } }), removed.ok ? 0 : 1, `round ${round}`)
+      assert.equal(await db.productAttributeAssignment.count({ where: { productId: variant } }), carried.ok ? 1 : 0, `round ${round}`)
+    }
+  })
+
+  /** Waits until some backend of this database waits for a lock: the other side has reached the held row. */
+  const blocked = async (count = 1) => {
+    for (let i = 0; i < 200; i++) {
+      const [row] = await db.$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+      if (row!.n >= count) return
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.fail('nothing waited for a lock')
+  }
+  /** Runs `during` while a transaction that has done `first` is still open. `during` starts what it starts, waits until that is held, and hands it back unawaited; then the holder commits. */
+  const holding = async <T>(first: (tx: Parameters<Parameters<typeof db.$transaction>[0]>[0]) => Promise<unknown>, during: () => Promise<T>): Promise<T> => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let ready!: () => void
+    const started = new Promise<void>((resolve) => { ready = resolve })
+    const holder = db.$transaction(async (tx) => { await first(tx); ready(); await gate }, { timeout: 30_000 })
+    await started
+    try {
+      return await during()
+    } finally {
+      release()
+      await holder
+    }
+  }
+  const held = async <T>(save: Promise<T>) => {
+    await blocked()
+    return { save }
+  }
+
+  await t.test('a save that loses the race for a name or a slug is answered with a code, not a crash', async () => {
+    const byName = await (await holding(
+      (tx) => tx.brand.create({ data: { name: `${tag} held`, nameNormalized: `${tag} held` } }),
+      () => held(brands.saveBrand({ name: `${tag} HELD`, copy: { en: { slug: `${tag}-other` } } }, user)),
+    )).save
+    assert.equal((byName as { code?: string }).code, 'name_taken')
+    const bySlug = await (await holding(
+      (tx) => tx.brand.create({ data: { name: `${tag} holds`, nameNormalized: `${tag} holds`, copy: { en: { slug: `${tag}-held-slug` } } } }),
+      () => held(brands.saveBrand({ name: `${tag} wants`, copy: { en: { slug: `${tag}-held-slug` } } }, user)),
+    )).save
+    assert.equal((bySlug as { code?: string }).code, 'slug_taken')
+  })
+
+  await t.test('deleting a category and choosing it, or one promoted by it, neither deadlock nor lose the primary', async () => {
+    const { deleteCategory } = await import('@/app/actions/categories')
+    const make = async (name: string, parentId: string | null = null) => (await db.productCategory.create({ data: { name: `${tag}-${name}`, nameNormalized: `${tag}-${name}`, parentId } })).id
+    for (let round = 0; round < 10; round++) {
+      const top = await make(`del-top${round}`)
+      const gone = await make(`del-gone${round}`, top)
+      const child = await make(`del-child${round}`, gone)
+      const productId = await product()
+      await db.product.update({ where: { id: productId }, data: { categoryId: gone } })
+      await db.productCategoryLink.create({ data: { productId, categoryId: gone } })
+      const other = await product()
+      await warm()
+      const [deleted, same, promoted] = await Promise.all([
+        deleteCategory({ id: gone }),
+        categories.setProductCategories({ productId, categoryIds: [gone], primaryCategoryId: gone, userId: user }),
+        categories.setProductCategories({ productId: other, categoryIds: [gone, child], primaryCategoryId: child, userId: user }),
+      ])
+      assert.ok(deleted.ok, `round ${round}: ${JSON.stringify(deleted)}`)
+      for (const result of [same, promoted]) if (!result.ok) assert.equal(result.code, 'invalid', `round ${round}`)
+      for (const id of [productId, other]) {
+        const row = await db.product.findUniqueOrThrow({ where: { id }, select: { categoryId: true, categoryLinks: true } })
+        if (row.categoryLinks.length > 0) assert.ok(row.categoryLinks.some((link) => link.categoryId === row.categoryId), `round ${round}: ${JSON.stringify(row)}`)
+      }
+    }
+    // Held so that the two really cross, in each order of arrival: the deletion and a save of a product whose primary is the category.
+    const { deleteCategory: remove } = await import('@/app/actions/categories')
+    for (const first of ['deletion', 'save'] as const) {
+      const gone = await make(`cross-gone-${first}`)
+      const elsewhere = await make(`cross-else-${first}`)
+      const productId = await product()
+      await db.product.update({ where: { id: productId }, data: { categoryId: gone } })
+      await db.productCategoryLink.createMany({ data: [gone, elsewhere].map((categoryId) => ({ productId, categoryId })) })
+      const both = await holding(
+        (tx) => tx.$queryRaw`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`,
+        async () => {
+          const choose = () => categories.setProductCategories({ productId, categoryIds: [gone], primaryCategoryId: gone, userId: user })
+          const one = first === 'deletion' ? remove({ id: gone }) : choose()
+          await blocked(1)
+          const two = first === 'deletion' ? choose() : remove({ id: gone })
+          await blocked(2)
+          return { one, two }
+        },
+      )
+      const results = await Promise.all([both.one, both.two])
+      const [deleted, chosen] = first === 'deletion' ? results : [results[1], results[0]]
+      assert.ok(deleted!.ok, `${first}: ${JSON.stringify(deleted)}`)
+      assert.equal(chosen!.ok, first === 'save', `${first}: ${JSON.stringify(chosen)}`)
+      const row = await db.product.findUniqueOrThrow({ where: { id: productId }, select: { categoryId: true, categoryLinks: true } })
+      // The deletion first: the product takes its other category. The save first: the deleted category was all it had.
+      assert.deepEqual([row.categoryId, row.categoryLinks.map((link) => link.categoryId)], first === 'deletion' ? [elsewhere, [elsewhere]] : [null, []], first)
+    }
+
+    // A save that arrives while the deletion is under way, for a product the deletion does not hold: the primary is not lost.
+    const top = await make('late-top')
+    const gone = await make('late-gone', top)
+    const elsewhere = await make('late-else')
+    const [shown, late] = [await product(), await product()]
+    await db.productCategoryLink.create({ data: { productId: shown, categoryId: gone } })
+    const both = await holding(
+      (tx) => tx.productCategoryLink.create({ data: { productId: shown, categoryId: top } }),
+      async () => {
+        const deletion = remove({ id: gone })
+        await blocked(1)
+        const chosen = categories.setProductCategories({ productId: late, categoryIds: [gone, elsewhere], primaryCategoryId: gone, userId: user })
+        await Promise.race([chosen, blocked(2)])
+        return { deletion, chosen }
+      },
+    )
+    assert.ok((await both.deletion).ok)
+    await both.chosen
+    const row = await db.product.findUniqueOrThrow({ where: { id: late }, select: { categoryId: true, categoryLinks: true } })
+    assert.ok(row.categoryLinks.length === 0 || row.categoryLinks.some((link) => link.categoryId === row.categoryId), JSON.stringify(row))
+  })
+
+  await t.test('deleting an attribute against a save that uses it', async () => {
+    for (let round = 0; round < 10; round++) {
+      const productId = await product()
+      const made = await attributes.saveAttribute({ code: `${tag}-gone${round}`, label: { en: 'g' }, type: 'text', usedForVariations: false, filterable: false, swatchKind: 'none', position: 0 }, user)
+      assert.ok(made.ok)
+      await warm()
+      const [deleted, set] = await Promise.all([attributes.deleteAttribute(made.value.id, user), attributes.setProductAttributes(productId, [{ attributeId: made.value.id, text: { en: 'x' } }], user)])
+      assert.equal([deleted, set].filter((result) => result.ok).length, 1, `round ${round}: ${JSON.stringify([deleted, set])}`)
+      if (!deleted.ok) assert.equal(deleted.code, 'in_use')
+      if (!set.ok) assert.equal(set.code, 'invalid')
     }
   })
 })

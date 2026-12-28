@@ -72,6 +72,22 @@ export async function saveCategoryCopy(input: { categoryId: string; locale: Shop
   return result
 }
 
+/** The category's page in one language is removed. */
+export async function removeCategoryCopy(categoryId: string, locale: ShopLocale, userId: string): Promise<TaxonomyResult<void>> {
+  if (!id.safeParse(categoryId).success || !SHOP_LOCALES.includes(locale)) return refuse('invalid', 'There is no such category text.')
+  const held = heldByWoo(await getProductMasterMap(), false, [locale])
+  if (held) return held
+  let removed = false
+  const result = await transaction(async (tx): Promise<TaxonomyResult<void>> => {
+    removed = false
+    await lockRows(tx, 'product_categories', [categoryId], 'NO KEY UPDATE')
+    removed = (await tx.productCategoryCopy.deleteMany({ where: { categoryId, locale } })).count > 0
+    return done
+  })
+  if (removed) await log({ entityType: 'SETTING', entityId: categoryId, action: 'deleted', description: `Removed the webshop text of a product category (${locale})`, userId })
+  return result
+}
+
 export async function getCategoryCopies(categoryId: string): Promise<CategoryCopyView[]> {
   const rows = await db.productCategoryCopy.findMany({ where: { categoryId: String(categoryId) }, orderBy: { locale: 'asc' } })
   return rows.map((row) => ({ locale: row.locale as ShopLocale, name: row.name, slug: row.slug, description: row.description, seo: { ...EMPTY_TERM_SEO, ...(row.seo as Partial<TermSeo>) } }))

@@ -925,6 +925,7 @@ model Product {
   /// The product that replaces this one. Cleared when that product is deleted. Never the product itself (database check).
   successorProductId String?
   /// The brand of the webshop (brands). No foreign key: setProductBrand and deleteBrand lock the brand row, so a brand in use is never deleted.
+  // No foreign key (the reason is in the migration): a brand is removed ONLY by deleteBrand, which refuses one in use. Removed any other way, its id would stay here and be published.
   brandId         String?
   successor       Product?    @relation("ProductSuccessor", fields: [successorProductId], references: [id], onDelete: SetNull)
   predecessors    Product[]   @relation("ProductSuccessor")
@@ -1289,7 +1290,6 @@ model ProductAttributeAssignment {
   value           ProductAttributeValue? @relation(fields: [valueId, attributeId], references: [id, attributeId], onDelete: Restrict)
 
   @@unique([productId, attributeId, valueId])
-  @@index([productId])
   @@index([attributeId, valueId])
   @@index([linkedProductId])
   @@map("product_attribute_assignments")

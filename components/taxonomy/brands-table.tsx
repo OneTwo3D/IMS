@@ -14,20 +14,13 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { BrandView } from '@/lib/domain/product-master/taxonomy/brands'
 
-import { LocaleTabs, LOCALE_NAMES } from './locale-tabs'
-import { draftOf, entryOf, TermFields, type TermDraft } from './term-fields'
-
-type Editing = { id?: string; name: string; copy: Record<ShopLocale, TermDraft> }
-
-const editingOf = (brand?: BrandView): Editing => ({
-  id: brand?.id,
-  name: brand?.name ?? '',
-  copy: Object.fromEntries(SHOP_LOCALES.map((locale) => [locale, draftOf(brand?.copy[locale])])) as Record<ShopLocale, TermDraft>,
-})
+import { LocaleTabs } from './locale-tabs'
+import { brandDraftOf, brandInputOf, LOCALE_NAMES, type BrandDraft } from './payloads'
+import { TermFields } from './term-fields'
 
 export function BrandsTable({ brands }: { brands: BrandView[] }) {
   const router = useRouter()
-  const [editing, setEditing] = useState<Editing | null>(null)
+  const [editing, setEditing] = useState<BrandDraft | null>(null)
   const [deleting, setDeleting] = useState<BrandView | null>(null)
   const [locale, setLocale] = useState<ShopLocale>('en')
   const [error, setError] = useState<string | null>(null)
@@ -36,15 +29,15 @@ export function BrandsTable({ brands }: { brands: BrandView[] }) {
   function open(brand?: BrandView) {
     setError(null)
     setLocale('en')
-    setEditing(editingOf(brand))
+    setEditing(brandDraftOf(brand))
   }
 
   function save() {
-    const { id, name, copy } = editing!
+    const input = brandInputOf(editing!)
+    if (!input.ok) return setError(input.message)
     setError(null)
     startTransition(async () => {
-      // A language with no slug has no page.
-      const result = await saveBrand({ id, name, copy: Object.fromEntries(SHOP_LOCALES.map((entry) => [entry, copy[entry].slug.trim() ? entryOf(copy[entry]) : null])) })
+      const result = await saveBrand(input.value)
       if (!result.ok) return setError(result.message)
       setEditing(null)
       router.refresh()
@@ -95,7 +88,7 @@ export function BrandsTable({ brands }: { brands: BrandView[] }) {
         <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{editing?.id ? 'Edit brand' : 'New brand'}</DialogTitle>
-            <DialogDescription>A language without an address part has no page for the brand.</DialogDescription>
+            <DialogDescription>A language with every field empty has no page for the brand.</DialogDescription>
           </DialogHeader>
           {editing ? (
             <>

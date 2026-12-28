@@ -4,7 +4,7 @@ import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 
 import { db } from '@/lib/db'
-import { copyCategoryLinks, linkPrimaryCategoryOf } from '@/lib/products/primary-category-link'
+import { copyCategoryLinks, linkPrimaryCategoryOf, lockCategoryForDeletion, movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import {
@@ -217,6 +217,7 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
     let promotedChildren = 0
     let reassignedProducts = 0
     await db.$transaction(async (tx) => {
+      await lockCategoryForDeletion(tx, idParse.data)
       const target = await tx.productCategory.findUnique({
         where: { id: idParse.data },
         select: { id: true, parentId: true },
@@ -237,6 +238,8 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
       }
 
       // Reassign products linked to the deleted category to its parent (may be null).
+      const holders = await tx.product.findMany({ where: { categoryId: target.id }, select: { id: true } })
+      const primaryBefore = await readPrimaryCategories(tx, holders.map((row) => row.id))
       const updated = await tx.product.updateMany({
         where: { categoryId: target.id },
         data: { categoryId: target.parentId },
@@ -250,6 +253,8 @@ export async function deleteCategory(input: { id: string }): Promise<DeleteCateg
 
       // Delete the target.
       await tx.productCategory.delete({ where: { id: target.id } })
+      // A top category leaves its products without a primary: the next category they are in takes its place.
+      await movePrimaryCategories(tx, primaryBefore)
 
       // Recompute normalized paths for the promoted children and their descendants.
       if (promotedChildren > 0) {

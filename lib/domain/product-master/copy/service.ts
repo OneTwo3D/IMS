@@ -42,6 +42,8 @@ const line = (max: number) =>
     .refine((value) => !HIDDEN.test(value), 'holds a control or text direction character')
 const optionalLine = (max: number) => line(max).nullable().transform((value) => value || null)
 
+export const oneLineOfAtMost = line
+
 /** Markup with neither text nor a picture says nothing: stored as no description. */
 function contentOrNull(markup: string): string | null {
   if (markup.includes('<img ')) return markup

@@ -6,7 +6,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
+import { movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
@@ -1104,6 +1104,9 @@ export async function updateProduct(
       }
     }
 
+    const primaryBefore = await readPrimaryCategories(tx, [id])
+    if (categoryId === null && primaryBefore[0]?.from && primaryBefore[0].others > 0) throw new RefusalError(STILL_IN_OTHER_CATEGORIES)
+
     await tx.product.update({
       where: { id },
       data: {
@@ -1152,7 +1155,7 @@ export async function updateProduct(
         ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
-    if (categoryId) await linkPrimaryCategories(tx, [id])
+    await movePrimaryCategories(tx, primaryBefore)
 
     if (revalidated.clearComponents) {
       // Converting a component-bearing type to a non-component one deletes its components. When

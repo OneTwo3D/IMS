@@ -214,7 +214,10 @@ test('product taxonomy', { skip }, async (t) => {
       [[{ attributeId: list, text: { en: 'x' } }], 'text for a list'],
       [[{ attributeId: list, valueId: 'no-such' }], 'unknown value'],
       [[{ attributeId: text, valueId: v1 }], 'value of another'],
-      [[{ attributeId: text, text: { de: 'nur' } }], 'no English'],
+      [[{ attributeId: text, text: {} }], 'no language'],
+      [[{ attributeId: text, text: { en: '  ' } }], 'blank text'],
+      [[{ attributeId: text, text: { en: 'x'.repeat(2001) } }], 'too long'],
+      [[{ attributeId: number, number: '' }], 'empty number'],
       [[{ attributeId: number, number: 'a lot' }], 'not a number'],
       [[{ attributeId: number, number: '1', yesNo: true }], 'two things'],
       [[{ attributeId: number, number: '1' }, { attributeId: number, number: '2' }], 'two rows'],
@@ -243,6 +246,8 @@ test('product taxonomy', { skip }, async (t) => {
     assert.equal(await db.productAttributeAssignment.count({ where: { productId: id } }), 5)
     ok(await set([{ attributeId: yesNo }]))
     assert.equal(await db.productAttributeAssignment.count({ where: { productId: id } }), 4)
+    ok(await set([{ attributeId: text, text: { de: 'x'.repeat(2000) } }]))
+    assert.deepEqual((await db.productAttributeAssignment.findFirstOrThrow({ where: { productId: id, attributeId: text } })).text, { de: 'x'.repeat(2000) })
 
     // The database holds the same rule.
     const raw = (attributeId: string, attributeType: string, extra: object) => db.productAttributeAssignment.create({ data: { productId: other, attributeId, attributeType, ...extra } })
@@ -268,12 +273,12 @@ test('product taxonomy', { skip }, async (t) => {
     const red = await value(id, 'red', { swatchHex: '#FF0000' })
     assert.equal((await db.productAttributeValue.findUniqueOrThrow({ where: { id: red } })).swatchHex, '#ff0000')
     refused(await s.saveAttributeValue({ attributeId: id, code: 'red', label: { en: 'Other' } }, user), 'name_taken')
-    refused(await save({ type: 'text' }), 'in_use')
+    refused(await save({ type: 'text', swatchKind: 'none' }), 'in_use')
 
     const p = await product()
     ok(await s.setProductAttributes(p, [{ attributeId: id, valueId: red }], user))
     refused(await save({ usedForVariations: true }), 'in_use')
-    refused(await save({ type: 'text' }), 'in_use')
+    refused(await save({ type: 'text', swatchKind: 'none' }), 'in_use')
     ok(await save({ filterable: true, position: 3 }))
     assert.match(refused(await s.deleteAttributeValue(red, user), 'in_use'), /\b1 product\b/)
     assert.match(refused(await s.deleteAttribute(id, user), 'in_use'), /\b1 product\b/)
@@ -300,6 +305,14 @@ test('product taxonomy', { skip }, async (t) => {
     assert.equal(await db.productAttributeAssignment.count({ where: { productId: parent } }), 4)
     ok(await s.setProductAttributes(parent, [{ attributeId: size }, { attributeId: note }], user))
 
+    // Per value: the parent keeps what a variant carries, and may drop what none does.
+    assert.match(refused(await s.setProductAttributes(parent, [{ attributeId: colour, valueId: blue }], user), 'variation_guard'), /1 variant.*red|red.*1 variant/i)
+    ok(await s.setProductAttributes(parent, [{ attributeId: colour, valueId: red }], user))
+    // A variant cannot take a value its parent does not have.
+    assert.match(refused(await s.setProductAttributes(variant, [{ attributeId: colour, valueId: blue }], user), 'variation_guard'), /blue/i)
+    assert.match(refused(await s.setProductAttributes(variant, [{ attributeId: size, valueId: big }], user), 'variation_guard'), /big/i)
+    ok(await s.setProductAttributes(parent, [{ attributeId: colour, valueId: red }, { attributeId: colour, valueId: blue }, { attributeId: size, valueId: big }], user))
+
     // On the variant: a save that does not name it leaves it; emptying it is refused.
     ok(await s.setProductAttributes(variant, [{ attributeId: size, valueId: big }], user))
     assert.equal(await db.productAttributeAssignment.count({ where: { productId: variant, attributeId: colour } }), 1)
@@ -310,6 +323,76 @@ test('product taxonomy', { skip }, async (t) => {
     const simple = await product()
     ok(await s.setProductAttributes(simple, [{ attributeId: colour, valueId: red }], user))
     ok(await s.setProductAttributes(simple, [{ attributeId: colour }], user))
+  })
+
+  await t.test('editing an attribute with what the screen sends, and the payloads of the other screens', async () => {
+    const p = await import('@/components/taxonomy/payloads')
+    const id = await attribute('screen', 'list', { swatchKind: 'colour' })
+    await value(id, 'one')
+    const row = (await s.listAttributes()).find((candidate) => candidate.id === id)!
+    ok(await s.saveAttribute(p.attributeInputOf({ ...p.attributeDraftOf(row), filterable: true, position: '4' }), user))
+    assert.equal((await db.productAttribute.findUniqueOrThrow({ where: { id } })).position, 4)
+    const valueRow = (await s.listAttributes()).find((candidate) => candidate.id === id)!.values[0]!
+    ok(await s.saveAttributeValue(p.valueInputOf({ ...p.valueDraftOf(valueRow), position: '2' }, id), user))
+    // A type without values sends neither variations nor a swatch.
+    assert.deepEqual(p.attributeInputOf({ ...p.attributeDraftOf(row), type: 'text', usedForVariations: true }).usedForVariations, false)
+    assert.equal(p.attributeInputOf({ ...p.attributeDraftOf(row), type: 'text' }).swatchKind, 'none')
+
+    const brandId = await brand('screen')
+    const listed = async () => (await s.listBrands()).find((candidate) => candidate.id === brandId)!
+    const draft = p.brandDraftOf(await listed())
+    draft.copy.de = { ...draft.copy.de, slug: slug('screen-de'), description: '<p>x</p>', titleOverride: 'T' }
+    const input = p.brandInputOf(draft)
+    assert.ok(input.ok)
+    ok(await s.saveBrand(input.value, user))
+    ok(await s.saveBrand((p.brandInputOf(p.brandDraftOf(await listed())) as { ok: true; value: never }).value, user))
+    // An emptied address with other texts filled is refused in words, not a silent removal.
+    const emptied = p.brandDraftOf(await listed())
+    emptied.copy.de = { ...emptied.copy.de, slug: ' ' }
+    const no = p.brandInputOf(emptied)
+    assert.equal(no.ok, false)
+    assert.match((no as { message: string }).message, /German/)
+
+    const categoryId = await category('screen')
+    const copyInput = p.categoryCopyInputOf(categoryId, 'en', { ...p.EMPTY_DRAFT, name: 'Shown', slug: slug('screen-cat') })
+    assert.ok(copyInput.ok)
+    ok(await s.saveCategoryCopy(copyInput.value, user))
+    const stored = (await s.getCategoryCopies(categoryId))[0]!
+    ok(await s.saveCategoryCopy((p.categoryCopyInputOf(categoryId, 'en', { ...p.draftOf(stored), name: stored.name }) as { ok: true; value: never }).value, user))
+    assert.equal(p.categoryCopyInputOf(categoryId, 'fr', { ...p.EMPTY_DRAFT, name: 'N' }).ok, false)
+    // A language of a category can be removed.
+    ok(await s.removeCategoryCopy(categoryId, 'en', user))
+    ok(await s.removeCategoryCopy(categoryId, 'en', user))
+    assert.deepEqual(await s.getCategoryCopies(categoryId), [])
+  })
+
+  await t.test('keys that do nothing are refused, codes hold once used, and only a list has variations or swatches', async () => {
+    refused(await s.saveBrand({ name: `${RUN} dead`, copy: { de: { name: 'x', slug: slug('dead') } } }, user), 'invalid')
+    refused(await s.saveTag({ name: `${RUN} dead`, copy: { en: { name: 'x', slug: slug('dead') } } }, user), 'invalid')
+    for (const over of [{ usedForVariations: true }, { swatchKind: 'colour' }]) {
+      refused(await s.saveAttribute({ code: `${RUN}-notlist`, label: { en: 'x' }, type: 'text', usedForVariations: false, filterable: false, swatchKind: 'none', position: 0, ...over } as never, user), 'invalid')
+    }
+    const id = await attribute('coded', 'list')
+    const v = await value(id, 'v')
+    const p = await product()
+    ok(await s.setProductAttributes(p, [{ attributeId: id, valueId: v }], user))
+    refused(await s.saveAttribute({ id, code: `${RUN}-recoded`, label: { en: 'coded' }, type: 'list', usedForVariations: false, filterable: false, swatchKind: 'none', position: 0 }, user), 'in_use')
+    refused(await s.saveAttributeValue({ id: v, attributeId: id, code: 'w', label: { en: 'v' } }, user), 'in_use')
+  })
+
+  await t.test('brand, tags, links and attributes do not move products.updatedAt', async () => {
+    const [a, c] = [await category('still-a'), await category('still-b')]
+    const id = await product({ categoryId: a })
+    const at = async () => (await db.product.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } })).updatedAt.getTime()
+    const before = await at()
+    ok(await s.setProductBrand(id, await brand('still'), user))
+    const tag = await s.saveTag({ name: `${RUN} still` }, user)
+    assert.ok(tag.ok)
+    ok(await s.setProductTags({ productId: id, tagIds: [tag.value.id], userId: user }))
+    ok(await s.setProductCategories({ productId: id, categoryIds: [a, c], primaryCategoryId: a, userId: user }))
+    const attributeId = await attribute('still', 'text')
+    ok(await s.setProductAttributes(id, [{ attributeId, text: { en: 'x' } }], user))
+    assert.equal(await at(), before)
   })
 
   await t.test('with WooCommerce the master of taxonomy, the setters refuse with not_master', async () => {

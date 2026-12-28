@@ -30,8 +30,8 @@ function buildTree(nodes: ProductCategoryNode[]): TreeNode[] {
   return roots
 }
 
-/** `webshopTexts`: each category also has its webshop page per language (only while the product editor is switched on). */
-export function CategoriesTree({ categories, webshopTexts = false }: { categories: ProductCategoryNode[]; webshopTexts?: boolean }) {
+/** `webshopTexts`: the product editor is switched on, so categories have webshop pages per language. `editWebshopTexts`: the viewer may edit them. */
+export function CategoriesTree({ categories, webshopTexts = false, editWebshopTexts = false }: { categories: ProductCategoryNode[]; webshopTexts?: boolean; editWebshopTexts?: boolean }) {
   const router = useRouter()
   const [error, setError] = useState<string | null>(null)
   const [newTopName, setNewTopName] = useState('')
@@ -87,6 +87,7 @@ export function CategoriesTree({ categories, webshopTexts = false }: { categorie
               isPending={isPending}
               withResult={withResult}
               webshopTexts={webshopTexts}
+              editWebshopTexts={editWebshopTexts}
             />
           ))}
         </div>
@@ -102,9 +103,10 @@ type TreeRowProps = {
   isPending: boolean
   withResult: (fn: () => Promise<{ ok: boolean; error?: string }>) => void
   webshopTexts: boolean
+  editWebshopTexts: boolean
 }
 
-function TreeRow({ node, depth, allCategories, isPending, withResult, webshopTexts }: TreeRowProps) {
+function TreeRow({ node, depth, allCategories, isPending, withResult, webshopTexts, editWebshopTexts }: TreeRowProps) {
   const [open, setOpen] = useState(depth < 1)
   const [editing, setEditing] = useState(false)
   const [renameValue, setRenameValue] = useState(node.name)
@@ -170,7 +172,7 @@ function TreeRow({ node, depth, allCategories, isPending, withResult, webshopTex
 
         {!editing && (
           <div className="flex items-center gap-0.5 opacity-70 hover:opacity-100">
-            {webshopTexts ? <CategoryCopyButton categoryId={node.id} categoryName={node.name} /> : null}
+            {editWebshopTexts ? <CategoryCopyButton categoryId={node.id} categoryName={node.name} /> : null}
             <Button size="icon" variant="ghost" className="h-7 w-7" title="Add sub-category" disabled={isPending} onClick={() => setAddingChild(true)}>
               <Plus className="h-3.5 w-3.5" />
             </Button>
@@ -231,6 +233,7 @@ function TreeRow({ node, depth, allCategories, isPending, withResult, webshopTex
           isPending={isPending}
           withResult={withResult}
           webshopTexts={webshopTexts}
+          editWebshopTexts={editWebshopTexts}
         />
       ))}
 
@@ -261,7 +264,7 @@ function TreeRow({ node, depth, allCategories, isPending, withResult, webshopTex
           <DialogHeader>
             <DialogTitle>Delete &ldquo;{node.name}&rdquo;?</DialogTitle>
             <DialogDescription>
-              Direct child categories will be promoted one level up. Products currently linked to this category will be reassigned to its parent ({node.parentId ? 'the parent category' : 'no category'}). This cannot be undone.
+              Direct child categories will be promoted one level up. Products currently linked to this category will be reassigned to its parent ({node.parentId ? 'the parent category' : 'no category'}).{webshopTexts ? ' A product also in other webshop categories and left without a parent takes one of those instead, and the webshop texts of this category are deleted in every language.' : ''} This cannot be undone.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter showCloseButton>

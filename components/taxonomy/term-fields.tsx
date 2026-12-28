@@ -3,40 +3,8 @@
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import type { TermSeo } from '@/lib/domain/product-master/taxonomy/terms'
 
-/** The web page of a brand or category in one language, as typed. */
-export type TermDraft = { slug: string; description: string; titleOverride: string; seoDescription: string; noindex: boolean; canonicalOverride: string; focusKeyphrase: string }
-
-export const EMPTY_DRAFT: TermDraft = { slug: '', description: '', titleOverride: '', seoDescription: '', noindex: false, canonicalOverride: '', focusKeyphrase: '' }
-
-export function draftOf(entry: { slug: string; description: string | null; seo: TermSeo } | undefined): TermDraft {
-  if (!entry) return EMPTY_DRAFT
-  const { seo } = entry
-  return {
-    slug: entry.slug,
-    description: entry.description ?? '',
-    titleOverride: seo.titleOverride ?? '',
-    seoDescription: seo.description ?? '',
-    noindex: seo.noindex,
-    canonicalOverride: seo.canonicalOverride ?? '',
-    focusKeyphrase: seo.focusKeyphrase ?? '',
-  }
-}
-
-export function entryOf(draft: TermDraft) {
-  return {
-    slug: draft.slug.trim(),
-    description: draft.description || null,
-    seo: {
-      titleOverride: draft.titleOverride || null,
-      description: draft.seoDescription || null,
-      noindex: draft.noindex,
-      canonicalOverride: draft.canonicalOverride || null,
-      focusKeyphrase: draft.focusKeyphrase || null,
-    },
-  }
-}
+import type { TermDraft } from './payloads'
 
 export function TermFields({ idPrefix, draft, onChange }: { idPrefix: string; draft: TermDraft; onChange: (draft: TermDraft) => void }) {
   const text = (key: Exclude<keyof TermDraft, 'noindex' | 'description'>, label: string) => (

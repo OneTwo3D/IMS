@@ -14,16 +14,15 @@ import { Select } from '@/components/ui/select'
 import { ToneBadge } from '@/components/ui/status-badge'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { ShopLocale } from '@/lib/domain/product-master/copy/types'
-import type { AttributeType, AttributeValueView, AttributeView, SwatchKind } from '@/lib/domain/product-master/taxonomy/attributes'
+import type { AttributeType, AttributeView, SwatchKind } from '@/lib/domain/product-master/taxonomy/attributes'
 
 import { LocaleTabs } from './locale-tabs'
+import { attributeDraftOf, attributeInputOf, valueDraftOf, valueInputOf, type AttributeDraft, type ValueDraft } from './payloads'
 
 const TYPE_NAMES: Record<AttributeType, string> = { list: 'List of values', text: 'Text', number: 'Number', yes_no: 'Yes or no', product: 'Link to a product' }
 const SWATCH_NAMES: Record<SwatchKind, string> = { none: 'No swatch', colour: 'Colour', image: 'Picture' }
 
 type Labels = Partial<Record<ShopLocale, string>>
-type AttributeDraft = { id?: string; code: string; label: Labels; type: AttributeType; unit: string; usedForVariations: boolean; filterable: boolean; swatchKind: SwatchKind; position: string }
-type ValueDraft = { id?: string; code: string; label: Labels; swatchHex: string; position: string }
 
 const NEW_ATTRIBUTE: AttributeDraft = { code: '', label: {}, type: 'list', unit: '', usedForVariations: false, filterable: false, swatchKind: 'none', position: '0' }
 const NEW_VALUE: ValueDraft = { code: '', label: {}, swatchHex: '', position: '0' }
@@ -71,20 +70,13 @@ export function AttributesTable({ attributes }: { attributes: AttributeView[] })
     })
   }
 
-  const save = () => run(
-    () => saveAttribute({ ...editing!, unit: editing!.unit || null, position: Number(editing!.position) }),
-    () => setEditing(null),
-  )
-  const saveValue = () => run(
-    () => saveAttributeValue({ ...value!, attributeId: valuesOf!, swatchHex: value!.swatchHex || null, position: Number(value!.position) }),
-    () => setValue(null),
-  )
+  const save = () => run(() => saveAttribute(attributeInputOf(editing!)), () => setEditing(null))
+  const saveValue = () => run(() => saveAttributeValue(valueInputOf(value!, valuesOf!)), () => setValue(null))
   const remove = () => run(
     () => (deleting!.kind === 'attribute' ? deleteAttribute(deleting!.id) : deleteAttributeValue(deleting!.id)),
     () => setDeleting(null),
   )
   const ask = (kind: 'attribute' | 'value', id: string, name: string) => { setError(null); setDeleting({ kind, id, name }) }
-  const valueDraft = (row: AttributeValueView): ValueDraft => ({ id: row.id, code: row.code, label: row.label, swatchHex: row.swatchHex ?? '', position: String(row.position) })
 
   return (
     <div className="space-y-3">
@@ -113,7 +105,7 @@ export function AttributesTable({ attributes }: { attributes: AttributeView[] })
                   {attribute.type === 'list' ? (
                     <Button size="icon" variant="ghost" aria-label={`Values of ${attribute.label.en}`} onClick={() => { setError(null); setValue(null); setValuesOf(attribute.id) }}><List className="h-3.5 w-3.5" /></Button>
                   ) : null}
-                  <Button size="icon" variant="ghost" aria-label={`Edit ${attribute.label.en}`} onClick={() => { setError(null); setEditing({ ...attribute, unit: attribute.unit ?? '', position: String(attribute.position) }) }}><Pencil className="h-3.5 w-3.5" /></Button>
+                  <Button size="icon" variant="ghost" aria-label={`Edit ${attribute.label.en}`} onClick={() => { setError(null); setEditing(attributeDraftOf(attribute)) }}><Pencil className="h-3.5 w-3.5" /></Button>
                   <Button size="icon" variant="ghost" className="text-destructive" aria-label={`Delete ${attribute.label.en}`} onClick={() => ask('attribute', attribute.id, attribute.code)}><Trash2 className="h-3.5 w-3.5" /></Button>
                 </TableCell>
               </TableRow>
@@ -126,7 +118,7 @@ export function AttributesTable({ attributes }: { attributes: AttributeView[] })
         <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{editing?.id ? 'Edit attribute' : 'New attribute'}</DialogTitle>
-            <DialogDescription>Type and use for variations are fixed once a product uses the attribute.</DialogDescription>
+            <DialogDescription>Code, type and use for variations are fixed once a product uses the attribute.</DialogDescription>
           </DialogHeader>
           {editing ? (
             <>
@@ -139,17 +131,21 @@ export function AttributesTable({ attributes }: { attributes: AttributeView[] })
                 </Select>
               </div>
               {editing.type === 'number' ? <TextField id="attribute-unit" label="Unit (optional)" value={editing.unit} onChange={(unit) => setEditing({ ...editing, unit })} /> : null}
-              <div className="space-y-1">
-                <Label htmlFor="attribute-swatch">Swatch</Label>
-                <Select id="attribute-swatch" value={editing.swatchKind} onChange={(event) => setEditing({ ...editing, swatchKind: event.target.value as SwatchKind })}>
-                  {Object.entries(SWATCH_NAMES).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-                </Select>
-              </div>
+              {editing.type === 'list' ? (
+                <div className="space-y-1">
+                  <Label htmlFor="attribute-swatch">Swatch</Label>
+                  <Select id="attribute-swatch" value={editing.swatchKind} onChange={(event) => setEditing({ ...editing, swatchKind: event.target.value as SwatchKind })}>
+                    {Object.entries(SWATCH_NAMES).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+                  </Select>
+                </div>
+              ) : null}
               <TextField id="attribute-position" label="Position" type="number" value={editing.position} onChange={(position) => setEditing({ ...editing, position })} />
-              <label className="flex items-center gap-2 text-sm">
-                <input type="checkbox" className="h-4 w-4" checked={editing.usedForVariations} onChange={(event) => setEditing({ ...editing, usedForVariations: event.target.checked })} />
-                Used for variations
-              </label>
+              {editing.type === 'list' ? (
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" className="h-4 w-4" checked={editing.usedForVariations} onChange={(event) => setEditing({ ...editing, usedForVariations: event.target.checked })} />
+                  Used for variations
+                </label>
+              ) : null}
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" className="h-4 w-4" checked={editing.filterable} onChange={(event) => setEditing({ ...editing, filterable: event.target.checked })} />
                 Offered as a filter in the shop
@@ -178,7 +174,7 @@ export function AttributesTable({ attributes }: { attributes: AttributeView[] })
                     <span className="flex-1">{row.label.en} <span className="text-xs text-muted-foreground">{row.code}{row.swatchHex ? ` ${row.swatchHex}` : ''}</span></span>
                     {row.swatchMissing ? <ToneBadge tone="warning">Swatch missing</ToneBadge> : null}
                     <span className="tabular-nums text-muted-foreground">{row.productCount}</span>
-                    <Button size="icon" variant="ghost" aria-label={`Edit ${row.label.en}`} onClick={() => { setError(null); setValue(valueDraft(row)) }}><Pencil className="h-3.5 w-3.5" /></Button>
+                    <Button size="icon" variant="ghost" aria-label={`Edit ${row.label.en}`} onClick={() => { setError(null); setValue(valueDraftOf(row)) }}><Pencil className="h-3.5 w-3.5" /></Button>
                     <Button size="icon" variant="ghost" className="text-destructive" aria-label={`Delete ${row.label.en}`} onClick={() => ask('value', row.id, row.code)}><Trash2 className="h-3.5 w-3.5" /></Button>
                   </li>
                 ))}

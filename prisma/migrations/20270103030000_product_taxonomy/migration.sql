@@ -133,8 +133,6 @@ CREATE UNIQUE INDEX "product_attribute_values_attributeId_code_key" ON "product_
 -- CreateIndex
 CREATE UNIQUE INDEX "product_attribute_values_id_attributeId_key" ON "product_attribute_values"("id", "attributeId");
 
--- CreateIndex
-CREATE INDEX "product_attribute_assignments_productId_idx" ON "product_attribute_assignments"("productId");
 
 -- CreateIndex
 CREATE INDEX "product_attribute_assignments_attributeId_valueId_idx" ON "product_attribute_assignments"("attributeId", "valueId");

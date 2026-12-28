@@ -1,7 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { barcodeTwinMessage, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { barcodeVariants } from '@/lib/products/scan-code'
-import { linkPrimaryCategories } from '@/lib/products/primary-category-link'
+import { movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
 import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
@@ -48,6 +48,7 @@ export interface ProductCsvStore {
     written: number
     staleIds: string[]
     /** Rows not written because another product holds the barcode they wanted, in either spelling. */
+    /** Rows refused whole, with why: a barcode another product holds, or a category emptied while the product is in others. */
     barcodeConflicts?: Array<{ id: string; message: string }>
   }>
 }
@@ -229,13 +230,20 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
             if (holder) barcodeConflicts.push({ id: update.id, message: barcodeTwinMessage(code, { id: holder.id, sku: holder.sku, barcode: holder.barcode as string }) })
           }
         }
+        const categorised = columns.some((column) => column.field === 'categoryId')
+        const primaryBefore = categorised ? await readPrimaryCategories(tx, updates.map((update) => update.id)) : []
+        for (const row of primaryBefore) {
+          const clears = updates.find((update) => update.id === row.id)?.changes.some((change) => change.column === 'category' && change.value === null)
+          if (clears && row.from && row.others > 0) barcodeConflicts.push({ id: row.id, message: STILL_IN_OTHER_CATEGORIES })
+        }
         const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))
         const allowed = updates.filter((update) => !refused.has(update.id))
         if (allowed.length === 0) return []
         const rows = await tx.$queryRaw<Array<{ id: string }>>(buildBatchUpdateSql(allowed, columns))
         // The sync the edit owes, recorded in the SAME transaction: the edit and the obligation commit or roll back together,
         // and nothing is pushed to a vendor from here. The product-sync-marks cron drains these in small batches.
-        if (columns.some((column) => column.field === 'categoryId')) await linkPrimaryCategories(tx, rows.map((row) => row.id))
+        const moved = new Set(rows.map((row) => row.id))
+        await movePrimaryCategories(tx, primaryBefore.filter((row) => moved.has(row.id)))
         if (rows.length > 0) await tx.$executeRaw(buildSyncMarkSql(rows.map((row) => row.id), options?.markWarehouse === true))
         return rows
       }, { timeout: 60_000, maxWait: 10_000 })

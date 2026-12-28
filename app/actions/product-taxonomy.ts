@@ -5,8 +5,9 @@ import { revalidatePath } from 'next/cache'
 import { requirePermission } from '@/lib/auth/server'
 import { deleteAttribute as deleteAttributeService, deleteAttributeValue as deleteAttributeValueService, listAttributes as listAttributesService, saveAttribute as saveAttributeService, saveAttributeValue as saveAttributeValueService, setProductAttributes as setProductAttributesService, type AttributeAssignmentInput, type AttributeInput, type AttributeValueInput } from '@/lib/domain/product-master/taxonomy/attributes'
 import { deleteBrand as deleteBrandService, listBrands as listBrandsService, saveBrand as saveBrandService, setProductBrand as setProductBrandService } from '@/lib/domain/product-master/taxonomy/brands'
-import { getCategoryCopies as getCategoryCopiesService, saveCategoryCopy as saveCategoryCopyService, setProductCategories as setProductCategoriesService } from '@/lib/domain/product-master/taxonomy/categories'
+import { getCategoryCopies as getCategoryCopiesService, removeCategoryCopy as removeCategoryCopyService, saveCategoryCopy as saveCategoryCopyService, setProductCategories as setProductCategoriesService } from '@/lib/domain/product-master/taxonomy/categories'
 import { deleteTag as deleteTagService, listTags as listTagsService, saveTag as saveTagService, setProductTags as setProductTagsService } from '@/lib/domain/product-master/taxonomy/tags'
+import type { ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { TaxonomyResult } from '@/lib/domain/product-master/taxonomy/common'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
 
@@ -61,6 +62,10 @@ export async function getCategoryCopies(categoryId: string) {
 }
 export async function saveCategoryCopy(input: Parameters<typeof saveCategoryCopyService>[0]) {
   return change((userId) => saveCategoryCopyService(input, userId))
+}
+
+export async function removeCategoryCopy(categoryId: string, locale: ShopLocale) {
+  return change((userId) => removeCategoryCopyService(String(categoryId), locale, userId))
 }
 
 export async function listAttributes() {

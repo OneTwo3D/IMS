@@ -23,7 +23,7 @@ mock.module('next/cache', { namedExports: { revalidatePath: () => undefined } })
 const services = {
   brands: ['saveBrand', 'deleteBrand', 'setProductBrand', 'listBrands'],
   tags: ['saveTag', 'deleteTag', 'setProductTags', 'listTags'],
-  categories: ['setProductCategories', 'saveCategoryCopy', 'getCategoryCopies'],
+  categories: ['setProductCategories', 'saveCategoryCopy', 'removeCategoryCopy', 'getCategoryCopies'],
   attributes: ['saveAttribute', 'deleteAttribute', 'saveAttributeValue', 'deleteAttributeValue', 'setProductAttributes', 'listAttributes'],
 }
 for (const [file, names] of Object.entries(services)) {
