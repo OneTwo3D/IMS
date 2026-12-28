@@ -17,7 +17,7 @@ export const SWATCH_KINDS = ['none', 'colour', 'image'] as const
 export type SwatchKind = (typeof SWATCH_KINDS)[number]
 type Labels = Partial<Record<ShopLocale, string>>
 
-/** A code is the key other systems know it by (the shop's term slug): lower case, no spaces. */
+/** A code is the key other systems know it by: lower case, no spaces. The import makes it from the English label (import/options.ts), not from the shop's slug. */
 const code = z.string().regex(/^[a-z0-9_%-]{1,200}$/, 'lower case a-z, 0-9, hyphens and underscores, 1 to 200 characters')
 const position = z.number().int().min(0).max(100_000)
 const attributeSchema = z.strictObject({
