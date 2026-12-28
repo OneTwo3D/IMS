@@ -28,6 +28,7 @@ import {
   proposeHsCodeForProduct,
   type HsProposalRow,
 } from '@/app/actions/hs-proposals'
+import { hsFlagLabel } from '@/lib/trade/hs-flag-label'
 
 type Props = { initialProposals: HsProposalRow[] }
 
@@ -140,7 +141,7 @@ export function HsReviewClient({ initialProposals }: Props) {
                     <span className="text-xs text-muted-foreground">—</span>
                   ) : (
                     row.flags.map((f) => (
-                      <Badge key={f} variant="outline" className="text-xs">{f}</Badge>
+                      <Badge key={f} variant="outline" className="text-xs">{hsFlagLabel(f)}</Badge>
                     ))
                   )}
                 </div>

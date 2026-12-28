@@ -191,7 +191,7 @@ Click **New Product** to open the product form. (On an existing product, in edit
 | **Type** | The product type (see below). |
 | **Barcode** | An optional barcode or EAN for scanning. This is the **GTIN** slot: a GTIN is a digits-only global trade number (8, 12, 13 or 14 digits with a correct GS1 check digit) that scanners and Google Merchant Center read. |
 | **MPN** | The manufacturer part number, for example `LN00000287`. It can contain letters, which a GTIN cannot, so it lives in its own field. See [Barcode versus MPN](#barcode-versus-mpn). |
-| **HS Code** | The Harmonised System / EU Combined Nomenclature code for customs declarations. For a code that reaches the warehouse it must be a declarable 8-digit 2026 EU CN code (see [HS Code Review](#hs-code-review)). |
+| **HS Code** | The Harmonised System / EU Combined Nomenclature code for customs declarations. For a code that reaches the warehouse it must be a declarable 8-digit EU CN code on [this year's list](#cn8-check-before-the-warehouse-push) (see [HS Code Review](#hs-code-review)). |
 | **Country of Origin** | Pick the country where the product is manufactured from the list. Left blank, it is **not** stored as blank downstream: customs and the warehouse are sent **China (CN)** as the default, and the field says so. Choose a country to declare the true origin. |
 | **Customs Description** | A short goods description for customs paperwork. WooCommerce's native customs-description field accepts at most 35 characters (the warehouse's own limit is 50), so longer text is shortened at a word boundary. Angle brackets, emoji and symbols such as the trademark sign are removed. Use a plain product phrase, not a brand name or a word such as "parts". |
 | **Weight** | Product weight in kg, used for shipping and landed cost calculations. |
@@ -393,11 +393,13 @@ Every product can carry three customs fields: **HS Code**, **Country of Origin**
 
 ### CN8 check before the warehouse push
 
-Before a product is pushed to the warehouse (Mintsoft), its HS code is checked: it must be exactly **8 digits** and be a current 2026 EU CN code. Punctuation such as `3926.9090` is stripped before the check. If the code fails:
+Before a product is pushed to the warehouse (Mintsoft), its HS code is checked: it must be exactly **8 digits** and be on the current year's EU CN list. Punctuation such as `3926.9090` is stripped before the check. If the code fails:
 
-- the product is still pushed, but **without** the commodity code;
-- an open **INVALID_HS_CODE** discrepancy is raised for the product, with a message saying the code is not a declarable 2026 CN8;
+- the product is still pushed, but **without** the commodity code; a code Mintsoft already holds is not erased, so it keeps declaring that one until you correct the code (the discrepancy shows it);
+- an open **INVALID_HS_CODE** discrepancy is raised for the product, with a message saying the code is not a declarable CN8 (it names the list's year);
 - the discrepancy clears itself the next time the product syncs with a valid code.
+
+**Which year's list.** The EU issues a new CN list every year. IMS changes to it by itself at 00:00 UK time on 1 January; a year with no list of its own yet keeps using the newest one. Some codes end with the old year (for example neodymium magnets `85051110` became `85051120` in 2027), so a product that passed in December can be refused from 1 January until its code is changed. Proposals already in the review queue keep their old badges until re-classified, but **Approve** always checks against the current list.
 
 Fix it by correcting the code on the product (or by approving a valid proposal, below). See [Warehouse (Mintsoft)](warehouse.md).
 
@@ -431,15 +433,15 @@ The queue lists pending proposals, least confident first:
 | Column | Meaning |
 |---|---|
 | **Product** | SKU and name. |
-| **Proposed code** | The suggested 8-digit CN code. A red **not declarable** badge means it is not a valid current 2026 CN8. |
+| **Proposed code** | The suggested 8-digit CN code. A red **not declarable** badge means it is not on the current year's CN list. |
 | **Confidence** | A band (**high** 85 and over, **medium** 60 to 84, **low** below 60) and a 0 to 100 score. The score is IMS's own check of the code against the CN list, the product's category and its description, not just the AI's self-reported confidence. |
-| **Flags** | Why the score is what it is, for example an invalid format, a code not in the 2026 list, a superseded code, a category that does not match the code's heading, or a brand-only description. |
+| **Flags** | Why the score is what it is, for example an invalid format, a code not in the CN list, a superseded code, a category that does not match the code's heading, or a brand-only description. |
 | **Source** | Which classifier produced it (AI, escalated AI, or keyword fallback). |
 | **Customs description** | The proposed goods description. When the product has none, the AI writes one as "article + key attribute" in English (for example "brass nozzle, 3D printer extruder"), at most 50 characters, without filler words such as "parts" or "accessories". A brand-only or empty answer is rejected and the keyword rule's description is used instead (or none if no rule matches). If the product already has a customs description, that value is shown unchanged. |
 
 Click **Review** to open a proposal. Read the reasoning, edit the code if needed, add an optional review note, then choose **Approve** or **Reject**.
 
-- **Approve** writes the code to the product's HS Code. It is refused (with a message) unless the code you are approving, after your edit, is a declarable 8-digit 2026 CN8 with no blocking flag (invalid format, not in 2026, or superseded). Approving only sets the HS code; it does not change the customs description. The proposed customs description is a suggestion only: it is never written to the product by the classifier, and a description set by an operator or imported from WooCommerce is never replaced.
+- **Approve** writes the code to the product's HS Code. It is refused (with a message) unless the code you are approving, after your edit, is a declarable 8-digit CN8 on the current year's list with no blocking flag (invalid format, not in CN list, or superseded). Approving only sets the HS code; it does not change the customs description. The proposed customs description is a suggestion only: it is never written to the product by the classifier, and a description set by an operator or imported from WooCommerce is never replaced.
 - **Reject** leaves the product untouched and closes the proposal.
 - If someone else reviewed the same proposal first, you are told it was already reviewed.
 

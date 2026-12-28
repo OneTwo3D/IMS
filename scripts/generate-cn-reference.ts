@@ -1,9 +1,9 @@
 /**
- * Regenerate the 2026 EU CN8 code list consumed by lib/trade/cn-validate.ts.
+ * Regenerate the yearly EU CN8 code lists consumed by lib/trade/cn-validate.ts.
  *
- * Source of truth: lib/trade/cn-reference/cn2026.csv (a copy of the hs-code-woo plugin's
- * cn-reference/cn2026.csv — see docs; keep the two in sync when the CN list is updated).
- * Output: lib/trade/cn-reference/cn2026-codes.json (a sorted JSON array of declarable CN8 codes).
+ * Source of truth: every lib/trade/cn-reference/cnYYYY.csv (a copy of the hs-code-woo plugin's
+ * cn-reference/cnYYYY.csv — keep the two in sync when a CN list is added or updated).
+ * Output: cnYYYY-codes.json beside each CSV (a sorted JSON array of declarable CN8 codes).
  *
  * Columns: code,description,status,superseded_by. Only `description` is quoted / may contain
  * commas, so after splitting on ',' the `code` is field 0 and `status` is the second-from-last
@@ -13,15 +13,14 @@
  *
  * Run: npm run cli -- ... is not wired; invoke directly with `npx tsx scripts/generate-cn-reference.ts`.
  */
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const REF_DIR = join(process.cwd(), 'lib', 'trade', 'cn-reference')
-const CSV_PATH = join(REF_DIR, 'cn2026.csv')
-const JSON_PATH = join(REF_DIR, 'cn2026-codes.json')
 
-function main(): void {
-  const lines = readFileSync(CSV_PATH, 'utf8').split(/\r?\n/)
+function generate(csvName: string): void {
+  const jsonPath = join(REF_DIR, csvName.replace(/\.csv$/, '-codes.json'))
+  const lines = readFileSync(join(REF_DIR, csvName), 'utf8').split(/\r?\n/)
   const header = lines.shift() ?? ''
   if (header.split(',').join(',') !== 'code,description,status,superseded_by') {
     throw new Error(`Unexpected CN reference header: ${header}`)
@@ -43,9 +42,9 @@ function main(): void {
   }
 
   const sorted = [...codes].sort()
-  writeFileSync(JSON_PATH, `${JSON.stringify(sorted)}\n`, 'utf8')
+  writeFileSync(jsonPath, `${JSON.stringify(sorted)}\n`, 'utf8')
   // eslint-disable-next-line no-console
-  console.log(`Wrote ${sorted.length} CN8 codes to ${JSON_PATH}`)
+  console.log(`Wrote ${sorted.length} CN8 codes to ${jsonPath}`)
 }
 
-main()
+for (const name of readdirSync(REF_DIR).filter((n) => /^cn\d{4}\.csv$/.test(n)).sort()) generate(name)
