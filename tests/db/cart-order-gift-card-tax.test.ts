@@ -257,29 +257,41 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const { updateSalesOrder } = await import('@/app/actions/sales')
     await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
     t.after(() => db.user.deleteMany({ where: { id: STAFF } }))
-    // The two routes without a fee line: an EU scheme order carries fee lines, which the order form refuses to edit.
+    // The two routes without a fee line: an EU scheme order carries fee lines, which the order form refuses to edit. A domestic card names a zero rate, an export card none.
     for (const spec of [{ country: 'GB' }, { country: 'US' }]) {
       const made = await ordered(spec)
       await post(made)
-      const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
-      const address = { ...(stored.shippingAddress as Record<string, string>), line1: '2 Test Street' }
-      const saved = await updateSalesOrder(stored.id, {
-        customerName: stored.customerName!, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
-        billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: false, shippingForeign: Number(stored.shippingForeign),
-        ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
-        lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })),
-      } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
-      assert.equal(saved.success, true, `${spec.country}: ${saved.error}`)
-      const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE' } })
-      const payload = update.payload as unknown as Payload
-      onNoVat(payload, [50])
-      assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [], spec.country)
-      const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
-      assert.deepEqual([after.totalForeign.toFixed(2), after.taxForeign.toFixed(2)], [stored.totalForeign.toFixed(2), stored.taxForeign.toFixed(2)])
-      if (process.env.M7_DUMP) {
-        const { appendFileSync } = await import('node:fs')
-        appendFileSync(process.env.M7_DUMP, `${JSON.stringify({ country: spec.country, payload, lines: after.lines.map((l) => [l.qty.toString(), l.taxForeign.toString(), l.taxRateId === null]) })}\n`)
+      assert.equal(made.card.taxRateId === null, spec.country === 'US', `${spec.country}: PRECONDITION: the card's stored rate`)
+      const goodsCode = made.payload.lines.find((l) => l.noTaxKind === undefined)!.taxType
+      // Twice, the second with a name the invoice carries, so that it queues an update of its own.
+      for (const customerName of [made.order.customerName!, 'Zebediah Second']) {
+        const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
+        const address = { ...(stored.shippingAddress as Record<string, string>), line1: `${customerName} Street` }
+        const saved = await updateSalesOrder(stored.id, {
+          customerName, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
+          billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: false, shippingForeign: Number(stored.shippingForeign),
+          ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+          lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })),
+        } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+        const what = `${spec.country}, saved as ${customerName}`
+        assert.equal(saved.success, true, `${what}: ${saved.error}`)
+        const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE', status: 'PENDING' } })
+        const payload = update.payload as unknown as Payload
+        assert.equal(payload.contactName, customerName, what)
+        onNoVat(payload, [50])
+        assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [], what)
+        assert.deepEqual(payload.lines.filter((l) => l.noTaxKind === undefined).map((l) => l.taxType), [goodsCode], what)
+        assert.equal(payload.shippingTaxType, made.payload.shippingTaxType, what)
+        const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
+        assert.deepEqual([after.totalForeign.toFixed(2), after.taxForeign.toFixed(2)], [made.order.totalForeign.toFixed(2), made.order.taxForeign.toFixed(2)], what)
+        assert.equal(after.lines.find((l) => l.productId === made.card.productId)!.taxRateId, made.card.taxRateId, `${what}: the card line's stored rate`)
+        // As the sync would confirm it.
+        await db.accountingSyncLog.update({ where: { id: update.id }, data: { status: 'SYNCED', externalTransactionId: `inv-${made.order.id}`, syncedAt: new Date() } })
       }
+      const card = await db.salesOrderLine.findFirstOrThrow({ where: { orderId: made.order.id, productId: made.card.productId } })
+      const note = await refund(made, [share(card, 1)], `${spec.country}: refund of the card after the edits`)
+      onNoVat(note, [25])
+      await postableNote(note)
     }
   })
 

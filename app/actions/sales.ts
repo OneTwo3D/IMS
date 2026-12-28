@@ -1425,7 +1425,7 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   const overrideById = new Map(overrideRows.map((r) => [r.id, r]))
 
   const lineResolved: ResolvedTaxRate[] = input.lines.map((l, idx) => {
-    // A gift card of the posted invoice (updateSalesOrder): no rate is chosen for it and it carries no VAT.
+    // A gift card of the posted invoice, or of a webshop order stored with no rate (updateSalesOrder): no rate is chosen for it and it carries no VAT.
     if (options?.linesWithoutVat?.has(idx)) return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, isCompound: false, reverseCharge: false, reportingCategory: null, components: [], matched: 'exact', warning: null }
     if (l.taxRateId) {
       const row = overrideById.get(l.taxRateId)
@@ -1887,7 +1887,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       : null
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
     // A line that moved since this read is caught by the stale-edit check under the order lock.
-    const linesWithoutVat = confirmedEdit && preRead.accountingInvoiceId ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
+    const linesWithoutVat = confirmedEdit ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
     const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType, linesWithoutVat })
     if (!prepared.ok) return { success: false, error: prepared.error }
     // THE STORED RATE IS GONE (renamed or switched off), shipping is charged and nothing was picked: taking the products' rate must not move the shipping VAT unseen. The same percentage (a rename) saves as ever; a
