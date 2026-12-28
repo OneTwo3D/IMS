@@ -12,14 +12,16 @@ import { IMAGE_WIDTHS, type ImageWidth } from './naming'
 
 /** Pixels of all frames together: a small file can hold a giant picture. */
 export const MAX_IMAGE_PIXELS = 50_000_000
+/** An AVIF is always encoded anew, which takes minutes and gigabytes for a large one, and nothing can end that step early: its own, lower limit. */
+export const MAX_AVIF_PIXELS = 16_000_000
 /** Longest side, the limit of WebP. */
 export const MAX_IMAGE_SIDE = 16_383
 /**
  * The longest one step of decoding or encoding may run. The library ends a step that takes longer, at its next report of progress, so a runaway picture does not hold the turn for ever
- * (turn.ts). Four times the slowest picture within the limits as measured (a 49 megapixel AVIF, encoded anew: under 5 minutes on a loaded server). Reading a header has no such limit, and
- * the encoding of an AVIF reports no progress, so it runs to its end. The turn is held until the step has ended.
+ * (turn.ts). Far above the steps measured for the other formats at 49 megapixels (under a minute on a loaded server). Reading a header has no such limit, and the encoding of an AVIF reports no
+ * progress, so it runs to its end; MAX_AVIF_PIXELS bounds that one. The turn is held until the step has ended.
  */
-export const PICTURE_STEP_SECONDS = 1200
+export const PICTURE_STEP_SECONDS = 300
 
 export type MediaType = { mime: string; ext: 'jpg' | 'png' | 'webp' | 'avif' | 'gif' | 'pdf' | 'zip' }
 export type PreparedImage = { bytes: Buffer; width: number; height: number; derivatives: { width: ImageWidth; format: 'webp' | 'jpeg'; bytes: Buffer }[] }
@@ -63,7 +65,7 @@ export async function inspectImage(bytes: Buffer, type: MediaType): Promise<Insp
     const frames = meta.pages ?? 1
     const frameHeight = meta.pageHeight ?? meta.height
     if (!meta.width || !frameHeight) return { ok: false, code: 'unreadable' }
-    if (meta.width > MAX_IMAGE_SIDE || frameHeight > MAX_IMAGE_SIDE || meta.width * frameHeight * frames > MAX_IMAGE_PIXELS) return { ok: false, code: 'too_large' }
+    if (meta.width > MAX_IMAGE_SIDE || frameHeight > MAX_IMAGE_SIDE || meta.width * frameHeight * frames > (type.ext === 'avif' ? MAX_AVIF_PIXELS : MAX_IMAGE_PIXELS)) return { ok: false, code: 'too_large' }
     return { ok: true, frames, orientation: meta.orientation ?? 1, space: meta.space, depth: meta.depth, bits: meta.bitsPerSample }
   } catch {
     return { ok: false, code: 'unreadable' }
@@ -81,7 +83,7 @@ async function encodeUpright(bytes: Buffer, type: MediaType, { space, depth, bit
   if (type.ext === 'jpg') return image.jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer()
   if (type.ext === 'png') return image.png().toBuffer()
   if (type.ext === 'webp') return image.webp(bytes.includes('VP8L') ? { lossless: true } : { quality: 95 }).toBuffer()
-  return image.avif({ quality: 90, chromaSubsampling: '4:4:4', ...(avifDepth ? { bitdepth: avifDepth } : {}) }).toBuffer()
+  return image.avif({ quality: 90, effort: 3, chromaSubsampling: '4:4:4', ...(avifDepth ? { bitdepth: avifDepth } : {}) }).toBuffer()
 }
 
 /** The picture as it is stored and its smaller copies. The caller has run inspectImage. */

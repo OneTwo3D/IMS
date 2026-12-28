@@ -76,13 +76,13 @@ Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per fi
 
 **What is accepted.** The type is decided from the bytes, never from the file name or the declared type.
 
-- Pictures: PNG, JPEG, WebP, AVIF, GIF, at most 20 MB, 50 million pixels (all frames of an animation counted) and 16383 pixels on a side. SVG is refused.
+- Pictures: PNG, JPEG, WebP, AVIF, GIF, at most 20 MB, 50 million pixels (all frames of an animation counted) and 16383 pixels on a side. **An AVIF may hold 16 million pixels at most** (for example 4000 x 4000), because it is always encoded anew; a larger one is refused (`too_large`), and the same picture saved as JPEG, PNG or WebP is taken up to the general limit. SVG is refused.
 - Downloads: PDF and ZIP (which includes the office formats), at most 50 MB.
 - Where a file scanner is configured (`FILE_SCAN_MODE`), a file it does not pass is refused (`scan_failed`).
 - The same bytes for the same product are stored once; a repeat answers with the same id. A caller knows a picture by that `mediaId`: two pictures of the shop with the same bytes are one row here, which keeps the first shop id.
 - A repeat looks at the row's files: the original at its recorded size, every smaller copy there and not empty. What is gone or short is made again from the uploaded bytes and put back under the same key, and the answer says `restored: true`. A sound file is never written again.
 - One picture is prepared at a time in each process. An upload that waits more than 60 seconds is refused (`busy`).
-- Each step of decoding or encoding a picture may run 20 minutes; a picture that takes longer is refused (`too_slow`). The limit is noticed only while the library reports progress: reading a header and encoding an AVIF are not ended by it. The slowest picture within the limits that was tried, a 49 million pixel AVIF, took under 5 minutes.
+- Each step of decoding or encoding a picture may run 5 minutes; a picture that takes longer is refused (`too_slow`). The limit is noticed only while the library reports progress: reading a header and encoding an AVIF are not ended by it.
 - A repeat that cannot put every file back is refused (`storage_failed`) and the reason logged.
 - A folder or disk that cannot be written is refused with `storage_failed`, and the reason is logged.
 

@@ -108,3 +108,14 @@ test('a picture with more pixels than the limit is refused from its header, and 
     assert.deepEqual(result, { ok: false, code: 'unreadable' }, format)
   }
 })
+
+test('an AVIF may hold 16 million pixels and no more; the other formats keep the general limit', async () => {
+  const judged = async (width: number, format: 'avif' | 'png') => {
+    const bytes = await plain(width, 4000)[format](format === 'avif' ? { effort: 0 } : {}).toBuffer()
+    const result = await inspectImage(bytes, sniffMediaType(bytes, 'image')!)
+    return result.ok ? 'ok' : result.code
+  }
+  assert.equal(await judged(4000, 'avif'), 'ok')
+  assert.equal(await judged(4001, 'avif'), 'too_large')
+  assert.equal(await judged(4001, 'png'), 'ok')
+})
