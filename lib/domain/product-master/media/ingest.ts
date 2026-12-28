@@ -106,7 +106,7 @@ export async function ingestMediaFromUrl(
 
   // Cut between characters, not between the two halves of one.
   const cleaned = args.alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim() ?? ''
-  const alt = Array.from(cleaned.slice(0, 2000)).slice(0, 500).join('') || null
+  const alt = /^[\s\S]{0,500}/u.exec(cleaned)![0] || null
   const result: StoreMediaResult = await storeMedia(
     { productId: args.productId, kind: 'image', bytes, userId: null },
     { sourceUrl: url.toString(), externalImageId: args.externalImageId, alt },

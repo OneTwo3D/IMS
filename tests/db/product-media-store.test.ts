@@ -208,7 +208,7 @@ test('product media store', { skip }, async (t) => {
     const list = await listProductMedia(id)
     assert.deepEqual([list.items.map((item) => item.id), list.version], [[a, b, file], 3])
     const codeOf = async (ids: string[], version: number) => {
-      const result = await reorderMedia(id, ids, version)
+      const result = await reorderMedia(id, ids, version, 'nobody')
       return result.ok ? 'ok' : result.code
     }
     assert.equal(await codeOf([b, a, file], 2), 'conflict')
@@ -224,7 +224,7 @@ test('product media store', { skip }, async (t) => {
     assert.equal((await listProductMedia(id)).version, 4)
     await masters({ media: 'woo' })
     assert.equal(await codeOf([a, b, file], 4), 'not_master')
-    assert.equal((await reorderMedia('nothing-here', [], 0)).ok, false)
+    assert.equal((await reorderMedia('nothing-here', [], 0, 'nobody')).ok, false)
   })
 
   await t.test('a repeat puts back what is gone or short, under the same key, and rewrites nothing that is sound', async () => {
@@ -432,7 +432,7 @@ test('product media store', { skip }, async (t) => {
     assert.deepEqual(await publishNow(), { version: 3, changed: true })
     assert.deepEqual((await latestPublication(id))!.mediaIds, [a, b, file])
     assert.deepEqual(await publishNow(), { version: 3, changed: false })
-    assert.equal((await reorderMedia(id, [b, a, file], 3)).ok, true)
+    assert.equal((await reorderMedia(id, [b, a, file], 3, 'nobody')).ok, true)
     assert.deepEqual(await publishNow(), { version: 4, changed: true })
     assert.deepEqual((await latestPublication(id))!.mediaIds, [b, a, file])
   })
