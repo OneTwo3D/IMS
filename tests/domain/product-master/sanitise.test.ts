@@ -135,18 +135,67 @@ test('square brackets that are not a shortcode stay exactly as written: printer 
   assert.deepEqual(findShortcodes(config + pre), { removed: [], unknown: [] })
 })
 
-test('a shortcode is recognised by its name: the registered ones are removed in any case and form, their content stays', () => {
+test('a shortcode is recognised by its name: the registered ones are removed in every form, their content stays', () => {
   const names = ['audio', 'caption', 'wp_caption', 'embed', 'gallery', 'playlist', 'video', 'add_to_cart', 'add_to_cart_url', 'best_selling_products', 'featured_products', 'product', 'product_attribute', 'product_categories', 'product_category', 'product_page', 'products', 'recent_products', 'related_products', 'sale_products', 'top_rated_products', 'shop_messages', 'woocommerce_cart', 'woocommerce_checkout', 'woocommerce_messages', 'woocommerce_my_account', 'woocommerce_order_tracking']
   for (const name of names) {
-    for (const written of [name, name.toUpperCase()]) {
-      assert.equal(clean(`a[${written}]b[/${written}]c[${written}/]d[${written} /]e[${written} id="1" x]f`), 'abcdef', written)
-    }
+    assert.equal(clean(`a[${name}]b[/${name}]c[${name}/]d[${name} /]e[${name} id="1" x]f`), 'abcdef', name)
+    assert.equal(clean(`[${name.toUpperCase()}]`), `[${name.toUpperCase()}]`, 'WordPress registers names in one case')
     assert.deepEqual(findShortcodes(`[${name}]`), { removed: [name], unknown: [] })
   }
   assert.deepEqual([...SHORTCODE_ALLOWLIST], ['gswpts_table'])
   assert.equal(clean('<p>[gswpts_table id="3"]</p>'), '<p>[gswpts_table id=&quot;3&quot;]</p>')
-  assert.equal(clean('[GSWPTS_Table]'), '[GSWPTS_Table]')
-  assert.deepEqual(findShortcodes('[gswpts_table id="3"] [Gallery] [PRODUCTS]'), { removed: ['Gallery', 'PRODUCTS'], unknown: [] })
+  assert.equal(clean('[GSWPTS_Table] [Product name] [Video] [video-x] [products_x] [product2]'), '[GSWPTS_Table] [Product name] [Video] [video-x] [products_x] [product2]')
+  assert.deepEqual(findShortcodes('[gswpts_table id="3"] [Gallery] [products]'), { removed: ['products'], unknown: [] })
+})
+
+test('a name ends at any character that is not a letter, digit, _ or -; further names are literal; a quoted value may hold ]', () => {
+  for (const written of ['[gallery=1]', '[gallery:x]', '[gallery,1]', '[gallery/ x]', '[gallery.x]', '[gallery"]', '[gallery ids="[1]"]', "[gallery title='a]b' x=\"[\"]", '[gallery a = "]" /]', '[gallery ids="[video]"]', '[/gallery =]']) {
+    assert.equal(clean(`a${written}b`), 'ab', written)
+  }
+  assert.equal(clean('a[gallery title="x] b'), 'a b', 'a quote that is never closed is an ordinary character')
+  assert.equal(clean('[gallery a="] [stepper_z] x'), ' [stepper_z] x')
+  assert.equal(clean('[tmc2209 a="]"]'), '[tmc2209 a=&quot;]&quot;]', 'only a known name')
+  assert.equal(clean('a[my.code x]b[/my.code]c[myXcode]d[a+(b)]e[my.code2]', ['my.code', 'a+(b)', '']), 'abc[myXcode]de[my.code2]')
+  assert.deepEqual(findShortcodes('[my.code]', ['my.code']), { removed: ['my.code'], unknown: [] })
+})
+
+test('the shortcode check reads the address as it is written', () => {
+  for (const gap of ['&#10;', '\n', '\t', '\u0001', '\ud800', '&#13;']) {
+    for (const html of [`<a href="/x/[gal${gap}lery]">t</a>`, `t<img src="/x/[gal${gap}lery]">`]) assert.equal(clean(html), 't', JSON.stringify(html))
+  }
+  assert.equal(clean('<a href="/x/[gallery x]">t</a>'), 't')
+  assert.deepEqual(findShortcodes('<a href="/x/[gal&#10;lery]">t</a>'), { removed: ['gallery'], unknown: [] })
+})
+
+test('brackets are not matched across a block boundary: the text stays', () => {
+  const kept = '<p>[video below</p><p>Keep me</p><p>end]</p>'
+  assert.equal(clean(kept), kept)
+  assert.deepEqual(findShortcodes(kept), { removed: [], unknown: [] })
+  for (const html of ['<ul><li>[video</li><li>x]</li></ul>', '<p>[video</p>x]', '[video<hr>x]', '<table><tr><td>[video</td><td>x]</td></tr></table>', '<p>[gallery a="</p><p>"]</p>']) {
+    assert.ok(seen(clean(html)).startsWith('['), html)
+    assert.equal(clean(clean(html)), clean(html), html)
+  }
+  // A dropped block leaves only a line break, so it is made a blank line where a bracket is open: the stored text reads the same a second time.
+  for (const html of ['<div>[video below</div><div>Keep me</div><div>end]</div>', '<div>[video</div>x]', '[video<div>x]']) {
+    assert.match(seen(clean(html)), /\[video.*\]$/, html)
+    assert.equal(clean(clean(html)), clean(html), html)
+  }
+  assert.equal(clean('a[video\n\nx]b'), 'a[video\n\nx]b', 'a blank line ends a block of plain text')
+  assert.equal(clean('a[video\nx]b'), 'ab')
+  // Markup inside a quoted value is part of the value: the shortcode opens and closes in the same block.
+  assert.equal(clean('<div>a[gallery title="<p>x</p><hr>"]b</div>'), '\na<p></p><hr>b\n')
+})
+
+test('sup, sub and del end with the block they were opened in', () => {
+  assert.equal(clean('<p>10 m<sup>2</p><p>rest</p>'), '<p>10 m<sup>2</sup></p><p>rest</p>')
+  assert.equal(clean('<p><del>\u00a35</p><p>\u00a34</p>'), '<p><del>\u00a35</del></p><p>\u00a34</p>')
+  assert.equal(clean('<ul><li>H<sub>2<li>O</ul>'), '<ul><li>H<sub>2</sub></li><li>O</li></ul>')
+  assert.equal(clean('<table><tr><td><sup>a</td><td>b</td></tr></table>c'), '<table><tbody><tr><td><sup>a</sup></td><td>b</td></tr></tbody></table>c')
+  assert.equal(clean('<p>a<sup>b<p>c'), '<p>a<sup>b</sup></p><p>c</p>')
+  assert.equal(clean('<div><sup>a</div>b'), '\n<sup>a</sup>\nb')
+  assert.equal(clean('<sup><p>a</p><p>b</p></sup>c'), '<p><sup>a</sup></p><p><sup>b</sup></p>c')
+  assert.equal(clean('<del>x<p>a</p>b'), '<del>x</del><p><del>a</del></p><del>b</del>')
+  assert.equal(clean('<p><strong>a</p><p>b</p>'), '<p><strong>a</strong></p><p><strong>b</strong></p>', 'the others are still carried on')
 })
 
 test('a shortcode is removed when an attribute holds markup, when it is split by tags, nested or written as references', () => {
@@ -167,15 +216,15 @@ test('a shortcode in alt is removed; a link or picture whose address holds one i
   assert.equal(clean('<a href="https://e.com/?x=[add_to_cart_url id=1]">buy</a>'), 'buy')
   assert.equal(clean('<a href="[product_page]">buy</a>'), 'buy')
   assert.equal(clean('<img src="https://e.com/[video].png">'), '')
-  assert.deepEqual(findShortcodes('<img src="https://e.com/a.png" alt="[Gallery]"><a href="/x/[video]">v</a>'), { removed: ['Gallery', 'video'], unknown: [] })
+  assert.deepEqual(findShortcodes('<img src="https://e.com/a.png" alt="[gallery]"><a href="/x/[video]">v</a>'), { removed: ['gallery', 'video'], unknown: [] })
 })
 
 test('further names are removed too, and unknown brackets that look like shortcodes are reported and stay', () => {
   const html = '[su_box title="<strong>x</strong>"]y[/su_box] [Best_Gallery id="1"] [tabs]a[/tabs] [stepper_z] [tmc2209 stepper_x]'
   assert.equal(clean('[tabs]a[/tabs]'), '[tabs]a[/tabs]')
   assert.deepEqual(findShortcodes(html), { removed: [], unknown: ['Best_Gallery', 'su_box', 'tabs'] })
-  assert.equal(clean(html, ['su_box', 'best_gallery', 'TABS']), 'y  a [stepper_z] [tmc2209 stepper_x]')
-  assert.deepEqual(findShortcodes(html, ['su_box', 'best_gallery', 'TABS']), { removed: ['Best_Gallery', 'su_box', 'tabs'], unknown: [] })
+  assert.equal(clean(html, ['su_box', 'Best_Gallery', 'tabs']), 'y  a [stepper_z] [tmc2209 stepper_x]')
+  assert.deepEqual(findShortcodes(html, ['su_box', 'Best_Gallery', 'tabs']), { removed: ['Best_Gallery', 'su_box', 'tabs'], unknown: [] })
   assert.equal(clean('[gswpts_table id=1]', ['gswpts_table']), '[gswpts_table id=1]', 'the allowlisted one stays')
 })
 
@@ -277,6 +326,21 @@ test('deep nesting is cut off and stays balanced', () => {
   }
 })
 
+test('a million characters of what once was walked back over, or could be, stays quick', () => {
+  const size = 1_000_000
+  const shapes: [string, string][] = [
+    ['', '<caption>'], ['<p>', '<caption>'], ['', '<div><caption>'], ['<table><td>', '<caption>'], ['<table><tbody></tbody>', '<caption>'], ['<table><tr></tr>', '<div>'], ['<p>', '<div>'], ['', '</section>'], ['<table>', '<div><caption></caption>'],
+    ['', '[gallery a="'], ['', `[gallery a="[gallery b='`], ['[', '[video]'], ['[video a="', '[x]'], ['<p>[', '<div>x</div>'], ['[', '<p>]</p>'],
+  ]
+  for (const [start, unit] of shapes) {
+    const input = start + unit.repeat(Math.ceil(size / unit.length))
+    const started = performance.now()
+    clean(input)
+    const ms = performance.now() - started
+    assert.ok(ms < 8000, `${JSON.stringify(start)} + ${JSON.stringify(unit)}: ${ms.toFixed(0)} ms`)
+  }
+})
+
 test('very long input takes no quadratic time', () => {
   const size = 200_000
   for (const unit of ['<', '>', '&', '[', ']', '[a]', '[[', '[gallery ', '[gallery <p>', '[gallery title="', '[tabs]', '[/tabs]', '<strong><p>x</p>', '<em><ul><li>x', '<pre>\n', '<table><caption>x', '<table><caption>', '<b></b>', '<a', '<a ', '<a x=', '<a x="', '</', '</a', '<!', '<!--', '<![CDATA[', '<?', '<p>', '</p>', '<strong>', '<ul><li>', '</em>', '<svg>', '</svg>', '<script>', '&#', '&amp', '[gallery]', '<table><td>', '<div>', 'a<br>']) {
@@ -368,7 +432,7 @@ const FRAGMENTS = [
   '<b>', '</b>', '<i>', '</i>', '<h1>', '<h5>', '</h5>', '<h6>', '<pre>', '<pre>\n', '</pre>', '\r', '<code>', '</code>', '<blockquote>', '</blockquote>', '<sup>', '</sup>', '<sub>', '</sub>', '<del>', '</del>', '<hr>',
   ' colspan=', ' rowspan=', '2', '101', '<caption>', '</caption>', '<figure>', '<figcaption>', '</figcaption>', '<th', '[video]', '[video ', '[/video]', '[gallery]', '[stepper_z]', '"<', '>"',
   '<div>', '</div>', '<span>', '<script>', '</script>', '<style>', '<svg>', '</svg>', '<math>', '<textarea>', '<template>', '</template>', '<iframe', '<plaintext>',
-  '<constructor', '<!--', '-->', '<![CDATA[', ']]>', '&lt;', '&amp;', '&#106;', '&#x3c;', '&quot', 'onclick=', 'style=', 'srcset=', 'target=', '[gallery', '[/caption]', '[gswpts_table', 'id=',
+  '<constructor', '<!--', '-->', '<![CDATA[', ']]>', '&lt;', '&amp;', '&#106;', '&#x3c;', '&quot', 'onclick=', 'style=', 'srcset=', 'target=', '[gallery', '[/caption]', '[gswpts_table', 'id=', 'gallery', '&#10;', '\u0001', '="', '"]', '\n\n',
 ]
 
 test('a few thousand generated inputs: idempotent, and nothing outside the allowlist', () => {
@@ -394,6 +458,23 @@ test('a few thousand generated inputs: idempotent, and nothing outside the allow
     }
   }
   for (const name of ['p', 'h2', 'h3', 'h4', 'ul', 'ol', 'li', 'strong', 'em', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'br', 'img', 'pre', 'code', 'blockquote', 'sup', 'sub', 'del', 'hr', 'colspan', 'rowspan']) assert.ok((reached.get(name) ?? 0) >= 50, `<${name}> was written ${reached.get(name) ?? 0} times`)
+})
+
+test('addresses with control characters, line breaks, lone surrogates and shortcodes: sanitising twice gives the same', () => {
+  const pieces = ['/', 'x', '[', ']', 'gallery', 'gal', 'lery', ' ', '=', '&#10;', '&#13;', '\n', '\r', '\t', '\u0001', '\u0085', '\ud800', '\udc00', '\u200b', '%', '//e.com', 'https://e.com/', '&quot;', "'", '&#91;', '&#93;', 'video', '.', '-']
+  let seed = 0xadd5
+  const random = (below: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return (seed >>> 8) % below
+  }
+  for (let run = 0; run < 20000; run++) {
+    let address = random(2) === 0 ? '/' : 'https://e.com/'
+    for (let part = random(14); part >= 0; part--) address += pieces[random(pieces.length)]
+    const input = random(2) === 0 ? `<a href="${address}">t</a>` : `<img src="${address}" alt="${address}">`
+    const once = clean(input)
+    assert.equal(clean(once), once, `run ${run}: ${JSON.stringify(input)}`)
+    assert.deepEqual(findShortcodes(once).removed, [], `run ${run}: ${JSON.stringify(input)}`)
+  }
 })
 
 /** The text a reader sees, without white space. */

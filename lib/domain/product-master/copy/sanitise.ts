@@ -11,8 +11,8 @@
  *   src          https and site-relative paths
  *   dropped      with their content: script, style, iframe, svg, math and the others in RAW_TEXT and DROPPED_CONTAINERS. Any other tag loses only itself (a block element leaves a line break).
  *   inline       an inline element open around a block is opened again inside it, and none is written without text or a picture.
- *   shortcodes   recognised BY NAME, never by form: the names WordPress and WooCommerce register (SHORTCODE_NAMES) and those the caller adds, in any case, except SHORTCODE_ALLOWLIST. Their opening,
- *                closing and self-closing forms are removed (enclosed content stays), judged on the text a reader sees, so tags inside the brackets do not hide them; also in alt, and an
+ *   shortcodes   recognised BY NAME, never by form: the names WordPress and WooCommerce register (SHORTCODE_NAMES) and those the caller adds, exactly as written there, except SHORTCODE_ALLOWLIST. Their opening,
+ *                closing and self-closing forms are removed (enclosed content stays), judged on the text a reader sees, so inline tags inside the brackets do not hide them (brackets in two blocks are not a pair); also in alt, and an
  *                address that holds one is refused. EVERY OTHER BRACKET STAYS as written: product texts hold printer configuration such as "[stepper_z]" and "[tmc2209 stepper_x]".
  */
 
@@ -110,29 +110,46 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : char === '>' ? '&gt;' : char === '"' ? '&quot;' : '&#39;'))
 }
 
+/** An empty line: the end of a paragraph in plain text. No shortcode is read across one. */
+const BLANK_LINE = /\n[\t\f ]*\n/
+const literal = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** A place where a block begins or ends: the position in the text, and the block that holds what follows. */
+type Break = { at: number; block: number }
+
 /** What has been found of shortcodes: the names taken out, and the brackets that look like a shortcode of a name nobody listed. */
 class Shortcodes {
   readonly removed = new Set<string>()
   readonly unknown = new Set<string>()
-  private readonly known: ReadonlySet<string>
+  /** A listed name as WordPress reads one: exactly as written, and not followed by a letter, a digit, `_` or `-`. */
+  private readonly known: RegExp
   /** Unknown opening brackets seen, by name in lower case: a closing one later makes the pair worth reporting. */
   private readonly opened = new Map<string, string>()
 
   constructor(furtherNames: readonly string[]) {
-    this.known = new Set([...SHORTCODE_NAMES, ...furtherNames].map((name) => name.toLowerCase()))
+    const names = [...SHORTCODE_NAMES, ...SHORTCODE_ALLOWLIST, ...furtherNames].filter((name) => name !== '')
+    this.known = new RegExp(`(?:${names.sort((a, b) => b.length - a.length).map(literal).join('|')})(?![A-Za-z0-9_-])`, 'y')
   }
 
-  /** Whether this bracket, from `[` to `]` with no bracket inside, is to be removed. */
+  /** The listed name a bracket opens or closes, or null. */
+  private nameOf(bracket: string): string | null {
+    this.known.lastIndex = bracket.startsWith('[/') ? 2 : 1
+    return this.known.exec(bracket)?.[0] ?? null
+  }
+
+  /** Whether this bracket, from `[` to `]`, is to be removed. */
   private judge(bracket: string): boolean {
+    if (BLANK_LINE.test(bracket)) return false
+    const listed = this.nameOf(bracket)
+    if (listed !== null) {
+      if (SHORTCODE_ALLOWLIST.includes(listed)) return false
+      this.removed.add(listed)
+      return true
+    }
     const match = /^\[(\/?)([A-Za-z0-9_-]+)(\s[^[\]]*|\/)?\]$/.exec(bracket)
     if (!match) return false
     const [, closing, name, args = ''] = match
     const key = name.toLowerCase()
-    if (SHORTCODE_ALLOWLIST.includes(key)) return false
-    if (this.known.has(key)) {
-      this.removed.add(name)
-      return true
-    }
     if (closing) {
       const opening = this.opened.get(key)
       if (opening !== undefined) this.unknown.add(opening)
@@ -144,30 +161,57 @@ class Shortcodes {
   }
 
   /**
-   * The stretches of `text` to remove, in order. One pass: a removal can complete the brackets around it, and those are then judged by their own `]`. The brackets judged never hold another
-   * bracket, so each character is looked at once.
+   * The stretches of `text` to remove, in order. One pass: a removal can complete the brackets around it, and those are then judged by their own `]`. A bracket inside a quoted value of a listed
+   * shortcode is part of the value; otherwise the brackets judged hold no other. Nothing is matched across a block boundary (`breaks`), except that a quoted value may hold whole blocks: its
+   * quotes must stand in the same block.
    */
-  find(text: string): [number, number][] {
+  find(text: string, breaks: readonly Break[] = []): [number, number][] {
     if (!text.includes(']')) return []
     const removed: [number, number][] = []
-    const pieces = text.split(/([[\]])/)
     /** The pieces that remain: where each starts in `text`, and itself. */
     const kept: { at: number; piece: string }[] = []
-    /** The brackets that remain, in order: where each is in `kept` and whether it opens. */
-    const brackets: { index: number; open: boolean }[] = []
+    /** The brackets that remain, in order: where each is in `kept`, whether it opens, and (once asked) whether it opens a listed name. */
+    const brackets: { index: number; open: boolean; listed?: boolean }[] = []
     let at = 0
-    for (const piece of pieces) {
-      if (piece === '[') brackets.push({ index: kept.length, open: true })
-      kept.push({ at, piece })
+    let nextBreak = 0
+    let lastBreak = 0
+    let block = 0
+    /** Where the quoted value being read ends, or -1. */
+    let quotedTo = -1
+    for (const piece of text.split(/([[\]"'])/)) {
+      if (piece === '') continue
+      const start = at
       at += piece.length
-      if (piece !== ']') continue
+      while (nextBreak < breaks.length && breaks[nextBreak].at <= start) {
+        const passed = breaks[nextBreak++]
+        block = passed.block
+        if (quotedTo === -1 || passed.at > quotedTo) lastBreak = passed.at
+      }
+      if (quotedTo !== -1) {
+        kept.push({ at: start, piece })
+        if (start === quotedTo) quotedTo = -1
+        continue
+      }
       const last = brackets[brackets.length - 1]
+      if ((piece === '"' || piece === "'") && last?.open && /=\s*$/.test(kept[kept.length - 1].piece)) {
+        // wms-connector-boundary-ok: 2026-12-28: the text of the description being sanitised
+        last.listed ??= this.nameOf(kept.slice(last.index).map((part) => part.piece).join('')) !== null
+        if (last.listed) {
+          // A quote that is never closed in this block is an ordinary character.
+          const end = text.indexOf(piece, at)
+          if (end !== -1 && blockAt(breaks, nextBreak, end, block) === block && !BLANK_LINE.test(text.slice(start, end))) quotedTo = end
+        }
+      }
+      if (piece === '[') brackets.push({ index: kept.length, open: true })
+      kept.push({ at: start, piece })
+      if (piece !== ']') continue
+      const opening = brackets[brackets.length - 1]
       // wms-connector-boundary-ok: 2026-12-28: the text of the description being sanitised
-      if (last?.open && this.judge(kept.slice(last.index).map((part) => part.piece).join(''))) {
-        const from = kept[last.index].at
+      if (opening?.open && lastBreak <= kept[opening.index].at && this.judge(kept.slice(opening.index).map((part) => part.piece).join(''))) {
+        const from = kept[opening.index].at
         while (removed.length > 0 && removed[removed.length - 1][0] >= from) removed.pop()
         removed.push([from, at])
-        kept.length = last.index
+        kept.length = opening.index
         brackets.pop()
         continue
       }
@@ -179,6 +223,18 @@ class Shortcodes {
   strip(text: string): string {
     return cut(text, 0, this.find(text), { next: 0 })
   }
+}
+
+/** The block that holds position `at`: `block`, unless one of the breaks from `next` on comes before it. */
+function blockAt(breaks: readonly Break[], next: number, at: number, block: number): number {
+  let low = next
+  let high = breaks.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (breaks[middle].at <= at) low = middle + 1
+    else high = middle
+  }
+  return low === next ? block : breaks[low - 1].block
 }
 
 /** `text`, which starts at `start` of the whole, without the stretches of `ranges`. `from` remembers the first range that may still matter, so that a walk over many texts stays linear. */
@@ -217,8 +273,8 @@ export function safePublicAddress(value: string): string | null {
 
 /** The URL of an attribute. One that holds a shortcode is refused: the storefront would run it. */
 function attributeAddress(raw: string, kind: 'href' | 'src', shortcodes: Shortcodes): { url: string; otherHost: boolean } | null {
-  const value = decodeEntities(raw)
-  return shortcodes.strip(value) === value ? safeAddress(value, kind) : null
+  const address = safeAddress(decodeEntities(raw), kind)
+  return address && shortcodes.strip(address.url) === address.url ? address : null
 }
 
 /** A span of a table cell, 1 to 100, or null. */
@@ -261,14 +317,22 @@ type Event =
   | { kind: 'open'; name: string; tag: string; optional: boolean }
   | { kind: 'close'; name: string }
   | { kind: 'void'; name: string; tag: string }
-  | { kind: 'text'; value: string }
+  /** `blank`: white space only. `dropped`: the dropped block tags that this line break stands for, 1 where one opened and -1 where one closed. */
+  | { kind: 'text'; value: string; blank: boolean; dropped: number[] }
 
 /** An inline element the source has open. It is written where content arrives, also again inside a block that interrupted it. */
-type Inline = { name: string; tag: string; count: number; depth: number; written: boolean }
+type Inline = { name: string; tag: string; count: number; depth: number; blocks: number; written: boolean }
+
+/** Unlike the other inline elements, these end with the block they were opened in, as in a browser. */
+const ENDS_WITH_BLOCK: ReadonlySet<string> = new Set(['sup', 'sub', 'del'])
 
 class Writer {
   private readonly events: Event[] = []
   private readonly stack: string[] = []
+  /** For each element of the stack, whether the writer added it around something (a paragraph, a list, a row). */
+  private readonly implied: boolean[] = []
+  /** The dropped blocks (`div` and the like) that are open. */
+  private blocks = 0
   /** At most one of each name, in the order the source opened them. */
   private active: Inline[] = []
   /** The stack length under the paragraph of a table caption, while one is being written. */
@@ -285,19 +349,31 @@ class Writer {
     return top === undefined ? 'flow' : CONTEXT[top]
   }
 
-  private push(name: string, tag = `<${name}>`, optional = INLINE.has(name)): void {
+  private push(name: string, tag = `<${name}>`, optional = INLINE.has(name), implied = false): void {
     if (VOID.has(name)) {
       this.events.push({ kind: 'void', name, tag })
       return
     }
     this.events.push({ kind: 'open', name, tag, optional })
     this.stack.push(name)
+    this.implied.push(implied)
+  }
+
+  private wrap(wrappers: readonly string[]): void {
+    for (const wrapper of wrappers) this.push(wrapper, `<${wrapper}>`, false, true)
   }
 
   private popTo(length: number): void {
     while (this.stack.length > length) {
       const name = this.stack.pop()!
       this.events.push({ kind: 'close', name })
+      const implied = this.implied.pop()
+      if (!INLINE.has(name)) {
+        const inside = (inline: Inline): boolean => ENDS_WITH_BLOCK.has(inline.name) && inline.depth > this.stack.length
+        // An element the writer added is not the block they were opened in: they stay open around what comes next.
+        if (!implied) this.active = this.active.filter((inline) => !inside(inline))
+        else for (const inline of this.active) if (inside(inline)) inline.depth = this.stack.length
+      }
       // What was opened inside a cell does not go on outside it.
       if (name === 'td' || name === 'th') this.active = this.active.filter((inline) => inline.depth <= this.stack.length)
     }
@@ -320,14 +396,34 @@ class Writer {
     }
   }
 
-  addText(value: string): void {
+  addText(value: string, dropped?: 1 | -1): void {
     const clean = lineFeeds(value).replace(CONTROLS, '')
     if (clean === '') return
-    if (HAS_CONTENT.test(clean)) {
-      for (const wrapper of WRAPPERS[this.context()]) this.push(wrapper)
+    const blank = !HAS_CONTENT.test(clean)
+    if (!blank) {
+      this.wrap(WRAPPERS[this.context()])
       this.writeInline()
     }
-    this.events.push({ kind: 'text', value: clean })
+    // White space in a row is kept as one event, so that nothing ever walks back over more than one.
+    const last = this.events[this.events.length - 1]
+    if (blank && last?.kind === 'text' && last.blank) {
+      last.value += clean
+      if (dropped) last.dropped.push(dropped)
+    } else this.events.push({ kind: 'text', value: clean, blank, dropped: dropped ? [dropped] : [] })
+  }
+
+  /** A dropped block tag: it leaves a line break, and a `sup`, `sub` or `del` opened in the block ends with it. */
+  private dropBlock(closing: boolean): void {
+    if (!closing) {
+      this.addText('\n', 1)
+      this.blocks++
+      return
+    }
+    if (this.blocks > 0) {
+      for (const inline of this.active.filter((each) => ENDS_WITH_BLOCK.has(each.name) && each.blocks >= this.blocks)) this.endInline(inline.name)
+      this.blocks--
+    }
+    this.addText('\n', -1)
   }
 
   private endInline(name: string): void {
@@ -342,17 +438,14 @@ class Writer {
     if (tag === null) return
     const open = this.active.find((inline) => inline.name === name)
     if (open) open.count++
-    else this.active.push({ name, tag, count: 1, depth: this.stack.length, written: false })
+    else this.active.push({ name, tag, count: 1, depth: this.stack.length, blocks: this.blocks, written: false })
   }
 
   /** A caption of a table that holds nothing yet is written as a paragraph before it; the table is opened again after. */
   private openCaption(): void {
     let index = this.events.length - 1
-    while (index >= 0) {
-      const event = this.events[index]
-      if (event.kind !== 'text' || HAS_CONTENT.test(event.value)) break
-      index--
-    }
+    const trailing = this.events[index]
+    if (trailing?.kind === 'text' && trailing.blank) index--
     const last = this.events[index]
     if (this.stack[this.stack.length - 1] !== 'table' || last?.kind !== 'open' || last.name !== 'table') {
       this.addText('\n')
@@ -361,6 +454,7 @@ class Writer {
     // Only white space follows the table's tag.
     this.events.splice(index, 1)
     this.stack.pop()
+    this.implied.pop()
     this.caption = this.stack.length
     this.push('p', '<p>', true)
   }
@@ -380,7 +474,7 @@ class Writer {
       return
     }
     if (!ALLOWED.has(name)) {
-      if (BLOCKS.has(name)) this.addText('\n')
+      if (BLOCKS.has(name)) this.dropBlock(false)
       return
     }
     const tag = openingTag(name, attributes, this.shortcodes)
@@ -426,7 +520,7 @@ class Writer {
     }
     wrappers ??= WRAPPERS[this.context()]
     if (this.stack.length + wrappers.length + 1 + (ROOM[name] ?? 0) > MAX_DEPTH) return
-    for (const wrapper of wrappers) this.push(wrapper)
+    this.wrap(wrappers)
     if (name === 'img') this.writeInline()
     this.push(name, tag)
   }
@@ -446,7 +540,7 @@ class Writer {
     const tablePart = name === 'thead' || name === 'tbody' || name === 'tr' || name === 'td' || name === 'th'
     if (tablePart || name === 'table') this.endCaption()
     if (!ALLOWED.has(name) || VOID.has(name)) {
-      if (BLOCKS.has(name)) this.addText('\n')
+      if (BLOCKS.has(name)) this.dropBlock(true)
       return
     }
     // An end tag closes nothing outside the table it is in (or, for an ordinary element, outside its cell or caption).
@@ -466,9 +560,27 @@ class Writer {
   end(): string {
     this.endCaption()
     this.popTo(0)
-    for (const event of this.events) if (event.kind === 'text') event.value = event.value.replace(LONE_SURROGATE, '')
+    /** Where in the joined text a block begins or ends, and which block holds what follows. */
+    const breaks: Break[] = []
+    const blocks = [0]
+    let made = 0
+    let length = 0
+    const enter = (change: number): void => {
+      if (change === 1) blocks.push(++made)
+      else if (change === -1 && blocks.length > 1) blocks.pop()
+      breaks.push({ at: length, block: blocks[blocks.length - 1] })
+    }
+    for (const event of this.events) {
+      if (event.kind === 'text') {
+        event.value = event.value.replace(LONE_SURROGATE, '')
+        for (const change of event.dropped) enter(change)
+        length += event.value.length
+      } else if (!INLINE.has(event.name) && (event.kind !== 'void' || event.name === 'hr')) {
+        enter(event.kind === 'open' ? 1 : event.kind === 'close' ? -1 : 0)
+      }
+    }
     // wms-connector-boundary-ok: 2026-12-28: the text of the description being sanitised
-    const ranges = this.shortcodes.find(this.events.map((event) => (event.kind === 'text' ? event.value : '')).join(''))
+    const ranges = this.shortcodes.find(this.events.map((event) => (event.kind === 'text' ? event.value : '')).join(''), breaks)
 
     const out: string[] = []
     const open: { tag: string; optional: boolean; written: boolean }[] = []
@@ -488,14 +600,22 @@ class Writer {
       }
       waiting = 0
     }
+    /** A `[` has been written in this block. */
+    let bracket = false
     for (const event of this.events) {
       if (event.kind === 'text') {
-        const value = cut(event.value, offset, ranges, from)
+        let value = cut(event.value, offset, ranges, from)
         offset += event.value.length
         if (value === '') continue
+        // A dropped block leaves nothing but its line break. Where a bracket stands open in front of it, the break is made a blank line, so that the stored text is read the same way again.
+        if (event.dropped.length > 0 && bracket) value += '\n'
+        bracket ||= value.includes('[')
         if (HAS_CONTENT.test(value)) writeOpen()
         write(`${afterPre && value.startsWith('\n') ? '\n' : ''}${escapeHtml(value)}`)
-      } else if (event.kind === 'void') {
+        continue
+      }
+      if (!INLINE.has(event.name) && (event.kind !== 'void' || event.name === 'hr')) bracket = false
+      if (event.kind === 'void') {
         if (event.name === 'img') writeOpen()
         write(event.tag)
       } else if (event.kind === 'open') {
