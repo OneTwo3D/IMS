@@ -202,6 +202,19 @@ test('goods returned after reopening with a refund that first fails: the retry r
   }))
 })
 
+test('goods partly booked in before the retry of a refund made after reopening: the rest is reversed once', { skip }, async () => {
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await shippedRefundedReopened(s)
+    const refundId = await s.refundWaiting(2, { inIms: true })
+    await s.arrive(1)
+    await s.retry(refundId)
+    assert.deepEqual(await s.restockJournal(), { '1200': 4, '4900': -4 }, 'the unit booked in by the warehouse')
+    assert.equal(await s.net('5000'), 16, 'the other unit reversed out of COGS, once')
+    assert.equal(await s.net('1200'), -16)
+    assert.equal(await s.returnedOnHand(), 2)
+  }))
+})
+
 /** The allocation record lost: a full refund cannot prove its Allocated Inventory basis and keeps the A2 mark. */
 test('an order that kept its allocation mark is not costed out of Inventory a second time; it is named', { skip }, async () => {
   await withShopOrder({}, async (s) => {
