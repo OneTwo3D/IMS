@@ -61,7 +61,7 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
   const { CANCELLED_ORDER_REFUND_REFUSAL } = await import('@/lib/domain/sales/cancelled-order-refund')
   const { readRefundBeforeCancel } = await import('@/lib/domain/sales/refund-before-cancel')
   const { canRefundOrder } = await import('@/lib/domain/sales/fulfilment-summary')
-  const { buildRefundRequest, refundableShippingNet } = await import('@/lib/domain/sales/sales-order-money-view')
+  const { buildRefundRequest } = await import('@/lib/domain/sales/sales-order-money-view')
   const { euCreditNoteSchemePostingRefusal, finalSchemeAndPolicyCheck } = await import('@/lib/connectors/xero/scheme-posting-check')
   const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
   const { GET } = await import('@/app/api/credit-note/[id]/route')
@@ -138,10 +138,10 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     const prior = order.refunds.flatMap((refund) => refund.lines)
     const offered = canRefundOrder({
       status: order.status, refundStatus: order.refundStatus, partlyShipped: order.partlyShipped === true, exchangeOffered: false,
-      refundBeforeCancel: order.refundBeforeCancel,
+      refundBeforeCancel: order.refundBeforeCancel, amountLeft: (order.refundAmountLeft ?? 0) > 0,
       booked: { hasPayment: order.payments.some((payment) => !payment.refundId), hasInvoice: Boolean(order.invoiceNumber), paidAt: order.paidAt ? new Date(order.paidAt) : null },
     })
-    const shippingLeft = order.refundBeforeCancel ? refundableShippingNet(order.shippingForeign, prior) : 0
+    const shippingLeft = order.refundShippingLeft ?? 0
     const moneyOrder = {
       pricesIncludeVat: order.amountsIncludeVat, taxRatePercent: order.taxRatePercent, subtotalForeign: order.subtotalForeign, discountAmount: order.discountAmount,
       shippingForeign: order.shippingForeign, taxForeign: order.taxForeign, totalForeign: order.totalForeign, storeCreditForeign: order.storeCreditForeign, fxRateToBase: order.fxRateToBase,
@@ -198,6 +198,7 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     assert.equal((await held(made)).reserved, made.units, 'the order holds its stock')
     assert.ok(made.order.shippingForeign.toNumber() > 0, 'shipping is charged')
     await refused(made)
+    assert.equal((await page(made)).shippingLeft, made.order.shippingForeign.toNumber(), 'the whole shipping charge is offered')
     const { note, total } = await refund(made, 1000, true)
     assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'FULL')
     assert.deepEqual([note.orderTotal, total], [made.total, made.total], 'the credit note totals what the posted invoice totals')
