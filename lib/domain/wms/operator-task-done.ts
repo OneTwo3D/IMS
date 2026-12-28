@@ -109,7 +109,7 @@ export async function completeWmsOperatorTask(params: {
           : task.reason === 'MERGE_HOLD' || task.reason === 'MERGE_HOLD_OVERDUE' || task.reason === 'MERGE_HOLD_WITHDRAWAL'
             ? `Operator task done for order ${orderLabel} on warehouse order ${task.externalOrderId}: merge hold, marked done by a person. IMS did not release or change the hold; it clears when the warehouse order leaves the held status.`
           : task.reason === 'CANCELLED_POSTED_INVOICE'
-            ? `Operator task done for order ${orderLabel}: the posted invoice (${task.externalOrderId}) was credited by hand, marked done by a person. IMS did not check the ledger.`
+            ? `Operator task done for order ${orderLabel}: cancelled order with a posted invoice (${task.externalOrderId}), marked done by a person. IMS did not check the ledger.`
           : isRefundDeleteTaskReason(task.reason)
             ? `Operator task done for order ${orderLabel}: refund delete (${task.reason === 'REFUND_DELETE_VOID_STUCK' ? 'the credit note void gave up' : 'credit note voided in Xero, IMS refund standing'}), marked done by a person. IMS changed nothing in Xero, the warehouse or the refund.`
           : `Operator task done for order ${orderLabel} on warehouse order ${task.externalOrderId}: the query was raised in the warehouse's system.`,

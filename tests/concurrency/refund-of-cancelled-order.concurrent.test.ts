@@ -463,7 +463,8 @@ test('a manual cancel is refused for an invoice recorded as posted by an operato
     const refused = await cancelByHand(w)
     say(t, 'refused', refused)
     assert.equal(refused.success, false)
-    assert.match((refused as { error: string }).error, new RegExp(`operator recorded .*xero.*document ${typedDocument(w.s.orderId)}.*Refund the order in full first`))
+    const document = typedDocument(w.s.orderId)
+    assert.match((refused as { error: string }).error, new RegExp(`operator recorded .*xero.*document ${document}.*If it stands there, refund the order in full.*allocate it to ${document}.*do not refund for that reason alone.*cannot correct the recorded id yet`))
     assert.equal(await statusOf(w), before, 'nothing changed')
     // The step the refusal names: offered on an order with no shop, and it raises the credit note.
     const { readRefundBeforeCancel } = await import('@/lib/domain/sales/refund-before-cancel')
@@ -489,7 +490,7 @@ test('a shop cancel follows the shop and asks for the operator-recorded invoice 
     const [open] = await task(w)
     say(t, 'task', open)
     assert.equal(open?.status, 'OPEN')
-    assert.match(open!.queryText, new RegExp(`operator recorded .*xero.*document ${typedDocument(w.s.orderId)}`))
+    assert.match(open!.queryText, new RegExp(`operator recorded .*xero.*document ${typedDocument(w.s.orderId)}.*allocate.*raise no credit note.*cannot correct the recorded id yet`))
     assert.equal((await w.deliverShopRefund()).outcome, 'quarantined-refusal')
     const park = await parkRow(w)
     const { recordRefundParkManually, getExceptionInboxData } = await exceptions()

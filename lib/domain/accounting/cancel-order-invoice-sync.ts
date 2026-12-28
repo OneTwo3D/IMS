@@ -169,18 +169,20 @@ export async function findPostedSalesInvoiceSync(
 
 /** What a MANUAL cancellation of an order with a posted invoice is told. Every step named here is one the operator can take. */
 export function cancelWithPostedInvoiceMessage(invoice: PostedSalesInvoice): string {
-  const posted = invoice.operatorDocumentId
-    ? `An operator recorded this order's invoice as posted to ${invoice.connector} (document ${invoice.operatorDocumentId})`
-    : `This order's invoice is already posted to ${invoice.connector} (${invoice.id})`
-  return `${posted}, and cancelling the order neither voids it nor credits it, so the receivable and its revenue deferral would stay in the ledger. Refund the order in full first (the refund raises the credit note), then cancel it.`
+  const { connector, operatorDocumentId: document } = invoice
+  if (document) {
+    return `An operator recorded this order's invoice as posted to ${connector} (document ${document}), and cancelling the order neither voids it nor credits it. Check that document in ${connector} first. If it stands there, refund the order in full (the refund raises the credit note; IMS does not allocate it to that document, so allocate it to ${document} in ${connector}, or, if that invoice is already paid there, record the repayment against the credit note), then cancel the order. If the id is wrong, or the document was voided or deleted there, do not refund for that reason alone: the credit note would credit nothing. IMS cannot correct the recorded id yet.`
+  }
+  return `This order's invoice is already posted to ${connector} (${invoice.id}), and cancelling the order neither voids it nor credits it, so the receivable and its revenue deferral would stay in the ledger. Refund the order in full first (the refund raises the credit note), then cancel it.`
 }
 
 /** What the operator task for a STOREFRONT cancellation of an order with a posted invoice says. The one refund IMS records on a cancelled order is a parked WooCommerce one, by a person ("Record manually"). */
 export function cancelledWithPostedInvoiceTaskText(invoice: PostedSalesInvoice, orderNumber: string): string {
-  const posted = invoice.operatorDocumentId
-    ? `an operator recorded its invoice as posted to ${invoice.connector} (document ${invoice.operatorDocumentId})`
-    : `its invoice is posted to ${invoice.connector} (${invoice.id})`
-  return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront while ${posted}. IMS raised no void or credit note and cannot refund a cancelled order, so the invoice must be credited: raise a credit note against it in ${invoice.connector} by hand. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, so do one or the other, never both. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
+  const { connector, operatorDocumentId: document } = invoice
+  if (document) {
+    return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront, and an operator recorded its invoice as posted to ${connector} (document ${document}). IMS never read that document, raised no void or credit note and cannot refund a cancelled order. Check ${document} in ${connector}. If it stands there, credit it: raise a credit note by hand and allocate it to ${document}. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, which IMS does not allocate to ${document}, so allocate it in ${connector}. Do one or the other, never both. If ${document} is already paid, record the repayment against the credit note instead of allocating it. If the id is wrong, or the document was voided or deleted there, raise no credit note, do not use "Record manually", and mark this task done: IMS cannot correct the recorded id yet. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
+  }
+  return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront while its invoice is posted to ${connector} (${invoice.id}). IMS raised no void or credit note and cannot refund a cancelled order, so the invoice must be credited: raise a credit note against it in ${invoice.connector} by hand. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, so do one or the other, never both. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
 }
 
 /**
