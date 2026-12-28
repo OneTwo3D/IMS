@@ -70,7 +70,8 @@ function refundsWholeInvoice(refund: ReversingRefund, order: OrderAmounts, invoi
 
 /**
  * The `orderTotal` a credit note carries: the invoice's own, for a chargeback, or for the order's single FULL refund when that refund's amount is the invoice total.
- * "FULL" alone is not enough: a rounding allowance of the net total may still be left, and the net total is of what was paid after store credit.
+ * "FULL" alone is not enough: a rounding allowance of the net total may still be left. The VAT proportion above is taken from the order's money total, without
+ * store credit used on it: on such an order it overstates a refund's VAT, so no order total is carried (IMS posts no invoice of such an order).
  */
 export async function fullReversalOrderTotal(
   client: InvoiceSyncRowReader,
