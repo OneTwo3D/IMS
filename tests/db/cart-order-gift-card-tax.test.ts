@@ -282,25 +282,37 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await t.test('partly as store credit: both halves come to what was paid', async () => {
       const made = await ordered({ country: 'DE' })
       await post(made)
-      const total = Number(made.order.totalForeign)
+      assert.equal(made.order.totalForeign.toFixed(2), '83.86')
       const issued: string[] = []
       const done = await cancelWithRefund({
         orderId: made.order.id, lines: 'all', source: 'SHOP_CANCEL', key: `cwr-${made.order.id}`, actorId: null,
-        amounts: Number(made.order.shippingForeign) > 0 ? [{ kind: 'SHIPPING', agreedNet: made.order.shippingForeign }] : [],
+        amounts: [{ kind: 'SHIPPING', agreedNet: made.order.shippingForeign }],
         beforeRefund: async () => ({ storeCreditGrossForeign: '10.00' }),
         issueStoreCredit: async (_tx, credit) => { issued.push(credit.grossForeign) },
       })
       assert.deepEqual(issued, ['10.00'])
-      const credit = await db.salesOrderRefund.findUniqueOrThrow({ where: { id: done.refundIds[0]! }, select: { storeCreditRefund: true } })
-      assert.equal(credit.storeCreditRefund, true)
-      // Store credit is paid with the refund, so its credit note is queued at once.
-      const note = (await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: done.refundIds[0]! } })).payload as unknown as Payload
-      await postableNote(note)
-      // A part is never rounded to the invoice's total.
-      assert.equal(note.orderTotal, undefined)
+      assert.deepEqual([done.next, done.refundIds.length, done.notCovered], ['none', 2, undefined], JSON.stringify(done))
+      const rows = await db.salesOrderRefund.findMany({ where: { orderId: made.order.id }, orderBy: { storeCreditRefund: 'desc' } })
+      assert.deepEqual(
+        rows.map((r) => [r.storeCreditRefund, r.paymentState, r.statedGrossForeign?.toFixed(2), r.totalForeign.toString()]),
+        [[true, 'SETTLED', '10.00', '9.3275'], [false, 'WAITING', '73.86', '68.8925']],
+      )
+      const refunded = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, select: { refundStatus: true } })
+      assert.equal(refunded.refundStatus, 'FULL')
       const { readOwedCaseRests } = await import('@/lib/domain/returns/case-shop-payment-rest')
-      const owed = await readOwedCaseRests(db, done.caseId)
-      assert.deepEqual(owed.map((rest) => rest.grossForeign), done.next === 'rest_owed' ? [(total - 10).toFixed(2)] : [], done.next)
+      assert.deepEqual(await readOwedCaseRests(db, done.caseId), [])
+      // Store credit is paid with the refund, so its credit note is queued at once; the money half's when its payment is recorded.
+      const credit = (await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: rows[0]!.id } })).payload as unknown as Payload
+      const money = await paidNote(done.caseId, rows[1]!.id)
+      // The card's 50.00, on No VAT, shared between the two notes.
+      onNoVat(credit, [5.9624])
+      onNoVat(money, [44.0376])
+      for (const note of [credit, money]) {
+        await postableNote(note)
+        // A part is never rounded to the invoice's total.
+        assert.equal(note.orderTotal, undefined)
+      }
+      assert.deepEqual([credit, money].map((note) => predictedUntaxedTotal(note as never)!.toFixed(2)), ['10.00', '73.86'])
     })
   })
 
