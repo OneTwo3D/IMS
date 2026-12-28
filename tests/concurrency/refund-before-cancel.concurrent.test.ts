@@ -3,13 +3,14 @@ import './no-warehouse-connected'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { canRefundOrder } from '@/lib/domain/sales/fulfilment-summary'
-import { buildRefundRequest, refundableShippingNet } from '@/lib/domain/sales/sales-order-money-view'
+import { buildRefundRequest } from '@/lib/domain/sales/sales-order-money-view'
 import { openShopRefundRig, shopRefundScenario, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**
  * AN UNSHIPPED ORDER WITHOUT A SHOP LINK, ITS INVOICE POSTED: Cancel waits for a refund, so the order page offers one. Through the
  * page's own rule and request builder and the app's own refund and status actions: the refund (shipping included) and the cancel
  * leave the receivable, sales, VAT, 2100, 1210 and 1200 at zero and nothing reserved.
+ * The same page gives the shipping charge back on any order that still has it to refund, shipped or marked fully refunded included.
  * 5 ordered at 10, cost 4, VAT 20%, discount 5, shipping 6: invoice net 51, gross 61.20. Real Postgres.
  * Gated behind RUN_DB_CONCURRENCY_TESTS=1.
  */
@@ -98,9 +99,10 @@ async function page(s: ShopRefundScenario) {
     offered: canRefundOrder({
       status: order.status, refundStatus: order.refundStatus, partlyShipped: order.partlyShipped === true, exchangeOffered: false,
       refundBeforeCancel: order.refundBeforeCancel,
+      amountLeft: (order.refundAmountLeft ?? 0) > 0,
       booked: { hasPayment: order.payments.some((payment) => !payment.refundId), hasInvoice: Boolean(order.invoiceNumber), paidAt: order.paidAt ? new Date(order.paidAt) : null },
     }),
-    shippingLeft: order.refundBeforeCancel ? refundableShippingNet(order.shippingForeign, prior) : 0,
+    shippingLeft: order.refundShippingLeft ?? 0,
     request: (qty: number, shippingNet: number) => {
       // Built as the page builds it (moneyViewOrderOf).
       const moneyOrder = {
@@ -184,7 +186,8 @@ for (const situation of SITUATIONS) {
       const refused = await cancel(s)
       assert.match(refused.error ?? '', /Refund the order in full first/)
       await refund(s, 5, true)
-      assert.equal((await page(s)).offered, false, 'a full refund leaves nothing to offer')
+      const done = await page(s)
+      assert.equal(done.offered, false, `a full refund leaves nothing to offer: ${done.order.refundStatus} ${done.order.refundAmountLeft} ${done.order.status}`)
       await cancelAndClose(s)
     })
   })
@@ -230,6 +233,7 @@ test('unchanged by the threshold (passes with the old one too): a return case st
     const opened = await service.openReturnCase({ orderId: s.orderId, kind: 'REFUND_ONLY', idempotencyKey: `ship-${s.orderId}`, amounts: [{ kind: 'SHIPPING', agreedNet: 5.99 }] }, 'SUPPORT', new Date())
     try {
       await service.approveReturnCase(opened.id, { actorId: null }, new Date())
+      assert.equal((await page(s)).shippingLeft, 5.99, 'the order page still offers it with return cases on')
       const proposal = await previewCaseRefund(opened.id)
       assert.deepEqual([proposal.totalForeign, proposal.rows.map((row) => row.kind)], [5.99, ['shipping']])
     } finally {
@@ -269,5 +273,62 @@ test('waiting for payment with no payment, receipt or invoice number: the page a
     assert.equal(shown.offered, false)
     const result = await (await actions()).createRefund(s.orderId, shown.request(5, 6).lines, 'Customer refund')
     assert.match(result.error ?? '', /still waiting for payment/)
+  })
+})
+
+const shippingRow = (amount: number) => [{ lineId: null, productId: null, description: 'Shipping', qty: 0, totalForeign: amount, totalBase: amount, lineKind: 'shipping' as const }]
+
+for (const link of [undefined, 'imported' as const]) {
+  test(`a shipped order${link ? ' from a shop' : ''}: the dialog offers the shipping left, and the server gives no more than that`, { skip }, async () => {
+    await withOrder({ link }, async (s) => {
+      // A shop order without a discount: shipping VAT on a discounted imported order is a rule of its own, not under test here.
+      if (link) await s.db.salesOrder.update({ where: { id: s.orderId }, data: { discountAmount: 0, taxForeign: 11.2, taxBase: 11.2, totalForeign: 67.2, totalBase: 67.2 } })
+      await s.ship(5)
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { status: 'SHIPPED' } })
+      const actionsNow = await actions()
+      await refund(s, 5, false)
+      const shown = await page(s)
+      assert.deepEqual([shown.order.refundStatus, shown.offered, shown.shippingLeft], ['PARTIAL', true, 6])
+      const over = await actionsNow.createRefund(s.orderId, shippingRow(6.5), 'more than was charged')
+      assert.deepEqual([over.success, over.error], [false, 'Refund total would exceed order total'])
+      await refund(s, 0, true)
+      const after = await page(s)
+      assert.deepEqual([after.order.refundStatus, after.offered, after.shippingLeft], ['FULL', false, 0])
+      const twice = await actionsNow.createRefund(s.orderId, shippingRow(6), 'twice')
+      assert.deepEqual([twice.success, twice.error], [false, 'Refund total would exceed order total'])
+    })
+  })
+}
+
+test('the server caps the shipping charge at what is left of it, while the order still has more to give', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const result = await (await actions()).createRefund(s.orderId, shippingRow(8), 'more than the shipping')
+    assert.equal(result.success, false)
+    assert.match(result.error ?? '', /shipping/)
+  })
+})
+
+test('marked fully refunded by the old ratio rule, with the shipping left: the page shows Refund and nothing stored is changed', { skip }, async () => {
+  await withOrder({ large: true }, async (s) => {
+    await refund(s, 5, false)
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { refundStatus: 'FULL' } })
+    const shown = await page(s)
+    assert.deepEqual([shown.offered, shown.shippingLeft, shown.order.refundAmountLeft], [true, 5.99, 5.99])
+    assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId } })).refundStatus, 'FULL', 'reading the page changes nothing')
+    await refund(s, 0, true)
+    const after = await page(s)
+    assert.deepEqual([after.order.refundStatus, after.offered, after.shippingLeft, after.order.refundAmountLeft], ['FULL', false, 0, 0])
+  })
+})
+
+test('an order a penny short of its parts: the shipping the page offers is what the server takes', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    // Goods 50.00 and shipping 6.00 on a net of 55.99.
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { discountAmount: 0, taxForeign: 11.2, taxBase: 11.2, totalForeign: 67.19, totalBase: 67.19 } })
+    await refund(s, 5, false)
+    assert.equal((await page(s)).shippingLeft, 5.99)
+    const full = await (await actions()).createRefund(s.orderId, shippingRow(6), 'the whole charge')
+    assert.deepEqual([full.success, full.error], [false, 'Refund total would exceed what the order was paid in its own currency.'])
+    await refund(s, 0, true)
   })
 })

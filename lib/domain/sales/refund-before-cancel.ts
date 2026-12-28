@@ -2,7 +2,7 @@
  * Whether an unshipped order can only be cancelled after a refund made IN IMS: its invoice is posted (so Cancel is refused until the
  * order is refunded in full, see cancelSalesOrderFulfillmentState), no shop can refund it (an imported shop order is refunded in the
  * shop) and return cases are off (on, a case is the way). The order page passes the answer to `canRefundOrder`, which adds the
- * server's own status rule, and offers the refund of the shipping charge with it.
+ * server's own status rule.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { isInvoiceGoneDeferral } from '@/lib/domain/accounting/invoice-basis-deferral'

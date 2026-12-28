@@ -81,11 +81,13 @@ export function canRefundOrder(input: {
   exchangeOffered: boolean
   /** An unshipped order whose Cancel waits for a refund made in IMS (see `readRefundBeforeCancel`). */
   refundBeforeCancel?: boolean
+  /** The order is marked fully refunded and still has an amount left beyond the rounding allowance (see `refundLeftToOffer`). */
+  amountLeft?: boolean
   /** The payment facts the server's status rule reads, for an order still waiting for payment. */
   booked?: Parameters<typeof manualRefundStatusRefusal>[1]
 }): boolean {
   if (input.refundStatus === 'PARTIAL' || input.exchangeOffered) return true
-  if (input.refundStatus === 'FULL') return false
+  if (input.refundStatus === 'FULL') return input.amountLeft === true && input.status !== 'CANCELLED' && manualRefundStatusRefusal(input.status, input.booked) === null
   if (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(input.status)) return true
   if (input.refundBeforeCancel && input.status !== 'CANCELLED' && manualRefundStatusRefusal(input.status, input.booked) === null) return true
   return input.partlyShipped && statusAcceptsManualRefund(input.status)
