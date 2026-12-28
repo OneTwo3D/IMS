@@ -156,10 +156,10 @@ export function groupBShipmentBelongsToPass(
  * Whether Group B will ever cost a dispatched, not yet journaled shipment of this order: by the paid pass (the order is
  * deferred, or Group A1 will defer it) or by the direct one. Both need the invoice IMS raised (`accountingInvoiceId`), and
  * an order already deferred carries one by construction. An order with neither is never journaled, so nothing may be
- * reversed against it.
+ * reversed against it. Nor is one that carries the A2 stamp without the A1 stamp (`loadOrdersNeitherPassCosts`).
  */
-export function groupBWillCostDispatched(order: { revenueDeferredDate: Date | null; accountingInvoiceId: string | null }): boolean {
-  return order.revenueDeferredDate !== null || order.accountingInvoiceId !== null
+export function groupBWillCostDispatched(order: { revenueDeferredDate: Date | null; inventoryAllocatedDate: Date | null; accountingInvoiceId: string | null }): boolean {
+  return order.revenueDeferredDate !== null || (order.inventoryAllocatedDate === null && order.accountingInvoiceId !== null)
 }
 
 /**

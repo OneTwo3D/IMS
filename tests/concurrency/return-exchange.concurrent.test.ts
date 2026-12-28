@@ -345,6 +345,11 @@ test('the gates refuse and write nothing: dispatched, a warehouse that cannot am
   await db.salesOrder.update({ where: { id: booked }, data: { revenueDeferredDate: new Date() } })
   await attempt(booked, 'booked ahead', /daily accounting batch has already booked/)
 
+  // Deferred once, the mark since cleared by a full refund that was undone: still booked ahead.
+  const reopened = await createConfirmed(w, [{ p: 'p1', qty: 2 }])
+  await db.salesOrder.update({ where: { id: reopened }, data: { unearnedRevenueAmount: 24 } })
+  await attempt(reopened, 'deferred once', /daily accounting batch has already booked/)
+
   const unposted = await createConfirmed(w, [{ p: 'p1', qty: 2 }])
   await db.accountingSyncLog.create({ data: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: unposted, connector: 'xero', status: 'PENDING', payload: {} } as never })
   await attempt(unposted, 'invoice queued but not posted', /has not been posted yet/)

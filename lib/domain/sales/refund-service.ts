@@ -900,7 +900,7 @@ async function restockOwedRefundReturnTx(
   refund: Parameters<typeof refundRestockIsOwed>[1] & { createdAt: Date; externalRefundId: number | null; lines: ReadonlyArray<{ id: string; costLayerSnapshot: Prisma.JsonValue | null }> },
   replayLines: CreatedRefundLine[],
   /** Set where no reversal is recorded yet: the order, to say whether the nightly batch will let a later retry finish. */
-  waitingOrder?: { revenueDeferredDate: Date | null; accountingInvoiceId: string | null },
+  waitingOrder?: { revenueDeferredDate: Date | null; inventoryAllocatedDate: Date | null; accountingInvoiceId: string | null },
 ): Promise<{ ok: true; returnedRows: Array<{ productId: string; sku: string; qty: number }> } | { ok: false; error: string }> {
   if (!(await refundRestockIsOwed(tx, refund))) return { ok: true, returnedRows: [] }
   const entries = refund.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot)
@@ -2395,6 +2395,7 @@ async function stageRefundAccountingReversals(
         // that did not exist when the open balance below was written. See the netting there.
         allocationReversalAmount: true,
         revenueDeferredDate: true,
+        inventoryAllocatedDate: true,
         accountingInvoiceId: true,
         allocations: {
           // A refund of unshipped units takes its cost from the first row that still has some, so the order is fixed.
@@ -8085,6 +8086,7 @@ export async function retrySalesOrderRefundAccounting(
               status: true,
               refundStatus: true,
               revenueDeferredDate: true,
+              inventoryAllocatedDate: true,
               unearnedRevenueAmount: true,
               revenueDeferralUnwoundAmount: true,
               // o3d-w00 (Codex r8 #4): the order's own money snapshot, so the retry can re-run the

@@ -247,6 +247,124 @@ test('unshipped, the reversal never queued, the full refund deleted: the stuck U
   }))
 })
 
+/** A2 posts, then the allocation record is lost: a full refund cannot prove the basis and keeps the A2 mark. */
+async function batchThenLoseAllocationRecord(s: ShopRefundScenario) {
+  await s.batch()
+  await s.db.salesOrder.update({ where: { id: s.orderId }, data: { allocationBatchSyncLogId: null, allocationBatchConnector: null, allocationBatchAccountCode: null, allocationBatchPasses: Prisma.DbNull } })
+}
+
+/** Goods back with no money left to give: a shop refund of units only, returned in transit. */
+async function returnUnits(s: ShopRefundScenario, units: number, totalBase: number) {
+  const result = await s.rig.createSalesOrderRefund(s.db, {
+    orderId: s.orderId, lines: [{ lineKind: 'sale', lineId: s.lineId, productId: s.productId, description: 'Goods back', qty: units, totalBase, totalForeign: totalBase }],
+    reason: 'Customer refund', creditNotePrefix: `FP${s.orderId.slice(-8)}-`, returnWarehouseId: s.returnsId,
+    accountingSettings, activeAccountingConnector: 'xero',
+  })
+  assert.equal(result.success, true, result.success ? '' : result.error)
+  if (!result.success) return
+  await s.queueReversals(result.accountingSyncs)
+  await s.db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
+  await finishRelease(s, result.createdRefund.id)
+}
+
+test('kept allocation mark, goods returned in transit: no cost is reversed that no batch ever booked', { skip }, async () => {
+  await withShopOrder({ transit: true }, (s) => withRefundDelete(s, async () => {
+    await batchThenLoseAllocationRecord(s)
+    const made = await s.request(5, { inIms: true, noWarehouse: true })
+    assert.equal(made.success, true, made.success ? '' : made.error)
+    if (!made.success) return
+    await s.db.salesOrderRefund.update({ where: { id: made.createdRefund.id }, data: { accountingRetryRequired: false } })
+    await finishRelease(s, made.createdRefund.id)
+    const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
+    assert.equal((await deleteSalesOrderRefund(s.db, { refundId: made.createdRefund.id, actorUserId: null, reason: 'recorded in error' })).success, true)
+    await s.allocate()
+    await s.ship()
+    await s.batch()
+    await returnUnits(s, 2, 20)
+    await s.batch()
+    assert.equal(await s.net('5000'), 0, 'nothing was booked to COGS, so nothing is reversed')
+    assert.equal(await s.net('1250'), 0)
+    assert.equal(await s.net('1210'), 20)
+  }))
+})
+
+test('kept allocation mark, money given back before the goods: their return reverses no unbooked cost', { skip }, async () => {
+  await withShopOrder({ transit: true }, async (s) => {
+    await batchThenLoseAllocationRecord(s)
+    await refundGoodsMoneyOnlyUnresolved(s)
+    await addShipping(s)
+    await refundShipping(s)
+    await s.allocate()
+    await s.ship()
+    await s.batch()
+    await returnUnits(s, 5, 0)
+    await s.batch()
+    assert.equal(await s.net('5000'), 0)
+    assert.equal(await s.net('1250'), 0)
+  })
+})
+
+/** Payment removed in Xero: what the poller asks first. */
+async function chargeback(s: ShopRefundScenario) {
+  const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+  return raiseChargebackForReversedOrder(s.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+}
+
+test('chargeback of a shipment no batch pass will cost: handed to a person, not deferred for ever', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await batchThenLoseAllocationRecord(s)
+    await refundGoodsMoneyOnlyUnresolved(s)
+    await addShipping(s)
+    await refundShipping(s)
+    await s.allocate()
+    await s.ship()
+    await s.batch()
+    const result = await chargeback(s)
+    assert.equal(result.manualResolutionRequired, true, JSON.stringify(result))
+  })
+})
+
+test('chargeback of a shipment the batch has still to cost: deferred, as before', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await s.batch()
+    await s.ship()
+    const result = await chargeback(s)
+    assert.match(result.error ?? '', /deferring chargeback/)
+    assert.equal(result.manualResolutionRequired, undefined)
+  })
+})
+
+test('shipments costed before payment count as recognised: nothing is called stranded', { skip }, async () => {
+  await withShopOrder({}, (s) => withRefundDelete(s, async () => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: null } })
+    await s.ship(2)
+    await s.batch()
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: new Date() } })
+    await s.batch()
+    await s.ship()
+    await s.batch()
+    assert.equal(await s.net('2100'), 0)
+    await fullRefundThenDelete(s)
+    assert.equal(await s.net('2100'), 0)
+    assert.deepEqual(await codes(s), [])
+  }))
+})
+
+test('the stuck Unearned amount is still named after the goods are then shipped', { skip }, async () => {
+  await withShopOrder({ stock: 0 }, (s) => withRefundDelete(s, async () => {
+    await s.batch()
+    await fullRefundThenDelete(s)
+    await s.addStock(5)
+    await s.allocate()
+    await s.ship()
+    await s.batch()
+    assert.equal(await s.net('2100'), -50)
+    const stranded = (await findings(s)).find((finding) => finding.code === 'sales_order_deferred_revenue_stranded')
+    assert.equal((stranded?.details as { openAmount?: number } | undefined)?.openAmount, 50)
+  }))
+})
+
 test('invariants: a reopened order whose shipment has no record of ever being deferred is still reported', { skip }, async () => {
   await withShopOrder({}, (s) => withRefundDelete(s, async () => {
     await shippedRefundedReopened(s)

@@ -13,6 +13,7 @@
  *   Per-shipment, with FIFO cost layer consumption.
  */
 
+import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { completedOrderStillHoldsUndispatched } from '@/lib/domain/sales/completed-order-leftovers'
 import { INVENTORY_CLOSING_DESCRIPTION, INVENTORY_CLOSING_WITH_LATE_COST_DESCRIPTION, openAllocatedBalancesForClosing } from '@/lib/domain/accounting/allocated-close'
@@ -2962,7 +2963,10 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         // shipments still record their revenue share, sized from the figure A1 will store as the deferral, but
         // post no revenue leg: the invoice already put the revenue in Sales.
         const costedOnShipment = firstShipment.order.revenueDeferredDate === null
-        const deferredBase = costedOnShipment
+        // One whose full refund cleared the mark is never deferred again: nothing is left to hold back from a later deferral.
+        const deferredBase = isDeferralMarkCleared(firstShipment.order)
+          ? 0
+          : costedOnShipment
           ? revenueDeferralAmount({ id: orderId, ...firstShipment.order })
           : Number(firstShipment.order.unearnedRevenueAmount ?? firstShipment.order.totalBase)
         const orderLineTotal = firstShipment.order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)

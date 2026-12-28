@@ -9,6 +9,6 @@ export function wasRevenueDeferred(order: { revenueDeferredDate: Date | string |
 }
 
 /** Deferred once, mark since cleared by a full refund. */
-export function isDeferralMarkCleared(order: { revenueDeferredDate: Date | string | null; unearnedRevenueAmount: unknown }): boolean {
+export function isDeferralMarkCleared(order: { revenueDeferredDate: Date | string | null; unearnedRevenueAmount?: unknown }): boolean {
   return order.revenueDeferredDate == null && wasRevenueDeferred(order)
 }

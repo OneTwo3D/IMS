@@ -187,6 +187,27 @@ test('deferred once, mark cleared by a full refund since undone (amount kept): t
   assert.deepEqual(calls.chargeback, ['so_1'])
 })
 
+test('still fully refunded, mark cleared: nothing left to charge back and no manual warning', async () => {
+  const { effects, calls } = makeEffects()
+  const result = await handleDetectedReversal(makeOrder({ refundStatus: 'FULL', revenueDeferredDate: null, unearnedRevenueAmount: 50 }), { invoiceVoided: false }, effects)
+  assert.equal(result.outcome, 'reversed')
+  assert.deepEqual(calls.chargeback, [])
+})
+
+test('still fully refunded with the mark kept (goods waiting for the batch): the chargeback is asked, as before', async () => {
+  const { effects, calls } = makeEffects()
+  await handleDetectedReversal(makeOrder({ refundStatus: 'FULL' }), { invoiceVoided: false }, effects)
+  assert.deepEqual(calls.chargeback, ['so_1'])
+})
+
+test('a shipment no batch will ever cost: the refusal reconciles paidAt and alerts, with the reason', async () => {
+  const { effects, calls } = makeEffects({ chargebackResult: { raised: false, error: 'no batch will cost the shipment', manualResolutionRequired: true } })
+  const result = await handleDetectedReversal(makeOrder({ revenueDeferredDate: null, unearnedRevenueAmount: 50 }), { invoiceVoided: false }, effects)
+  assert.equal(result.outcome, 'chargeback-manual')
+  assert.deepEqual(calls.clearPaidAt, ['so_1'])
+  assert.equal(calls.notify[0]?.chargebackManualReason, 'no batch will cost the shipment')
+})
+
 test('failed chargeback holds paidAt (retried next poll) — no clear, no notify', async () => {
   const { effects, calls } = makeEffects({
     recentWcRefund: false,

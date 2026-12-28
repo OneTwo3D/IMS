@@ -655,7 +655,7 @@ function stagedWithNothingToReverse(refund: SalesOrderAccountingRow['refunds'][n
 
 /**
  * Revenue still sitting in Unearned on an order whose deferral mark a full refund cleared: what Group A1 stored, less what
- * was unwound, recognised by paid-pass shipments and given back by the live refunds. No batch will ever release it. A
+ * was unwound, recorded as recognised on shipments and given back by the live refunds. No batch will ever release it. A
  * deleted refund is not counted: a delete is refused once its Unearned reversal may have posted. 0 where a live refund has
  * still to stage, or predates the record of what it gave back (cannot be established).
  */
@@ -663,8 +663,10 @@ function strandedDeferredRevenue(order: StrandedDeferralRow): number {
   if (!isDeferralMarkCleared(order) || order.refundStatus === 'FULL' || order.status === 'CANCELLED') return 0
   if (order.refunds.some((refund) => refund.accountingRetryRequired
     || (refund.unearnedReversedAmount == null && refund.reversalStagingState !== 'NOT_STAGED'))) return 0
+  // Every journaled shipment, as refund staging counts them: a share recorded on one costed before payment was taken out
+  // of what Group A1 posted. One costed after the mark was cleared records none.
   const recognised = order.shipments
-    .filter((shipment) => shipment.shipmentJournalDate != null && shipment.cogsRelievedFromInventoryAt == null)
+    .filter((shipment) => shipment.shipmentJournalDate != null)
     .reduce((sum, shipment) => sum + decimalToNumber(shipment.revenueRecognizedAmount), 0)
   const givenBack = order.refunds.reduce((sum, refund) => sum + decimalToNumber(refund.unearnedReversedAmount ?? 0) + decimalToNumber(refund.unearnedReversalParkedAmount ?? 0), 0)
   return Math.round((decimalToNumber(order.unearnedRevenueAmount) - decimalToNumber(order.revenueDeferralUnwoundAmount ?? 0) - recognised - givenBack) * 100) / 100

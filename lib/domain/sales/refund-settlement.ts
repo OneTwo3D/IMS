@@ -350,8 +350,8 @@ async function correctWaitingRefundAmount(
   // The order's refund state follows the amount.
   if (isFull && order.refundStatus !== 'FULL') await tx.salesOrder.update({ where: { id: order.id }, data: { refundStatus: 'FULL' } })
   if (!isFull && order.refundStatus === 'FULL') {
-    // A full refund cleared the order's marks; put back what a waiting refund of this order saw before it. Without them the next nightly batch
-    // defers revenue again and the rest never leaves Unearned Revenue.
+    // A full refund cleared the order's marks; put back what a waiting refund of this order saw before it. Without them the order reads as
+    // deferred with the mark cleared: no batch defers it again or releases the rest, which would stay in Unearned Revenue.
     const own = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: refund.id }, select: { heldEntries: true } })
     const marks = [own, ...others].flatMap((row) => parseRefundHeldEntries(row.heldEntries)?.stampsBefore ?? [])
     await tx.salesOrder.update({ where: { id: order.id }, data: { refundStatus: 'PARTIAL', ...orderStampsToRestore(order, marks) } })
