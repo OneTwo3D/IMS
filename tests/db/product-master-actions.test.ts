@@ -550,7 +550,8 @@ test('product editor actions', { skip }, async (t) => {
     const response = await preview.GET(new Request(`http://ims.test/api/preview/product/${id}`), { params: Promise.resolve({ id }) })
     const policy = response.headers.get('content-security-policy')!
     const images = policy.split(';').map((each) => each.trim()).find((each) => each.startsWith('img-src'))!
-    assert.deepEqual(images.split(' ').slice(1).sort(), ["'self'", 'https://media.example.test', 'https://shop.example.test', 'https://www.shop.example.test'])
+    // The shop only under its own content folder (R289): a description cannot make the reader's browser ask the shop for any other address.
+    assert.deepEqual(images.split(' ').slice(1).sort(), ["'self'", 'https://media.example.test', 'https://shop.example.test/wp-content/', 'https://www.shop.example.test/wp-content/'])
     assert.match(policy, /sandbox allow-same-origin(;|$)/)
     const page = await response.text()
     assert.ok(!/href=/i.test(page) && page.includes('Away') && page.includes('Here'), page)
@@ -558,6 +559,12 @@ test('product editor actions', { skip }, async (t) => {
     assert.ok(page.includes('src="https://shop.example.test/wp-content/uploads/a.jpg"'), page)
     assert.ok(!page.includes('src="/wp-content'), page)
     assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+    // A media address on the shop's host adds its own folder, never the whole host.
+    process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = 'https://shop.example.test/media/public'
+    const onShop = await preview.GET(new Request(`http://ims.test/api/preview/product/${id}`), { params: Promise.resolve({ id }) })
+    assert.deepEqual(onShop.headers.get('content-security-policy')!.split(';').map((each) => each.trim()).find((each) => each.startsWith('img-src'))!.split(' ').slice(1).sort(),
+      ["'self'", 'https://shop.example.test/media/public/', 'https://shop.example.test/wp-content/', 'https://www.shop.example.test/wp-content/'])
+    process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = 'https://media.example.test/shop'
     // An address of the shop that is not a plain host name adds nothing to the policy, and no path is left to load from the IMS.
     await set('wc_url', 'https://x;sandbox/')
     const odd = await preview.GET(new Request(`http://ims.test/api/preview/product/${id}`), { params: Promise.resolve({ id }) })

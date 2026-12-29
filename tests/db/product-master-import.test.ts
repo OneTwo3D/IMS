@@ -2173,7 +2173,11 @@ test('the import of product master data', { skip }, async (t) => {
       }
       if (changed) for (const raw of raws(w.shop, w.sku('A'))) raw.name = `${String(raw.name)} again`
       // The shop still keeps the page a draft: the copies follow it.
-      await w.run()
+      const takenBack = await w.run()
+      // R289: the approval does not vanish without a word. By SKU and language.
+      const lines = listedUnder(takenBack.run.approvalSetBack, w.sku('A')).map((line) => line.detail).sort()
+      assert.deepEqual(lines.map((line) => line.split(':')[0]), ['de copy', 'en copy'], `changed ${changed}: ${JSON.stringify(takenBack.run.approvalSetBack)}`)
+      assert.ok(lines.every((line) => /approval given here was set back/.test(line) && /does not show this language/.test(line)), lines.join())
       const drafted = await copies(id)
       for (const locale of ['en', 'de'] as const) assert.deepEqual([drafted[locale]!.state, drafted[locale]!.updatedById], ['DRAFT', null], `${locale}, changed ${changed}`)
       for (const raw of raws(w.shop, w.sku('A'))) raw.status = 'publish'
@@ -2182,7 +2186,21 @@ test('the import of product master data', { skip }, async (t) => {
       assert.deepEqual([after.en!.state, after.de!.state], ['APPROVED', 'APPROVED'], `changed ${changed}`)
       assert.deepEqual(Object.keys((await latest(id))!.locales).sort(), ['de', 'en'], `changed ${changed}`)
       assert.deepEqual(result.run.keptByPerson, [])
+      assert.deepEqual(result.run.approvalSetBack, [])
     }
+  })
+
+  await t.test('R289: an approval taken back where a slug moves in the same run is listed too', async () => {
+    const { setCopyState } = await import('@/lib/domain/product-master/copy/service')
+    const w = await world()
+    const id = await w.make('A')
+    w.shop.family({ sku: w.sku('A'), status: 'draft' }, ['en'])
+    await w.run()
+    assert.equal((await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: (await copies(id)).en!.version, userId: 'person' })).ok, true)
+    for (const raw of raws(w.shop, w.sku('A'))) raw.slug = `${String(raw.slug)}-moved`
+    const result = await w.run()
+    assert.deepEqual([(await copies(id)).en!.state, (await copies(id)).en!.slug.endsWith('-moved')], ['DRAFT', true])
+    assert.equal(listedUnder(result.run.approvalSetBack, w.sku('A')).length, 1, JSON.stringify(result.run))
   })
 
   await t.test('N2: a language taken off a page whose copy was a draft already stays off when the shop shows it again', async () => {
