@@ -42,6 +42,7 @@ export default async function MarginAnalyticsPage({ searchParams }: { searchPara
       summary={[
         { label: 'Revenue (net of credit)', value: `${report.totals.revenueBase}${bound(report.totals.revenueBaseBound)}` },
         { label: 'COGS', value: report.totals.cogsBase },
+        { label: 'Duty and fees charged to customers', value: report.totals.dutyAndFees ?? '0' },
         { label: 'Gross profit', value: `${report.totals.grossProfitBase}${bound(report.totals.grossProfitBaseBound)}` },
         { label: 'Margin', value: `${report.totals.marginPct}%${bound(report.totals.marginPctBound)}` },
         // Credit that reached no product row, ON ITS BASIS. Three amounts and not one sum: a NET

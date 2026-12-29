@@ -3,7 +3,8 @@
 import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
-import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
+import { orderDateClause } from '@/lib/domain/sales/order-period'
+import { isDeletedProductLine, isFeeLine, lineLabel, orderSplit, splitRefund } from '@/lib/domain/sales/order-figures'
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -129,6 +130,9 @@ export type ProfitabilitySummary = {
    */
   currentFy: ProfitabilityFyFigures
   previousFy: ProfitabilityFyFigures
+  /** Duty and fees charged to customers on the FY's orders: not sales, and in no figure here. */
+  currentFyDutyAndFees: number
+  previousFyDutyAndFees: number
   fyLabel: string       // e.g. "May 2025 – Apr 2026"
   prevFyLabel: string   // e.g. "May 2024 – Apr 2025"
 }
@@ -207,29 +211,23 @@ export async function getProductProfitability(): Promise<{
     }
   }
 
-  // 4. Sales data — invoiced orders (shared invoiced-revenue basis) in both FY windows
+  // 4. Sales data — invoiced orders (shared invoiced-revenue basis) in both FY windows, by the shop's order date
+  const fyOrders = (from: Date, to: Date) => db.salesOrder.findMany({
+    where: { ...INVOICED_ORDER_WHERE, AND: [orderDateClause({ gte: from, lt: to })] },
+    select: {
+      id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
+      totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, fxRateToBase: true,
+      shoppingLinks: { select: { connector: true, handLinked: true } },
+      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, cogsBase: true } },
+      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
+    },
+  })
   const [currentFyOrders, previousFyOrders] = await Promise.all([
-    db.salesOrder.findMany({
-      where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: currentFyStart, lt: currentFyEnd } },
-      select: {
-        fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
-        shoppingLinks: { select: { connector: true, handLinked: true } },
-        lines: { select: { id: true, productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
-        refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
-      },
-    }),
-    db.salesOrder.findMany({
-      where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: previousFyStart, lt: previousFyEnd } },
-      select: {
-        fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
-        shoppingLinks: { select: { connector: true, handLinked: true } },
-        lines: { select: { id: true, productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
-        refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
-      },
-    }),
+    fyOrders(currentFyStart, currentFyEnd),
+    fyOrders(previousFyStart, previousFyEnd),
   ])
+  /** Deleted shop products met in either year: row key to label. */
+  const deletedProducts = new Map<string, string>()
 
   // 5. Aggregate by product for each FY
   /**
@@ -253,50 +251,52 @@ export async function getProductProfitability(): Promise<{
     refundsGrossBasis: number; refundsUnknownBasis: number
     refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number
   }
-  function aggregateOrders(orders: typeof currentFyOrders): Map<string, FyAgg> {
+  function aggregateOrders(orders: typeof currentFyOrders, costedOnly = false): Map<string, FyAgg> {
     const map = new Map<string, FyAgg>()
     for (const order of orders) {
-      const orderDiscountAllocations = allocateOrderDiscountBase(order, order.lines)
+      // Goods sales excluding VAT, after every discount (order-figures.ts).
+      const split = orderSplit(order)
+      const keyByLineId = new Map<string, string>()
       for (const [lineIndex, line] of order.lines.entries()) {
-        if (!line.productId) continue
-        const agg = map.get(line.productId) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
-        agg.revenue += Number(line.totalBase)
+        const deleted = isDeletedProductLine(line)
+        const key = line.productId ?? (deleted ? `deleted:${line.description}` : null)
+        if (!key) continue
+        keyByLineId.set(line.id, key)
+        if (deleted) deletedProducts.set(key, lineLabel(line).name)
+        // A deleted product with no cost booked would count as profit at zero cost.
+        if (costedOnly && deleted && line.cogsBase == null) continue
+        const agg = map.get(key) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
+        const goods = split.lineGoods[lineIndex]!
         const estimate = estimatedLineCost(estimates, order.id, line.id)
+        agg.revenue += Number(goods)
         agg.cogs += Number(line.cogsBase ?? 0) + estimate
         agg.qtySold += Number(line.qty)
-        // Add back line discount (already subtracted from totalBase)
-        const discountAddBack = normalizeLineDiscountBase(order, line.discountAmount, line.taxRate?.rate)
-        agg.revenue += discountAddBack
-        agg.revenue -= orderDiscountAllocations[lineIndex] ?? 0
-        // The exact twin (o3d-0868): the stored decimals are added as decimals; only the two per-line discount
-        // helpers hand back a number, and that is a single line's figure, not a running total.
-        agg.revenueExact = agg.revenueExact.add(new Prisma.Decimal(line.totalBase)).add(new Prisma.Decimal(discountAddBack)).sub(new Prisma.Decimal(orderDiscountAllocations[lineIndex] ?? 0))
+        // The exact twin (o3d-0868): the stored decimals are added as decimals.
+        agg.revenueExact = agg.revenueExact.add(goods)
         agg.cogsExact = agg.cogsExact.add(new Prisma.Decimal(line.cogsBase ?? 0)).add(estimate)
-        map.set(line.productId, agg)
+        map.set(key, agg)
       }
-      // Subtract refunds.
-      //
-      // o3d-iigc: `revenue` above is built from ex-VAT line totals, so only a NET-basis refund is
-      // the same unit. A GROSS one carries its VAT and would over-subtract; an unstamped one cannot
-      // be placed at all. Neither is converted — on a mixed-rate order the rate that produced the
-      // gross figure is not recoverable — so both are bucketed beside the revenue and the row is
-      // flagged, making `revenue` an upper bound rather than a number that is wrong in an
-      // undisclosed direction. Quantity is basis-independent, so qtySold keeps netting off every
-      // refund line.
+      // Subtract refunds of goods, excluding VAT. A refund the stored figures cannot convert is bucketed beside the revenue,
+      // which is then "at most" the figure shown. Quantity nets off every refunded unit whatever the basis.
+      const orderFacts = { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds: new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id)) }
       for (const refund of order.refunds) {
         for (const rl of refund.lines) {
-          if (!rl.productId) continue
-          const agg = map.get(rl.productId)
-          if (agg) {
-            const amount = Number(rl.totalBase)
-            const placement = refundLineBucket(refund.totalsBasis, rl.totalBase)
-            // The positive part is taken from the ENTRY, beside the signed bucket (o3d-la3n).
-            const positive = Math.max(amount, 0)
-            if (placement.bucket === 'net') { agg.revenue -= amount; agg.revenueExact = agg.revenueExact.sub(new Prisma.Decimal(rl.totalBase)) }
-            else if (placement.bucket === 'gross') { agg.refundsGrossBasis += amount; agg.refundsGrossBasisPositive += positive }
-            else { agg.refundsUnknownBasis += amount; agg.refundsUnknownBasisPositive += positive }
-            agg.qtySold -= Number(rl.qty)
+          const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) : undefined)
+          const agg = key ? map.get(key) : undefined
+          if (!agg) continue
+          agg.qtySold -= Number(rl.qty)
+          const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
+          if (net.unconverted.isZero()) {
+            agg.revenue -= Number(net.goods)
+            agg.revenueExact = agg.revenueExact.sub(net.goods)
+            continue
           }
+          const amount = Number(net.unconverted)
+          const placement = refundLineBucket(refund.totalsBasis, net.unconverted)
+          // The positive part is taken from the ENTRY, beside the signed bucket (o3d-la3n).
+          const positive = Math.max(amount, 0)
+          if (placement.bucket === 'gross') { agg.refundsGrossBasis += amount; agg.refundsGrossBasisPositive += positive }
+          else { agg.refundsUnknownBasis += amount; agg.refundsUnknownBasisPositive += positive }
         }
       }
     }
@@ -314,8 +314,8 @@ export async function getProductProfitability(): Promise<{
   // Profit and COGS are taken over the orders whose cost is on record (historical orders have none); revenue and quantity keep every order.
   const currentFyCostedOrders = currentFyWithCost.filter((order) => !hasUnknownCost(estimates, order.id))
   const previousFyCostedOrders = previousFyWithCost.filter((order) => !hasUnknownCost(estimates, order.id))
-  const currentFyCostedMap = aggregateOrders(currentFyCostedOrders)
-  const previousFyCostedMap = aggregateOrders(previousFyCostedOrders)
+  const currentFyCostedMap = aggregateOrders(currentFyCostedOrders, true)
+  const previousFyCostedMap = aggregateOrders(previousFyCostedOrders, true)
   const orderCounts = (all: typeof currentFyOrders, withCost: typeof currentFyOrders) => {
     const counts = countCostEstimates(estimates, withCost)
     return { profitExcludedOrders: all.length - withCost.length, estimatedCostOrders: counts.estimated, unknownCostOrders: counts.unknown }
@@ -417,12 +417,23 @@ export async function getProductProfitability(): Promise<{
     })
   }
 
+  for (const [key, name] of deletedProducts) {
+    rows.push({
+      productId: key, sku: '', name, type: 'SIMPLE', lifecycleStatus: 'ARCHIVED', totalStock: 0,
+      salesPrice: null, salePrice: null, latestCogs: null, unitMargin: null, unitMarginPct: null,
+      currentFy: fyFigures(currentFyMap.get(key), currentFyCostedMap.get(key), currentFyCounts),
+      previousFy: fyFigures(previousFyMap.get(key), previousFyCostedMap.get(key), previousFyCounts),
+    })
+  }
+
   rows.sort((a, b) => b.currentFy.revenue - a.currentFy.revenue)
 
   const summary: ProfitabilitySummary = {
     totalProducts: rows.length,
     currentFy: totalFyFigures((r) => r.currentFy),
     previousFy: totalFyFigures((r) => r.previousFy),
+    currentFyDutyAndFees: currentFyOrders.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
+    previousFyDutyAndFees: previousFyOrders.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
     fyLabel,
     prevFyLabel,
   }

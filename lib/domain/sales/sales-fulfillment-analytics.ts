@@ -52,13 +52,14 @@ import {
   RETURNS_MIXED_BASIS_NOTICE,
 } from '@/lib/analytics/refund-figure-surfaces'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
-import { orderDate, orderDateClause, refundDateClause } from '@/lib/domain/sales/order-period'
+import { orderDate, orderDateClause, refundDateClause, refundLinesInPeriodWhere } from '@/lib/domain/sales/order-period'
 import {
   DELETED_PRODUCT_PREFIX,
   isDeletedProductLine,
   isFeeLine,
   lineLabel,
   orderSplit,
+  refundLinePart,
   splitRefund,
   type FigureRefundLine,
 } from '@/lib/domain/sales/order-figures'
@@ -85,6 +86,9 @@ export type SalesFulfillmentAnalyticsClient = {
   salesOrder: FindManyDelegate
   salesOrderRefund: FindManyDelegate
   salesOrderRefundLine: FindManyDelegate
+  /** Returns report: what physically came back. Absent in a fixture means nothing did. */
+  returnCaseReceipt?: FindManyDelegate
+  wmsReturnsInbox?: FindManyDelegate
   cogsEntry: FindManyDelegate
   stockMovement: FindManyDelegate
   shipment: FindManyDelegate
@@ -288,6 +292,9 @@ export type ReturnsReportRow = {
   customerName: string
   reason: string
   refundCount: number
+  /** Units of goods on the refunds made in the period, whether or not anything came back. */
+  refundedQty: string
+  /** Units that physically came back (booked into a warehouse or received on a return case) of the orders shipped in the period. */
   returnedQty: string
   /**
    * o3d-iigc round 5. The credit on this row, ON ITS OWN BASIS — and `null` when the row's credits
@@ -310,15 +317,16 @@ export type ReturnsReportRow = {
   /** Credit whose basis was never proved. Never guessed at, never converted. */
   refundValueUnknownBasis: string
   shippedQty: string
-  returnRatePct: string
-  /** Returned units whose refund came with an exchange (replaced by other items on the same order): returned, but not a lost sale. */
+  /** `returnedQty` of `shippedQty`; null when nothing was shipped in the period. */
+  returnRatePct: string | null
+  /** Refunded units whose refund came with an exchange (replaced by other items on the same order): not a lost sale. */
   exchangedQty: string
   /** The credit of those exchanged returns, on its own basis (null where its credits are not all on one basis, the same admission as refundValueBase). */
   exchangedRefundValueBase: string | null
   /** The credit NOT exchanged: what really left the business as a refund (null where mixed). */
   lostRefundValueBase: string | null
   /** Return rate counting only the returns that were not exchanged. */
-  returnRateExcludingExchangesPct: string
+  returnRateExcludingExchangesPct: string | null
 }
 
 export type FulfillmentReportRow = {
@@ -471,11 +479,11 @@ type OrderRefundRow = {
  * own `productId` for the same reason `marginCogsBucket` prefers the shipment line's — the sales
  * line is what the revenue is denominated in, and for a KIT the two differ.
  */
-type MarginRefundLineRow = {
+type MarginRefundLineRow = FigureRefundLine & {
   productId: string | null
   totalBase: DecimalInput
-  salesOrderLine: { productId: string | null } | null
-  refund: { totalsBasis: string | null }
+  salesOrderLine: { productId: string | null; sku?: string | null; externalLineItemId?: number | null; wclcFeeKind?: string | null } | null
+  refund: { totalsBasis: string | null; order?: { totalBase: DecimalInput; taxBase: DecimalInput } }
 }
 
 async function loadOrderRefunds(client: SalesFulfillmentAnalyticsClient, orderIds: string[]): Promise<OrderRefundRow[]> {
@@ -500,6 +508,9 @@ type RefundLineRow = {
   qty: DecimalInput
   totalBase: DecimalInput
   product: { id: string; sku: string; name: string } | null
+  lineKind?: string | null
+  salesOrderLineId?: string | null
+  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null } | null
   refund: {
     id: string
     reason: string | null
@@ -523,6 +534,8 @@ type RefundLineRow = {
 type DispatchMovementRow = {
   productId: string
   qty: DecimalInput
+  referenceType?: string | null
+  referenceId?: string | null
   /**
    * o3d-4gh9: the SALES LINE, not just its product. The returns denominator converts a kit's leaf
    * dispatch movements back into whole ordered units, and that conversion is the line's fulfilment
@@ -533,7 +546,7 @@ type DispatchMovementRow = {
    */
   shipmentLine: {
     lineId: string
-    line: { id: string; productId: string | null; fulfillmentRequirements?: unknown } | null
+    line: { id: string; orderId?: string; productId: string | null; fulfillmentRequirements?: unknown; description?: string; product?: { sku: string; name: string } | null } | null
   } | null
 }
 
@@ -2157,8 +2170,8 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   const marginRefundLines = await client.salesOrderRefundLine.findMany({
     // The shared period clause (`refund-credit-buckets.ts`), so this report and the COGS report cannot
     // drift on which period a credit belongs to. o3d-rv4a r2 is what that drift looks like.
-    // The shop's refund date (order-period.ts), and goods only: a refund of shipping, duty or a fee is not goods.
-    where: { refund: { AND: [refundDateClause({ gte: window.dateFrom, lt: window.dateToExclusive })], deletedAt: null, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } } },
+    // The shop's refund date (order-period.ts). Goods only, below: a refund of shipping, duty or a fee is not goods.
+    where: { AND: [refundLinesInPeriodWhere({ gte: window.dateFrom, lt: window.dateToExclusive }), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } } }] },
     select: {
       productId: true,
       lineKind: true,
@@ -2405,15 +2418,113 @@ function statedRefundValue(
   return { value, basis }
 }
 
+/** What a refund line gives back that is not goods: shipping, or a duty or fee line. */
+function isGoodsRefundLine(line: Pick<RefundLineRow, 'salesOrderLineId' | 'productId' | 'totalBase' | 'lineKind' | 'salesOrderLine'>): boolean {
+  const feeLineIds = new Set(line.salesOrderLineId && line.salesOrderLine && isFeeLine(line.salesOrderLine) ? [line.salesOrderLineId] : [])
+  return refundLinePart(line, feeLineIds) === 'goods'
+}
+
+type ShippedUnits = { orderId: string | null; line: NonNullable<NonNullable<DispatchMovementRow['shipmentLine']>['line']> | null; productId: string; qty: Prisma.Decimal }
+
+type ReturnedUnits = { productId: string; orderId: string; customerName: string | null; qty: Prisma.Decimal }
+
+/**
+ * The units of the given shipped orders that PHYSICALLY CAME BACK, in the units the sales line is priced in and never more than was shipped:
+ * return-case receipts not taken back, and returned stock booked against a refund or a returns-inbox parcel of those orders. A refund on its own is
+ * not a return.
+ */
+async function loadReturnedUnits(
+  client: SalesFulfillmentAnalyticsClient,
+  shipped: ShippedUnits[],
+  requirementsByLine: Map<string, DecimalFulfillmentRequirement[]>,
+): Promise<ReturnedUnits[]> {
+  const orderIds = [...new Set(shipped.flatMap((units) => (units.orderId ? [units.orderId] : [])))]
+  if (orderIds.length === 0) return []
+  const [receipts, refunds, parcels] = await Promise.all([
+    (client.returnCaseReceipt?.findMany({
+      where: { reversedAt: null, caseLine: { returnCase: { orderId: { in: orderIds } } } },
+      select: { productId: true, qty: true, caseLine: { select: { returnCase: { select: { orderId: true } } } } },
+      take: SOURCE_ROW_LIMIT + 1,
+    }) ?? Promise.resolve([])) as Promise<Array<{ productId: string; qty: DecimalInput; caseLine: { returnCase: { orderId: string } } }>>,
+    client.salesOrderRefund.findMany({
+      where: { orderId: { in: orderIds }, deletedAt: null },
+      select: { id: true, orderId: true, order: { select: { customerName: true } } },
+      take: SOURCE_ROW_LIMIT + 1,
+    }) as Promise<Array<{ id: string; orderId: string }>>,
+    (client.wmsReturnsInbox?.findMany({
+      where: { orderId: { in: orderIds } },
+      select: { id: true, orderId: true },
+      take: SOURCE_ROW_LIMIT + 1,
+    }) ?? Promise.resolve([])) as Promise<Array<{ id: string; orderId: string }>>,
+  ])
+  const orderByReference = new Map<string, string>([
+    ...refunds.map((refund) => [`SalesOrderRefund:${refund.id}`, refund.orderId] as const),
+    ...parcels.map((parcel) => [`WmsReturnsInbox:${parcel.id}`, parcel.orderId] as const),
+  ])
+  const movements = orderByReference.size === 0 ? [] : await (client.stockMovement.findMany({
+    where: {
+      type: StockMovementType.RETURN_INBOUND,
+      OR: [
+        { referenceType: 'SalesOrderRefund', referenceId: { in: refunds.map((refund) => refund.id) } },
+        { referenceType: 'WmsReturnsInbox', referenceId: { in: parcels.map((parcel) => parcel.id) } },
+      ],
+    },
+    select: { productId: true, qty: true, referenceType: true, referenceId: true },
+    take: SOURCE_ROW_LIMIT + 1,
+  }) as Promise<Array<{ productId: string; qty: DecimalInput; referenceType?: string | null; referenceId?: string | null }>>)
+  assertSourceLimit(Math.max(receipts.length, movements.length), SOURCE_ROW_LIMIT, 'Returned goods source rows')
+
+  const pools = new Map<string, Map<string, Prisma.Decimal>>()
+  const add = (orderId: string, productId: string, qty: DecimalInput) => {
+    const pool = pools.get(orderId) ?? new Map<string, Prisma.Decimal>()
+    pool.set(productId, (pool.get(productId) ?? new Prisma.Decimal(0)).add(toDecimal(qty)))
+    pools.set(orderId, pool)
+  }
+  for (const receipt of receipts) add(receipt.caseLine.returnCase.orderId, receipt.productId, receipt.qty)
+  for (const movement of movements) {
+    const orderId = orderByReference.get(`${movement.referenceType}:${movement.referenceId}`)
+    if (orderId) add(orderId, movement.productId, movement.qty)
+  }
+
+  const customers = new Map((refunds as Array<{ orderId: string; order?: { customerName: string | null } }>).map((refund) => [refund.orderId, refund.order?.customerName ?? null]))
+  const unnamed = [...pools.keys()].filter((orderId) => !customers.has(orderId))
+  if (unnamed.length > 0) {
+    const orders = await (client.salesOrder.findMany({ where: { id: { in: unnamed } }, select: { id: true, customerName: true } }) as Promise<Array<{ id: string; customerName: string | null }>>)
+    for (const order of orders) customers.set(order.id, order.customerName)
+  }
+
+  const returned: ReturnedUnits[] = []
+  for (const units of shipped) {
+    const pool = units.orderId ? pools.get(units.orderId) : undefined
+    if (!pool || !units.orderId) continue
+    // The line's recipe turns returned parts of a kit back into whole units; anything else is one for one.
+    const requirements = (units.line && requirementsByLine.get(units.line.id)) ?? [{ productId: units.productId, factor: new Prisma.Decimal(1) }]
+    const key = units.line?.id ?? units.productId
+    const covered = calculateDecimalCoverageByLine(
+      new Map([[key, requirements]]),
+      [...pool].map(([productId, qty]) => ({ lineId: key, productId, qty })),
+    ).get(key) ?? new Prisma.Decimal(0)
+    const qty = Prisma.Decimal.min(covered, units.qty)
+    if (qty.lte(0)) continue
+    for (const requirement of requirements) {
+      pool.set(requirement.productId, Prisma.Decimal.max((pool.get(requirement.productId) ?? new Prisma.Decimal(0)).sub(qty.mul(requirement.factor)), 0))
+    }
+    returned.push({ productId: units.productId, orderId: units.orderId, customerName: customers.get(units.orderId) ?? null, qty })
+  }
+  return returned
+}
+
+const RETURN_RATE_SENTENCE = 'Return rate: of the units shipped in the period, the share that has physically come back since (booked into a warehouse or received on a return case); a refund on its own does not count.'
+
 export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters = {}, deps?: SalesFulfillmentAnalyticsDeps): Promise<SalesAnalyticsReport<ReturnsReportRow>> {
   const client = clientFromDeps(deps)
   const generatedAt = nowFromDeps(deps)
   const baseCurrency = await baseCurrencyFromDeps(deps)
   const window = period(filters, generatedAt)
-  const [refundLines, shippedMovements] = await Promise.all([
+  const dateRange = { gte: window.dateFrom, lt: window.dateToExclusive }
+  const [refundLines, shippedMovements, refundHeaders] = await Promise.all([
     client.salesOrderRefundLine.findMany({
-      // Same shared period clause as Gross Margin and COGS: one rule, one expression.
-      where: refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive),
+      where: refundLinesInPeriodWhere(dateRange),
       select: {
         id: true,
         refundId: true,
@@ -2421,6 +2532,9 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
         description: true,
         qty: true,
         totalBase: true,
+        lineKind: true,
+        salesOrderLineId: true,
+        salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
         product: { select: { id: true, sku: true, name: true } },
         refund: {
           select: {
@@ -2449,17 +2563,25 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
       select: {
         productId: true,
         qty: true,
+        referenceType: true,
+        referenceId: true,
         shipmentLine: {
           select: {
             lineId: true,
             // o3d-4gh9: `fulfillmentRequirements` — a shipped line is converted through the recipe
             // it actually shipped under.
-            line: { select: { id: true, productId: true, fulfillmentRequirements: true } },
+            line: { select: { id: true, orderId: true, productId: true, fulfillmentRequirements: true, description: true, product: { select: { sku: true, name: true } } } },
           },
         },
       },
       take: SOURCE_ROW_LIMIT + 1,
     }) as Promise<DispatchMovementRow[]>,
+    // The refund totals themselves, so that money on no line is not lost from the reconciliation.
+    client.salesOrderRefund.findMany({
+      where: { AND: [refundDateClause(dateRange)], deletedAt: null },
+      select: { id: true, totalBase: true, lines: { select: { totalBase: true } } },
+      take: SOURCE_ROW_LIMIT + 1,
+    }) as Promise<Array<{ id: string; totalBase: DecimalInput; lines?: Array<{ totalBase: DecimalInput }> }>>,
   ])
   assertSourceLimit(Math.max(refundLines.length, shippedMovements.length), SOURCE_ROW_LIMIT, 'Returns analytics source rows')
 
@@ -2514,8 +2636,18 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
     if (movement.shipmentLine) continue
     shippedByProduct.set(movement.productId, (shippedByProduct.get(movement.productId) ?? new Prisma.Decimal(0)).add(toDecimal(movement.qty)))
   }
+  const shippedUnits: ShippedUnits[] = [...dispatchedCoverageByLine].flatMap(([lineId, coverage]) => {
+    const line = parentLineByShipmentLine.get(lineId)
+    return line ? [{ orderId: line.orderId ?? null, line, productId: line.productId, qty: coverage }] : []
+  })
+  for (const movement of shippedMovements) {
+    if (movement.shipmentLine) continue
+    shippedUnits.push({ orderId: movement.referenceType === 'SalesOrder' ? movement.referenceId ?? null : null, line: null, productId: movement.productId, qty: toDecimal(movement.qty) })
+  }
+  const returnedUnits = await loadReturnedUnits(client, shippedUnits, returnsRequirementsByLine)
   type ReturnsGroup = ReturnsReportRow & {
     refundIds: Set<string>
+    refunded: Prisma.Decimal
     returned: Prisma.Decimal
     net: Prisma.Decimal
     gross: Prisma.Decimal
@@ -2529,44 +2661,55 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
   // Replacement units per refund that carries an exchange, counted once however many return lines the refund has.
   const replacementQtyByRefund = new Map<string, Prisma.Decimal>()
   const groups = new Map<string, ReturnsGroup>()
+  const newGroup = (identity: Pick<ReturnsReportRow, 'productId' | 'sku' | 'productName' | 'customerName' | 'reason'>): ReturnsGroup => ({
+    ...identity,
+    refundCount: 0,
+    refundedQty: '0',
+    returnedQty: '0',
+    refundValueBase: '0',
+    refundValueBasis: 'NONE',
+    refundValueNetBasis: '0',
+    refundValueGrossBasis: '0',
+    refundValueUnknownBasis: '0',
+    shippedQty: '0',
+    returnRatePct: null,
+    exchangedQty: '0',
+    exchangedRefundValueBase: '0',
+    lostRefundValueBase: '0',
+    returnRateExcludingExchangesPct: null,
+    refundIds: new Set<string>(),
+    refunded: new Prisma.Decimal(0),
+    returned: new Prisma.Decimal(0),
+    net: new Prisma.Decimal(0),
+    gross: new Prisma.Decimal(0),
+    unknown: new Prisma.Decimal(0),
+    exchanged: new Prisma.Decimal(0),
+    exchangedNet: new Prisma.Decimal(0),
+    exchangedGross: new Prisma.Decimal(0),
+    exchangedUnknown: new Prisma.Decimal(0),
+  })
+  let shippingAndFeesRefunded = new Prisma.Decimal(0)
   for (const line of refundLines) {
+    if (!isGoodsRefundLine(line)) {
+      shippingAndFeesRefunded = shippingAndFeesRefunded.add(toDecimal(line.totalBase))
+      continue
+    }
+    const deleted = line.salesOrderLine ? isDeletedProductLine(line.salesOrderLine) : false
     const productKey = line.productId ?? `desc:${line.description}`
     const reason = line.refund.reason ?? 'Unspecified'
     const customer = line.refund.order.customerName ?? 'Unknown customer'
     const key = `${productKey}:${customer}:${reason}`
-    const current: ReturnsGroup = groups.get(key) ?? {
+    const current: ReturnsGroup = groups.get(key) ?? newGroup({
       productId: line.productId,
-      sku: line.product?.sku ?? 'No SKU',
-      productName: line.product?.name ?? line.description,
+      sku: line.product?.sku ?? (deleted ? '' : 'No SKU'),
+      productName: line.product?.name ?? (deleted ? `${DELETED_PRODUCT_PREFIX}${line.description}` : line.description),
       customerName: customer,
       reason,
-      refundCount: 0,
-      returnedQty: '0',
-      refundValueBase: '0',
-      refundValueBasis: 'NONE',
-      refundValueNetBasis: '0',
-      refundValueGrossBasis: '0',
-      refundValueUnknownBasis: '0',
-      shippedQty: '0',
-      returnRatePct: '0',
-      exchangedQty: '0',
-      exchangedRefundValueBase: '0',
-      lostRefundValueBase: '0',
-      returnRateExcludingExchangesPct: '0',
-      refundIds: new Set<string>(),
-      returned: new Prisma.Decimal(0),
-      net: new Prisma.Decimal(0),
-      gross: new Prisma.Decimal(0),
-      unknown: new Prisma.Decimal(0),
-      exchanged: new Prisma.Decimal(0),
-      exchangedNet: new Prisma.Decimal(0),
-      exchangedGross: new Prisma.Decimal(0),
-      exchangedUnknown: new Prisma.Decimal(0),
-    }
+    })
     current.refundIds.add(line.refundId)
     current.refundCount = current.refundIds.size
     // Quantity is basis-independent, so it keeps taking EVERY line whatever the basis.
-    current.returned = current.returned.add(toDecimal(line.qty))
+    current.refunded = current.refunded.add(toDecimal(line.qty))
     const amount = toDecimal(line.totalBase)
     const bucket = refundTotalsBasis(line.refund.totalsBasis)
     if (bucket === 'NET') current.net = current.net.add(amount)
@@ -2585,6 +2728,19 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
     }
     groups.set(key, current)
   }
+  // Returned units join the row of this product and customer (its refund of the period), else a row of their own.
+  const productLabels = new Map(shippedUnits.flatMap((units) => (units.line ? [[units.productId, units.line.product ?? { sku: 'No SKU', name: units.line.description ?? units.productId }] as const] : [])))
+  for (const units of returnedUnits) {
+    const customer = units.customerName ?? 'Unknown customer'
+    let target = [...groups.values()].find((row) => row.productId === units.productId && row.customerName === customer)
+    if (!target) {
+      const label = productLabels.get(units.productId)
+      target = newGroup({ productId: units.productId, sku: label?.sku ?? 'No SKU', productName: label?.name ?? units.productId, customerName: customer, reason: 'No refund in this period' })
+      groups.set(`${units.productId}:${customer}:returned`, target)
+    }
+    target.returned = target.returned.add(units.qty)
+  }
+  const rate = (returned: Prisma.Decimal, shippedQty: Prisma.Decimal) => (shippedQty.gt(0) ? pctString(returned, shippedQty) : null)
   const rows = [...groups.values()]
     .map((row) => {
       const shippedQty = row.productId ? shippedByProduct.get(row.productId) ?? new Prisma.Decimal(0) : new Prisma.Decimal(0)
@@ -2598,6 +2754,7 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
         customerName: row.customerName,
         reason: row.reason,
         refundCount: row.refundCount,
+        refundedQty: qtyString(row.refunded),
         returnedQty: qtyString(row.returned),
         refundValueBase: stated.value == null ? null : moneyString(stated.value, baseCurrency),
         refundValueBasis: stated.basis,
@@ -2605,11 +2762,11 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
         refundValueGrossBasis: moneyString(row.gross, baseCurrency),
         refundValueUnknownBasis: moneyString(row.unknown, baseCurrency),
         shippedQty: qtyString(shippedQty),
-        returnRatePct: pctString(row.returned, shippedQty),
+        returnRatePct: rate(row.returned, shippedQty),
         exchangedQty: qtyString(row.exchanged),
         exchangedRefundValueBase: exchangedStated.value == null ? null : moneyString(exchangedStated.value, baseCurrency),
         lostRefundValueBase: lostStated.value == null ? null : moneyString(lostStated.value, baseCurrency),
-        returnRateExcludingExchangesPct: pctString(row.returned.sub(row.exchanged), shippedQty),
+        returnRateExcludingExchangesPct: rate(row.returned.sub(Prisma.Decimal.min(row.exchanged, row.returned)), shippedQty),
       }
     })
     // o3d-iigc round 3's rule, applied to the report that was RANKED by the mixed figure: a row
@@ -2623,7 +2780,15 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
       return toDecimal(b.refundValueBase).cmp(a.refundValueBase) || a.sku.localeCompare(b.sku)
     })
   const paged = paginate(rows, filters, deps?.paginate !== false)
+  const totalRefunded = [...groups.values()].reduce((sum, row) => sum.add(row.refunded), new Prisma.Decimal(0))
   const totalReturned = [...groups.values()].reduce((sum, row) => sum.add(row.returned), new Prisma.Decimal(0))
+  const totalShipped = [...shippedByProduct.values()].reduce((sum, qty) => sum.add(qty), new Prisma.Decimal(0))
+  const totalExchangedReturned = [...groups.values()].reduce((sum, row) => sum.add(Prisma.Decimal.min(row.exchanged, row.returned)), new Prisma.Decimal(0))
+  const unlined = refundHeaders.reduce(
+    (sum, refund) => sum.add((refund.lines ?? []).reduce((left, line) => left.sub(toDecimal(line.totalBase)), toDecimal(refund.totalBase))),
+    new Prisma.Decimal(0),
+  )
+  const refundedTotal = refundHeaders.reduce((sum, refund) => sum.add(toDecimal(refund.totalBase)), new Prisma.Decimal(0))
   const totalNet = [...groups.values()].reduce((sum, row) => sum.add(row.net), new Prisma.Decimal(0))
   const totalGross = [...groups.values()].reduce((sum, row) => sum.add(row.gross), new Prisma.Decimal(0))
   const totalUnknown = [...groups.values()].reduce((sum, row) => sum.add(row.unknown), new Prisma.Decimal(0))
@@ -2642,7 +2807,15 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
     rows: paged.rows,
     pageInfo: paged.pageInfo,
     totals: {
+      refundedQty: qtyString(totalRefunded),
       returnedQty: qtyString(totalReturned),
+      shippedQty: qtyString(totalShipped),
+      returnRatePct: rate(totalReturned, totalShipped) ?? '—',
+      returnRateExcludingExchangesPct: rate(totalReturned.sub(totalExchangedReturned), totalShipped) ?? '—',
+      // Refunded shipping, duty and fees: in no product row. Goods rows + this + amounts on no line = the refunds of the period.
+      shippingAndFeesRefunded: moneyString(shippingAndFeesRefunded, baseCurrency),
+      unlinedRefunded: moneyString(unlined, baseCurrency),
+      refundedTotal: moneyString(refundedTotal, baseCurrency),
       exchangedQty: qtyString(totalExchanged),
       replacementQty: qtyString(totalReplacementQty),
       exchangedRefundValueBase: exchangedTotalStated.value == null ? RETURNS_MIXED_BASIS_MARKER : moneyString(exchangedTotalStated.value, baseCurrency),
@@ -2656,7 +2829,8 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
       refundValueUnknownBasis: moneyString(totalUnknown, baseCurrency),
     },
     notices: [
-      'Returns analysis uses SalesOrderRefundLine values and compares returned quantity with SALE_DISPATCH quantity in the same period. Return rate is a same-period returned ÷ same-period dispatched metric, not an order-cohort return rate.',
+      RETURN_RATE_SENTENCE,
+      'Refunded quantity and value are of the refunds made in the period, on the shop\'s date. Refunds of shipping, duty and fees are not in the product rows; they are one separate total.',
       'Dispatched quantity for kit products is converted from component movements to whole ordered units via the fulfillment-requirement graph, so the return rate divides like units by like units.',
       RETURNS_EXCHANGE_NOTICE,
       RETURNS_MIXED_BASIS_NOTICE,
@@ -2669,7 +2843,7 @@ export type ReturnsByReasonRow = {
   reasonId: string | null
   reason: string
   refundCount: number
-  returnedQty: string
+  refundedQty: string
   /** The credit on its own basis, or null when the group's credits are not all on one basis (the same admission as ReturnsReportRow.refundValueBase). */
   refundValueBase: string | null
   refundValueBasis: string
@@ -2691,19 +2865,24 @@ export async function getReturnsByReasonReport(filters: SalesAnalyticsFilters = 
   const baseCurrency = await baseCurrencyFromDeps(deps)
   const window = period(filters, generatedAt)
   const lines = await client.salesOrderRefundLine.findMany({
-    where: refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive),
+    where: refundLinesInPeriodWhere({ gte: window.dateFrom, lt: window.dateToExclusive }),
     select: {
       refundId: true,
       qty: true,
       totalBase: true,
+      productId: true,
+      lineKind: true,
+      salesOrderLineId: true,
+      salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
       refund: { select: { totalsBasis: true, returnReasonId: true, returnReason: { select: { name: true } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
-  }) as unknown as Array<{ refundId: string; qty: DecimalInput; totalBase: DecimalInput; refund: { totalsBasis: string | null; returnReasonId: string | null; returnReason: { name: string } | null } }>
+  }) as unknown as Array<Pick<RefundLineRow, 'productId' | 'lineKind' | 'salesOrderLineId' | 'salesOrderLine'> & { refundId: string; qty: DecimalInput; totalBase: DecimalInput; refund: { totalsBasis: string | null; returnReasonId: string | null; returnReason: { name: string } | null } }>
   assertSourceLimit(lines.length, SOURCE_ROW_LIMIT, 'Returns-by-reason source rows')
   type Group = { reasonId: string | null; reason: string; refundIds: Set<string>; returned: Prisma.Decimal; net: Prisma.Decimal; gross: Prisma.Decimal; unknown: Prisma.Decimal }
   const groups = new Map<string, Group>()
   for (const line of lines) {
+    if (!isGoodsRefundLine(line)) continue
     const reasonId = line.refund.returnReasonId
     const key = reasonId ?? ''
     const group: Group = groups.get(key) ?? {
@@ -2730,7 +2909,7 @@ export async function getReturnsByReasonReport(filters: SalesAnalyticsFilters = 
       reasonId: group.reasonId,
       reason: group.reason,
       refundCount: group.refundIds.size,
-      returnedQty: qtyString(group.returned),
+      refundedQty: qtyString(group.returned),
       refundValueBase: stated.value == null ? null : moneyString(stated.value, baseCurrency),
       refundValueBasis: stated.basis,
       refundValueNetBasis: moneyString(group.net, baseCurrency),

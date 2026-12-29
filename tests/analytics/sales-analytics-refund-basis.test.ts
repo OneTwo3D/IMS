@@ -182,8 +182,8 @@ test('customer mix: a full NET credit takes the sale out of net revenue and driv
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
   const row = report.rows[0]!
 
-  // Invoiced revenue is the order total, untouched: 120.
-  assert.equal(row.revenueBase, '120')
+  // Revenue is goods excluding VAT: 120 - 20 = 100.
+  assert.equal(row.revenueBase, '100')
   // Ex-VAT revenue is 120 - 20 = 100. The credit is stamped NET, so it IS the same unit: 100 - 100 = 0.
   assert.equal(row.netRevenueExVatBase, '0')
   // Gross profit is that ex-VAT net revenue less the posted cost: 0 - 40 = -40.
@@ -192,36 +192,34 @@ test('customer mix: a full NET credit takes the sale out of net revenue and driv
   assert.equal(row.grossProfitBase, '-40')
   assert.equal(row.grossProfitBaseBound, 'exact')
   assert.equal(row.costCaptured, true)
-  // The GROSS-basis figure cannot absorb a NET credit — 100 ex-VAT is not 100 VAT-inclusive — so it
-  // stays 120 and says it is at most the truth, with the 100 it could not place stated beside it.
-  assert.equal(row.netRevenueBase, '120')
-  assert.equal(row.netRevenueBaseBound, 'upper')
+  // Net revenue is on the same ex-VAT basis, so the NET credit comes off it exactly.
+  assert.equal(row.netRevenueBase, '0')
+  assert.equal(row.netRevenueBaseBound, 'exact')
   assert.equal(row.refundsNetBasis, '100')
   assert.equal(row.refundsGrossBasis, '0')
 })
 
-test('customer mix: a full GROSS credit clears net revenue, and does NOT get converted into the ex-VAT figure (o3d-kyey)', async () => {
+test('customer mix: a part GROSS credit with no stored VAT is NOT converted into the ex-VAT figure (o3d-kyey)', async () => {
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),
     salesOrder: { findMany: async () => ACME_120 },
     stockMovement: dispatchedInFull(ACME_120),
     cogsEntry: costedInFull(ACME_120, { 'order-1': '40' }),
-    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '120', 'GROSS')] },
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '60', 'GROSS')] },
   }
 
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
   const row = report.rows[0]!
 
-  // GROSS credit against the VAT-inclusive figure: 120 - 120 = 0, and nothing was left over.
-  assert.equal(row.netRevenueBase, '0')
-  assert.equal(row.netRevenueBaseBound, 'exact')
+  assert.equal(row.netRevenueBase, '100')
+  assert.equal(row.netRevenueBaseBound, 'upper')
   // The ex-VAT figure is 100 and the credit is NOT the same unit as it. Converting would need the
-  // rate that produced the 120, which a mixed-rate order does not preserve — so the 100 stands, and
-  // gross profit stays 100 - 40 = 60, marked `≤`: the truth is at or below it (it is in fact -40).
+  // rate that produced the 60, which a mixed-rate order does not preserve — so the 100 stands, and
+  // gross profit stays 100 - 40 = 60, marked `≤`: the truth is at or below it (by the VAT-exclusive amount of the 60).
   assert.equal(row.netRevenueExVatBase, '100')
   assert.equal(row.grossProfitBase, '60')
   assert.equal(row.grossProfitBaseBound, 'upper')
-  assert.equal(row.refundsGrossBasis, '120')
+  assert.equal(row.refundsGrossBasis, '60')
 })
 
 test('customer mix: an order with no posted cost WITHHOLDS gross profit instead of counting its cost as zero (o3d-kyey)', async () => {
@@ -289,11 +287,11 @@ test('customer mix: rows rank on net revenue, and share of revenue is measured o
 test('customer mix: a ratio is bounded by the WHOLE report, not by the row (o3d-kyey)', async () => {
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),
-    salesOrder: { findMany: async () => ACME_AND_BETA },
-    stockMovement: dispatchedInFull(ACME_AND_BETA),
-    cogsEntry: costedInFull(ACME_AND_BETA, { 'order-1': '0', 'order-2': '0' }),
-    // Only Acme carries credit, and it is on the basis the gross figure cannot use.
-    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '40', 'NET')] },
+    salesOrder: { findMany: async () => [...ACME_120, ACME_AND_BETA[1]!] },
+    stockMovement: dispatchedInFull([...ACME_120, ACME_AND_BETA[1]!]),
+    cogsEntry: costedInFull([...ACME_120, ACME_AND_BETA[1]!], { 'order-1': '0', 'order-2': '0' }),
+    // Only Acme carries credit, and it is one the ex-VAT figure cannot use.
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '40', 'GROSS')] },
   }
 
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
@@ -386,6 +384,7 @@ function marginClient(options: {
     salesOrderRefundLine: {
       findMany: async () => (options.refundLines ?? []).map((line) => ({
         productId: line.productId,
+        lineKind: 'sale',
         totalBase: D(line.totalBase),
         salesOrderLine: line.salesOrderLineProductId === undefined ? null : { productId: line.salesOrderLineProductId },
         refund: { totalsBasis: line.totalsBasis },
@@ -507,7 +506,7 @@ test('gross margin: a KIT credit is attributed through the SALES LINE product, n
 // Sales Analytics
 // ---------------------------------------------------------------------------------------------
 
-test('sales analytics: invoiced revenue still reconciles, and net revenue deducts the gross-basis credit (o3d-kyey)', async () => {
+test('sales analytics: invoiced revenue still reconciles, and net revenue deducts a GROSS credit converted from the stored figures (o3d-kyey)', async () => {
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),
     salesOrder: {
@@ -530,23 +529,25 @@ test('sales analytics: invoiced revenue still reconciles, and net revenue deduct
   // And the rows rank on it: Returner's 100 invoiced nets to 0, so Keeper's 60 leads.
   assert.deepEqual(report.rows.map((row) => row.label), ['Keeper', 'Returner'])
   assert.equal(report.rows[1]?.netRevenue, '0')
-  assert.equal(report.rows[1]?.refundsGrossBasis, '100')
+  // No VAT on the order, so the GROSS credit is the same number excluding it and is listed as subtracted.
+  assert.equal(report.rows[1]?.refundsNetBasis, '100')
+  assert.equal(report.rows[1]?.refundsGrossBasis, '0')
 })
 
-test('sales analytics: a NET credit is not subtracted from the VAT-inclusive figure, and says so (o3d-kyey)', async () => {
+test('sales analytics: a GROSS credit with no stored VAT is not subtracted from the ex-VAT figure, and says so (o3d-kyey)', async () => {
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),
     salesOrder: { findMany: async () => [order({ id: 'order-1', customerId: 'cust-1', customerName: 'Acme', totalBase: '120', taxBase: '20', lines: [{ id: 'line-1', productId: 'product-1', totalBase: '100' }] })] },
-    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '100', 'NET')] },
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '60', 'GROSS')] },
   }
 
   const report = await getSalesAnalyticsReport({ ...WINDOW, groupBy: 'customer' }, { client, now: NOW })
 
-  // 100 ex-VAT is not 100 VAT-inclusive, so nothing comes off: net revenue is still 120, marked `≤`.
-  assert.equal(report.rows[0]?.netRevenue, '120')
+  // 60 VAT-inclusive is not 60 ex-VAT, so nothing comes off: net revenue is still 100, marked `≤`.
+  assert.equal(report.rows[0]?.netRevenue, '100')
   assert.equal(report.rows[0]?.netRevenueBound, 'upper')
-  assert.equal(report.rows[0]?.refundsNetBasis, '100')
-  assert.equal(report.rows[0]?.refundsGrossBasis, '0')
+  assert.equal(report.rows[0]?.refundsNetBasis, '0')
+  assert.equal(report.rows[0]?.refundsGrossBasis, '60')
 })
 
 test('sales analytics: product grouping allocates the credit by line value and the grand total still reconciles (o3d-kyey)', async () => {
@@ -586,7 +587,7 @@ test('customer mix: AR exposure is bounded by the credit it could not apply (o3d
     salesOrder: { findMany: async () => ACME_120_UNPAID },
     stockMovement: dispatchedInFull(ACME_120_UNPAID),
     cogsEntry: costedInFull(ACME_120_UNPAID, { 'order-1': '0' }),
-    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '100', 'NET')] },
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '60', 'NET')] },
   }
 
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
@@ -689,7 +690,7 @@ test('customer mix: every unit shipped but only one line posted its cost — no 
   const row = report.rows[0]!
 
   // Revenue is untouched — this rule withholds a PROFIT, it does not restate revenue.
-  assert.equal(row.revenueBase, '240')
+  assert.equal(row.revenueBase, '200')
   assert.equal(row.netRevenueExVatBase, '200')
   // `coverage === 'covered' && cogsByOrder.has(order.id)` published 200 - 60 = 140 here: five units'
   // cost treated as zero because ONE other line happened to post one. 140 is not a profit, it is a
@@ -823,7 +824,7 @@ test('customer mix: a dispatch costed for MORE units than it moved is withheld, 
   const row = report.rows[0]!
 
   // Revenue is untouched: this rule withholds a PROFIT, it does not restate revenue.
-  assert.equal(row.revenueBase, '120')
+  assert.equal(row.revenueBase, '100')
   assert.equal(row.netRevenueExVatBase, '100')
   // 40 is not published, and neither is 70: the evidence contradicts itself, so there is no figure
   // this report is entitled to pick.
@@ -2903,12 +2904,12 @@ test('sales report: a negative-only unplaced credit marks net revenue as a floor
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),
     salesOrder: { findMany: async () => ACME_120 },
-    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '-30', 'NET')] },
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '-30', 'GROSS')] },
   }
   const report = await getSalesAnalyticsReport({ ...WINDOW, groupBy: 'customer' }, { client, now: NOW })
   const row = report.rows[0]!
 
-  assert.deepEqual([row.netRevenue, report.totals.netRevenue, row.refundsNetBasis], ['120', '120', '-30'])
+  assert.deepEqual([row.netRevenue, report.totals.netRevenue, row.refundsGrossBasis], ['100', '100', '-30'])
   assert.equal(row.netRevenueBound, 'lower')
   assert.equal(report.totals.netRevenueBound, 'lower')
 })
@@ -2919,15 +2920,15 @@ test('customer mix: a negative-only unplaced credit marks every linear figure as
     salesOrder: { findMany: async () => ACME_120_UNPAID },
     stockMovement: dispatchedInFull(ACME_120_UNPAID),
     cogsEntry: costedInFull(ACME_120_UNPAID, { 'order-1': '40' }),
-    // NET cannot be placed on the VAT-inclusive figures, GROSS cannot be placed on the ex-VAT ones.
+    // NET cannot be placed on the VAT-inclusive exposure, GROSS cannot be placed on the ex-VAT figures.
     salesOrderRefund: { findMany: async () => [orderRefund('order-1', '-30', 'NET'), orderRefund('order-1', '-12', 'GROSS')] },
   }
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
   const row = report.rows[0]!
 
-  // Each figure still subtracts the credit on its own basis: 120 - (-12), 100 - (-30), 130 - 40.
-  assert.deepEqual([row.netRevenueBase, row.netRevenueExVatBase, row.grossProfitBase, row.arExposureBase], ['132', '130', '90', '132'])
-  assert.deepEqual([report.totals.netRevenueBase, report.totals.grossProfitBase, report.totals.arExposureBase], ['132', '90', '132'])
+  // Each figure still subtracts the credit on its own basis: 100 - (-30), 130 - 40 and, for the exposure, 120 - (-12).
+  assert.deepEqual([row.netRevenueBase, row.netRevenueExVatBase, row.grossProfitBase, row.arExposureBase], ['130', '130', '90', '132'])
+  assert.deepEqual([report.totals.netRevenueBase, report.totals.grossProfitBase, report.totals.arExposureBase], ['130', '90', '132'])
   assert.deepEqual(
     [row.netRevenueBaseBound, row.netRevenueExVatBaseBound, row.grossProfitBaseBound, row.arExposureBaseBound],
     ['lower', 'lower', 'lower', 'lower'],

@@ -48,9 +48,10 @@ function order(o: OrderFixture) {
     createdAt: o.createdAt,
     // Ex-VAT contract: no order- or line-level discount, no FX, prices exclusive of VAT, so `gross`
     // is exactly the line total and the refund basis is the only thing under test.
-    totalBase: o.lineTotalBase,
+    totalBase: o.lineTotalBase + 10,
     subtotalBase: o.lineTotalBase,
     shippingBase: 0,
+    taxBase: 10,
     discountAmount: 0,
     fxRateToBase: 1,
     pricesIncludeVat: false,

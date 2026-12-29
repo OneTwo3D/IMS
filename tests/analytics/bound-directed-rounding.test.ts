@@ -119,9 +119,14 @@ function domainClient(
   } as unknown as SalesFulfillmentAnalyticsClient
 }
 
+/** An order whose goods are `goods` with 1 of VAT on top: a VAT-inclusive credit on it cannot be converted from these figures. */
+function vatOrder(goods: string, over: { id?: string; customerId?: string } = {}) {
+  return domainOrder({ id: over.id ?? 'o1', customerId: over.customerId, totalBase: D(goods).add(1).toString(), taxBase: '1', lineBase: goods })
+}
+
 async function salesReport(totalBase: string, credit: [string, string] | null, currency = 'GBP') {
   const { getSalesAnalyticsReport } = await import('@/lib/domain/sales/sales-fulfillment-analytics')
-  const client = domainClient([domainOrder({ id: 'o1', totalBase })], credit ? [{ orderId: 'o1', totalBase: credit[0], totalsBasis: credit[1] }] : [])
+  const client = domainClient([vatOrder(totalBase)], credit ? [{ orderId: 'o1', totalBase: credit[0], totalsBasis: credit[1] }] : [])
   const report = await getSalesAnalyticsReport({ ...WINDOW, groupBy: 'customer' }, { client, now: NOW, baseCurrency: async () => currency })
   const row = report.rows[0]!
   assert.deepEqual([row.netRevenue, row.netRevenueBound], [report.totals.netRevenue, report.totals.netRevenueBound], 'one order: row and total agree')
@@ -129,16 +134,16 @@ async function salesReport(totalBase: string, credit: [string, string] | null, c
 }
 
 test('sales analytics: net revenue is rounded toward its mark, to the currency minor unit', async () => {
-  // A NET credit cannot be taken off this VAT-inclusive figure: positive is ≤, negative is ≥.
-  assert.deepEqual(await salesReport('10.0004', ['0.0001', 'NET']), ['10.01', 'upper'])
-  assert.deepEqual(await salesReport('10.0060', ['-0.001', 'NET']), ['10', 'lower'])
+  // A GROSS credit on an order with VAT cannot be taken off this ex-VAT figure: positive is ≤, negative is ≥.
+  assert.deepEqual(await salesReport('10.0004', ['0.0001', 'GROSS']), ['10.01', 'upper'])
+  assert.deepEqual(await salesReport('10.0060', ['-0.001', 'GROSS']), ['10', 'lower'])
   assert.deepEqual(await salesReport('10.0050', null), ['10.01', 'exact'])
-  assert.deepEqual(await salesReport('100.004', ['1', 'NET'], 'JPY'), ['101', 'upper'])
-  assert.deepEqual(await salesReport('10.0004', ['1', 'NET'], 'KWD'), ['10.001', 'upper'])
-  // Negative figures: GROSS credit 20.006 takes 10 to -10.006.
+  assert.deepEqual(await salesReport('100.004', ['1', 'GROSS'], 'JPY'), ['101', 'upper'])
+  assert.deepEqual(await salesReport('10.0004', ['1', 'GROSS'], 'KWD'), ['10.001', 'upper'])
+  // Negative figures: NET credit 20.006 takes 10 to -10.006.
   const { getSalesAnalyticsReport } = await import('@/lib/domain/sales/sales-fulfillment-analytics')
   for (const [credit, extra, expected, bound] of [['20.004', '-0.001', '-10.01', 'lower'], ['20.006', '0.001', '-10', 'upper']] as const) {
-    const client = domainClient([domainOrder({ id: 'o1', totalBase: '10' })], [{ orderId: 'o1', totalBase: credit, totalsBasis: 'GROSS' }, { orderId: 'o1', totalBase: extra, totalsBasis: 'NET' }])
+    const client = domainClient([vatOrder('10')], [{ orderId: 'o1', totalBase: credit, totalsBasis: 'NET' }, { orderId: 'o1', totalBase: extra, totalsBasis: 'GROSS' }])
     const report = await getSalesAnalyticsReport({ ...WINDOW, groupBy: 'customer' }, { client, now: NOW })
     assert.deepEqual([report.totals.netRevenue, report.totals.netRevenueBound], [expected, bound])
   }
@@ -150,7 +155,7 @@ async function customerReport(orders: ReturnType<typeof domainOrder>[], credits:
 }
 
 test('customer mix: every marked money figure is rounded toward its mark, rows and totals', async () => {
-  // Ex-VAT revenue 10.0044; a GROSS credit cannot be taken off it (≤) but comes off the gross figure.
+  // Ex-VAT revenue 10.0044; a GROSS credit cannot be taken off it (≤).
   const gross = await customerReport(
     [domainOrder({ id: 'o1', totalBase: '12.0048', taxBase: '2.0004' })],
     [{ orderId: 'o1', totalBase: '1', totalsBasis: 'GROSS' }],
@@ -159,10 +164,10 @@ test('customer mix: every marked money figure is rounded toward its mark, rows a
   for (const figures of [gross.rows[0]!, gross.totals]) {
     assert.deepEqual(
       [figures.netRevenueExVatBase, figures.netRevenueExVatBaseBound, figures.grossProfitBase, figures.grossProfitBaseBound, figures.netRevenueBase, figures.netRevenueBaseBound],
-      ['10.01', 'upper', '7.01', 'upper', '11', 'exact'],
+      ['10.01', 'upper', '7.01', 'upper', '10.01', 'upper'],
     )
   }
-  // A NET credit on an unpaid order: the gross net revenue and AR exposure are the bounded ones.
+  // A NET credit on an unpaid order comes off the revenue exactly; AR exposure, which includes VAT, is the bounded one.
   const net = await customerReport(
     [domainOrder({ id: 'o1', totalBase: '12.0048', taxBase: '2.0004', paidAt: null })],
     [{ orderId: 'o1', totalBase: '1', totalsBasis: 'NET' }],
@@ -171,7 +176,7 @@ test('customer mix: every marked money figure is rounded toward its mark, rows a
   for (const figures of [net.rows[0]!, net.totals]) {
     assert.deepEqual(
       [figures.netRevenueBase, figures.netRevenueBaseBound, figures.arExposureBase, figures.arExposureBaseBound, figures.netRevenueExVatBase, figures.netRevenueExVatBaseBound],
-      ['12.01', 'upper', '12.01', 'upper', '9', 'exact'],
+      ['9', 'exact', '12.01', 'upper', '9', 'exact'],
     )
   }
 })
@@ -184,12 +189,12 @@ async function footerCell(report: unknown, key: string): Promise<string> {
 }
 
 test('customer mix: the ex-VAT net revenue footer carries the mark of the orders it sums', async () => {
-  const bounded = await customerReport([domainOrder({ id: 'o1', totalBase: '100' })], [{ orderId: 'o1', totalBase: '1', totalsBasis: 'GROSS' }], { o1: '3' })
-  assert.equal(await footerCell(bounded, 'netRevenueExVat'), '100 ≤')
+  const bounded = await customerReport([vatOrder('100')], [{ orderId: 'o1', totalBase: '1', totalsBasis: 'GROSS' }], { o1: '3' })
+  assert.equal(await footerCell(bounded, 'netRevenueExVat'), 'at most 100')
 
   // The footer sums costed customers only. c2 is not costed, so its unplaced credit is not in the sum.
   const excluded = await customerReport(
-    [domainOrder({ id: 'o1', customerId: 'c1', totalBase: '100' }), domainOrder({ id: 'o2', customerId: 'c2', totalBase: '50' })],
+    [vatOrder('100', { customerId: 'c1' }), vatOrder('50', { id: 'o2', customerId: 'c2' })],
     [{ orderId: 'o2', totalBase: '1', totalsBasis: 'GROSS' }],
     { o1: '3' },
   )
@@ -201,7 +206,7 @@ test('customer mix: the ex-VAT net revenue footer carries the mark of the orders
 test('customer mix: a credit on an uncosted customer does not mark or round the profit total', async () => {
   // c2 is not costed, so neither its profit nor its negative credit is in the total: 10.006 - 3 is exact.
   const report = await customerReport(
-    [domainOrder({ id: 'o1', customerId: 'c1', totalBase: '10.006' }), domainOrder({ id: 'o2', customerId: 'c2', totalBase: '50' })],
+    [vatOrder('10.006', { customerId: 'c1' }), vatOrder('50', { id: 'o2', customerId: 'c2' })],
     [{ orderId: 'o2', totalBase: '-1', totalsBasis: 'GROSS' }],
     { o1: '3' },
   )
@@ -211,7 +216,7 @@ test('customer mix: a credit on an uncosted customer does not mark or round the 
 test('gross margin: revenue, profit and a marked margin % are rounded toward their marks', async () => {
   const { getMarginAnalyticsReport } = await import('@/lib/domain/sales/sales-fulfillment-analytics')
   const report = async (lineBase: string, credit: string) => getMarginAnalyticsReport(WINDOW, {
-    client: domainClient([domainOrder({ id: 'o1', totalBase: lineBase })], [{ orderId: 'o1', totalBase: credit, totalsBasis: 'GROSS' }], { o1: '3' }),
+    client: domainClient([vatOrder(lineBase)], [{ orderId: 'o1', totalBase: credit, totalsBasis: 'GROSS' }], { o1: '3' }),
     now: NOW,
   })
   const upper = await report('10.0004', '1')
@@ -236,10 +241,10 @@ test('gross margin: revenue, profit and a marked margin % are rounded toward the
 // Sales Statistics, aging and the dashboard
 // ---------------------------------------------------------------------------
 
-function actionOrder(lineBase: number, cogsBase: number, credits: Array<[number, string]>) {
+function actionOrder(lineBase: number, cogsBase: number, credits: Array<[number, string]>, vat = 1) {
   return {
     id: 'A', externalOrderNumber: null, orderNumber: 'A', customerId: 'c1', customerName: 'Acme', salesRep: null, status: 'COMPLETED',
-    createdAt: new Date(), totalBase: lineBase, subtotalBase: lineBase, taxBase: 0, shippingBase: 0, discountAmount: 0, fxRateToBase: 1,
+    createdAt: new Date(), totalBase: Number((lineBase + vat).toFixed(6)), subtotalBase: lineBase, taxBase: vat, shippingBase: 0, discountAmount: 0, fxRateToBase: 1,
     pricesIncludeVat: false, taxRatePercent: 0.2, shoppingLinks: [], shipFromWarehouse: null, payments: [], paidAt: null,
     lines: [{ productId: 'p1', sku: 'SKU-1', description: 'Widget', qty: 1, totalBase: lineBase, discountAmount: 0, cogsBase, taxRate: { rate: 0.2 } }],
     refunds: credits.map(([totalBase, totalsBasis]) => ({ totalsBasis, totalBase, lines: [{ productId: 'p1', qty: 0, totalBase }] })),
@@ -272,10 +277,10 @@ test('sales statistics: rows and summary are rounded toward their marks', async 
 
 test('sales statistics: an upper-bounded balance is rounded up in Invoices and Aging; overdue buckets print the same figure', async () => {
   const { receivableBalance } = await import('@/lib/domain/sales/receivable-balance')
-  const bounded = receivableBalance(actionOrder(10.004, 0, [[1, 'UNKNOWN']]), new Date())
+  const bounded = receivableBalance(actionOrder(10.004, 0, [[1, 'UNKNOWN']], 0), new Date())
   assert.deepEqual([bounded.bound, bounded.balance, bounded.markedBalance], ['upper', 10, 10.01])
 
-  ACTION_ORDERS = [actionOrder(10.004, 0, [[1, 'UNKNOWN']])]
+  ACTION_ORDERS = [actionOrder(10.004, 0, [[1, 'UNKNOWN']], 0)]
   const { getCustomerAging, getInvoiceStats } = await import('@/app/actions/sales-stats')
   const aging = (await getCustomerAging())[0]!
   assert.deepEqual([aging.dueAmount, aging.dueBound, aging.overdue0_30], [10.01, 'upper', 10.01])

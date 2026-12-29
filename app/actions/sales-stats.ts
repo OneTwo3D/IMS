@@ -9,8 +9,10 @@ import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { REFUND_TURNOVER_SELECT, type TurnoverBound } from '@/lib/domain/sales/customer-turnover'
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { orderDate, orderDateClause, refundDate, refundDateClause, type DateRange } from '@/lib/domain/sales/order-period'
+import { isDeletedProductLine, isFeeLine, lineLabel, orderSplit, splitRefund } from '@/lib/domain/sales/order-figures'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
-import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
+import { normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, estimatedLineCost, hasUnknownCost } from '@/lib/analytics/unshipped-cost'
@@ -133,28 +135,35 @@ export type SalesStatSummary = {
   avgMarginPctBound: DerivedFigureBound
   avgOrderValue: number
   totalQtySold: number
+  /** Duty and fees charged to customers on the period's orders: not sales, and in no figure above. */
+  totalDutyAndFees: number
+}
+
+/** The picked days as a database date range; null when neither is picked. */
+function dateRange(dateFrom?: string, dateTo?: string): DateRange | null {
+  const range: DateRange = {}
+  if (dateFrom) range.gte = new Date(dateFrom)
+  if (dateTo) range.lte = new Date(dateTo + 'T23:59:59')
+  return dateFrom || dateTo ? range : null
 }
 
 export async function getProductSalesStats(dateFrom?: string, dateTo?: string): Promise<{ rows: SalesStatRow[]; summary: SalesStatSummary }> {
   assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
-  const dateFilter: Record<string, unknown> = {}
-  if (dateFrom) dateFilter.gte = new Date(dateFrom)
-  if (dateTo) dateFilter.lte = new Date(dateTo + 'T23:59:59')
-  const hasDateFilter = Object.keys(dateFilter).length > 0
+  const dateFilter = dateRange(dateFrom, dateTo)
 
   const allOrders = await db.salesOrder.findMany({
     where: {
       // Invoiced revenue basis, shared with the dashboard, Sales Analytics and AR Aging.
       ...INVOICED_ORDER_WHERE,
-      ...(hasDateFilter ? { createdAt: dateFilter } : {}),
+      ...(dateFilter ? { AND: [orderDateClause(dateFilter)] } : {}),
     },
     select: {
-      id: true, refundStatus: true, totalBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
+      id: true, refundStatus: true, totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
       ...HISTORICAL_ORDER_MARKER_SELECT,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { id: true, productId: true, sku: true, description: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
+      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
       // o3d-iigc: the basis was not even fetched before, so the report could not have respected it.
-      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
   })
 
@@ -174,7 +183,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
    * is on record for COGS, profit and margin. A historical order (completed before the opening stock count, no cost booked) would otherwise
    * count as revenue at zero cost.
    */
-  function buildStats(orders: typeof allOrders): { rows: SalesStatRow[]; summary: SalesStatSummary } {
+  function buildStats(orders: typeof allOrders, costedOnly = false): { rows: SalesStatRow[]; summary: SalesStatSummary } {
   const productMap = new Map<string, SalesStatRow>()
   /**
    * o3d-7jfq: `Σ max(entry, 0)` for the two buckets a NET figure cannot place, recorded HERE
@@ -192,14 +201,26 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     return created
   }
 
+  let dutyAndFees = 0
   for (const order of orders) {
-    const orderDiscountAllocations = allocateOrderDiscountBase(order, order.lines)
+    // Goods sales excluding VAT after every discount, the order's own included (order-figures.ts).
+    const split = orderSplit(order)
+    dutyAndFees += Number(split.fees)
+    // A goods line whose shop product is gone has no product id: its row is keyed by name and labelled "Deleted product".
+    const rowKey = (line: { productId: string | null; sku: string | null; description: string }) =>
+      line.productId ?? (isDeletedProductLine(line) ? `deleted:${line.description}` : null)
+    const keyByLineId = new Map(order.lines.map((line) => [line.id, rowKey(line)]))
+    const orderFacts = { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds: new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id)) }
     for (const [lineIndex, line] of order.lines.entries()) {
-      if (!line.productId) continue
-      const pid = line.productId; const info = productInfo.get(pid)
+      const pid = rowKey(line)
+      if (!pid) continue
+      // A deleted product with no cost booked would count as profit at zero cost.
+      if (costedOnly && !line.productId && line.cogsBase == null) continue
+      const info = productInfo.get(pid)
+      const label = lineLabel(line)
       if (!productMap.has(pid)) {
         productMap.set(pid, {
-          productId: pid, sku: info?.sku ?? line.sku ?? '', name: info?.name ?? line.description,
+          productId: pid, sku: info?.sku ?? label.sku, name: info?.name ?? label.name,
           type: info?.type ?? 'SIMPLE', stockUnit: info?.stockUnit ?? 'pcs', barcode: info?.barcode ?? null,
           mpn: info?.mpn ?? null,
           lifecycleStatus: info?.lifecycleStatus ?? 'ACTIVE',
@@ -217,11 +238,10 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       const row = productMap.get(pid)!
       const lineDiscountBase = normalizeLineDiscountBase(order, line.discountAmount, line.taxRate?.rate)
       row.qtySold += Number(line.qty)
-      row.grossRevenue += Number(line.totalBase) + lineDiscountBase
-      row.discounts += lineDiscountBase
-      const allocatedOrderDiscount = orderDiscountAllocations[lineIndex] ?? 0
-      row.grossRevenue += allocatedOrderDiscount
-      row.discounts += allocatedOrderDiscount
+      const goods = Number(split.lineGoods[lineIndex])
+      const discount = lineDiscountBase + (Number(line.totalBase) - goods)
+      row.grossRevenue += goods + discount
+      row.discounts += discount
       row.cogs += Number(line.cogsBase ?? 0) + estimatedLineCost(estimates, order.id, line.id)
       row.orderCount++
     }
@@ -234,16 +254,22 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // qtyRefunded keeps netting off EVERY refund line.
     for (const refund of order.refunds) {
       for (const rl of refund.lines) {
-        if (!rl.productId) continue
-        const row = productMap.get(rl.productId)
+        const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
+        if (!key) continue
+        const row = productMap.get(key)
         if (!row) continue
         row.qtyRefunded += Number(rl.qty)
-        const amount = Number(rl.totalBase)
-        const placement = refundLineBucket(refund.totalsBasis, rl.totalBase)
+        const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
+        // Shipping, duty or a fee is not this product's revenue.
+        if (net.goods.isZero() && net.unconverted.isZero()) continue
+        const converted = net.unconverted.isZero()
+        const value = converted ? net.goods : net.unconverted
+        const amount = Number(value)
+        const placement = refundLineBucket(converted ? 'NET' : refund.totalsBasis, value)
         const positive = Math.max(amount, 0)
         if (placement.bucket === 'net') row.refunds += amount
-        else if (placement.bucket === 'gross') { row.refundsGrossBasis += amount; positiveParts(rl.productId).gross += positive }
-        else { row.refundsUnknownBasis += amount; positiveParts(rl.productId).unknown += positive }
+        else if (placement.bucket === 'gross') { row.refundsGrossBasis += amount; positiveParts(key).gross += positive }
+        else { row.refundsUnknownBasis += amount; positiveParts(key).unknown += positive }
         if (!placement.placeableOnNetBasis) row.refundBasisComplete = false
       }
     }
@@ -333,6 +359,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // Quantity is left unrounded exactly as it was: it may carry fractional units, and rounding it
     // to two places here would be a change this finding did not call for.
     totalQtySold: period.netQty,
+    totalDutyAndFees: m2(dutyAndFees),
   }
   // The whole-period margin is the same ratio over the same two quantities, so it is classified the
   // same way — from the period's own COGS and its own unplaced credit, NOT by OR-ing the rows'
@@ -360,7 +387,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   }
   const full = buildStats(allOrders)
   const costedOrders = withCost.filter((order) => !hasUnknownCost(estimates, order.id))
-  const costed = buildStats(costedOrders)
+  const costed = buildStats(costedOrders, true)
   const costedByProduct = new Map(costed.rows.map((r) => [r.productId, r]))
   for (const row of full.rows) {
     const c = costedByProduct.get(row.productId)
@@ -418,7 +445,7 @@ export async function getShipments(dateFrom?: string, dateTo?: string): Promise<
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, customerName: true, salesRep: true, shippedAt: true,
       trackingNumber: true, shippingService: true, shipFromWarehouse: { select: { code: true } },
-      lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true, product: { select: { barcode: true, mpn: true } } } },
+      lines: { select: { productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, product: { select: { barcode: true, mpn: true } } } },
     },
     orderBy: { shippedAt: 'desc' },
   })
@@ -426,9 +453,12 @@ export async function getShipments(dateFrom?: string, dateTo?: string): Promise<
   const rows: ShipmentRow[] = []
   for (const o of orders) {
     for (const l of o.lines) {
+      // Duty and fee lines are not goods: nothing of them is shipped.
+      if (isFeeLine(l)) continue
+      const label = lineLabel(l)
       rows.push({
         orderId: o.id, orderNumber: getSalesOrderReference(o),
-        shipmentNumber: o.trackingNumber, sku: l.sku ?? '', productName: l.description,
+        shipmentNumber: o.trackingNumber, sku: label.sku, productName: label.name,
         productId: l.productId, barcode: l.product?.barcode ?? null, mpn: l.product?.mpn ?? null,
         customerName: o.customerName ?? '—', salesRep: o.salesRep,
         shippedAt: o.shippedAt!.toISOString(), shippingService: o.shippingService,
@@ -464,30 +494,30 @@ export type DetailRow = {
 
 export async function getDetails(dateFrom?: string, dateTo?: string): Promise<DetailRow[]> {
   assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
-  const dateFilter: Record<string, unknown> = {}
-  if (dateFrom) dateFilter.gte = new Date(dateFrom)
-  if (dateTo) dateFilter.lte = new Date(dateTo + 'T23:59:59')
+  const dateFilter = dateRange(dateFrom, dateTo)
 
   const orders = await db.salesOrder.findMany({
     // Invoiced sales details: the same basis as every revenue figure, so drafts, cancelled and un-invoiced orders are not listed.
-    where: { ...INVOICED_ORDER_WHERE, ...(Object.keys(dateFilter).length ? { createdAt: dateFilter } : {}) },
+    where: { ...INVOICED_ORDER_WHERE, ...(dateFilter ? { AND: [orderDateClause(dateFilter)] } : {}) },
     select: {
-      id: true, orderNumber: true, externalOrderNumber: true, status: true, customerName: true, customerEmail: true, salesRep: true, createdAt: true,
-      lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true, product: { select: { barcode: true, mpn: true, type: true } } } },
+      id: true, orderNumber: true, externalOrderNumber: true, status: true, customerName: true, customerEmail: true, salesRep: true, createdAt: true, externalCreatedAt: true,
+      lines: { select: { productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, product: { select: { barcode: true, mpn: true, type: true } } } },
     },
     orderBy: { createdAt: 'desc' },
   })
 
   const rows: DetailRow[] = []
-  for (const o of orders) {
+  for (const o of [...orders].sort((a, b) => orderDate(b).getTime() - orderDate(a).getTime())) {
     for (const l of o.lines) {
+      if (isFeeLine(l)) continue
+      const label = lineLabel(l)
       rows.push({
         orderId: o.id, orderNumber: getSalesOrderReference(o),
-        productId: l.productId, sku: l.sku ?? '', productName: l.description,
+        productId: l.productId, sku: label.sku, productName: label.name,
         barcode: l.product?.barcode ?? null, mpn: l.product?.mpn ?? null, type: l.product?.type ?? null,
         customerName: o.customerName ?? '—', customerEmail: o.customerEmail,
         salesRep: o.salesRep, status: o.status,
-        qty: Number(l.qty), totalBase: Number(l.totalBase), createdAt: o.createdAt.toISOString(),
+        qty: Number(l.qty), totalBase: Number(l.totalBase), createdAt: orderDate(o).toISOString(),
       })
     }
   }
@@ -531,7 +561,7 @@ export async function getInvoiceStats(dateFrom?: string, dateTo?: string): Promi
     where: Object.keys(dateFilter).length ? invoicedInPeriodWhere(dateFilter as { gte?: Date; lte?: Date }) : INVOICED_ORDER_WHERE,
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, invoiceNumber: true, accountingInvoiceId: true, customerName: true, salesRep: true,
-      invoicedAt: true, createdAt: true, status: true, totalBase: true, totalForeign: true, currency: true, paidAt: true, paymentRemovedForeign: true, paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } },
+      invoicedAt: true, createdAt: true, externalCreatedAt: true, status: true, totalBase: true, totalForeign: true, currency: true, paidAt: true, paymentRemovedForeign: true, paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } },
       lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true } },
       payments: { select: { amount: true, currency: true, paidAt: true, refundId: true, settlementRateToBase: true } },
       refunds: { where: { deletedAt: null }, select: { ...REFUND_TURNOVER_SELECT.select, refundedAt: true } },
@@ -548,8 +578,8 @@ export async function getInvoiceStats(dateFrom?: string, dateTo?: string): Promi
         orderId: o.id, orderNumber: getSalesOrderReference(o),
         // An order can be invoiced by an IMS-posted Xero invoice with no invoice number: show the
         // Xero id, or a dash when neither exists, rather than a blank or a crash.
-        invoiceNumber: o.invoiceNumber ?? o.accountingInvoiceId ?? '—', productId: l.productId, sku: l.sku ?? '',
-        productName: l.description, customerName: o.customerName ?? '—', salesRep: o.salesRep,
+        invoiceNumber: o.invoiceNumber ?? o.accountingInvoiceId ?? '—', productId: l.productId, sku: lineLabel(l).sku,
+        productName: lineLabel(l).name, customerName: o.customerName ?? '—', salesRep: o.salesRep,
         invoicedAt: invoicedPeriodDate(o).toISOString(), invoicedAtApproximate: invoicedPeriodDateIsApproximate(o), status: o.status,
         qty: Number(l.qty), totalBase: Number(l.totalBase),
         paidAt: isFullyPaid({ paidAt: o.paidAt, paymentRemovedForeign: shortfallNow(o) }) ? (o.paidAt?.toISOString() ?? null) : null, balance, balanceBound,
@@ -600,14 +630,12 @@ export type RefundRow = {
 
 export async function getRefundStats(dateFrom?: string, dateTo?: string): Promise<RefundRow[]> {
   assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
-  const dateFilter: Record<string, unknown> = {}
-  if (dateFrom) dateFilter.gte = new Date(dateFrom)
-  if (dateTo) dateFilter.lte = new Date(dateTo + 'T23:59:59')
+  const dateFilter = dateRange(dateFrom, dateTo)
 
   const refunds = await db.salesOrderRefund.findMany({
-    where: Object.keys(dateFilter).length ? { refundedAt: dateFilter, deletedAt: null } : { deletedAt: null },
+    where: dateFilter ? { AND: [refundDateClause(dateFilter)], deletedAt: null } : { deletedAt: null },
     select: {
-      id: true, creditNoteNumber: true, reason: true, totalBase: true, refundedAt: true, totalsBasis: true,
+      id: true, creditNoteNumber: true, reason: true, totalBase: true, refundedAt: true, shopRefundedAt: true, totalsBasis: true,
       // taxBase is what makes the order's NET total derivable, so a NET credit can be measured
       // against a NET total instead of against the VAT-inclusive one.
       order: { select: { id: true, orderNumber: true, externalOrderNumber: true, customerName: true, salesRep: true, totalBase: true, taxBase: true } },
@@ -617,7 +645,7 @@ export async function getRefundStats(dateFrom?: string, dateTo?: string): Promis
   })
 
   const rows: RefundRow[] = []
-  for (const r of refunds) {
+  for (const r of [...refunds].sort((a, b) => refundDate(b).getTime() - refundDate(a).getTime())) {
     for (const l of r.lines) {
       const lineTotal = Number(l.totalBase)
       rows.push({
@@ -625,7 +653,7 @@ export async function getRefundStats(dateFrom?: string, dateTo?: string): Promis
         creditNoteNumber: r.creditNoteNumber, productId: l.productId,
         sku: '', productName: l.description,
         customerName: r.order.customerName ?? '—', salesRep: r.order.salesRep,
-        reason: r.reason, refundedAt: r.refundedAt.toISOString(),
+        reason: r.reason, refundedAt: refundDate(r).toISOString(),
         qty: Number(l.qty), totalBase: lineTotal,
         // o3d-lvk: the same classifier `pctOfSale` consults, so the stated basis and the decision to
         // withhold the proportion can never disagree about the same row.
@@ -688,7 +716,7 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
     where: INVOICED_ORDER_WHERE,
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, salesRep: true,
-      currency: true, totalBase: true, totalForeign: true, taxBase: true, invoicedAt: true, paidAt: true, paymentRemovedForeign: true, paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } }, createdAt: true,
+      currency: true, totalBase: true, totalForeign: true, taxBase: true, invoicedAt: true, paidAt: true, paymentRemovedForeign: true, paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } }, createdAt: true, externalCreatedAt: true,
       shipFromWarehouse: { select: { code: true } },
       payments: { select: { amount: true, currency: true, paidAt: true, refundId: true, settlementRateToBase: true } },
       // o3d-iigc: the basis was not fetched before, so the report could not have respected it.
@@ -699,7 +727,7 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
 
   const now = Date.now()
   // The shared invoiced filter admits paid orders; aging lists only what is still owed (same 0.01 tolerance as the buckets).
-  return orders.map((o) => {
+  return [...orders].sort((a, b) => orderDate(b).getTime() - orderDate(a).getTime()).map((o) => {
     const total = Number(o.totalBase)
     const credits = netOfRefunds(o, o.refunds)
     const { balance: signedBalance, markedBalance, bound: dueBound } = receivableBalance(o, new Date(now))
@@ -721,7 +749,7 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
       orderId: o.id, orderNumber: getSalesOrderReference(o),
       customerId: o.customerId ?? '', customerName: o.customerName ?? '—',
       salesRep: o.salesRep, warehouse: o.shipFromWarehouse?.code ?? null,
-      createdAt: o.createdAt.toISOString(), currency: o.currency,
+      createdAt: orderDate(o).toISOString(), currency: o.currency,
       salesTotal: Math.round(total * 100) / 100,
       refundsTotal: credits.refundsTotal,
       netTotal: credits.netTotal,

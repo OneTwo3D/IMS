@@ -27,3 +27,8 @@ export function refundDate(refund: { shopRefundedAt?: Date | null; refundedAt: D
 export function refundDateClause(range: DateRange): Prisma.SalesOrderRefundWhereInput {
   return { OR: [{ shopRefundedAt: range }, { shopRefundedAt: null, refundedAt: range }] }
 }
+
+/** The lines of the live refunds the shop made in the period. */
+export function refundLinesInPeriodWhere(range: DateRange): Prisma.SalesOrderRefundLineWhereInput {
+  return { refund: { deletedAt: null, AND: [refundDateClause(range)] } }
+}

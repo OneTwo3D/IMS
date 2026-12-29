@@ -11,7 +11,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { ProductLink } from '@/components/inventory/product-link'
 import type { KpiSummary, ChartPoint, TopProduct, RecentOrder, IncomingPO, Period, CompareMode } from '@/app/actions/dashboard'
 import { getDashboardData } from '@/app/actions/dashboard'
-import { boundSuffix, bridgeTooltipNote, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
+import { boundSuffix, UNSUBTRACTED_REFUNDS_REASON, bridgeTooltipNote, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { OnboardingBanner } from '@/components/layout/onboarding-banner'
@@ -648,7 +648,10 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               <div key={p.productId} className="flex items-center gap-3">
                 <span className="text-xs text-muted-foreground w-4 shrink-0">{i + 1}.</span>
                 <div className="flex-1 min-w-0">
-                  <ProductLink productId={p.productId} sku={p.sku} name={p.name} />
+                  {/* A deleted shop product has no product page to link to. */}
+                  {p.productId.startsWith('deleted:')
+                    ? <p className="text-xs truncate">{p.name}</p>
+                    : <ProductLink productId={p.productId} sku={p.sku} name={p.name} />}
                   {/* netQty is qtySold less every credited unit. Quantity is basis-independent, so
                       it is EXACT and deliberately carries no marker. */}
                   <p className="text-[10px] text-muted-foreground">
@@ -700,8 +703,14 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         </Card>
       </div>
 
-      {/* Operational KPIs row — 2 cols mobile, 3 cols sm, 6 cols lg */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3">
+      {[kpi.netSalesBoundCurrent, kpi.netSalesBoundComparison].some((bound) => bound !== 'exact') && (
+        <p className="text-xs text-orange-600">
+          Figures marked ≤ are at most the amount shown (≥ at least, ? direction not known), {UNSUBTRACTED_REFUNDS_REASON}.
+        </p>
+      )}
+
+      {/* Operational KPIs row — 2 cols mobile, 3 cols sm, 7 cols lg */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 sm:gap-3">
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Open Orders</p>
           <p className="text-lg font-bold">{kpi.pendingSalesOrders}</p>
@@ -727,7 +736,12 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Shipping</p>
           <p className="text-lg font-bold">{fmtBase(kpi.shippingCurrent)}</p>
-          <p className="text-[10px] text-muted-foreground">{periodLabel}</p>
+          <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
+        </Card>
+        <Card className="p-3 text-center">
+          <p className="text-[10px] text-muted-foreground">Duty and fees charged to customers</p>
+          <p className="text-lg font-bold">{fmtBase(kpi.dutyAndFeesCurrent)}</p>
+          <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
         </Card>
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Comp. Orders</p>

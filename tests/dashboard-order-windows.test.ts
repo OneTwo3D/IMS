@@ -6,19 +6,23 @@ import test, { mock } from 'node:test'
  * load every order since. The figures must be what the single open-ended query gave, so each case is run both ways and compared.
  */
 
-type Where = { createdAt?: { gte?: Date; lte?: Date }; AND?: Where | Where[]; OR?: Where[] }
+type Range = { gte?: Date; lte?: Date }
+type Where = { createdAt?: Range; externalCreatedAt?: Range | null; AND?: Where | Where[]; OR?: Where[] }
 
-/** Applies the createdAt conditions of a where clause; every other condition is taken as met. */
+const within = (value: Date, range: Range) => !(range.gte && value < range.gte) && !(range.lte && value > range.lte)
+
+/** Applies the date conditions of a where clause (no fixture has a shop date); every other condition is taken as met. */
 function matches(where: Where, createdAt: Date): boolean {
-  if (where.createdAt?.gte && createdAt < where.createdAt.gte) return false
-  if (where.createdAt?.lte && createdAt > where.createdAt.lte) return false
+  if (where.externalCreatedAt) return false
+  if (where.createdAt && !within(createdAt, where.createdAt)) return false
   if (where.AND && ![where.AND].flat().every((w) => matches(w, createdAt))) return false
+  // An OR of conditions that name no date (the invoiced basis) is met.
   if (where.OR && !where.OR.some((w) => matches(w, createdAt))) return false
   return true
 }
 
 function floorsOf(where: Where): number[] {
-  const own = where.createdAt?.gte ? [where.createdAt.gte.getTime()] : []
+  const own = [where.createdAt?.gte, where.externalCreatedAt?.gte].flatMap((d) => (d ? [d.getTime()] : []))
   return [...own, ...[where.AND ?? [], where.OR ?? []].flat().flatMap(floorsOf)]
 }
 
