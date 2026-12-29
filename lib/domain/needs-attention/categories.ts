@@ -1,4 +1,5 @@
 import { hasPermission, type Permission } from '@/lib/permissions'
+import { SYNC_SECTIONS, activeSyncSectionHref, type SyncConnectors, type SyncSection } from './sync-sections'
 
 /**
  * The "Needs attention" surface (dashboard card + bell). It is a VIEW over the sync exception inbox
@@ -27,6 +28,8 @@ export type NeedsAttentionCategory = {
   detail: string
   /** An existing route (with an in-page anchor where the target page has one). */
   href: string
+  /** A section of the active connector's /sync panel; `href` is then built from the active connector. */
+  section?: SyncSection
   /** Held by the roles that may act on the rows at `href`. */
   permission: Permission
 }
@@ -79,6 +82,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     label: 'Failed accounting sync rows',
     detail: 'Rows for the active accounting connector that ran out of retries.',
     href: '/sync',
+    section: SYNC_SECTIONS.failedAccounting,
     permission: 'sync',
   },
   {
@@ -86,6 +90,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     label: 'Paused warehouse receipts',
     detail: 'Booked-in callbacks held for review before stock changes.',
     href: '/sync',
+    section: SYNC_SECTIONS.receiptReviews,
     // Approving a paused receipt is an administrator action (the review route is admin-only).
     permission: 'settings.company',
   },
@@ -94,6 +99,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     label: 'Open stock discrepancies',
     detail: 'Warehouse stock that disagrees with IMS and has not been resolved.',
     href: '/sync',
+    section: SYNC_SECTIONS.stockDiscrepancies,
     permission: 'sync',
   },
 ]
@@ -115,9 +121,17 @@ export function categoriesForRole(role: string): NeedsAttentionCategory[] {
  * Pure: the rows a role may see, with their counts, plus the total of THOSE rows. Zero-count
  * categories are dropped so the card lists only what needs a person.
  */
-export function buildNeedsAttentionView(counts: Partial<NeedsAttentionCounts>, role: string): NeedsAttentionView {
+export function buildNeedsAttentionView(
+  counts: Partial<NeedsAttentionCounts>,
+  role: string,
+  connectors?: SyncConnectors,
+): NeedsAttentionView {
   const rows = categoriesForRole(role)
-    .map((category) => ({ ...category, count: Math.max(0, counts[category.key] ?? 0) }))
+    .map((category) => ({
+      ...category,
+      href: category.section ? activeSyncSectionHref(connectors, category.section) : category.href,
+      count: Math.max(0, counts[category.key] ?? 0),
+    }))
     .filter((row) => row.count > 0)
   return { rows, total: rows.reduce((sum, row) => sum + row.count, 0) }
 }

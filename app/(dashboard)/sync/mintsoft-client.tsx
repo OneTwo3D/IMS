@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, useTransition } from 'react'
+import { SYNC_SECTIONS } from '@/lib/domain/needs-attention/sync-sections'
 import { useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
@@ -1014,9 +1015,14 @@ export function MintsoftClient({ data, configured }: Props) {
         </Table>
       </Card>
 
-      <Card className="p-6 space-y-4">
+      <Card id={SYNC_SECTIONS.stockDiscrepancies} className="p-6 space-y-4 scroll-mt-4">
         <div>
           <h3 className="text-base font-semibold">Open Discrepancies</h3>
+          {data.openDiscrepancyCount > data.openDiscrepancies.length && (
+            <p className="text-sm font-medium">
+              {data.openDiscrepancyCount} open in all; showing the newest {data.openDiscrepancies.length}.
+            </p>
+          )}
           <p className="text-sm text-muted-foreground">
             The current notification backlog surfaced by Mintsoft stock snapshots.
           </p>
@@ -1127,7 +1133,7 @@ export function MintsoftClient({ data, configured }: Props) {
         </Table>
       </Card>
 
-      <Card className="p-6 space-y-4">
+      <Card id={SYNC_SECTIONS.receiptReviews} className="p-6 space-y-4 scroll-mt-4">
         <div>
           <h3 className="text-base font-semibold">Receipt Reviews</h3>
           <p className="text-sm text-muted-foreground">

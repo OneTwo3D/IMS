@@ -9,6 +9,7 @@ import {
   type AnnouncedCategoryKey,
   type SourceDeps,
 } from './sources'
+import { SYNC_SECTIONS, activeSyncSectionHref, type SyncSection } from './sync-sections'
 
 /**
  * Bell notifications for the failure categories that did not notify before. One notification per
@@ -51,6 +52,8 @@ type AnnounceSpec = {
   /** `count` is the number of newly seen rows; `atLeast` is true when the batch limit hid more. */
   message: (count: string) => string
   actionUrl: string
+  /** A section of the active connector's /sync panel; the link is then built from the active connector. */
+  section?: SyncSection
 }
 
 const n = (count: string, one: string, many: string) => (count === '1' ? one : many)
@@ -73,18 +76,21 @@ export const ANNOUNCE_SPECS: readonly AnnounceSpec[] = [
     title: 'Accounting sync failed',
     message: (c) => `${c} accounting sync ${n(c, 'row', 'rows')} failed after retries. Nothing re-drives them on its own.`,
     actionUrl: '/sync',
+    section: SYNC_SECTIONS.failedAccounting,
   },
   {
     key: 'receiptReviews',
     title: 'Warehouse receipt paused for review',
     message: (c) => `${c} booked-in ${n(c, 'callback is', 'callbacks are')} paused before stock updates.`,
     actionUrl: '/sync',
+    section: SYNC_SECTIONS.receiptReviews,
   },
   {
     key: 'stockDiscrepancies',
     title: 'Stock discrepancy opened',
     message: (c) => `${c} new warehouse stock ${n(c, 'discrepancy', 'discrepancies')}.`,
     actionUrl: '/sync',
+    section: SYNC_SECTIONS.stockDiscrepancies,
   },
 ]
 
@@ -245,6 +251,13 @@ async function announceOne(deps: AnnounceDeps, spec: AnnounceSpec): Promise<bool
   }
 
   const permission = permissionFor(spec.key)
+  // Read before the transaction, like the open set the rows came from.
+  const actionUrl = spec.section
+    ? activeSyncSectionHref(
+        { accounting: await deps.activeAccountingConnector(), wms: await deps.activeWmsConnector() },
+        spec.section,
+      )
+    : spec.actionUrl
 
   const announced = await deps.db.$transaction(async (tx) => {
     // Recipients are read inside the transaction. None means nobody can be told: write nothing, so the
@@ -271,7 +284,7 @@ async function announceOne(deps: AnnounceDeps, spec: AnnounceSpec): Promise<bool
         type: 'warning' as const,
         title: spec.title,
         message,
-        actionUrl: spec.actionUrl,
+        actionUrl,
       })),
     })
     return true

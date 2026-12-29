@@ -482,6 +482,8 @@ export type MintsoftDashboardData = {
   warehouseLookupError: string | null
   recentStockSyncJobs: MintsoftSyncJobRow[]
   openDiscrepancies: MintsoftDiscrepancyRow[]
+  /** Every open discrepancy, including those beyond the listed ones. */
+  openDiscrepancyCount: number
   bundleLinks: MintsoftBundleLinkRow[]
   /** Bundle creates that may have reached Mintsoft and are waiting for an operator (see bundle-create-outcome.ts). */
   keptBundleClaims: KeptBundleClaimPage
@@ -1561,7 +1563,7 @@ export async function getMintsoftDashboardData(): Promise<MintsoftDashboardData>
         status: 'OPEN',
       },
       orderBy: [{ lastSeenAt: 'desc' }],
-      take: 20,
+      take: 200,
       select: {
         id: true,
         sku: true,
@@ -1666,6 +1668,7 @@ export async function getMintsoftDashboardData(): Promise<MintsoftDashboardData>
     orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     select: { id: true, name: true, accountCode: true },
   })
+  const openDiscrepancyCount = await db.wmsStockDiscrepancy.count({ where: { connector: 'mintsoft', status: 'OPEN' } })
   const availableOrderLookupConnectors = getAvailableOrderLookupConnectors(pluginState)
   const returnConditionCheckEnabled = await readReturnConditionCheckEnabled(db)
   // Ready means the SAME thing the confirm action requires: a finished dry run for this binding's
@@ -1735,6 +1738,7 @@ export async function getMintsoftDashboardData(): Promise<MintsoftDashboardData>
     warehouseLookupError,
     recentStockSyncJobs: recentStockSyncJobs.map(mapMintsoftSyncJob),
     openDiscrepancies: openDiscrepancies.map(mapMintsoftDiscrepancy),
+    openDiscrepancyCount,
     bundleLinks: bundleLinks.map((link) => ({
       id: link.id,
       productId: link.product.id,
