@@ -1085,7 +1085,7 @@ export async function syncWcProductToIms(
           existing
             ? await ownStatusFromShop(tx, existing.id, {
                 shopStatus: wcProduct.status, modifiedGmt: wcProduct.date_modified_gmt, own: stored?.own ?? ownStatusOf(existing), isVariation: false,
-              })
+              }, stored)
             : deriveLifecycleStatusFromWooStatus(wcProduct.status),
           ownParentStatus,
         )
@@ -2220,9 +2220,7 @@ async function applyVariations(
         heightCm: heightCm ?? existing.heightCm,
         ...lifecycleFields(
           // A row an earlier sibling with the same SKU wrote carries its new status; otherwise the locked one.
-          await ownStatusFromShop(tx, existing.id, {
-            shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true,
-          }),
+          await ownStatusFromShop(tx, existing.id, { shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true }, storedStatuses.get(existing.id)),
           parentStatus,
         ),
         ...(preserveType ? {} : { type: 'VARIANT' }),

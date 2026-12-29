@@ -89,7 +89,7 @@ export async function kickShopStatusSync(queuedIds: readonly string[]): Promise<
 
 /**
  * The OWN status of an existing product after a shop import, and the end of IMS's claim on a shop status that was changed in
- * the shop. Call with the product's row locked.
+ * the shop. Call with the product's row locked, passing the marks read under that lock (`lockOwnStatuses`).
  *
  *  - A delivery not newer than IMS's last status write says nothing about the status (it may be the state before the write).
  *  - A shop product still switched off because IMS switched it off is not a "Draft" set in the shop.
@@ -98,8 +98,8 @@ export async function ownStatusFromShop(
   tx: Prisma.TransactionClient,
   productId: string,
   shop: { shopStatus: string; modifiedGmt?: string | null; own: ProductLifecycleStatus; isVariation: boolean },
+  row: { shopHiddenByImsAt: Date | null; shopStatusWrittenAt: Date | null } | undefined,
 ): Promise<ProductLifecycleStatus> {
-  const row = await tx.product.findUnique({ where: { id: productId }, select: { shopHiddenByImsAt: true, shopStatusWrittenAt: true } })
   const modified = shopTime(shop.modifiedGmt)
   if (row?.shopStatusWrittenAt && modified && modified.getTime() <= row.shopStatusWrittenAt.getTime()) return shop.own
   if (row?.shopHiddenByImsAt) {

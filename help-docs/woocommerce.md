@@ -588,6 +588,10 @@ By default IMS pushes the barcode to WooCommerce's GTIN field whenever it is all
 
 The product import also copies two sets of tariff codes that WooCommerce holds, into their own read-only fields on the product: the **US HS code** (the `pa_us_hs_code` attribute) and the **per-destination codes** the duty plug-in captured (`_dutify_hs_codes`, one code per destination country). They are kept **separately** from the product's own **HS code**, which stays the store's approved code (copied from the `hs_code` attribute as described above) and which IMS never overwrites from these. They follow WooCommerce on every import: a changed code updates, and a code removed in WooCommerce is cleared. IMS does not calculate or correct any of them, and nothing in IMS edits them.
 
+### Archived products
+
+Archiving a product in IMS writes its status (and nothing else) to the shop, whatever the product sync direction is. See [Archiving switches the product off in the shop](inventory.md#archiving-switches-the-product-off-in-the-shop).
+
 ### What the connector will NOT change
 
 WooCommerce models two product shapes (`simple`, `variable`); IMS models six. A WooCommerce type is therefore an *absence* of information about everything else IMS knows, never an assertion that the product has none — so the import may set a product's type only when the existing IMS row is **SIMPLE**. On any other type the type write is dropped and everything else in the payload (name, price, images, dimensions, trade fields, category, WooCommerce mapping) still applies:

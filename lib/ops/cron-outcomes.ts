@@ -142,6 +142,7 @@ type ShoppingWebhookInboxCronResult = {
     woocommerce: ShoppingTick & {
       orderCompletions: ShoppingDrain
       orderStatusPushes: ShoppingDrain
+      productStatusPushes: ShoppingDrain
       invoiceDocumentPublications: ShoppingDrain
       trackingReconcile: TrackingReconcileDrain
       trackshipRefires: ShoppingDrain

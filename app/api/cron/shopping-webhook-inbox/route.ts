@@ -196,11 +196,12 @@ export async function GET(request: Request) {
 
       const orderCompletions = await drainOrderCompletions()
       const orderStatusPushes = await drainOrderStatusPushes()
+      const productStatusPushes = await drainProductStatusPushes()
       const invoiceDocumentPublications = await drainInvoiceDocumentPublications()
       const trackingReconcile = await drainTrackingReconcile()
       const trackshipRefires = await drainTrackshipRefires()
 
-      return { connectors: { woocommerce: { ...woocommerce, orderCompletions, orderStatusPushes, invoiceDocumentPublications, trackingReconcile, trackshipRefires } } }
+      return { connectors: { woocommerce: { ...woocommerce, orderCompletions, orderStatusPushes, productStatusPushes, invoiceDocumentPublications, trackingReconcile, trackshipRefires } } }
     },
     outcomeOf: (result) => cronOutcome('shopping-webhook-inbox', result),
   })

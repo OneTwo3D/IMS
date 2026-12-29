@@ -6,7 +6,7 @@ import test, { beforeEach, mock } from 'node:test'
  * It must run whenever the WooCommerce plugin is enabled — NOT only when `wc_sync_enabled` is on, because the
  * status push has never been gated by that setting — and a failing drain must not fail the tick.
  */
-const state = { pluginEnabled: true, syncEnabled: false, drainCalls: 0, drainThrows: false, inboxCalls: 0, statusDrainCalls: 0, statusDrainThrows: false }
+const state = { pluginEnabled: true, syncEnabled: false, drainCalls: 0, drainThrows: false, inboxCalls: 0, statusDrainCalls: 0, statusDrainThrows: false, productDrainCalls: 0, productDrainThrows: false }
 
 mock.module('@/lib/cron-auth', { namedExports: { verifyCron: async () => null } })
 mock.module('@/lib/cron-rate-limit', {
@@ -31,6 +31,11 @@ mock.module('@/lib/jobs/woocommerce/process-shopping-webhook-events', {
 })
 mock.module('@/lib/shopping', {
   namedExports: {
+    processShoppingProductStatusPushes: async () => {
+      state.productDrainCalls++
+      if (state.productDrainThrows) throw new Error('product drain unavailable')
+      return { claimed: 3, succeeded: 3, retried: 0, deadLettered: 0, skipped: 0, errors: [] }
+    },
     // o3d-6ldlj: the cancel/hold drain
     processShoppingOrderStatusPushes: async () => {
       state.statusDrainCalls++
@@ -45,7 +50,7 @@ mock.module('@/lib/shopping', {
   },
 })
 
-beforeEach(() => { state.pluginEnabled = true; state.syncEnabled = false; state.drainCalls = 0; state.drainThrows = false; state.inboxCalls = 0; state.statusDrainCalls = 0; state.statusDrainThrows = false })
+beforeEach(() => { state.pluginEnabled = true; state.syncEnabled = false; state.drainCalls = 0; state.drainThrows = false; state.inboxCalls = 0; state.statusDrainCalls = 0; state.statusDrainThrows = false; state.productDrainCalls = 0; state.productDrainThrows = false })
 
 async function tick() {
   const { GET } = await import('@/app/api/cron/shopping-webhook-inbox/route')
@@ -102,4 +107,20 @@ test('o3d-6ldlj: a failing cancel/hold drain is reported in the tick, does not t
   const second = await tick()
   assert.equal(state.statusDrainCalls, 2, 'the cancel/hold drain ran although the completion drain threw')
   assert.equal((second.connectors.woocommerce.orderStatusPushes as { claimed?: number }).claimed, 1)
+})
+
+test('queued product statuses are drained with inbound sync OFF, skipped with the plugin off, and a failure stays in its own field', async () => {
+  const body = await tick()
+  assert.equal(state.productDrainCalls, 1)
+  assert.equal((body.connectors.woocommerce.productStatusPushes as { claimed?: number }).claimed, 3)
+
+  state.productDrainThrows = true
+  const failed = await tick()
+  assert.equal((failed.connectors.woocommerce.productStatusPushes as { error?: string }).error, 'product drain unavailable')
+  assert.equal((failed.connectors.woocommerce.orderCompletions as { claimed?: number }).claimed, 2)
+
+  state.pluginEnabled = false
+  const off = await tick()
+  assert.equal(state.productDrainCalls, 2)
+  assert.deepEqual(off.connectors.woocommerce.productStatusPushes, { skipped: true, reason: 'woocommerce_plugin_disabled' })
 })

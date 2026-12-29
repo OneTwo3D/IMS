@@ -25,6 +25,8 @@ const shop = {
   puts: [] as Array<{ path: string; body: unknown }>,
   putAnswer: null as null | { data: null; error: string; held?: true },
   onGet: null as null | (() => Promise<void>),
+  /** wcPut throws: before anything left, after it left and was applied, or after it left and was lost. */
+  putThrows: null as null | 'unsent' | 'applied' | 'lost',
   clock: Date.parse('2026-01-01T00:00:00Z'),
 }
 function shopStamp(): string {
@@ -59,11 +61,17 @@ mock.module('@/lib/connectors/woocommerce/api', {
     },
     wcPut: async (path: string, body: { status: string }) => {
       if (shop.putAnswer) return shop.putAnswer
+      if (shop.putThrows === 'unsent') throw new Error('credentials unreadable')
+      // The real transport counts a write immediately before it dispatches it.
+      const { noteRemoteWriteDispatched } = await import('@/lib/security/write-ledger')
+      noteRemoteWriteDispatched('PUT')
+      if (shop.putThrows === 'lost') throw new Error('socket hang up')
       const object = shop.objects.get(path)
       if (!object) return { data: null, error: 'WC API PUT error: 404 not found' }
       shop.puts.push({ path, body })
       object.status = body.status
       object.date_modified_gmt = shopStamp()
+      if (shop.putThrows === 'applied') throw new Error('socket hang up')
       return { data: { ...object } }
     },
     wcPost: async () => ({ data: null, error: null }),
@@ -88,8 +96,9 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
   const { archiveExhaustedEolProducts } = await import('@/lib/domain/inventory/product-lifecycle-archive')
   const { createProductCsvStore } = await import('@/lib/products/csv-roundtrip/store')
 
+  const { INTEGRATION_PLUGIN_SETTING_KEYS: PLUGIN_SETTING_KEYS } = await import('@/lib/integration-plugin-keys')
   const RUN = `SS-${process.pid}-${randomUUID().slice(0, 8)}`
-  const SETTINGS = { wc_url: 'https://shop.example.test', wc_sync_product_enabled: 'true', wc_sync_product_direction: 'from_wc' }
+  const SETTINGS = { wc_url: 'https://shop.example.test', wc_sync_product_enabled: 'true', wc_sync_product_direction: 'from_wc', [PLUGIN_SETTING_KEYS.woocommerce]: 'true' }
   const before = await db.setting.findMany({ where: { key: { in: Object.keys(SETTINGS) } } })
   async function setting(key: string, value: string) {
     await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
@@ -290,6 +299,82 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     await drain()
     assert.equal(shopStatus(p), 'draft')
     assert.equal((await myJobs()).at(-1)!.status, 'SUCCEEDED')
+  })
+
+  await t.test('with the WooCommerce integration off nothing is claimed or sent, and the job waits', async () => {
+    const p = await simple()
+    await setting(PLUGIN_SETTING_KEYS.woocommerce, 'false')
+    try {
+      await setStatus(p.id, 'ARCHIVED')
+      const result = await drain()
+      assert.equal(result.claimed, 0)
+      assert.deepEqual(putsTo(p), [])
+      const [job] = (await myJobs()).slice(-1)
+      assert.equal(job!.status, 'PENDING')
+      assert.equal(job!.attempts, 0)
+    } finally {
+      await setting(PLUGIN_SETTING_KEYS.woocommerce, 'true')
+    }
+    await drain()
+    assert.deepEqual(putsTo(p), [{ status: 'draft' }])
+  })
+
+  await t.test('an integration switched off during an attempt stops the write, and the mark is withdrawn', async () => {
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    let reads = 0
+    shop.onGet = async () => { reads += 1; await setting(PLUGIN_SETTING_KEYS.woocommerce, 'false') }
+    try {
+      await drain()
+      assert.equal(reads, 1, 'precondition: the attempt reached the shop')
+      assert.deepEqual(putsTo(p), [])
+      assert.equal((await row(p.id)).shopHiddenByImsAt, null)
+    } finally {
+      shop.onGet = null
+      await setting(PLUGIN_SETTING_KEYS.woocommerce, 'true')
+    }
+    await drain()
+    assert.deepEqual(putsTo(p), [{ status: 'draft' }])
+  })
+
+  await t.test('a write that throws after it left keeps the mark, so Active publishes it again', async () => {
+    const applied = await simple()
+    const lost = await simple()
+    const unsent = await simple()
+    for (const [p, how] of [[applied, 'applied'], [lost, 'lost'], [unsent, 'unsent']] as const) {
+      await setStatus(p.id, 'ARCHIVED')
+      shop.putThrows = how
+      try {
+        await drain()
+      } finally {
+        shop.putThrows = null
+      }
+      // The other jobs of this loop are done or are drained again below; each case reads its own mark now.
+      assert.equal((await row(p.id)).shopHiddenByImsAt !== null, how !== 'unsent', how)
+      await drain()
+      assert.equal(shopStatus(p), 'draft', how)
+      assert.ok((await row(p.id)).shopHiddenByImsAt, how)
+      await setStatus(p.id, 'ACTIVE')
+      await drain()
+      assert.equal(shopStatus(p), 'publish', how)
+      assert.equal((await row(p.id)).shopHiddenByImsAt, null, how)
+    }
+  })
+
+  await t.test('a write that never arrived, followed by Active, just clears the mark', async () => {
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    shop.putThrows = 'lost'
+    try {
+      await drain()
+    } finally {
+      shop.putThrows = null
+    }
+    await setStatus(p.id, 'ACTIVE')
+    await drain()
+    assert.deepEqual(putsTo(p), [])
+    assert.equal(shopStatus(p), 'publish')
+    assert.equal((await row(p.id)).shopHiddenByImsAt, null)
   })
 
   await t.test('a failed write is retried, and the failure is visible', async () => {

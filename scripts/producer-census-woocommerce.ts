@@ -52,8 +52,8 @@ export const WOO_SEAM_FUNCTIONS: readonly WooSeamFunction[] = [
   {
     file: 'lib/domain/integrations/outbox.ts', decl: 'enqueueIntegrationOutbox', role: 'outbox-primitive',
     mustCall: ['outboxProducerVerdict'], beforeCalls: ['create'],
-    operations: ['stock', 'order.status', 'order.invoice-document', 'order.trackship-refire'],
-    why: 'The one outbox enqueue: a WooCommerce operation is decided here, and a shadow writes no row. Every WooCommerce stock, order-status, invoice-publication and TrackShip re-fire job is made by it.',
+    operations: ['stock', 'order.status', 'order.invoice-document', 'order.trackship-refire', 'product.status'],
+    why: 'The one outbox enqueue: a WooCommerce operation is decided here, and a shadow writes no row. Every WooCommerce stock, order-status, invoice-publication, TrackShip re-fire and product-status job is made by it.',
   },
   {
     file: 'lib/connectors/woocommerce/sync/stock-sync.ts', decl: 'pushStockToWc', role: 'producer',
@@ -78,6 +78,12 @@ export const WOO_SEAM_FUNCTIONS: readonly WooSeamFunction[] = [
     mustCall: ['wooDrainHold'], beforeCalls: ['claimIntegrationOutboxWork'],
     operations: [],
     why: 'Claim boundary of the order cancel and hold queues.',
+  },
+  {
+    file: 'lib/connectors/woocommerce/sync/product-status-jobs.ts', decl: 'processWcProductStatusJobs', role: 'drain',
+    mustCall: ['wooDrainHold'], beforeCalls: ['claimIntegrationOutboxWork'],
+    operations: [],
+    why: 'Claim boundary of the product-status queue.',
   },
   {
     file: 'lib/connectors/woocommerce/sync/invoice-document-jobs.ts', decl: 'runWcInvoiceDocumentJobs', role: 'drain',

@@ -6,7 +6,8 @@
  *   - EVERY ATTEMPT re-reads IMS, then the shop, then IMS again immediately before the PUT;
  *   - the PUT body is `{ status }` and nothing else. A product is `draft`, a variation `private`, and either is `publish`
  *     again only where IMS itself switched it off (`products.shopHiddenByImsAt`);
- *   - `wc_sync_product_enabled` off, or a held write, keeps the row without spending an attempt.
+ *   - `wc_sync_product_enabled` off, or a held write, keeps the row without spending an attempt; with the WooCommerce
+ *     integration off nothing is claimed.
  *
  * The shop's other language copies are not written here: the shop's own plugins follow a status change made through its API.
  *
@@ -35,7 +36,8 @@ import {
   type WcProductStatusOutboxPayload,
 } from '@/lib/domain/integrations/outbox-registry'
 import { SHOP_STATUS_SELECT, shopTime, wantedShopStatusOfRow, type ShopStatusAction, type ShopStatusRow } from '@/lib/products/shop-status'
-import { createWriteLedger, runInWriteLedger } from '@/lib/security/write-ledger'
+import { createWriteLedger, runInWriteLedger, type WriteLedger } from '@/lib/security/write-ledger'
+import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { wcFetch, wcPut } from '../api'
 import { assertWcAttemptMayWrite, runWithWcAttemptFence, WC_ORDER_COMPLETION_ATTEMPT_DEADLINE_MS } from '../attempt-fence'
 import { wooDrainHold } from '../producer-egress'
@@ -85,9 +87,9 @@ type Located = { path: string; status: string } | 'missing' | { error: string; p
 type ShopObject = { id: number; sku: string; status: string }
 
 /** One object of the shop, by the stored id or else by SKU. A stored id that now names another SKU is never written to. */
-async function locateIn(collection: string, storedId: bigint | null, sku: string): Promise<Located> {
+async function locateIn(collection: `/${string}`, storedId: bigint | null, sku: string): Promise<Located> {
   if (storedId !== null) {
-    const { data, error } = await wcFetch(`${collection}/${storedId}`)
+    const { data, error } = await wcFetch(`/${collection.slice(1)}/${storedId}`)
     if (error) return { error }
     const object = data as ShopObject
     if (object.sku !== sku) return { error: `the shop object ${storedId} no longer has SKU ${sku}`, permanent: true }
@@ -112,7 +114,7 @@ async function locate(product: ShopStatusRow): Promise<Located> {
   return locateIn(`/products/${parentId}/variations`, product.externalProductId, product.sku)
 }
 
-async function attempt(productId: string): Promise<Verdict> {
+async function attempt(productId: string, ledger: WriteLedger): Promise<Verdict> {
   const product = await readProduct(productId)
   const action = product && wantedShopStatusOfRow(product)
   // Superseded (set back meanwhile, or gone) is a success that touches the shop not at all.
@@ -136,17 +138,21 @@ async function attempt(productId: string): Promise<Verdict> {
     }
     return { kind: 'done' }
   }
-  return write(productId, product, action, found.path, action === 'hide' ? hidden : 'publish')
+  return write(productId, ledger, product, action, found.path, action === 'hide' ? hidden : 'publish')
 }
 
-async function write(productId: string, product: ShopStatusRow, action: ShopStatusAction, path: string, status: string): Promise<Verdict> {
+async function write(productId: string, ledger: WriteLedger, product: ShopStatusRow, action: ShopStatusAction, path: string, status: string): Promise<Verdict> {
   // The mark is written BEFORE the request: a write whose answer is lost is still known to be ours. It is withdrawn only when
-  // the request certainly changed nothing.
+  // the request certainly changed nothing: it never left (the transport counts a write as it dispatches it), or the shop
+  // refused it for good. A mark kept for a write that did not arrive is harmless: the retry writes it, and a return to Active
+  // finds the object published and clears it.
   const marked = action === 'hide' && product.shopHiddenByImsAt === null
   if (marked) await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: new Date() } })
   const unmark = async () => {
     if (marked) await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
   }
+  const writesBefore = ledger.writes
+  const nothingLeft = () => ledger.writes === writesBefore
 
   let answer: Awaited<ReturnType<typeof wcPut>>
   try {
@@ -154,7 +160,7 @@ async function write(productId: string, product: ShopStatusRow, action: ShopStat
     await assertWcAttemptMayWrite()
     answer = await wcPut(path, { status })
   } catch (error) {
-    await unmark()
+    if (nothingLeft()) await unmark()
     throw error
   }
   if (answer.held) {
@@ -162,9 +168,9 @@ async function write(productId: string, product: ShopStatusRow, action: ShopStat
     return { kind: 'held', reason: answer.error ?? 'the write to WooCommerce is held' }
   }
   if (answer.error) {
-    if (!isPermanentWcPutRejection(answer.error)) return { kind: 'retry', reason: answer.error }
-    await unmark()
-    return { kind: 'needs-operator', reason: answer.error }
+    const permanent = isPermanentWcPutRejection(answer.error)
+    if (permanent || nothingLeft()) await unmark()
+    return { kind: permanent ? 'needs-operator' : 'retry', reason: answer.error }
   }
   const stored = answer.data as { status?: string; date_modified_gmt?: string } | null
   if (stored?.status !== status) return { kind: 'needs-operator', reason: `the shop accepted the request but the status of ${product.sku} is "${stored?.status}", not "${status}"` }
@@ -214,6 +220,9 @@ async function parkStaleWcProductStatusClaims(now: Date): Promise<number> {
 export async function processWcProductStatusJobs(options: { productIds?: string[]; limit?: number; now?: Date } = {}): Promise<WcProductStatusRunSummary> {
   const summary: WcProductStatusRunSummary = { claimed: 0, succeeded: 0, retried: 0, held: 0, deadLettered: 0, errors: [] }
   if (options.productIds?.length === 0) return summary
+  // The integration switched off: claim nothing, so the rows wait with every attempt unspent. Asked here because the attempt
+  // straight after a save does not pass the cron route's own check.
+  if (!(await isIntegrationPluginEnabled('woocommerce'))) return summary
   // The claim boundary of the producer-side hold: while held, claim nothing and spend no attempt.
   if (wooDrainHold(undefined, 'product.status').held) return summary
   if (!options.productIds) summary.deadLettered += await parkStaleWcProductStatusClaims(options.now ?? new Date())
@@ -263,9 +272,9 @@ export async function processWcProductStatusJobs(options: { productIds?: string[
         signal: AbortSignal.timeout(WC_ORDER_COMPLETION_ATTEMPT_DEADLINE_MS),
         stillOwned: async () => (await db.integrationOutbox.count({ where: { id: job.id, status: 'PROCESSING', lockedBy: WORKER_ID, lockedAt: job.lockedAt } })) === 1,
         mayStillSend: async () => (await currentOutboxRowBeforeCutoff(job)) === null,
-        stillWanted: async () => (await wanted()) === actionAtStart && await productSyncEnabled(),
+        stillWanted: async () => (await wanted()) === actionAtStart && await productSyncEnabled() && await isIntegrationPluginEnabled('woocommerce'),
       }
-      verdict = await runInWriteLedger(ledger, () => runWithWcAttemptFence(fence, () => attempt(productId)))
+      verdict = await runInWriteLedger(ledger, () => runWithWcAttemptFence(fence, () => attempt(productId, ledger)))
     } catch (error) {
       verdict = { kind: 'retry', reason: error instanceof Error ? error.message : String(error) }
     }
