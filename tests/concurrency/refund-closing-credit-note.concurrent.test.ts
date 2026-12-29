@@ -67,6 +67,10 @@ async function creditNotesOf(options: { orderTotal?: number; refunds: number[]; 
     }
     return payloads
   } finally {
+    // The queued credit notes have outbox jobs, which nothing else removes: a job left behind is picked up by a later file's runner.
+    const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })).map((r) => r.id)
+    const rows = await db.accountingSyncLog.findMany({ where: { referenceId: { in: [s.orderId, ...refundIds] } }, select: { id: true } })
+    for (const row of rows) await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['accountingSyncLogId'], equals: row.id } } })
     await db.accountingSyncLog.deleteMany({ where: { referenceId: s.orderId } })
     await s.clean()
     if (rateId) await db.taxRate.deleteMany({ where: { id: rateId } })
