@@ -244,6 +244,13 @@ test('supplier, landed cost and COGS reports', { skip }, async (t) => {
       [z.sku, kit.sku, '0', 0],
     ])
 
+    // The Gross Margin report keeps the bundle as one product; the two agree on what these products earned.
+    const { getMarginAnalyticsReport } = await import('@/lib/domain/sales/sales-fulfillment-analytics')
+    const marginRevenue = async () => (await getMarginAnalyticsReport({ dateFrom: '2019-05-01', dateTo: '2019-05-31' })).rows
+      .filter((row) => row.productId === kit.id || row.productId === x.id)
+      .reduce((sum, row) => sum + Number(row.revenueBase), 0)
+    assert.equal(await marginRevenue(), 150)
+
     // A net refund of 20 against the bundle line comes off the components in the same proportion, and nothing off the own line.
     await db.salesOrderRefund.create({
       data: {
@@ -257,5 +264,6 @@ test('supplier, landed cost and COGS reports', { skip }, async (t) => {
       [y.sku, kit.sku, '20', 10],
       [z.sku, kit.sku, '0', 0],
     ])
+    assert.equal(await marginRevenue(), 130)
   })
 })
