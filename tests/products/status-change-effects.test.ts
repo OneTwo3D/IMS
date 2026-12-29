@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
+import type { StatusChange } from '@/lib/products/status-inheritance'
 
 type Entry = { action: string; level?: string; entityId?: string | null; description: string }
 const entries: Entry[] = []
@@ -28,7 +29,7 @@ mock.module('@/lib/products/csv-roundtrip/store', { namedExports: { buildSyncMar
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => { throw new Error('queue is down') } } })
 
 const load = async () => (await import('@/lib/products/status-change-effects')).runStatusChangeSideEffects
-const changes = [{ id: 'v1', parentId: 'p1', from: 'ACTIVE', to: 'DRAFT' }] as Parameters<Awaited<ReturnType<typeof load>>>[0]
+const changes: StatusChange[] = [{ id: 'v1', sku: 'PARENT-01', parentId: 'p1', from: 'ACTIVE', to: 'DRAFT' }]
 
 test('a stock update that cannot be queued is a WARNING on the parent, and the other follow-ups still run', async () => {
   await (await load())(changes, { warehouse: true })
