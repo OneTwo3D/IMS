@@ -199,14 +199,14 @@ const lower = (text: string | undefined) => (text ?? '').trim().toLowerCase()
 /** The choices of a variation that count: those for an attribute its parent uses for variations. The shop ignores the others, which are left over from an earlier set-up. */
 const choicesFor = (parent: WooProductRead, variation: WooProductRead) => variation.variationValues.filter((choice) => parent.attributes.some((each) => each.variation && each.key === choice.key))
 /** Shop term id to the number of times products and variations name it. */
-function termUses(products: ReadonlyMap<string, WooProductRead>): Map<string, number> {
+function countTermNames(products: ReadonlyMap<string, WooProductRead>): Map<string, number> {
   const uses = new Map<string, number>()
-  const use = (id: string | null) => { if (id !== null) uses.set(id, (uses.get(id) ?? 0) + 1) }
+  const count = (id: string | null) => { if (id !== null) uses.set(id, (uses.get(id) ?? 0) + 1) }
   for (const read of products.values()) {
-    for (const attribute of read.attributes) attribute.termExternalIds.forEach(use)
+    for (const attribute of read.attributes) attribute.termExternalIds.forEach(count)
     for (const id of read.variationExternalIds) {
       const variation = products.get(id)
-      if (variation) for (const choice of choicesFor(read, variation)) use(choice.termExternalId)
+      if (variation) for (const choice of choicesFor(read, variation)) count(choice.termExternalId)
     }
   }
   return uses
@@ -497,7 +497,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const byTaxonomy = new Map(shopAttributes.map((attribute) => [attribute.key, attribute]))
   /** Shop term id to the value it is. */
   const valueOfTerm = new Map<string, { attribute: string; value: string }>()
-  const uses = termUses(snapshot.products)
+  const uses = countTermNames(snapshot.products)
   /** Keys (attribute, value) of values that have equal labels and stay apart, because their terms are linked to two stored values. */
   const linkedApart = new Set<string>()
   type Group = ReturnType<typeof termGroups>[number]
