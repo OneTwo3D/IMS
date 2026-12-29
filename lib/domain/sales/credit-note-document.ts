@@ -15,7 +15,8 @@
 import { lineVatRate, type CreditNoteLineFacts, type MoneyViewLine, type RefundAmounts } from '@/lib/domain/sales/sales-order-money-view'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
-import { planXeroRoundingLine, predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
+import { predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
+import { planCreditNoteRounding, predictTargetedTotal, type CreditNoteTarget } from '@/lib/domain/sales/credit-note-closing-rounding'
 
 export type CreditNoteDocumentRow = { description: string; qty: number; net: number; vat: number; gross: number }
 export type RawCreditNoteLine = { description: string; qty: number; net: number; vat: number }
@@ -105,7 +106,9 @@ export function postedCreditNoteModel(input: {
   lineAmountsIncludeTax: boolean
   vatIsOwnLine: boolean
   rateOf: (index: number) => number | null
-}): CreditNoteDocumentModel {
+  /** The payload's `orderTotal`, where it has one: the connector sizes the rounding line to reach it, so the PDF does too. */
+  orderTotal?: unknown
+} & Pick<CreditNoteTarget, 'closingTarget' | 'roundingAccountMapped'>): CreditNoteDocumentModel {
   const unprovable: number[] = []
   // Each line exactly as the credit-note writer sends it: Quantity x UnitAmount at Xero's 4 decimals (xeroUnitDpFields), the line amount rounded to
   // the minor unit, tax per line on that amount at the frozen rate of the line's posted code.
@@ -132,7 +135,7 @@ export function postedCreditNoteModel(input: {
   })
   if (unprovable.length > 0) throw new CreditNoteRateUnprovableError(unprovable)
 
-  // The untaxed "Rounding adjustment" line the writer adds when 4-decimal unit prices change a line amount: sized by the writer's own planner on the
+  // The untaxed "Rounding adjustment" line the writer adds when 4-decimal unit prices change a line amount or the note has an order total to reach: sized by the writer's own planner on the
   // frozen rates, so the document's total is the one the posting produces. A document the planner would refuse is refused here.
   const ratePercentByType = new Map<string, number>()
   input.payloadLines.forEach((l) => {
@@ -142,8 +145,7 @@ export function postedCreditNoteModel(input: {
   const planLines = input.payloadLines.map((l, i) => ({ quantity: sent[i].qty, unitAmount: Number(l.unitAmount ?? 0), taxType: typeof l.taxType === 'string' ? l.taxType : null }))
   let adjustment: Record<string, unknown> | null
   try {
-    // The account is not printed; any non-blank value lets the planner size the line (the posting already had one, or it would have been refused).
-    adjustment = planXeroRoundingLine({ lines: planLines, lineAmountsIncludeTax: input.lineAmountsIncludeTax, rateOf: (t) => ratePercentByType.get(t.trim()) ?? null, account: 'rounding', what: 'This credit note' })
+    adjustment = planCreditNoteRounding({ lines: planLines, lineAmountsIncludeTax: input.lineAmountsIncludeTax, rateOf: (t) => ratePercentByType.get(t.trim()) ?? null, what: 'This credit note' }, input)
   } catch (e) {
     throw new CreditNotePostingUnprovableError(e instanceof Error ? e.message : String(e))
   }
@@ -152,13 +154,15 @@ export function postedCreditNoteModel(input: {
 }
 
 /** The total a posted credit note's lines make in Xero (the writer's own prediction), for cross-checking a model's total. */
-export function predictedPostedTotal(input: { currency: string; payloadLines: ReadonlyArray<PostedPayloadLine & { taxType?: unknown }>; lineAmountsIncludeTax: boolean }): number | null {
+export function predictedPostedTotal(input: { currency: string; payloadLines: ReadonlyArray<PostedPayloadLine & { taxType?: unknown }>; lineAmountsIncludeTax: boolean; orderTotal?: number | null }): number | null {
   const ratePercentByType = new Map<string, number>()
   for (const l of input.payloadLines) {
     const r = postedLineVatRate(l)
     if (typeof l.taxType === 'string' && r !== null && !ratePercentByType.has(l.taxType.trim())) ratePercentByType.set(l.taxType.trim(), r * 100)
   }
   const lines = input.payloadLines.map((l) => ({ quantity: Number(l.quantity ?? 1), unitAmount: Number(l.unitAmount ?? 0), taxType: typeof l.taxType === 'string' ? l.taxType : null }))
+  const targeted = input.orderTotal == null ? null : predictTargetedTotal(lines, input.lineAmountsIncludeTax, (t) => ratePercentByType.get(t.trim()) ?? null, input.orderTotal)
+  if (targeted !== null) return targeted
   const predicted = predictXeroDocumentTotal(lines, input.lineAmountsIncludeTax, (t) => ratePercentByType.get(t.trim()) ?? null)
   return predicted.ok ? predicted.total.toNumber() : null
 }

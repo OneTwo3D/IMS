@@ -32,6 +32,7 @@ import { getSettingValue } from '@/lib/settings-store'
 import { liveRemovalCreditNotes, orderHasRemovalPendingChargeback, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
+import type { ClosingCreditNoteReader } from '@/lib/domain/accounting/closing-credit-note-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
@@ -3897,6 +3898,11 @@ async function queueRefundAccountingActions(input: {
         : creditNoteTreatment.kind === 'refused'
           ? heldCreditNoteRow(creditNoteTreatment.reason)
           : builtCreditNotePayload
+      // The refund that closes the order is told what is left of the invoice (never a refused, hand-posted row). Anything unsure leaves it as built.
+      if (preparedCreditNote !== null && creditNoteTreatment.kind !== 'refused') {
+        const { closingCreditNoteTotal } = await import('@/lib/domain/accounting/closing-credit-note-total')
+        preparedCreditNote = await closingCreditNoteTotal(db as unknown as ClosingCreditNoteReader, { orderId: input.orderId, refundId: input.refundId, connector: settings.connector, currency: orderForCN?.currency ?? baseCurrency, roundingAccount: settings.roundingDifferenceAccount, payload: preparedCreditNote }, { loadRates: async () => (await import('@/lib/connectors/xero/tax-rate-lookup')).loadStoredXeroRateOf() })
+      }
     }
   }
   // The credit note row, built and checked above; queued below beside the journals.
