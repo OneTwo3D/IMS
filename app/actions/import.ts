@@ -971,6 +971,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               }
 
               const createCategoryId = await resolveImportedCategoryId(categoryName, tx)
+              // The category before the parent row, as in every writer of both.
+              await lockTargetCategories(tx, [createCategoryId])
               return tx.product.create({
                 data: {
                   ...createData,

@@ -11,7 +11,7 @@ import { readProductIdentifierSplitEnabled } from '@/lib/domain/products/identif
 import { planWcIdentifierWrite, wcIdentifierSnapshot, wcResponseConfirmsMpn } from './product-identifiers'
 import { after } from 'next/server'
 import { db } from '@/lib/db'
-import { leaveLinkedUncleared, movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
+import { leaveLinkedUncleared, lockTargetCategories, movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
 import { isWcProductPullExcluded, loadWcProductPullExclusions, normaliseExcludedSku, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
@@ -1078,6 +1078,8 @@ export async function syncWcProductToIms(
         // conflict fails BEFORE any write, and re-checked atomically inside the update itself.
         const parentClaimants = new Set([BigInt(wcProduct.id)])
         if (existing) assertWcRowNotClaimedByAnotherWcObject(existing, parentClaimants)
+        // The category before any product row, the order a save and the deletion of a category lock in (lib/products/primary-category-link.ts). The variations take the same one.
+        if (imsCategoryId) await lockTargetCategories(tx, [imsCategoryId])
         // The shop decides the OWN status (from the own one, never an inherited one). The parent row is locked first.
         const ownParentStatus = await lockProductStatus(tx, existing?.parentId ?? null)
         const stored = existing ? (await lockOwnStatuses(tx, [existing.id])).get(existing.id) : undefined

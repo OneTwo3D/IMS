@@ -843,6 +843,8 @@ export async function createProduct(
     }
 
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
+    // The category before the parent row, as in every writer of both.
+    await lockTargetCategories(tx, [categoryId])
     const status = await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, data.lifecycleStatus)
     return tx.product.create({
       data: {

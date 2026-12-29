@@ -218,3 +218,7 @@
 - A category's webshop texts ask before unsaved text is closed away.
 
 - In the product editor Back and Forward ask before unsaved text is left also on a page come back to, and one press of Back leaves it.
+
+### Saving a product while its category is deleted
+
+- The product form, the CSV import and the shop import lock the category before the parent product, so that deleting a category at the same moment waits instead of ending one of the two with a deadlock.
