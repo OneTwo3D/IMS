@@ -5,17 +5,25 @@ import {
   buildProductCategoryPathNormalized,
   cleanProductCategoryName,
 } from '@/lib/products/categories'
+import { logActivity } from '@/lib/activity-log'
+import { getWcSourceLanguage, readWcLanguage, readWcTranslations, WC_SOURCE_LANGUAGE_SETTING_KEY } from './shop-language'
 
 export type WcCategory = {
   id: number
   name: string
   slug: string
   parent: number
+  /** The term's language, only on a shop that has translations. */
+  lang?: string
+  /** Language to term id of the same category, only where the shop sends any. */
+  translations?: Record<string, number>
 }
 
 export type WcCategoryMirror = {
   wcToIms: Map<number, string>
   wcDepth: Map<number, number>
+  /** Terms of a translated shop that deliberately have no IMS category (no source-language term to stand for them). */
+  unmapped?: Set<number>
 }
 
 const TREE_CACHE_TTL_MS = 5 * 60 * 1000
@@ -26,7 +34,7 @@ const TREE_CACHE_TTL_MS = 5 * 60 * 1000
  * store-B credentials would resolve store-A categories and link them onto store-B
  * products. Same class of leak as the mapping writes the fence protects, one layer up.
  */
-let cached: { fetchedAt: number; mirror: WcCategoryMirror; settingsVersion: string | null } | null = null
+let cached: { fetchedAt: number; mirror: WcCategoryMirror | null; settingsVersion: string | null } | null = null
 
 export function clearWcCategoryMirrorCache(): void {
   cached = null
@@ -45,21 +53,32 @@ const MAX_WC_CATEGORY_PAGES = 50
 
 export async function fetchWcCategoryTree(
   creds?: ConnectorCredentials | null,
-): Promise<{ ok: true; categories: WcCategory[] } | { ok: false; error: string }> {
+): Promise<{ ok: true; categories: WcCategory[]; /** The X-WP-Total of the first page, when the store sent one. */ declaredTotal?: number } | { ok: false; error: string }> {
   const all: WcCategory[] = []
+  let declaredTotal: number | undefined
   for (let page = 1; page <= MAX_WC_CATEGORY_PAGES; page += 1) {
     const res = await wcFetch('/products/categories', { per_page: '100', page: String(page) }, creds)
     if (res.error) return { ok: false, error: res.error }
     if (!Array.isArray(res.data)) return { ok: false, error: 'Unexpected response shape from WC categories endpoint' }
-    const batch = res.data as Array<{ id: number; name: string; slug: string; parent?: number }>
+    if (page === 1 && res.totalItemsPresent && res.totalItems > 0) declaredTotal = res.totalItems
+    const batch = res.data as Array<{ id: number; name: string; slug: string; parent?: number; lang?: unknown; translations?: unknown }>
     for (const raw of batch) {
-      all.push({ id: raw.id, name: raw.name, slug: raw.slug, parent: raw.parent ?? 0 })
+      const lang = readWcLanguage(raw.lang)
+      const translations = readWcTranslations(raw.translations)
+      all.push({
+        id: raw.id,
+        name: raw.name,
+        slug: raw.slug,
+        parent: raw.parent ?? 0,
+        ...(lang ? { lang } : {}),
+        ...(Object.keys(translations).length > 0 ? { translations } : {}),
+      })
     }
     // ONLY AN EMPTY PAGE ENDS A WALK — the rule `fetchAllWcRefundsForOrder` established (o3d-okbd).
     // `x-wp-totalpages` cannot: a store that never sends it is indistinguishable from one reporting
     // a single page, so ending on it takes "the store said nothing" for "there is no more". Nor can
     // a short page: `per_page` is a request, not a grant.
-    if (batch.length === 0) return { ok: true, categories: all }
+    if (batch.length === 0) return { ok: true, categories: all, ...(declaredTotal !== undefined ? { declaredTotal } : {}) }
   }
   // Reported as a failure rather than passed off as the whole tree: the caller fails OPEN (it
   // leaves categoryId untouched), and a truncated tree would instead link products to the wrong
@@ -74,7 +93,7 @@ export async function fetchWcCategoryTree(
  * Build ancestor chain (root-most first) for a WC category id.
  * Cycle-safe via a `seen` guard.
  */
-function chainFor(id: number, byId: Map<number, WcCategory>): WcCategory[] {
+export function chainFor(id: number, byId: Map<number, WcCategory>): WcCategory[] {
   const chain: WcCategory[] = []
   const seen = new Set<number>()
   let cur = byId.get(id)
@@ -87,6 +106,54 @@ function chainFor(id: number, byId: Map<number, WcCategory>): WcCategory[] {
 }
 
 /**
+ * Which terms of a translated shop are the source language's, and which source term each other one stands for.
+ *
+ *   - A shop whose terms carry no language has one language: every term is its own source.
+ *   - `wrong_source`: terms have languages but none has the source language. That is a wrong setting.
+ *   - A term of another language stands for the term its `translations` names under the source language, when the
+ *     list holds that term and it is of the source language. Otherwise it has no source and is left out.
+ *     A term without a language among terms that have one is left out too.
+ */
+export function splitWcCategoriesByLanguage(
+  categories: readonly WcCategory[],
+  sourceLanguage: string,
+): { kind: 'ok'; translated: boolean; sourceIdOf: Map<number, number> } | { kind: 'wrong_source'; languages: string[] } {
+  const translated = categories.some((c) => c.lang !== undefined)
+  if (!translated) return { kind: 'ok', translated, sourceIdOf: new Map(categories.map((c) => [c.id, c.id])) }
+  const sourceIds = new Set(categories.filter((c) => c.lang === sourceLanguage).map((c) => c.id))
+  if (sourceIds.size === 0) {
+    return { kind: 'wrong_source', languages: [...new Set(categories.flatMap((c) => c.lang ?? []))].sort() }
+  }
+  const sourceIdOf = new Map<number, number>()
+  for (const c of categories) {
+    const source = sourceIds.has(c.id) ? c.id : c.lang !== undefined ? c.translations?.[sourceLanguage] : undefined
+    if (source !== undefined && sourceIds.has(source)) sourceIdOf.set(c.id, source)
+  }
+  return { kind: 'ok', translated, sourceIdOf }
+}
+
+/**
+ * The source-language terms as a tree of their own. A parent of another language is replaced by the source term
+ * it stands for. A term whose parent has none cannot be placed, and neither can anything under it: it would
+ * otherwise be put at a level the shop does not have it at.
+ */
+export function sourceLanguageCategoryTree(
+  categories: readonly WcCategory[],
+  sourceIdOf: ReadonlyMap<number, number>,
+): WcCategory[] {
+  const listed = new Set(categories.map((c) => c.id))
+  const sources = categories
+    .filter((c) => sourceIdOf.get(c.id) === c.id)
+    .map((c) => {
+      // A parent the list does not hold ends the chain, as it always has.
+      if (c.parent === 0 || !listed.has(c.parent)) return c
+      return { ...c, parent: sourceIdOf.get(c.parent) ?? -1 }
+    })
+  const byId = new Map(sources.map((c) => [c.id, c] as const))
+  return sources.filter((c) => chainFor(c.id, byId)[0].parent !== -1)
+}
+
+/**
  * Mirror WC's product category tree into IMS' ProductCategory model. Each WC
  * category becomes an IMS ProductCategory whose nameNormalized is the full
  * normalized path (matches the Phase 1 storage strategy). Returns:
@@ -96,8 +163,11 @@ function chainFor(id: number, byId: Map<number, WcCategory>): WcCategory[] {
  * Result is cached per-process for TREE_CACHE_TTL_MS so repeated single-product
  * webhook calls don't hammer the WC categories endpoint.
  *
- * Returns null on failure to fetch/build, so callers can skip category linkage
- * and leave the product's categoryId untouched.
+ * On a translated shop (Polylang) only the source-language terms become IMS categories; the id of every other
+ * language's term leads to the category of its source-language term.
+ *
+ * Returns null on failure to fetch/build, or when no term is of the source language, so callers can skip
+ * category linkage and leave the product's categoryId untouched.
  */
 export async function ensureWcCategoryTreeMirrored(
   creds?: ConnectorCredentials | null,
@@ -112,7 +182,29 @@ export async function ensureWcCategoryTreeMirrored(
   }
   const fetched = await fetchWcCategoryTree(creds)
   if (!fetched.ok) return null
-  const wcCategories = fetched.categories
+
+  const translated = fetched.categories.some((c) => c.lang !== undefined)
+  const sourceLanguage = translated ? await getWcSourceLanguage() : ''
+  const split = splitWcCategoriesByLanguage(fetched.categories, sourceLanguage)
+  if (split.kind === 'wrong_source') {
+    // Cached like a mirror, so that one wrong setting is reported once per TTL and not once per product.
+    cached = { fetchedAt: Date.now(), mirror: null, settingsVersion }
+    await logActivity({
+      entityType: 'SYNC',
+      action: 'wc_category_source_language_missing',
+      tag: 'sync',
+      level: 'ERROR',
+      description: `WooCommerce categories were not imported: none of them is in the source language "${sourceLanguage}" `
+        + `(the shop has: ${split.languages.join(', ')}). Product categories are left as they are. Correct the setting `
+        + `${WC_SOURCE_LANGUAGE_SETTING_KEY}.`,
+      metadata: { sourceLanguage, shopLanguages: split.languages },
+      resolveUser: false,
+    })
+    return null
+  }
+  const wcCategories = split.translated
+    ? sourceLanguageCategoryTree(fetched.categories, split.sourceIdOf)
+    : fetched.categories
   const byId = new Map(wcCategories.map((c) => [c.id, c] as const))
 
   // Order parents before children so each upsert can resolve its parentId.
@@ -139,7 +231,21 @@ export async function ensureWcCategoryTreeMirrored(
     wcDepth.set(wc.id, chain.length - 1)
   }
 
-  const mirror: WcCategoryMirror = { wcToIms, wcDepth }
+  const unmapped = new Set<number>()
+  if (split.translated) {
+    for (const wc of fetched.categories) {
+      const sourceId = split.sourceIdOf.get(wc.id)
+      const imsId = sourceId === undefined ? undefined : wcToIms.get(sourceId)
+      if (sourceId === undefined || imsId === undefined) {
+        unmapped.add(wc.id)
+        continue
+      }
+      wcToIms.set(wc.id, imsId)
+      wcDepth.set(wc.id, wcDepth.get(sourceId) ?? 0)
+    }
+  }
+
+  const mirror: WcCategoryMirror = { wcToIms, wcDepth, ...(unmapped.size > 0 ? { unmapped } : {}) }
   cached = { fetchedAt: Date.now(), mirror, settingsVersion }
   return mirror
 }
@@ -217,12 +323,10 @@ export function resolveImsCategoryId(
   mirror: WcCategoryMirror,
 ): string | null {
   const primaryWcId = pickPrimaryWcCategoryId(metaData)
-  if (
-    primaryWcId !== null
-    && productWcCategories.some((c) => c.id === primaryWcId)
-    && mirror.wcToIms.has(primaryWcId)
-  ) {
-    return mirror.wcToIms.get(primaryWcId) ?? null
+  const primaryImsId = primaryWcId === null ? undefined : mirror.wcToIms.get(primaryWcId)
+  // Compared as IMS categories: on a translated shop the primary may be another language's term of one the product has.
+  if (primaryImsId !== undefined && productWcCategories.some((c) => mirror.wcToIms.get(c.id) === primaryImsId)) {
+    return primaryImsId
   }
   return pickDeepestImsCategoryId(productWcCategories, mirror)
 }
