@@ -5,7 +5,7 @@ import test from 'node:test'
 import { isRefundedInFull } from '@/lib/domain/returns/availability'
 
 const full = (totalBase: number, totalsBasis: string | null) => isRefundedInFull({
-  salesOrder: { findUniqueOrThrow: async () => ({ totalBase: 60, taxBase: 10, refunds: [{ totalBase, totalsBasis }] }) },
+  salesOrder: { findUniqueOrThrow: async () => ({ totalBase: 60, taxBase: 10, lines: [], refunds: [{ totalBase, totalsBasis }] }) },
 } as never, 'o')
 
 test('a gross refund that does not cover the gross total leaves something, one that covers it leaves nothing', async () => {
