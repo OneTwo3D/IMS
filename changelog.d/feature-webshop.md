@@ -172,5 +172,5 @@
 - A publication now also holds the alt texts and titles of its pictures and downloads.
 - Several products can be published together, for products whose addresses were exchanged.
 - The import's list of publications that are behind now covers texts, pictures, taxonomy and languages the shop no longer shows.
-- A translation edited in the shop follows the shop; the import keeps only texts typed in the IMS.
-- A language can be taken off a published page. A publication holds each picture's file, type and size, so deleting a picture changes nothing that is published.
+- A translation edited in the shop follows the shop; the import keeps only texts typed in the IMS. An approval alone holds nothing, and a save that changes nothing changes nothing.
+- A language can be taken off a published page. A publication holds each picture's file, type, byte size and dimensions, so deleting a picture changes nothing that is published.

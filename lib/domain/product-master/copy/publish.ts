@@ -27,7 +27,7 @@ type Inputs = {
   product: { id: string; sku: string; name: string; catalogueVisible: boolean; discontinuedRule: string | null; successorProductId: string | null; brandId: string | null; categoryId: string | null; lifecycleStatus: string; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null; parent: ParentState | null; categoryLinks: { categoryId: string }[]; tagLinks: { tagId: string }[] }
   copies: ProductCopy[]
   latest: { version: number; snapshot: PublishedProduct; snapshotHash: string } | null
-  media: { id: string; kind: string; storageKey: string; mime: string; width: number | null; height: number | null; alt: Prisma.JsonValue; title: Prisma.JsonValue }[]
+  media: { id: string; kind: string; storageKey: string; mime: string; bytes: number; width: number | null; height: number | null; alt: Prisma.JsonValue; title: Prisma.JsonValue }[]
   attributes: PublishedProduct['attributes']
 }
 type ParentState = { lifecycleStatus: string; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null }
@@ -45,7 +45,7 @@ async function inputsOf(tx: Prisma.TransactionClient, productIds: readonly strin
   })
   const result = new Map<string, Inputs>(products.map((product) => [product.id, { product, copies: [], latest: null, media: [], attributes: [] }]))
   for (const copy of await tx.productCopy.findMany({ where })) result.get(copy.productId)!.copies.push(copy)
-  const media = await tx.productMedia.findMany({ where, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, productId: true, kind: true, storageKey: true, mime: true, width: true, height: true, alt: true, title: true } })
+  const media = await tx.productMedia.findMany({ where, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, productId: true, kind: true, storageKey: true, mime: true, bytes: true, width: true, height: true, alt: true, title: true } })
   for (const { productId, ...row } of media) result.get(productId)!.media.push(row)
   // In a fixed order (position, then id) so that an unchanged product reads the same every time.
   const rows = await tx.productAttributeAssignment.findMany({
@@ -90,8 +90,8 @@ function contentOf(input: Inputs, without: readonly ShopLocale[] = []): Omit<Pub
     productId: product.id,
     catalogueVisible: product.catalogueVisible,
     locales,
-    media: media.map(({ id, kind, storageKey, mime, width, height, alt, title }): PublishedMedia => {
-      const file = { id, storageKey, mime, width, height }
+    media: media.map(({ id, kind, storageKey, mime, bytes, width, height, alt, title }): PublishedMedia => {
+      const file = { id, storageKey, mime, bytes, width, height }
       return kind === 'image' ? { ...file, kind: 'image', alt: textsOf(alt) } : { ...file, kind: 'download', title: textsOf(title) }
     }),
     brandId: product.brandId,
@@ -105,6 +105,18 @@ function contentOf(input: Inputs, without: readonly ShopLocale[] = []): Omit<Pub
 }
 
 const hashOf = (content: Omit<PublishedProduct, 'version'>) => sha256Hex(canonicalJson(content))
+
+/** What of a publication differs from another, by kind. */
+function differencesOf(before: Omit<PublishedProduct, 'version'>, next: Omit<PublishedProduct, 'version'>, gone: readonly ShopLocale[]) {
+  const differs = (a: unknown, b: unknown) => canonicalJson(a ?? null) !== canonicalJson(b ?? null)
+  return {
+    /** Languages whose texts differ (also one that would be added). */
+    texts: SHOP_LOCALES.filter((locale) => !gone.includes(locale) && differs(before.locales[locale], next.locales[locale])),
+    media: differs(before.media, next.media),
+    taxonomy: differs([before.brandId, before.categoryIds, before.primaryCategoryId, before.tagIds, before.attributes], [next.brandId, next.categoryIds, next.primaryCategoryId, next.tagIds, next.attributes]),
+    product: differs([before.catalogueVisible, before.discontinued], [next.catalogueVisible, next.discontinued]),
+  }
+}
 
 /** How what would be published now differs from the newest publication. */
 export type PublicationDifference = {
@@ -142,16 +154,16 @@ export async function publicationDifferences(productIds: readonly string[], remo
     if (hashOf(next) === latest.snapshotHash && notApproved.length === 0) continue
     const differs = (a: unknown, b: unknown) => canonicalJson(a ?? null) !== canonicalJson(b ?? null)
     const before = latest.snapshot
-    const texts = SHOP_LOCALES.filter((locale) => !gone.includes(locale) && differs(before.locales[locale], next.locales[locale]))
+    const { texts, media, taxonomy, product } = differencesOf(before, next, gone)
     result.set(productId, {
       version: latest.version,
       texts,
       slugOnly: texts.filter((locale) => !differs({ ...before.locales[locale], slug: '' }, { ...next.locales[locale], slug: '' })),
       notApproved,
       removed: gone,
-      media: differs(before.media, next.media),
-      taxonomy: differs([before.brandId, before.categoryIds, before.primaryCategoryId, before.tagIds, before.attributes], [next.brandId, next.categoryIds, next.primaryCategoryId, next.tagIds, next.attributes]),
-      product: differs([before.catalogueVisible, before.discontinued], [next.catalogueVisible, next.discontinued]),
+      media,
+      taxonomy,
+      product,
     })
   }
   return result
@@ -243,7 +255,16 @@ export async function whyNotShown(productId: string, within: Prisma.TransactionC
   return [...never, ...notShownReasons({ ...shownState(row), parent: row.parent && shownState(row.parent) })]
 }
 
-export type Published = { productId: string; version: number; changed: boolean }
+export type Published = { productId: string; version: number; changed: boolean; also?: AlsoPublished[] }
+/** Kinds of change that went public together with another: names only. */
+export type AlsoPublished = 'texts' | 'media' | 'taxonomy' | 'product'
+export type TakenOff = { version: number; changed: boolean; also: AlsoPublished[] }
+
+const alsoPublished = (before: PublishedProduct, next: Omit<PublishedProduct, 'version'>, gone: ShopLocale): AlsoPublished[] => {
+  const { texts, media, taxonomy, product } = differencesOf(before, next, [gone])
+  const changed: [AlsoPublished, boolean][] = [['texts', texts.length > 0], ['media', media], ['taxonomy', taxonomy], ['product', product]]
+  return changed.filter(([, differs]) => differs).map(([name]) => name)
+}
 
 const masteredByWoo: CopyRefusal = { ok: false, code: 'not_master', message: 'Not published: WooCommerce is still the master of every group of product fields.' }
 
@@ -263,14 +284,18 @@ const MAX_TOGETHER = 50
 
 /**
  * TAKES A LANGUAGE OFF THE PUBLISHED PAGE (R284): under the product's lock its copy becomes a draft and the product is published without it. Not English, which every page has: a product is
- * hidden instead. Where the publication does not hold the language, nothing is written; where it cannot be made, the copy is left as it is.
+ * hidden instead. Where the publication does not hold the language, nothing is written; where it cannot be made, the copy is left as it is. The copy is written whatever its state was, so that
+ * it is a draft a person set and the import leaves it one. A publication is always the whole page, so `also` names what else it changed.
  */
-export async function takeLanguageOff(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+export async function takeLanguageOff(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<TakenOff>> {
   if (args.locale === SOURCE_LOCALE) return { ok: false, code: 'invalid', message: 'English cannot be taken off a page: hide the product instead.' }
   if (!SHOP_LOCALES.includes(args.locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
   const masters = await getProductMasterMap()
   if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) return masteredByWoo
-  return one(await publish({ productIds: [args.productId], userId: args.userId, now: args.now }, { without: args.locale }))
+  const result = await publish({ productIds: [args.productId], userId: args.userId, now: args.now }, { without: args.locale })
+  if (!result.ok) return result
+  const { version, changed, also = [] } = result.value[0]!
+  return { ok: true, value: { version, changed, also } }
 }
 
 export async function publishProduct(args: { productId: string; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
@@ -348,7 +373,7 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
       next.push({ input, content, hash: hashOf(content) })
     }
     // Only now that nothing refuses the publication: a refusal returns, and what was written before it would stay.
-    if (without) await tx.productCopy.updateMany({ where: { productId: { in: ids }, locale: without, state: { not: 'DRAFT' } }, data: { state: 'DRAFT', approvedById: null, approvedAt: null, updatedById: userId, version: { increment: 1 } } })
+    if (without) await tx.productCopy.updateMany({ where: { productId: { in: ids }, locale: without }, data: { state: 'DRAFT', approvedById: null, approvedAt: null, updatedById: userId, version: { increment: 1 } } })
     const result: Published[] = []
     for (const { input, content, hash } of next) {
       const { latest } = input
@@ -359,7 +384,7 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
       }
       const version = (latest?.version ?? 0) + 1
       await tx.productPublication.create({ data: { productId, version, snapshot: { ...content, version }, snapshotHash: hash, publishedById: userId, publishedAt: now } })
-      result.push({ productId, version, changed: true })
+      result.push({ productId, version, changed: true, ...(without && latest && { also: alsoPublished(latest.snapshot, content, without) }) })
     }
     return { ok: true, value: result }
   }, { maxWait: 10_000, timeout: 60_000 })

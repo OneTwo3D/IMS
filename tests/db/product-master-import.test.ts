@@ -2161,6 +2161,50 @@ test('the import of product master data', { skip }, async (t) => {
     assert.equal(await german(w.id), 'Trotzdem neu')
   })
 
+  await t.test('I3 (R287): an approval alone holds nothing, also after the import set the copy back to draft', async () => {
+    const { setCopyState } = await import('@/lib/domain/product-master/copy/service')
+    for (const changed of [true, false]) {
+      const w = await world()
+      const id = await w.make('A')
+      w.shop.family({ sku: w.sku('A'), status: 'draft' }, ['en', 'de'])
+      await w.run()
+      for (const locale of ['en', 'de'] as const) {
+        assert.equal((await setCopyState({ productId: id, locale, to: 'APPROVED', expectedVersion: (await copies(id))[locale]!.version, userId: 'person' })).ok, true)
+      }
+      if (changed) for (const raw of raws(w.shop, w.sku('A'))) raw.name = `${String(raw.name)} again`
+      // The shop still keeps the page a draft: the copies follow it.
+      await w.run()
+      const drafted = await copies(id)
+      for (const locale of ['en', 'de'] as const) assert.deepEqual([drafted[locale]!.state, drafted[locale]!.updatedById], ['DRAFT', null], `${locale}, changed ${changed}`)
+      for (const raw of raws(w.shop, w.sku('A'))) raw.status = 'publish'
+      const result = await w.run()
+      const after = await copies(id)
+      assert.deepEqual([after.en!.state, after.de!.state], ['APPROVED', 'APPROVED'], `changed ${changed}`)
+      assert.deepEqual(Object.keys((await latest(id))!.locales).sort(), ['de', 'en'], `changed ${changed}`)
+      assert.deepEqual(result.run.keptByPerson, [])
+    }
+  })
+
+  await t.test('N2: a language taken off a page whose copy was a draft already stays off when the shop shows it again', async () => {
+    const { takeLanguageOff } = await import('@/lib/domain/product-master/copy/publish')
+    const w = await world()
+    const id = await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    await w.run()
+    w.shop.raw(ids.de!).status = 'draft'
+    await w.run()
+    const drafted = (await copies(id)).de!
+    assert.equal(drafted.state, 'DRAFT')
+    await masters(['taxonomy'])
+    assert.equal((await takeLanguageOff({ productId: id, locale: 'de', userId: 'person', now: new Date() })).ok, true)
+    const off = (await copies(id)).de!
+    assert.deepEqual([off.state, off.updatedById, off.version], ['DRAFT', 'person', drafted.version + 1])
+    await set('product_master_groups', {})
+    w.shop.raw(ids.de!).status = 'publish'
+    await w.run()
+    assert.equal((await copies(id)).de!.state, 'DRAFT')
+  })
+
   await t.test('M10: the mark that the shop cannot say where a translation comes from goes once it can, also with the same text', async () => {
     const w = await world()
     const id = await w.make('A')

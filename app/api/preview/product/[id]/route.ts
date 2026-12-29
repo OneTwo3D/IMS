@@ -12,17 +12,22 @@ export const runtime = 'nodejs'
 
 const notFound = () => NextResponse.json({ error: 'Not found' }, { status: 404 })
 
+/** An http(s) address with a plain host name, else null: what goes into the policy and the page can hold nothing but that. */
+function webAddress(value: string | undefined): URL | null {
+  const url = URL.parse(value ?? '')
+  return url && /^https?:$/.test(url.protocol) && /^[a-z0-9.-]+$/.test(url.hostname) ? url : null
+}
+
 /**
  * No script of any kind, nothing loaded but pictures of our own addresses (the IMS, the public media folder and the shop: opening a preview tells no one else) and the page's own styles, and
  * framed by the IMS only (next.config.ts allows the same for X-Frame-Options).
  */
-async function policy(): Promise<string> {
+function policy(shopHost: string | null): string {
   const origins = new Set<string>()
-  const media = URL.parse(process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL ?? '')
-  if (media && /^https?:$/.test(media.protocol)) origins.add(media.origin)
-  const shop = URL.parse((await db.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } }))?.value ?? '')
+  const media = webAddress(process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL)
+  if (media) origins.add(media.origin)
   // With and without `www.`: the shop's own pictures are written either way.
-  const bare = shop?.hostname.replace(/^www\./, '')
+  const bare = shopHost?.replace(/^www\./, '')
   if (bare) for (const host of [bare, `www.${bare}`]) origins.add(`https://${host}`)
   return `default-src 'none'; script-src 'none'; img-src ${["'self'", ...origins].join(' ')}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin`
 }
@@ -41,7 +46,9 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   const copy = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale } } })
   if (!copy) return notFound()
   const media = await db.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, storageKey: true, width: true, alt: true, title: true } })
+  const shopHost = webAddress((await db.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } }))?.value)?.hostname ?? null
   const page = previewPage({
+    shopOrigin: shopHost ? `https://${shopHost}` : null,
     locale,
     fields: fieldsOf(copy),
     media: media.map((row) => ({ ...row, alt: (row.alt as LocaleTexts)[locale] ?? '', title: (row.title as LocaleTexts)[locale] ?? '' })),
@@ -49,7 +56,9 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   return new NextResponse(page, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Security-Policy': await policy(),
+      'Content-Security-Policy': policy(shopHost),
+      // The pictures of the shop and the media address learn neither the IMS's address nor the product.
+      'Referrer-Policy': 'no-referrer',
       'X-Robots-Tag': 'noindex, nofollow',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',

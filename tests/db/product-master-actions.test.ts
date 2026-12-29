@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { mock } from 'node:test'
@@ -468,7 +468,7 @@ test('product editor actions', { skip }, async (t) => {
     ok(await actions.publishProductAction(id))
     const rows = Object.fromEntries((await db.productMedia.findMany({ where: { productId: id } })).map((row) => [row.id, row]))
     const published = (await publish.latestPublication(id))!.media
-    assert.deepEqual(published.map((each) => [each.id, each.storageKey, each.mime, each.width, each.height]), [a, b, file].map((each) => [each, rows[each]!.storageKey, rows[each]!.mime, rows[each]!.width, rows[each]!.height]))
+    assert.deepEqual(published.map((each) => [each.id, each.storageKey, each.mime, each.bytes, each.width, each.height]), [a, b, file].map((each) => [each, rows[each]!.storageKey, rows[each]!.mime, rows[each]!.bytes, rows[each]!.width, rows[each]!.height]))
     ok(await actions.deleteProductMedia(id, a))
     assert.deepEqual((await publish.latestPublication(id))!.media, published)
     assert.equal((await read(id)).changesWaiting!.media, true)
@@ -480,10 +480,10 @@ test('product editor actions', { skip }, async (t) => {
     ok(await approve(id, 'de'))
     ok(await actions.publishProductAction(id))
     assert.match(refused(await actions.takeLanguageOffPublication({ productId: id, locale: 'en' }), 'invalid').message, /hide/i)
-    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: true })
+    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: true, also: [] })
     assert.deepEqual(Object.keys((await publish.latestPublication(id))!.locales), ['en'])
     assert.equal((await read(id)).copies.de!.state, 'DRAFT')
-    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: false })
+    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: false, also: [] })
     ok(await actions.publishProductAction(id))
     assert.deepEqual(Object.keys((await publish.latestPublication(id))!.locales), ['en'])
     assert.equal((await entries(id, 'language_unpublished')).length, 1)
@@ -543,7 +543,7 @@ test('product editor actions', { skip }, async (t) => {
 
   await t.test('M8: the preview loads pictures from our own addresses only, and its links go nowhere', async () => {
     const id = await product('m8')
-    ok(await save(id, 'en', { description: '<p><a href="https://away.example.test/x">Away</a> <a href="/y">Here</a></p><p><img src="https://track.example.test/x.gif"></p>' }))
+    ok(await save(id, 'en', { description: '<p><a href="https://away.example.test/x">Away</a> <a href="/y">Here</a></p><p><img src="https://track.example.test/x.gif"><img src="/wp-content/uploads/a.jpg" alt="a"></p>' }))
     await picture(id, 'download')
     await set('wc_url', 'https://shop.example.test/')
     process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = 'https://media.example.test/shop'
@@ -554,6 +554,15 @@ test('product editor actions', { skip }, async (t) => {
     assert.match(policy, /sandbox allow-same-origin(;|$)/)
     const page = await response.text()
     assert.ok(!/href=/i.test(page) && page.includes('Away') && page.includes('Here'), page)
+    // A picture given as a path is the shop's, not the IMS's.
+    assert.ok(page.includes('src="https://shop.example.test/wp-content/uploads/a.jpg"'), page)
+    assert.ok(!page.includes('src="/wp-content'), page)
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+    // An address of the shop that is not a plain host name adds nothing to the policy, and no path is left to load from the IMS.
+    await set('wc_url', 'https://x;sandbox/')
+    const odd = await preview.GET(new Request(`http://ims.test/api/preview/product/${id}`), { params: Promise.resolve({ id }) })
+    assert.deepEqual(odd.headers.get('content-security-policy')!.split(';').map((each) => each.trim()).find((each) => each.startsWith('img-src'))!.split(' ').slice(1), ["'self'", 'https://media.example.test'])
+    assert.ok(!(await odd.text()).includes('/wp-content/'))
     await db.setting.deleteMany({ where: { key: 'wc_url' } })
   })
 
@@ -594,4 +603,46 @@ test('product editor actions', { skip }, async (t) => {
     for (let turn = 0; turn < 2; turn++) ok(await approve(id))
     assert.deepEqual([(await entries(id, 'copy_submitted')).length, (await entries(id, 'copy_approved')).length], [1, 1])
   })
+
+  await t.test('N1: the migration marks the copies a person had locked as typed here', async () => {
+    const id = await approved('n1')
+    await db.productCopy.updateMany({ where: { productId: id }, data: { editedHere: false } })
+    const sql = await readFile(path.join(process.cwd(), 'prisma/migrations/20270103100000_product_copy_edited_here/migration.sql'), 'utf8')
+    const backfill = /UPDATE "product_copies"[^;]*;/.exec(sql)?.[0]
+    assert.ok(backfill, 'the migration fills nothing')
+    const undo = new Error('undo')
+    await assert.rejects(db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(backfill)
+      assert.equal((await tx.productCopy.findFirstOrThrow({ where: { productId: id } })).editedHere, true)
+      throw undo
+    }), (error) => error === undo)
+  })
+
+  await t.test('N3: a save that changes nothing changes nothing: state, version and person stay, and no entry is written', async () => {
+    const id = await approved('n3')
+    ok(await save(id, 'de', {}))
+    ok(await approve(id, 'de'))
+    const rows = () => db.productCopy.findMany({ where: { productId: id }, orderBy: { locale: 'asc' } })
+    const before = await rows()
+    const entriesBefore = (await entries(id, 'copy_saved')).length
+    ok(await save(id, 'en', { slug: slug('n3') }))
+    ok(await save(id, 'de', {}))
+    assert.deepEqual(await rows(), before)
+    assert.equal((await entries(id, 'copy_saved')).length, entriesBefore)
+  })
+
+  await t.test('N4: taking a language off says what else was published with it', async () => {
+    const id = await approved('n4')
+    for (const locale of ['de', 'fr'] as const) {
+      ok(await save(id, locale, {}))
+      ok(await approve(id, locale))
+    }
+    ok(await actions.publishProductAction(id))
+    ok(await save(id, 'fr', { name: 'Une buse' }))
+    ok(await approve(id, 'fr'))
+    await picture(id)
+    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: true, also: ['texts', 'media'] })
+    assert.deepEqual((await entries(id, 'language_unpublished'))[0]!.metadata, { locale: 'de', version: 2, also: ['texts', 'media'] })
+  })
+
 })

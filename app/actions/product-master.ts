@@ -18,6 +18,7 @@ import {
   unlockProductCopy,
   type ProductEditor,
 } from '@/lib/domain/product-master/editor'
+import type { TakenOff } from '@/lib/domain/product-master/copy/publish'
 import { deleteProductMedia as removeMedia, setMediaTexts as writeMediaTexts } from '@/lib/domain/product-master/media/store'
 import type { SeoFinding } from '@/lib/domain/product-master/seo/checks'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
@@ -69,7 +70,8 @@ export async function publishProductAction(productIds: string | string[]): Promi
 }
 
 /** Takes a language (not English) off the published page: its copy becomes a draft and the rest is published. */
-export async function takeLanguageOffPublication(input: { productId: string; locale: ShopLocale }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+/** `also`: what else the new publication changed, to be shown before the click as well (the editor's `changesWaiting`). */
+export async function takeLanguageOffPublication(input: { productId: string; locale: ShopLocale }): Promise<CopyResult<TakenOff>> {
   return change((userId) => takeOff({ productId: String(input?.productId), locale: String(input?.locale) as ShopLocale, userId, now: new Date() }))
 }
 

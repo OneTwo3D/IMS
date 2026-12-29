@@ -194,10 +194,13 @@ async function englishHash(tx: Prisma.TransactionClient, productId: string): Pro
   return source ? sourceHashOf(fieldsOf(source)) : null
 }
 
-/** Of a write of texts. `typed`: a person's save, and whether it changed any. */
+/** Of a write of texts. `typed`: a person typed them. */
 type Write = { fields: CopyFields; typed?: boolean }
-/** Of a write that changes no text: the state to follow the shop with, the English text the translation was made from, and that its origin is now known. */
-type Adjust = { adjust: { restate: CopyState | null; rehash: boolean; known: boolean } }
+/**
+ * Of a write that changes no text: the state to follow the shop with, the English text the translation was made from, and that its origin is now known. `release`: the state that goes was a
+ * person's approval, which holds nothing (R287), so their mark goes with it.
+ */
+type Adjust = { adjust: { restate: CopyState | null; release: boolean; rehash: boolean; known: boolean } }
 
 /** Marks the translations that were not made from this English text, and unmarks those that were. Their versions stay. */
 async function markTranslations(tx: Prisma.TransactionClient, productId: string, current: string): Promise<void> {
@@ -246,12 +249,13 @@ async function writeCopy(args: {
     if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
     if ('ok' in verdict) return verdict
     if ('adjust' in verdict) {
-      const { restate, rehash, known } = verdict.adjust
+      const { restate, release, rehash, known } = verdict.adjust
       const adjusted = await tx.productCopy.update({
         where: { id: current!.id },
         data: {
           version: { increment: 1 },
           ...(restate && { state: restate, approvedById: null, approvedAt: restate === 'APPROVED' ? new Date() : null }),
+          ...(release && { updatedById: null }),
           ...(rehash && { sourceHash: args.sourceHash, sourceParts: Prisma.DbNull, stale: args.sourceHash !== before }),
           // The shop can now say where the translation comes from.
           ...(known && { originUnknown: false, origin, lockedByPerson: origin === 'person' }),
@@ -261,8 +265,6 @@ async function writeCopy(args: {
       return { ok: true, value: viewOf(adjusted, before) }
     }
     const { fields } = verdict
-    // A person's save that changes no text takes nothing over: where the text comes from stays what it was.
-    const same = verdict.typed === false && current
     slug = fields.slug
     const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
     if (noPicture) return noPicture
@@ -277,18 +279,18 @@ async function writeCopy(args: {
     const data = {
       ...fields,
       state,
-      origin: same ? (current.origin as CopyOrigin) : origin,
-      lockedByPerson: same ? current.lockedByPerson : origin === 'person',
-      editedHere: verdict.typed === true || (same ? current.editedHere : false),
+      origin,
+      lockedByPerson: origin === 'person',
+      editedHere: verdict.typed === true,
       stale: translation && sourceHash !== english,
       sourceHash,
       // What was recorded of another English text says nothing about this one.
       ...(current && sourceHash !== current.sourceHash ? { sourceParts: Prisma.DbNull } : {}),
-      originUnknown: same ? current.originUnknown : (args.originUnknown ?? false),
+      originUnknown: args.originUnknown ?? false,
       approvedById: null,
       approvedAt: state === 'APPROVED' ? new Date() : null,
-      // An import keeps the mark that a person has had the copy in hand.
-      updatedById: userId ?? (args.approve !== undefined ? (current?.updatedById ?? null) : null),
+      // An import keeps the mark that a person has had the copy in hand, but not where it takes their approval away (R287): that would read as a state the person set.
+      updatedById: userId ?? (args.approve !== undefined && !(current?.state === 'APPROVED' && state !== 'APPROVED') ? (current?.updatedById ?? null) : null),
     }
     const saved = current
       ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
@@ -336,8 +338,10 @@ export async function saveCopyDraft(args: { productId: string; locale: ShopLocal
       const changed = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields)
       const held = changed.filter((field) => masters[groupOfField(field, locale)!] === 'woo')
       if (held.length > 0) return refuse('not_master', heldByWoo(held, locale, masters, current !== null))
+      // A person's save that changes no text writes nothing: state, version and marks stay. (The English basis of a translation only moves with its text.)
+      if (origin === 'person' && current && changed.length === 0) return 'unchanged'
       args.report?.(changed)
-      return { fields, ...(origin === 'person' && { typed: changed.length > 0 }) }
+      return { fields, typed: origin === 'person' }
     },
   })
 }
@@ -373,7 +377,7 @@ export function storedForm(fields: CopyFields): CopyFields | null {
  * which a copy cannot be without). It never replaces a copy a person has typed text of in the IMS (`editedHere`); a translation edited in the shop follows the shop. Run again with the same input it writes nothing (`written` false).
  *
  * `origin`: `machine` for a translation that still is what the machine wrote, `person` for one somebody has edited (it is then locked), else `imported`. `approve`: stored as approved, or with false as a draft;
- * a copy nobody in the IMS has touched follows it also where its text is unchanged. `sourceHash`:
+ * a copy that is not typed here and that no person set to draft or review follows it also where its text is unchanged. `sourceHash`:
  * the English text a translation was made from, null where that is not the present one (the copy is then stale).
  */
 export async function saveImportedCopy(args: {
@@ -412,9 +416,11 @@ export async function saveImportedCopy(args: {
         // Not where the IMS masters translations: such a copy is kept whole, the mark with it.
         const rehash = Boolean(locale !== SOURCE_LOCALE && masters.translations === 'woo' && sourceHash && sourceHash === english && current.sourceHash !== sourceHash)
         const target: CopyState = approve ? 'APPROVED' : 'DRAFT'
-        const restate = args.approve !== undefined && current.updatedById === null && current.state !== target && masters[language] === 'woo' ? target : null
+        // A state a person set to draft or review stays. An approval holds nothing where no text was typed here (R287).
+        const approvalOnly = current.state === 'APPROVED' && !current.editedHere
+        const restate = args.approve !== undefined && (current.updatedById === null || approvalOnly) && current.state !== target && masters[language] === 'woo' ? target : null
         const known = current.originUnknown && args.originUnknown === false && !current.editedHere && masters[language] === 'woo'
-        return restate || rehash || known ? { adjust: { restate, rehash, known } } : 'unchanged'
+        return restate || rehash || known ? { adjust: { restate, release: restate !== null && current.updatedById !== null, rehash, known } } : 'unchanged'
       }
       if (current.editedHere) return refuse('conflict', 'A person has edited this copy in the IMS, so the import does not replace it.')
       return { fields: next }

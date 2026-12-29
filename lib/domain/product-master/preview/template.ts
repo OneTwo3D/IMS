@@ -11,8 +11,14 @@ export type PreviewMedia = { id: string; kind: string; storageKey: string; width
 
 const escape = (text: string) => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
 
-/** Sanitised again, and without the addresses of its links (the sanitiser escapes `>` inside one). */
-const inert = (html: string) => sanitiseDescriptionHtml(html).replace(/<a\s[^>]*>/g, '<a>')
+/**
+ * Sanitised again, without the addresses of its links (the sanitiser escapes `>` inside one). A picture given as a path is the webshop's: its address goes in front, and where none is known the
+ * path goes, so that no text makes the reader's browser ask the IMS for an address of the text's choosing. The sanitiser writes `src` first, and only https addresses or paths.
+ */
+const inert = (html: string, shopOrigin: string | null) =>
+  sanitiseDescriptionHtml(html)
+    .replace(/<a\s[^>]*>/g, '<a>')
+    .replace(/<img src="\//g, () => (shopOrigin ? `<img src="${shopOrigin}/` : '<img data-path="'))
 
 /** The public address of a file, or the staff one where there is no public address (or the key is not one of the store's): a preview is not broken by either. */
 function address(media: PreviewMedia): string {
@@ -24,8 +30,9 @@ function address(media: PreviewMedia): string {
   }
 }
 
-export function previewPage(args: { locale: ShopLocale; fields: CopyFields; media: readonly PreviewMedia[] }): string {
-  const { locale, fields, media } = args
+/** `shopOrigin`: scheme and host of the webshop, or null. */
+export function previewPage(args: { locale: ShopLocale; fields: CopyFields; media: readonly PreviewMedia[]; shopOrigin: string | null }): string {
+  const { locale, fields, media, shopOrigin } = args
   const pictures = media.filter((each) => each.kind === 'image').map((each) => `<img src="${escape(address(each))}" alt="${escape(each.alt)}">`)
   const downloads = media.filter((each) => each.kind === 'download').map((each, index) => `<li>${escape(each.title || `Download ${index + 1}`)}</li>`)
   const specs = fields.specs.map((row) => `<tr><th>${escape(row.label)}</th><td>${escape(row.value)}</td></tr>`)
@@ -37,8 +44,8 @@ export function previewPage(args: { locale: ShopLocale; fields: CopyFields; medi
     '</head><body>',
     `<h1>${escape(fields.name)}</h1>`,
     pictures.length > 0 ? `<div class="pictures">${pictures.join('\n')}</div>` : '',
-    fields.shortDescription ? `<div>${inert(fields.shortDescription)}</div>` : '',
-    fields.description ? `<div>${inert(fields.description)}</div>` : '',
+    fields.shortDescription ? `<div>${inert(fields.shortDescription, shopOrigin)}</div>` : '',
+    fields.description ? `<div>${inert(fields.description, shopOrigin)}</div>` : '',
     specs.length > 0 ? `<table>${specs.join('\n')}</table>` : '',
     downloads.length > 0 ? `<ul>${downloads.join('\n')}</ul>` : '',
     '</body></html>',

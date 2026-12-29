@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type Published } from './copy/publish'
+import { publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type Published, type TakenOff } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
 import { setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
@@ -140,7 +140,8 @@ export async function saveProductCopy(args: { productId: string; locale: ShopLoc
   // A person's save: a machine draft has its own way in (the service), so no input of a screen can claim to be one.
   const { productId, locale, fields, expectedVersion, sourceHash, userId } = args
   const result = await saveCopyDraft({ productId, locale, fields, expectedVersion, sourceHash, userId, origin: 'person', report: (names) => { changed = names } })
-  if (result.ok) await record(result.value.productId, userId, 'copy_saved', 'Saved the webshop text', { locale: result.value.locale, version: result.value.version, fields: changed })
+  // A save that changes nothing writes nothing, and no entry.
+  if (result.ok && result.value.version !== expectedVersion) await record(result.value.productId, userId, 'copy_saved', 'Saved the webshop text', { locale: result.value.locale, version: result.value.version, fields: changed })
   return result
 }
 
@@ -176,9 +177,9 @@ export async function unlockProductCopy(args: StateArgs): Promise<CopyResult<Pro
   return result
 }
 
-export async function takeLanguageOffPublication(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+export async function takeLanguageOffPublication(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<TakenOff>> {
   const result = await takeLanguageOff(args)
-  if (result.ok && result.value.changed) await record(args.productId, args.userId, 'language_unpublished', 'Took a language off the webshop page', { locale: args.locale, version: result.value.version })
+  if (result.ok && result.value.changed) await record(args.productId, args.userId, 'language_unpublished', 'Took a language off the webshop page', { locale: args.locale, version: result.value.version, also: result.value.also })
   return result
 }
 
