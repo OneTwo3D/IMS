@@ -340,7 +340,8 @@ export default async function ReorderPage({ searchParams }: { searchParams: Prom
       reportKey="reorder"
       exportBasePath="/api/export/replenishment"
       filters={filtersForUi}
-      filterOptions={filterOptions}
+      // A bundle is never reordered itself, so it is not offered as a type here.
+      filterOptions={{ ...filterOptions, productTypes: filterOptions.productTypes.filter((type) => type !== 'KIT') }}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.productId}

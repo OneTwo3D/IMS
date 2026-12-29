@@ -228,6 +228,14 @@ Variable parents can now have three kinds of child SKU:
 
 A bundle of component products sold as a single unit. Kit stock is not held independently -- it is **calculated** from the available stock of its components across each warehouse. When a Kit is sold, each component's stock is allocated individually.
 
+**The figure you see for a bundle.** The product list, the variant table, the product page, the order form and the stock shown on a sales order all show the number of **whole bundles that can be built from the parts**:
+
+- it is worked out warehouse by warehouse from each part's stock less what is reserved, and then added up. Parts in two different warehouses never combine into one bundle;
+- only warehouses that are active and **available for sale** count (a quarantine warehouse never does while the return condition check is on). The **Calculated Stock (Kit)** card lists the other active warehouses too and marks them as not in the total;
+- an archived part, a bundle with no recipe or a recipe that loops back on itself gives 0.
+
+The list and the variant table mark such a figure **from parts**. A bundle holds no stock of its own, so its figure is never added to stock totals or stock value, which would count the parts twice; a parent whose variants are all bundles shows a dash for its total. The product CSV export has the figure in its own **bundleAvailable** column, with the stock column left at 0. The shop stock push applies its own rules on top (the warehouses that sync to the shop, location buffers, orders not yet reserved in IMS), so the quantity in the shop can be lower.
+
 Bundle handling is component-driven:
 
 - kit availability is calculated per warehouse from the limiting component

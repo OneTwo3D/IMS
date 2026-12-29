@@ -797,7 +797,8 @@ test('reorder report supplier filter includes preferred suppliers and catalog-on
     ...unusedClient(),
     product: {
       findMany: async (args?: unknown) => {
-        const where = (args as { where: { OR: unknown[] } }).where
+        const where = (args as { where: { type: unknown; OR: unknown[] } }).where
+        if (where.type === ProductType.KIT) return [] // the report's separate read of bundle recipes
         assert.deepEqual(where.OR, [
           { preferredSupplierId: 'supplier-1' },
           { supplierProducts: { some: { supplierId: 'supplier-1' } } },
@@ -821,10 +822,10 @@ test('reorder report ignores non-stock product type filters', async () => {
     product: {
       findMany: async (args?: unknown) => {
         const where = (args as { where: { type: { in: ProductType[] } } }).where
+        if ((where.type as unknown) === ProductType.KIT) return [] // the report's separate read of bundle recipes
         assert.deepEqual(where.type.in, [
           ProductType.SIMPLE,
           ProductType.VARIANT,
-          ProductType.KIT,
           ProductType.BOM,
         ])
         return []
@@ -953,6 +954,7 @@ test('reorder report surfaces default lead-time fallback; no-movement product de
     ...unusedClient(),
     product: {
       findMany: async (args?: unknown) => {
+        if ((args as { where: { type: unknown } }).where.type === ProductType.KIT) return [] // the separate read of bundle recipes
         const supplierProducts = (args as { select: { supplierProducts: { orderBy: unknown } } }).select.supplierProducts
         assert.deepEqual(supplierProducts.orderBy, [{ lastUnitCost: 'asc' }, { updatedAt: 'desc' }])
         return [{

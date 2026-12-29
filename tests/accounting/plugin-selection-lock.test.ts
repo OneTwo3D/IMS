@@ -1118,6 +1118,9 @@ const DATABASE_EXECUTION_PATHS: Record<string,
   'lib/db/savepoint.ts': 'runtime-assembled-sql',
   // The CRM identity report (o3d-t6lg8): its only raw statement is the constant `SET TRANSACTION READ ONLY`; it reads and writes no plugin key.
   'lib/domain/crm/identity-report.ts': 'runtime-assembled-sql',
+  // The clean-up of translated shop categories: one SELECT count(*) per foreign key that points at a category. The table and column names come from
+  // the database's own catalogue, the id is a bind parameter. It only reads `settings`, so it cannot move a plugin key.
+  'lib/connectors/woocommerce/sync/translated-category-cleanup.ts': 'runtime-assembled-sql',
   'lib/domain/erasure/reconcile-free-text.ts': 'runtime-assembled-sql', // table and column names come from a constant list; it writes no plugin key
   'lib/domain/product-master/taxonomy/common.ts': 'runtime-assembled-sql', // row locks: the table and lock mode come from a closed type, the ids are a parameter; it writes nothing
   'lib/domain/product-master/taxonomy/terms.ts': 'runtime-assembled-sql', // a slug lookup: the table and language come from closed lists, the values are parameters; it writes nothing

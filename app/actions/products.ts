@@ -1,6 +1,7 @@
 'use server'
 
-import { findKitComponentRefusal, isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
+import { findKitComponentRefusal } from '@/lib/products/kit-component-policy'
+import { loadBundleAvailability, type BundleWarehouseStock } from '@/lib/products/bundle-availability'
 import { revalidatePath } from 'next/cache'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
@@ -122,7 +123,11 @@ export type ProductRow = {
   variantCount: number
   totalStock: string
   allocatedStock: string    // sum of reservedQty across all warehouses
-  availableStock: string    // totalStock - allocatedStock
+  availableStock: string    // totalStock - allocatedStock; for a bundle, the whole bundles buildable from its parts
+  /** A bundle (KIT): it holds no stock, `availableStock` is worked out from its parts and `totalStock` stays 0. */
+  bundleFromParts?: boolean
+  /** A variable parent: how many of its variations are bundles. None of their figures is in the parent's. */
+  bundleVariantCount?: number
   incomingStock: string     // in-transit transfers + open PO lines
   // sum of remainingQty * unitCostBase; null (never computed) for roles without inventory.prices
   inventoryValue: string | null
@@ -216,6 +221,7 @@ export async function listProducts(params: {
         variants: {
           select: {
             id: true,
+            type: true,
             imageUrl: true,
             salesPriceBase: true,
             salePriceBase: true,
@@ -293,6 +299,12 @@ export async function listProducts(params: {
   const quarantineByProduct = await loadQuarantineQtyByProduct(db, await readReturnConditionCheckEnabled(db), allProductIds)
   const quarantineQty = (productId: string): number => quarantineByProduct.get(productId)?.toNumber() ?? 0
 
+  // Bundles hold no stock: their figure comes from their parts, one batched read for every bundle and bundle variation listed.
+  const bundles = await loadBundleAvailability(db, rawProducts.flatMap((p) => [
+    ...(p.type === 'KIT' ? [p.id] : []),
+    ...p.variants.filter((v) => v.type === 'KIT').map((v) => v.id),
+  ]))
+
   const products: ProductRow[] = rawProducts.map((p) => {
     // Compute variant price range for VARIABLE products
     let priceRange: { min: string; max: string } | null = null
@@ -320,7 +332,10 @@ export async function listProducts(params: {
     const quarantinedStock = p.type === 'VARIABLE'
       ? p.variants.reduce((sum, v) => sum + quarantineQty(v.id), 0)
       : quarantineQty(p.id)
-    const availableStock = totalStock - allocatedStock - quarantinedStock
+    const availableStock = p.type === 'KIT'
+      ? bundles.get(p.id)?.available ?? 0
+      : totalStock - allocatedStock - quarantinedStock
+    const bundleVariantCount = p.variants.filter((v) => v.type === 'KIT').length
 
     return {
     id: p.id,
@@ -355,6 +370,8 @@ export async function listProducts(params: {
     totalStock: totalStock.toFixed(2),
     allocatedStock: allocatedStock.toFixed(2),
     availableStock: availableStock.toFixed(2),
+    ...(p.type === 'KIT' ? { bundleFromParts: true } : {}),
+    ...(bundleVariantCount > 0 ? { bundleVariantCount } : {}),
     incomingStock: incomingStock.toFixed(2),
     inventoryValue: canSeePrices
       ? (('costLayers' in p ? p.costLayers : []) as Array<{ remainingQty: Prisma.Decimal; unitCostBase: Prisma.Decimal }>)
@@ -369,11 +386,10 @@ export async function listProducts(params: {
   // For computed sort fields, sort in memory then paginate
   if (isComputedSort) {
     const mult = sortDir === 'asc' ? 1 : -1
-    products.sort((a, b) => {
-      const av = Number(a[sortField as keyof ProductRow] ?? 0)
-      const bv = Number(b[sortField as keyof ProductRow] ?? 0)
-      return (av - bv) * mult
-    })
+    // The stock column shows a bundle's buildable figure, so that is what it sorts by.
+    const sortValue = (row: ProductRow): number =>
+      Number((row.bundleFromParts && sortField === 'totalStock' ? row.availableStock : row[sortField as keyof ProductRow]) ?? 0)
+    products.sort((a, b) => (sortValue(a) - sortValue(b)) * mult)
     const sliced = products.slice((page - 1) * pageSize, page * pageSize)
     return { products: sliced, total, page, pageSize }
   }
@@ -533,6 +549,12 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     }
   }
 
+  const bundles = await loadBundleAvailability(db, [
+    ...(p.type === 'KIT' ? [p.id] : []),
+    ...p.variants.filter((v) => v.type === 'KIT').map((v) => v.id),
+  ])
+  const bundleVariantCount = p.variants.filter((v) => v.type === 'KIT').length
+
   // For KIT/BOM: compute unit cost from components; BOM also uses actual stock
   const isKitOrBom = p.type === 'KIT' || p.type === 'BOM'
   const kitUnitCostBase = isKitOrBom && canSeePrices ? await computeKitUnitCostBase(p.id) : 0
@@ -596,7 +618,9 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     variantCount: p.variants.length,
     totalStock: totalStockQty.toFixed(2),
     allocatedStock: totalAllocated.toFixed(2),
-    availableStock: (totalStockQty - totalAllocated - quarantinedQty).toFixed(2),
+    availableStock: (p.type === 'KIT' ? bundles.get(p.id)?.available ?? 0 : totalStockQty - totalAllocated - quarantinedQty).toFixed(2),
+    ...(p.type === 'KIT' ? { bundleFromParts: true } : {}),
+    ...(bundleVariantCount > 0 ? { bundleVariantCount } : {}),
     incomingStock: productIncoming.toFixed(2),
     inventoryValue,
     createdAt: p.createdAt,
@@ -637,11 +661,13 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       allocatedStock: v.stockLevels
         .reduce((sum, s) => sum + Number(s.reservedQty), 0)
         .toFixed(2),
-      availableStock: (
-        v.stockLevels.reduce((sum, s) => sum + Number(s.quantity), 0) -
-        v.stockLevels.reduce((sum, s) => sum + Number(s.reservedQty), 0) -
-        (variantQuarantine.get(v.id)?.toNumber() ?? 0)
+      availableStock: (v.type === 'KIT'
+        ? bundles.get(v.id)?.available ?? 0
+        : v.stockLevels.reduce((sum, s) => sum + Number(s.quantity), 0) -
+          v.stockLevels.reduce((sum, s) => sum + Number(s.reservedQty), 0) -
+          (variantQuarantine.get(v.id)?.toNumber() ?? 0)
       ).toFixed(2),
+      ...(v.type === 'KIT' ? { bundleFromParts: true } : {}),
       incomingStock: (variantIncomingMap.get(v.id) ?? 0).toFixed(2),
       inventoryValue: canSeePrices ? '0.00' : null,
       createdAt: v.createdAt,
@@ -1810,70 +1836,12 @@ export async function saveProductComponents(
   }
 }
 
-export type KitStockRow = {
-  warehouseId: string
-  warehouseCode: string
-  warehouseName: string
-  calculatedQty: number   // max kits that can be assembled
-  limitingComponent: string | null  // SKU of the bottleneck component
-}
+export type KitStockRow = BundleWarehouseStock
 
+/** The bundle's figure per warehouse, from the same function as the list; only `counted` rows add up to its Available. */
 export async function getKitStock(productId: string): Promise<KitStockRow[]> {
   await requireInternalUser()
-  const components = await db.productComponent.findMany({
-    where: { productId },
-    include: { component: { select: { id: true, sku: true, type: true } } },
-  })
-  if (components.length === 0) return []
-
-  const warehouses = await db.warehouse.findMany({
-    where: { active: true },
-    select: { id: true, code: true, name: true },
-    orderBy: { code: 'asc' },
-  })
-
-  const componentIds = components.map((c) => c.componentId)
-
-  // All stock levels for component products
-  const stockLevels = await db.stockLevel.findMany({
-    where: { productId: { in: componentIds } },
-    select: { productId: true, warehouseId: true, quantity: true, reservedQty: true },
-  })
-
-  // Build lookup: componentId → warehouseId → available (quantity - reservedQty)
-  const stockMap = new Map<string, Map<string, number>>()
-  for (const s of stockLevels) {
-    if (!stockMap.has(s.productId)) stockMap.set(s.productId, new Map())
-    stockMap.get(s.productId)!.set(s.warehouseId, Number(s.quantity) - Number(s.reservedQty))
-  }
-
-  return warehouses.map((w) => {
-    let minQty = Infinity
-    let limitingComponent: string | null = null
-
-    let stockLimited = false
-    for (const comp of components) {
-      // o3d-hqvrp.105: non-inventory components impose no limit (same rule as the WooCommerce push).
-      if (isKitIgnoredComponentType(comp.component.type)) continue
-      stockLimited = true
-      const required = Number(comp.qty)
-      const available = Math.max(0, stockMap.get(comp.componentId)?.get(w.id) ?? 0)
-      const canMake = required > 0 ? Math.floor(available / required) : 0
-
-      if (canMake < minQty) {
-        minQty = canMake
-        limitingComponent = comp.component.sku
-      }
-    }
-
-    return {
-      warehouseId: w.id,
-      warehouseCode: w.code,
-      warehouseName: w.name,
-      calculatedQty: minQty === Infinity || !stockLimited ? 0 : minQty,
-      limitingComponent: minQty === Infinity || !stockLimited ? null : limitingComponent,
-    }
-  })
+  return (await loadBundleAvailability(db, [productId])).get(productId)?.warehouses ?? []
 }
 
 // ---------------------------------------------------------------------------
