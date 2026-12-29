@@ -4,7 +4,7 @@ The IMS is being made the place where product data is edited. It takes over from
 
 ## The switch
 
-`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens answer not found, and its jobs are to do nothing, while it is off. The screens are **Inventory > Brands**, **Inventory > Attributes**, **Inventory > Tags**, the **Webshop page** tab of a product and the **Shop** column and visibility filter of the product list; no job exists yet.
+`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens answer not found, and its jobs are to do nothing, while it is off. The screens are **Inventory > Brands**, **Inventory > Attributes**, **Inventory > Tags**, the **Webshop** tab of a product and the **Shop** column and visibility filter of the product list; no job exists yet.
 
 ## Master groups
 
@@ -79,7 +79,7 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 
 ## The product editor (server side)
 
-Code: `lib/domain/product-master/editor.ts`, actions in `app/actions/product-master.ts`. The screen is the **Webshop page** tab of a product (below). Every action needs `inventory.edit` and answers `not_found` while the switch is off.
+Code: `lib/domain/product-master/editor.ts`, actions in `app/actions/product-master.ts`. The screen is the **Webshop** tab of a product (below). Every action needs `inventory.edit` and answers `not_found` while the switch is off.
 
 While WooCommerce masters every group, which is the case today: no text can be changed and nothing can be published (`not_master`). Hiding a product from the webshop, approving or sending to review a copy that exists, and giving a copy back to the import do not depend on a group of fields and would work.
 
@@ -91,10 +91,11 @@ While WooCommerce masters every group, which is the case today: no text can be c
 | `returnCopyToDraft` | Takes a copy out of review, or an approved one out of the next publication; what is published of it stays on the page |
 | `confirmTranslationChecked` | Takes the out-of-date mark off a translation that a person has checked against the English text |
 | `getPublicationPlan` | What publishing one product or a set would put out now. Writes nothing |
-| `publishProductAction` | Publishes one product or a set of at most 50, only as their plans showed them |
 | `getTakeOffPlan` | What taking a language off would publish at the same time, and the token for it. Writes nothing |
+| `publishProductAction` | Publishes one product or a set of at most 50, only as their plans showed them |
 | `takeLanguageOffPublication` | Takes German, French or Spanish off the published page: the copy becomes a draft that the import leaves a draft, and the product is published without it, with whatever else is approved and waiting; the answer and the activity entry name what else that changed (texts, media, taxonomy, product). Refused for English (hide the product instead), while WooCommerce masters every group, and wherever publishing would be refused; then nothing changes. It must carry the token of `getTakeOffPlan`: where what would be published has changed since, it is refused (`conflict`) and nothing changes |
 | `setProductHidden` | Hides the product from the webshop, or takes that off |
+| `setShownInShopLists` | Whether shop lists and searches name the product (`catalogueVisible`); needs `content` mastered by the IMS, the same value again is no change. Part of what a publication compares |
 | `setDiscontinuedRule` | The rule and the successor; needs `content` mastered by the IMS. `redirect` needs a successor, and two products cannot redirect to each other |
 | `deleteProductMedia` | Removes a picture or download; needs `media` mastered by the IMS. Refused while a copy or the newest publication uses it as share picture, naming the languages. The files stay, and a publication that names the picture still shows it |
 | `setMediaTexts` | The alt text of a picture or the title of a download, by language: English belongs to `media`, the others to `translations`; an empty text removes one. Names the version of the pictures that was read, as a new order does (`conflict` where it has changed) |
@@ -107,24 +108,26 @@ Saves, approvals, publications and the other changes are written to the activity
 
 ### The screen
 
-`/inventory/[id]/editor`, the **Webshop page** tab of a product (`components/inventory/editor/`), for people with `inventory.edit`; not found while the switch is off, and the product page then has no tabs. Its policy, unlike every other page's, lets it frame a page of the IMS (`frame-src 'self'`), so links to it load the whole page.
+`/inventory/[id]/editor`, the **Webshop** tab of a product (`components/inventory/editor/`), for people with `inventory.edit`; not found while the switch is off, and the product page then has no tabs. Its policy, unlike every other page's, lets it frame a page of the IMS (`frame-src 'self'`), so links to it load the whole page.
 
-- A tab for each language over four sections: description, specifications, downloads, pictures. What is typed is kept per language while the tabs are changed, also while an action runs. Leaving the page with something unsaved asks first: closing or reloading, a link, the search and the top bar menus (`lib/navigation/leave-guard.ts`) and the browser's Back. Nothing typed is stored in the browser.
+- Two columns: the name, address, long description, **Product data** (tabs: from the product tab, search engines, specifications, attributes, downloads, when discontinued) and short description; beside them languages, publishing, product picture, gallery, categories, tags and brand. Each box remembers whether it was open in the browser's local storage, which holds nothing else.
+- Every staff screen of this feature opens in English and shows only the open language; drawn flags name the languages, and what is missing, out of date or not saved is said in words. Lists and pickers show English.
+- What is typed is kept per language while the tabs are changed, also while an action runs. Leaving the page with something unsaved asks first: closing or reloading, a link, the search and the top bar menus (`lib/navigation/leave-guard.ts`) and the browser's Back. Nothing typed is stored in the browser. A typed attribute value counts as unsaved.
 - Before every publication a dialog lists, per product, what goes out in each language, which languages stay out and why, and whether pictures, webshop facts or visibility change. It is read when the button is pressed; where a product has changed by the time of the click, nothing is published and the list is read and shown again. The result names every product published.
 - A translation that is out of date stays so when it is saved. The person ticks **Checked against the English text** (off each time the language is opened), and saves or presses **Mark as checked**; approving an out-of-date copy asks for the same tick.
 - A submitted or approved copy has **Back to draft**.
 - Formatting and elements that saving drops (underline, strikethrough, unknown elements, removed shortcodes) are named under the field.
 - The formatted texts are edited in a small field of our own: paragraph, headings, bold, italic, lists, links, undo and the source text. Tables, pictures, quotes and kept shortcodes are blocks that can only be changed in the source text. What is stored is decided by the sanitiser.
-- Webshop categories that somebody else has set since the page was read are not written over: the list is read again.
+- Categories, tags, the brand and attributes that somebody else has set since the page was read are not written over (`setProductBrand`, `setProductTags` and `setProductAttributes` take what the screen showed): they are read again.
 - Where the stored copy changed while somebody was typing, both texts are shown and the person chooses; nothing typed is discarded unasked.
 - Sending to review, approving, publishing, hiding, going back to draft, marking as checked and taking a language off are refused by the screen while something on it is not saved. Before a language is taken off, what would be published at the same time is listed.
 - Back and Forward ask also on a page that was left and come back to. One `popstate` listener for the whole application (`components/layout/history-listener.tsx`, in the root layout) is added before the router's and calls the guards registered with it; with none registered it does nothing.
 - A refused address names the product that holds it and offers to publish the products together.
 - A page reached by a navigation inside the application would keep the earlier page's policy, which lets no frame load: the editor loads itself anew then.
 - The preview is framed with `sandbox="allow-same-origin"` and no other token; downloads are offered beside it.
-- The discontinued rule and the successor, and the webshop categories of the product (saved at once), are read only while WooCommerce masters `content` and `taxonomy`.
+- The discontinued rule and the successor, and the categories, tags, brand, attributes and **Shown in shop lists** of the product (saved at once or by their own button), are read only while WooCommerce masters `content` and `taxonomy`.
 - **Inventory > Tags** is read only while WooCommerce masters `taxonomy`; the languages other than English also while it masters `translations`.
-- The product list's **Shop** column says not published, published or changes waiting, in a fixed number of queries for the products of one page; its visibility filter is in shop listings (published, shown to the public and not left out of listings), left out of listings, hidden by a person, or not shown by the shop (the last two also for the variants of a hidden parent), and the product CSV download follows it.
+- The product list's **Shop** column says not published, published, published but not in lists, or changes waiting, in a fixed number of queries for the products of one page; its visibility filter is in shop listings (published, shown to the public and not left out of listings), left out of listings, hidden by a person, or not shown by the shop (the last two also for the variants of a hidden parent), and the product CSV download follows it.
 
 ## Brands, tags, categories and attributes
 

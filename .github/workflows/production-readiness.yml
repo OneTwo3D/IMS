@@ -355,6 +355,8 @@ jobs:
       E2E_WEB_SERVER_TIMEOUT_MS: "240000"
       E2E_WORKERS: "1"
       E2E_RETRIES: "1"
+      # The spec adds pictures; the folder is made by the step before the run.
+      PRODUCT_MEDIA_STORAGE_DIR: /tmp/ims-product-media
     services:
       postgres:
         image: postgres:14.13
@@ -388,6 +390,7 @@ jobs:
           restore-keys: |
             playwright-${{ runner.os }}-
       - run: npx playwright install --with-deps chromium
+      - run: mkdir -p "$PRODUCT_MEDIA_STORAGE_DIR"
       - name: Run the product editor spec
         env:
           NODE_OPTIONS: --import tsx

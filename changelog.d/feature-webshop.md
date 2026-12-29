@@ -224,3 +224,8 @@
 - The product form, the CSV import and the shop import lock the category before the parent product, so that deleting a category at the same moment waits instead of ending one of the two with a deadlock.
 - Deactivating a product, a CSV status change or a shop sync of it at the moment its category is deleted no longer fails with a database deadlock.
 
+### Webshop tab laid out like a shop's product editor (switched off)
+
+- The product's second tab is now **Webshop**, in two columns with boxes that open and close: publishing, languages, pictures, categories, tags and brand at the side; name, address, descriptions and product data (search engines with a preview, specifications, attributes, downloads, discontinued, and what the Product tab holds) in the middle.
+- Pictures are moved by dragging or keys and opened for their alt text. Categories are a searchable tick list; tags, brand and attributes can be set here; **Shown in shop lists** can be set, and the product list says where a published product is kept out.
+- The language screens of brands, tags, categories and attributes show flags, open in English and say what is missing.

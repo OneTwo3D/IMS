@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Eye } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
@@ -71,6 +71,7 @@ export function PublishBar(props: PublishBarProps) {
   const readOnly = editor.readOnly[locale]
   const [confirm, setConfirm] = useState<'hide' | 'unlock' | 'approve' | null>(null)
   const [previewing, setPreviewing] = useState(false)
+  const previewTitle = useRef<HTMLHeadingElement>(null)
   const formatDateTime = useFormatDateTime()
   const changedEnglish = copy?.changedSourceFields?.map((field) => FIELD_LABELS[field] ?? field).join(', ')
   const idle = !pending && !unsaved
@@ -198,9 +199,10 @@ export function PublishBar(props: PublishBarProps) {
       </div>
 
       <Dialog open={previewing} onOpenChange={setPreviewing}>
-        <DialogContent className="sm:max-w-3xl">
+        {/* The focus starts on the title, not in the frame: a key pressed inside the frame (Escape) never reaches the dialog. */}
+        <DialogContent className="sm:max-w-3xl" initialFocus={previewTitle}>
           <DialogHeader>
-            <DialogTitle>Preview, {language}</DialogTitle>
+            <DialogTitle ref={previewTitle} tabIndex={-1}>Preview, {language}</DialogTitle>
           </DialogHeader>
           <PreviewFrame productId={editor.product.id} locale={locale} version={copy?.version ?? null} downloads={editor.media.items.filter((item) => item.kind === 'download')} />
         </DialogContent>

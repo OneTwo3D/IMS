@@ -22,8 +22,9 @@ test.afterAll(clear)
 async function openEditor(page: Page) {
   const product = await createInventoryProduct(page, { type: 'SIMPLE' })
   await openInventoryProduct(page, product.sku)
-  await page.getByRole('link', { name: 'Webshop page' }).click()
-  await expect(page.getByRole('heading', { level: 1, name: `Webshop page of ${product.name}` })).toBeVisible()
+  await page.getByRole('link', { name: 'Webshop', exact: true }).click()
+  await expect(page.getByRole('tablist', { name: 'Language' })).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1, name: product.name })).toBeVisible()
   return product
 }
 const id = (page: Page) => new URL(page.url()).pathname.split('/')[2]!
@@ -41,15 +42,27 @@ const slowActions = (page: Page) => page.route('**/*', async (route) => {
 async function routerPush(page: Page, path: string) {
   await expect(async () => {
     await page.evaluate((to) => (window as unknown as { next: { router: { push: (to: string) => void } } }).next.router.push(to), path)
-    await expect(page.getByRole('heading', { level: 1, name: /^Webshop page of / })).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('tablist', { name: 'Language' })).toBeVisible({ timeout: 10_000 })
   }).toPass({ timeout: 90_000 })
 }
 const field = (page: Page, name: string) => page.getByRole('textbox', { name, exact: true })
 const toolbar = (page: Page, label: string) => page.getByRole('group', { name: `Formatting of ${label}` })
 
+/** The button of the publish box, not the heading that opens and closes the box. */
+const publishButton = (page: Page) => page.locator('#box-publish-content').getByRole('button', { name: 'Publish', exact: true })
+/** A tab of the box "Product data". */
+const dataTab = (page: Page, name: string) => page.getByRole('tab', { name: new RegExp(`^${name}`) }).click()
+/** The preview is a dialog of its own: opened, looked at, closed. */
+async function preview(page: Page, language: string, text: string | RegExp) {
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await expect(page.frameLocator(`iframe[title="Preview of the ${language} page"]`).locator('body')).toContainText(text)
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+}
+
 /** Publishing shows what goes out and asks first. */
 async function publish(page: Page) {
-  await page.getByRole('button', { name: 'Publish', exact: true }).click()
+  await publishButton(page).click()
   const dialog = page.getByRole('dialog', { name: 'Publish this product?' })
   await expect(dialog.getByText('English: new on the page')).toBeVisible()
   await expect(dialog.getByText('German: stays out, there is no text')).toBeVisible()
@@ -57,7 +70,7 @@ async function publish(page: Page) {
 }
 
 async function save(page: Page, language = 'English') {
-  await page.getByRole('button', { name: `Save ${language}` }).click()
+  await page.getByRole('button', { name: `Save draft (${language})` }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
 }
 
@@ -72,7 +85,7 @@ test('write, save, approve and publish; then a translation goes out of date when
   await startCopy(page, 'Brass nozzle')
   await field(page, 'Long description').click()
   await page.keyboard.type('A hard wearing nozzle.')
-  await page.getByRole('button', { name: 'Save English' }).click()
+  await page.getByRole('button', { name: 'Save draft (English)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
   await expect(page.getByText('Not published', { exact: true })).toBeVisible()
 
@@ -81,11 +94,11 @@ test('write, save, approve and publish; then a translation goes out of date when
   await publish(page)
   await expect(page.getByText('Published, version 1.')).toBeVisible()
   // The saved text is in the preview frame.
-  await expect(page.frameLocator('iframe[title="Preview of the English page"]').getByText('A hard wearing nozzle.')).toBeVisible()
+  await preview(page, 'English', 'A hard wearing nozzle.')
 
   await page.getByRole('tab', { name: /^German/ }).click()
   await startCopy(page, 'Messingdüse')
-  await page.getByRole('button', { name: 'Save German' }).click()
+  await page.getByRole('button', { name: 'Save draft (German)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
 
   await page.getByRole('tab', { name: /^English/ }).click()
@@ -98,7 +111,7 @@ test('write, save, approve and publish; then a translation goes out of date when
   page.once('dialog', (dialog) => void dialog.dismiss())
   await page.getByRole('link', { name: 'Product', exact: true }).click()
   await expect(field(page, 'Name')).toHaveValue('Brass nozzle 0.4 mm')
-  await page.getByRole('button', { name: 'Save English' }).click()
+  await page.getByRole('button', { name: 'Save draft (English)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
   await expect(page.getByRole('tab', { name: /^German.*out of date/ })).toBeVisible()
   await page.getByRole('tab', { name: /^German/ }).click()
@@ -128,10 +141,10 @@ test('two formatting buttons in a row work on the text the person sees, and the 
   await startCopy(page, 'Toolbar')
   const long = toolbar(page, 'Long description')
   await field(page, 'Long description').click()
-  await long.getByRole('button', { name: 'Heading 2' }).click()
+  await long.getByRole('combobox', { name: 'Paragraph style' }).selectOption('h2')
   await page.keyboard.type('Title')
   await page.keyboard.press('Enter')
-  await long.getByRole('button', { name: 'Paragraph' }).click()
+  await long.getByRole('combobox', { name: 'Paragraph style' }).selectOption('p')
   await page.keyboard.type('Body')
   await page.keyboard.press('Enter')
   await page.keyboard.type('one')
@@ -145,9 +158,9 @@ test('two formatting buttons in a row work on the text the person sees, and the 
   await page.keyboard.type('under')
   await expect(page.getByText('Not kept when saved: underline.')).toBeVisible()
   // Saving keeps the focus on the button it was pressed on.
-  await page.getByRole('button', { name: 'Save English' }).press('Enter')
+  await page.getByRole('button', { name: 'Save draft (English)' }).press('Enter')
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Save English' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Save draft (English)' })).toBeFocused()
 })
 
 test('the search and the browser Back ask before unsaved text is left, and Back after a save goes at once', async ({ page }) => {
@@ -286,19 +299,18 @@ test('one press of Back leaves after several saves and changes of language', asy
   test.setTimeout(150_000)
   await openEditor(page)
   const editorPath = new URL(page.url()).pathname
-  const preview = (language: string) => expect(page.frameLocator(`iframe[title="Preview of the ${language} page"]`).locator('body')).toContainText(/\S/)
   await startCopy(page, 'Once')
   await save(page)
-  await preview('English')
+  await preview(page, 'English', /\S/)
   await field(page, 'Name').fill('Twice')
   await save(page)
-  await preview('English')
+  await preview(page, 'English', /\S/)
   await page.getByRole('tab', { name: /^German/ }).click()
   await startCopy(page, 'Einmal')
   await save(page, 'German')
-  await preview('German')
+  await preview(page, 'German', /\S/)
   await page.getByRole('tab', { name: /^English/ }).click()
-  await preview('English')
+  await preview(page, 'English', /\S/)
   await page.evaluate(() => history.back())
   await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).not.toBe(editorPath)
 })
@@ -315,7 +327,9 @@ test('the link past the navigation is not taken for Back, and asks nothing', asy
   await skip.focus()
   await skip.press('Enter')
   await page.waitForTimeout(1500)
-  expect(new URL(page.url()).hash).toBe('#main-content')
+  // The focus goes to the content and the address stays: no entry in the history that Back would have to pass.
+  await expect(page.locator('#main-content')).toBeFocused()
+  expect(new URL(page.url()).hash).toBe('')
   await field(page, 'Name').fill('Typed, then past the navigation')
   await skip.focus()
   await skip.press('Enter')
@@ -358,13 +372,14 @@ test('what is typed or chosen while an action runs is kept, and a tick without a
   await tick.check()
   let actions = 0
   await page.route('**/*', (route) => (isAction(route.request()) && ++actions > 1 ? route.abort() : route.continue()))
-  await page.getByRole('button', { name: 'Save German' }).click()
+  await page.getByRole('button', { name: 'Save draft (German)' }).click()
   await expect(page.getByText('Saved as a draft. The tick got no answer.')).toBeVisible()
   await expect(page.getByText('The stored text has changed')).toHaveCount(0)
   await page.unrouteAll({ behavior: 'wait' })
 
   // A rule chosen while the save of another runs stays chosen.
   await slowActions(page)
+  await dataTab(page, 'When discontinued')
   const rule = page.getByLabel('Rule', { exact: true })
   await rule.selectOption('keep')
   await page.getByRole('button', { name: 'Save the rule' }).click()
@@ -385,7 +400,7 @@ test('a language is taken off only as the dialog showed it: a change behind it i
   await save(page, 'German')
   await page.getByRole('button', { name: 'Approve', exact: true }).click()
   await expect(page.getByText('Approved.', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Publish', exact: true }).click()
+  await publishButton(page).click()
   await page.getByRole('button', { name: 'Publish now' }).click()
   await expect(page.getByText('Published, version 1.')).toBeVisible()
 
@@ -408,10 +423,10 @@ test('a second category chosen while the first is saved is not dropped without a
   try {
     await openEditor(page)
     await slowActions(page)
-    const choose = page.getByLabel('Add a category')
-    await choose.selectOption(one)
-    // Disabled, or it says so: never a choice that just jumps back.
-    if (await choose.isEnabled()) await choose.selectOption(two)
+    // Clicked, not checked: the box stays as the server has it until the save is through.
+    await page.getByRole('checkbox', { name: one }).click()
+    // It says so: never a tick that just jumps back.
+    await page.getByRole('checkbox', { name: two }).click()
     await expect(page.getByText(`${two} was not added, because the last change was still being saved. It can be chosen again.`)).toBeVisible()
     await page.unrouteAll({ behavior: 'wait' })
 
@@ -440,10 +455,10 @@ test('an action that gets no answer leaves the page and what is typed; a tag dia
     await startCopy(page, 'No answer')
     // Every server action fails from here on, as with a session that has ended.
     await page.route('**/*', (route) => (route.request().headers()['next-action'] ? route.abort() : route.continue()))
-    await page.getByRole('button', { name: 'Save English' }).click()
+    await page.getByRole('button', { name: 'Save draft (English)' }).click()
     await expect(page.getByText(NO_ANSWER, { exact: true })).toBeVisible()
     await expect(page.getByText(/reload the page/i)).toHaveCount(0)
-    await page.getByLabel('Add a category').selectOption(category)
+    await page.getByRole('checkbox', { name: category }).click()
     await expect(page.getByText(/signing in again in another tab/)).toHaveCount(2)
     await expect(field(page, 'Name')).toHaveValue('No answer')
   } finally {
@@ -473,7 +488,9 @@ test('arriving by a navigation inside the application, the preview still shows',
   // From another page, without loading a new document: its policy does not allow a frame.
   await page.goto('/inventory')
   await routerPush(page, editorPath)
-  await expect(page.frameLocator('iframe[title="Preview of the English page"]').getByText('Shown in the preview.')).toBeVisible()
+  // The editor loads itself anew on such an arrival: the dialog is opened once it has.
+  await page.waitForTimeout(3000)
+  await preview(page, 'English', 'Shown in the preview.')
 })
 
 test('tables and shortcodes are shown as blocks and come back unchanged from a save', async ({ page }) => {
@@ -485,7 +502,7 @@ test('tables and shortcodes are shown as blocks and come back unchanged from a s
   await field(page, 'Long description, source text').fill('<p>Before</p><table><tbody><tr><td>cell</td></tr></tbody></table><p>[gswpts_table id=&quot;3&quot;]</p><p>After</p>')
   await long.getByRole('button', { name: 'Source' }).click()
   await expect(page.getByText('kept as it is, changed only in the source view')).toHaveCount(2)
-  await page.getByRole('button', { name: 'Save English' }).click()
+  await page.getByRole('button', { name: 'Save draft (English)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
   const first = stored(id(page), 'en', 'description')
   expect(first).toContain('<table>')
@@ -494,7 +511,7 @@ test('tables and shortcodes are shown as blocks and come back unchanged from a s
   // Opening and saving something else leaves the text exactly as it was.
   await page.reload()
   await field(page, 'Name').fill('Blocks, renamed')
-  await page.getByRole('button', { name: 'Save English' }).click()
+  await page.getByRole('button', { name: 'Save draft (English)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
   expect(stored(id(page), 'en', 'description')).toBe(first)
 
@@ -502,7 +519,7 @@ test('tables and shortcodes are shown as blocks and come back unchanged from a s
   await field(page, 'Long description, part 1').click()
   await page.keyboard.press('End')
   await page.keyboard.type(' the table')
-  await page.getByRole('button', { name: 'Save English' }).click()
+  await page.getByRole('button', { name: 'Save draft (English)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
   expect(stored(id(page), 'en', 'description')).toBe(first.replace('Before', 'Before the table'))
 })
@@ -520,6 +537,8 @@ test('the text field, the language tabs and the order of rows work from the keyb
   await page.getByLabel('Link address').fill('https://example.test/a')
   await page.keyboard.press('Enter')
 
+  await page.getByRole('tab', { name: 'Specifications' }).focus()
+  await page.keyboard.press('Enter')
   await page.getByRole('button', { name: 'Add a row' }).press('Enter')
   await page.getByRole('button', { name: 'Add a row' }).press('Enter')
   await field(page, 'Label of row 1').fill('Thread')
@@ -528,7 +547,7 @@ test('the text field, the language tabs and the order of rows work from the keyb
   await field(page, 'Value of row 2').fill('0.4 mm')
   await page.getByRole('button', { name: 'Move row 2 up' }).press('Enter')
   await expect(field(page, 'Label of row 1')).toHaveValue('Size')
-  await page.getByRole('button', { name: 'Save English' }).press('Enter')
+  await page.getByRole('button', { name: 'Save draft (English)' }).press('Enter')
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
   expect(stored(id(page), 'en', '"shortDescription"')).toMatch(/<(strong|b)>Bold words/)
   expect(stored(id(page), 'en', 'specs')).toMatch(/Size.*Thread/)
@@ -537,6 +556,133 @@ test('the text field, the language tabs and the order of rows work from the keyb
   await page.keyboard.press('ArrowRight')
   await page.keyboard.press('Enter')
   await expect(page.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true')
+})
+
+test('boxes close and stay closed, say what they hold, and the tabs of the product data work from the keyboard', async ({ page }) => {
+  test.setTimeout(150_000)
+  await openEditor(page)
+  const heading = page.locator('#box-description-title')
+  await startCopy(page, 'Boxes')
+  await field(page, 'Long description').click()
+  await page.keyboard.type('Typed and not saved.')
+  await heading.focus()
+  await page.keyboard.press('Enter')
+  await expect(heading).toHaveAttribute('aria-expanded', 'false')
+  await expect(heading).toContainText('not saved')
+  await save(page)
+  await expect(heading).not.toContainText('not saved')
+  await page.reload()
+  await expect(field(page, 'Name')).toHaveValue('Boxes')
+  await expect(heading).toHaveAttribute('aria-expanded', 'false')
+  await heading.click()
+  await expect(field(page, 'Long description')).toContainText('Typed and not saved.')
+
+  await page.getByRole('tab', { name: 'From the product tab' }).focus()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('tab', { name: /^Search engines/ })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('group', { name: 'Preview in Google' })).toContainText('Boxes')
+  // Narrow: the tabs stand above the panel, and everything is one column with publishing first.
+  await page.setViewportSize({ width: 390, height: 800 })
+  const top = async (selector: string) => (await page.locator(selector).boundingBox())!.y
+  expect(await top('#box-publish-title')).toBeLessThan(await top('#copy-name'))
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+/** A picture of one colour, so that no two are the same file. */
+async function addPicture(page: Page, label: string, name: string, colour: string) {
+  const data = await page.evaluate((fill) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 40
+    canvas.height = 40
+    const context = canvas.getContext('2d')!
+    context.fillStyle = fill
+    context.fillRect(0, 0, 40, 40)
+    return canvas.toDataURL('image/png').split(',')[1]!
+  }, colour)
+  await page.getByLabel(label, { exact: true }).setInputFiles({ name, mimeType: 'image/png', buffer: Buffer.from(data, 'base64') })
+  await expect(page.getByText('Added.', { exact: true })).toBeVisible()
+}
+
+test('pictures are added, moved by keys and by dragging, given an alt text, made the main one and deleted', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openEditor(page)
+  // The stored file name is made from the address: a long one must not break the layout.
+  await field(page, 'Name').fill('Pictured')
+  await field(page, 'Address (slug)').fill(`e2e-${'a-very-long-file-name-'.repeat(5)}${uniqueSuffix()}`)
+  await save(page)
+  await addPicture(page, 'Add the product picture', 'red.png', '#c00000')
+  await addPicture(page, 'Add a picture', 'green.png', '#00a000')
+  await addPicture(page, 'Add a picture', 'blue.png', '#0000c0')
+  await addPicture(page, 'Add a picture', 'yellow.png', '#c0c000')
+  // The files are numbered in the order they were added.
+  const order = () => psql(`select string_agg(substring("storageKey" from '_([0-9]+)[.][a-z]+$'), '' order by position) from product_media where "productId" = '${id(page)}' and kind = 'image';`)
+  const thumb = (file: number) => page.locator('#box-gallery-content').getByRole('button', { name: new RegExp(`^Picture \\d of 4, .*_${file}[.]`) })
+  await expect.poll(order).toBe('1234')
+
+  await thumb(3).focus()
+  await page.keyboard.press('Alt+ArrowLeft')
+  await expect.poll(order).toBe('1324')
+  await expect(thumb(3)).toBeFocused()
+  await thumb(4).dragTo(thumb(3))
+  await expect.poll(order).toBe('1432')
+
+  await thumb(3).click()
+  const dialog = page.getByRole('dialog', { name: 'Picture 3 of 4' })
+  await dialog.getByLabel('Alt text (English)').fill('A blue square')
+  await dialog.getByRole('button', { name: 'Save alt text' }).click()
+  await expect.poll(() => psql(`select alt->>'en' from product_media where "productId" = '${id(page)}' and "storageKey" ~ '_3[.]';`)).toBe('A blue square')
+  await dialog.getByRole('button', { name: 'Make main picture' }).click()
+  await expect.poll(order).toBe('3142')
+  await page.keyboard.press('Escape')
+
+  await thumb(4).click()
+  const open = page.getByRole('dialog', { name: 'Picture 3 of 4' })
+  expect(await open.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze()
+  expect(results.violations.filter((violation) => violation.impact === 'serious' || violation.impact === 'critical').map((violation) => violation.id)).toEqual([])
+  await open.getByRole('button', { name: 'Delete picture' }).click()
+  await page.getByRole('button', { name: 'Remove picture' }).click()
+  await expect.poll(order).toBe('312')
+})
+
+test('tags, brand and an attribute are saved from the tab, and a product kept out of the shop lists is said to be so', async ({ page }) => {
+  test.setTimeout(180_000)
+  const suffix = uniqueSuffix()
+  const [tag, brand, attribute] = [`e2e-tag-${suffix}`, `e2e-brand-${suffix}`, `e2e-volt-${suffix}`]
+  psql(`insert into product_tags (id, name, name_normalized, copy, "createdAt", "updatedAt") values ('${tag}', '${tag}', '${tag}', '{}', now(), now());`)
+  psql(`insert into brands (id, name, name_normalized, copy, "createdAt", "updatedAt") values ('${brand}', '${brand}', '${brand}', '{}', now(), now());`)
+  psql(`insert into product_attributes (id, code, label, type, unit, position, "createdAt", "updatedAt") values ('${attribute}', '${attribute}', '{"en":"${attribute}"}', 'number', 'V', 0, now(), now());`)
+  try {
+    const product = await openEditor(page)
+    await page.locator('#box-tags-title').click()
+    await page.getByRole('checkbox', { name: tag }).click()
+    await expect(page.getByText(`${tag} added.`)).toBeVisible()
+    await page.locator('#box-brand-title').click()
+    await page.getByRole('combobox', { name: 'Brand' }).selectOption(brand)
+    await expect(page.getByText(`${brand} set as the brand.`)).toBeVisible()
+    await dataTab(page, 'Attributes')
+    await page.getByLabel('Add an attribute').selectOption(attribute)
+    await page.getByRole('textbox', { name: `${attribute} (V)` }).fill('24')
+    await page.getByRole('button', { name: `Save ${attribute}` }).click()
+    await expect.poll(() => psql(`select number::float from product_attribute_assignments where "productId" = '${id(page)}';`)).toBe('24')
+
+    await startCopy(page, 'Unlisted')
+    await save(page)
+    await page.getByRole('button', { name: 'Approve', exact: true }).click()
+    await expect(page.getByText('Approved.', { exact: true })).toBeVisible()
+    await page.getByRole('switch', { name: 'Shown in shop lists' }).click()
+    await expect(page.getByText(/Kept out of shop lists/)).toBeVisible()
+    await publishButton(page).click()
+    await page.getByRole('button', { name: 'Publish now' }).click()
+    await expect(page.getByText('Published, version 1.')).toBeVisible()
+    await page.goto(`/inventory?search=${encodeURIComponent(product.sku)}`)
+    await expect(page.getByRole('row', { name: new RegExp(product.sku) }).getByText('Published, not in lists')).toBeVisible()
+  } finally {
+    psql(`delete from product_attributes where id = '${attribute}';`)
+    psql(`delete from product_tags where id = '${tag}';`)
+    psql(`delete from brands where id = '${brand}';`)
+  }
 })
 
 test('the list says what is published, and the editor, the tags and the list have no serious accessibility violation', async ({ page }) => {
@@ -549,7 +695,18 @@ test('the list says what is published, and the editor, the tags and the list hav
     expect(blocking.map((violation) => `${name}: ${violation.id}, e.g. ${violation.nodes[0]?.target.join(' ')}`)).toEqual([])
   }
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  await axe('editor')
+  await axe('editor, both columns')
+  for (const tab of ['Search engines', 'Specifications', 'Attributes', 'Downloads', 'When discontinued']) {
+    await dataTab(page, tab)
+    await axe(`editor, ${tab}`)
+  }
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await axe('preview dialog')
+  await page.keyboard.press('Escape')
+  for (const box of ['languages', 'publish', 'picture', 'gallery', 'categories', 'description', 'data', 'short']) await page.locator(`#box-${box}-title`).click()
+  await expect(page.locator('#box-publish-title')).toHaveAttribute('aria-expanded', 'false')
+  await axe('collapsed boxes')
   await page.goto(`/inventory?search=${encodeURIComponent(product.sku)}`)
   await expect(page.getByRole('columnheader', { name: 'Shop' })).toBeVisible()
   await expect(page.getByRole('row', { name: new RegExp(product.sku) }).getByText('Not published')).toBeVisible()
@@ -565,7 +722,7 @@ test('switched off, the editor and the tag screen are not found and the product 
   const path = new URL(page.url()).pathname
   clear()
   await page.reload()
-  await expect(page.getByRole('link', { name: 'Webshop page' })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Webshop', exact: true })).toHaveCount(0)
   for (const address of [`${path}/editor`, '/inventory/tags']) {
     await page.goto(address)
     await expect(page.getByText(/not found|could not be found/i).first()).toBeVisible()

@@ -74,14 +74,20 @@ Brands, tags, categories and attributes of the product editor are built but swit
 
 ## Webshop page (switched off)
 
-The product editor is built but switched off. While it is off, a product has no **Webshop page** tab, the product list has no **Shop** column and **Inventory > Tags** is not found. With it on, each of these needs the permission to edit products.
+The product editor is built but switched off. While it is off, a product has no **Webshop** tab, the product list has no **Shop** column and **Inventory > Tags** is not found. With it on, each of these needs the permission to edit products.
 
-- **Webshop page** holds the product's text in English, German, French and Spanish: name, short and long description, address and search fields, and specifications. Downloads and pictures are the same files in every language; a picture has an alt text and a download a title in each language.
+- **Webshop** holds the product's text in English, German, French and Spanish: name, short and long description, address and search fields, and specifications. Downloads and pictures are the same files in every language; a picture has an alt text and a download a title in each language.
 - A text goes from draft to review to approved, and **Back to draft** takes it out again. **Publish** lists what would go out, product by product and language by language, and **Publish now** puts exactly that on the webshop page. English has to be approved first.
 - A translation is marked as out of date when the English text changes, with the fields that changed. Saving it does not remove the mark; the tick **Checked against the English text** does, when it is saved or marked with it, or when the copy is approved with it.
 - What WooCommerce is still the master of is read only, and the page says why. While it is the master of a text, an approval of a text that was not typed here lasts only while the shop shows that language.
 - **Hide from the webshop** hides the page in every language until somebody shows it again. **Take off the page** removes one translation from the published page; the confirmation lists what else is published at the same time.
 - A downloaded file is kept as it was uploaded, with the data the file itself carries, such as its author and dates.
+- The **Webshop** tab is laid out in two columns (one on a narrow screen, publishing and languages first): the name, the address, the descriptions and **Product data** in the middle; languages, publishing, pictures, categories, tags and brand at the side. Each box opens and closes by its heading and stays as it was left in that browser; a closed box says what in it is not saved or refused.
+- **Product data** has the tabs **From the product tab** (to look at only, changed on the **Product** tab), **Search engines (SEO)** with a preview of the search result, **Specifications**, **Attributes**, **Downloads** and **When discontinued**.
+- The flags choose the language; the screen opens in English. **Preview** shows the saved text, **Save draft** saves what is typed.
+- The first picture is the product picture. Gallery pictures are moved by dragging, or with Alt and an arrow key; a click opens a picture with its alt text, **Make main picture** and **Delete picture**.
+- Categories, tags, the brand and **Shown in shop lists** are saved at once, unlike the texts; each attribute has its own **Save**. They are read only while WooCommerce is their master, and a change made by somebody else in the meantime is not written over.
+- A product kept out of the shop lists reads **Published, not in lists** in the product list.
 - In the product list, **Shop** says whether a product is not published, published, or has changes waiting, and the visibility filter narrows the list: in shop listings (published, shown and not left out of listings), left out of listings, hidden by a person, or not shown by the shop.
 
 ## What happens after Apply
