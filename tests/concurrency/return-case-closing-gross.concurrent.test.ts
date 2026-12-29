@@ -297,3 +297,35 @@ test('the credit note of the case refund that closes the order totals the 99.96 
     }
   })
 })
+
+test('an order two pennies below its parts whose whole net went back leaves no case waiting for money', { skip }, async () => {
+  // The shop refund by amount, and one written on the other three lines only, which leaves the case's own line unpaid.
+  for (const onOtherLines of [false, true]) {
+    await withCaseRefunds({ ...units(4), vat: 0.2 }, async (w) => {
+      await lineRounded(w, [20.83, 20.83, 20.83, 20.83], 0.2, 2, 0, 4.17)
+      // 83.30 without VAT, its four lines 83.32: the ceiling for a refund is two pennies above the order.
+      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 99.98, totalBase: 99.98 } })
+      const waiting = await caseOf(w, only(4, 0))
+      const { createRefund } = await import('@/app/actions/sales')
+      const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+      const row = (lineId: string | null, money: number) => ({ lineId, productId: null, description: 'Shop refund', qty: 0, totalForeign: money, totalBase: money, lineKind: 'sale' as const })
+      const rows = onOtherLines ? [row(w.lines[1]!, 27.77), row(w.lines[2]!, 27.77), row(w.lines[3]!, 27.76)] : [row(null, 83.30)]
+      // A shop refund is recorded whatever a case claims.
+      const made = await createRefund(w.s.orderId, rows, 'shop', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: 700_000 + Math.floor(Math.random() * 200_000) })
+      assert.equal(made.success, true, made.success ? '' : made.error)
+      await w.post()
+      const { isRefundedInFull } = await import('@/lib/domain/returns/availability')
+      assert.equal(await isRefundedInFull(w.db as never, w.s.orderId), true)
+      const { ORDER_ROOM_SELECT, orderRoom } = await import('@/lib/domain/returns/case-cover')
+      const room = orderRoom(await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: ORDER_ROOM_SELECT }))
+      assert.deepEqual([room.money(null), room.money(w.lines[0]!), room.itemMoney(null), room.shipping()], [false, false, false, false])
+      if ((await w.db.returnCase.findUniqueOrThrow({ where: { id: waiting }, select: { openQuestion: true } })).openQuestion) {
+        await w.goodsIn.resolveReturnCaseQuestion({ caseId: waiting, actor: { userId: null, checkedPermission: 'sales.process' } as never })
+      }
+      assert.notEqual((await w.db.returnCase.findUniqueOrThrow({ where: { id: waiting }, select: { stage: true } })).stage, 'REFUND_DUE')
+      // The case never pays the two pennies above the order's own total.
+      const offered = await preview(w, waiting).then((proposal) => proposal.totalForeign, (error: Error) => error.message)
+      assert.match(String(offered), /already been paid back/)
+    })
+  }
+})

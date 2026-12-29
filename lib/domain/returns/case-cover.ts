@@ -59,7 +59,9 @@ export type OrderRoom = {
 export function orderRoom(order: OrderRoomRow): OrderRoom {
   const rows = order.refunds.flatMap((refund) => refund.lines)
   const itemRows = rows.filter((row) => row.lineKind !== 'shipping' && row.lineKind !== 'discount')
-  const { stillRefundableToCeiling: stillRefundable } = refundLimitsOfOrder(order, order.refunds)
+  // Whether money is left at all is judged by the order's own total, as `isRefundedInFull` does. The pennies its parts may lie above
+  // it (`stillRefundableToCeiling`) only size a refund that is still due; they are not money a case can wait for.
+  const { stillRefundable } = refundLimitsOfOrder(order, order.refunds)
   const orderHasMoney = stillRefundable > 0.005
   const shippingLeftBase = rows.filter((row) => row.lineKind === 'shipping')
     .reduce((left, row) => left.sub(toDecimal(row.totalBase)), toDecimal(order.shippingBase))

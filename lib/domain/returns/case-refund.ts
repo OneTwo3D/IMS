@@ -323,12 +323,14 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     }
   }
 
-  // The ceiling the refund writer holds the order to: an order a rounding penny below its parts may be refunded up to them.
+  // The ceiling the refund writer holds the order to: an order a rounding penny below its parts may be refunded up to them. An order
+  // whose own total has gone back has nothing left: those pennies alone are not refunded.
   const limits = refundLimitsOfOrder(order, order.refunds)
-  const orderLeft = limits.stillRefundableToCeiling
+  const refundedInFull = limits.stillRefundable < 0.005
+  const orderLeft = refundedInFull ? 0 : limits.stillRefundableToCeiling
   const priorShipping = priorLines.filter((row) => row.lineKind === 'shipping')
   // In the order currency: the money left on the order, from the refunds' own figures where the rate makes a conversion inexact.
-  const leftForeign = fx === 1 ? orderLeft
+  const leftForeign = fx === 1 || refundedInFull ? orderLeft
     : limits.allNet
       ? Math.max(0, round(orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net.plus(netRoundingShortfall(order)).toNumber() - sum(order.refunds, (refund) => number(refund.totalForeign)), 4))
       : round(orderLeft * fx, minorUnits)
