@@ -172,6 +172,36 @@ test('the search and the browser Back ask before unsaved text is left, and Back 
   expect(asked).toHaveLength(3)
 })
 
+test('an action that gets no answer leaves the page and what is typed; a tag dialog with typed text asks before it closes', async ({ page }) => {
+  test.setTimeout(120_000)
+  const category = `e2e-${uniqueSuffix()}`
+  psql(`insert into product_categories (id, name, name_normalized, "createdAt", "updatedAt") values ('${category}', '${category}', '${category}', now(), now());`)
+  try {
+    await openEditor(page)
+    await startCopy(page, 'No answer')
+    // Every server action fails from here on, as with a session that has ended.
+    await page.route('**/*', (route) => (route.request().headers()['next-action'] ? route.abort() : route.continue()))
+    await page.getByRole('button', { name: 'Save English' }).click()
+    await expect(page.getByText(/signing in again in another tab/)).toBeVisible()
+    await page.getByLabel('Add a category').selectOption(category)
+    await expect(page.getByText(/signing in again in another tab/)).toHaveCount(2)
+    await expect(field(page, 'Name')).toHaveValue('No answer')
+  } finally {
+    psql(`delete from product_categories where id = '${category}';`)
+  }
+
+  await page.unrouteAll()
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page.goto('/inventory/tags')
+  await page.getByRole('button', { name: 'New tag' }).click()
+  await field(page, 'Name (English)').fill('Typed')
+  await page.keyboard.press('Escape')
+  const ask = page.getByRole('dialog', { name: 'Discard what was typed?' })
+  await expect(ask).toBeVisible()
+  await ask.getByRole('button', { name: 'Cancel' }).click()
+  await expect(field(page, 'Name (English)')).toHaveValue('Typed')
+})
+
 test('arriving by a navigation inside the application, the preview still shows', async ({ page }) => {
   test.setTimeout(120_000)
   await openEditor(page)

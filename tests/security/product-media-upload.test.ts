@@ -95,7 +95,10 @@ test('upload: one file for one product, a body within what the web layer passes 
     state.answer = { ok: false, code }
     const response = await upload(1)
     assert.equal(response.status, status, code)
-    assert.equal((await response.json()).code, code)
+    const body = await response.json()
+    assert.equal(body.code, code)
+    // A person is told in words, not by the code.
+    assert.ok(body.error.length > 20 && !body.error.includes(`(${code})`), body.error)
   }
 })
 
