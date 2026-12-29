@@ -23,7 +23,10 @@ const refund = (id: string, over: { chargeback?: boolean; net?: number; statedGr
   id, chargeback: over.chargeback ?? false, totalForeign: over.net ?? 80, statedGrossForeign: over.statedGross ?? null, totalsBasis: over.basis === undefined ? 'NET' : over.basis,
 })
 /** The order with its VAT, and its refunds. The default is one refund of everything: 80 net plus 20 VAT, the invoice's 100. */
-const order = (refunds = [refund('r1')], over: { refundStatus?: string; taxForeign?: number; totalForeign?: number } = {}) => ({ refundStatus: over.refundStatus ?? 'FULL', taxForeign: over.taxForeign ?? 20, totalForeign: over.totalForeign ?? 100, refunds })
+const order = (refunds = [refund('r1')], over: { refundStatus?: string; taxForeign?: number; totalForeign?: number; storeCreditForeign?: number; storeCreditAssessment?: string | null } = {}) => ({
+  refundStatus: over.refundStatus ?? 'FULL', taxForeign: over.taxForeign ?? 20, totalForeign: over.totalForeign ?? 100,
+  storeCreditForeign: over.storeCreditForeign ?? 0, storeCreditAssessment: over.storeCreditAssessment ?? null, refunds,
+})
 const FULL = order()
 /** `fullReversalOrderTotal` for the refund r1, whose credit note has one line of quantity 1. */
 const carried = (reader: InvoiceSyncRowReader, o: Parameters<typeof fullReversalOrderTotal>[2]) => fullReversalOrderTotal(reader, 'o1', o, 'r1', [{ quantity: 1 }])
@@ -110,6 +113,34 @@ test('goods refunded and a small shipping charge kept: the note posts its own to
 test('an order part-paid with store credit, what was paid refunded: the invoice\'s total is not carried', async () => {
   // Invoice 120 (net 100, VAT 20): 50 came off store credit and the 70 paid is refunded.
   assert.deepEqual(await carried(readerWith([{ orderTotal: 120 }]), order([refund('r1', { net: 58.3333 })], { totalForeign: 70 })), {})
+})
+
+// Invoice 60 (net 50, VAT 10). `totalForeign` is the money left to pay after store credit; the VAT is on all of it.
+const SIXTY = { taxForeign: 10, totalForeign: 60 }
+const PART_CREDIT = { taxForeign: 10, totalForeign: 45, storeCreditForeign: 15 }
+
+test('the full refund of an order part-paid with counted store credit carries the order total, as an all-money one does', async () => {
+  const reader = readerWith([{ orderTotal: 60 }])
+  assert.deepEqual(await carried(reader, order([refund('r1', { net: 50 })], SIXTY)), { orderTotal: 60 })
+  assert.deepEqual(await carried(reader, order([refund('r1', { net: 50 })], { ...PART_CREDIT, storeCreditAssessment: 'ASSESSED' })), { orderTotal: 60 })
+})
+
+test('store credit that is not counted is not part of the order\'s net: no order total is carried', async () => {
+  const reader = readerWith([{ orderTotal: 60 }])
+  for (const storeCreditAssessment of [null, 'REVIEW_REQUIRED']) {
+    assert.deepEqual(await carried(reader, order([refund('r1', { net: 50 })], { ...PART_CREDIT, storeCreditAssessment })), {}, String(storeCreditAssessment))
+    assert.deepEqual(await carried(reader, order([refund('r1', { net: 35 })], { ...PART_CREDIT, storeCreditAssessment })), {}, String(storeCreditAssessment))
+  }
+})
+
+test('store credit changes neither a chargeback nor a refund with a stated gross', async () => {
+  const reader = readerWith([{ orderTotal: 60 }])
+  for (const storeCreditAssessment of [null, 'ASSESSED']) {
+    const over = { ...PART_CREDIT, storeCreditAssessment }
+    assert.deepEqual(await carried(reader, order([refund('r1', { chargeback: true, net: 1 })], { ...over, refundStatus: 'PARTIAL' })), { orderTotal: 60 })
+    assert.deepEqual(await carried(reader, order([refund('r1', { net: 1, statedGross: 60 })], over)), { orderTotal: 60 })
+    assert.deepEqual(await carried(reader, order([refund('r1', { net: 50, statedGross: 45 })], over)), {})
+  }
 })
 
 test('the full refund of two lines of 0.03 carries the order total, and the note clears the invoice to the penny', async () => {
