@@ -122,7 +122,7 @@ export async function loadPoLineReportCosts(client: unknown, poIds: string[]): P
         const goods = goodsUnitCostAfterHeaderDiscount(line.unitCostBase, headerDiscountFactor).toDecimalPlaces(6, Prisma.Decimal.ROUND_HALF_UP)
         const expectedLanded = new Prisma.Decimal(allocation.grossUnitCostBaseByLine.get(line.id) ?? goods)
         const expectedQty = purchaseOrderLineExpectedQty(line)
-        const received = Prisma.Decimal.max(requirePoLineLandedQty(landed, line.id).sub(line.qtyReplaced ?? 0), 0)
+        const received = Prisma.Decimal.max(new Prisma.Decimal(requirePoLineLandedQty(landed, line.id).qty).sub(line.qtyReplaced ?? 0), 0)
         // A cancelled or closed order brings nothing more.
         const outstanding = order.status === 'CANCELLED' || order.status === 'CLOSED' ? zero() : Prisma.Decimal.max(expectedQty.sub(received), 0)
         let layerQty = zero()
