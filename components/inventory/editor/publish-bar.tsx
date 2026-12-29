@@ -12,7 +12,8 @@ import type { ProductEditor } from '@/lib/domain/product-master/editor'
 import { allWoo, approveWarning, canTakeOff, canUnlock, copyNotes, copyState, FIELD_LABELS, LANGUAGE_NAMES, readOnlyNames, waitingChanges } from './editor-model'
 
 export type Finding = { code: string; severity: 'block' | 'warn'; detail: string }
-export type TakeOff = { locale: ShopLocale; waiting: PublicationDifference | null }
+/** What the dialog before a language is taken off shows. `again`: why it is shown a second time. */
+export type TakeOff = { locale: ShopLocale; waiting: PublicationDifference | null; token: string; again: string | null }
 
 export type PublishBarProps = {
   editor: ProductEditor
@@ -155,6 +156,7 @@ export function PublishBar(props: PublishBarProps) {
         title={`Take ${off ? LANGUAGE_NAMES[off.locale] : ''} off the page?`}
         description={
           <>
+            {off?.again ? <p role="alert">{off.again}</p> : null}
             <p>The {off ? LANGUAGE_NAMES[off.locale] : ''} copy becomes a draft, also through the import, until a person approves it or gives it back to the import.</p>
             {offWaiting && offWaiting.lines.length > 0 ? (
               <>

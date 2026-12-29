@@ -112,6 +112,12 @@ test('product editor actions', { skip }, async (t) => {
     if (!plan.ok) return plan
     return actions.publishProductAction(ids, Object.fromEntries(plan.value.map((each) => [each.productId, each.token])))
   }
+  /** As the screen takes a language off: its plan first, and only what that showed. */
+  async function takeOffNow(productId: string, locale: 'en' | 'de' | 'fr' | 'es') {
+    const plan = await actions.getTakeOffPlan({ productId, locale })
+    if (!plan.ok) return plan
+    return actions.takeLanguageOffPublication({ productId, locale, expected: plan.value.token })
+  }
   const read = async (id: string) => ok(await actions.getProductEditor(id))
   const texts = async (productId: string, mediaId: string, given: { alt?: Record<string, string>; title?: Record<string, string> }) => actions.setMediaTexts({ productId, mediaId, ...given, expectedVersion: (await read(productId)).media.version })
   const entries = (productId: string, action: string) => db.activityLog.findMany({ where: { entityType: 'PRODUCT', entityId: productId, action } })
@@ -128,7 +134,8 @@ test('product editor actions', { skip }, async (t) => {
     ['confirmTranslationChecked', () => actions.confirmTranslationChecked({ productId: id, locale: 'de', expectedVersion: 1, sourceHash: null })],
     ['setProductHidden', () => actions.setProductHidden(id, true)],
     ['setDiscontinuedRule', () => actions.setDiscontinuedRule({ productId: id, rule: 'keep' })],
-    ['takeLanguageOffPublication', () => actions.takeLanguageOffPublication({ productId: id, locale: 'de' })],
+    ['takeLanguageOffPublication', () => actions.takeLanguageOffPublication({ productId: id, locale: 'de', expected: '' })],
+    ['getTakeOffPlan', () => actions.getTakeOffPlan({ productId: id, locale: 'de' })],
     ['deleteProductMedia', () => actions.deleteProductMedia(id, 'x')],
     ['setMediaTexts', () => actions.setMediaTexts({ productId: id, mediaId: 'x', alt: { en: 'x' }, expectedVersion: 0 })],
   ]
@@ -489,22 +496,22 @@ test('product editor actions', { skip }, async (t) => {
     ok(await save(id, 'de', {}))
     ok(await approve(id, 'de'))
     ok(await publishNow(id))
-    assert.match(refused(await actions.takeLanguageOffPublication({ productId: id, locale: 'en' }), 'invalid').message, /hide/i)
-    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: true, also: [] })
+    assert.match(refused(await takeOffNow(id, 'en'), 'invalid').message, /hide/i)
+    assert.deepEqual(ok(await takeOffNow(id, 'de')), { version: 2, changed: true, also: [] })
     assert.deepEqual(Object.keys((await publish.latestPublication(id))!.locales), ['en'])
     assert.equal((await read(id)).copies.de!.state, 'DRAFT')
-    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: false, also: [] })
+    assert.deepEqual(ok(await takeOffNow(id, 'de')), { version: 2, changed: false, also: [] })
     ok(await publishNow(id))
     assert.deepEqual(Object.keys((await publish.latestPublication(id))!.locales), ['en'])
     assert.equal((await entries(id, 'language_unpublished')).length, 1)
     await masters([])
-    refused(await actions.takeLanguageOffPublication({ productId: id, locale: 'fr' }), 'not_master')
+    refused(await takeOffNow(id, 'fr'), 'not_master')
     // Where the publication cannot be made, the copy is left as it was.
     await masters(PRODUCT_MASTER_GROUPS)
     ok(await approve(id, 'de'))
     ok(await publishNow(id))
     ok(await save(id, 'en', { slug: slug('m2'), name: 'Draft again' }))
-    refused(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' }), 'invalid')
+    refused(await takeOffNow(id, 'de'), 'invalid')
     assert.equal((await read(id)).copies.de!.state, 'APPROVED')
   })
 
@@ -658,7 +665,7 @@ test('product editor actions', { skip }, async (t) => {
     ok(await save(id, 'fr', { name: 'Une buse' }))
     ok(await approve(id, 'fr'))
     await picture(id)
-    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de' })), { version: 2, changed: true, also: ['texts', 'media'] })
+    assert.deepEqual(ok(await takeOffNow(id, 'de')), { version: 2, changed: true, also: ['texts', 'media'] })
     assert.deepEqual((await entries(id, 'language_unpublished'))[0]!.metadata, { locale: 'de', version: 2, also: ['texts', 'media'] })
   })
 
@@ -753,6 +760,25 @@ test('product editor actions', { skip }, async (t) => {
     const second = ok(await actions.getPublicationPlan([id]))[0]!
     assert.deepEqual(second.languages, [{ locale: 'en', what: 'address' }, { locale: 'de', what: 'kept' }])
     assert.deepEqual([second.first, second.media, second.taxonomy, second.product], [false, true, false, false])
+  })
+
+  await t.test('N2 (R298): a language is taken off only as its dialog showed it', async () => {
+    const id = await approved('takeoff')
+    ok(await save(id, 'de', {}))
+    ok(await approve(id, 'de'))
+    ok(await publishNow(id))
+    const plan = ok(await actions.getTakeOffPlan({ productId: id, locale: 'de' }))
+    assert.equal(plan.waiting, null)
+    ok(await save(id, 'en', { slug: slug('takeoff'), name: 'Changed behind the dialog' }))
+    ok(await approve(id))
+    const refusal = refused(await actions.takeLanguageOffPublication({ productId: id, locale: 'de', expected: plan.token }), 'conflict')
+    assert.match(refusal.message, /changed since/)
+    assert.equal(await db.productPublication.count({ where: { productId: id } }), 1)
+    assert.equal((await read(id)).copies.de!.state, 'APPROVED')
+    refused(await actions.takeLanguageOffPublication({ productId: id, locale: 'de', expected: '' }), 'conflict')
+    const again = ok(await actions.getTakeOffPlan({ productId: id, locale: 'de' }))
+    assert.deepEqual(again.waiting!.texts, ['en'])
+    assert.deepEqual(ok(await actions.takeLanguageOffPublication({ productId: id, locale: 'de', expected: again.token })), { version: 2, changed: true, also: ['texts'] })
   })
 
   await t.test('I7: only the person who says so takes the out-of-date mark off without a new English basis', async () => {

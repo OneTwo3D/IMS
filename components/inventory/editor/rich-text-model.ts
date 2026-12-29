@@ -150,12 +150,18 @@ const KEPT: ReadonlySet<string> = new Set([
 ])
 const CALLED: Record<string, string> = { u: 'underline', s: 'strikethrough', strike: 'strikethrough' }
 
-/** What a text holds that saving drops, by name: formatting and elements without a place here, and shortcodes that are removed. */
-export function notKept(html: string): string[] {
+/** Elements the browser makes by itself while somebody types (joining two paragraphs): naming them would tell a person of something they never did. */
+const BROWSERS_OWN: ReadonlySet<string> = new Set(['span', 'font'])
+
+/**
+ * What a text holds that saving drops, by name: formatting and elements without a place here, and shortcodes that are removed. `source`: the text is read as HTML, where also the elements the
+ * browser makes by itself are what somebody wrote.
+ */
+export function notKept(html: string, { source = false }: { source?: boolean } = {}): string[] {
   const names = new Set<string>()
   for (const match of html.matchAll(/<([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/g)) {
     const tag = match[1]!.toLowerCase()
-    if (!KEPT.has(tag)) names.add(CALLED[tag] ?? tag)
+    if (!KEPT.has(tag) && (source || !BROWSERS_OWN.has(tag))) names.add(CALLED[tag] ?? tag)
   }
   for (const shortcode of findShortcodes(html).removed) names.add(`the shortcode [${shortcode}]`)
   return [...names]

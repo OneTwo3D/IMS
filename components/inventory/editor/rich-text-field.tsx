@@ -146,7 +146,7 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
           value={state.value}
           onChange={(event) => {
             const next = event.target.value
-            setDropped(notKept(next))
+            setDropped(notKept(next, { source: true }))
             setState({ value: next, generation: state.generation + 1, segments: splitRichText(next) })
             onChange(next)
           }}

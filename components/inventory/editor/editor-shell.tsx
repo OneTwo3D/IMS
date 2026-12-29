@@ -4,18 +4,18 @@ import { useEffect, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 
 import {
-  approveCopy, confirmTranslationChecked, deleteProductMedia, getProductEditor, getPublicationPlan, publishProductAction, returnCopyToDraft, saveProductCopy, setDiscontinuedRule, setMediaTexts,
+  approveCopy, confirmTranslationChecked, deleteProductMedia, getPublicationPlan, getTakeOffPlan, publishProductAction, returnCopyToDraft, saveProductCopy, setDiscontinuedRule, setMediaTexts,
   setProductHidden, submitCopyForReview, takeLanguageOffPublication, unlockProductCopyForImport,
 } from '@/app/actions/product-master'
 import { reorderProductMedia } from '@/app/actions/product-media'
-import type { PublicationPlan, Published } from '@/lib/domain/product-master/copy/publish'
+import type { PublicationPlan, Published, TakenOff, TakeOffPlan } from '@/lib/domain/product-master/copy/publish'
 import { SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ProductCopyView, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 
 import { ConflictPanel } from './conflict-panel'
 import { DiscontinuedRuleForm } from './discontinued-rule'
 import {
-  afterSave, carried, conflicting, differences, discontinuedChanged, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, plainRefusal, publishedText, rebased, unsavedOf, type RulePick, type ShellDraft,
+  afterSave, carried, conflicting, differences, discontinuedChanged, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, pickAfterSave, plainRefusal, publishedText, rebased, unsavedOf, type RulePick, type ShellDraft,
 } from './editor-model'
 import { LanguageTabs } from './language-tabs'
 import { PreviewFrame } from './preview-frame'
@@ -143,8 +143,9 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
       async (): Promise<CopyResult<ProductCopyView & { note?: string }>> => {
         const saved = await saveProductCopy({ productId, locale: at, expectedVersion, fields: sent, sourceHash: at === SOURCE_LOCALE ? undefined : draft.sourceHash })
         if (!saved.ok || shown === null || !saved.value.stale) return saved
-        const marked = await confirmTranslationChecked({ productId, locale: at, expectedVersion: saved.value.version, sourceHash: shown })
-        // The save stands whatever the tick's answer.
+        // The save stands whatever the tick's answer, also none: without the save's answer the draft would be in conflict with its own text.
+        const marked = await confirmTranslationChecked({ productId, locale: at, expectedVersion: saved.value.version, sourceHash: shown }).catch(() => null)
+        if (!marked) return { ok: true, value: { ...saved.value, note: 'Saved as a draft. The tick got no answer.' } }
         return marked.ok ? { ok: true, value: { ...marked.value, note: 'Saved and marked as checked.' } } : { ok: true, value: { ...saved.value, note: `Saved as a draft. ${marked.message}` } }
       },
       (saved) => {
@@ -168,7 +169,7 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
     run(
       () => action(at, expectedVersion),
       (value) => {
-        update(at, (current) => carried(current, expectedVersion, value.version))
+        update(at, (current) => carried(current, expectedVersion, value))
         done(value)
       },
     )
@@ -230,16 +231,26 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
 
   const askTakeOff = () => {
     const each = locale
-    // Read again, so that what the confirmation lists is what is waiting now.
-    run(() => getProductEditor(productId), (fresh) => setTakeOff({ locale: each, waiting: fresh.changesWaiting }))
+    // Read now, so that what the confirmation lists is what goes out: the token holds the click to it (R298).
+    run(() => getTakeOffPlan({ productId, locale: each }), (plan) => setTakeOff({ locale: each, ...plan, again: null }))
   }
 
   const confirmTakeOff = () => {
     if (!takeOff) return
-    const off = takeOff.locale
+    const { locale: off, token } = takeOff
+    type Answer = { taken: TakenOff; fresh: null } | { taken: null; fresh: TakeOffPlan; why: string }
     run(
-      () => takeLanguageOffPublication({ productId, locale: off }),
-      (taken) => {
+      async (): Promise<CopyResult<Answer>> => {
+        const taken = await takeLanguageOffPublication({ productId, locale: off, expected: token })
+        if (taken.ok) return { ok: true, value: { taken: taken.value, fresh: null } }
+        if (taken.code !== 'conflict') return taken
+        // The product changed since the dialog was read: it is read again and shown again.
+        const fresh = await getTakeOffPlan({ productId, locale: off })
+        return fresh.ok ? { ok: true, value: { taken: null, fresh: fresh.value, why: taken.message } } : fresh
+      },
+      (answer) => {
+        if (!answer.taken) return setTakeOff({ locale: off, ...answer.fresh, again: answer.why })
+        const { taken } = answer
         setTakeOff(null)
         setMessage(taken.changed
           ? `${LANGUAGE_NAMES[off]} was taken off the page.${taken.also.length > 0 ? ` Published at the same time: ${taken.also.map((name) => ALSO[name]).join(', ')}.` : ''}`
@@ -254,10 +265,10 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
 
   const hide = (hidden: boolean) => run(() => setProductHidden(productId, hidden), () => setMessage(hidden ? 'Hidden from the webshop.' : 'No longer hidden.'))
 
-  const unlock = () => {
-    if (!copy) return
-    run(() => unlockProductCopyForImport({ productId, locale, expectedVersion: copy.version }), () => setMessage('Given back to the import: the next run brings the shop\'s text.'))
-  }
+  const unlock = () => restate(
+    (at, expectedVersion) => unlockProductCopyForImport({ productId, locale: at, expectedVersion }),
+    () => setMessage('Given back to the import: the next run brings the shop\'s text.'),
+  )
 
   const refusedMedia = (kind: MediaItem['kind']) => (result: CopyRefusal) => {
     setMediaError({ kind, message: result.message })
@@ -377,7 +388,14 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
               pick={rulePick}
               onPick={setRulePick}
               pending={pending}
-              onSave={(rule, successorProductId) => run(() => setDiscontinuedRule({ productId, rule, successorProductId }), () => { setRulePick(null); setMessage('Saved.') })}
+              onSave={(rule, successorProductId) => {
+                const sent = rulePick
+                run(() => setDiscontinuedRule({ productId, rule, successorProductId }), () => {
+                  // What was chosen while it ran stays.
+                  setRulePick((current) => pickAfterSave(current, sent))
+                  setMessage('Saved.')
+                })
+              }}
             />
           </div>
           <PreviewFrame productId={productId} locale={locale} version={copy?.version ?? null} downloads={editor.media.items.filter((item) => item.kind === 'download')} />

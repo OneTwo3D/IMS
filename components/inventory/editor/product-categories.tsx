@@ -31,6 +31,8 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
   const router = useRouter()
   const [error, setError] = useState<string | null>(null)
   const [message, setMessage] = useState('')
+  // A category chosen while a change was still being saved: said, so that the choice does not just jump back.
+  const [ignored, setIgnored] = useState('')
   const [pending, startTransition] = useTransition()
   const path = new Map(categories.map((category) => [category.id, category.path]))
   const name = (id: string) => path.get(id) ?? id
@@ -39,6 +41,7 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
   function save(next: { ids: string[]; primaryId: string | null }, done: string) {
     setError(null)
     setMessage('')
+    setIgnored('')
     startTransition(async () => {
       try {
         const result = await setProductCategories(productId, next.ids, next.primaryId, { categoryIds: selected, primaryCategoryId: primaryId })
@@ -82,13 +85,18 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
       {readOnly ? null : (
         <div className="space-y-1">
           <Label htmlFor="add-category">Add a category</Label>
-          <select id="add-category" className="block h-9 max-w-full rounded-md border bg-background px-2 text-sm" value="" disabled={others.length === 0} onChange={(event) => { if (!pending && event.target.value) save(withCategory(selected, primaryId, event.target.value, true), `${name(event.target.value)} added.`) }}>
+          <select id="add-category" className="block h-9 max-w-full rounded-md border bg-background px-2 text-sm" value="" disabled={others.length === 0} onChange={(event) => {
+            const chosen = event.target.value
+            if (!chosen) return
+            if (pending) return setIgnored(`${name(chosen)} was not added, because the last change was still being saved. It can be chosen again.`)
+            save(withCategory(selected, primaryId, chosen, true), `${name(chosen)} added.`)
+          }}>
             <option value="">Choose a category</option>
             {others.map((category) => <option key={category.id} value={category.id}>{category.path}</option>)}
           </select>
         </div>
       )}
-      <p aria-live="polite" role="status" className="text-sm">{message}</p>
+      <p aria-live="polite" role="status" className="text-sm">{[message, ignored].filter(Boolean).join(' ')}</p>
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
     </section>
   )

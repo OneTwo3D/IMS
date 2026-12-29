@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { planPublication, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff } from './copy/publish'
+import { planPublication, planTakeOff, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff, type TakeOffPlan } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
 import { setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
@@ -198,10 +198,15 @@ export async function unlockProductCopy(args: StateArgs): Promise<CopyResult<Pro
   return result
 }
 
-export async function takeLanguageOffPublication(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<TakenOff>> {
+export async function takeLanguageOffPublication(args: { productId: string; locale: ShopLocale; userId: string; now: Date; expected: string }): Promise<CopyResult<TakenOff>> {
   const result = await takeLanguageOff(args)
   if (result.ok && result.value.changed) await record(args.productId, args.userId, 'language_unpublished', 'Took a language off the webshop page', { locale: args.locale, version: result.value.version, also: result.value.also })
   return result
+}
+
+/** What taking a language off would publish, for the person to see before it goes (R298). */
+export async function readTakeOffPlan(args: { productId: string; locale: ShopLocale }): Promise<CopyResult<TakeOffPlan>> {
+  return planTakeOff(args)
 }
 
 /** What publishing would put out now, for the person to see before it goes (R295). */

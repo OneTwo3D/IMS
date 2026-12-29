@@ -17,11 +17,12 @@ import {
   returnCopyToDraft as returnToDraft,
   saveProductCopy as saveByPerson,
   submitProductCopy,
+  readTakeOffPlan,
   takeLanguageOffPublication as takeOff,
   unlockProductCopy,
   type ProductEditor,
 } from '@/lib/domain/product-master/editor'
-import type { TakenOff } from '@/lib/domain/product-master/copy/publish'
+import type { TakenOff, TakeOffPlan } from '@/lib/domain/product-master/copy/publish'
 import { deleteProductMedia as removeMedia, setMediaTexts as writeMediaTexts } from '@/lib/domain/product-master/media/store'
 import type { SeoFinding } from '@/lib/domain/product-master/seo/checks'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
@@ -89,12 +90,19 @@ export async function publishProductAction(productIds: string | string[], expect
   return change((userId) => publishByPerson(idsOf(productIds), userId, new Date(), shown))
 }
 
+const takeOffOf = (input: { productId: string; locale: ShopLocale }) => ({ productId: String(input?.productId), locale: String(input?.locale) as ShopLocale })
+
+/** What taking this language off would publish at the same time, and the token to take it off with. Writes nothing. */
+export async function getTakeOffPlan(input: { productId: string; locale: ShopLocale }): Promise<CopyResult<TakeOffPlan>> {
+  return guarded(() => readTakeOffPlan(takeOffOf(input)))
+}
+
 /**
- * Takes a language (not English) off the published page: its copy becomes a draft and the rest is published. `also`: what else the new publication changed, to be shown before the click as well
- * (the editor's `changesWaiting`).
+ * Takes a language (not English) off the published page: its copy becomes a draft and the rest is published. `also`: what else the new publication changed. `expected`: the token of the plan that
+ * was shown; where what would be published is no longer that, nothing is written (R298).
  */
-export async function takeLanguageOffPublication(input: { productId: string; locale: ShopLocale }): Promise<CopyResult<TakenOff>> {
-  return change((userId) => takeOff({ productId: String(input?.productId), locale: String(input?.locale) as ShopLocale, userId, now: new Date() }))
+export async function takeLanguageOffPublication(input: { productId: string; locale: ShopLocale; expected: string }): Promise<CopyResult<TakenOff>> {
+  return change((userId) => takeOff({ ...takeOffOf(input), expected: String(input?.expected ?? ''), userId, now: new Date() }))
 }
 
 export async function setProductHidden(productId: string, hidden: boolean): Promise<CopyResult<{ changed: boolean }>> {

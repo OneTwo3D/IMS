@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Request } from '@playwright/test'
 
 import { PRODUCT_MASTER_GROUPS } from '../lib/domain/product-master/groups'
 import { createInventoryProduct, openInventoryProduct, uniqueSuffix } from './helpers'
@@ -28,6 +28,22 @@ async function openEditor(page: Page) {
 }
 const id = (page: Page) => new URL(page.url()).pathname.split('/')[2]!
 const stored = (productId: string, locale: string, column: string) => psql(`select ${column} from product_copies where "productId" = '${productId}' and locale = '${locale}';`)
+/** The words the screen asks with; the browser's own question at a reload has none. */
+const ASKED = 'Changes on this page are not saved and will be lost. Leave the page?'
+const NO_ANSWER = 'The action did not get an answer, and what is typed here is still here. Where you have been signed out, signing in again in another tab and repeating it here works.'
+const isAction = (request: Request) => Boolean(request.headers()['next-action'])
+/** Every server action waits this long, so that something can be done while it runs. */
+const slowActions = (page: Page) => page.route('**/*', async (route) => {
+  if (isAction(route.request())) await new Promise((done) => setTimeout(done, 3000))
+  await route.continue()
+})
+/** A navigation inside the application, as a link of the router makes it. Tried until the page has started. */
+async function routerPush(page: Page, path: string) {
+  await expect(async () => {
+    await page.evaluate((to) => (window as unknown as { next: { router: { push: (to: string) => void } } }).next.router.push(to), path)
+    await expect(page.getByRole('heading', { level: 1, name: /^Webshop page of / })).toBeVisible({ timeout: 10_000 })
+  }).toPass({ timeout: 90_000 })
+}
 const field = (page: Page, name: string) => page.getByRole('textbox', { name, exact: true })
 const toolbar = (page: Page, label: string) => page.getByRole('group', { name: `Formatting of ${label}` })
 
@@ -172,6 +188,162 @@ test('the search and the browser Back ask before unsaved text is left, and Back 
   expect(asked).toHaveLength(3)
 })
 
+test('Back asks also on a page the router brought, and goes on asking where the page could not be left', async ({ page, context }) => {
+  test.setTimeout(180_000)
+  await openEditor(page)
+  const editorPath = new URL(page.url()).pathname
+  const asked: string[] = []
+  await page.goto('/inventory')
+  await routerPush(page, editorPath)
+  // The editor loads itself anew on such an arrival: typing waits for that.
+  await page.waitForTimeout(3000)
+  page.on('dialog', (dialog) => { asked.push(dialog.message()); void dialog.dismiss() })
+  await field(page, 'Name').fill('Arrived and typed')
+  await page.evaluate(() => history.back())
+  await expect.poll(() => asked).toEqual([ASKED])
+  await expect(field(page, 'Name')).toHaveValue('Arrived and typed')
+  expect(new URL(page.url()).pathname).toBe(editorPath)
+
+  // Opened in a tab of its own, as from a link: there is nothing to go back to, so an accepted Leave goes nowhere.
+  const [tab] = await Promise.all([context.waitForEvent('page'), page.evaluate((to) => { window.open(to, '_blank', 'noopener') }, editorPath)])
+  await expect(field(tab, 'Name')).toBeVisible()
+  expect(await tab.evaluate(() => history.length)).toBe(1)
+  const questions: string[] = []
+  let answer = true
+  tab.on('dialog', (dialog) => { questions.push(dialog.message()); void (answer ? dialog.accept() : dialog.dismiss()) })
+  await field(tab, 'Name').fill('In a new tab')
+  await tab.evaluate(() => history.back())
+  await expect.poll(() => questions).toEqual([ASKED])
+  await tab.waitForTimeout(2000)
+  answer = false
+  await tab.evaluate(() => history.back())
+  await expect.poll(() => questions).toEqual([ASKED, ASKED])
+  // And reloading asks again.
+  await tab.evaluate(() => location.reload())
+  await expect.poll(() => questions.length).toBe(3)
+  await expect(field(tab, 'Name')).toHaveValue('In a new tab')
+  await tab.close({ runBeforeUnload: false })
+})
+
+test('after a reload, Back still leaves in one press', async ({ page }) => {
+  test.setTimeout(120_000)
+  await openEditor(page)
+  const editorPath = new URL(page.url()).pathname
+  await startCopy(page, 'Reload')
+  await save(page)
+  await page.reload()
+  await expect(field(page, 'Name')).toHaveValue('Reload')
+  await page.waitForTimeout(2000)
+  await page.evaluate(() => history.back())
+  await expect.poll(() => new URL(page.url()).pathname).not.toBe(editorPath)
+})
+
+test('what is typed or chosen while an action runs is kept, and a tick without an answer is said as that', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openEditor(page)
+  await startCopy(page, 'While')
+  await save(page)
+  await page.getByRole('tab', { name: /^German/ }).click()
+  await startCopy(page, 'Waehrend')
+  await save(page, 'German')
+  const changeEnglish = async (name: string) => {
+    await page.getByRole('tab', { name: /^English/ }).click()
+    await field(page, 'Name').fill(name)
+    await save(page)
+    await page.getByRole('tab', { name: /^German/ }).click()
+  }
+  const tick = page.getByRole('checkbox', { name: 'Checked against the English text' })
+
+  // Typed while the tick is being recorded: the next save does not bring the mark back.
+  await changeEnglish('While, changed')
+  await tick.check()
+  await slowActions(page)
+  await page.getByRole('button', { name: 'Mark as checked' }).click()
+  await field(page, 'Name').fill('Waehrend, mehr')
+  await expect(page.getByText('Marked as checked.')).toBeVisible()
+  await page.unrouteAll({ behavior: 'wait' })
+  await save(page, 'German')
+  expect(stored(id(page), 'de', 'stale')).toBe('f')
+
+  // The tick that goes with a save gets no answer: the save is said to be done, and nothing is in conflict.
+  await changeEnglish('While, changed again')
+  await field(page, 'Name').fill('Waehrend, noch mehr')
+  await tick.check()
+  let actions = 0
+  await page.route('**/*', (route) => (isAction(route.request()) && ++actions > 1 ? route.abort() : route.continue()))
+  await page.getByRole('button', { name: 'Save German' }).click()
+  await expect(page.getByText('Saved as a draft. The tick got no answer.')).toBeVisible()
+  await expect(page.getByText('The stored text has changed')).toHaveCount(0)
+  await page.unrouteAll({ behavior: 'wait' })
+
+  // A rule chosen while the save of another runs stays chosen.
+  await slowActions(page)
+  const rule = page.getByLabel('Rule', { exact: true })
+  await rule.selectOption('keep')
+  await page.getByRole('button', { name: 'Save the rule' }).click()
+  await rule.selectOption('gone')
+  await expect(page.getByText('Saved.', { exact: true })).toBeVisible()
+  await expect(rule).toHaveValue('gone')
+})
+
+test('a language is taken off only as the dialog showed it: a change behind it is shown first', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openEditor(page)
+  await startCopy(page, 'Taken off')
+  await save(page)
+  await page.getByRole('button', { name: 'Approve', exact: true }).click()
+  await expect(page.getByText('Approved.', { exact: true })).toBeVisible()
+  await page.getByRole('tab', { name: /^German/ }).click()
+  await startCopy(page, 'Abgenommen')
+  await save(page, 'German')
+  await page.getByRole('button', { name: 'Approve', exact: true }).click()
+  await expect(page.getByText('Approved.', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Publish', exact: true }).click()
+  await page.getByRole('button', { name: 'Publish now' }).click()
+  await expect(page.getByText('Published, version 1.')).toBeVisible()
+
+  await page.getByRole('button', { name: 'Take German off the page' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Take German off the page?' })
+  await expect(dialog.getByText('Nothing else is waiting to be published.')).toBeVisible()
+  psql(`update product_copies set name = 'Changed behind the dialog' where "productId" = '${id(page)}' and locale = 'en';`)
+  await dialog.getByRole('button', { name: 'Take it off' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('has changed since')
+  await expect(dialog.getByText('Text: English')).toBeVisible()
+  expect(stored(id(page), 'de', 'state')).toBe('APPROVED')
+  await dialog.getByRole('button', { name: 'Take it off' }).click()
+  await expect(page.getByText(/German was taken off the page/)).toBeVisible()
+})
+
+test('a second category chosen while the first is saved is not dropped without a word, and a category text is not closed away', async ({ page }) => {
+  test.setTimeout(150_000)
+  const [one, two] = [`e2e-a-${uniqueSuffix()}`, `e2e-b-${uniqueSuffix()}`]
+  for (const category of [one, two]) psql(`insert into product_categories (id, name, name_normalized, "createdAt", "updatedAt") values ('${category}', '${category}', '${category}', now(), now());`)
+  try {
+    await openEditor(page)
+    await slowActions(page)
+    const choose = page.getByLabel('Add a category')
+    await choose.selectOption(one)
+    // Disabled, or it says so: never a choice that just jumps back.
+    if (await choose.isEnabled()) await choose.selectOption(two)
+    await expect(page.getByText(`${two} was not added, because the last change was still being saved. It can be chosen again.`)).toBeVisible()
+    await page.unrouteAll({ behavior: 'wait' })
+
+    await page.goto('/settings/inventory')
+    await page.getByRole('button', { name: `Webshop texts of ${one}` }).click()
+    const dialog = page.getByRole('dialog', { name: new RegExp(`Webshop texts of`) })
+    const name = dialog.getByRole('textbox', { name: 'Name', exact: true })
+    await expect(name).toHaveValue(one)
+    await name.fill('Typed')
+    await page.keyboard.press('Escape')
+    const ask = page.getByRole('dialog', { name: 'Discard what was typed?' })
+    await expect(ask).toBeVisible()
+    await ask.getByRole('button', { name: 'Cancel' }).click()
+    await expect(name).toHaveValue('Typed')
+  } finally {
+    psql(`delete from product_categories where id in ('${one}', '${two}');`)
+  }
+})
+
 test('an action that gets no answer leaves the page and what is typed; a tag dialog with typed text asks before it closes', async ({ page }) => {
   test.setTimeout(120_000)
   const category = `e2e-${uniqueSuffix()}`
@@ -182,7 +354,8 @@ test('an action that gets no answer leaves the page and what is typed; a tag dia
     // Every server action fails from here on, as with a session that has ended.
     await page.route('**/*', (route) => (route.request().headers()['next-action'] ? route.abort() : route.continue()))
     await page.getByRole('button', { name: 'Save English' }).click()
-    await expect(page.getByText(/signing in again in another tab/)).toBeVisible()
+    await expect(page.getByText(NO_ANSWER, { exact: true })).toBeVisible()
+    await expect(page.getByText(/reload the page/i)).toHaveCount(0)
     await page.getByLabel('Add a category').selectOption(category)
     await expect(page.getByText(/signing in again in another tab/)).toHaveCount(2)
     await expect(field(page, 'Name')).toHaveValue('No answer')
@@ -212,11 +385,7 @@ test('arriving by a navigation inside the application, the preview still shows',
   await save(page)
   // From another page, without loading a new document: its policy does not allow a frame.
   await page.goto('/inventory')
-  // The router takes a push only once the page has started: tried until it has.
-  await expect(async () => {
-    await page.evaluate((path) => (window as unknown as { next: { router: { push: (to: string) => void } } }).next.router.push(path), editorPath)
-    await expect(page.getByRole('heading', { level: 1, name: /^Webshop page of / })).toBeVisible({ timeout: 10_000 })
-  }).toPass({ timeout: 90_000 })
+  await routerPush(page, editorPath)
   await expect(page.frameLocator('iframe[title="Preview of the English page"]').getByText('Shown in the preview.')).toBeVisible()
 })
 

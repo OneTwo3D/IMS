@@ -347,17 +347,40 @@ export async function publishProducts(args: { productIds: readonly string[]; use
 /** All of them stay locked until the last is written. */
 const MAX_TOGETHER = 50
 
+/** Why this language cannot be taken off any page, or nothing. */
+async function takeOffRefusal(locale: ShopLocale): Promise<CopyRefusal | null> {
+  if (locale === SOURCE_LOCALE) return { ok: false, code: 'invalid', message: 'English cannot be taken off a page: hide the product instead.' }
+  if (!SHOP_LOCALES.includes(locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
+  const masters = await getProductMasterMap()
+  return PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo') ? masteredByWoo : null
+}
+
+/** What waits to be published, shown before a language is taken off, and the token of the publication that would be made. */
+export type TakeOffPlan = { waiting: PublicationDifference | null; token: string }
+
+/** What taking this language off would publish, for the person to see before the click, which gives the token back (R298). Writes nothing. */
+export async function planTakeOff(args: { productId: string; locale: ShopLocale }): Promise<CopyResult<TakeOffPlan>> {
+  const refusal = await takeOffRefusal(args.locale)
+  if (refusal) return refusal
+  return db.$transaction(async (tx): Promise<CopyResult<TakeOffPlan>> => {
+    const input = (await inputsOf(tx, [args.productId])).get(args.productId)
+    if (!input) return { ok: false, code: 'not_found', productId: args.productId, message: 'There is no such product.' }
+    const waiting = (await publicationDifferences([args.productId], new Map(), tx)).get(args.productId) ?? null
+    return { ok: true, value: { waiting, token: tokenOf(input, contentOf(input, [args.locale])) } }
+  }, { isolationLevel: 'RepeatableRead', timeout: 60_000 })
+}
+
 /**
  * TAKES A LANGUAGE OFF THE PUBLISHED PAGE (R284): under the product's lock its copy becomes a draft and the product is published without it. Not English, which every page has: a product is
  * hidden instead. Where the publication does not hold the language, nothing is written; where it cannot be made, the copy is left as it is. The copy is written whatever its state was, so that
- * it is a draft a person set and the import leaves it one. A publication is always the whole page, so `also` names what else it changed.
+ * it is a draft a person set and the import leaves it one. A publication is always the whole page, so `also` names what else it changed. `expected`: the token of the plan a person was shown;
+ * where it no longer matches, nothing is written.
  */
-export async function takeLanguageOff(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<TakenOff>> {
-  if (args.locale === SOURCE_LOCALE) return { ok: false, code: 'invalid', message: 'English cannot be taken off a page: hide the product instead.' }
-  if (!SHOP_LOCALES.includes(args.locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
-  const masters = await getProductMasterMap()
-  if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) return masteredByWoo
-  const result = await publish({ productIds: [args.productId], userId: args.userId, now: args.now }, { without: args.locale })
+export async function takeLanguageOff(args: { productId: string; locale: ShopLocale; userId: string; now: Date; expected?: string }): Promise<CopyResult<TakenOff>> {
+  const refusal = await takeOffRefusal(args.locale)
+  if (refusal) return refusal
+  const expected = args.expected === undefined ? undefined : { [args.productId]: args.expected }
+  const result = await publish({ productIds: [args.productId], userId: args.userId, now: args.now }, { without: args.locale, expected })
   if (!result.ok) return result
   const { version, changed, also = [] } = result.value[0]!
   return { ok: true, value: { version, changed, also } }

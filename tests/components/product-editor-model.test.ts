@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  afterSave, approveWarning, canTakeOff, canUnlock, carried, conflicting, copyNotes, copyState, differences, discontinuedChanged, discontinuedProblem, draftAfter, fieldsOfCopy, planLines,
+  afterSave, approveWarning, canTakeOff, canUnlock, carried, conflicting, copyNotes, copyState, differences, discontinuedChanged, discontinuedProblem, pickAfterSave, draftAfter, fieldsOfCopy, planLines,
   plainRefusal, publishedText, readOnlyNames, rebased, unsavedOf, waitingChanges,
 } from '@/components/inventory/editor/editor-model'
 import { copy, editor } from '@/tests/support/product-editor-fixtures'
@@ -93,9 +93,16 @@ test('I7, M14: what is typed while a save runs stays, over the version the save 
   // Not a conflict while the page still shows the older version.
   assert.equal(conflicting(more, copy('en', { version: 2 })), false)
   // A state change of one's own carries an edit begun meanwhile; an edit over another version stays where it is.
-  assert.equal(carried({ fields: sent, baseVersion: 2, sourceHash: null }, 2, 3)!.baseVersion, 3)
-  assert.equal(carried({ fields: sent, baseVersion: 1, sourceHash: null }, 2, 3)!.baseVersion, 1)
-  assert.equal(carried(undefined, 2, 3), undefined)
+  // N3: and the English text the copy now says it was made from.
+  const checked = { version: 3, sourceHash: 'e'.repeat(64) }
+  assert.deepEqual(carried({ fields: sent, baseVersion: 2, sourceHash: null }, 2, checked), { fields: sent, baseVersion: 3, sourceHash: 'e'.repeat(64) })
+  assert.equal(carried({ fields: sent, baseVersion: 1, sourceHash: null }, 2, checked)!.baseVersion, 1)
+  assert.equal(carried(undefined, 2, checked), undefined)
+  // N4: a choice made while a save runs stays.
+  const picked = { rule: 'keep' as const, successor: null }
+  assert.equal(pickAfterSave(picked, picked), null)
+  const since = { rule: 'gone' as const, successor: null }
+  assert.equal(pickAfterSave(since, picked), since)
 })
 
 test('M2, I3: what counts as not saved', () => {

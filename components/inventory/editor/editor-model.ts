@@ -62,9 +62,13 @@ export function afterSave(current: ShellDraft | undefined, sent: CopyFields, sav
 }
 
 /** Of a change of one's own that leaves the text alone (review, approval, the tick): an edit begun over the version before it goes on over the one after. */
-export const carried = (draft: ShellDraft | undefined, from: number, to: number): ShellDraft | undefined => (draft && draft.baseVersion === from ? { ...draft, baseVersion: to } : draft)
+export const carried = (draft: ShellDraft | undefined, from: number, to: { version: number; sourceHash: string | null }): ShellDraft | undefined =>
+  (draft && draft.baseVersion === from ? { ...draft, baseVersion: to.version, sourceHash: to.sourceHash } : draft)
 
 export type RulePick = { rule: DiscontinuedRule | 'none'; successor: ProductEditor['successor'] }
+
+/** What is chosen once a rule is saved: nothing of one's own where it is still what was sent. */
+export const pickAfterSave = (current: RulePick | null, sent: RulePick | null): RulePick | null => (current === sent ? null : current)
 
 export function discontinuedChanged(pick: RulePick | null, stored: ProductEditor['discontinued']): boolean {
   if (!pick) return false

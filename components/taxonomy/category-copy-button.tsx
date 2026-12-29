@@ -28,6 +28,10 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
   const [pending, startTransition] = useTransition()
   const [saved, setSaved] = useState<readonly ShopLocale[]>([])
   const [removing, setRemoving] = useState(false)
+  /** The drafts as they are stored: what differs was typed and not saved. */
+  const [stored, setStored] = useState<Record<ShopLocale, Draft> | null>(null)
+  const [discarding, setDiscarding] = useState(false)
+  const typed = drafts !== null && JSON.stringify(drafts) !== JSON.stringify(stored)
 
   function load() {
     setOpen(true)
@@ -38,10 +42,12 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
         const result = await getCategoryCopies(categoryId)
         if (!result.ok) return setMessage({ ok: false, text: result.message })
         setSaved(result.value.map((row) => row.locale))
-        setDrafts(Object.fromEntries(SHOP_LOCALES.map((entry) => {
+        const read = Object.fromEntries(SHOP_LOCALES.map((entry) => {
           const copy = result.value.find((row) => row.locale === entry)
           return [entry, { ...draftOf(copy), name: copy?.name ?? (entry === 'en' ? categoryName : '') }]
-        })) as Record<ShopLocale, Draft>)
+        })) as Record<ShopLocale, Draft>
+        setStored(read)
+        setDrafts(read)
       } catch {
         setMessage({ ok: false, text: NO_ANSWER })
       }
@@ -49,13 +55,17 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
   }
 
   function save() {
-    const input = categoryCopyInputOf(categoryId, locale, drafts![locale])
+    const sent = drafts![locale]
+    const input = categoryCopyInputOf(categoryId, locale, sent)
     if (!input.ok) return setMessage({ ok: false, text: input.message })
     setMessage(null)
     startTransition(async () => {
       try {
         const result = await saveCategoryCopy(input.value)
-        if (result.ok) setSaved((before) => [...before.filter((entry) => entry !== locale), locale])
+        if (result.ok) {
+          setSaved((before) => [...before.filter((entry) => entry !== locale), locale])
+          setStored((before) => before && { ...before, [locale]: sent })
+        }
         setMessage(result.ok ? { ok: true, text: `${LOCALE_NAMES[locale]} saved.` } : { ok: false, text: result.message })
       } catch {
         setMessage({ ok: false, text: NO_ANSWER })
@@ -70,7 +80,9 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
         setRemoving(false)
         if (!result.ok) return setMessage({ ok: false, text: result.message })
         setSaved((before) => before.filter((entry) => entry !== locale))
-        setDrafts((before) => before && { ...before, [locale]: { ...EMPTY_DRAFT, name: locale === 'en' ? categoryName : '' } })
+        const empty = (before: Record<ShopLocale, Draft> | null) => before && { ...before, [locale]: { ...EMPTY_DRAFT, name: locale === 'en' ? categoryName : '' } }
+        setStored(empty)
+        setDrafts(empty)
         setMessage({ ok: true, text: `${LOCALE_NAMES[locale]} removed.` })
       } catch {
         setRemoving(false)
@@ -84,7 +96,7 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
       <Button size="icon" variant="ghost" className="h-7 w-7" title="Webshop texts" aria-label={`Webshop texts of ${categoryName}`} onClick={load}>
         <Languages className="h-3.5 w-3.5" />
       </Button>
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog open={open} onOpenChange={(next) => { if (next || !typed) setOpen(next); else setDiscarding(true) }}>
         <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Webshop texts of &ldquo;{categoryName}&rdquo;</DialogTitle>
@@ -113,6 +125,15 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <ConfirmDialog
+        open={discarding}
+        onOpenChange={setDiscarding}
+        title="Discard what was typed?"
+        description={<p>Texts of this category that are not saved are lost.</p>}
+        confirmLabel="Discard"
+        destructive
+        onConfirm={() => { setDiscarding(false); setOpen(false) }}
+      />
       <ConfirmDialog
         open={removing}
         onOpenChange={setRemoving}

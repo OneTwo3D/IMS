@@ -110,3 +110,9 @@ test('M11: what will not be kept is named', () => {
   assert.deepEqual(notKept('<p>[video src="a"] and [stepper_z]</p>'), ['the shortcode [video]'])
 })
 
+test('N5: elements a browser puts in by itself are named in the source view only', () => {
+  const html = '<p><span style="color: red">a</span><font size="2">b</font><u>c</u></p>'
+  assert.deepEqual(notKept(html), ['underline'])
+  assert.deepEqual(notKept(html, { source: true }), ['span', 'font', 'underline'])
+})
+
