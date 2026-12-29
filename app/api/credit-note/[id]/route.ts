@@ -99,7 +99,8 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       rateOf,
       orderTotal: typeof payload?.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? payload.orderTotal : null,
       closingTarget: (payload?.closingTarget ?? null) as { previous?: number | null } | null,
-      roundingAccountMapped: accountingSettings ? accountingSettings.roundingDifferenceAccount.trim() !== '' : undefined,
+      // Known only while Xero is the active connector; otherwise print the target the payload carries.
+      roundingAccountMapped: accountingSettings?.connector === 'xero' ? accountingSettings.roundingDifferenceAccount.trim() !== '' : undefined,
     })
     } catch (e) {
       if (e instanceof CreditNoteDocumentRefusedError) return NextResponse.json({ error: e.message }, { status: 409 })
