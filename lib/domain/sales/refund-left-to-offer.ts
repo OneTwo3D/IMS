@@ -61,7 +61,8 @@ function shippingToOffer(
   const whole = (value: number) => toDecimal(value).toDecimalPlaces(digits).toNumber()
   const left = refundableShippingNet(toDecimal(order.shippingForeign).toNumber(), prior)
   // Start at the charge left, or where money already given back against no charge (or an order a penny short of its parts) leaves less.
-  let amount = whole(Math.max(0, Math.min(left, leftForeign + REFUND_TOTAL_EPSILON * fx, netPaidForeign(order) + toDecimal(order.netShortfallForeign).toNumber() - priorNet)))
+  const shortfall = toDecimal(order.netShortfallForeign).toNumber()
+  let amount = whole(Math.max(0, Math.min(left, leftForeign + shortfall + REFUND_TOTAL_EPSILON * fx, netPaidForeign(order) + shortfall - priorNet)))
   while (amount > 0 && !accepted(amount)) amount = whole(amount - unit)
   return Math.max(0, amount)
 }

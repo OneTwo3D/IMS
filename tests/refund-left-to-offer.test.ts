@@ -45,6 +45,16 @@ test('an order a penny short of its parts is offered the whole shipping charge; 
   assert.deepEqual(refundLeftToOffer({ ...short, totalForeign: 67.16, totalBase: 67.16 }, [refundOf(row(50))]), { shipping: 5.96, amountLeft: 0 })
 })
 
+test('two pennies short: the last of a shipping charge refunded in steps is offered whole', () => {
+  // Goods 50.00 and shipping 6.00 on a net of 55.98: after 55.90 the net has 0.08 left, the shipping charge 0.10.
+  const short = { ...large, totalForeign: 67.18, taxForeign: 11.2, totalBase: 67.18, taxBase: 11.2, shippingForeign: 6, lines: [{ totalForeign: 50 }] }
+  assert.deepEqual(refundLeftToOffer(short, [refundOf(row(50)), refundOf(row(5.9, 'shipping'))]), { shipping: 0.1, amountLeft: 0 })
+  assert.deepEqual(refundLeftToOffer(short, [refundOf(row(50)), refundOf(row(5.98, 'shipping'))]), { shipping: 0.02, amountLeft: 0 })
+  // The same order in euros.
+  const eur = { ...short, currency: 'EUR', totalBase: 58.4174, taxBase: 9.7391, fxRateToBase: 1.15 }
+  assert.deepEqual(refundLeftToOffer(eur, [refundOf(row(50, 'sale', 43.4783)), refundOf(row(5.9, 'shipping', 5.1304))]), { shipping: 0.1, amountLeft: 0 })
+})
+
 test('a currency without minor units: whole yen, never above what the server accepts', () => {
   // Rate 190: the net is 10999 against goods 10000 and shipping 1000.
   const yen = { ...noCredit, refundStatus: 'PARTIAL', currency: 'JPY', totalForeign: 13199, taxForeign: 2200, totalBase: 69.4684, taxBase: 11.5789, shippingForeign: 1000, fxRateToBase: 190 }
