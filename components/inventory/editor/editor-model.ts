@@ -274,6 +274,12 @@ export function pictureNotes(box: 'picture' | 'gallery', state: Pictures & { dra
   return [typed ? 'not saved' : null, state.refused ? 'refused' : null, blocked ? 'blocked by a check' : null].filter((note): note is string => note !== null)
 }
 
+/** What "Delete picture" adds where a description of the product shows the picture; null where none does. */
+export function deleteWarning(textIn: readonly ShopLocale[] | undefined): string | null {
+  if (!textIn?.length) return null
+  return `A description of this product shows the picture (${textIn.map((locale) => LANGUAGE_NAMES[locale]).join(', ')}). Deleting it here does not change the text: take it out there too.`
+}
+
 /** What is said once the server has taken a new order. */
 export function movedText(items: readonly { id: string; kind: string; name: string }[], orderedIds: readonly string[], movedId: string): string {
   const moved = items.find((item) => item.id === movedId)

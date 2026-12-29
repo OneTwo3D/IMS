@@ -80,3 +80,51 @@ test('a table of the text is edited in its cells, with buttons for rows, columns
   for (const name of ['Add row', 'Add column', 'Remove row', 'Remove column', 'Delete table']) assert.match(markup, new RegExp(`>${name}<`))
   assert.doesNotMatch(field({ disabled: true }), />Add row</)
 })
+
+test('a row or column that holds anything is one to ask about; an empty one is not', async () => {
+  const { holdsSomething } = await model()
+  for (const empty of ['', '<p></p>', '<p><br></p>', ' &nbsp; ', '<p><strong> </strong></p>']) assert.equal(holdsSomething(empty), false, empty)
+  for (const full of ['230', '<p>a</p>', '<img src="/a.png" alt="">', '<table><tbody><tr><td></td></tr></tbody></table>', '[gswpts_table id="1"]']) assert.equal(holdsSomething(full), true, full)
+})
+
+test('a row added under the last row of the headings goes first into the body', async () => {
+  const { withRow } = await model()
+  const headed = '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>c</td><td>d</td></tr></tbody></table>'
+  const added = withRow(headed, 0)
+  assert.equal(added, headed.replace('<tbody>', '<tbody><tr><td></td><td></td></tr>'))
+  same(added)
+  const alone = '<table><thead><tr><th>a</th></tr></thead></table>'
+  assert.equal(withRow(alone, 0), '<table><thead><tr><th>a</th></tr></thead><tbody><tr><td></td></tr></tbody></table>')
+  same(withRow(alone, 0))
+  // Between two rows of headings it stays with them.
+  const two = '<table><thead><tr><th>a</th></tr><tr><th>b</th></tr></thead></table>'
+  assert.equal(withRow(two, 0), two.replace('<tr><th>b', '<tr><td></td></tr><tr><th>b'))
+})
+
+test('a table whose rows have no cells keeps its rows and columns, so that no button throws', async () => {
+  const { parseTable } = await model()
+  const bare = '<table><tbody><tr></tr></tbody></table>'
+  same(bare)
+  assert.equal(parseTable(bare)!.regular, false)
+  const { RichTextField } = await import('@/components/inventory/editor/rich-text-field')
+  const markup = renderToStaticMarkup(React.createElement(RichTextField, { label: 'Product description', value: bare, onChange: () => {}, tables: true }))
+  for (const name of ['Add row', 'Add column', 'Remove row', 'Remove column']) assert.match(markup.match(new RegExp(`<button[^>]*aria-label="${name}, Table 1"[^>]*>`))![0], / disabled=""/)
+})
+
+test('a block goes in after the whole run of text the cursor is in, not after one word of it', async () => {
+  const { endOfRun } = await model()
+  // Hello <strong>big</strong> world, with the cursor in "Hello ".
+  assert.equal(endOfRun(['#text', 'STRONG', '#text'], 0), 3)
+  assert.equal(endOfRun(['#text', 'A', 'BR', '#text', 'P', '#text'], 1), 4)
+  assert.equal(endOfRun(['P', '#text'], 0), 1)
+  for (const block of ['H2', 'H3', 'H4', 'UL', 'OL', 'P', 'DIV', 'TABLE', 'BLOCKQUOTE', 'PRE', 'HR', 'FIGURE']) assert.equal(endOfRun(['#text', block], 0), 1, block)
+})
+
+test('a picture in the text with a button to take it out does not say it is changed only in the source view', async () => {
+  const { RichTextField } = await import('@/components/inventory/editor/rich-text-field')
+  const value = '<p><img src="https://media.example/x.webp" alt="Front"></p>'
+  const field = (over: Record<string, unknown> = {}) => renderToStaticMarkup(React.createElement(RichTextField, { label: 'Product description', value, onChange: () => {}, pictures: [], ...over }))
+  assert.match(field(), /Picture in the text/)
+  assert.doesNotMatch(field(), /changed only in the source view/)
+  assert.match(field({ disabled: true }), /changed only in the source view/)
+})

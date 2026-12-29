@@ -74,7 +74,7 @@ export type ProductEditor = {
   successor: { id: string; sku: string; name: string } | null
   /** `name`: the stored file's name. `width`, of a picture: which smaller copies there are. */
   /** `publicUrl`, of a picture: the https address a description may name, or null where the installation has none. */
-  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; name: string; bytes: number; width: number | null; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[]; publicUrl: string | null }[] }
+  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; name: string; bytes: number; width: number | null; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[]; publicUrl: string | null; textIn?: ShopLocale[] }[] }
 }
 
 const NO_PRODUCT = { ok: false, code: 'not_found', message: 'There is no such product.' } as const
@@ -122,6 +122,11 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
   const english = copies.find((copy) => copy.locale === SOURCE_LOCALE)
   const englishFields: CopyFields | null = english ? fieldsOf(english) : null
   const currentSourceHash = englishFields ? sourceHashOf(englishFields) : null
+  /** The languages whose description, in the working copy or on the newest published page, names a file of the picture's folder. */
+  const shownIn = (storageKey: string) => {
+    const folder = storageKey.slice(0, storageKey.lastIndexOf('/') + 1)
+    return SHOP_LOCALES.filter((locale) => [copies.find((copy) => copy.locale === locale), snapshot?.locales?.[locale]].some((text) => [text?.description, text?.shortDescription].some((html) => html?.includes(folder))))
+  }
   const view = (locale: ShopLocale): EditorCopy | null => {
     const copy = copies.find((row) => row.locale === locale)
     if (!copy) return null
@@ -143,7 +148,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
     }
   }
   const differences = await publicationDifferences([productId], new Map(), tx)
-  const snapshot = latest?.snapshot as { locales?: Partial<Record<ShopLocale, unknown>> } | undefined
+  const snapshot = latest?.snapshot as { locales?: Partial<Record<ShopLocale, { description?: string | null; shortDescription?: string | null }>> } | undefined
   return {
     ok: true,
     value: {
@@ -166,6 +171,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
           id: row.id, kind: row.kind as 'image' | 'download', position: row.position, name: row.storageKey.slice(row.storageKey.lastIndexOf('/') + 1), bytes: row.bytes, width: row.width,
           alt: row.alt as LocaleTexts, title: row.title as LocaleTexts,
           publicUrl: row.kind === 'image' ? textPictureAddress(row) : null,
+          textIn: row.kind === 'image' ? shownIn(row.storageKey) : [],
           shareIn: SHOP_LOCALES.filter((locale) => (copies.find((copy) => copy.locale === locale)?.seo as { shareImageMediaId?: string } | undefined)?.shareImageMediaId === row.id),
         })),
       },

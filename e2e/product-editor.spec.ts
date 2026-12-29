@@ -635,8 +635,28 @@ test('pictures are added, moved by keys and by dragging, given an alt text, made
   const thumb = (file: number) => page.locator('#box-gallery-content').getByRole('button', { name: new RegExp(`^Picture \\d of 4, .*_0*${file}[.]`) })
   await expect.poll(order).toBe('1234')
 
+  // The first move is held: nothing is announced before its answer, and what is pressed meanwhile is said and not sent.
+  let release = () => {}
+  const answered = new Promise<void>((done) => { release = done })
+  let sent = 0
+  await page.route('**/*', async (route) => {
+    if (isAction(route.request())) { sent++; await answered }
+    await route.continue()
+  })
+  const announced = page.getByText(/moved to position/)
   await thumb(3).focus()
   await page.keyboard.press('Alt+ArrowLeft')
+  await expect.poll(() => sent).toBe(1)
+  await thumb(4).focus()
+  await page.keyboard.press('Alt+ArrowLeft')
+  await expect(page.getByRole('status').filter({ hasText: 'was not moved, because the last change was still being saved' })).toBeVisible()
+  await page.getByRole('switch', { name: 'Shown in shop lists' }).click()
+  await expect(page.getByRole('status').filter({ hasText: /still being saved/ })).toHaveCount(2)
+  await expect(announced).toHaveCount(0)
+  expect(sent).toBe(1)
+  release()
+  await expect(announced).toHaveCount(1)
+  await page.unrouteAll({ behavior: 'wait' })
   await expect.poll(order).toBe('1324')
   await expect(thumb(3)).toBeFocused()
   // Nothing else is moved while the last move is being saved.
@@ -677,8 +697,9 @@ test('a table and a picture put in from the toolbar are the same saved, reloaded
   await startCopy(page, 'Table and picture')
   await save(page)
   await addPicture(page, 'Add the product picture', 'red.png', '#c00000')
+  await addPicture(page, 'Add a picture', 'plain.png', '#0000c0')
   await page.getByRole('button', { name: 'Alt text', exact: true }).click()
-  const details = page.getByRole('dialog', { name: 'Picture 1 of 1' })
+  const details = page.getByRole('dialog', { name: 'Picture 1 of 2' })
   await details.getByLabel('Alt text (English)').fill('A "red" square & more')
   await details.getByRole('button', { name: 'Save alt text' }).click()
   await expect(details.getByRole('status')).toHaveText('Saved.')
@@ -704,8 +725,17 @@ test('a table and a picture put in from the toolbar are the same saved, reloaded
   await page.keyboard.type('gone')
   await tableButton('Add column').press('Enter')
   await expect(cell(3, 3)).toBeFocused()
+  const question = (title: string) => page.getByRole('dialog', { name: title })
+  // An empty column goes without a question.
   await tableButton('Remove column').press('Enter')
+  await expect(cell(1, 3)).toHaveCount(0)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  // A row that holds something is asked about, by its number: cancel keeps the text, confirm removes it.
   await tableButton('Remove row').press('Enter')
+  await question('Remove row 3 of table 1?').getByRole('button', { name: 'Cancel' }).click()
+  await expect(cell(3, 2)).toHaveText('gone')
+  await tableButton('Remove row').press('Enter')
+  await question('Remove row 3 of table 1?').getByRole('button', { name: 'Remove the row' }).click()
   await expect(cell(3, 1)).toHaveCount(0)
   await expect(cell(2, 2)).toHaveText('60')
 
@@ -718,8 +748,9 @@ test('a table and a picture put in from the toolbar are the same saved, reloaded
   await expect(chooser).toBeVisible()
   await settled(page)
   expect(await scan()).toEqual([])
-  await chooser.getByRole('button', { name: /^Insert / }).click()
-  await expect(page.getByText('Picture: kept as it is, changed only in the source view')).toBeVisible()
+  await expect(chooser.getByText('goes into the text without one, and an alt text given later does not reach pictures already in a text')).toBeVisible()
+  await chooser.getByRole('button', { name: /square & more/ }).click()
+  await expect(page.getByText('Picture in the text', { exact: true })).toBeVisible()
   // The dialog is still fading out when the picture is already in the text.
   await expect(chooser).toHaveCount(0)
   await settled(page)
@@ -741,6 +772,13 @@ test('a table and a picture put in from the toolbar are the same saved, reloaded
 
   await page.getByRole('button', { name: 'Approve', exact: true }).click()
   await expect(page.getByText('Approved.', { exact: true })).toBeVisible()
+  // The question before the picture is deleted names the language whose description shows it.
+  await page.locator('#box-picture-content').getByRole('button', { name: 'Alt text', exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete picture' }).click()
+  await expect(page.getByText('A description of this product shows the picture (English).')).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await publishButton(page).click()
   await page.getByRole('button', { name: 'Publish now' }).click()
   await expect(page.getByText('Published, version 1.')).toBeVisible()

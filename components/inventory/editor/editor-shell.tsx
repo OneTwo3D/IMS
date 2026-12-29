@@ -10,7 +10,7 @@ import {
 import { reorderProductMedia } from '@/app/actions/product-media'
 import { setProductAttributes } from '@/app/actions/product-taxonomy'
 import type { PublicationPlan, Published, TakenOff, TakeOffPlan } from '@/lib/domain/product-master/copy/publish'
-import { SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ProductCopyView, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { SHOP_LOCALES, SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ProductCopyView, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 import type { AttributeAssignmentInput } from '@/lib/domain/product-master/taxonomy/attributes'
 import type { ProductTaxonomy } from '@/lib/domain/product-master/taxonomy/of-product'
@@ -78,6 +78,8 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
   const [mediaError, setMediaError] = useState<{ from: MediaBox; message: string } | null>(null)
   /** A new order the server has taken, said to whoever cannot see it. */
   const [moved, setMoved] = useState<string | null>(null)
+  /** A picture dialog was opened and no action has run since: it shows none of the page's answers. */
+  const [quiet, setQuiet] = useState(false)
   const [findings, setFindings] = useState<readonly Finding[]>([])
   const [together, setTogether] = useState<AddressTaken[]>([])
   const [takeOff, setTakeOff] = useState<TakeOff | null>(null)
@@ -154,6 +156,7 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
     setRefusedIn(new Set())
     setMediaError(null)
     setMoved(null)
+    setQuiet(false)
     setFindings([])
     startTransition(async () => {
       try {
@@ -410,7 +413,11 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
 
   const section = { fields, onChange: edit, readOnly, disabled: inConflict }
   const media = {
-    items: editor.media.items,
+    // A picture just put into a text that is not saved yet counts as shown, as one the stored texts show does.
+    items: editor.media.items.map((item) => {
+      const typed = SHOP_LOCALES.filter((each) => item.publicUrl && [draftOf(each)?.fields.description, draftOf(each)?.fields.shortDescription].some((value) => value?.includes(item.publicUrl!)))
+      return typed.length === 0 ? item : { ...item, textIn: SHOP_LOCALES.filter((each) => typed.includes(each) || item.textIn?.includes(each)) }
+    }),
     locale,
     drafts: mediaDrafts,
     filesReadOnly: editor.masters.media !== 'ims',
@@ -420,11 +427,10 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
     message: pending ? null : (moved ?? message),
     failure: error,
     onOpen: () => {
-      setMessage(null)
-      setError(null)
-      setMediaError(null)
-      setMoved(null)
+      // What was said before the dialog was opened stays on the page, and is not said again in the dialog.
+      setQuiet(true)
     },
+    quiet,
   }
   const mediaOf = (from: MediaBox) => ({
     ...media,

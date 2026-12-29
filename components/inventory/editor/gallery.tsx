@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
-import { LANGUAGE_NAMES } from './editor-model'
+import { deleteWarning, LANGUAGE_NAMES } from './editor-model'
 import { mediaKey, size, storedMediaText, thumbnail, type MediaItem, type MediaSectionProps } from './section-media'
 
 /**
@@ -23,6 +23,8 @@ export type PictureProps = Omit<MediaSectionProps, 'kind'> & {
   failure?: string | null
   /** A dialog is opened: what was said before is not about it. */
   onOpen: () => void
+  /** Set by `onOpen` until an action runs: the dialogs show nothing said before they were opened. */
+  quiet?: boolean
 }
 
 const picturesOf = (items: readonly MediaItem[]) => items.filter((item) => item.kind === 'image')
@@ -61,7 +63,8 @@ function Upload({ label, pending, onUpload, className, children }: { label: stri
 }
 
 /** The answers of the actions, inside a dialog. */
-function Answers({ message, error, failure }: Pick<PictureProps, 'message' | 'error' | 'failure'>) {
+function Answers({ message, error, failure, quiet }: Pick<PictureProps, 'message' | 'error' | 'failure' | 'quiet'>) {
+  if (quiet) return <p role="status" className="text-sm" />
   return (
     <>
       <p role="status" className="text-sm">{message}</p>
@@ -100,7 +103,7 @@ export function PictureDetails(props: PictureProps & { item: MediaItem }) {
           <span className="text-muted-foreground"> ({size(item.bytes)}){item.shareIn.length > 0 ? `, share picture in ${item.shareIn.map((each) => LANGUAGE_NAMES[each]).join(', ')}` : ''}</span>
         </p>
         <ReadOnlyNote filesReadOnly={filesReadOnly} textsReadOnly={textsReadOnly} locale={locale} />
-        <Answers message={props.message} error={props.error} failure={props.failure} />
+        <Answers message={props.message} error={props.error} failure={props.failure} quiet={props.quiet} />
         <div className="space-y-1">
           <Label htmlFor={id}>Alt text ({LANGUAGE_NAMES[locale]})</Label>
           <Input id={id} value={draft?.value ?? stored} disabled={textsReadOnly} onChange={(event) => props.onText(item, event.target.value)} />
@@ -122,7 +125,10 @@ export function PictureDetails(props: PictureProps & { item: MediaItem }) {
         open={deleting}
         onOpenChange={setDeleting}
         title={`Remove ${item.name}?`}
-        description={<p className="break-all">The picture is removed from this product. Nothing that is published changes: the page follows at the next publication.</p>}
+        description={<>
+          <p className="break-all">The picture is removed from this product. Nothing that is published changes: the page follows at the next publication.</p>
+          {deleteWarning(item.textIn) ? <p>{deleteWarning(item.textIn)}</p> : null}
+        </>}
         confirmLabel="Remove picture"
         destructive
         onConfirm={() => {
@@ -159,7 +165,7 @@ export function ChoosePicture(props: PictureProps & { onChosen: () => void }) {
   return (
     <>
       {pictures.length > 1 ? <p className="text-sm">A picture of the gallery becomes the product picture.</p> : <p className="text-sm">A new picture is added to the gallery first, and chosen here.</p>}
-      <Answers message={props.message} error={props.error} failure={props.failure} />
+      <Answers message={props.message} error={props.error} failure={props.failure} quiet={props.quiet} />
       <div className="flex flex-wrap gap-2">
         {pictures.slice(1).map((item) => (
           <button key={item.id} type="button" className="rounded border p-0.5" aria-label={`Make ${item.name} the product picture`} disabled={props.pending} onClick={() => { props.onChosen(); props.onOrder(movedOrder(props.items, item.id, 0), item.id) }}>

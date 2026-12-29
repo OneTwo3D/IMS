@@ -238,7 +238,8 @@ export function parseTable(html: string): Table | null {
     }
   }
   if (rows.length === 0) return null
-  const regular = rows.every((each) => each.cells.length === rows[0]!.cells.length && each.cells.every((one) => one.colSpan === 1 && one.rowSpan === 1))
+  // A row without a cell has no column to act on: such a table is changed in the source view.
+  const regular = rows[0]!.cells.length > 0 && rows.every((each) => each.cells.length === rows[0]!.cells.length && each.cells.every((one) => one.colSpan === 1 && one.rowSpan === 1))
   return { rows, regular }
 }
 
@@ -250,10 +251,20 @@ export function withCell(html: string, row: number, column: number, inner: strin
   return splice(html, cell.from, cell.to, inner)
 }
 
-/** A row of empty cells under row `row`. */
+/** Whether a cell holds something that would be lost with it: text, or anything that is more than an empty paragraph, a break or bare formatting. */
+export function holdsSomething(html: string): boolean {
+  return /<(img|table|hr|ul|ol)\b/i.test(html) || html.replace(TAG, '').replace(/&nbsp;/g, ' ').trim() !== ''
+}
+
+/** A row of empty cells under row `row`: under the last row of the headings, the first of the body. */
 export function withRow(html: string, row: number): string {
   const at = parseTable(html)!.rows[row]!
-  return splice(html, at.end, at.end, `<tr>${at.cells.map(() => empty('td')).join('')}</tr>`) // wms-connector-boundary-ok: 2026-12-29: joins empty table cells, spells no connector id.
+  const added = `<tr>${at.cells.map(() => empty('td')).join('')}</tr>` // wms-connector-boundary-ok: 2026-12-29: joins empty table cells, spells no connector id.
+  const headEnd = /^\s*<\/thead>/.exec(html.slice(at.end))?.[0]
+  if (!headEnd) return splice(html, at.end, at.end, added)
+  const under = at.end + headEnd.length
+  const body = /^\s*<tbody[^>]*>/.exec(html.slice(under))?.[0]
+  return body ? splice(html, under + body.length, under + body.length, added) : splice(html, under, under, `<tbody>${added}</tbody>`)
 }
 
 /** Without row `row`; nothing where it was the last. */
@@ -278,6 +289,18 @@ export function withoutColumn(html: string, column: number): string {
 export function pictureHtml({ src, alt }: { src: string; alt: string }): string {
   const value = (text: string) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   return sanitiseDescriptionHtml(`<p><img src="${value(src)}" alt="${value(alt)}"></p>`).trim()
+}
+
+const BLOCK_NAMES = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'DIV', 'BLOCKQUOTE', 'PRE', 'HR', 'TABLE', 'FIGURE'])
+
+/**
+ * Where an area is cut for a block to go in, given the names of its top nodes and the one the cursor is in: after that block, or, where the cursor is in text that no paragraph holds, after the
+ * whole run of it, so that a sentence is never cut in two.
+ */
+export function endOfRun(names: readonly string[], index: number): number {
+  let end = index + 1
+  if (!BLOCK_NAMES.has(names[index]!.toUpperCase())) while (end < names.length && !BLOCK_NAMES.has(names[end]!.toUpperCase())) end++
+  return end
 }
 
 /** Where the cursor stood: the segment, and what of it is before and after the block the cursor was in. */

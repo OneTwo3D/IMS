@@ -156,3 +156,28 @@ test('where brand, categories, tags and attributes cannot be read, the boxes are
   assert.match(markup, /Reason one\./)
   assert.equal((markup.match(/Reason two\./g) ?? []).length, 3)
 })
+
+test('a move is announced with the place among its own kind', async () => {
+  const { movedText } = await model()
+  const items = [{ id: 'd', kind: 'download', name: 'manual.pdf' }, { id: 'a', kind: 'image', name: 'a.webp' }, { id: 'b', kind: 'image', name: 'b.webp' }, { id: 'c', kind: 'image', name: 'c.webp' }]
+  assert.equal(movedText(items, ['d', 'c', 'a', 'b'], 'c'), 'c.webp moved to position 1 of 3.')
+  assert.equal(movedText(items, ['d', 'a', 'c', 'b'], 'b'), 'b.webp moved to position 3 of 3.')
+  assert.equal(movedText(items, ['d', 'a', 'b', 'c'], 'd'), 'manual.pdf moved to position 1 of 1.')
+  assert.equal(movedText(items, ['a'], 'gone'), 'Moved.')
+})
+
+test('an older answer of the page is not said in a picture dialog opened afterwards', async () => {
+  const { PictureDetails, ChoosePicture } = await import('@/components/inventory/editor/gallery')
+  const items = [picture('one'), picture('two')]
+  const older = props(items, { quiet: true, error: 'Not uploaded.', failure: 'Not saved.', message: 'Saved.' })
+  for (const element of [React.createElement(PictureDetails, { ...older, item: items[0]! }), React.createElement(ChoosePicture, { ...older, onChosen: nothing })]) {
+    assert.doesNotMatch(html(element), /Not uploaded|Not saved\.|Saved\./)
+  }
+})
+
+test('the question before a picture is deleted names the languages whose description shows it', async () => {
+  const { deleteWarning } = await model()
+  assert.equal(deleteWarning(undefined), null)
+  assert.equal(deleteWarning([]), null)
+  assert.equal(deleteWarning(['en', 'de']), 'A description of this product shows the picture (English, German). Deleting it here does not change the text: take it out there too.')
+})

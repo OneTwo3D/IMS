@@ -211,6 +211,12 @@ test('brand, tags and attributes of one product from the webshop tab', { skip },
       const value = await read()
       assert.deepEqual(value.data.variants.map((variant) => variant.taxInclusive), [true])
       assert.equal(value.media.items[0]!.publicUrl, `https://media.example/files/p/${product}/abc/a-name_01-640.webp`)
+      // Which descriptions show the picture, in a working copy or on the published page: what "Delete picture" warns of.
+      assert.deepEqual(value.media.items[0]!.textIn, [])
+      const shown = `<p><img src="https://media.example/files/p/${product}/abc/a-name_01-640.webp" alt=""></p>`
+      await db.productCopy.create({ data: { productId: product, locale: 'de', name: 'n', slug: `${RUN}-textin-de`, description: shown, specs: [], seo: {}, state: 'DRAFT', origin: 'person' } })
+      assert.deepEqual((await read()).media.items[0]!.textIn, ['de'])
+      await db.productCopy.deleteMany({ where: { productId: product, locale: 'de' } })
       // A text may only name an https picture: an address the cleaning would drop is none.
       for (const base of ['http://media.example', '']) {
         process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = base

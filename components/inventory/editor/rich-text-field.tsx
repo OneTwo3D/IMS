@@ -13,15 +13,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { safePublicAddress } from '@/lib/domain/product-master/copy/sanitise'
 
 import {
-  editedHtml, insertBlock, joinSegments, lockedBlock, NEW_TABLE, notKept, parseTable, pastedHtml, pictureHtml, splitRichText, withCell, withColumn, withoutColumn, withoutRow, withRow,
+  editedHtml, endOfRun, holdsSomething, insertBlock, joinSegments, lockedBlock, NEW_TABLE, notKept, parseTable, pastedHtml, pictureHtml, splitRichText, withCell, withColumn, withoutColumn, withoutRow, withRow,
   type InsertPoint, type Segment, type Table,
 } from './rich-text-model'
 
 /** A picture of the product that a text may hold. `src`: its public https address, null where there is none. `alt`: the stored alt text of the open language. */
 export type TextPicture = { id: string; name: string; alt: string; thumb: string; src: string | null }
 
-/** Where to put the focus once a changed table is drawn: a cell of the table that is `table`th in the text, or the text where it is gone. */
-type CellFocus = { table: number; row: number; column: number }
+/**
+ * Where to put the focus once a changed text is drawn: a cell of the table that is `table`th in the text, or an area between the blocks, with the cursor after its first `after` top nodes.
+ */
+type CellFocus = { table: number; row: number; column: number } | { segment: number; after?: number }
 
 /** The paragraph styles of the box over the field, and its buttons in their order. The button without a command opens the link form. */
 const BLOCKS = [['p', 'Paragraph'], ['h2', 'Heading 2'], ['h3', 'Heading 3'], ['h4', 'Heading 4']] as const
@@ -83,16 +85,24 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
   const [picking, setPicking] = useState<{ point: InsertPoint | null } | null>(null)
   const [said, setSaid] = useState('')
   const root = useRef<HTMLDivElement>(null)
-  const goTo = useRef<CellFocus | 'text' | null>(null)
+  const goTo = useRef<CellFocus | null>(null)
   useEffect(() => {
     const to = goTo.current
     if (!to) return
     goTo.current = null
-    root.current?.querySelector<HTMLElement>(to === 'text' ? '[data-segment]' : `[data-cell="${to.table}-${to.row}-${to.column}"]`)?.focus()
+    const find = (selector: string) => root.current?.querySelector<HTMLElement>(selector)
+    if ('segment' in to) {
+      const element = find(`[data-segment="${to.segment}"]:not([data-cell])`)
+      element?.focus()
+      if (element && to.after !== undefined) window.getSelection()?.collapse(element, Math.min(to.after, element.childNodes.length))
+      return
+    }
+    // A cell that is not typed in (it holds a picture) has no field: one beside it, else another of the table.
+    ;(find(`[data-cell="${to.table}-${to.row}-${to.column}"]`) ?? find(`[data-cell^="${to.table}-${to.row}-"]`) ?? find(`[data-cell^="${to.table}-"]`) ?? find('[data-segment]'))?.focus()
   }, [state.generation])
 
   /** A change of the blocks themselves: the text is read anew and every area drawn again. */
-  function replace(next: string, focus: CellFocus | 'text') {
+  function replace(next: string, focus: CellFocus) {
     goTo.current = focus
     area.current = null
     range.current = null
@@ -116,12 +126,25 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
     if (!block) return null
     const holder = document.createElement('div')
     const children = [...element.childNodes]
-    const cut = children.indexOf(block as ChildNode) + 1
+    const cut = endOfRun(children.map((node) => node.nodeName), children.indexOf(block as ChildNode))
     const html = (nodes: ChildNode[]) => {
       holder.replaceChildren(...nodes.map((node) => node.cloneNode(true)))
       return editedHtml(holder.innerHTML)
     }
     return { segment, before: html(children.slice(0, cut)), after: html(children.slice(cut)) }
+  }
+
+  /** Puts a block in; the area after it. */
+  function put(point: InsertPoint | null, block: string): { next: string; after: number } {
+    const before = point ? joinSegments(state.segments.slice(0, point.segment)) + point.before : joinSegments(state.segments)
+    return { next: insertBlock(state.segments, point, block), after: splitRichText(before + block).length - 1 }
+  }
+
+  /** Takes the block at `index` out; the cursor goes to the end of what stood before it. */
+  function takeOut(index: number) {
+    const holder = document.createElement('template')
+    holder.innerHTML = state.segments[index - 1]?.html ?? ''
+    replace(withSegment(index, ''), { segment: Math.max(0, index - 1), after: holder.content.childNodes.length })
   }
 
   const tableCount = (html: string) => (html.match(/^<table>/) ? 1 : 0)
@@ -284,7 +307,7 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
               if (!table) {
                 const src = /^<p><img src="([^"]*)"[^>]*><\/p>$/.exec(segment.html)?.[1]
                 const own = src === undefined ? undefined : pictures?.find((picture) => picture.src === src.replace(/&amp;/g, '&'))
-                return <Locked key={key} html={segment.html} picture={own} onRemove={src !== undefined && pictures && !disabled ? () => { setSaid('Picture removed from the text.'); replace(withSegment(index, ''), 'text') } : undefined} />
+                return <Locked key={key} html={segment.html} picture={own} onRemove={src !== undefined && pictures && !disabled ? () => { setSaid('Picture removed from the text.'); takeOut(index) } : undefined} />
               }
               const ordinal = tableSegments.indexOf(index)
               return (
@@ -306,7 +329,8 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
                   }}
                   onShape={(html, row, column, what) => {
                     setSaid(what)
-                    replace(withSegment(index, html), html ? { table: ordinal, row, column } : 'text')
+                    if (html) replace(withSegment(index, html), { table: ordinal, row, column })
+                    else takeOut(index)
                   }}
                 />
               )
@@ -336,6 +360,7 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
             <DialogTitle>Insert a picture</DialogTitle>
           </DialogHeader>
           <p className="text-sm">It goes in after the paragraph the cursor was in, or at the end, with its saved alt text in {language}.</p>
+          {(pictures ?? []).some((picture) => picture.src && !picture.alt) ? <p className="text-sm">A picture marked “No alt text in {language}” goes into the text without one, and an alt text given later does not reach pictures already in a text.</p> : null}
           <ul className="grid max-h-80 grid-cols-2 gap-2 overflow-y-auto sm:grid-cols-3">
             {(pictures ?? []).map((picture) => (
               <li key={picture.id}>
@@ -347,7 +372,8 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
                     const { point } = picking!
                     setPicking(null)
                     setSaid('Picture added to the text.')
-                    replace(insertBlock(state.segments, point, pictureHtml({ src: picture.src!, alt: picture.alt })), 'text')
+                    const { next, after } = put(point, pictureHtml({ src: picture.src!, alt: picture.alt }))
+                    replace(next, { segment: after })
                   }}
                 >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -383,12 +409,25 @@ function TableBlock({ ordinal, segment, html, table, disabled, onCell, onShape, 
 }) {
   const [at, setAt] = useState<{ row: number; column: number } | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [removing, setRemoving] = useState<'row' | 'column' | null>(null)
+  // Which cells are typed in is decided when the table is drawn: a shortcode typed into a cell does not take the field away under the person's hands.
+  const [editable] = useState(() => table.rows.map((each) => each.cells.map((cell) => cell.editable)))
   const row = at?.row ?? table.rows.length - 1
   const column = at?.column ?? table.rows[row]!.cells.length - 1
   const name = `Table ${ordinal + 1}`
   const shaped = (next: string, toRow: number, toColumn: number, what: string) => {
     const size = parseTable(next)
     onShape(next, toRow, toColumn, size ? `${what}: ${size.rows.length} rows, ${size.rows[0]!.cells.length} columns.` : 'Table removed from the text.')
+  }
+  const takeAway = (what: 'row' | 'column') => {
+    if (what === 'row') shaped(withoutRow(html, row), Math.max(0, row - 1), column, 'Row removed')
+    else shaped(withoutColumn(html, column), row, Math.max(0, column - 1), 'Column removed')
+  }
+  /** Asks first where a cell that would go holds something: nothing brings it back. */
+  const remove = (what: 'row' | 'column') => {
+    const going = what === 'row' ? table.rows[row]!.cells : table.rows.map((each) => each.cells[column]!)
+    if (going.some((cell) => holdsSomething(cell.html))) setRemoving(what)
+    else takeAway(what)
   }
   const tool = (text: string, run: () => void, off = false) => (
     <Button type="button" size="sm" variant="outline" disabled={off} aria-label={`${text}, ${name}`} onClick={run}>{text}</Button>
@@ -404,7 +443,7 @@ function TableBlock({ ordinal, segment, html, table, disabled, onCell, onShape, 
                   const Cell = cell.tag
                   return (
                     <Cell key={c} colSpan={cell.colSpan} rowSpan={cell.rowSpan} className={`border p-0 text-left align-top ${cell.tag === 'th' ? 'bg-muted font-semibold' : ''}`}>
-                      {cell.editable ? (
+                      {editable[r]?.[c] ? (
                         <Area
                           segment={segment}
                           cell={`${ordinal}-${r}-${c}`}
@@ -428,12 +467,21 @@ function TableBlock({ ordinal, segment, html, table, disabled, onCell, onShape, 
         <div className="flex flex-wrap gap-1">
           {tool('Add row', () => shaped(withRow(html, row), row + 1, column, 'Row added'), !table.regular)}
           {tool('Add column', () => shaped(withColumn(html, column), row, column + 1, 'Column added'), !table.regular)}
-          {tool('Remove row', () => shaped(withoutRow(html, row), Math.max(0, row - 1), column, 'Row removed'), !table.regular || table.rows.length === 1)}
-          {tool('Remove column', () => shaped(withoutColumn(html, column), row, Math.max(0, column - 1), 'Column removed'), !table.regular || table.rows[0]!.cells.length === 1)}
+          {tool('Remove row', () => remove('row'), !table.regular || table.rows.length === 1)}
+          {tool('Remove column', () => remove('column'), !table.regular || table.rows[0]!.cells.length === 1)}
           {tool('Delete table', () => setDeleting(true))}
         </div>
       )}
       {!disabled && !table.regular ? <p className="text-xs text-muted-foreground">This table has joined or uneven cells: rows and columns are changed in the source view.</p> : null}
+      <ConfirmDialog
+        open={removing !== null}
+        onOpenChange={(open) => { if (!open) setRemoving(null) }}
+        title={`Remove ${removing === 'column' ? `column ${column + 1}` : `row ${row + 1}`} of ${name.toLowerCase()}?`}
+        description="What its cells hold is taken out of the text. Undo does not bring it back; leaving the text unsaved does."
+        confirmLabel={removing === 'column' ? 'Remove the column' : 'Remove the row'}
+        destructive
+        onConfirm={() => { const what = removing!; setRemoving(null); takeAway(what) }}
+      />
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -527,7 +575,7 @@ function Locked({ html, picture, onRemove }: { html: string; picture?: TextPictu
   const [removing, setRemoving] = useState(false)
   return (
     <div className="rounded-md border border-dashed border-border bg-muted px-3 py-2 text-sm">
-      <p className="font-medium">{label}: kept as it is, changed only in the source view</p>
+      <p className="font-medium">{onRemove ? `${label} in the text` : `${label}: kept as it is, changed only in the source view`}</p>
       {/* The staff address of the same file: the editor page loads nothing from the public one. */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       {picture ? <img src={picture.thumb} alt={picture.alt} width={160} height={160} className="my-1 max-h-40 w-auto object-contain" /> : null}
