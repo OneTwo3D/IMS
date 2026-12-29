@@ -286,7 +286,7 @@ export async function analyseProductMasterImport(port: ProductMasterReadPort, op
   const state = await readState(skus, gtins)
   const analysis = analyse(snapshot, state, options)
   const slugBehind = [...analysis.plan.findings.publishedBehind]
-  analysis.plan.findings.publishedBehind = [...slugBehind, ...(await publishedBehindLines(analysis.intents, state.masters, analysis.plan.complete, options))]
+  analysis.plan.findings.publishedBehind = [...slugBehind, ...(await publishedBehindLines(analysis.intents, state.masters, analysis.plan.complete, options, state.published))]
   return { snapshot, state, slugBehind, ...analysis }
 }
 
@@ -294,8 +294,10 @@ export async function analyseProductMasterImport(port: ProductMasterReadPort, op
  * The published products of this run whose publication is not what would be published now, by the one function the editor asks too (publicationDifferences): texts, pictures and downloads,
  * brand, categories, tags and attributes, and a language the publication holds that the shop no longer shows. Judged on what the IMS holds at the time of asking.
  */
-export async function publishedBehindLines(intents: ImportIntents, masters: ImportState['masters'], complete: boolean, options: PlanOptions): Promise<Finding[]> {
+export async function publishedBehindLines(intents: ImportIntents, masters: ImportState['masters'], complete: boolean, options: PlanOptions, published?: ReadonlySet<string>): Promise<Finding[]> {
+  // `published`: the products known to have a publication, where the caller has read that; nothing is asked of the others.
   const items = selectedFamilies(intents.families, options).filter((family) => family.inShop).flatMap((family) => [family, ...family.variants])
+    .filter((item) => !published || published.has(item.productId))
   // Only from a complete read, only of a product the shop shows at all (one it does not is listed as withdrawn), and only of a language whose text the shop masters.
   const removed = new Map(items.map((item) => [item.productId, complete && item.shownIn.length > 0
     ? SHOP_LOCALES.filter((locale) => !item.shownIn.includes(locale) && masters[locale === SOURCE_LOCALE ? 'content' : 'translations'] === 'woo')
