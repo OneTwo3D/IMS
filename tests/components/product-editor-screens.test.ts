@@ -16,6 +16,8 @@ const html = (element: React.ReactElement) => renderToStaticMarkup(element)
 /** The opening tag of the button that reads `label`, or null where there is none. */
 const button = (markup: string, label: string): string | null => {
   for (const match of markup.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)) {
+    // The heading of a box is a button too.
+    if (match[0].slice(0, match[0].indexOf('>')).includes('aria-controls="box-')) continue
     if (match[1]!.replace(/<[^>]*>/g, '') === label) return match[0].slice(0, match[0].indexOf('>') + 1)
   }
   return null
@@ -40,10 +42,10 @@ async function bar(over: Record<string, unknown> = {}) {
 test('nothing is sent on, approved or published over something typed and not saved', async () => {
   const saved = await bar()
   for (const label of ['Send to review', 'Approve', 'Publish']) assert.equal(enabled(saved, label), true, label)
-  assert.equal(enabled(saved, 'Save English'), false)
+  assert.equal(enabled(saved, 'Save draft'), false)
   const typed = await bar({ unsaved: true, canSave: true })
   for (const label of ['Send to review', 'Approve', 'Publish', 'Hide from the webshop']) assert.equal(enabled(typed, label), false, label)
-  assert.equal(enabled(typed, 'Save English'), true)
+  assert.equal(enabled(typed, 'Save draft'), true)
 })
 
 test('a language is taken off only where the published page shows it, never English', async () => {
@@ -110,7 +112,7 @@ test('the two tabs of a product are full page loads, so that the editor gets its
   const { ProductTabs } = await import('@/components/inventory/editor/product-tabs')
   const markup = html(React.createElement(ProductTabs, { productId: 'p1', current: 'editor' }))
   assert.match(markup, /<a[^>]*href="\/inventory\/p1"/)
-  assert.match(markup, /<a[^>]*aria-current="page"[^>]*>Webshop page<\/a>|<a[^>]*href="\/inventory\/p1\/editor"[^>]*aria-current="page"/)
+  assert.match(markup, /<a[^>]*aria-current="page"[^>]*>Webshop<\/a>|<a[^>]*href="\/inventory\/p1\/editor"[^>]*aria-current="page"/)
 })
 
 test('categories: the first added is the primary, a removed primary passes on, and nothing is offered while WooCommerce masters them', async () => {
@@ -122,7 +124,7 @@ test('categories: the first added is the primary, a removed primary passes on, a
   const readOnly = html(React.createElement(ProductCategories, { ...props, readOnly: true }))
   assert.match(readOnly, /Parts &gt; Nozzles/)
   assert.match(readOnly, /Read only: WooCommerce is the master/)
-  assert.doesNotMatch(readOnly, /<select|<button/)
+  assert.doesNotMatch(readOnly.replace(/<h2[\s\S]*?<\/h2>/, ''), /<select|<button/)
   const writable = html(React.createElement(ProductCategories, { ...props, readOnly: false }))
   assert.match(writable, /<select/)
   assert.match(writable, /aria-label="Remove the category Parts &gt; Nozzles"/)

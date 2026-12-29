@@ -224,3 +224,37 @@ export function discontinuedProblem(discontinued: ProductEditor['discontinued'])
     ? 'To put right: this product redirects, but it has no successor (it may have been deleted). Choose one, or another rule.'
     : null
 }
+
+export type Finding = { code: string; severity: 'block' | 'warn'; detail: string }
+
+/** The id of the field a finding of the SEO check is about. */
+export function findingField(code: string): string {
+  if (code.startsWith('title_')) return 'copy-title'
+  if (code.startsWith('description_')) return 'copy-search-description'
+  if (code.startsWith('canonical_')) return 'copy-canonical'
+  if (code === 'alt_missing') return 'box-gallery-title'
+  if (code === 'no_internal_link') return 'field-description'
+  return 'copy-title'
+}
+
+/** The words of a formatted text, without its elements. */
+export function plainText(html: string): string {
+  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ', '#39': "'" }
+  return html.replace(/<[^>]*>/g, ' ').replace(/&(amp|lt|gt|quot|nbsp|#39);/g, (_, name: string) => named[name]!).replace(/\s+/g, ' ').replace(/ ([.,;:!?])/g, '$1').trim()
+}
+
+/** The fields a refusal of the server names (`fields.<name>: ...`), by their first part. */
+export function refusedFields(message: string): Set<string> {
+  return new Set([...message.matchAll(/fields\.([A-Za-z]+)/g)].map((match) => match[1]!))
+}
+
+const FIELDS_OF: Record<string, readonly string[]> = { description: ['field-description'], shortDescription: [], specs: [], seo: ['copy-title', 'copy-search-description', 'copy-keyphrase', 'copy-canonical'] }
+
+/** What a box (or a tab) holding these fields says while it is closed: something typed there and not saved, a refusal about it, a finding that blocks approval. */
+export function boxNotes(names: readonly string[], state: { fields: CopyFields; stored: CopyFields; typed: boolean; refused: ReadonlySet<string>; findings: readonly Finding[] }): string[] {
+  const [mine, stored] = [plain(state.fields), plain(state.stored)]
+  const changed = state.typed && names.some((name) => canonical(mine[name as keyof CopyFields]) !== canonical(stored[name as keyof CopyFields]))
+  const refused = names.some((name) => state.refused.has(name))
+  const blocked = state.findings.some((finding) => finding.severity === 'block' && names.some((name) => FIELDS_OF[name]?.includes(findingField(finding.code))))
+  return [changed ? 'not saved' : null, refused ? 'refused' : null, blocked ? 'blocked by a check' : null].filter((note): note is string => note !== null)
+}

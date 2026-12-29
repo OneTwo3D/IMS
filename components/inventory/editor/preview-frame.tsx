@@ -9,8 +9,7 @@ import { LANGUAGE_NAMES } from './editor-model'
  */
 export function PreviewFrame({ productId, locale, version, downloads }: { productId: string; locale: ShopLocale; version: number | null; downloads: ProductEditor['media']['items'] }) {
   return (
-    <section aria-labelledby="editor-preview" className="space-y-2">
-      <h2 id="editor-preview" className="text-lg font-semibold">Preview, {LANGUAGE_NAMES[locale]}</h2>
+    <div className="min-w-0 space-y-2">
       {version === null ? <p className="text-sm text-muted-foreground">There is no saved text in {LANGUAGE_NAMES[locale]} to preview.</p> : (
         <>
           <p className="text-sm text-muted-foreground">The saved text. What is typed and not saved is not in it.</p>
@@ -36,6 +35,6 @@ export function PreviewFrame({ productId, locale, version, downloads }: { produc
           </ul>
         </div>
       ) : null}
-    </section>
+    </div>
   )
 }

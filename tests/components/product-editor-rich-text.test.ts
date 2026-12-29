@@ -73,15 +73,18 @@ test('the field: named commands, a source switch, editable areas with a name, an
   const calls: string[] = []
   const html = renderToStaticMarkup(React.createElement(RichTextField, { label: 'Description', value: RICH, onChange: (value: string) => calls.push(value) }))
   assert.deepEqual(calls, [], 'opening a text does not change it')
-  for (const name of ['Paragraph', 'Heading 2', 'Heading 3', 'Heading 4', 'Bold', 'Italic', 'Bulleted list', 'Numbered list', 'Link', 'Undo']) assert.match(html, new RegExp(`<button[^>]*>${name}</button>`))
-  assert.match(html, /<button[^>]*aria-pressed="false"[^>]*>Source<\/button>/)
+  // The paragraph styles are a box; the rest are icons, each with its name.
+  for (const name of ['Paragraph', 'Heading 2', 'Heading 3', 'Heading 4']) assert.match(html, new RegExp(`<option[^>]*>${name}</option>`))
+  assert.match(html, /<select aria-label="Paragraph style"/)
+  for (const name of ['Bold', 'Italic', 'Bulleted list', 'Numbered list', 'Link', 'Remove link', 'Undo']) assert.match(html, new RegExp(`<button[^>]*aria-label="${name}"[^>]*><svg`))
+  assert.match(html, /<button[^>]*aria-label="Source"[^>]*aria-pressed="false"/)
   assert.match(html, /role="textbox" aria-multiline="true" aria-label="Description, part 1"/)
   assert.match(html, /contentEditable="true"/i)
   assert.match(html, /Table: kept as it is/)
   assert.ok(!html.includes('<table>') && !html.includes('<img'), 'kept blocks are not drawn as markup')
   const off = renderToStaticMarkup(React.createElement(RichTextField, { label: 'Description', value: '<p>a</p>', onChange: () => {}, disabled: true }))
   assert.match(off, /contentEditable="false"/i)
-  assert.match(off, /<button[^>]*disabled=""[^>]*>Bold<\/button>/)
+  assert.match(off, /<button[^>]*disabled=""[^>]*aria-label="Bold"|<button[^>]*aria-label="Bold"[^>]*disabled=""/)
 })
 
 test('I2: a run of non-breaking spaces does not freeze the field', () => {

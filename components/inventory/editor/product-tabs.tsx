@@ -5,7 +5,7 @@
 export function ProductTabs({ productId, current }: { productId: string; current: 'product' | 'editor' }) {
   const tabs = [
     { key: 'product', href: `/inventory/${productId}`, label: 'Product' },
-    { key: 'editor', href: `/inventory/${productId}/editor`, label: 'Webshop page' },
+    { key: 'editor', href: `/inventory/${productId}/editor`, label: 'Webshop' },
   ]
   return (
     <nav aria-label="Product pages" className="flex gap-1 border-b">

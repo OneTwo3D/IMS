@@ -8,6 +8,8 @@ import { setProductCategories } from '@/app/actions/product-taxonomy'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 
+import { Box } from './box'
+
 export type ProductCategoriesProps = {
   productId: string
   /** Every category, with its full path. */
@@ -61,8 +63,8 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
   }
 
   return (
-    <section aria-labelledby="editor-categories" className="space-y-2">
-      <h2 id="editor-categories" className="text-lg font-semibold">Categories</h2>
+    <Box id="categories" title="Categories" count={selected.length} notes={error ? ['refused'] : []}>
+    <div className="space-y-2">
       {readOnly
         ? <p className="text-sm text-muted-foreground">Read only: WooCommerce is the master of brands, categories, tags and attributes (group taxonomy).</p>
         : <p className="text-sm text-muted-foreground">The primary category is also the category of the IMS reports. A change is saved at once.</p>}
@@ -98,6 +100,7 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
       )}
       <p aria-live="polite" role="status" className="text-sm">{[message, ignored].filter(Boolean).join(' ')}</p>
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
-    </section>
+    </div>
+    </Box>
   )
 }

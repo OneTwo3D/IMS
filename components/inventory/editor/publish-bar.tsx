@@ -1,17 +1,22 @@
 'use client'
 
 import { useState } from 'react'
+import { Eye } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { ToneBadge } from '@/components/ui/status-badge'
+import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import type { PublicationDifference } from '@/lib/domain/product-master/copy/publish'
 import type { AddressTaken, ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 
-import { allWoo, approveWarning, canTakeOff, canUnlock, copyNotes, copyState, FIELD_LABELS, LANGUAGE_NAMES, readOnlyNames, waitingChanges } from './editor-model'
+import { Box, reveal } from './box'
+import { PreviewFrame } from './preview-frame'
 
-export type Finding = { code: string; severity: 'block' | 'warn'; detail: string }
+import { allWoo, approveWarning, canTakeOff, canUnlock, copyNotes, copyState, FIELD_LABELS, LANGUAGE_NAMES, findingField, readOnlyNames, waitingChanges, type Finding } from './editor-model'
+
 /** What the dialog before a language is taken off shows. `again`: why it is shown a second time. */
 export type TakeOff = { locale: ShopLocale; waiting: PublicationDifference | null; token: string; again: string | null }
 
@@ -63,92 +68,132 @@ export function PublishBar(props: PublishBarProps) {
   const warning = approveWarning(editor, locale)
   const readOnly = editor.readOnly[locale]
   const [confirm, setConfirm] = useState<'hide' | 'unlock' | 'approve' | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+  const formatDateTime = useFormatDateTime()
   const changedEnglish = copy?.changedSourceFields?.map((field) => FIELD_LABELS[field] ?? field).join(', ')
   const idle = !pending && !unsaved
   const off = props.takeOff
   const offWaiting = off ? waitingChanges(off.waiting, off.locale) : null
 
+  const blocking = props.findings.filter((finding) => finding.severity === 'block').length
+  const warnings = props.findings.length - blocking
+  const notes = [props.error ? 'refused' : null, blocking > 0 ? 'blocked by a check' : null, unsaved ? 'not saved' : null].filter((note): note is string => note !== null)
+  const row = 'flex flex-wrap items-center justify-between gap-2'
+
   return (
-    <section aria-label="Publishing" className="space-y-3 rounded-lg border bg-card p-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">{language}:</span>
-        <ToneBadge tone={state.tone}>{state.text}</ToneBadge>
-        {publication ? <ToneBadge tone="success">{`Published, version ${publication.version}`}</ToneBadge> : <ToneBadge tone="neutral">Not published</ToneBadge>}
-        {publication ? <span className="text-sm text-muted-foreground">on the page: {publication.languages.map((each) => LANGUAGE_NAMES[each]).join(', ')}</span> : null}
-        {waiting.publishable ? <ToneBadge tone="warning">Changes waiting</ToneBadge> : null}
-        {editor.hidden ? <ToneBadge tone="warning">Hidden by a person</ToneBadge> : null}
+    <Box id="publish" title="Publish" notes={notes}>
+      <div className="space-y-3">
+        <div className={row}>
+          <Button type="button" size="sm" variant="outline" onClick={() => setPreviewing(true)}><Eye aria-hidden="true" />Preview</Button>
+          <Button type="button" size="sm" variant="outline" aria-label={`Save draft (${language})`} {...KEEP} disabled={pending || !props.canSave} onClick={props.onSave}>Save draft</Button>
+        </div>
+
+        <dl className="space-y-1 text-sm">
+          <div className={row}><dt>State</dt><dd><ToneBadge tone={state.tone}>{state.text}</ToneBadge></dd></div>
+          <div className={row}><dt>Webshop page</dt><dd>{publication ? <ToneBadge tone="success">{`Published, version ${publication.version}`}</ToneBadge> : <ToneBadge tone="neutral">Not published</ToneBadge>}</dd></div>
+          {publication ? (
+            <>
+              <div className={row}><dt>Last published</dt><dd className="font-semibold">{formatDateTime(publication.publishedAt, { day: 'numeric', month: 'short', year: 'numeric' })}</dd></div>
+              <div className={row}><dt>On the page</dt><dd className="text-muted-foreground">{publication.languages.map((each) => LANGUAGE_NAMES[each]).join(', ')}</dd></div>
+            </>
+          ) : null}
+          <div className={row}>
+            <dt>Checks</dt>
+            <dd>
+              {props.findings.length > 0
+                ? <button type="button" className="underline" onClick={() => reveal('publish-findings')}>{blocking} blocking, {warnings} {warnings === 1 ? 'warning' : 'warnings'}</button>
+                : <span className="text-muted-foreground">Run at approval</span>}
+            </dd>
+          </div>
+        </dl>
+        <div className="flex flex-wrap gap-2 empty:hidden">
+          {waiting.publishable ? <ToneBadge tone="warning">Changes waiting</ToneBadge> : null}
+          {editor.hidden ? <ToneBadge tone="warning">Hidden by a person</ToneBadge> : null}
+        </div>
+
+        {copyNotes(copy).map((note) => (
+          <p key={note.text} className="text-sm"><ToneBadge tone={note.tone}>Note</ToneBadge> {note.text}</p>
+        ))}
+        {waiting.publishable ? (
+          <div className="text-sm">
+            <p>Publishing would change:</p>
+            <ul className="list-disc pl-5">{waiting.lines.map((line) => <li key={line}>{line}</li>)}</ul>
+          </div>
+        ) : null}
+        {waiting.notes.map((note) => <p key={note} className="text-sm">{note}</p>)}
+        {editor.notShown.length > 0 ? (
+          <div className="text-sm">
+            <p>The webshop does not show this product:</p>
+            <ul className="list-disc pl-5">{editor.notShown.map((reason) => <li key={`${reason.code} ${reason.why}`}>{reason.why}</li>)}</ul>
+          </div>
+        ) : null}
+        {readOnly.fields.length > 0 && readOnly.groups.length > 0 ? (
+          <p className="text-sm text-muted-foreground">Read only here, because WooCommerce is the master of them: {readOnlyNames(readOnly.groups)}.{readOnly.note ? ` ${readOnly.note}` : ''}</p>
+        ) : null}
+
+        {copy?.stale ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="h-4 w-4" checked={props.checked} onChange={(event) => props.onChecked(event.target.checked)} />
+              Checked against the English text
+            </label>
+            <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle || !props.checked} onClick={props.onMarkChecked}>Mark as checked</Button>
+          </div>
+        ) : null}
+        {warning ? <p id="approve-warning" className="text-sm">{warning}</p> : null}
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle || !copy || copy.state !== 'DRAFT'} onClick={props.onSubmit}>Send to review</Button>
+          <Button type="button" size="sm" variant="outline" {...KEEP} aria-describedby={warning ? 'approve-warning' : undefined} disabled={!idle || !copy || (copy.state === 'APPROVED' && !copy.stale)} onClick={() => (copy?.stale ? setConfirm('approve') : props.onApprove())}>Approve</Button>
+          {copy && copy.state !== 'DRAFT' ? <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle} onClick={props.onReturnToDraft}>Back to draft</Button> : null}
+          {canTakeOff(editor, locale) ? <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle || allWoo(editor)} onClick={props.onAskTakeOff}>Take {language} off the page</Button> : null}
+          {canUnlock(editor, locale) ? <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle} onClick={() => setConfirm('unlock')}>Give {language} back to the import</Button> : null}
+        </div>
+        {unsaved ? <p className="text-sm text-muted-foreground">Save what you typed before sending to review, approving or publishing.</p> : null}
+        {allWoo(editor) ? <p className="text-sm text-muted-foreground">Nothing can be published from here while WooCommerce is the master of every group of product fields.</p> : null}
+
+        <p aria-live="polite" role="status" className="text-sm">{props.message}</p>
+        {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p> : null}
+        {props.findings.length > 0 ? (
+          <ul id="publish-findings" tabIndex={-1} aria-label="Findings of the checks" className="space-y-1 text-sm">
+            {props.findings.map((finding) => (
+              <li key={`${finding.code} ${finding.detail}`}>
+                <ToneBadge tone={finding.severity === 'block' ? 'danger' : 'warning'}>{finding.severity === 'block' ? 'Blocks approval' : 'Warning'}</ToneBadge> {finding.detail}{' '}
+                <button type="button" className="underline" aria-label={`Go to the field: ${finding.detail}`} onClick={() => reveal(findingField(finding.code))}>Go to the field</button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {props.together.length > 0 ? (
+          <div className="space-y-2 rounded-md border p-3 text-sm">
+            {props.together.map((held) => (
+              <p key={held.holderId}>
+                <a className="underline" href={`/inventory/${held.holderId}/editor`}>{held.sku}</a> has the address {held.slug} in {LANGUAGE_NAMES[held.locale]} on its published page
+                {held.shown ? ' and is shown.' : `. It is not shown (${held.notShown.map((reason) => reason.why).join(', ')}) and keeps the address.`}
+              </p>
+            ))}
+            <p>Where the products have exchanged their addresses, publish them together.</p>
+            {props.together.length < MAX_TOGETHER
+              ? <Button type="button" size="sm" {...KEEP} disabled={!idle} onClick={() => props.onPublish(true)}>Publish together with {props.together.map((held) => held.sku).join(', ')}</Button>
+              : <p>More than {MAX_TOGETHER} products cannot be published at once.</p>}
+          </div>
+        ) : null}
+
+        <div className={`${row} border-t pt-3`}>
+          {editor.hidden
+            ? <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle} onClick={() => props.onHidden(false)}>Show in the webshop again</Button>
+            : <Button type="button" size="sm" variant="link" {...KEEP} className={`${KEEP.className} h-auto min-h-6 px-0 text-destructive underline`} disabled={!idle} onClick={() => setConfirm('hide')}>Hide from the webshop</Button>}
+          <Button type="button" {...KEEP} disabled={!idle || allWoo(editor)} onClick={() => props.onPublish(false)}>Publish</Button>
+        </div>
       </div>
 
-      {copyNotes(copy).map((note) => (
-        <p key={note.text} className="text-sm"><ToneBadge tone={note.tone}>Note</ToneBadge> {note.text}</p>
-      ))}
-      {waiting.publishable ? (
-        <div className="text-sm">
-          <p>Publishing would change:</p>
-          <ul className="list-disc pl-5">{waiting.lines.map((line) => <li key={line}>{line}</li>)}</ul>
-        </div>
-      ) : null}
-      {waiting.notes.map((note) => <p key={note} className="text-sm">{note}</p>)}
-      {editor.notShown.length > 0 ? (
-        <div className="text-sm">
-          <p>The webshop does not show this product:</p>
-          <ul className="list-disc pl-5">{editor.notShown.map((reason) => <li key={`${reason.code} ${reason.why}`}>{reason.why}</li>)}</ul>
-        </div>
-      ) : null}
-      {readOnly.fields.length > 0 && readOnly.groups.length > 0 ? (
-        <p className="text-sm text-muted-foreground">Read only here, because WooCommerce is the master of them: {readOnlyNames(readOnly.groups)}.{readOnly.note ? ` ${readOnly.note}` : ''}</p>
-      ) : null}
-
-      {copy?.stale ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" className="h-4 w-4" checked={props.checked} onChange={(event) => props.onChecked(event.target.checked)} />
-            Checked against the English text
-          </label>
-          <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle || !props.checked} onClick={props.onMarkChecked}>Mark as checked</Button>
-        </div>
-      ) : null}
-      {warning ? <p id="approve-warning" className="text-sm">{warning}</p> : null}
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" {...KEEP} disabled={pending || !props.canSave} onClick={props.onSave}>Save {language}</Button>
-        <Button type="button" variant="outline" {...KEEP} disabled={!idle || !copy || copy.state !== 'DRAFT'} onClick={props.onSubmit}>Send to review</Button>
-        <Button type="button" variant="outline" {...KEEP} aria-describedby={warning ? 'approve-warning' : undefined} disabled={!idle || !copy || (copy.state === 'APPROVED' && !copy.stale)} onClick={() => (copy?.stale ? setConfirm('approve') : props.onApprove())}>Approve</Button>
-        {copy && copy.state !== 'DRAFT' ? <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={props.onReturnToDraft}>Back to draft</Button> : null}
-        <Button type="button" {...KEEP} disabled={!idle || allWoo(editor)} onClick={() => props.onPublish(false)}>Publish</Button>
-        {canTakeOff(editor, locale) ? <Button type="button" variant="outline" {...KEEP} disabled={!idle || allWoo(editor)} onClick={props.onAskTakeOff}>Take {language} off the page</Button> : null}
-        {editor.hidden
-          ? <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={() => props.onHidden(false)}>Show in the webshop again</Button>
-          : <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={() => setConfirm('hide')}>Hide from the webshop</Button>}
-        {canUnlock(editor, locale) ? <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={() => setConfirm('unlock')}>Give {language} back to the import</Button> : null}
-      </div>
-      {unsaved ? <p className="text-sm text-muted-foreground">Save what you typed before sending to review, approving or publishing.</p> : null}
-      {allWoo(editor) ? <p className="text-sm text-muted-foreground">Nothing can be published from here while WooCommerce is the master of every group of product fields.</p> : null}
-
-      <p aria-live="polite" role="status" className="text-sm">{props.message}</p>
-      {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p> : null}
-      {props.findings.length > 0 ? (
-        <ul aria-label="Findings of the checks" className="space-y-1 text-sm">
-          {props.findings.map((finding) => (
-            <li key={`${finding.code} ${finding.detail}`}>
-              <ToneBadge tone={finding.severity === 'block' ? 'danger' : 'warning'}>{finding.severity === 'block' ? 'Blocks approval' : 'Warning'}</ToneBadge> {finding.detail}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {props.together.length > 0 ? (
-        <div className="space-y-2 rounded-md border p-3 text-sm">
-          {props.together.map((held) => (
-            <p key={held.holderId}>
-              <a className="underline" href={`/inventory/${held.holderId}/editor`}>{held.sku}</a> has the address {held.slug} in {LANGUAGE_NAMES[held.locale]} on its published page
-              {held.shown ? ' and is shown.' : `. It is not shown (${held.notShown.map((reason) => reason.why).join(', ')}) and keeps the address.`}
-            </p>
-          ))}
-          <p>Where the products have exchanged their addresses, publish them together.</p>
-          {props.together.length < MAX_TOGETHER
-            ? <Button type="button" size="sm" {...KEEP} disabled={!idle} onClick={() => props.onPublish(true)}>Publish together with {props.together.map((held) => held.sku).join(', ')}</Button>
-            : <p>More than {MAX_TOGETHER} products cannot be published at once.</p>}
-        </div>
-      ) : null}
+      <Dialog open={previewing} onOpenChange={setPreviewing}>
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Preview, {language}</DialogTitle>
+          </DialogHeader>
+          <PreviewFrame productId={editor.product.id} locale={locale} version={copy?.version ?? null} downloads={editor.media.items.filter((item) => item.kind === 'download')} />
+        </DialogContent>
+      </Dialog>
 
       <ConfirmDialog
         open={off !== null}
@@ -198,6 +243,6 @@ export function PublishBar(props: PublishBarProps) {
         destructive
         onConfirm={() => { setConfirm(null); props.onUnlock() }}
       />
-    </section>
+    </Box>
   )
 }

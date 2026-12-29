@@ -36,8 +36,7 @@ export function DiscontinuedRuleForm({ editor, pick, onPick, pending, onSave }: 
   const problem = discontinuedProblem(stored)
 
   return (
-    <section aria-labelledby="editor-discontinued" className="space-y-2">
-      <h2 id="editor-discontinued" className="text-lg font-semibold">When discontinued</h2>
+    <section aria-label="When discontinued" className="space-y-2">
       {readOnly ? <p className="text-sm text-muted-foreground">Read only: WooCommerce is the master of the discontinued rule and the successor (group content).</p> : null}
       {problem ? <p role="alert" className="text-sm text-destructive">{problem}</p> : null}
       <div className="space-y-1">

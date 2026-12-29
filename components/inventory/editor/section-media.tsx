@@ -38,9 +38,9 @@ export type MediaSectionProps = {
   onUpload: (file: File) => void
 }
 
-const size = (bytes: number) => (bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
+export const size = (bytes: number) => (bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
 /** The smallest stored copy of a picture, where it has one. */
-const thumbnail = (item: MediaItem) => `/api/product-media/${encodeURIComponent(item.id)}${(item.width ?? 0) >= 320 ? '?width=320' : ''}`
+export const thumbnail = (item: MediaItem) => `/api/product-media/${encodeURIComponent(item.id)}${(item.width ?? 0) >= 320 ? '?width=320' : ''}`
 
 /**
  * The downloads or the pictures of a product: the same files in every language, each with a text per language (a picture's alt text, a download's title). Files are added, moved and

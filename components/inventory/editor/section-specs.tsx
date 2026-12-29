@@ -21,8 +21,7 @@ export function SectionSpecs({ fields, onChange, readOnly, disabled = false }: S
     setAnnouncement(`Row moved to position ${to + 1} of ${next.length}.`)
   }
   return (
-    <section aria-labelledby="editor-specs" className="space-y-3">
-      <h2 id="editor-specs" className="text-lg font-semibold">Specs</h2>
+    <section aria-label="Specifications" className="space-y-3">
       {specs.length === 0 ? <p className="text-sm text-muted-foreground">No specifications.</p> : (
         <ol className="space-y-2">
           {specs.map((row, index) => (

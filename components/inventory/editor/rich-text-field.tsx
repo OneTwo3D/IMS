@@ -1,28 +1,37 @@
 'use client'
 
-import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type KeyboardEvent } from 'react'
+import { Bold, Code, Italic, Link, List, ListOrdered, Undo2, Unlink } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { safePublicAddress } from '@/lib/domain/product-master/copy/sanitise'
 
 import { editedHtml, joinSegments, lockedBlock, notKept, pastedHtml, splitRichText, type Segment } from './rich-text-model'
 
-/** The buttons over the field, in their order. The one without a command opens the link form. */
-const COMMANDS: { name: string; command?: string; argument?: string }[] = [
-  { name: 'Paragraph', command: 'formatBlock', argument: '<p>' },
-  { name: 'Heading 2', command: 'formatBlock', argument: '<h2>' },
-  { name: 'Heading 3', command: 'formatBlock', argument: '<h3>' },
-  { name: 'Heading 4', command: 'formatBlock', argument: '<h4>' },
-  { name: 'Bold', command: 'bold' },
-  { name: 'Italic', command: 'italic' },
-  { name: 'Bulleted list', command: 'insertUnorderedList' },
-  { name: 'Numbered list', command: 'insertOrderedList' },
-  { name: 'Link' },
-  { name: 'Remove link', command: 'unlink' },
-  { name: 'Undo', command: 'undo' },
+/** The paragraph styles of the box over the field, and its buttons in their order. The button without a command opens the link form. */
+const BLOCKS = [['p', 'Paragraph'], ['h2', 'Heading 2'], ['h3', 'Heading 3'], ['h4', 'Heading 4']] as const
+const COMMANDS: { name: string; icon: typeof Bold; command?: string }[] = [
+  { name: 'Bold', icon: Bold, command: 'bold' },
+  { name: 'Italic', icon: Italic, command: 'italic' },
+  { name: 'Link', icon: Link },
+  { name: 'Remove link', icon: Unlink, command: 'unlink' },
+  { name: 'Bulleted list', icon: List, command: 'insertUnorderedList' },
+  { name: 'Numbered list', icon: ListOrdered, command: 'insertOrderedList' },
+  { name: 'Undo', icon: Undo2, command: 'undo' },
 ]
+
+/** A button of the toolbar: an icon, its name for whoever cannot see it, and the name shown on hover and focus. */
+function Tool({ name, icon: Icon, ...props }: { name: string; icon: typeof Bold } & ComponentProps<typeof Button>) {
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<Button type="button" size="icon-sm" variant="ghost" aria-label={name} {...props}><Icon aria-hidden="true" /></Button>} />
+      <TooltipContent>{name}</TooltipContent>
+    </Tooltip>
+  )
+}
 
 /**
  * THE FORMATTED-TEXT FIELD (R280): a small field of our own on `contentEditable`, with a fixed set of commands. What it takes and gives is `value` and `onChange`, so that a library can
@@ -30,7 +39,9 @@ const COMMANDS: { name: string; command?: string; argument?: string }[] = [
  *
  * Tables, pictures and kept shortcodes stand between the editable areas as blocks of their own (rich-text-model.ts), where no selection can reach them.
  */
-export function RichTextField({ label, value, onChange, disabled = false }: { label: string; value: string; onChange: (value: string) => void; disabled?: boolean }) {
+export function RichTextField({ label, value, onChange, disabled = false, id }: { label: string; value: string; onChange: (value: string) => void; disabled?: boolean; id?: string }) {
+  /** The paragraph style where the cursor is, shown by the box of the toolbar. */
+  const [block, setBlock] = useState('p')
   const [state, setState] = useState(() => ({ value, generation: 0, segments: splitRichText(value) }))
   if (value !== state.value) setState({ value, generation: state.generation + 1, segments: splitRichText(value) })
   const [source, setSource] = useState(false)
@@ -59,7 +70,11 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
 
   function remember() {
     const selection = window.getSelection()
-    if (selection && selection.rangeCount > 0 && area.current?.contains(selection.anchorNode)) range.current = selection.getRangeAt(0).cloneRange()
+    if (selection && selection.rangeCount > 0 && area.current?.contains(selection.anchorNode)) {
+      range.current = selection.getRangeAt(0).cloneRange()
+      const at = String(document.queryCommandValue('formatBlock') || 'p').toLowerCase()
+      setBlock(BLOCKS.some(([tag]) => tag === at) ? at : 'p')
+    }
   }
 
   function restore(): boolean {
@@ -118,13 +133,24 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
   }
 
   return (
-    <div className="space-y-2" data-rich-text={label}>
-      <p className="text-sm font-medium">{label}</p>
-      <div role="group" aria-label={`Formatting of ${label}`} className="flex flex-wrap gap-1">
-        {COMMANDS.map(({ name, command: commandName, argument }) => (
-          <Button key={name} type="button" size="sm" variant="outline" disabled={disabled || source} onMouseDown={(event) => event.preventDefault()} onClick={() => (commandName ? command(commandName, argument) : openLink())}>{name}</Button>
+    <div className="space-y-2" data-rich-text={label} id={id} tabIndex={id ? -1 : undefined}>
+      <div role="group" aria-label={`Formatting of ${label}`} className="flex flex-wrap items-center gap-1 border-b pb-2">
+        <select
+          aria-label="Paragraph style"
+          className="h-8 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50"
+          value={block}
+          disabled={disabled || source}
+          onChange={(event) => {
+            setBlock(event.target.value)
+            command('formatBlock', `<${event.target.value}>`)
+          }}
+        >
+          {BLOCKS.map(([tag, name]) => <option key={tag} value={tag}>{name}</option>)}
+        </select>
+        {COMMANDS.map(({ name, icon, command: commandName }) => (
+          <Tool key={name} name={name} icon={icon} disabled={disabled || source} onMouseDown={(event) => event.preventDefault()} onClick={() => (commandName ? command(commandName) : openLink())} />
         ))}
-        <Button type="button" size="sm" variant={source ? 'default' : 'outline'} aria-pressed={source} onClick={() => { setSource((on) => !on); setLinking(false); setNotice(null) }}>Source</Button>
+        <Tool name="Source" icon={Code} variant={source ? 'default' : 'ghost'} aria-pressed={source} onClick={() => { setSource((on) => !on); setLinking(false); setNotice(null) }} />
       </div>
       {linking && !source ? (
         <div className="flex flex-wrap items-end gap-2">
@@ -168,6 +194,7 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
                   document.execCommand('styleWithCSS', false, 'false')
                 }}
                 onBlur={remember}
+                onCursor={remember}
                 onInput={(element) => input(index, element)}
                 onPaste={paste}
                 onKeyDown={keys}
@@ -213,12 +240,13 @@ function keepCursor(root: HTMLElement): (() => void) | null {
 }
 
 /** One editable area. Its content is set once: the browser owns it from then on, so that React never moves the cursor. */
-function Area({ html, label, disabled, onFocus, onBlur, onInput, onPaste, onKeyDown }: {
+function Area({ html, label, disabled, onFocus, onBlur, onCursor, onInput, onPaste, onKeyDown }: {
   html: string
   label: string
   disabled: boolean
   onFocus: (element: HTMLElement) => void
   onBlur: () => void
+  onCursor: () => void
   onInput: (element: HTMLElement) => void
   onPaste: (event: ClipboardEvent) => void
   onKeyDown: (event: KeyboardEvent) => void
@@ -236,6 +264,8 @@ function Area({ html, label, disabled, onFocus, onBlur, onInput, onPaste, onKeyD
       className="min-h-9 rounded px-2 py-1 leading-relaxed focus-visible:ring-2 focus-visible:ring-ring [&_a]:underline [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold [&_h4]:font-semibold [&_ol]:list-decimal [&_ol]:pl-6 [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-6"
       onFocus={(event) => onFocus(event.currentTarget)}
       onBlur={onBlur}
+      onKeyUp={onCursor}
+      onMouseUp={onCursor}
       onInput={(event) => onInput(event.currentTarget)}
       onPaste={onPaste}
       onDrop={(event) => event.preventDefault()}

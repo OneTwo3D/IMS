@@ -52,7 +52,8 @@ const marked = (state: unknown) => ({ ...(state as Record<string, unknown> | nul
  *
  * A page that is reloaded, or shown again, while the history stands on the extra entry has it already: the guard takes it as its own and adds none, so that one press of Back still leaves.
  * Two things are left: after going away by a link and back again the old extra entry can lie in the history, unmarked by the router, and Back is then pressed once more; and staying after a
- * jump over several entries at once drops the entries jumped over, because the only way back to the page is to add to the history.
+ * jump over several entries at once drops the entries jumped over, because the only way back to the page is to add to the history. A refused Forward has the same cause: the page is put on top
+ * of the page Forward led to, so a later Back with Leave goes there, not to the page before this one.
  */
 export function createBackGuard({ history, url, unsaved, ask, later }: BackGuardArgs) {
   let armed: { url: string; state: unknown } | null = isMarked(history.state) ? { url: url(), state: history.state } : null

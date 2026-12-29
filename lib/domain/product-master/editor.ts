@@ -30,7 +30,31 @@ export type EditorCopy = ProductCopyView & {
 }
 /** The fields of a language that cannot be edited here, with their groups. */
 export type ReadOnly = { fields: string[]; groups: ProductMasterGroup[]; note: string | null }
+/** What the Product tab holds and the Webshop tab only shows. No cost price is read for it. Decimals as strings. */
+export type ProductData = {
+  status: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+  salesPrice: string | null
+  salePrice: string | null
+  taxInclusive: boolean
+  taxCategory: 'STANDARD' | 'REDUCED' | 'SECOND_REDUCED' | 'ZERO' | 'EXEMPT'
+  barcode: string | null
+  mpn: string | null
+  weight: string | null
+  widthCm: string | null
+  heightCm: string | null
+  depthCm: string | null
+  hsCode: string | null
+  countryOfOrigin: string | null
+  customsDescription: string | null
+  oversellAllowed: boolean
+  webshopPreorder: boolean
+  variants: { id: string; sku: string; name: string; status: ProductData['status']; salesPrice: string | null; salePrice: string | null; barcode: string | null }[]
+  components: { id: string; sku: string; name: string; qty: string }[]
+}
 export type ProductEditor = {
+  /** The webshop's host name (`wc_url`), for the addresses the screen shows; null where none is set. */
+  shopHost: string | null
+  data: ProductData
   product: { id: string; sku: string; name: string; type: string; parentId: string | null; catalogueVisible: boolean }
   masters: ProductMasterMap
   /** The groups WooCommerce masters: what belongs to them is read only here. */
@@ -72,11 +96,18 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
   const found = await (async () => {
     const product = await tx.product.findUnique({
       where: { id: productId },
-      select: { id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true },
+      select: {
+        id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true,
+        lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, barcode: true, mpn: true, weight: true, widthCm: true, heightCm: true, depthCm: true,
+        hsCode: true, countryOfOrigin: true, customsDescription: true, oversellAllowed: true, webshopPreorder: true,
+        variants: { orderBy: { sku: 'asc' }, select: { id: true, sku: true, name: true, lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, barcode: true } },
+        productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true } } } },
+      },
     })
     if (!product) return null
     return {
       product,
+      shopUrl: (await tx.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } }))?.value,
       copies: await tx.productCopy.findMany({ where: { productId } }),
       media: await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, position: true, storageKey: true, bytes: true, width: true, alt: true, title: true } }),
       successor: product.successorProductId ? await tx.product.findUnique({ where: { id: product.successorProductId }, select: { id: true, sku: true, name: true } }) : null,
@@ -84,7 +115,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
     }
   })()
   if (!found) return NO_PRODUCT
-  const { product, copies, media, successor, latest } = found
+  const { product, copies, media, successor, latest, shopUrl } = found
   const english = copies.find((copy) => copy.locale === SOURCE_LOCALE)
   const englishFields: CopyFields | null = english ? fieldsOf(english) : null
   const currentSourceHash = englishFields ? sourceHashOf(englishFields) : null
@@ -113,6 +144,8 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
   return {
     ok: true,
     value: {
+      shopHost: URL.parse(shopUrl ?? '')?.hostname ?? null,
+      data: dataOf(product),
       product: { id: product.id, sku: product.sku, name: product.name, type: product.type, parentId: product.parentId, catalogueVisible: product.catalogueVisible },
       masters,
       notMastered: PRODUCT_MASTER_GROUPS.filter((group) => masters[group] === 'woo'),
@@ -133,6 +166,39 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
         })),
       },
     },
+  }
+}
+
+type Decimalish = { toString(): string } | null
+const text = (value: Decimalish) => (value === null ? null : value.toString())
+
+function dataOf(product: {
+  lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; taxCategory: ProductData['taxCategory']; barcode: string | null; mpn: string | null
+  weight: Decimalish; widthCm: Decimalish; heightCm: Decimalish; depthCm: Decimalish; hsCode: string | null; countryOfOrigin: string | null; customsDescription: string | null; oversellAllowed: boolean; webshopPreorder: boolean
+  variants: { id: string; sku: string; name: string; lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; barcode: string | null }[]
+  productComponents: { qty: { toString(): string }; component: { id: string; sku: string; name: string } }[]
+}): ProductData {
+  return {
+    status: product.lifecycleStatus,
+    salesPrice: text(product.salesPriceBase),
+    salePrice: text(product.salePriceBase),
+    taxInclusive: product.salesPriceTaxInclusive,
+    taxCategory: product.taxCategory,
+    barcode: product.barcode,
+    mpn: product.mpn,
+    weight: text(product.weight),
+    widthCm: text(product.widthCm),
+    heightCm: text(product.heightCm),
+    depthCm: text(product.depthCm),
+    hsCode: product.hsCode,
+    countryOfOrigin: product.countryOfOrigin,
+    customsDescription: product.customsDescription,
+    oversellAllowed: product.oversellAllowed,
+    webshopPreorder: product.webshopPreorder,
+    variants: product.variants.map((variant) => ({
+      id: variant.id, sku: variant.sku, name: variant.name, status: variant.lifecycleStatus, salesPrice: text(variant.salesPriceBase), salePrice: text(variant.salePriceBase), barcode: variant.barcode,
+    })),
+    components: product.productComponents.map((row) => ({ ...row.component, qty: row.qty.toString() })),
   }
 }
 

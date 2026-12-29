@@ -85,6 +85,11 @@ export function DashboardShell({
     <PageTitleProvider>
       <a
         href="#main-content"
+        // The focus is moved here, without a step in the history: a step would be one more press of Back, and a page that asks before it is left (leave-guard.ts) would take it for one.
+        onClick={(event) => {
+          event.preventDefault()
+          document.getElementById('main-content')?.focus()
+        }}
         className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-[100] focus:rounded-md focus:bg-primary focus:px-4 focus:py-2 focus:font-semibold focus:text-primary-foreground"
       >
         Skip to content

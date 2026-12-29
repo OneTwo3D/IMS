@@ -1,5 +1,5 @@
 import type { ShopLocale } from '@/lib/domain/product-master/copy/types'
-import type { EditorCopy, ProductEditor, ReadOnly } from '@/lib/domain/product-master/editor'
+import type { EditorCopy, ProductData, ProductEditor, ReadOnly } from '@/lib/domain/product-master/editor'
 import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from '@/lib/domain/product-master/groups'
 
 /** What the product editor's screen is given, for tests of it. `masters` names the groups the IMS masters. */
@@ -21,6 +21,8 @@ export function editor(over: Over = {}): ProductEditor {
   const none: ReadOnly = { fields: [], groups: [], note: null }
   return {
     product: { id: 'p1', sku: 'SKU-1', name: 'A nozzle', type: 'SIMPLE', parentId: null, catalogueVisible: true },
+    shopHost: 'shop.example',
+    data: productData(),
     masters,
     notMastered: PRODUCT_MASTER_GROUPS.filter((group) => masters[group] === 'woo'),
     readOnly: { en: none, de: none, fr: none, es: none },
@@ -33,5 +35,12 @@ export function editor(over: Over = {}): ProductEditor {
     successor: null,
     media: { version: 0, items: [] },
     ...rest,
+  }
+}
+
+export function productData(over: Partial<ProductData> = {}): ProductData {
+  return {
+    status: 'ACTIVE', salesPrice: null, salePrice: null, taxInclusive: false, taxCategory: 'STANDARD', barcode: null, mpn: null, weight: null, widthCm: null, heightCm: null, depthCm: null,
+    hsCode: null, countryOfOrigin: null, customsDescription: null, oversellAllowed: false, webshopPreorder: false, variants: [], components: [], ...over,
   }
 }
