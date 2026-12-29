@@ -173,7 +173,7 @@ function runner(options: ApplyOptions) {
 type Runner = ReturnType<typeof runner>
 /** What one run remembers of the pictures: the bytes already taken, and the addresses that did not give any (each is tried once). */
 type Pictures = { cache: PictureCache; failed: Map<string, string>; hosts: ReadonlySet<string> }
-/** What one run remembers. `notMoved`: the copies, as `product\nlocale`, whose slug could not be moved: nothing of them is written. */
+/** What one run remembers. `notMoved`: the copies, as `product\nlocale`, whose slug is not or could not be moved: nothing of them is written. */
 type Seen = Pictures & { notMoved: Set<string> }
 
 export async function applyProductMasterImport(port: ProductMasterReadPort, options: ApplyOptions = {}): Promise<ImportReport> {
@@ -217,7 +217,7 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
     await r.step(each.subject, 'shop visibility', () => setShopVisibility(each, now), { wrote: (changed) => changed })
   }
   const ids = await applyTaxonomy(r, analysis)
-  const seen: Seen = { cache: new PictureCache(), failed: new Map(), hosts: pictureHostsOf(options), notMoved: new Set() }
+  const seen: Seen = { cache: new PictureCache(), failed: new Map(), hosts: pictureHostsOf(options), notMoved: new Set(intents.held) }
   const items = new Map(intents.families.flatMap((family) => [family, ...family.variants]).map((item) => [item.productId, item]))
   for (const moves of intents.slugMoves) {
     const done = await r.step([...new Set(moves.map((move) => move.subject))].join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves, items), { person: true, wrote: (changed) => changed })
@@ -290,6 +290,7 @@ async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, 
           const saved = await saveImportedCopy(copyArgs(productId, item.englishSkipped, copy, source), tx)
           // Thrown, so that the temporary names and what was written are rolled back.
           if (!saved.ok && moved.has(copy.locale)) throw new NotMoved(saved.code, saved.message)
+          // Only the English copy of a product whose own English slug does not move comes this far unsaved. Nothing is listed here: applyItem saves it again and lists why.
           if (!saved.ok) continue
           if (moved.has(copy.locale) && saved.value.keptFields.includes('slug')) throw new NotMoved('ims_master', 'The IMS is the master.')
           if (copy.locale === SOURCE_LOCALE) source = { hash: saved.value.currentSourceHash, whole: saved.value.keptFields.length === 0 }
@@ -567,7 +568,7 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
   for (const copy of item.copies) {
     const isSource = copy.locale === SOURCE_LOCALE
     if (isSource) english = 'not'
-    // Listed where the move was tried.
+    // Listed by the plan, or where the move was tried.
     if (stayed(copy.locale)) continue
     if (!isSource && englishFailed) { r.note('failed', subject, `${copy.locale} copy: not saved because the English copy was not`); continue }
     // Made from an English text the IMS did not take: a translation that is there stays as it is.

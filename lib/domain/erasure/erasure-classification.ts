@@ -406,7 +406,7 @@ ERASURE_CLASSIFICATION.ProductPublication = { erased: [], notPersonal: ['id', 's
 // Product pictures and downloads, their texts in the shop's languages and where the shop had them: nothing about a person.
 ERASURE_CLASSIFICATION.ProductMedia = {
   erased: [],
-  notPersonal: ['id', 'productId', 'kind', 'storageKey', 'bytesSha256', 'mime', 'alt', 'title', 'sourceUrl', 'externalImageId'],
+  notPersonal: ['id', 'productId', 'kind', 'storageKey', 'bytesSha256', 'mime', 'alt', 'title', 'sourceUrl', 'sourceAliases', 'externalImageId'],
   retained: {},
 }
 // Brands, tags, category pages, attributes and what products hold of them: words about goods. No customer is linked to any of it.

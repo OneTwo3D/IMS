@@ -1719,7 +1719,7 @@ test('the import of product master data', { skip }, async (t) => {
     assert.deepEqual([listedUnder(second.findings.neverPublic, w.sku('A')).length, listedUnder(second.findings.withdrawn, w.sku('A')).length], [0, 1])
   })
 
-  await t.test('F10: a SKU changed in the shop is named so, and nothing is withdrawn', async () => {
+  await t.test('F10: a SKU changed in the shop of a product that is still public is named so, and nothing is withdrawn', async () => {
     const w = await world()
     const id = await w.make('A')
     const ids = w.shop.family({ sku: w.sku('A') }, ['en'])
@@ -1732,6 +1732,115 @@ test('the import of product master data', { skip }, async (t) => {
     assert.deepEqual([await hiddenSince(id), listedUnder(result.findings.withdrawn, w.sku('A')).length], [null, 0])
     const { NEEDS_PERSON } = await import('@/lib/domain/product-master/import/plan')
     assert.ok(NEEDS_PERSON.includes('skuChanged') && result.needsPerson > 0)
+  })
+
+  /** The IMS holds the shop's id of the product, as the product sync leaves it. */
+  const linkShop = (productId: string, externalId: string) => db.product.update({ where: { id: productId }, data: { externalProductId: BigInt(externalId) } })
+
+  await t.test('G1 (R271): a new SKU with draft, private or trash is withdrawn and listed; still public it stays shown', async () => {
+    const w = await world()
+    const cases = [['D', 'draft'], ['P', 'private'], ['T', 'trash'], ['S', 'publish']] as const
+    const made: { sku: string; status: string; id: string; externalId: string }[] = []
+    for (const [suffix, status] of cases) {
+      const id = await w.make(suffix)
+      made.push({ sku: w.sku(suffix), status, id, externalId: w.shop.family({ sku: w.sku(suffix) }, ['en']).en! })
+    }
+    await w.run()
+    for (const each of made) {
+      await linkShop(each.id, each.externalId)
+      Object.assign(w.shop.raw(each.externalId), { sku: `${each.sku}-OLD`, status: each.status })
+    }
+    const plan = await planProductMasterImport(w.shop.port())
+    assert.equal(plan.withdrawals.losing, 3)
+    const result = await w.run()
+    for (const each of made) {
+      const hidden = each.status !== 'publish'
+      assert.equal(await shown(each.id), !hidden, each.status)
+      assert.equal(listedUnder(result.findings.skuChanged, each.sku).length, 1, each.status)
+      assert.equal(listedUnder(result.findings.withdrawn, each.sku).length, hidden ? 1 : 0, each.status)
+      if (hidden) assert.ok(listedUnder(result.findings.skuChanged, each.sku)[0]!.detail.includes(`is ${each.status}`), JSON.stringify(result.findings.skuChanged))
+    }
+    assert.ok(result.needsPerson >= 4)
+  })
+
+  await t.test('G1 (R271): a variation with a new SKU under a private parent is withdrawn and listed', async () => {
+    const w = await variableShop()
+    await w.run()
+    const variant = w.ids.v1
+    assert.equal(await shown(variant), true)
+    const variations = raws(w.shop, w.sku('V1'))
+    await linkShop(variant, (variations[0] as unknown as { id: string }).id)
+    for (const raw of variations) raw.sku = `${w.sku('V1')}-OLD`
+    for (const raw of raws(w.shop, w.sku('V'))) raw.status = 'private'
+    const result = await w.run()
+    assert.equal(await shown(variant), false)
+    assert.ok(await hiddenSince(variant))
+    assert.ok(listedUnder(result.findings.skuChanged, w.sku('V1')).some((line) => /parent is private/.test(line.detail)), JSON.stringify(result.findings.skuChanged))
+    assert.equal(listedUnder(result.findings.withdrawn, w.sku('V1')).length, 1)
+  })
+
+  await t.test('G2 (R272): a copy a person locked, with another slug than the shop, is listed by the plan with what waits for it', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    await w.run()
+    await db.productCopy.updateMany({ where: { productId: id, locale: 'de' }, data: { lockedByPerson: true } })
+    const held = await texts(id)
+    const [en, de] = [`${w.RUN}-new`, `${w.RUN}-neu`]
+    both(ids, w.shop).set(en, de)
+    w.shop.raw(ids.en!).name = 'Renamed'
+
+    const plan = await planProductMasterImport(w.shop.port())
+    assert.equal(plan.findings.heldByLock.length, 1, JSON.stringify(plan.findings.heldByLock))
+    const [line] = plan.findings.heldByLock
+    assert.ok(line!.subject.startsWith(`${w.sku('A')} `) && line!.subject.endsWith(' de'), line!.subject)
+    assert.ok(line!.detail.includes(`${w.sku('A').toLowerCase()}-de`) && line!.detail.includes(de), line!.detail)
+    assert.ok(line!.detail.includes(` en ${w.sku('A').toLowerCase()}-en to ${en}`), line!.detail)
+    assert.deepEqual(plan.findings.slugTaken, [])
+
+    const result = await w.run()
+    assert.deepEqual(result.findings.heldByLock, plan.findings.heldByLock)
+    assert.deepEqual(await texts(id), held)
+    assert.deepEqual([result.run.failed, result.needsPerson], [[], 1])
+    const { NEEDS_PERSON } = await import('@/lib/domain/product-master/import/plan')
+    assert.ok(NEEDS_PERSON.includes('heldByLock'))
+  })
+
+  await t.test('G2 (R272): an exchange partner of a locked copy is listed as waiting, not as a taken slug', async () => {
+    const w = await world()
+    const ids = [await w.make('A'), await w.make('B')]
+    const [a, b] = [w.shop.family({ sku: w.sku('A') }, ['en', 'de']), w.shop.family({ sku: w.sku('B') }, ['en', 'de'])]
+    await w.run()
+    await db.productCopy.updateMany({ where: { productId: ids[1], locale: 'en' }, data: { lockedByPerson: true } })
+    const before = [await texts(ids[0]!), await texts(ids[1]!)]
+    for (const locale of ['en', 'de'] as const) {
+      const [x, y] = [w.shop.raw(a[locale]!).slug, w.shop.raw(b[locale]!).slug]
+      w.shop.raw(a[locale]!).slug = y
+      w.shop.raw(b[locale]!).slug = x
+    }
+    const plan = await planProductMasterImport(w.shop.port())
+    assert.equal(plan.findings.heldByLock.length, 1, JSON.stringify(plan.findings.heldByLock))
+    const [line] = plan.findings.heldByLock
+    assert.ok(line!.subject.startsWith(`${w.sku('B')} `) && line!.subject.endsWith(' en'), line!.subject)
+    for (const waiting of [`${w.sku('A')} (${w.sku('A')} en) en `, `${w.sku('A')} (${w.sku('A')} en) de `, `${w.sku('B')} (${w.sku('B')} en) de `]) assert.ok(line!.detail.includes(waiting), `${waiting} in ${line!.detail}`)
+    assert.deepEqual(plan.findings.slugTaken, [])
+    const result = await w.run()
+    assert.deepEqual(result.findings.heldByLock, plan.findings.heldByLock)
+    assert.deepEqual([await texts(ids[0]!), await texts(ids[1]!)], before)
+    assert.deepEqual(result.run.failed, [])
+  })
+
+  await t.test('G2 (R272): a locked copy with the slug of the shop holds nothing and is not listed', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const ids = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    await w.run()
+    await db.productCopy.updateMany({ where: { productId: id, locale: 'de' }, data: { lockedByPerson: true } })
+    w.shop.raw(ids.en!).slug = `${w.RUN}-new`
+    const result = await w.run()
+    assert.deepEqual(result.findings.heldByLock, [])
+    assert.deepEqual(await slugsOf([id]), [`${w.RUN}-new`])
+    assert.equal(result.needsPerson, 0)
   })
 
   await t.test('F12: a copy the import left as a draft, with the IMS the master since, is not said to be a person\'s', async () => {
