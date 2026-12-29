@@ -718,10 +718,8 @@ async function fallbackDefaultTaxRate(unmappedWcRateId: number | null = null): P
   return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, reverseCharge: false, active: true, source: 'default' }
 }
 
-export async function resolveWcTaxRateById(wcRateId: number | null | undefined): Promise<ResolvedTaxRate> {
-  if (!wcRateId || !Number.isFinite(wcRateId) || wcRateId <= 0) {
-    return fallbackDefaultTaxRate()
-  }
+/** The IMS rate a WooCommerce rate id is mapped to, or null. A read only: no default is substituted and nothing is logged. */
+export async function findMappedWcTaxRate(wcRateId: number): Promise<ResolvedTaxRate | null> {
   const mapping = await db.shoppingTaxRateMapping.findUnique({
     where: {
       connector_externalTaxRateId: {
@@ -731,9 +729,7 @@ export async function resolveWcTaxRateById(wcRateId: number | null | undefined):
     },
     include: { taxRate: { select: { id: true, name: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true } } },
   })
-  // Pass the id: WooCommerce named a rate and we could not resolve it, which is the case that
-  // must be reported. Calling this bare — as it used to — is what made the substitution silent.
-  if (!mapping) return fallbackDefaultTaxRate(wcRateId)
+  if (!mapping) return null
   return {
     taxRateId: mapping.taxRate.id,
     taxRateName: mapping.taxRate.name,
@@ -743,6 +739,15 @@ export async function resolveWcTaxRateById(wcRateId: number | null | undefined):
     active: mapping.taxRate.active,
     source: 'mapped',
   }
+}
+
+export async function resolveWcTaxRateById(wcRateId: number | null | undefined): Promise<ResolvedTaxRate> {
+  if (!wcRateId || !Number.isFinite(wcRateId) || wcRateId <= 0) {
+    return fallbackDefaultTaxRate()
+  }
+  // Pass the id: WooCommerce named a rate and we could not resolve it, which is the case that
+  // must be reported. Calling this bare — as it used to — is what made the substitution silent.
+  return (await findMappedWcTaxRate(wcRateId)) ?? fallbackDefaultTaxRate(wcRateId)
 }
 
 // ---------------------------------------------------------------------------
