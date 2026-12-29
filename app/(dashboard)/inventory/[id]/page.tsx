@@ -241,10 +241,13 @@ export default async function ProductDetailPage({
                 stockUnit: product.stockUnit,
                 oversellAllowed: product.oversellAllowed,
                 active: product.active,
-                lifecycleStatus: product.lifecycleStatus,
+                lifecycleStatus: product.ownLifecycleStatus,
                 leadTimeDays: product.leadTimeDays,
                 observedLeadTimeDays: product.observedLeadTimeDays,
               }}
+              statusOverride={product.parentSku && product.parentLifecycleStatus && product.parentLifecycleStatus !== 'ACTIVE'
+                ? { parentSku: product.parentSku, parentStatus: product.parentLifecycleStatus }
+                : undefined}
               stockUnitOptions={stockUnitOptions}
               productCategories={productCategories}
               supplierOptions={supplierOptions}

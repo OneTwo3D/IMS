@@ -4,6 +4,8 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { db } from '@/lib/db'
 import { wmsAsnAwaitingUnitsWhere } from '@/lib/domain/wms/asn-awaiting-units'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { lifecycleFields, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
+import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
@@ -242,13 +244,19 @@ export async function archiveExhaustedEolProducts(
       lastSeenId = candidate.id
       result.scanned++
 
+      let followedParent: StatusChange[] = []
       const archived = await client.$transaction(async (tx) => {
+        followedParent = []
+        // Parent row first (lib/products/status-inheritance.ts).
+        const link = await tx.product.findUnique({ where: { id: candidate.id }, select: { parentId: true } })
+        if (link?.parentId) await tx.$queryRaw(Prisma.sql`SELECT id FROM "products" WHERE id = ${link.parentId} FOR NO KEY UPDATE`)
         await tx.$queryRaw(Prisma.sql`SELECT id FROM "products" WHERE id = ${candidate.id} FOR UPDATE`)
         const product = await tx.product.findUnique({
           where: { id: candidate.id },
           select: {
             lifecycleStatus: true,
             type: true,
+            parent: { select: { lifecycleStatus: true } },
             stockLevels: { select: { quantity: true } },
             variants: {
               select: {
@@ -259,6 +267,9 @@ export async function archiveExhaustedEolProducts(
           },
         })
         if (!product || product.lifecycleStatus !== 'EOL') return 'changed'
+        // Under a parent that is not Active the EOL is the parent's: the variation is never archived on its own. The
+        // parent is archived once the whole family is empty, and the variations show Archived through it.
+        if (product.parent && product.parent.lifecycleStatus !== 'ACTIVE') return 'changed'
 
         const ownStockQty = product.stockLevels.reduce(
           (sum, level) => sum.add(level.quantity),
@@ -282,14 +293,15 @@ export async function archiveExhaustedEolProducts(
         const incoming = await getProductFamilyIncomingStock(incomingProductIds, { client: tx })
         if (toDecimal(incoming.total).gt(0)) return 'incoming'
 
+        // The parent is Active or absent here, so this product's own status is the one it shows.
         await tx.product.update({
           where: { id: candidate.id },
           data: {
-            active: false,
-            lifecycleStatus: 'ARCHIVED',
+            ...lifecycleFields('ARCHIVED', null),
             updatedAt: now,
           },
         })
+        if (product.variants.length > 0) followedParent = await rederiveChildren(tx, candidate.id)
         await tx.activityLog.create({
           data: {
             entityType: 'PRODUCT',
@@ -310,6 +322,8 @@ export async function archiveExhaustedEolProducts(
         })
         return 'archived'
       })
+
+      if (followedParent.length > 0) await runStatusChangeSideEffects(followedParent, { warehouse: true })
 
       if (archived === 'stock') result.skippedWithStock++
       else if (archived === 'incoming') result.skippedWithIncoming++

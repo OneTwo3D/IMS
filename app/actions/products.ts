@@ -17,9 +17,10 @@ import { Prisma, ProductType } from '@/app/generated/prisma/client'
 import { scheduleWmsProductSync, isAnyWmsConnectorEnabled } from '@/lib/domain/wms/product-sync-dispatch'
 import {
   COMPONENT_PRODUCT_STATUSES,
-  deriveLegacyActiveFromLifecycleStatus,
   deriveLifecycleStatusFromLegacyActive,
 } from '@/lib/products/lifecycle'
+import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, setOwnStatus } from '@/lib/products/status-inheritance'
+import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import {
   validateProductStructureChange,
 } from '@/lib/products/type-transforms'
@@ -127,6 +128,9 @@ export type ProductRow = {
 
 export type ProductDetail = ProductRow & {
   parentId: string | null   // DB id of parent product (for breadcrumb linking)
+  /** The product's own status (the edit form's value). `lifecycleStatus` is the one shown, which a parent may impose. */
+  ownLifecycleStatus: ProductLifecycleStatus
+  parentLifecycleStatus: ProductLifecycleStatus | null
   description: string | null
   leadTimeDays: number | null          // manual lead-time override
   observedLeadTimeDays: number | null  // auto P95 from PO receipts
@@ -380,7 +384,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       where: { id },
       include: {
         category: { select: { id: true, name: true } },
-        parent: { select: { sku: true, imageUrl: true } },
+        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true } },
         preferredSupplier: { select: { id: true, name: true } },
         variants: {
           include: {
@@ -578,6 +582,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     oversellAllowed: p.oversellAllowed,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
+    ownLifecycleStatus: ownStatusOf(p),
+    parentLifecycleStatus: p.parent?.lifecycleStatus ?? null,
     variantCount: p.variants.length,
     totalStock: totalStockQty.toFixed(2),
     allocatedStock: totalAllocated.toFixed(2),
@@ -823,6 +829,7 @@ export async function createProduct(
     }
 
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
+    const status = await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, data.lifecycleStatus)
     return tx.product.create({
       data: {
         sku: data.sku,
@@ -856,12 +863,11 @@ export async function createProduct(
         widthCm: data.widthCm || null,
         heightCm: data.heightCm || null,
         depthCm: data.depthCm || null,
-        active: deriveLegacyActiveFromLifecycleStatus(data.lifecycleStatus),
-        lifecycleStatus: data.lifecycleStatus,
+        ...status,
         leadTimeDays: parseLeadTimeOverride(data.leadTimeDays),
       },
     })
-    })
+    }, PARENT_LOCK_TX)
   } catch (error) {
     // The lock turned a P2002 race into a clean, reportable outcome — surface it exactly as
     // the pre-transaction check does, so the form behaves identically either way.
@@ -895,7 +901,7 @@ export async function createProduct(
   }
   try {
     await enqueueStockSync([created.id], 'IMS_CHANGE', {
-      force: data.lifecycleStatus === 'ARCHIVED',
+      force: created.lifecycleStatus === 'ARCHIVED',
     })
   } catch (syncError) {
     console.error(syncError)
@@ -1089,6 +1095,11 @@ export async function updateProduct(
       }
     }
 
+    // The parent row first, then this one (lib/products/status-inheritance.ts).
+    const status = await lifecycleFieldsFor(tx, revalidated.normalizedParentId, data.lifecycleStatus)
+    await lockProductStatus(tx, id)
+    const statusBefore = await tx.product.findUniqueOrThrow({ where: { id }, select: { lifecycleStatus: true, ownLifecycleStatus: true } })
+
     await tx.product.update({
       where: { id },
       data: {
@@ -1127,14 +1138,15 @@ export async function updateProduct(
         widthCm: data.widthCm || null,
         heightCm: data.heightCm || null,
         depthCm: data.depthCm || null,
-        active: deriveLegacyActiveFromLifecycleStatus(data.lifecycleStatus),
-        lifecycleStatus: data.lifecycleStatus,
+        ...status,
         // Only touch the manual lead-time override when the form actually submitted the
         // field (blank → clear → null). A caller that omits it leaves the override as-is.
         ...(formData.has('leadTimeDays') ? { leadTimeDays: parseLeadTimeOverride(data.leadTimeDays) } : {}),
         ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
+
+    const followed = statusBefore.lifecycleStatus === status.lifecycleStatus ? [] : await rederiveChildren(tx, id)
 
     if (revalidated.clearComponents) {
       // Converting a component-bearing type to a non-component one deletes its components. When
@@ -1182,8 +1194,12 @@ export async function updateProduct(
       from: previousCategoryName,
       to: data.categoryName ?? null,
       previousType: revalidated.current && revalidated.current.type !== data.type ? revalidated.current.type : null,
+      followed,
+      status,
+      statusBefore,
+      parentId: revalidated.normalizedParentId,
     }
-    })
+    }, PARENT_LOCK_TX)
   } catch (error) {
     // Reported the same way the pre-transaction checks report, so the form behaves
     // identically whether the conflict is caught before the lock or under it.
@@ -1211,7 +1227,7 @@ export async function updateProduct(
     throw error
   }
 
-  const { previousType, ...categoryNameChange } = updatedCategoryChange
+  const { previousType, followed, status, statusBefore, parentId: savedParentId, ...categoryNameChange } = updatedCategoryChange
   await logActivity({
     entityType: 'PRODUCT',
     entityId: id,
@@ -1233,6 +1249,20 @@ export async function updateProduct(
     },
   })
 
+  if (savedParentId && ownStatusOf(statusBefore) !== status.ownLifecycleStatus) {
+    await logActivity({
+      entityType: 'PRODUCT',
+      entityId: id,
+      action: 'variation_own_status_changed',
+      tag: 'inventory',
+      level: 'INFO',
+      description: `Set the own status of variation ${data.sku} to ${status.ownLifecycleStatus}`
+        + (status.lifecycleStatus === status.ownLifecycleStatus ? '' : ` (shown as ${status.lifecycleStatus} because of the parent)`),
+      metadata: { sku: data.sku, from: ownStatusOf(statusBefore), to: status.ownLifecycleStatus, shown: status.lifecycleStatus },
+    })
+  }
+  await runStatusChangeSideEffects(followed, { warehouse: hasPermission(session.user.role, 'sync') })
+
   try {
     const pushed = await pushProductMetadata(id)
     // A failed push is recorded and retried by the reconcile cron (o3d-hqvrp.106); say so in the log rather than dropping the answer.
@@ -1242,7 +1272,7 @@ export async function updateProduct(
   }
   try {
     await enqueueStockSync([id], 'IMS_CHANGE', {
-      force: data.lifecycleStatus === 'ARCHIVED',
+      force: status.lifecycleStatus === 'ARCHIVED' || statusBefore.lifecycleStatus === 'ARCHIVED',
     })
   } catch (syncError) {
     console.error(syncError)
@@ -1978,7 +2008,7 @@ export async function generateVariantsFromOptions(
       await lockProductSkusForWrite(tx, [sku])
       // The parent row lock makes a second run (or a sync writing this parent) wait, and the children are read again
       // under it. NO KEY: rows that only reference the parent are not held up.
-      const [parent] = await tx.$queryRaw<{ type: string }[]>`SELECT type::text AS type FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
+      const [parent] = await tx.$queryRaw<{ type: string; lifecycleStatus: ProductLifecycleStatus }[]>`SELECT type::text AS type, "lifecycleStatus"::text AS "lifecycleStatus" FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
       if (parent?.type !== 'VARIABLE') return 'parent-changed'
       const match = readChildren(await tx.product.findMany(childArgs)).match(combo)
       if (match) return match
@@ -1990,8 +2020,7 @@ export async function generateVariantsFromOptions(
           name,
           type: variantType,
           parentId: productId,
-          active: true,
-          lifecycleStatus: 'ACTIVE',
+          ...lifecycleFields('ACTIVE', parent.lifecycleStatus),
           weight:   product.weight   ?? undefined,
           widthCm:  product.widthCm  ?? undefined,
           heightCm: product.heightCm ?? undefined,
@@ -2138,7 +2167,7 @@ export async function deleteOrDeactivateVariant(
   id: string,
   forceDeactivate = false
 ): Promise<{ action: 'deleted' | 'deactivated' | 'error'; error?: string }> {
-  await requirePermission('inventory.edit')
+  const session = await requirePermission('inventory.edit')
   productIdSchema.parse(id)
   const product = await db.product.findUnique({
     where: { id },
@@ -2186,10 +2215,8 @@ export async function deleteOrDeactivateVariant(
     revalidatePath('/inventory')
     return { action: 'deleted' }
   } else {
-    await db.product.update({
-      where: { id },
-      data: { active: true, lifecycleStatus: 'EOL' },
-    })
+    const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, [id], 'EOL'), PARENT_LOCK_TX)
+    await runStatusChangeSideEffects(inherited, { warehouse: hasPermission(session.user.role, 'sync') })
 
     await logActivity({
       entityType: 'PRODUCT',
@@ -2274,11 +2301,8 @@ export async function bulkDeleteProducts(
 export async function bulkDeactivateProducts(
   ids: string[]
 ): Promise<{ deactivated: number }> {
-  await requirePermission('inventory.edit')
-  await db.product.updateMany({
-    where: { id: { in: ids } },
-    data: { active: true, lifecycleStatus: 'EOL' },
-  })
+  const session = await requirePermission('inventory.edit')
+  const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, ids, 'EOL'), PARENT_LOCK_TX)
   await logActivity({
     entityType: 'PRODUCT',
     entityId: null,
@@ -2288,6 +2312,7 @@ export async function bulkDeactivateProducts(
     description: `Bulk deactivated ${ids.length} products`,
     metadata: { count: ids.length },
   })
+  await runStatusChangeSideEffects(inherited.filter((change) => !ids.includes(change.id)), { warehouse: hasPermission(session.user.role, 'sync') })
 
   const syncTargets = [...new Set(ids)]
   const productSyncResults = await Promise.allSettled(syncTargets.map(async (id) => pushProductMetadata(id)))

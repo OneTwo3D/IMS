@@ -47,14 +47,18 @@ export function deriveLegacyActiveFromLifecycleStatus(status: ProductLifecycleSt
   return status !== 'ARCHIVED'
 }
 
+/**
+ * The OWN status after a shop import. `currentStatus` is the product's own status, never one inherited from a parent.
+ * End of life and Archived are set in IMS and the shop never learns of them as such (IMS sends publish/draft only), so
+ * they stay until changed in IMS. Draft and Active follow the shop.
+ */
 export function deriveLifecycleStatusFromWooStatus(
   externalStatus: string,
   currentStatus?: ProductLifecycleStatus | null,
 ): ProductLifecycleStatus {
-  if (externalStatus === 'publish') return 'ACTIVE'
   if (currentStatus === 'ARCHIVED') return 'ARCHIVED'
   if (currentStatus === 'EOL') return 'EOL'
-  return 'DRAFT'
+  return externalStatus === 'publish' ? 'ACTIVE' : 'DRAFT'
 }
 
 export function deriveWooStatusFromLifecycleStatus(status: ProductLifecycleStatus): 'publish' | 'draft' {

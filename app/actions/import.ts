@@ -21,6 +21,8 @@ import {
 import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
 import { deriveLegacyActiveFromLifecycleStatus, deriveLifecycleStatusFromLegacyActive } from '@/lib/products/lifecycle'
 import { validateProductStructureChange } from '@/lib/products/type-transforms'
+import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
+import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { detectComponentCycle } from '@/lib/products/component-cycle'
 import { normalizeCsvCountryOfOrigin } from '@/lib/products/country-of-origin'
 import {
@@ -322,8 +324,12 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   // inventory.prices gates every price column. The import runs under inventory.edit, so a user without
   // inventory.prices must not be able to set prices (which push to WooCommerce) through the file; refuse the
   // whole file rather than silently dropping the columns. The system actor has no session and is trusted.
+  // Whether variations that follow a changed parent are queued for the warehouse: the system import always, a person
+  // only with the sync permission.
+  let warehouseSync = system?.systemImportToken === SYSTEM_IMPORT
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     const session = await requirePermission('inventory.edit')
+    warehouseSync = hasPermission(session.user.role, 'sync')
     if (!hasPermission(session.user.role, 'inventory.prices') && rows.some((r) => hasCsvValue(
       r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive',
     ))) {
@@ -342,7 +348,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
 
   // Build parent lookup: sku → id
   const allProducts = await db.product.findMany({
-    select: { id: true, sku: true, barcode: true, mpn: true, type: true, parentId: true, categoryId: true, lifecycleStatus: true },
+    select: { id: true, sku: true, barcode: true, mpn: true, type: true, parentId: true, categoryId: true, lifecycleStatus: true, ownLifecycleStatus: true },
   })
   const skuToId = new Map(allProducts.map((p) => [p.sku, p.id]))
   const productById = new Map(allProducts.map((p) => [p.id, p]))
@@ -382,6 +388,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   const componentRows: ComponentPassRow[] = []
   const touchedProducts: Array<{ id: string; lifecycleStatus: ProductLifecycleStatus }> = []
   const createdProductIds = new Set<string>()
+  /** Variations whose shown status changed because a row changed their parent's. */
+  const followedParent: StatusChange[] = []
   const updatedProductIds = new Set<string>()
   const categoryIdCache = new Map<string, string>()
   type ProductCategoryResolverClient = Pick<Prisma.TransactionClient, 'productCategory'> | Pick<typeof db, 'productCategory'>
@@ -483,7 +491,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
       ? lifecycleStatusRaw as ProductLifecycleStatus
       : hasCsvValue(row, 'active')
         ? deriveLifecycleStatusFromLegacyActive((row['active'] ?? 'TRUE').trim().toUpperCase() !== 'FALSE')
-        : existingProduct?.lifecycleStatus ?? deriveLifecycleStatusFromLegacyActive(true)
+        : existingProduct ? ownStatusOf(existingProduct) : deriveLifecycleStatusFromLegacyActive(true)
     const preferredSupplierIdRaw = readCsvValue(row, 'preferredSupplierId', 'preferredsupplierid').trim()
     const preferredSupplierNameRaw = readCsvValue(row, 'preferredSupplierName', 'preferredsuppliername', 'supplier').trim()
     let preferredSupplierId: string | null | undefined
@@ -598,8 +606,9 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         type RenameOutcome =
           | { conflict: 'moved' | 'taken' | 'structure' | 'in-flight-sales' }
           | { conflict: 'barcode-twin'; twin: BarcodeTwin }
-          | { conflict: null; structure: EffectiveStructure }
+          | { conflict: null; structure: EffectiveStructure; status: ReturnType<typeof lifecycleFields> | null; followed: StatusChange[] }
         let effectiveStructure: EffectiveStructure | null = null
+        let writtenStatus: ReturnType<typeof lifecycleFields> | null = null
         if (!preview) {
           let resolvedCategoryId: string | null = null
           const outcome: RenameOutcome = await db.$transaction(async (tx) => {
@@ -682,10 +691,26 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             if (categoryName) {
               resolvedCategoryId = await resolveImportedCategoryId(categoryName, tx)
             }
+            // The status columns: the file's cell is the product's OWN status (export writes the own one), and a change of
+            // parent re-derives the shown one. Parent row first, then this one.
+            const statusRequested = updateData.lifecycleStatus as ProductLifecycleStatus | undefined
+            let status: ReturnType<typeof lifecycleFields> | null = null
+            let shownBefore: ProductLifecycleStatus | null = null
+            if (statusRequested !== undefined || (current.parentId ?? null) !== revalidated.normalizedParentId) {
+              const parentStatus = await lockProductStatus(tx, revalidated.normalizedParentId)
+              shownBefore = await lockProductStatus(tx, existingProduct.id)
+              const stored = await tx.product.findUniqueOrThrow({
+                where: { id: existingProduct.id },
+                select: { lifecycleStatus: true, ownLifecycleStatus: true },
+              })
+              status = lifecycleFields(statusRequested ?? ownStatusOf(stored), parentStatus)
+            }
+
             await tx.product.update({
               where: { id: existingProduct.id },
               data: {
                 ...updateData,
+                ...(status ?? {}),
                 ...(categoryName ? { categoryId: resolvedCategoryId } : {}),
                 ...(sku !== existingProduct.sku ? { sku } : {}),
                 parentId: revalidated.normalizedParentId,
@@ -741,8 +766,11 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             // The structure this row ACTUALLY committed, for the in-run cache below. The
             // locked defaults can preserve a concurrent type/parent, so the pre-lock values
             // no longer describe the row (Codex review, r3).
+            const followed = status && status.lifecycleStatus !== shownBefore ? await rederiveChildren(tx, existingProduct.id) : []
             return {
               conflict: null,
+              status,
+              followed,
               structure: {
                 type: (updateData.type as ProductType | undefined) ?? current.type,
                 parentId: revalidated.normalizedParentId,
@@ -776,6 +804,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             continue
           }
           effectiveStructure = outcome.structure
+          writtenStatus = outcome.status
+          followedParent.push(...outcome.followed)
           rememberImportedCategoryId(categoryName, resolvedCategoryId)
           if (categoryName) effectiveCategoryId = resolvedCategoryId
         }
@@ -803,9 +833,10 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
           type: effectiveStructure?.type ?? ((updateData.type as ProductType | undefined) ?? existingProduct.type),
           parentId: effectiveStructure ? effectiveStructure.parentId : structureValidation.normalizedParentId,
           categoryId: effectiveCategoryId,
-          lifecycleStatus,
+          lifecycleStatus: writtenStatus?.lifecycleStatus ?? existingProduct.lifecycleStatus,
+          ownLifecycleStatus: writtenStatus?.ownLifecycleStatus ?? existingProduct.ownLifecycleStatus,
         })
-        touchedProducts.push({ id: existingProduct.id, lifecycleStatus })
+        touchedProducts.push({ id: existingProduct.id, lifecycleStatus: writtenStatus?.lifecycleStatus ?? existingProduct.lifecycleStatus })
         updatedProductIds.add(existingProduct.id)
         result.updated++
         rowOutcome = 'updated'
@@ -872,6 +903,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               parentId: structureValidation.normalizedParentId,
               categoryId: await resolveImportedCategoryId(categoryName),
               lifecycleStatus,
+              ownLifecycleStatus: lifecycleStatus,
             }
           : await db.$transaction(async (tx) => {
               // o3d-42hw: join the per-SKU write protocol. The uniqueness decision that led
@@ -923,6 +955,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                   ...createData,
                   categoryId: createCategoryId,
                   parentId: structureValidation.normalizedParentId,
+                  ...await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, lifecycleStatus),
                 },
               })
             })
@@ -962,12 +995,13 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
           parentId: created.parentId,
           categoryId: created.categoryId,
           lifecycleStatus: created.lifecycleStatus,
+          ownLifecycleStatus: created.ownLifecycleStatus,
         })
         // bhdm.7: a nonblank origin that did not resolve to a valid country is imported as unset + warned.
         if (csvOriginRaw && !csvOriginIso) {
           result.errors.push(`Row ${lineNum} (${sku}): unrecognised countryOfOrigin "${csvOriginRaw}" — imported without an origin`)
         }
-        touchedProducts.push({ id: created.id, lifecycleStatus })
+        touchedProducts.push({ id: created.id, lifecycleStatus: created.lifecycleStatus })
         createdProductIds.add(created.id)
         result.created++
         rowOutcome = 'created'
@@ -1307,6 +1341,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   // none of that: it reports the products those effects would have covered and leaves them unqueued.
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     scheduleProductImportShoppingSync(touchedProducts)
+    await runStatusChangeSideEffects(followedParent, { warehouse: warehouseSync })
     revalidatePath('/inventory')
   }
   if (result.errors.length > 0 && result.created === 0 && result.updated === 0) {

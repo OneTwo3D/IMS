@@ -3,7 +3,7 @@ import { barcodeTwinMessage, lockProductBarcodes } from '@/lib/products/barcode-
 import { barcodeVariants } from '@/lib/products/scan-code'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
-import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
+import { lockStatusFamilies, ownStatusOf, rederiveProducts, type StatusChange } from '@/lib/products/status-inheritance'
 import type { ProductCsvColumn } from '@/lib/products/csv-roundtrip/columns'
 import type { FieldChange, PlanLookups, RoundTripProduct } from '@/lib/products/csv-roundtrip/plan'
 
@@ -57,7 +57,7 @@ const PRODUCT_SELECT = {
   id: true, sku: true, name: true, description: true, barcode: true, mpn: true, countryOfOrigin: true,
   weight: true, widthCm: true, heightCm: true, depthCm: true, imageUrl: true,
   salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true,
-  preferredSupplierId: true, preferredSupplierLocked: true, categoryId: true, lifecycleStatus: true, updatedAt: true,
+  preferredSupplierId: true, preferredSupplierLocked: true, categoryId: true, lifecycleStatus: true, ownLifecycleStatus: true, updatedAt: true,
 } as const
 
 export function toRoundTripProduct(row: Record<string, unknown>): RoundTripProduct {
@@ -83,7 +83,12 @@ export function toRoundTripProduct(row: Record<string, unknown>): RoundTripProdu
     preferredSupplierId: (row.preferredSupplierId as string | null) ?? null,
     preferredSupplierLocked: row.preferredSupplierLocked as boolean,
     categoryId: (row.categoryId as string | null) ?? null,
-    lifecycleStatus: row.lifecycleStatus as RoundTripProduct['lifecycleStatus'],
+    // The round trip carries a product's OWN status: exporting the one a parent imposes and importing it again would
+    // overwrite the saved one.
+    lifecycleStatus: ownStatusOf({
+      lifecycleStatus: row.lifecycleStatus as RoundTripProduct['lifecycleStatus'],
+      ownLifecycleStatus: row.ownLifecycleStatus as RoundTripProduct['lifecycleStatus'] | null | undefined,
+    }),
     updatedAt: row.updatedAt as Date,
   }
 }
@@ -109,18 +114,15 @@ export function writeBatchSizeFor(columns: readonly ProductCsvColumn[], ceiling:
 
 /** The statement for one batch. Exported so a test can read the SQL it produces. */
 export function buildBatchUpdateSql(updates: readonly PlannedUpdate[], columns: readonly ProductCsvColumn[]): Prisma.Sql {
-  const hasLifecycle = columns.some((column) => column.kind === 'lifecycle')
   const hasSupplier = columns.some((column) => column.kind === 'supplier')
   // Column and alias names come from the registry (constants), never from the file.
   const ident = (name: string) => Prisma.raw(`"${name.replace(/"/g, '""')}"`)
 
-  const assignments: Prisma.Sql[] = columns.map((column, index) =>
-    Prisma.sql`${ident(column.field)} = CASE WHEN v.${ident(`f${index}`)} THEN v.${ident(`v${index}`)} ELSE p.${ident(column.field)} END`,
-  )
-  if (hasLifecycle) {
-    const index = columns.findIndex((column) => column.kind === 'lifecycle')
-    assignments.push(Prisma.sql`"active" = CASE WHEN v.${ident(`f${index}`)} THEN v."active_next" ELSE p."active" END`)
-  }
+  // The lifecycle column writes the OWN status; writeBatch derives the shown status (and `active`) afterwards.
+  const assignments: Prisma.Sql[] = columns.map((column, index) => {
+    const field = column.kind === 'lifecycle' ? 'ownLifecycleStatus' : column.field
+    return Prisma.sql`${ident(field)} = CASE WHEN v.${ident(`f${index}`)} THEN v.${ident(`v${index}`)} ELSE p.${ident(field)} END`
+  })
   if (hasSupplier) {
     const index = columns.findIndex((column) => column.kind === 'supplier')
     assignments.push(Prisma.sql`"preferredSupplierUpdatedAt" = CASE WHEN v.${ident(`f${index}`)} THEN now() ELSE p."preferredSupplierUpdatedAt" END`)
@@ -136,17 +138,10 @@ export function buildBatchUpdateSql(updates: readonly PlannedUpdate[], columns: 
       cells.push(Prisma.sql`${change !== undefined}::boolean`)
       cells.push(Prisma.sql`${change === undefined ? null : change.value}::${cast}`)
     }
-    if (hasLifecycle) {
-      const change = byColumn.get('lifecycleStatus')
-      const next = change && typeof change.value === 'string'
-        ? deriveLegacyActiveFromLifecycleStatus(change.value as RoundTripProduct['lifecycleStatus'])
-        : null
-      cells.push(Prisma.sql`${next}::boolean`)
-    }
     return Prisma.sql`(${Prisma.join(cells)})`
   })
 
-  const aliases = ['id', 'expected_updated_at', ...columns.flatMap((_, index) => [`f${index}`, `v${index}`]), ...(hasLifecycle ? ['active_next'] : [])]
+  const aliases = ['id', 'expected_updated_at', ...columns.flatMap((_, index) => [`f${index}`, `v${index}`])]
   return Prisma.sql`
     UPDATE "products" AS p
     SET ${Prisma.join(assignments)}
@@ -157,18 +152,21 @@ export function buildBatchUpdateSql(updates: readonly PlannedUpdate[], columns: 
 }
 
 /** Mark products as owing a sync (insert, or reset an existing mark so a re-edit is not lost to a drain already in flight). */
-export function buildSyncMarkSql(productIds: readonly string[], markWarehouse: boolean): Prisma.Sql {
+export function buildSyncMarkSql(productIds: readonly string[], markWarehouse: boolean, options: { storefront?: boolean } = {}): Prisma.Sql {
   return Prisma.sql`
     INSERT INTO "product_sync_marks" ("productId", "storefrontPending", "warehousePending", "attempts", "claimedAt", "lastError", "createdAt", "updatedAt")
-    SELECT id, true, ${markWarehouse}::boolean, 0, NULL, NULL, now(), now() FROM unnest(${[...productIds]}::text[]) AS t(id)
+    SELECT id, ${options.storefront !== false}::boolean, ${markWarehouse}::boolean, 0, NULL, NULL, now(), now() FROM unnest(${[...productIds]}::text[]) AS t(id)
     ON CONFLICT ("productId") DO UPDATE SET
-      "storefrontPending" = true,
+      "storefrontPending" = "product_sync_marks"."storefrontPending" OR EXCLUDED."storefrontPending",
       "warehousePending" = "product_sync_marks"."warehousePending" OR EXCLUDED."warehousePending",
       "attempts" = 0, "claimedAt" = NULL, "lastError" = NULL, "updatedAt" = now()
   `
 }
 
 export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
+  // Variations that followed a parent changed in an earlier batch of this run got a new `updatedAt` from us, not from
+  // another editor: their own later row must not be refused as stale. Keyed `id@updatedAt before`.
+  const movedByUs = new Map<string, Date>()
   return {
     async loadLookupTables() {
       const [suppliers, categories] = await Promise.all([
@@ -208,8 +206,12 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         return typeof value === 'string' && value ? value : null
       }
       let barcodeConflicts: Array<{ id: string; message: string }> = []
+      let inherited: StatusChange[] = []
+      const moved: Array<[string, Date]> = []
       const returned = await client.$transaction(async (tx) => {
         barcodeConflicts = []
+        inherited = []
+        moved.length = 0
         const wanted = updates.map(barcodeOf).filter((code): code is string => code !== null)
         if (wanted.length > 0) {
           // All the batch's codes, before any row is written.
@@ -229,12 +231,40 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))
         const allowed = updates.filter((update) => !refused.has(update.id))
         if (allowed.length === 0) return []
-        const rows = await tx.$queryRaw<Array<{ id: string }>>(buildBatchUpdateSql(allowed, columns))
+        const lifecycleIds = allowed.filter((update) => update.changes.some((change) => change.column === 'lifecycleStatus')).map((update) => update.id)
+        if (lifecycleIds.length > 0) await lockStatusFamilies(tx, lifecycleIds)
+        const current = allowed.map((update) => {
+          const expectedUpdatedAt = movedByUs.get(`${update.id}@${update.expectedUpdatedAt.getTime()}`)
+          return expectedUpdatedAt ? { ...update, expectedUpdatedAt } : update
+        })
+        const rows = await tx.$queryRaw<Array<{ id: string }>>(buildBatchUpdateSql(current, columns))
+        const writtenIds = new Set(rows.map((row) => row.id))
+        const statusIds = lifecycleIds.filter((id) => writtenIds.has(id))
+        if (statusIds.length > 0) {
+          // The children's `updatedAt` as they were, so a later batch of this run can still write them.
+          const before = await tx.product.findMany({ where: { parentId: { in: statusIds } }, select: { id: true, updatedAt: true } })
+          inherited = (await rederiveProducts(tx, statusIds)).inherited
+          const changed = new Set(inherited.map((change) => change.id))
+          if (changed.size > 0) {
+            const after = await tx.product.findMany({ where: { id: { in: [...changed] } }, select: { id: true, updatedAt: true } })
+            const updatedAt = new Map(after.map((row) => [row.id, row.updatedAt]))
+            for (const row of before) {
+              const next = updatedAt.get(row.id)
+              if (next) moved.push([`${row.id}@${row.updatedAt.getTime()}`, next])
+            }
+          }
+        }
         // The sync the edit owes, recorded in the SAME transaction: the edit and the obligation commit or roll back together,
         // and nothing is pushed to a vendor from here. The product-sync-marks cron drains these in small batches.
         if (rows.length > 0) await tx.$executeRaw(buildSyncMarkSql(rows.map((row) => row.id), options?.markWarehouse === true))
         return rows
       }, { timeout: 60_000, maxWait: 10_000 })
+      for (const [key, updatedAt] of moved) movedByUs.set(key, updatedAt)
+      if (inherited.length > 0) {
+        // Loaded here: the side effects reach the shop facade, which this module's readers do not need.
+        const { runStatusChangeSideEffects } = await import('@/lib/products/status-change-effects')
+        await runStatusChangeSideEffects(inherited, { warehouse: options?.markWarehouse === true })
+      }
       const written = new Set(returned.map((row) => row.id))
       // A row the statement did not return was edited by someone else since the plan read it (or deleted): not written.
       const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))

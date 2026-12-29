@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join, relative } from 'node:path'
+import { test } from 'node:test'
+import ts from 'typescript'
+
+/**
+ * `products.lifecycleStatus` is derived (a variation takes its parent's status while the parent is not Active), so it is
+ * written only with columns built by lib/products/status-inheritance.ts. This reads every product write in app/, lib/ and
+ * scripts/:
+ *   - a literal `lifecycleStatus` or `ownLifecycleStatus` in the written data fails;
+ *   - data the census cannot read (a variable, or a spread) is counted per file, so a new one has to be looked at.
+ * A failure here means: build the status columns with that module, then update the count.
+ */
+const ROOT = join(__dirname, '..')
+
+/** Product writes whose data is a variable or has a spread, per file. Each takes its status columns from the module, or writes none. */
+const OPAQUE_WRITES: Record<string, number> = {
+  'app/actions/import.ts': 2, // CSV update and create: status from the module
+  'app/actions/products.ts': 3, // create, edit, variant generation: status from the module
+  'lib/connectors/mintsoft/sync/bulk-product-data-run.ts': 1, // warehouse product data, no status
+  'lib/connectors/mintsoft/sync/product-sync.ts': 2, // warehouse product data, no status
+  'lib/connectors/woocommerce/sync/product-sync.ts': 3, // parent update and create, variation update and create: status from the module
+  'lib/domain/inventory/product-lifecycle-archive.ts': 1, // auto-archive: status from the module
+}
+
+/** Raw SQL that writes the products table, per file. */
+const RAW_WRITES: Record<string, number> = {
+  // The CSV round trip writes ownLifecycleStatus only, then derives the shown status through the module.
+  'lib/products/csv-roundtrip/store.ts': 1,
+}
+
+/** Test fixtures that create rows directly (a new row's own status is NULL, which reads as its shown status). */
+const FIXTURE = /(^scripts\/.*(fixture|driver|repro)[^/]*\.ts$)|^app\/api\/e2e\//
+
+function files(dir: string): string[] {
+  return readdirSync(join(ROOT, dir), { withFileTypes: true }).flatMap((entry) => {
+    const path = `${dir}/${entry.name}`
+    if (entry.isDirectory()) return path === 'app/generated' ? [] : files(path)
+    return /\.tsx?$/.test(entry.name) ? [path] : []
+  })
+}
+
+const WRITES = new Set(['create', 'createMany', 'createManyAndReturn', 'update', 'updateMany', 'updateManyAndReturn', 'upsert'])
+const STATUS_KEYS = new Set(['lifecycleStatus', 'ownLifecycleStatus'])
+
+export function inspect(path: string, source: string) {
+  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true)
+  const literal: string[] = []
+  let opaque = 0
+  const readData = (node: ts.Expression) => {
+    if (!ts.isObjectLiteralExpression(node)) { opaque++; return }
+    let spread = false
+    for (const property of node.properties) {
+      if (ts.isSpreadAssignment(property)) { spread = true; continue }
+      const name = property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) ? property.name.text : null
+      if (name && STATUS_KEYS.has(name)) literal.push(`${path}:${file.getLineAndCharacterOfPosition(property.getStart()).line + 1}`)
+      if (name === null) spread = true
+    }
+    if (spread) opaque++
+  }
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && WRITES.has(node.expression.name.text)
+      && ts.isPropertyAccessExpression(node.expression.expression) && node.expression.expression.name.text === 'product') {
+      const argument = node.arguments[0]
+      if (argument && ts.isObjectLiteralExpression(argument)) {
+        for (const property of argument.properties) {
+          const name = property.name && ts.isIdentifier(property.name) ? property.name.text : null
+          if (!name || !['data', 'create', 'update'].includes(name)) continue
+          if (ts.isPropertyAssignment(property)) readData(property.initializer)
+          else opaque++
+        }
+      } else opaque++
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  const raw = source.match(/(UPDATE|INSERT INTO)\s+"?products"?[\s"]/g)?.length ?? 0
+  return { literal, opaque, raw }
+}
+
+test('product lifecycle status is written only through the status module', () => {
+  const literal: string[] = []
+  const opaque: Record<string, number> = {}
+  const raw: Record<string, number> = {}
+  for (const path of [...files('app'), ...files('lib'), ...files('scripts')]) {
+    if (path === 'lib/products/status-inheritance.ts' || FIXTURE.test(path)) continue
+    const found = inspect(path, readFileSync(join(ROOT, path), 'utf8'))
+    literal.push(...found.literal)
+    if (found.opaque > 0) opaque[relative('.', path)] = found.opaque
+    if (found.raw > 0) raw[path] = found.raw
+  }
+  assert.deepEqual(literal, [], 'write the status columns with lib/products/status-inheritance.ts')
+  assert.deepEqual(opaque, OPAQUE_WRITES, 'a product write with data the census cannot read was added or removed')
+  assert.deepEqual(raw, RAW_WRITES, 'raw SQL writing products was added or removed')
+})
+
+test('the census sees a direct writer', () => {
+  const found = inspect('x.ts', "async function f() { await db.product.update({ where: { id }, data: { lifecycleStatus: 'EOL' } }); await tx.product.updateMany({ data }) }")
+  assert.equal(found.literal.length, 1)
+  assert.equal(found.opaque, 1)
+})

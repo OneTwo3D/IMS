@@ -67,7 +67,14 @@ When something goes wrong, three places hold the information you need:
 - The auto-archive job runs daily and archives EOL products only when total stock across all warehouses is zero AND no incoming supply remains.
 - "Incoming supply" includes WMS ASN states `CREATE_PENDING` and `CREATE_IN_FLIGHT` — stuck or dead-lettered ASNs can defer archive indefinitely. Check the WMS ASN list for the product.
 - A **retired** transfer reservation does not defer it. When a retry finds that the WMS stock-sync alignment has already brought units in, the old reservation is closed and its expected quantity is reduced to exactly what it was credited, so it counts as nothing still to come. Such a row stays visible in the transfer's ASN list as a closed `CREATE_PENDING` entry.
+- A variation under a parent that is not Active is not archived on its own: the parent is archived once the whole family has no stock and no incoming supply.
 - Manually archive from the product page if needed.
+
+### A variation shows Draft, EOL or Archived although I set it to Active
+- Its parent product is not Active, and variations take the parent's status. The variation's edit form shows its own status with a note naming the parent. Set the parent to Active.
+
+### Publishing in WooCommerce does not make a product Active again
+- A product set to EOL or Archived in IMS keeps that status. Change it in IMS.
 
 
 ## Sales orders
