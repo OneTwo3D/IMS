@@ -47,6 +47,7 @@ import {
   type TaxRateComponentInput,
 } from '@/lib/tax/tax-rate-components'
 import { ADJUSTMENT_REASON_DIRECTIONS, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { purchaseUnitNameKey } from '@/lib/domain/purchasing/purchase-unit-match'
 
 // ---------------------------------------------------------------------------
 // Adjustment Reasons
@@ -1328,7 +1329,8 @@ export async function getPurchaseUnits(activeOnly = true): Promise<PurchaseUnitR
   await requireInternalUser()
   const rows = await db.purchaseUnit.findMany({
     where: activeOnly ? { active: true } : undefined,
-    orderBy: { name: 'asc' },
+    // Pack sizes in size order (3, 10, 20, 100), not by name.
+    orderBy: [{ stockUnitName: 'asc' }, { conversionFactor: 'asc' }, { name: 'asc' }],
     select: { id: true, name: true, abbreviation: true, conversionFactor: true, stockUnitName: true, active: true },
   })
   return rows.map((r) => ({
@@ -1339,6 +1341,13 @@ export async function getPurchaseUnits(activeOnly = true): Promise<PurchaseUnitR
     stockUnitName: r.stockUnitName,
     active: r.active,
   }))
+}
+
+/** Why the name cannot be used: another ACTIVE unit has it (trimmed, any letter case). The Qoblex copy and the order import pick a unit by its name. */
+async function takenPurchaseUnitName(name: string, ownId: string | null): Promise<string | null> {
+  const active = await db.purchaseUnit.findMany({ where: { active: true }, select: { id: true, name: true } })
+  const taken = active.find((u) => u.id !== ownId && purchaseUnitNameKey(u.name) === purchaseUnitNameKey(name))
+  return taken ? `Another active purchase unit is already named "${taken.name}". Use a different name, or change that unit.` : null
 }
 
 export async function createPurchaseUnit(input: {
@@ -1352,9 +1361,11 @@ export async function createPurchaseUnit(input: {
     if (!input.name.trim()) return { success: false, error: 'Name is required' }
     if (!input.abbreviation.trim()) return { success: false, error: 'Abbreviation is required' }
     if (input.conversionFactor <= 0) return { success: false, error: 'Conversion factor must be greater than 0' }
+    const taken = await takenPurchaseUnitName(input.name, null)
+    if (taken) return { success: false, error: taken }
     await db.purchaseUnit.create({
       data: {
-        name: input.name,
+        name: input.name.trim(),
         abbreviation: input.abbreviation,
         conversionFactor: input.conversionFactor,
         stockUnitName: input.stockUnitName || 'pcs',
@@ -1396,10 +1407,21 @@ export async function updatePurchaseUnit(id: string, input: {
 }): Promise<{ success: boolean; error?: string; warning?: string }> {
   await requirePermission('settings.company')
   try {
+    if (input.name !== undefined && !input.name.trim()) return { success: false, error: 'Name is required' }
+    if (input.name !== undefined || input.active === true) {
+      const current = await db.purchaseUnit.findUnique({ where: { id }, select: { name: true, active: true } })
+      if (!current) return { success: false, error: 'Purchase unit not found' }
+      const name = input.name ?? current.name
+      // Saving a unit under the name it has already is not refused; taking a new name, or becoming active again, is checked.
+      if (purchaseUnitNameKey(name) !== purchaseUnitNameKey(current.name) || (input.active === true && !current.active)) {
+        const taken = await takenPurchaseUnitName(name, id)
+        if (taken) return { success: false, error: taken }
+      }
+    }
     await db.purchaseUnit.update({
       where: { id },
       data: {
-        ...(input.name !== undefined && { name: input.name }),
+        ...(input.name !== undefined && { name: input.name.trim() }),
         ...(input.abbreviation !== undefined && { abbreviation: input.abbreviation }),
         ...(input.conversionFactor !== undefined && { conversionFactor: input.conversionFactor }),
         ...(input.stockUnitName !== undefined && { stockUnitName: input.stockUnitName }),

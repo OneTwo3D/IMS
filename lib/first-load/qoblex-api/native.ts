@@ -31,10 +31,14 @@
  *     receiving `Pending` is `Approved`, `PartiallyReceived` and `FullyReceived` are `PartiallyReceived`; any other combination is passed through as `Open/<receiving status>`
  *     for the map to refuse. Draft, Closed, Cancelled, Deleted, freight and drop-ship orders are not part of the report and are counted, not loaded. A quantity the API
  *     leaves null is written as a BLANK cell (the reader refuses it, BAD_QTY), never as 0.
+ *   - Pack units: a line whose `quantity_unit` is a pack (`20pcs`) states its quantities and price per pack. They are written in PIECES (quantity x size, price / size to
+ *     6 places), with the unit and its size in `Purchase Unit` and `Pieces per Unit`. A unit that cannot be turned into pieces exactly refuses the order (see units.ts).
  *   - Contacts: `business_type` `Wholesale` is `Wholesale`, `Retailer` is `Retail`; the purchase tax class is the class NAME of `purchase_tax_class_id`.
  */
 import { serializeCsv } from '../csv'
 import { orderCost, orderTotalCheck, type ApiCustomLine } from './custom-lines'
+import { lineUnit, piecesOf, type QxUnit } from './units'
+import { D } from '../money'
 import { QOBLEX_STOCK_ON_HAND_MAP } from './native-maps'
 
 export const ACCOUNT_TIME_ZONE = 'Europe/London'
@@ -103,6 +107,8 @@ export interface ApiPurchaseOrderLine {
   received_quantity?: number | null
   price?: number | null
   discount?: number | null
+  /** The unit `quantity`, `received_quantity` and `price` are per: "Each" (or blank) for pieces, else a pack such as "20pcs". */
+  quantity_unit?: string | null
 }
 export interface ApiPurchaseOrder {
   id: number
@@ -135,6 +141,8 @@ export interface QoblexPull {
   variants: ApiVariant[]
   suppliers: ApiSupplier[]
   purchaseOrders: ApiPurchaseOrder[]
+  /** GET /v1/account/units_of_measure: the size of each pack unit. */
+  units?: QxUnit[]
 }
 
 export interface NativeFile {
@@ -342,8 +350,28 @@ export function lineStillOpen(line: ApiPurchaseOrderLine): boolean {
   return line.quantity > line.received_quantity
 }
 
+/** A line's cells in pieces, and the pack it was stated in. */
+export function incomingLineCells(line: ApiPurchaseOrderLine, units: readonly QxUnit[] | undefined): { quantity: string; received: string; price: string; unit: string; factor: string; refusal: string | null } {
+  const unit = lineUnit(line.quantity_unit, units)
+  const asStated = { quantity: decimalText(line.quantity), received: decimalText(line.received_quantity), price: decimalText(line.price), unit: '', factor: '' }
+  if (unit.kind === 'pieces') return { ...asStated, refusal: null }
+  if (unit.kind === 'refused') return { ...asStated, refusal: unit.code }
+  const pieces = (value: number | null | undefined) => (typeof value === 'number' && Number.isFinite(value) ? decimalText(piecesOf(value, unit.factor)) : '')
+  const priced = typeof line.price === 'number' && Number.isFinite(line.price)
+  // The file states the price of one piece at the 6 places IMS stores. Where price / size does not end there, the rounded figure must still give the line's amount.
+  const perPiece = priced ? new D(line.price as number).div(new D(unit.factor)).toDecimalPlaces(6, D.ROUND_HALF_UP) : null
+  let refusal: string | null = null
+  if (perPiece && typeof line.quantity === 'number' && typeof line.received_quantity === 'number') {
+    for (const packs of [new D(line.quantity), new D(line.quantity).sub(new D(line.received_quantity))]) {
+      const exact = packs.mul(new D(line.price as number)).toDecimalPlaces(4, D.ROUND_HALF_UP)
+      if (!packs.mul(new D(unit.factor)).mul(perPiece).toDecimalPlaces(4, D.ROUND_HALF_UP).equals(exact)) refusal = 'PackPriceNotExact'
+    }
+  }
+  return { quantity: pieces(line.quantity), received: pieces(line.received_quantity), price: perPiece ? decimalText(perPiece.toNumber()) : '', unit: unit.name, factor: decimalText(unit.factor), refusal }
+}
+
 export function buildIncomingStock(pull: QoblexPull): NativeFile {
-  const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference', 'Ship To', 'Order Cost', 'Order Cost Description', 'Order Cost Kind']
+  const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference', 'Ship To', 'Order Cost', 'Order Cost Description', 'Order Cost Kind', 'Purchase Unit', 'Pieces per Unit']
   const skuByVariant = new Map(pull.variants.map((v) => [v.id, text(v.sku)]))
   const mil = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '1 MIL1')
   const restock = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '3 Restock')
@@ -361,6 +389,9 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
     // A line whose quantity is unknown (null) is judged as still open, so the order is checked and the reader refuses the line (BAD_QTY).
     const outstanding = lines.some((l) => lineStillOpen(l))
     const refusals = outstanding ? incomingRefusals(order, pull, mil?.id ?? null, restock?.id ?? null) : []
+    const cells = lines.map((line) => incomingLineCells(line, pull.units))
+    // A unit that cannot be turned into pieces refuses the order: its packs are never loaded as pieces.
+    if (outstanding) refusals.push(...new Set(cells.flatMap((c, i) => (c.refusal && lineStillOpen(lines[i]) ? [c.refusal] : []))))
     const status = refusals.length > 0 ? `Open/Refused:${refusals.join('+')}` : incomingStatusText(order)
     // the Ship To cell is the location's name when it is one the map knows; an order that is refused for its destination keeps the real name (so the map refuses it too), one with nothing outstanding is set aside by the reader and needs none
     const shipToName = order.shipping_location_id === null || order.shipping_location_id === undefined ? '' : locationName.get(order.shipping_location_id) ?? ''
@@ -368,13 +399,13 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
     // The order's own shipping and discount, net: repeated on every line, like the supplier. A refused order carries none (its status refuses it).
     const cost = orderCost(order)
     const costCells = cost.kind === 'cost' && refusals.length === 0 ? [cost.amount, cost.description, cost.shipping ? 'SHIPPING' : ''] : ['', '', '']
-    for (const line of lines) {
+    for (const [index, line] of lines.entries()) {
       const variantId = line.product_variant?.id ?? null
       const sku = text(line.product_variant?.sku) || (variantId === null ? '' : skuByVariant.get(variantId) ?? '')
       // Every line of an open order is written, fully received ones too: the reader sets those aside and reports them.
       rows.push([
         text(line.name), sku, exportDateText(order.created_at), '', exportDateText(order.due_date), text(order.number), status,
-        decimalText(line.quantity), decimalText(line.received_quantity), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference), shipTo, ...costCells,
+        cells[index].quantity, cells[index].received, cells[index].price, decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference), shipTo, ...costCells, cells[index].unit, cells[index].factor,
       ])
     }
   }

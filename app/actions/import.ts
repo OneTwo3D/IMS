@@ -84,6 +84,8 @@ import {
   type CsvImportActionResult,
   type CsvImportExecutionResult,
 } from '@/lib/csv-import'
+import { matchPurchaseUnit } from '@/lib/domain/purchasing/purchase-unit-match'
+import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 
 export type ImportResult = CsvImportExecutionResult
 
@@ -2325,6 +2327,9 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const suppliers = await db.supplier.findMany({ select: { id: true, name: true, currency: true } })
   const supplierMap = new Map(suppliers.map((s) => [s.name.toUpperCase(), s]))
   const warehouses = await db.warehouse.findMany({ select: { id: true, code: true, name: true, availableForPurchaseOrders: true } })
+  // Read only for a file that names a pack unit on some row.
+  const namesUnits = rows.some((row) => readCsvValue(row, 'purchaseUnit', 'purchaseunit').trim() !== '')
+  const activeUnits = namesUnits ? await db.purchaseUnit.findMany({ where: { active: true }, select: { id: true, name: true, conversionFactor: true } }) : []
   const warehouseCodeToId = new Map(warehouses.map((w) => [w.code.toUpperCase(), w.id]))
   const warehouseById = new Map(warehouses.map((w) => [w.id, w]))
   const taxRates = (await db.taxRate.findMany({
@@ -2364,7 +2369,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     orderCostDescription?: string
     orderCostKind?: 'SHIPPING'
     invalid: boolean
-    lines: { productId: string; sku: string; productName: string; qty: number; unitCostForeign: number; discountAmount?: number; discountStr?: string; taxRateId?: string; expectedDelivery?: string }[]
+    lines: { productId: string; sku: string; productName: string; qty: number; unitCostForeign: number; discountAmount?: number; discountStr?: string; taxRateId?: string; expectedDelivery?: string; purchaseUnitId?: string; purchaseUnitQty?: number }[]
   }>()
 
   for (let i = 0; i < rows.length; i++) {
@@ -2463,6 +2468,18 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     if ((orderCostForeign === undefined) !== (orderCostDescription === undefined)) { refuseRow(`orderCostForeign and orderCostDescription go together`); continue }
     if (orderCostKind !== '' && (orderCostKind !== 'SHIPPING' || orderCostForeign === undefined)) { refuseRow(`orderCostKind must be SHIPPING or blank (blank without a cost)`); continue }
 
+    // The pack the line was ordered in. `qty` and the unit cost stay per piece; a unit that cannot be matched exactly is refused, never dropped.
+    const unitName = readCsvValue(row, 'purchaseUnit', 'purchaseunit').trim()
+    const unitFactorCell = readCsvValue(row, 'purchaseUnitFactor', 'purchaseunitfactor').trim()
+    let pack: { purchaseUnitId: string; purchaseUnitQty: number } | undefined
+    if (unitName !== '' || unitFactorCell !== '') {
+      const factor = unitFactorCell === '' ? null : Number(unitFactorCell)
+      if (unitName === '' || (factor !== null && !(Number.isFinite(factor) && factor > 0))) { refuseRow(`purchaseUnitFactor must be a number above zero, beside a purchaseUnit`); continue }
+      const match = matchPurchaseUnit(unitName, factor, activeUnits)
+      if ('error' in match) { refuseRow(match.error); continue }
+      pack = { purchaseUnitId: match.id, purchaseUnitQty: roundQuantity(toDecimal(qty).div(match.factor), 4).toNumber() }
+    }
+
     const groupCandidate = {
       importKey: explicitKey || undefined,
       supplierId: supplier.id,
@@ -2519,6 +2536,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       discountStr: readCsvValue(row, 'lineDiscountStr', 'discountStr', 'linediscountstr').trim() || undefined,
       taxRateId: resolvedLineTaxRateId,
       expectedDelivery: lineExpectedDelivery || undefined,
+      ...pack,
     })
   }
 

@@ -2920,7 +2920,15 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       </span>
                     ) : line.qty}
                   </TableCell>
-                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{line.unitCostForeign.toFixed(2)}</TableCell>}
+                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
+                    {line.unitCostForeign.toFixed(2)}
+                    {line.purchaseUnitQty != null && line.purchaseUnitQty > 0 && (
+                      // The net line total over its packs, so a price per piece that does not end (1.55 / 12) still shows the pack price.
+                      <span className="block whitespace-nowrap text-muted-foreground" data-testid="po-line-pack-price">
+                        {(line.totalForeign / line.purchaseUnitQty).toFixed(2)} per {line.purchaseUnitName}
+                      </span>
+                    )}
+                  </TableCell>}
                   {showCosts && po.lines.some((l) => l.discountAmount > 0) && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-destructive">
                       {line.discountAmount > 0 ? (line.discountStr ?? formatMoney(-line.discountAmount, sym)) : '—'}

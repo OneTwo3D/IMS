@@ -133,6 +133,7 @@ An order has one **Expected Delivery** date, but a supplier sometimes ships one 
 - **A line discount from a CSV import** that has an amount but no discount text, or a text that is not a number or percentage, shows as the amount when you edit the order. Saving with the field unchanged keeps both the amount and the stored text.
 - **CSV import creates an order whole or not at all.** Rows that share an `orderKey` are one order. If any of its rows has a problem (unknown supplier, SKU or warehouse, a warehouse that is not available for purchase orders, a bad quantity, cost or date, an unknown tax rate, a tax rate or discount cell that holds text instead of a number, a negative tax rate, or order-level fields that differ between its rows), the whole order is skipped; so is an order whose rows run past the 10,000-row import limit. The preview and result list the problem rows. Fix the file and import it again; other orders in the file are not affected. A row with no `orderKey` is an order of its own.
 - The purchase order CSV export and import have a **lineExpectedDelivery** column (YYYY-MM-DD, blank = follows the order's date), so a round trip keeps the line dates.
+- The export and import also have **purchaseUnit** and **purchaseUnitFactor** for a line ordered in packs: **qty** and **unitCostForeign** stay per stock unit, and the named purchase unit must exist in IMS with that pack size, or the order is refused.
 - The export and import also have **orderCostForeign**, **orderCostDescription** and **orderCostKind** (`SHIPPING` or blank): the order's own shipping and discount as one net amount above 0, the same on every row of the order. The import creates it as one additional cost (not VATable, distributed by value). The export fills them only for an order whose additional costs are all non-VATable and distributed by value (several are written as one amount), and only if you may see costs.
 - A line's date can be changed on any order that can still be edited, including one that has been part-received.
 
@@ -179,6 +180,8 @@ A price correction on goods already received is a supplier bill or credit note m
 Generate a request for quotation PDF to send to the supplier. The RFQ includes product details and barcodes/EANs but **does not include prices**, so the supplier can quote against it.
 
 ### PO PDF
+
+*Lines in packs.* A line ordered in a purchase unit keeps its quantity and unit cost per stock unit; the PO page also shows the price of one pack, in the order's currency, under the unit cost.
 
 *Who sees prices.* Only roles with the inventory prices permission (Administrator, Manager, Finance) see unit costs, line totals and the totals block on the PO page and in the PO PDF. Warehouse and Read Only get the PO page and an unpriced PDF (SKU, product, quantity, delivery) so they can still receive goods; see [Roles and what each can do](user-management.md#roles-and-what-each-can-do).
 

@@ -2091,6 +2091,9 @@ function loadPurchaseOrders(run: Run): void {
     cost: Dec | null
     costDescription: string
     costKind: string
+    /** The pack the line was ordered in ('' for pieces) and how many pieces it holds; qty and unitCost are per piece either way. */
+    purchaseUnit: string
+    purchaseUnitFactor: string
   }
   // Orders of which some line is not loaded at its full ordered quantity: partly or fully received, closed, or excluded.
   const partOrders = new Set<string>()
@@ -2248,6 +2251,14 @@ function loadPurchaseOrders(run: Run): void {
       orderCost = parsed.value
     } else if (costDescription !== '' || costKind !== '') { reject('BAD_ORDER_COST', 'orderCostDescription or orderCostKind is filled without orderCostForeign'); continue }
 
+    const purchaseUnit = v.purchaseUnit.trim()
+    let purchaseUnitFactor = ''
+    if (purchaseUnit !== '' || v.purchaseUnitFactor.trim() !== '') {
+      const factor = parseDecimal(v.purchaseUnitFactor, 'purchaseUnitFactor', NUMERIC_LIMITS.lineQty)
+      if (purchaseUnit === '' || !factor.ok || !factor.value.gt(new D(0))) { reject('BAD_PURCHASE_UNIT', 'purchaseUnit and purchaseUnitFactor go together, and the factor is a number above zero'); continue }
+      purchaseUnitFactor = fmt(factor.value)
+    }
+
     const res = resolveProduct(run, sku.key)
     if (res.kind === 'excluded') partOrders.add(v.orderKey)
     if (res.kind === 'excluded') { run.add('purchase-order-lines', row.line, label, 'EXCLUDED', 'EXCLUDED_BY_LIST', `SKU is on the accepted exclusion list: ${res.reason}`); continue }
@@ -2296,7 +2307,7 @@ function loadPurchaseOrders(run: Run): void {
       row, orderKey: v.orderKey, sku: res.sku, key: sku.key, supplierName: inFile.name, currency, fxText, createdOn: fxCreatedOn, warehouse,
       pricesIncludeVat: vat, supplierRef: v.supplierRef, expectedDelivery: v.expectedDelivery, notes: v.notes,
       taxRateName: v.taxRateName, taxRateValue, qty: outstanding, unitCost: cost.value, discountPercent, discountAmount, ordered: ordered.value,
-      cost: orderCost, costDescription, costKind,
+      cost: orderCost, costDescription, costKind, purchaseUnit, purchaseUnitFactor,
     })
   }
   run.poOrdersNothingOutstanding = [...fullyReceivedOrders.values()].filter((t) => t.open === 0 && t.closed > 0).length
@@ -2345,6 +2356,7 @@ function loadPurchaseOrders(run: Run): void {
           taxRateName: l.taxRateName, taxRateValue: l.taxRateValue, pricesIncludeVat: l.pricesIncludeVat,
           supplierRef: l.supplierRef, expectedDelivery: l.expectedDelivery, notes: l.notes, createdOn: l.createdOn,
           orderCostForeign: l.cost === null ? '' : fmt(l.cost), orderCostDescription: l.costDescription, orderCostKind: l.costKind,
+          purchaseUnit: l.purchaseUnit, purchaseUnitFactor: l.purchaseUnitFactor,
         }
         return IMPORT_TARGETS['purchase-orders'].headers.map((h) => cells[h] ?? '')
       }),
