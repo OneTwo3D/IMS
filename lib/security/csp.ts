@@ -72,10 +72,16 @@ export type BuildCspOptions = {
 
   /** Cloudflare Turnstile is configured (login widget) — allow its iframe + telemetry origin. */
   turnstileEnabled?: boolean
+
+  /** This page frames a page of the IMS itself: the product editor's preview (see `framesItself`). */
+  frameSelf?: boolean
 }
 
+/** The one page that frames a page of the IMS: the product editor, for its preview. */
+export const framesItself = (pathname: string): boolean => /^\/inventory\/[^/]+\/editor\/?$/.test(pathname)
+
 export function buildCsp(nonce: string, isDev: boolean, options: BuildCspOptions = {}): string {
-  const { turnstileEnabled = false, errorTrackingOrigins = [] } = options
+  const { turnstileEnabled = false, errorTrackingOrigins = [], frameSelf = false } = options
 
   // script-src uses nonce + strict-dynamic: a CSP3 browser IGNORES host
   // allowlists here, so the nonce'd next/script loader (e.g. Turnstile api.js)
@@ -88,9 +94,10 @@ export function buildCsp(nonce: string, isDev: boolean, options: BuildCspOptions
   if (turnstileEnabled) connectSrc.push(TURNSTILE_ORIGIN)
   connectSrc.push(...errorTrackingOrigins)
 
-  // Turnstile renders its challenge in an iframe from its origin; otherwise no
-  // framing is allowed.
-  const frameSrc = turnstileEnabled ? [TURNSTILE_ORIGIN] : ["'none'"]
+  // Turnstile renders its challenge in an iframe from its origin, and one page frames the IMS itself; otherwise
+  // no framing is allowed.
+  const frameSources = [...(frameSelf ? ["'self'"] : []), ...(turnstileEnabled ? [TURNSTILE_ORIGIN] : [])]
+  const frameSrc = frameSources.length > 0 ? frameSources : ["'none'"]
 
   const directives = [
     `default-src 'self'`,

@@ -6,6 +6,8 @@ import { getWarehouses, getActiveAdjustmentReasons, getStockAdjustmentReasonCost
 import { getStockUnitOptions } from '@/app/actions/settings'
 import { getPendingHsProposalForProduct } from '@/app/actions/hs-proposals'
 import { ProductForm } from '@/components/inventory/product-form'
+import { ProductTabs } from '@/components/inventory/editor/product-tabs'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
 import { HsProposalPanel } from '@/components/inventory/hs-proposal-panel'
 import { StockActions } from '@/components/inventory/stock-actions'
 import { StockTransferForm } from '@/components/inventory/stock-transfer-form'
@@ -98,6 +100,8 @@ export default async function ProductDetailPage({
   const canEditInventory = session ? hasPermission(session.user.role, 'inventory.edit') : false
   // Read-only summary by default; ?edit=1 opens the form (only for roles that can edit).
   const editMode = resolveProductPageEditMode(editParam, canEditInventory)
+  // The webshop page is the second tab of a product, only while the product editor is switched on; a switch that cannot be read is off.
+  const hasEditorTab = canEditInventory && (await isProductEditorEnabled().catch(() => false))
   // Stock value and unit cost are cost figures: the action sends none to roles without inventory.prices, and the page hides the blocks.
   const canSeeStockValue = session ? hasPermission(session.user.role, 'inventory.prices') : false
   const locationBuffers = holdsOwnStock ? await getLocationBuffers(id) : null
@@ -207,6 +211,8 @@ export default async function ProductDetailPage({
           </div>
         </div>
       </div>
+
+      {hasEditorTab ? <ProductTabs productId={id} current="product" /> : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left: form */}

@@ -1,0 +1,173 @@
+'use client'
+
+import { useState } from 'react'
+
+import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { ToneBadge } from '@/components/ui/status-badge'
+import type { PublicationDifference } from '@/lib/domain/product-master/copy/publish'
+import type { AddressTaken, ShopLocale } from '@/lib/domain/product-master/copy/types'
+import type { ProductEditor } from '@/lib/domain/product-master/editor'
+
+import { allWoo, approveWarning, canTakeOff, canUnlock, copyNotes, copyState, LANGUAGE_NAMES, waitingChanges } from './editor-model'
+
+export type Finding = { code: string; severity: 'block' | 'warn'; detail: string }
+export type TakeOff = { locale: ShopLocale; waiting: PublicationDifference | null }
+
+export type PublishBarProps = {
+  editor: ProductEditor
+  locale: ShopLocale
+  /** Something on the page is not saved: nothing is approved or published over it. */
+  unsaved: boolean
+  /** This language has something typed that can be saved. */
+  canSave: boolean
+  pending: boolean
+  message: string | null
+  error: string | null
+  /** Of the last approval: what blocked it, or what it warns of. */
+  findings: readonly Finding[]
+  /** Products whose published page holds an address this one wants: published together. */
+  together: readonly AddressTaken[]
+  takeOff: TakeOff | null
+  onSave: () => void
+  onSubmit: () => void
+  onApprove: () => void
+  onPublish: (withOthers: boolean) => void
+  onAskTakeOff: () => void
+  onTakeOff: () => void
+  onCancelTakeOff: () => void
+  onHidden: (hidden: boolean) => void
+  onUnlock: () => void
+}
+
+/** At most this many products are published at once (copy/publish.ts). */
+const MAX_TOGETHER = 50
+
+/** Where the product stands, and what can be done with the language on screen. */
+export function PublishBar(props: PublishBarProps) {
+  const { editor, locale, unsaved, pending } = props
+  const copy = editor.copies[locale]
+  const state = copyState(copy)
+  const language = LANGUAGE_NAMES[locale]
+  const waiting = waitingChanges(editor.changesWaiting)
+  const publication = editor.publication
+  const warning = approveWarning(editor, locale)
+  const readOnly = editor.readOnly[locale]
+  const [confirm, setConfirm] = useState<'hide' | 'unlock' | null>(null)
+  const idle = !pending && !unsaved
+  const off = props.takeOff
+  const offWaiting = off ? waitingChanges(off.waiting, off.locale) : null
+
+  return (
+    <section aria-label="Publishing" className="space-y-3 rounded-lg border bg-card p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium">{language}:</span>
+        <ToneBadge tone={state.tone}>{state.text}</ToneBadge>
+        {publication ? <ToneBadge tone="success">{`Published, version ${publication.version}`}</ToneBadge> : <ToneBadge tone="neutral">Not published</ToneBadge>}
+        {publication ? <span className="text-sm text-muted-foreground">on the page: {publication.languages.map((each) => LANGUAGE_NAMES[each]).join(', ')}</span> : null}
+        {waiting.publishable ? <ToneBadge tone="warning">Changes waiting</ToneBadge> : null}
+        {editor.hidden ? <ToneBadge tone="warning">Hidden by a person</ToneBadge> : null}
+      </div>
+
+      {copyNotes(copy).map((note) => (
+        <p key={note.text} className="text-sm"><ToneBadge tone={note.tone}>Note</ToneBadge> {note.text}</p>
+      ))}
+      {waiting.publishable ? (
+        <div className="text-sm">
+          <p>Publishing would change:</p>
+          <ul className="list-disc pl-5">{waiting.lines.map((line) => <li key={line}>{line}</li>)}</ul>
+        </div>
+      ) : null}
+      {waiting.notes.map((note) => <p key={note} className="text-sm">{note}</p>)}
+      {editor.notShown.length > 0 ? (
+        <div className="text-sm">
+          <p>The webshop does not show this product:</p>
+          <ul className="list-disc pl-5">{editor.notShown.map((reason) => <li key={`${reason.code} ${reason.why}`}>{reason.why}</li>)}</ul>
+        </div>
+      ) : null}
+      {readOnly.fields.length > 0 && editor.notMastered.length > 0 ? (
+        <p className="text-sm text-muted-foreground">Read only here, because WooCommerce is the master of them: {editor.notMastered.join(', ')}.{readOnly.note ? ` ${readOnly.note}` : ''}</p>
+      ) : null}
+
+      {warning ? <p id="approve-warning" className="text-sm">{warning}</p> : null}
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" disabled={pending || !props.canSave} onClick={props.onSave}>Save {language}</Button>
+        <Button type="button" variant="outline" disabled={!idle || !copy || copy.state !== 'DRAFT'} onClick={props.onSubmit}>Send to review</Button>
+        <Button type="button" variant="outline" aria-describedby={warning ? 'approve-warning' : undefined} disabled={!idle || !copy || (copy.state === 'APPROVED' && !copy.stale)} onClick={props.onApprove}>Approve</Button>
+        <Button type="button" disabled={!idle || allWoo(editor)} onClick={() => props.onPublish(false)}>Publish</Button>
+        {canTakeOff(editor, locale) ? <Button type="button" variant="outline" disabled={!idle || allWoo(editor)} onClick={props.onAskTakeOff}>Take {language} off the page</Button> : null}
+        {editor.hidden
+          ? <Button type="button" variant="outline" disabled={!idle} onClick={() => props.onHidden(false)}>Show in the webshop again</Button>
+          : <Button type="button" variant="outline" disabled={!idle} onClick={() => setConfirm('hide')}>Hide from the webshop</Button>}
+        {canUnlock(editor, locale) ? <Button type="button" variant="outline" disabled={!idle} onClick={() => setConfirm('unlock')}>Give {language} back to the import</Button> : null}
+      </div>
+      {unsaved ? <p className="text-sm text-muted-foreground">Save what you typed before sending to review, approving or publishing.</p> : null}
+      {allWoo(editor) ? <p className="text-sm text-muted-foreground">Nothing can be published from here while WooCommerce is the master of every group of product fields.</p> : null}
+
+      <p aria-live="polite" role="status" className="text-sm">{props.message}</p>
+      {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p> : null}
+      {props.findings.length > 0 ? (
+        <ul aria-label="Findings of the checks" className="space-y-1 text-sm">
+          {props.findings.map((finding) => (
+            <li key={`${finding.code} ${finding.detail}`}>
+              <ToneBadge tone={finding.severity === 'block' ? 'danger' : 'warning'}>{finding.severity === 'block' ? 'Blocks approval' : 'Warning'}</ToneBadge> {finding.detail}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {props.together.length > 0 ? (
+        <div className="space-y-2 rounded-md border p-3 text-sm">
+          {props.together.map((held) => (
+            <p key={held.holderId}>
+              <a className="underline" href={`/inventory/${held.holderId}/editor`}>{held.sku}</a> has the address {held.slug} in {LANGUAGE_NAMES[held.locale]} on its published page
+              {held.shown ? ' and is shown.' : `. It is not shown (${held.notShown.map((reason) => reason.why).join(', ')}) and keeps the address.`}
+            </p>
+          ))}
+          <p>Where the products have exchanged their addresses, publish them together.</p>
+          {props.together.length < MAX_TOGETHER
+            ? <Button type="button" size="sm" disabled={!idle} onClick={() => props.onPublish(true)}>Publish together with {props.together.map((held) => held.sku).join(', ')}</Button>
+            : <p>More than {MAX_TOGETHER} products cannot be published at once.</p>}
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={off !== null}
+        onOpenChange={(open) => { if (!open) props.onCancelTakeOff() }}
+        title={`Take ${off ? LANGUAGE_NAMES[off.locale] : ''} off the page?`}
+        description={
+          <>
+            <p>The {off ? LANGUAGE_NAMES[off.locale] : ''} copy becomes a draft, also through the import, until a person approves it or gives it back to the import.</p>
+            {offWaiting && offWaiting.lines.length > 0 ? (
+              <>
+                <p>The page is published again, so this goes public at the same time:</p>
+                <ul className="list-disc pl-5">{offWaiting.lines.map((line) => <li key={line}>{line}</li>)}</ul>
+              </>
+            ) : <p>Nothing else is waiting to be published.</p>}
+          </>
+        }
+        confirmLabel="Take it off"
+        destructive
+        pending={pending}
+        onConfirm={props.onTakeOff}
+      />
+      <ConfirmDialog
+        open={confirm === 'hide'}
+        onOpenChange={(open) => { if (!open) setConfirm(null) }}
+        title="Hide this product from the webshop?"
+        description={<p>Its page is not shown in any language until somebody shows it again. The import does not change this.</p>}
+        confirmLabel="Hide it"
+        destructive
+        onConfirm={() => { setConfirm(null); props.onHidden(true) }}
+      />
+      <ConfirmDialog
+        open={confirm === 'unlock'}
+        onOpenChange={(open) => { if (!open) setConfirm(null) }}
+        title={`Give the ${language} copy back to the import?`}
+        description={<p>From the next import run on it has the shop&apos;s text and follows the shop&apos;s status, and keeps doing so. The protection against machine translation ends until the shop&apos;s text changes.</p>}
+        confirmLabel="Give it back"
+        destructive
+        onConfirm={() => { setConfirm(null); props.onUnlock() }}
+      />
+    </section>
+  )
+}

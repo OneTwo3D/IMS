@@ -44,7 +44,10 @@ export type ProductEditor = {
   notShown: NotShown[]
   hidden: { since: string; byUserId: string | null } | null
   discontinued: { rule: DiscontinuedRule | null; successorProductId: string | null }
-  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[] }[] }
+  /** The successor, so that the screen can name it; null where there is none. */
+  successor: { id: string; sku: string; name: string } | null
+  /** `name`: the stored file's name. `width`, of a picture: which smaller copies there are. */
+  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; name: string; bytes: number; width: number | null; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[] }[] }
 }
 
 const NO_PRODUCT = { ok: false, code: 'not_found', message: 'There is no such product.' } as const
@@ -75,12 +78,13 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
     return {
       product,
       copies: await tx.productCopy.findMany({ where: { productId } }),
-      media: await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, position: true, alt: true, title: true } }),
+      media: await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, position: true, storageKey: true, bytes: true, width: true, alt: true, title: true } }),
+      successor: product.successorProductId ? await tx.product.findUnique({ where: { id: product.successorProductId }, select: { id: true, sku: true, name: true } }) : null,
       latest: await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' }, select: { version: true, publishedAt: true, snapshot: true } }),
     }
   })()
   if (!found) return NO_PRODUCT
-  const { product, copies, media, latest } = found
+  const { product, copies, media, successor, latest } = found
   const english = copies.find((copy) => copy.locale === SOURCE_LOCALE)
   const englishFields: CopyFields | null = english ? fieldsOf(english) : null
   const currentSourceHash = englishFields ? sourceHashOf(englishFields) : null
@@ -119,10 +123,12 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       notShown: (await whyNotShown(productId, tx)) ?? [],
       hidden: product.hiddenByPersonAt ? { since: product.hiddenByPersonAt.toISOString(), byUserId: product.hiddenByPersonId } : null,
       discontinued: { rule: product.discontinuedRule as DiscontinuedRule | null, successorProductId: product.successorProductId },
+      successor,
       media: {
         version: product.mediaVersion,
         items: media.map((row) => ({
-          id: row.id, kind: row.kind as 'image' | 'download', position: row.position, alt: row.alt as LocaleTexts, title: row.title as LocaleTexts,
+          id: row.id, kind: row.kind as 'image' | 'download', position: row.position, name: row.storageKey.slice(row.storageKey.lastIndexOf('/') + 1), bytes: row.bytes, width: row.width,
+          alt: row.alt as LocaleTexts, title: row.title as LocaleTexts,
           shareIn: SHOP_LOCALES.filter((locale) => (copies.find((copy) => copy.locale === locale)?.seo as { shareImageMediaId?: string } | undefined)?.shareImageMediaId === row.id),
         })),
       },

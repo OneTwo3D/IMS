@@ -3,7 +3,7 @@ import type { NextRequest } from 'next/server'
 import { auth } from '@/lib/auth'
 import { sessionInvalidLoginReason, type SessionInvalidReason } from '@/lib/auth/session-state'
 import { readBuildTimeBrowserErrorTracking, readRuntimeBrowserErrorTracking } from '@/lib/observability/browser-error-tracking'
-import { buildCsp, cspHeaderName, errorTrackingOriginsFromDsns, generateNonce, getCspMode } from '@/lib/security/csp'
+import { buildCsp, cspHeaderName, errorTrackingOriginsFromDsns, framesItself, generateNonce, getCspMode } from '@/lib/security/csp'
 import { API_PATH_PREFIX, evaluateProxyAuthz, isPublicProxyPath, type ProxySession } from '@/lib/security/proxy-authz'
 import { evaluateCsrfOrigin } from '@/lib/security/csrf-origin'
 import { isTurnstileEnabled } from '@/lib/turnstile'
@@ -33,6 +33,7 @@ export async function handleProxy(
     ? null
     : buildCsp(nonce, process.env.NODE_ENV !== 'production', {
         turnstileEnabled: isTurnstileEnabled(),
+        frameSelf: framesItself(pathname),
         // Every DSN this process knows: the browser one at runtime and as built, and the server one.
         errorTrackingOrigins: errorTrackingOriginsFromDsns([
           readRuntimeBrowserErrorTracking().dsn,

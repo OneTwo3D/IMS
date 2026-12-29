@@ -24,7 +24,7 @@ export function pickerExcludedIds(value: unknown): string[] {
   return [...ids]
 }
 
-export type ProductPickerProfile = 'stock-transfer' | 'stock-adjustment' | 'purchase-order' | 'sales-order' | 'exchange' | 'kit-component'
+export type ProductPickerProfile = 'stock-transfer' | 'stock-adjustment' | 'purchase-order' | 'sales-order' | 'exchange' | 'kit-component' | 'webshop-successor'
 
 type ProfileRule = { excludeTypes: readonly ProductType[]; lifecycle: readonly ProductLifecycleStatus[] }
 
@@ -40,6 +40,8 @@ export const PICKER_PROFILES: Readonly<Record<ProductPickerProfile, ProfileRule>
   exchange: { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
   // Kit and BOM components: a kit may itself be a component.
   'kit-component': { excludeTypes: SELLABLE, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
+  // The successor of a discontinued product in the webshop: any kind, a parent too.
+  'webshop-successor': { excludeTypes: [], lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
 }
 
 export function isPickerProfile(value: unknown): value is ProductPickerProfile {
