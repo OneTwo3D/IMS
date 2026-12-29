@@ -1,0 +1,46 @@
+import { db } from '@/lib/db'
+import { mastersIn } from '../settings'
+import { lockProductRow } from './service'
+import type { CopyResult } from './types'
+
+/**
+ * THE FACTS ABOUT A PRODUCT'S PAGE THAT A PERSON SETS: hiding it from the webshop, and what a discontinued product does. Written under the product's lock, past Prisma on purpose so that the
+ * product's `updatedAt` (the scanner feed, an open CSV edit) does not move. The same values again write nothing.
+ */
+
+const NO_PRODUCT = { ok: false, code: 'not_found', message: 'There is no such product.' } as const
+
+/**
+ * A person's decision (R282), a field of its own beside the import's mark that the shop does not show a product: the import never touches it, and clearing it does not take the other off.
+ * Who and since when are kept; hiding again what is hidden keeps the first.
+ */
+export async function setHiddenByPerson(args: { productId: string; hidden: boolean; userId: string; now: Date }): Promise<CopyResult<{ changed: boolean }>> {
+  const { productId, hidden, userId, now } = args
+  return db.$transaction(async (tx): Promise<CopyResult<{ changed: boolean }>> => {
+    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    const changed = hidden
+      ? await tx.$executeRaw`UPDATE "products" SET "hidden_by_person_at" = ${now}, "hidden_by_person_id" = ${userId} WHERE "id" = ${productId} AND "hidden_by_person_at" IS NULL`
+      : await tx.$executeRaw`UPDATE "products" SET "hidden_by_person_at" = NULL, "hidden_by_person_id" = NULL WHERE "id" = ${productId} AND "hidden_by_person_at" IS NOT NULL`
+    return { ok: true, value: { changed: changed > 0 } }
+  })
+}
+
+export const DISCONTINUED_RULES = ['keep', 'redirect', 'gone'] as const
+export type DiscontinuedRule = (typeof DISCONTINUED_RULES)[number]
+
+/** `rule` null: not discontinued, and no successor. A field of the group `content`. */
+export async function setDiscontinued(args: { productId: string; rule: DiscontinuedRule | null; successorProductId: string | null }): Promise<CopyResult<{ changed: boolean }>> {
+  const { productId, rule } = args
+  if (rule !== null && !DISCONTINUED_RULES.includes(rule)) return { ok: false, code: 'invalid', message: 'The rule is keep, redirect, gone or nothing.' }
+  const successor = rule === null ? null : args.successorProductId
+  if (successor === productId) return { ok: false, code: 'invalid', message: 'A product cannot be its own successor.' }
+  return db.$transaction(async (tx): Promise<CopyResult<{ changed: boolean }>> => {
+    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    const current = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { discontinuedRule: true, successorProductId: true } })
+    if (current.discontinuedRule === rule && current.successorProductId === successor) return { ok: true, value: { changed: false } }
+    if ((await mastersIn(tx)).content !== 'ims') return { ok: false, code: 'not_master', message: 'Not saved: WooCommerce is still the master of the discontinued rule and the successor (group content).' }
+    if (successor !== null && (await tx.product.count({ where: { id: successor } })) === 0) return { ok: false, code: 'invalid', message: 'There is no product with the id of the successor.' }
+    await tx.$executeRaw`UPDATE "products" SET "discontinuedRule" = ${rule}, "successorProductId" = ${successor} WHERE "id" = ${productId}`
+    return { ok: true, value: { changed: true } }
+  })
+}

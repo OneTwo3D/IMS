@@ -10,7 +10,7 @@ import { scanFile } from '@/lib/security/file-scan'
 import { parseProductMasterMap } from '../groups'
 import { getProductMasterMap, PRODUCT_MASTER_SETTING } from '../settings'
 import { lockProductRow } from '../copy/service'
-import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type ShopLocale } from '../copy/types'
+import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type LocaleTexts, type PublishedProduct, type ShopLocale } from '../copy/types'
 import { prepareImage, sniffMediaType, type MediaType, type PreparedImage } from './derivatives'
 import { derivativeName, IMAGE_WIDTHS, mediaFileName, mediaSlug, mediaStorageRoot, nextMediaNumber } from './naming'
 import { withTurn } from './turn'
@@ -397,6 +397,78 @@ export async function setImportedAlt(productId: string, mediaId: string, alt: Pa
     if (changed) await tx.productMedia.update({ where: { id: mediaId }, data: { alt: next } })
     return changed
   }, TRANSACTION)
+}
+
+const LANGUAGE: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
+
+/**
+ * REMOVES A PICTURE OR DOWNLOAD of a product, while the IMS masters `media`. Refused while a working copy or the newest publication uses it as its share picture, naming the languages. The row
+ * goes; the files stay in the folder, as those of a deleted product do.
+ */
+export async function deleteProductMedia(productId: string, mediaId: string, userId: string): Promise<CopyResult<void>> {
+  let sku: string | null = null
+  const result = await db.$transaction(async (tx): Promise<CopyResult<void>> => {
+    if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
+    const setting = await tx.setting.findUnique({ where: { key: PRODUCT_MASTER_SETTING }, select: { value: true } })
+    if (parseProductMasterMap(setting?.value).media !== 'ims') return { ok: false, code: 'not_master', message: 'Not removed: WooCommerce is still the master of the pictures and downloads (group media).' }
+    const row = await tx.productMedia.findFirst({ where: { id: mediaId, productId }, select: { id: true } })
+    if (!row) return { ok: false, code: 'not_found', message: 'There is no such picture or download of this product.' }
+    const copies = await tx.productCopy.findMany({ where: { productId }, select: { locale: true, seo: true } })
+    const latest = await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' }, select: { snapshot: true } })
+    const published = (latest?.snapshot as PublishedProduct | undefined)?.locales ?? {}
+    const sharedIn = SHOP_LOCALES.filter((locale) => (copies.find((copy) => copy.locale === locale)?.seo as { shareImageMediaId?: string } | undefined)?.shareImageMediaId === mediaId)
+    const publishedIn = SHOP_LOCALES.filter((locale) => published[locale]?.seo.shareImageMediaId === mediaId)
+    if (sharedIn.length > 0 || publishedIn.length > 0) {
+      const where = [sharedIn.length > 0 && `the working copy in ${sharedIn.map((locale) => LANGUAGE[locale]).join(', ')}`, publishedIn.length > 0 && `the published page in ${publishedIn.map((locale) => LANGUAGE[locale]).join(', ')}`].filter(Boolean)
+      return { ok: false, code: 'invalid', message: `Not removed: it is the share picture of ${where.join(' and of ')}.` }
+    }
+    await tx.productMedia.delete({ where: { id: mediaId } })
+    await raiseMediaVersion(tx, productId)
+    sku = (await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { sku: true } })).sku
+    return { ok: true, value: undefined }
+  })
+  if (result.ok) await logActivity({ entityType: 'PRODUCT', entityId: productId, userId, tag: 'inventory', action: 'media_removed', description: `Removed a picture or download of product ${sku}`, metadata: { mediaId } })
+  return result
+}
+
+/**
+ * THE ALT TEXT OR TITLE OF ONE PICTURE OR DOWNLOAD, by language. Only the languages named are written, and an empty text removes that one. English belongs to `media`, the others to
+ * `translations`: a change in a group WooCommerce masters is refused naming it. The same texts again change nothing.
+ */
+export async function setMediaTexts(args: { productId: string; mediaId: string; alt?: LocaleTexts; title?: LocaleTexts; userId: string }): Promise<CopyResult<{ changed: string[] }>> {
+  const { productId, mediaId, userId } = args
+  let sku: string | null = null
+  const result = await db.$transaction(async (tx): Promise<CopyResult<{ changed: string[] }>> => {
+    if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
+    const row = await tx.productMedia.findFirst({ where: { id: mediaId, productId }, select: { alt: true, title: true } })
+    if (!row) return { ok: false, code: 'not_found', message: 'There is no such picture or download of this product.' }
+    const masters = parseProductMasterMap((await tx.setting.findUnique({ where: { key: PRODUCT_MASTER_SETTING }, select: { value: true } }))?.value)
+    const changed: string[] = []
+    const held = new Set<string>()
+    const data: { alt?: LocaleTexts; title?: LocaleTexts } = {}
+    for (const field of ['alt', 'title'] as const) {
+      const next = { ...(row[field] as LocaleTexts) }
+      for (const locale of SHOP_LOCALES) {
+        const given = args[field]?.[locale]
+        if (given === undefined) continue
+        const text = cleanAlt(String(given))
+        if (text === (next[locale] ?? '')) continue
+        const group = locale === SOURCE_LOCALE ? 'media' : 'translations'
+        if (masters[group] !== 'ims') held.add(group)
+        if (text) next[locale] = text
+        else delete next[locale]
+        changed.push(`${field}.${locale}`)
+        data[field] = next
+      }
+    }
+    if (held.size > 0) return { ok: false, code: 'not_master', message: `Not saved: WooCommerce is still the master of these texts (group ${[...held].join(', ')}).` }
+    if (changed.length === 0) return { ok: true, value: { changed } }
+    await tx.productMedia.update({ where: { id: mediaId }, data })
+    sku = (await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { sku: true } })).sku
+    return { ok: true, value: { changed } }
+  })
+  if (result.ok && sku !== null) await logActivity({ entityType: 'PRODUCT', entityId: productId, userId, tag: 'inventory', action: 'media_texts_changed', description: `Changed picture or download texts of product ${sku}`, metadata: { mediaId, fields: result.value.changed } })
+  return result
 }
 
 /** The pictures of a product that lack alt text in some language, with those languages. */

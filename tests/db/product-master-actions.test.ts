@@ -1,0 +1,455 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import test, { mock } from 'node:test'
+import { config } from 'dotenv'
+
+import type { CopyFields, CopyResult, ShopLocale } from '@/lib/domain/product-master/copy/types'
+import type { ProductMasterGroup } from '@/lib/domain/product-master/groups'
+import { PRODUCT_MASTER_GROUPS } from '@/lib/domain/product-master/groups'
+import type { Role } from '@/lib/permissions'
+
+/**
+ * THE PRODUCT EDITOR'S ACTIONS AND THE PREVIEW ROUTE against a real database, with a replaced session. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/product-master-actions.test.ts would have been skipped')
+}
+
+/** Who is signed in: null, or a role. */
+const state: { role: Role | null; userId: string } = { role: 'ADMIN', userId: '' }
+const fields = (over: Partial<CopyFields> = {}, seo: Partial<CopyFields['seo']> = {}): CopyFields => ({
+  name: 'A nozzle', slug: 'a-nozzle', shortDescription: '<p>Short</p>', description: '<p>Long</p>', specs: [{ label: 'Thread', value: 'M6' }],
+  ...over,
+  seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null, ...seo },
+})
+function ok<T>(result: CopyResult<T>): T {
+  assert.equal(result.ok, true, result.ok ? '' : `${result.code}: ${result.message}`)
+  return (result as { ok: true; value: T }).value
+}
+function refused<T>(result: CopyResult<T>, code: string) {
+  assert.equal(result.ok, false, 'expected a refusal')
+  const failure = result as Extract<CopyResult<T>, { ok: false }>
+  assert.equal(failure.code, code, failure.message)
+  return failure
+}
+
+test('product editor actions', { skip }, async (t) => {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
+  const { hasPermission } = await import('@/lib/permissions')
+  mock.module('@/lib/auth/server', {
+    namedExports: {
+      requirePermission: async (permission: Parameters<typeof hasPermission>[1]) => {
+        if (!state.role || !hasPermission(state.role, permission)) throw new Error(`Forbidden: missing permission ${permission}`)
+        return { user: { id: state.userId, role: state.role } }
+      },
+      requireApiAuth: async () => (state.role ? { user: { id: state.userId, role: state.role } } : Response.json({ error: 'Unauthorized' }, { status: 401 })),
+    },
+  })
+  mock.module('next/cache', { namedExports: { revalidatePath: () => {}, unstable_cache: (f: unknown) => f, revalidateTag: () => {} } })
+  const { db } = await import('@/lib/db')
+  const actions = await import('@/app/actions/product-master')
+  const editor = await import('@/lib/domain/product-master/editor')
+  const publish = await import('@/lib/domain/product-master/copy/publish')
+  const service = await import('@/lib/domain/product-master/copy/service')
+  const preview = await import('@/app/api/preview/product/[id]/route')
+
+  const RUN = `ed-${randomUUID().slice(0, 8)}`
+  state.userId = (await db.user.create({ data: { email: `${RUN}@example.test`, name: 'Editor', passwordHash: 'x' }, select: { id: true } })).id
+  const root = await mkdtemp(path.join(tmpdir(), 'product-editor-'))
+  await mkdir(root, { recursive: true })
+  const SETTINGS = ['product_master_groups', 'product_editor_enabled']
+  const previous = await db.setting.findMany({ where: { key: { in: SETTINGS } } })
+  const set = (key: string, value: string) => db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  const masters = (ims: readonly ProductMasterGroup[]) => set('product_master_groups', JSON.stringify(Object.fromEntries(ims.map((group) => [group, 'ims']))))
+  const productIds: string[] = []
+  t.after(async () => {
+    await db.product.deleteMany({ where: { id: { in: productIds }, parentId: { not: null } } })
+    await db.product.deleteMany({ where: { id: { in: productIds } } })
+    await db.user.deleteMany({ where: { id: state.userId } })
+    await db.setting.deleteMany({ where: { key: { in: SETTINGS } } })
+    for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
+    await rm(root, { recursive: true, force: true })
+  })
+  t.beforeEach(async () => {
+    state.role = 'ADMIN'
+    await set('product_editor_enabled', 'true')
+    await masters(PRODUCT_MASTER_GROUPS)
+  })
+
+  const product = async (suffix: string, data: Record<string, unknown> = {}) => {
+    const created = await db.product.create({ data: { sku: `${RUN}-${suffix}`, name: `Stock name ${suffix}`, ...data }, select: { id: true } })
+    productIds.push(created.id)
+    return created.id
+  }
+  const slug = (suffix: string) => `${RUN}-${suffix}`
+  const english = async (productId: string) => {
+    const copy = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale: 'en' } } })
+    return copy ? service.sourceHashOf(service.fieldsOf(copy)) : null
+  }
+  const version = async (productId: string, locale: ShopLocale = 'en') => (await db.productCopy.findUnique({ where: { productId_locale: { productId, locale } } }))?.version ?? 0
+  const save = async (productId: string, locale: ShopLocale, over: Partial<CopyFields>, seo: Partial<CopyFields['seo']> = {}) =>
+    actions.saveProductCopy({ productId, locale, fields: fields({ slug: slug(`${productId}-${locale}`), ...over }, seo), expectedVersion: await version(productId, locale), ...(locale === 'en' ? {} : { sourceHash: await english(productId) }) })
+  const approve = async (productId: string, locale: ShopLocale = 'en') =>
+    actions.approveCopy({ productId, locale, expectedVersion: await version(productId, locale), sourceHash: await english(productId) })
+  const approved = async (suffix: string, over: Partial<CopyFields> = {}) => {
+    const id = await product(suffix)
+    ok(await save(id, 'en', { slug: slug(suffix), ...over }))
+    ok(await approve(id))
+    return id
+  }
+  const picture = async (productId: string, kind: 'image' | 'download' = 'image', position = 1) =>
+    (await db.productMedia.create({ data: { productId, kind, position, storageKey: `p/${productId}/${randomUUID()}/x_01.${kind === 'image' ? 'png' : 'pdf'}`, bytesSha256: randomUUID(), mime: 'image/png', bytes: 1, width: kind === 'image' ? 800 : null }, select: { id: true } })).id
+  const read = async (id: string) => ok(await actions.getProductEditor(id))
+  const entries = (productId: string, action: string) => db.activityLog.findMany({ where: { entityType: 'PRODUCT', entityId: productId, action } })
+
+  const everyAction = (id: string): [string, () => Promise<CopyResult<unknown>>][] => [
+    ['getProductEditor', () => actions.getProductEditor(id)],
+    ['saveProductCopy', () => actions.saveProductCopy({ productId: id, locale: 'en', fields: fields(), expectedVersion: 0 })],
+    ['submitCopyForReview', () => actions.submitCopyForReview({ productId: id, locale: 'en', expectedVersion: 1 })],
+    ['approveCopy', () => actions.approveCopy({ productId: id, locale: 'en', expectedVersion: 1 })],
+    ['unlockProductCopyForImport', () => actions.unlockProductCopyForImport({ productId: id, locale: 'en', expectedVersion: 1 })],
+    ['publishProductAction', () => actions.publishProductAction(id)],
+    ['setProductHidden', () => actions.setProductHidden(id, true)],
+    ['setDiscontinuedRule', () => actions.setDiscontinuedRule({ productId: id, rule: 'keep' })],
+    ['deleteProductMedia', () => actions.deleteProductMedia(id, 'x')],
+    ['setMediaTexts', () => actions.setMediaTexts({ productId: id, mediaId: 'x', alt: { en: 'x' } })],
+  ]
+
+  await t.test('every action is not found while product_editor_enabled is off', async () => {
+    const id = await product('off')
+    await set('product_editor_enabled', 'false')
+    for (const [name, call] of everyAction(id)) assert.equal(refused(await call(), 'not_found').message, 'Not found.', name)
+    assert.equal(await db.productCopy.count({ where: { productId: id } }), 0)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id } })).hiddenByPersonAt, null)
+  })
+
+  await t.test('every action needs inventory.edit', async () => {
+    const id = await product('perm')
+    for (const role of [null, 'FINANCE', 'READONLY', 'SUPPLIER'] as (Role | null)[]) {
+      state.role = role
+      for (const [name, call] of everyAction(id)) await assert.rejects(call, /Forbidden/, `${role} ${name}`)
+    }
+  })
+
+  await t.test('getProductEditor returns four copies, creating none, with what a screen needs', async () => {
+    const id = await product('empty')
+    await masters(['content'])
+    const view = await read(id)
+    assert.deepEqual(view.copies, { en: null, de: null, fr: null, es: null })
+    assert.equal(await db.productCopy.count({ where: { productId: id } }), 0)
+    assert.equal(view.publication, null)
+    assert.equal(view.changesWaiting, null)
+    assert.deepEqual(view.notShown.map((each) => each.code), ['never_published'])
+    assert.deepEqual(view.notMastered, PRODUCT_MASTER_GROUPS.filter((group) => group !== 'content'))
+    assert.ok(view.readOnly.en.fields.includes('slug') && !view.readOnly.en.fields.includes('name'))
+    assert.match(view.readOnly.en.note ?? '', /content but not of seo/)
+    assert.ok(view.readOnly.de.fields.includes('name'))
+    assert.deepEqual(view.readOnly.de.groups.includes('translations'), true)
+    refused(await actions.getProductEditor('nothing'), 'not_found')
+  })
+
+  await t.test('saveProductCopy passes the version, returns conflict on a stale one, and records field names only', async () => {
+    const id = await product('save')
+    const first = ok(await save(id, 'en', { name: 'Secretive name' }))
+    assert.equal(first.version, 1)
+    refused(await actions.saveProductCopy({ productId: id, locale: 'en', fields: fields({ slug: slug(`${id}-en`) }), expectedVersion: 0 }), 'conflict')
+    const [entry] = await entries(id, 'copy_saved')
+    assert.ok((entry!.metadata as { fields: string[] }).fields.includes('name'))
+    assert.deepEqual([(entry!.metadata as { version: number }).version, (entry!.metadata as { locale: string }).locale, entry!.userId], [1, 'en', state.userId])
+    assert.ok(!JSON.stringify(entry).includes('Secretive'))
+  })
+
+  await t.test('a field whose group the IMS does not master is refused naming the group; content without seo is said', async () => {
+    const id = await product('groups')
+    await masters(['content'])
+    const start = refused(await save(id, 'en', {}), 'not_master')
+    assert.match(start.message, /group seo/)
+    assert.match(start.message, /content but not of seo/)
+    assert.match(start.message, /no new one/)
+    await masters(PRODUCT_MASTER_GROUPS)
+    ok(await save(id, 'en', {}))
+    await masters(['content'])
+    const moved = refused(await save(id, 'en', { slug: slug('other') }), 'not_master')
+    assert.ok(/slug/.test(moved.message) && /group seo/.test(moved.message) && !/no new one/.test(moved.message), moved.message)
+    ok(await save(id, 'en', { name: 'Renamed' }))
+    assert.match(refused(await save(id, 'de', {}), 'not_master').message, /group translations/)
+  })
+
+  await t.test('approveCopy stores the English text the approver saw and refuses when it changed meanwhile', async () => {
+    const id = await product('approve')
+    ok(await save(id, 'en', {}))
+    ok(await save(id, 'de', { name: 'Eine Düse' }))
+    const seen = await english(id)
+    ok(await save(id, 'en', { name: 'Another nozzle' }))
+    const at = await version(id, 'de')
+    assert.match(refused(await actions.approveCopy({ productId: id, locale: 'de', expectedVersion: at, sourceHash: seen }), 'conflict').message, /English text has changed/)
+    refused(await actions.approveCopy({ productId: id, locale: 'de', expectedVersion: at }), 'conflict')
+    const done = ok(await approve(id, 'de'))
+    assert.deepEqual([done.state, done.stale, done.sourceHash], ['APPROVED', false, await english(id)])
+    assert.deepEqual(done.warnings, [])
+    assert.equal((await entries(id, 'copy_approved')).length, 1)
+  })
+
+  await t.test('approveCopy is refused with invalid, listing them, while a blocking check fails; warnings do not stop it', async () => {
+    const id = await product('checks')
+    ok(await save(id, 'en', {}))
+    const args = { productId: id, locale: 'en' as const, expectedVersion: 1, userId: state.userId }
+    const block = { code: 'title_missing' as const, severity: 'block' as const, detail: 'no title' }
+    const warn = { code: 'alt_missing' as const, severity: 'warn' as const, detail: 'no alt' }
+    const no = refused(await editor.approveProductCopy(args, { checkSeo: async () => [block, warn] }), 'invalid')
+    assert.match(no.message, /title_missing: no title/)
+    assert.deepEqual(no.findings, [block, warn])
+    assert.equal(await version(id), 1)
+    assert.deepEqual(ok(await editor.approveProductCopy(args, { checkSeo: async () => [warn] })).warnings, [warn])
+  })
+
+  await t.test('a stale translation shows which fields of the English text changed since it was made', async () => {
+    const id = await product('stale')
+    ok(await save(id, 'en', {}))
+    ok(await save(id, 'de', { name: 'Eine Düse' }))
+    assert.deepEqual((await read(id)).copies.de!.changedSourceFields, [])
+    ok(await save(id, 'en', { name: 'Another nozzle' }))
+    ok(await save(id, 'en', { name: 'Another nozzle', description: '<p>Longer</p>' }, { description: 'For search' }))
+    const view = await read(id)
+    assert.equal(view.copies.de!.stale, true)
+    assert.deepEqual(view.copies.de!.changedSourceFields!.sort(), ['description', 'name', 'seo.description'])
+    // Made from an English text the IMS never held beside the translation: not known.
+    ok(await actions.saveProductCopy({ productId: id, locale: 'de', fields: fields({ slug: slug(`${id}-de`), name: 'Neu' }), expectedVersion: await version(id, 'de'), sourceHash: 'a'.repeat(64) }))
+    const unknown = (await read(id)).copies.de!
+    assert.deepEqual([unknown.stale, unknown.changedSourceFields], [true, null])
+  })
+
+  await t.test('publishProductAction writes an activity entry with the version and no product text', async () => {
+    const id = await approved('act', { name: 'Secretive name' })
+    assert.deepEqual(ok(await actions.publishProductAction(id)), [{ productId: id, version: 1, changed: true }])
+    assert.deepEqual(ok(await actions.publishProductAction(id)), [{ productId: id, version: 1, changed: false }])
+    const logged = await entries(id, 'published')
+    assert.equal(logged.length, 1)
+    assert.deepEqual(logged[0]!.metadata, { version: 1 })
+    assert.ok(!JSON.stringify(logged).includes('Secretive'))
+  })
+
+  await t.test('R281: a publication freezes the texts and order of pictures and downloads; a later change waits until published', async () => {
+    const id = await approved('media')
+    const [a, b, file] = [await picture(id, 'image', 1), await picture(id, 'image', 2), await picture(id, 'download', 1)]
+    ok(await actions.setMediaTexts({ productId: id, mediaId: a, alt: { en: 'Front', de: 'Vorne' } }))
+    ok(await actions.setMediaTexts({ productId: id, mediaId: file, title: { en: 'Manual' } }))
+    ok(await actions.publishProductAction(id))
+    const expected = [{ id: a, kind: 'image', alt: { en: 'Front', de: 'Vorne' } }, { id: b, kind: 'image', alt: {} }, { id: file, kind: 'download', title: { en: 'Manual' } }]
+    assert.deepEqual((await publish.latestPublication(id))!.media, expected)
+    assert.equal((await read(id)).changesWaiting, null)
+    assert.deepEqual(ok(await actions.setMediaTexts({ productId: id, mediaId: a, alt: { en: 'Side' } })).changed, ['alt.en'])
+    assert.deepEqual((await publish.latestPublication(id))!.media, expected)
+    const waiting = (await read(id)).changesWaiting!
+    assert.deepEqual([waiting.media, waiting.texts, waiting.taxonomy, waiting.version], [true, [], false, 1])
+    assert.equal(ok(await actions.publishProductAction(id))[0]!.version, 2)
+    assert.equal((await read(id)).changesWaiting, null)
+  })
+
+  await t.test('J6: texts, taxonomy and visibility changes wait; a draft alone does not', async () => {
+    const id = await approved('waits')
+    ok(await actions.publishProductAction(id))
+    ok(await save(id, 'en', { slug: slug('waits'), name: 'Renamed' }))
+    assert.equal((await read(id)).changesWaiting, null, 'a draft is not what would be published')
+    ok(await approve(id))
+    assert.deepEqual((await read(id)).changesWaiting!.texts, ['en'])
+    ok(await actions.publishProductAction(id))
+    const tag = await db.productTag.create({ data: { name: `${RUN} tag`, nameNormalized: `${RUN} tag` } })
+    await db.productTagLink.create({ data: { productId: id, tagId: tag.id } })
+    assert.equal((await read(id)).changesWaiting!.taxonomy, true)
+    await db.productTagLink.deleteMany({ where: { tagId: tag.id } })
+    await db.productTag.delete({ where: { id: tag.id } })
+    await db.product.update({ where: { id }, data: { catalogueVisible: false } })
+    assert.equal((await read(id)).changesWaiting!.product, true)
+    // A language the shop no longer shows is something waiting too, where the caller says so.
+    assert.deepEqual((await publish.publicationDifferences([id], new Map([[id, ['en']]]))).get(id)!.removed, ['en'])
+  })
+
+  await t.test('setMediaTexts: a language of a group WooCommerce masters is refused naming it; the same texts change nothing', async () => {
+    const id = await product('texts')
+    const a = await picture(id)
+    await masters(['media'])
+    assert.match(refused(await actions.setMediaTexts({ productId: id, mediaId: a, alt: { en: 'x', de: 'y' } }), 'not_master').message, /group translations/)
+    assert.deepEqual(ok(await actions.setMediaTexts({ productId: id, mediaId: a, alt: { en: ' one\nline ' } })).changed, ['alt.en'])
+    assert.deepEqual(ok(await actions.setMediaTexts({ productId: id, mediaId: a, alt: { en: 'one line' } })).changed, [])
+    const [entry] = await entries(id, 'media_texts_changed')
+    assert.ok(!JSON.stringify(entry).includes('one line'))
+    refused(await actions.setMediaTexts({ productId: id, mediaId: 'nothing', alt: { en: 'x' } }), 'not_found')
+  })
+
+  await t.test('deleteProductMedia is refused, with the languages named, while it is a share picture; in a copy or on the published page', async () => {
+    const id = await approved('del')
+    const [a, b] = [await picture(id, 'image', 1), await picture(id, 'image', 2)]
+    ok(await save(id, 'en', { slug: slug('del') }, { shareImageMediaId: a }))
+    ok(await save(id, 'de', {}, { shareImageMediaId: a }))
+    assert.match(refused(await actions.deleteProductMedia(id, a), 'invalid').message, /English, German/)
+    ok(await approve(id))
+    ok(await actions.publishProductAction(id))
+    ok(await save(id, 'en', { slug: slug('del') }))
+    ok(await save(id, 'de', {}))
+    assert.match(refused(await actions.deleteProductMedia(id, a), 'invalid').message, /published page in English/)
+    await masters([])
+    assert.match(refused(await actions.deleteProductMedia(id, b), 'not_master').message, /group media/)
+    await masters(PRODUCT_MASTER_GROUPS)
+    const before = (await db.product.findUniqueOrThrow({ where: { id } })).mediaVersion
+    ok(await actions.deleteProductMedia(id, b))
+    assert.equal(await db.productMedia.count({ where: { id: b } }), 0)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id } })).mediaVersion, before + 1)
+    refused(await actions.deleteProductMedia(id, b), 'not_found')
+  })
+
+  await t.test('R282: hidden by a person is its own field, recorded, and told apart from the other reasons', async () => {
+    const id = await approved('hide')
+    ok(await actions.publishProductAction(id))
+    assert.equal(await publish.isShownToPublic(id), true)
+    const updated = (await db.product.findUniqueOrThrow({ where: { id } })).updatedAt
+    assert.deepEqual(ok(await actions.setProductHidden(id, true)), { changed: true })
+    assert.deepEqual(ok(await actions.setProductHidden(id, true)), { changed: false })
+    const row = await db.product.findUniqueOrThrow({ where: { id } })
+    assert.ok(row.hiddenByPersonAt && row.hiddenByPersonId === state.userId)
+    assert.equal(row.updatedAt.getTime(), updated.getTime())
+    assert.equal(await publish.isShownToPublic(id), false)
+    assert.equal(await db.product.count({ where: { id, ...publish.SHOWN_TO_PUBLIC } }), 0)
+    const view = await read(id)
+    assert.deepEqual(view.notShown.map((each) => each.code), ['hidden_by_person'])
+    assert.equal(view.hidden!.byUserId, state.userId)
+    assert.equal((await entries(id, 'webshop_hidden')).length, 1)
+    await db.product.update({ where: { id }, data: { shopHiddenSince: new Date(), lifecycleStatus: 'ARCHIVED' } })
+    assert.deepEqual((await read(id)).notShown.map((each) => each.code), ['archived', 'hidden_by_person', 'withdrawn_by_shop'])
+    ok(await actions.setProductHidden(id, false))
+    assert.deepEqual((await read(id)).notShown.map((each) => each.code), ['archived', 'withdrawn_by_shop'])
+    assert.equal((await entries(id, 'webshop_shown')).length, 1)
+
+    const parent = await approved('parent')
+    const child = await approved('child')
+    await db.product.update({ where: { id: child }, data: { parentId: parent, type: 'VARIANT' } })
+    ok(await actions.publishProductAction(child))
+    ok(await actions.setProductHidden(parent, true))
+    assert.equal(await publish.isShownToPublic(child), false)
+    assert.deepEqual((await read(child)).notShown.map((each) => each.code), ['parent_not_shown'])
+  })
+
+  await t.test('setDiscontinuedRule is a content field, takes a successor, and repeats safely', async () => {
+    const [id, other] = [await product('gone'), await product('next')]
+    await masters([])
+    assert.match(refused(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: other }), 'not_master').message, /group content/)
+    await masters(['content'])
+    refused(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: id }), 'invalid')
+    refused(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: 'nothing' }), 'invalid')
+    refused(await actions.setDiscontinuedRule({ productId: id, rule: 'sideways' as 'keep' }), 'invalid')
+    assert.deepEqual(ok(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: other })), { changed: true })
+    assert.deepEqual(ok(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: other })), { changed: false })
+    assert.deepEqual((await read(id)).discontinued, { rule: 'redirect', successorProductId: other })
+    ok(await actions.setDiscontinuedRule({ productId: id, rule: null, successorProductId: other }))
+    assert.deepEqual((await read(id)).discontinued, { rule: null, successorProductId: null })
+  })
+
+  await t.test('unlock gives a copy back to the import, only while WooCommerce masters its text', async () => {
+    const id = await product('unlock')
+    ok(await save(id, 'en', {}))
+    const at = { productId: id, locale: 'en' as const, expectedVersion: 1 }
+    assert.match(refused(await actions.unlockProductCopyForImport(at), 'not_master').message, /content/)
+    await masters([])
+    refused(await actions.unlockProductCopyForImport({ ...at, expectedVersion: 7 }), 'conflict')
+    const done = ok(await actions.unlockProductCopyForImport(at))
+    assert.deepEqual([done.lockedByPerson, done.version], [false, 2])
+    assert.equal(ok(await actions.unlockProductCopyForImport(at)).version, 2)
+    assert.equal((await entries(id, 'copy_unlocked')).length, 1)
+    assert.equal((await read(id)).copies.en!.lock, null)
+  })
+
+  await t.test('origin and locks, unknown origin included, and temporary slugs', async () => {
+    const id = await product('locks')
+    await masters([])
+    ok(await service.saveImportedCopy({ productId: id, locale: 'en', fields: fields({ slug: slug('locks') }) }))
+    ok(await service.saveImportedCopy({ productId: id, locale: 'de', fields: fields({ slug: slug('locks-de') }), origin: 'person', sourceHash: null }))
+    ok(await service.saveImportedCopy({ productId: id, locale: 'fr', fields: fields({ slug: slug('locks-fr') }), origin: 'person', sourceHash: null, originUnknown: true }))
+    await db.productCopy.update({ where: { productId_locale: { productId: id, locale: 'de' } }, data: { slug: `moving-c${'a'.repeat(24)}` } })
+    const view = await read(id)
+    assert.deepEqual([view.copies.en!.lock, view.copies.de!.lock, view.copies.fr!.lock], [null, 'edited_in_shop', 'origin_unknown'])
+    assert.equal(view.copies.de!.temporarySlug, true)
+    await db.productCopy.delete({ where: { productId_locale: { productId: id, locale: 'de' } } })
+  })
+
+  await t.test('R283: two products whose addresses were exchanged are published together, not one at a time', async () => {
+    const [a, b] = [await approved('swap-a'), await approved('swap-b')]
+    ok(await actions.publishProductAction([a, b]))
+    ok(await save(a, 'en', { slug: slug('third') }))
+    ok(await save(b, 'en', { slug: slug('swap-a') }))
+    ok(await save(a, 'en', { slug: slug('swap-b') }))
+    ok(await approve(a))
+    ok(await approve(b))
+    const alone = refused(await actions.publishProductAction(a), 'address_taken')
+    assert.deepEqual(alone.address, { holderId: b, sku: `${RUN}-swap-b`, slug: slug('swap-b'), locale: 'en', shown: true, notShown: [] })
+    assert.equal(alone.productId, a)
+    assert.deepEqual(ok(await actions.publishProductAction([b, a, a])).map((each) => [each.version, each.changed]), [[2, true], [2, true]])
+    assert.deepEqual([(await publish.latestPublication(a))!.locales.en!.slug, (await publish.latestPublication(b))!.locales.en!.slug], [slug('swap-b'), slug('swap-a')])
+  })
+
+  await t.test('R283: all or none; a holder outside the set, hidden, is named with why; two of the set on one address are refused', async () => {
+    const holder = await approved('held')
+    ok(await actions.publishProductAction(holder))
+    ok(await actions.setProductHidden(holder, true))
+    ok(await save(holder, 'en', { slug: slug('held-new') }))
+    const [a, b] = [await approved('set-a'), await approved('set-b', { slug: slug('held') })]
+    const no = refused(await actions.publishProductAction([a, b]), 'address_taken')
+    assert.deepEqual([no.productId, no.address!.holderId, no.address!.shown, no.address!.notShown.map((each) => each.code)], [b, holder, false, ['hidden_by_person']])
+    assert.match(no.message, /a person has hidden it/)
+    assert.equal(await db.productPublication.count({ where: { productId: { in: [a, b] } } }), 0)
+    // The second takes the address the first still carries in its publication, which is kept because its working copy is not approved.
+    const [x, y] = [await approved('pair-x'), await approved('pair-y')]
+    ok(await save(x, 'de', { slug: slug('pair-de') }))
+    ok(await approve(x, 'de'))
+    ok(await actions.publishProductAction(x))
+    ok(await save(x, 'de', { slug: slug('pair-de-new') }))
+    ok(await save(y, 'de', { slug: slug('pair-de') }))
+    ok(await approve(y, 'de'))
+    const both = refused(await actions.publishProductAction([x, y]), 'address_taken')
+    assert.equal(await db.productPublication.count({ where: { productId: y } }), 0, both.message)
+    refused(await actions.publishProductAction([a, 'nothing']), 'not_found')
+    refused(await actions.publishProductAction([]), 'invalid')
+    const unapproved = await product('raw')
+    assert.equal(refused(await actions.publishProductAction([a, unapproved]), 'invalid').productId, unapproved)
+    assert.equal(await db.productPublication.count({ where: { productId: a } }), 0)
+  })
+
+  await t.test('the preview needs a staff session, sends noindex and a policy that allows no script, and is built from sanitised parts', async () => {
+    const id = await product('preview')
+    ok(await save(id, 'en', { name: 'A <b>"nozzle"</b>', specs: [{ label: '<x>', value: '"y"' }] }))
+    const a = await picture(id)
+    ok(await actions.setMediaTexts({ productId: id, mediaId: a, alt: { en: 'Front "view"' } }))
+    await db.productCopy.update({ where: { productId_locale: { productId: id, locale: 'en' } }, data: { description: '<p>fine</p><script>alert(1)</script><img src="javascript:x" onerror="y">' } })
+    const get = (locale = 'en', productId = id) => preview.GET(new Request(`http://ims.test/api/preview/product/${productId}?locale=${locale}`), { params: Promise.resolve({ id: productId }) })
+
+    for (const [base, expected] of [['https://media.example.test/shop', /src="https:\/\/media\.example\.test\/shop\/p\//], ['', new RegExp(`src="/api/product-media/${a}\\?width=640"`)]] as const) {
+      process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = base
+      const response = await get()
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('x-robots-tag'), 'noindex, nofollow')
+      const policy = response.headers.get('content-security-policy')!
+      assert.match(policy, /default-src 'none'/)
+      assert.match(policy, /script-src 'none'/)
+      assert.match(response.headers.get('content-type')!, /text\/html/)
+      const page = await response.text()
+      assert.match(page, expected)
+      assert.ok(!/<script|javascript:|onerror|<b>"nozzle|<x>/i.test(page), page)
+      assert.ok(page.includes('<p>fine</p>') && page.includes('Front &#34;view&#34;'), page)
+    }
+    assert.equal((await get('de')).status, 404)
+    assert.equal((await get('it')).status, 404)
+    assert.equal((await get('en', 'nothing')).status, 404)
+    state.role = 'READONLY'
+    assert.equal((await get()).status, 403)
+    state.role = null
+    assert.equal((await get()).status, 401)
+    state.role = 'ADMIN'
+    await set('product_editor_enabled', 'false')
+    assert.equal((await get()).status, 404)
+  })
+})

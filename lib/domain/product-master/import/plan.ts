@@ -2,7 +2,7 @@ import { canonicalJson } from '@/lib/first-load/snapshot'
 import { barcodeVariants, gtinCheck } from '@/lib/products/scan-code'
 import { buildProductCategoryPathNormalized, cleanProductCategoryName } from '@/lib/products/categories'
 import { findShortcodes, safePublicAddress, sanitiseDescriptionHtml } from '../copy/sanitise'
-import { notShownBecause } from '../copy/publish'
+import { LOCALE_NAMES, notShownBecause, publicationDifferences } from '../copy/publish'
 import { changedFields, fieldsOf, storedForm } from '../copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type ShopLocale } from '../copy/types'
 import { groupOfField, type ProductMasterGroup } from '../groups'
@@ -74,7 +74,7 @@ export const PLAN_LISTS = {
   skuChanged: 'products whose SKU changed in the shop: the shop product they are linked to says whether they are shown',
   returned: 'products the shop shows again: the mark is taken off',
   heldByLock: 'copies a person has edited whose slug the shop has differently, with what waits for them: none of that is written',
-  publishedBehind: 'published products whose published address is not the one the shop has: the import does not publish again',
+  publishedBehind: 'published products whose publication is not what the shop has or what would be published now: the import does not publish again',
   temporarySlugs: 'copies left with a temporary slug: give them their own slug (they are not published like this)',
 } as const
 export type PlanList = keyof typeof PLAN_LISTS
@@ -156,7 +156,8 @@ export type Visibility = { productId: string; subject: string; hidden: boolean }
  */
 export type ImportIntents = { brands: TermIntent[]; tags: TermIntent[]; categories: CategoryIntent[]; attributes: AttributeIntent[]; families: FamilyIntent[]; slugMoves: SlugMove[][]; held: string[]; visibility: Visibility[] }
 
-export type ImportAnalysis = { plan: ImportPlan; intents: ImportIntents; snapshot: ShopSnapshot; state: ImportState }
+/** `slugBehind`: the lines of publishedBehind about addresses, judged against the shop; the others are worked out again after a run (publishedBehindLines). */
+export type ImportAnalysis = { plan: ImportPlan; intents: ImportIntents; snapshot: ShopSnapshot; state: ImportState; slugBehind: Finding[] }
 
 export type PlanOptions = {
   /** Host names of the shop's own media: a video there may be embedded, and pictures are fetched from there (with and without www). */
@@ -283,7 +284,39 @@ export async function analyseProductMasterImport(port: ProductMasterReadPort, op
   const skus = [...new Set(all.flatMap((read) => read.sku?.trim() || []))]
   const gtins = [...new Set(all.flatMap((read) => (read.gtin ? barcodeVariants(read.gtin.trim()) : [])))]
   const state = await readState(skus, gtins)
-  return { snapshot, state, ...analyse(snapshot, state, options) }
+  const analysis = analyse(snapshot, state, options)
+  const slugBehind = [...analysis.plan.findings.publishedBehind]
+  analysis.plan.findings.publishedBehind = [...slugBehind, ...(await publishedBehindLines(analysis.intents, state.masters, analysis.plan.complete, options))]
+  return { snapshot, state, slugBehind, ...analysis }
+}
+
+/**
+ * The published products of this run whose publication is not what would be published now, by the one function the editor asks too (publicationDifferences): texts, pictures and downloads,
+ * brand, categories, tags and attributes, and a language the publication holds that the shop no longer shows. Judged on what the IMS holds at the time of asking.
+ */
+export async function publishedBehindLines(intents: ImportIntents, masters: ImportState['masters'], complete: boolean, options: PlanOptions): Promise<Finding[]> {
+  const items = selectedFamilies(intents.families, options).filter((family) => family.inShop).flatMap((family) => [family, ...family.variants])
+  // Only from a complete read, only of a product the shop shows at all (one it does not is listed as withdrawn), and only of a language whose text the shop masters.
+  const removed = new Map(items.map((item) => [item.productId, complete && item.shownIn.length > 0
+    ? SHOP_LOCALES.filter((locale) => !item.shownIn.includes(locale) && masters[locale === SOURCE_LOCALE ? 'content' : 'translations'] === 'woo')
+    : []]))
+  const differences = await publicationDifferences(items.map((item) => item.productId), removed)
+  const inWords = (locales: readonly ShopLocale[]) => locales.map((locale) => LOCALE_NAMES[locale]).join(', ')
+  return items.flatMap((item) => {
+    const difference = differences.get(item.productId)
+    if (!difference) return []
+    const parts = [
+      difference.texts.length > 0 && `the texts in ${inWords(difference.texts)}`,
+      difference.media && 'pictures or downloads',
+      difference.taxonomy && 'brand, categories, tags or attributes',
+      difference.product && 'visibility or the discontinued rule',
+    ].filter(Boolean)
+    const subject = named(item.sku, item.name)
+    return [
+      ...(parts.length > 0 ? [{ subject, detail: `publication ${difference.version} is not what would be published now: ${parts.join('; ')}` }] : []),
+      ...(difference.removed.length > 0 ? [{ subject, detail: `the shop no longer shows ${inWords(difference.removed)}, and publication ${difference.version} still holds it` }] : []),
+    ]
+  })
 }
 
 export async function planProductMasterImport(port: ProductMasterReadPort, options: PlanOptions = {}): Promise<ImportPlan> {
@@ -1134,7 +1167,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const holderOf = (productId: string) => {
     const row = rowOf.get(productId)
     if (!row) return ''
-    const why = notShownBecause({ lifecycleStatus: row.lifecycleStatus, shopHidden: marked.get(row.id)!, parent: row.parent && { lifecycleStatus: row.parent.lifecycleStatus, shopHidden: marked.get(row.parentId!) ?? row.parent.shopHiddenSince !== null } })
+    const why = notShownBecause({ lifecycleStatus: row.lifecycleStatus, shopHidden: marked.get(row.id)!, hiddenByPerson: row.hiddenByPersonAt !== null, parent: row.parent && { lifecycleStatus: row.parent.lifecycleStatus, shopHidden: marked.get(row.parentId!) ?? row.parent.shopHiddenSince !== null, hiddenByPerson: row.parent.hiddenByPersonAt !== null } })
     return `: held by ${row.sku} (${row.name})${why ? `, which is not shown (${why})` : ''}${byProduct.has(productId) || !everyItem.has(productId) ? '' : ', which this run does not import'}`
   }
   const drop = (item: ItemIntent, copy: CopyIntent, why: string) => {

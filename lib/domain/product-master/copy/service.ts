@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import type { Prisma, ProductCopy } from '@/app/generated/prisma/client'
+import { Prisma, type ProductCopy } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
@@ -98,8 +98,9 @@ const importSchema = z.object({
   sourceHash: hash.nullable().optional(),
   origin: z.enum(['imported', 'machine', 'person']).default('imported'),
   approve: z.boolean().default(false),
+  originUnknown: z.boolean().default(false),
 }).refine(named, UNNAMED)
-const stateSchema = z.object({ ...versioned, to: z.enum(['IN_REVIEW', 'APPROVED', 'DRAFT']), sourceHash: hash.optional() })
+const stateSchema = z.object({ ...versioned, to: z.enum(['IN_REVIEW', 'APPROVED', 'DRAFT']), sourceHash: hash.nullable().optional(), sourceHashMustBeCurrent: z.boolean().default(false) })
 
 type Refusal = Extract<CopyResult<never>, { ok: false }>
 const refuse = (code: Refusal['code'], message: string): Refusal => ({ ok: false, code, message })
@@ -154,6 +155,19 @@ export function sourceHashOf(fields: CopyFields): string {
   return sha256Hex(canonicalJson({ name, shortDescription, description, specs, seo: { titleOverride: seo.titleOverride, description: seo.description } }))
 }
 
+/** The hash of each text a translation is made from (the ones of sourceHashOf), by the name changedFields gives it. */
+function sourcePartsOf(fields: CopyFields): Record<string, string> {
+  const { name, shortDescription, description, specs, seo } = fields
+  const parts = { name, shortDescription, description, specs, 'seo.titleOverride': seo.titleOverride, 'seo.description': seo.description }
+  return Object.fromEntries(Object.entries(parts).map(([key, value]) => [key, sha256Hex(canonicalJson(value))]))
+}
+
+/** Which of those texts of the English copy differ from what a translation was made from; null where that was not recorded. */
+export function changedSourceFields(recorded: unknown, english: CopyFields): string[] | null {
+  if (recorded === null || typeof recorded !== 'object') return null
+  return Object.entries(sourcePartsOf(english)).filter(([key, value]) => (recorded as Record<string, unknown>)[key] !== value).map(([key]) => key)
+}
+
 /**
  * The name a copy was moved to while two slugs were swapped, by an earlier import that committed it between two steps. Nothing writes it any more; a copy that still has one is listed by the
  * import and is not published.
@@ -205,6 +219,8 @@ async function writeCopy(args: {
   sourceHash: string | null | undefined
   /** Only the import gives it: stored as approved (with no approver) or as a draft. A state a person has set stays. */
   approve?: boolean
+  /** Of an import: the shop could not say where the translation comes from. */
+  originUnknown?: boolean
   /** Judged under the lock. `unchanged` keeps the stored copy as it is; `rehash` only records the English text a translation was made from. */
   judge: (current: ProductCopy | null, english: string | null, masters: ProductMasterMap) => Refusal | 'unchanged' | 'rehash' | { restate: CopyState; rehash: boolean } | { fields: CopyFields }
   /** Told when a row was written. */
@@ -224,7 +240,7 @@ async function writeCopy(args: {
     const verdict = args.judge(current, before, await mastersIn(tx))
     if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
     if (verdict === 'rehash') {
-      const rehashed = await tx.productCopy.update({ where: { id: current!.id }, data: { sourceHash: args.sourceHash, stale: args.sourceHash !== before, version: { increment: 1 } } })
+      const rehashed = await tx.productCopy.update({ where: { id: current!.id }, data: { sourceHash: args.sourceHash, sourceParts: Prisma.DbNull, stale: args.sourceHash !== before, version: { increment: 1 } } })
       args.written?.()
       return { ok: true, value: viewOf(rehashed, before) }
     }
@@ -232,7 +248,7 @@ async function writeCopy(args: {
     if ('restate' in verdict) {
       const restated = await tx.productCopy.update({
         where: { id: current!.id },
-        data: { state: verdict.restate, approvedById: null, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, stale: args.sourceHash !== before }) },
+        data: { state: verdict.restate, approvedById: null, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, sourceParts: Prisma.DbNull, stale: args.sourceHash !== before }) },
       })
       args.written?.()
       return { ok: true, value: viewOf(restated, before) }
@@ -256,6 +272,9 @@ async function writeCopy(args: {
       lockedByPerson: origin === 'person',
       stale: translation && sourceHash !== english,
       sourceHash,
+      // What was recorded of another English text says nothing about this one.
+      ...(current && sourceHash !== current.sourceHash ? { sourceParts: Prisma.DbNull } : {}),
+      originUnknown: args.originUnknown ?? false,
       approvedById: null,
       approvedAt: state === 'APPROVED' ? new Date() : null,
       // An import keeps the mark that a person has had the copy in hand.
@@ -264,7 +283,14 @@ async function writeCopy(args: {
     const saved = current
       ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
       : await tx.productCopy.create({ data: { ...data, productId, locale } })
-    if (!translation) await markTranslations(tx, productId, english!)
+    if (!translation) {
+      // The English text moves on: the translations made from the one that goes keep a note of its parts, so that the editor can say which fields moved.
+      const previous = current ? fieldsOf(current) : null
+      if (previous && sourceHashOf(previous) !== english) {
+        await tx.productCopy.updateMany({ where: { productId, locale: { not: SOURCE_LOCALE }, sourceHash: sourceHashOf(previous) }, data: { sourceParts: sourcePartsOf(previous) } })
+      }
+      await markTranslations(tx, productId, english!)
+    }
     args.written?.()
     return { ok: true, value: viewOf(saved, english) }
   }
@@ -282,7 +308,7 @@ async function writeCopy(args: {
  * A person's or a machine's edit. `expectedVersion` is the version that was edited, 0 where there was no copy yet. A change to a field whose group WooCommerce still masters is refused.
  * `sourceHash`, required for every language but English: the `currentSourceHash` of the view that was worked from.
  */
-export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; origin?: 'person' | 'machine'; sourceHash?: string | null }): Promise<CopyResult<ProductCopyView>> {
+export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; origin?: 'person' | 'machine'; sourceHash?: string | null; report?: (changed: string[]) => void }): Promise<CopyResult<ProductCopyView>> {
   const parsed = draftSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, fields, expectedVersion, userId, origin, sourceHash } = parsed.data
@@ -297,10 +323,22 @@ export async function saveCopyDraft(args: { productId: string; locale: ShopLocal
     judge: (current) => {
       if (origin === 'machine' && current?.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so a machine draft does not replace it.')
       if ((current?.version ?? 0) !== expectedVersion) return MOVED_ON
-      const held = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields).filter((field) => masters[groupOfField(field, locale)!] === 'woo')
-      return held.length > 0 ? refuse('not_master', `Not saved: WooCommerce is still the master of ${held.join(', ')}.`) : { fields }
+      const changed = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields)
+      const held = changed.filter((field) => masters[groupOfField(field, locale)!] === 'woo')
+      if (held.length > 0) return refuse('not_master', heldByWoo(held, locale, masters, current !== null))
+      args.report?.(changed)
+      return { fields }
     },
   })
+}
+
+/** Which fields are refused because WooCommerce masters their groups, naming the groups. */
+function heldByWoo(held: string[], locale: ShopLocale, masters: ProductMasterMap, exists: boolean): string {
+  const groups = [...new Set(held.map((field) => groupOfField(field, locale)!))]
+  const text = `Not saved: WooCommerce is still the master of ${held.join(', ')} (group ${groups.join(', ')}).`
+  // The English address and search fields are their own group: the text can be the IMS's while they are not (and a copy cannot be without an address).
+  if (locale !== SOURCE_LOCALE || masters.content !== 'ims' || !groups.includes('seo')) return text
+  return `${text} The IMS is the master of content but not of seo, so the address (slug) and the search fields are read only.${exists ? '' : ' A copy needs an address, so there can be no new one until the IMS masters seo too.'}`
 }
 
 /** `fields` with the named ones (as changedFields names them) as `stored` has them. */
@@ -329,11 +367,11 @@ export function storedForm(fields: CopyFields): CopyFields | null {
  * the English text a translation was made from, null where that is not the present one (the copy is then stale).
  */
 export async function saveImportedCopy(args: {
-  productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null; origin?: 'imported' | 'machine' | 'person'; approve?: boolean
+  productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null; origin?: 'imported' | 'machine' | 'person'; approve?: boolean; originUnknown?: boolean
 }, within?: Prisma.TransactionClient): Promise<CopyResult<ProductCopyView & { keptFields: string[]; written: boolean }>> {
   const parsed = importSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, fields, userId, sourceHash, origin, approve } = parsed.data
+  const { productId, locale, fields, userId, sourceHash, origin, approve, originUnknown } = parsed.data
   let keptFields: string[] = []
   let written = false
   const result = await writeCopy({
@@ -344,6 +382,7 @@ export async function saveImportedCopy(args: {
     origin,
     sourceHash,
     approve,
+    originUnknown,
     written: () => { written = true },
     tx: within,
     judge: (current, english, masters) => {
@@ -374,12 +413,38 @@ export async function saveImportedCopy(args: {
 }
 
 /**
+ * GIVES A COPY BACK TO THE IMPORT, while WooCommerce masters its text: the lock and the mark that a person in the IMS has had it in hand go, so that the next run writes the shop's text and
+ * follows the shop's status again. A translation the shop says somebody edited there is locked again by that run, with the shop's text. A copy with no lock and no mark is left as it is.
+ */
+export async function unlockCopy(args: { productId: string; locale: ShopLocale; expectedVersion: number; userId: string }): Promise<CopyResult<ProductCopyView & { changed: boolean }>> {
+  const parsed = z.object(versioned).safeParse(args)
+  if (!parsed.success) return invalid(parsed.error)
+  const { productId, locale, expectedVersion } = parsed.data
+  return db.$transaction(async (tx): Promise<CopyResult<ProductCopyView & { changed: boolean }>> => {
+    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    const current = await copyOf(tx, productId, locale)
+    if (!current) return refuse('not_found', 'There is no copy in this language yet.')
+    const group = locale === SOURCE_LOCALE ? 'content' : 'translations'
+    if ((await mastersIn(tx))[group] !== 'woo') return refuse('not_master', `Not unlocked: the IMS is the master of ${group}, so the import does not write this copy.`)
+    const english = await englishHash(tx, productId)
+    if (!current.lockedByPerson && current.updatedById === null) return { ok: true, value: { ...viewOf(current, english), changed: false } }
+    if (current.version !== expectedVersion) return MOVED_ON
+    const saved = await tx.productCopy.update({ where: { id: current.id }, data: { lockedByPerson: false, updatedById: null, originUnknown: false, version: { increment: 1 } } })
+    return { ok: true, value: { ...viewOf(saved, english), changed: true } }
+  })
+}
+
+/**
  * `sourceHash`: the English text the approver had in front of them, recorded as what the translation is made from. Without it, or for the English copy, the stale mark stays as it is.
  */
-export async function setCopyState(args: { productId: string; locale: ShopLocale; to: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; expectedVersion: number; userId: string; sourceHash?: string }): Promise<CopyResult<ProductCopyView>> {
+export async function setCopyState(args: {
+  productId: string; locale: ShopLocale; to: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; expectedVersion: number; userId: string; sourceHash?: string | null
+  /** Of an approval of a translation: refused unless `sourceHash` is the English copy as it is now (null: there is none). */
+  sourceHashMustBeCurrent?: boolean
+}): Promise<CopyResult<ProductCopyView>> {
   const parsed = stateSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, to, expectedVersion, userId, sourceHash } = parsed.data
+  const { productId, locale, to, expectedVersion, userId, sourceHash, sourceHashMustBeCurrent } = parsed.data
   return db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
     if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
     const current = await copyOf(tx, productId, locale)
@@ -387,6 +452,9 @@ export async function setCopyState(args: { productId: string; locale: ShopLocale
     if (current.version !== expectedVersion) return MOVED_ON
     const approving = to === 'APPROVED'
     const english = await englishHash(tx, productId)
+    if (sourceHashMustBeCurrent && approving && locale !== SOURCE_LOCALE && (sourceHash ?? null) !== english) {
+      return refuse('conflict', 'The English text has changed since it was shown for this approval. Nothing was saved.')
+    }
     const seen = approving && locale !== SOURCE_LOCALE && sourceHash !== undefined && sourceHash !== current.sourceHash ? sourceHash : null
     if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
     const noPicture = approving ? await shareImageRefusal(tx, productId, fieldsOf(current).seo.shareImageMediaId) : null
@@ -399,7 +467,7 @@ export async function setCopyState(args: { productId: string; locale: ShopLocale
         approvedAt: approving ? new Date() : null,
         updatedById: userId,
         version: { increment: 1 },
-        ...(seen === null ? {} : { sourceHash: seen, stale: seen !== english }),
+        ...(seen === null ? {} : { sourceHash: seen, sourceParts: Prisma.DbNull, stale: seen !== english }),
       },
     })
     return { ok: true, value: viewOf(saved, english) }

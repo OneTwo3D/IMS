@@ -933,6 +933,9 @@ model Product {
   mediaVersion    Int         @default(0) @map("media_version")
   /// Since when the shop has not shown the product (draft, private, password, gone), set by the product import while WooCommerce masters `content`. Null: not withdrawn.
   shopHiddenSince DateTime?   @map("shop_hidden_since")
+  /// Since when a person has hidden the product from the webshop, and who. Set and cleared only by a person (setProductHidden); the import never touches it.
+  hiddenByPersonAt DateTime?  @map("hidden_by_person_at")
+  hiddenByPersonId String?    @map("hidden_by_person_id")
 
   // Media
   imageUrl        String?     // primary image URL (can be imported from WooCommerce)
@@ -1083,6 +1086,10 @@ model ProductCopy {
   origin           String    @default("person")
   /// Of a translation: the hash of the English text it was made from.
   sourceHash       String?
+  /// Of a translation: the hash of each translatable field of that English text, recorded when the English text moves on. Null: not known.
+  sourceParts      Json?     @map("source_parts")
+  /// Of an imported translation the shop could not say anything about: it is locked for that reason alone.
+  originUnknown    Boolean   @default(false) @map("origin_unknown")
   /// Of a translation: the English text has changed since.
   stale            Boolean   @default(false)
   lockedByPerson   Boolean   @default(false)

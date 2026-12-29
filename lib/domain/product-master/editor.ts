@@ -1,0 +1,188 @@
+import { logActivity } from '@/lib/activity-log'
+import { db } from '@/lib/db'
+import { publicationDifferences, publishProducts, whyNotShown, type PublicationDifference, type Published } from './copy/publish'
+import { changedSourceFields, fieldsOf, isTemporarySlug, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
+import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
+import { setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
+import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
+import { checkSeo, type SeoFinding } from './seo/checks'
+import { getProductMasterMap } from './settings'
+
+/**
+ * WHAT THE PRODUCT EDITOR READS AND DOES, for one person (app/actions/product-master.ts, which checks the switch and the permission: nothing here does). The writes are those of copy/ and
+ * media/; this adds the read of everything the screen shows and the activity entries. AN ENTRY CARRIES VERSIONS AND FIELD NAMES, NEVER PRODUCT TEXT.
+ */
+
+export type CopyLock = null | 'edited_here' | 'edited_in_shop' | 'origin_unknown'
+export type EditorCopy = ProductCopyView & {
+  /** A slug an earlier import left while swapping two: it is not published like this. */
+  temporarySlug: boolean
+  /** Why the import does not replace the text: edited by a person here, edited in the shop's translation, or the shop could not say where the translation comes from. */
+  lock: CopyLock
+  /** A person in the IMS has saved or approved it, so the import leaves its state alone. */
+  touchedHere: boolean
+  /** Of a stale translation: the English texts that differ from what it was made from, by field name; null where that was not recorded. Empty where it is not stale. */
+  changedSourceFields: string[] | null
+}
+/** The fields of a language that cannot be edited here, with their groups. */
+export type ReadOnly = { fields: string[]; groups: ProductMasterGroup[]; note: string | null }
+export type ProductEditor = {
+  product: { id: string; sku: string; name: string; type: string; parentId: string | null; catalogueVisible: boolean }
+  masters: ProductMasterMap
+  /** The groups WooCommerce masters: what belongs to them is read only here. */
+  notMastered: ProductMasterGroup[]
+  readOnly: Record<ShopLocale, ReadOnly>
+  copies: Record<ShopLocale, EditorCopy | null>
+  publication: { version: number; publishedAt: string; languages: ShopLocale[] } | null
+  /** What would be published now against the newest publication; null where nothing differs or nothing is published. */
+  changesWaiting: PublicationDifference | null
+  /** Empty: shown to the public. */
+  notShown: NotShown[]
+  hidden: { since: string; byUserId: string | null } | null
+  discontinued: { rule: DiscontinuedRule | null; successorProductId: string | null }
+  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[] }[] }
+}
+
+const NO_PRODUCT = { ok: false, code: 'not_found', message: 'There is no such product.' } as const
+
+function readOnlyOf(locale: ShopLocale, masters: ProductMasterMap): ReadOnly {
+  // The fields a product has once are asked in any language; the per-language ones answer with the language's own group.
+  const fields = PRODUCT_MASTER_FIELDS.filter((field) => masters[groupOfField(field, locale)!] === 'woo')
+  const groups = PRODUCT_MASTER_GROUPS.filter((group) => fields.some((field) => groupOfField(field, locale) === group))
+  const note = locale === SOURCE_LOCALE && masters.content === 'ims' && masters.seo === 'woo'
+    ? 'The IMS is the master of content but not of seo: the address (slug) and the search fields are read only, and a copy that has no address yet cannot be started here.'
+    : null
+  return { fields, groups, note }
+}
+
+export async function getProductEditor(productId: string): Promise<CopyResult<ProductEditor>> {
+  const masters = await getProductMasterMap()
+  const found = await db.$transaction(async (tx) => {
+    const product = await tx.product.findUnique({
+      where: { id: productId },
+      select: { id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true },
+    })
+    if (!product) return null
+    return {
+      product,
+      copies: await tx.productCopy.findMany({ where: { productId } }),
+      media: await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, position: true, alt: true, title: true } }),
+      latest: await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' }, select: { version: true, publishedAt: true, snapshot: true } }),
+    }
+  }, { isolationLevel: 'RepeatableRead' })
+  if (!found) return NO_PRODUCT
+  const { product, copies, media, latest } = found
+  const english = copies.find((copy) => copy.locale === SOURCE_LOCALE)
+  const englishFields: CopyFields | null = english ? fieldsOf(english) : null
+  const currentSourceHash = englishFields ? sourceHashOf(englishFields) : null
+  const view = (locale: ShopLocale): EditorCopy | null => {
+    const copy = copies.find((row) => row.locale === locale)
+    if (!copy) return null
+    return {
+      ...fieldsOf(copy),
+      productId,
+      locale,
+      state: copy.state,
+      origin: copy.origin as ProductCopyView['origin'],
+      stale: copy.stale,
+      sourceHash: copy.sourceHash,
+      currentSourceHash,
+      lockedByPerson: copy.lockedByPerson,
+      version: copy.version,
+      temporarySlug: isTemporarySlug(copy.slug),
+      lock: !copy.lockedByPerson ? null : copy.originUnknown ? 'origin_unknown' : copy.updatedById === null ? 'edited_in_shop' : 'edited_here',
+      touchedHere: copy.updatedById !== null,
+      changedSourceFields: !copy.stale ? [] : englishFields ? changedSourceFields(copy.sourceParts, englishFields) : null,
+    }
+  }
+  const differences = await publicationDifferences([productId])
+  const snapshot = latest?.snapshot as { locales?: Partial<Record<ShopLocale, unknown>> } | undefined
+  return {
+    ok: true,
+    value: {
+      product: { id: product.id, sku: product.sku, name: product.name, type: product.type, parentId: product.parentId, catalogueVisible: product.catalogueVisible },
+      masters,
+      notMastered: PRODUCT_MASTER_GROUPS.filter((group) => masters[group] === 'woo'),
+      readOnly: Object.fromEntries(SHOP_LOCALES.map((locale) => [locale, readOnlyOf(locale, masters)])) as Record<ShopLocale, ReadOnly>,
+      copies: Object.fromEntries(SHOP_LOCALES.map((locale) => [locale, view(locale)])) as Record<ShopLocale, EditorCopy | null>,
+      publication: latest ? { version: latest.version, publishedAt: latest.publishedAt.toISOString(), languages: SHOP_LOCALES.filter((locale) => snapshot?.locales?.[locale]) } : null,
+      changesWaiting: differences.get(productId) ?? null,
+      notShown: (await whyNotShown(productId)) ?? [],
+      hidden: product.hiddenByPersonAt ? { since: product.hiddenByPersonAt.toISOString(), byUserId: product.hiddenByPersonId } : null,
+      discontinued: { rule: product.discontinuedRule as DiscontinuedRule | null, successorProductId: product.successorProductId },
+      media: {
+        version: product.mediaVersion,
+        items: media.map((row) => ({
+          id: row.id, kind: row.kind as 'image' | 'download', position: row.position, alt: row.alt as LocaleTexts, title: row.title as LocaleTexts,
+          shareIn: SHOP_LOCALES.filter((locale) => (copies.find((copy) => copy.locale === locale)?.seo as { shareImageMediaId?: string } | undefined)?.shareImageMediaId === row.id),
+        })),
+      },
+    },
+  }
+}
+
+async function record(productId: string, userId: string, action: string, what: string, metadata: Record<string, unknown>): Promise<void> {
+  const product = await db.product.findUnique({ where: { id: productId }, select: { sku: true } })
+  await logActivity({ entityType: 'PRODUCT', entityId: productId, userId, tag: 'inventory', action, description: `${what} of product ${product?.sku ?? productId}`, metadata })
+}
+
+export async function saveProductCopy(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; sourceHash?: string | null; userId: string }): Promise<CopyResult<ProductCopyView>> {
+  let changed: string[] = []
+  // A person's save: a machine draft has its own way in (the service), so no input of a screen can claim to be one.
+  const { productId, locale, fields, expectedVersion, sourceHash, userId } = args
+  const result = await saveCopyDraft({ productId, locale, fields, expectedVersion, sourceHash, userId, origin: 'person', report: (names) => { changed = names } })
+  if (result.ok) await record(result.value.productId, userId, 'copy_saved', 'Saved the webshop text', { locale: result.value.locale, version: result.value.version, fields: changed })
+  return result
+}
+
+type StateArgs = { productId: string; locale: ShopLocale; expectedVersion: number; userId: string }
+
+export async function submitProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
+  const { productId, locale, expectedVersion, userId } = args
+  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'IN_REVIEW' })
+  if (result.ok) await record(result.value.productId, userId, 'copy_submitted', 'Sent the webshop text to review', { locale, version: result.value.version })
+  return result
+}
+
+/**
+ * Approves a copy unless the checks block it (seo/checks.ts). `sourceHash`, for a translation: the English text the approver had in front of them (the `currentSourceHash` of the copy that was
+ * read); refused where the English text has changed since, and recorded as what the translation was made from. The version named holds the copy itself still between the checks and the write.
+ */
+export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
+  const { productId, locale, expectedVersion, userId, sourceHash } = args
+  if (!SHOP_LOCALES.includes(locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
+  const findings = await deps.checkSeo({ kind: 'product', id: productId }, locale)
+  const blocking = findings.filter((finding) => finding.severity === 'block')
+  if (blocking.length > 0) return { ok: false, code: 'invalid', message: `Not approved: ${blocking.map((finding) => `${finding.code}: ${finding.detail}`).join('; ')}.`, findings }
+  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true })
+  if (!result.ok) return result
+  await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version })
+  return { ok: true, value: { ...result.value, warnings: findings } }
+}
+
+export async function unlockProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
+  const result = await unlockCopy(args)
+  if (result.ok && result.value.changed) await record(args.productId, args.userId, 'copy_unlocked', 'Gave the webshop text back to the import', { locale: args.locale, version: result.value.version })
+  return result
+}
+
+/** One product or a set, all of them or none. */
+export async function publishByPerson(productIds: readonly string[], userId: string, now: Date): Promise<CopyResult<Published[]>> {
+  const result = await publishProducts({ productIds, userId, now })
+  if (result.ok) {
+    for (const each of result.value.filter((published) => published.changed)) await record(each.productId, userId, 'published', 'Published the webshop page', { version: each.version })
+  }
+  return result
+}
+
+export async function hideByPerson(productId: string, hidden: boolean, userId: string, now: Date): Promise<CopyResult<{ changed: boolean }>> {
+  const result = await setHiddenByPerson({ productId, hidden, userId, now })
+  if (result.ok && result.value.changed) await record(productId, userId, hidden ? 'webshop_hidden' : 'webshop_shown', hidden ? 'Hid from the webshop the page' : 'Took the hiding off the webshop page', { hidden })
+  return result
+}
+
+export async function changeDiscontinued(args: { productId: string; rule: DiscontinuedRule | null; successorProductId: string | null; userId: string }): Promise<CopyResult<{ changed: boolean }>> {
+  const result = await setDiscontinued(args)
+  if (result.ok && result.value.changed) await record(args.productId, args.userId, 'discontinued_rule_changed', 'Changed what the discontinued page does', { fields: ['discontinuedRule', 'successorProductId'] })
+  return result
+}

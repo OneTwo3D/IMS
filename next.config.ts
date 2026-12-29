@@ -53,7 +53,11 @@ const nextConfig: NextConfig = {
     '/api/backup/restore': ['./next.config.ts'],
   },
   async headers() {
-    return [{ source: '/:path*', headers: securityHeaders }];
+    // Of two rules that set one header, the later wins: the product preview is the one page the IMS frames itself (its own policy says frame-ancestors 'self').
+    return [
+      { source: '/:path*', headers: securityHeaders },
+      { source: '/api/preview/:path*', headers: [{ key: 'X-Frame-Options', value: 'SAMEORIGIN' }] },
+    ];
   },
 };
 

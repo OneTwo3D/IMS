@@ -9,7 +9,7 @@ import { ingestMediaFromUrl } from '../media/ingest'
 import { setImportedAlt, usableStorageRoot } from '../media/store'
 import { lockRows, mastersIn, taxonomyWrites, transaction, type TaxonomyResult } from '../taxonomy/common'
 import type { AttributeAssignmentInput } from '../taxonomy/attributes'
-import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, selectedFamilies, withoutQueries, type AttributeIntent, type CopyIntent, type FamilyIntent, type Finding, type Holding, type ImportAnalysis, type ImportPlan, type ItemIntent, type PlanOptions, type SlugMove, type Visibility } from './plan'
+import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, publishedBehindLines, selectedFamilies, withoutQueries, type AttributeIntent, type CopyIntent, type FamilyIntent, type Finding, type Holding, type ImportAnalysis, type ImportPlan, type ItemIntent, type PlanOptions, type SlugMove, type Visibility } from './plan'
 import type { ProductMasterReadPort } from './read'
 import { CONNECTOR } from './state'
 import { importAttribute, importAttributeValue, importBrand, importCategory, importCategoryText, importProductAttributes, importProductBrand, importProductCategories, importProductTags, importTag } from './taxonomy'
@@ -243,6 +243,8 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
     }
     await options.progress?.()
   }
+  // What the run wrote, and what it published, against the publications.
+  plan.findings.publishedBehind = [...analysis.slugBehind, ...(await publishedBehindLines(intents, state.masters, plan.complete, options))]
   return report()
 }
 
@@ -252,7 +254,7 @@ type Source = { hash: string | null; whole: boolean } | null
 function copyArgs(productId: string, englishSkipped: boolean, copy: CopyIntent, source: Source): ImportedCopyArgs {
   const sourceHash = copy.locale === SOURCE_LOCALE ? undefined : copy.sourceCurrent && source?.whole ? source.hash : null
   // Translations of an English text the IMS did not take are not approved.
-  return { productId, locale: copy.locale, fields: copy.fields, origin: copy.origin, approve: copy.approve && !englishSkipped, sourceHash }
+  return { productId, locale: copy.locale, fields: copy.fields, origin: copy.origin, approve: copy.approve && !englishSkipped, sourceHash, originUnknown: copy.unknownOrigin }
 }
 
 class NotMoved extends Error {

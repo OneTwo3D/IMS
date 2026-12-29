@@ -9,7 +9,7 @@ export type StoredProduct = ImportState['products'][number]
 
 export const CONNECTOR = 'woocommerce'
 
-const PRODUCT = { id: true, sku: true, name: true, type: true, parentId: true, barcode: true, categoryId: true, catalogueVisible: true, brandId: true, lifecycleStatus: true, shopHiddenSince: true } as const
+const PRODUCT = { id: true, sku: true, name: true, type: true, parentId: true, barcode: true, categoryId: true, catalogueVisible: true, brandId: true, lifecycleStatus: true, shopHiddenSince: true, hiddenByPersonAt: true } as const
 
 export async function readState(skus: readonly string[], gtins: readonly string[]) {
   const options = await db.product.findMany({
@@ -39,7 +39,7 @@ export async function readState(skus: readonly string[], gtins: readonly string[
   // Every product the webshop could show: one the shop no longer has is withdrawn.
   const webshop = await db.product.findMany({
     where: { OR: [{ publications: { some: {} } }, { copies: { some: {} } }, { shopHiddenSince: { not: null } }] },
-    select: { ...PRODUCT, externalProductId: true, parent: { select: { lifecycleStatus: true, shopHiddenSince: true } } },
+    select: { ...PRODUCT, externalProductId: true, parent: { select: { lifecycleStatus: true, shopHiddenSince: true, hiddenByPersonAt: true } } },
     orderBy: { sku: 'asc' },
   })
   const published = new Set((await db.productPublication.groupBy({ by: ['productId'] })).map((row) => row.productId))

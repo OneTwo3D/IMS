@@ -172,11 +172,13 @@ test('product copy service', { skip }, async (t) => {
     const changed = ok(await save(id, 'en', { description: '<p>New</p>' }, 3))
     const second = (await english(id))!
     assert.deepEqual([changed.sourceHash, changed.currentSourceHash, changed.stale], [null, second, false])
-    assert.deepEqual(await translations(), before.map((copy) => ({ ...copy, stale: true })), 'marked, with text, state, hash and version as they were')
+    const marked = await translations()
+    assert.deepEqual(marked.map((copy) => ({ ...copy, sourceParts: null })), before.map((copy) => ({ ...copy, stale: true })), 'marked, with text, state, hash and version as they were')
+    assert.ok(marked.every((copy) => copy.sourceParts !== null), 'and with what the English text they were made from held')
 
     // Taken back: the translations were made from this text after all.
     ok(await save(id, 'en', {}, 4))
-    assert.deepEqual(await translations(), before)
+    assert.deepEqual((await translations()).map((copy) => ({ ...copy, sourceParts: null })), before)
     ok(await save(id, 'en', { description: '<p>New</p>' }, 5))
 
     // A save that changes no translatable field keeps the hash, so the mark stays.
@@ -247,10 +249,12 @@ test('product copy service', { skip }, async (t) => {
       for (const name of all) {
         const group = groupOfField(name, locale)!
         await masters(PRODUCT_MASTER_GROUPS.filter((other) => other !== group))
-        assert.equal(refused(await attempt(locale, changed(locale, [name])), 'not_master'), `Not saved: WooCommerce is still the master of ${name}.`, `${locale} ${name}`)
+        // In English with the content mastered here and seo not, the message also says what that leaves read only.
+        const half = locale === 'en' && group === 'seo' ? ' The IMS is the master of content but not of seo, so the address (slug) and the search fields are read only.' : ''
+        assert.equal(refused(await attempt(locale, changed(locale, [name])), 'not_master'), `Not saved: WooCommerce is still the master of ${name} (group ${group}).${half}`, `${locale} ${name}`)
       }
       await masters([])
-      assert.equal(refused(await attempt(locale, changed(locale, all)), 'not_master'), `Not saved: WooCommerce is still the master of ${all.join(', ')}.`, `${locale}: every held field is named`)
+      assert.equal(refused(await attempt(locale, changed(locale, all)), 'not_master'), `Not saved: WooCommerce is still the master of ${all.join(', ')} (group ${[...new Set(all.map((name) => groupOfField(name, locale)!))].join(', ')}).`, `${locale}: every held field is named`)
       assert.equal((await row(id, locale)).version, 1)
     }
     await masters(['translations'])
@@ -359,7 +363,7 @@ test('product copy service', { skip }, async (t) => {
     assert.deepEqual(first.locales.en, fields({ slug: slug(`${id}-en`) }))
     assert.deepEqual(
       { ...first, locales: undefined },
-      { productId: id, version: 1, catalogueVisible: true, locales: undefined, mediaIds: [], brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [], discontinued: null },
+      { productId: id, version: 1, catalogueVisible: true, locales: undefined, media: [], brandId: null, categoryIds: [], primaryCategoryId: null, tagIds: [], attributes: [], discontinued: null },
     )
     const stored = await db.productPublication.findUniqueOrThrow({ where: { productId_version: { productId: id, version: 1 } } })
     assert.deepEqual([stored.publishedById, stored.publishedAt.toISOString()], ['staff-3', now.toISOString()])

@@ -27,7 +27,28 @@ export type ProductCopyView = CopyFields & { productId: string; locale: ShopLoca
   currentSourceHash: string | null
 }
 
-export type CopyResult<T> = { ok: true; value: T } | { ok: false; code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master' | 'address_taken'; message: string }
+/** Why a product is not shown to the public (copy/publish.ts). */
+export type NotShownCode = 'never_published' | 'archived' | 'parent_not_shown' | 'hidden_by_person' | 'withdrawn_by_shop'
+export type NotShown = { code: NotShownCode; why: string }
+
+/** The address a publication was refused for: who holds it, and whether that product is shown. */
+export type AddressTaken = { holderId: string; sku: string; slug: string; locale: ShopLocale; shown: boolean; notShown: NotShown[] }
+
+export type CopyRefusal = {
+  ok: false
+  code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master' | 'address_taken'
+  message: string
+  /** The product refused, where one call names several. */
+  productId?: string
+  /** Of `address_taken`. */
+  address?: AddressTaken
+  /** Of an approval the checks refused. */
+  findings?: readonly { code: string; severity: 'block' | 'warn'; detail: string }[]
+}
+export type CopyResult<T> = { ok: true; value: T } | CopyRefusal
+
+export type LocaleTexts = Partial<Record<ShopLocale, string>>
+export type PublishedMedia = { id: string; kind: 'image'; alt: LocaleTexts } | { id: string; kind: 'download'; title: LocaleTexts }
 
 export type PublishedProduct = {
   productId: string
@@ -35,7 +56,8 @@ export type PublishedProduct = {
   /** false: in no listing, search or sitemap, but the page still answers 200. */
   catalogueVisible: boolean
   locales: Partial<Record<ShopLocale, CopyFields>>
-  mediaIds: string[]
+  /** The pictures and then the downloads, each in its order, with the texts they had when published (R281). */
+  media: PublishedMedia[]
   brandId: string | null
   categoryIds: string[]
   primaryCategoryId: string | null

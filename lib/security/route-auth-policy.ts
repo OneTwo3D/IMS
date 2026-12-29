@@ -537,6 +537,10 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Staff preview of a stored product picture or download: requires an authenticated user with inventory permission; 404 while product_editor_enabled is off; the file is found by row id, never by name.',
   },
+  '/api/preview/product/[id]': {
+    access: 'authenticated',
+    reason: 'Staff preview of a product page from its working copy: requires an authenticated user with inventory.edit permission; 404 while product_editor_enabled is off; the page holds no script.',
+  },
   '/api/credit-note/[id]': {
     access: 'authenticated',
     reason: 'Requires an authenticated user with sales permission.',

@@ -1,0 +1,84 @@
+'use server'
+
+import { revalidatePath } from 'next/cache'
+
+import { requirePermission } from '@/lib/auth/server'
+import type { Published } from '@/lib/domain/product-master/copy/publish'
+import type { CopyFields, CopyResult, LocaleTexts, ProductCopyView, ShopLocale } from '@/lib/domain/product-master/copy/types'
+import type { DiscontinuedRule } from '@/lib/domain/product-master/copy/visibility'
+import {
+  approveProductCopy,
+  changeDiscontinued,
+  getProductEditor as readEditor,
+  hideByPerson,
+  publishByPerson,
+  saveProductCopy as saveByPerson,
+  submitProductCopy,
+  unlockProductCopy,
+  type ProductEditor,
+} from '@/lib/domain/product-master/editor'
+import { deleteProductMedia as removeMedia, setMediaTexts as writeMediaTexts } from '@/lib/domain/product-master/media/store'
+import type { SeoFinding } from '@/lib/domain/product-master/seo/checks'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+
+/**
+ * THE PRODUCT EDITOR'S ACTIONS. Each needs `inventory.edit` and answers `not_found` while `product_editor_enabled` is off. Who acts is the session's user, never a value of the request, and
+ * what a request holds is taken as data of the types named: the services check it.
+ */
+
+async function guarded<T>(run: (userId: string) => Promise<CopyResult<T>>): Promise<CopyResult<T>> {
+  const session = await requirePermission('inventory.edit')
+  if (!(await isProductEditorEnabled())) return { ok: false, code: 'not_found', message: 'Not found.' }
+  return run(session.user.id)
+}
+
+async function change<T>(run: (userId: string) => Promise<CopyResult<T>>): Promise<CopyResult<T>> {
+  const result = await guarded(run)
+  if (result.ok) revalidatePath('/inventory', 'layout')
+  return result
+}
+
+const version = (value: unknown) => Number(value)
+type CopyRef = { productId: string; locale: ShopLocale; expectedVersion: number }
+const ref = (input: CopyRef) => ({ productId: String(input?.productId), locale: String(input?.locale) as ShopLocale, expectedVersion: version(input?.expectedVersion) })
+
+export async function getProductEditor(productId: string): Promise<CopyResult<ProductEditor>> {
+  return guarded(() => readEditor(String(productId)))
+}
+
+export async function saveProductCopy(input: CopyRef & { fields: CopyFields; sourceHash?: string | null }): Promise<CopyResult<ProductCopyView>> {
+  return change((userId) => saveByPerson({ ...ref(input), fields: input?.fields, sourceHash: input?.sourceHash, userId }))
+}
+
+export async function submitCopyForReview(input: CopyRef): Promise<CopyResult<ProductCopyView>> {
+  return change((userId) => submitProductCopy({ ...ref(input), userId }))
+}
+
+export async function approveCopy(input: CopyRef & { sourceHash?: string | null }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
+  return change((userId) => approveProductCopy({ ...ref(input), sourceHash: input?.sourceHash, userId }))
+}
+
+export async function unlockProductCopyForImport(input: CopyRef): Promise<CopyResult<ProductCopyView>> {
+  return change((userId) => unlockProductCopy({ ...ref(input), userId }))
+}
+
+/** One product, or several that have to be published together (products whose addresses were exchanged). */
+export async function publishProductAction(productIds: string | string[]): Promise<CopyResult<Published[]>> {
+  return change((userId) => publishByPerson((Array.isArray(productIds) ? productIds : [productIds]).map(String), userId, new Date()))
+}
+
+export async function setProductHidden(productId: string, hidden: boolean): Promise<CopyResult<{ changed: boolean }>> {
+  return change((userId) => hideByPerson(String(productId), hidden === true, userId, new Date()))
+}
+
+export async function setDiscontinuedRule(input: { productId: string; rule: DiscontinuedRule | null; successorProductId?: string | null }): Promise<CopyResult<{ changed: boolean }>> {
+  return change((userId) => changeDiscontinued({ productId: String(input?.productId), rule: input?.rule ?? null, successorProductId: input?.successorProductId ? String(input.successorProductId) : null, userId }))
+}
+
+export async function deleteProductMedia(productId: string, mediaId: string): Promise<CopyResult<void>> {
+  return change((userId) => removeMedia(String(productId), String(mediaId), userId))
+}
+
+export async function setMediaTexts(input: { productId: string; mediaId: string; alt?: LocaleTexts; title?: LocaleTexts }): Promise<CopyResult<{ changed: string[] }>> {
+  return change((userId) => writeMediaTexts({ productId: String(input?.productId), mediaId: String(input?.mediaId), alt: input?.alt, title: input?.title, userId }))
+}

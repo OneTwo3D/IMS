@@ -507,11 +507,11 @@ test('product media store', { skip }, async (t) => {
     const a = (await stored(id, await plain(10, 10).png().toBuffer())).mediaId
     const b = (await stored(id, await plain(11, 11).png().toBuffer())).mediaId
     assert.deepEqual(await publishNow(), { version: 3, changed: true })
-    assert.deepEqual((await latestPublication(id))!.mediaIds, [a, b, file])
+    assert.deepEqual((await latestPublication(id))!.media.map((each) => each.id), [a, b, file])
     assert.deepEqual(await publishNow(), { version: 3, changed: false })
     assert.equal((await reorderMedia(id, [b, a, file], 3, staff.id)).ok, true)
     assert.deepEqual(await publishNow(), { version: 4, changed: true })
-    assert.deepEqual((await latestPublication(id))!.mediaIds, [b, a, file])
+    assert.deepEqual((await latestPublication(id))!.media.map((each) => each.id), [b, a, file])
   })
 
   await t.test('the share picture of a copy is a picture of the same product', async () => {

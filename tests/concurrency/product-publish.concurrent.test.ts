@@ -22,7 +22,7 @@ test('publish and save under concurrency', { skip: !RUN }, async (t) => {
   config({ quiet: true })
   const { db } = await import('@/lib/db')
   const { fieldsOf, saveCopyDraft, setCopyState, sourceHashOf } = await import('@/lib/domain/product-master/copy/service')
-  const { publishProduct } = await import('@/lib/domain/product-master/copy/publish')
+  const { publishProduct, publishProducts } = await import('@/lib/domain/product-master/copy/publish')
   const tag = `publish-${process.pid}-${randomUUID().slice(0, 8)}`.toLowerCase()
   const productIds: string[] = []
   const SETTING = 'product_master_groups'
@@ -54,6 +54,51 @@ test('publish and save under concurrency', { skip: !RUN }, async (t) => {
       assert.deepEqual(results.map((result) => (result.ok ? result.value.version : result.code)), [1, 1, 1, 1, 1], `round ${round}`)
       assert.equal(results.filter((result) => result.ok && result.value.changed).length, 1, `round ${round}`)
       assert.equal(await db.productPublication.count({ where: { productId } }), 1, `round ${round}`)
+    }
+  })
+
+  await t.test('two publishes and a save at once: only the approved text is ever published, and at most once', async () => {
+    for (let round = 50; round < 60; round++) {
+      const productId = await approved(round)
+      await warm()
+      const publish = () => publishProduct({ productId, userId: 'u', now: new Date() })
+      const [first, saved, second] = await Promise.all([publish(), saveCopyDraft({ productId, locale: 'en', fields: fields(`${tag}-${round}`, 'Changed'), expectedVersion: 2, userId: 'u' }), publish()])
+      assert.equal(saved.ok, true, `round ${round}`)
+      // A publish after the save finds a draft and is refused; one before it publishes what was approved.
+      const published = [first, second].filter((result) => result.ok)
+      for (const result of [first, second]) if (!result.ok) assert.equal(result.code, 'invalid', `round ${round}`)
+      assert.equal(published.filter((result) => result.ok && result.value.changed).length, published.length > 0 ? 1 : 0, `round ${round}`)
+      const rows = await db.productPublication.findMany({ where: { productId } })
+      assert.deepEqual(rows.map((row) => (row.snapshot as { locales: { en: { name: string } } }).locales.en.name), published.length > 0 ? ['Published'] : [], `round ${round}`)
+    }
+  })
+
+  await t.test('a joint publish against single ones: exchanged addresses change over together, and no order of locks deadlocks', async () => {
+    for (let round = 60; round < 70; round++) {
+      const [a, b] = [await approved(round), await approved(round + 100)]
+      const [slugA, slugB] = [`${tag}-${round}`, `${tag}-${round + 100}`]
+      assert.equal((await publishProducts({ productIds: [a, b], userId: 'u', now: new Date() })).ok, true)
+      const move = async (productId: string, slug: string, expectedVersion: number) => assert.equal((await saveCopyDraft({ productId, locale: 'en', fields: fields(slug, 'Exchanged'), expectedVersion, userId: 'u' })).ok, true)
+      await move(a, `${slugA}-between`, 2)
+      await move(b, slugA, 2)
+      await move(a, slugB, 3)
+      assert.equal((await setCopyState({ productId: a, locale: 'en', to: 'APPROVED', expectedVersion: 4, userId: 'u' })).ok, true)
+      assert.equal((await setCopyState({ productId: b, locale: 'en', to: 'APPROVED', expectedVersion: 3, userId: 'u' })).ok, true)
+      await warm()
+      const [joint, reversed, singleA, singleB] = await Promise.all([
+        publishProducts({ productIds: [a, b], userId: 'u', now: new Date() }),
+        publishProducts({ productIds: [b, a], userId: 'u', now: new Date() }),
+        publishProduct({ productId: a, userId: 'u', now: new Date() }),
+        publishProduct({ productId: b, userId: 'u', now: new Date() }),
+      ])
+      assert.deepEqual([joint.ok, reversed.ok], [true, true], `round ${round}`)
+      // Alone, before the joint one: the address is still the other's. After it: nothing is new.
+      for (const single of [singleA, singleB]) assert.ok(single.ok ? !single.value.changed : single.code === 'address_taken', `round ${round}`)
+      for (const [productId, slug] of [[a, slugB], [b, slugA]] as const) {
+        const rows = await db.productPublication.findMany({ where: { productId }, orderBy: { version: 'asc' } })
+        assert.equal(rows.length, 2, `round ${round}`)
+        assert.equal((rows[1]!.snapshot as { locales: { en: { slug: string } } }).locales.en.slug, slug, `round ${round}`)
+      }
     }
   })
 

@@ -1054,7 +1054,7 @@ test('the import of product master data', { skip }, async (t) => {
     assert.equal(await publications(id), 0, 'published without the picture of an unnamed host')
     assert.ok(listedUnder(unnamed.run.notPublished, w.sku('A')).some((line) => /picture/.test(line.detail)))
     await w.run({ pictureHosts: ['cdn.other.test'] })
-    assert.equal((await latest(id) as unknown as { mediaIds: string[] }).mediaIds.length, 1)
+    assert.equal((await latest(id) as unknown as { media: unknown[] }).media.length, 1)
 
     const cases: [string, (at: string) => void, boolean][] = [
       ['nofile', () => {}, false],
@@ -2059,5 +2059,38 @@ test('the import of product master data', { skip }, async (t) => {
       await w.run(w.named)
       assert.equal(((await latest(id))!.locales[locale] as { name: string }).name, 'Changed in the shop', locale)
     }
+  })
+  await t.test('J6: a publication that is not what would be published now is listed, by the run that wrote the change: texts, pictures, taxonomy, a language the shop no longer shows', async () => {
+    const w = await world()
+    await w.make('A')
+    const post = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    assert.deepEqual((await w.run()).findings.publishedBehind, [])
+    const details = async () => listedUnder((await w.run()).findings.publishedBehind, w.sku('A')).map((line) => line.detail)
+    w.shop.raw(post.de!).name = 'Umbenannt'
+    assert.ok((await details()).some((line) => /texts in German/.test(line)))
+    // A second run writes nothing and still says it: until it is published again.
+    assert.ok((await details()).some((line) => /texts in German/.test(line)))
+    w.shop.raw(post.en!).images = images(await w.picture('late', 31))
+    assert.ok((await details()).some((line) => /pictures or downloads/.test(line)))
+    w.shop.raw(post.de!).status = 'draft'
+    assert.ok((await details()).some((line) => /no longer shows German/.test(line)))
+    const plan = await planProductMasterImport(w.shop.port())
+    assert.ok(listedUnder(plan.findings.publishedBehind, w.sku('A')).some((line) => /no longer shows German/.test(line.detail)), JSON.stringify(plan.findings.publishedBehind))
+  })
+
+  await t.test('R282: the import never touches that a person hid a product, whatever the shop does', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const post = w.shop.family({ sku: w.sku('A') }, ['en'])
+    await w.run()
+    const at = new Date('2027-01-02T00:00:00Z')
+    await db.product.update({ where: { id }, data: { hiddenByPersonAt: at, hiddenByPersonId: 'someone' } })
+    for (const status of ['publish', 'draft', 'publish']) {
+      w.shop.raw(post.en!).status = status
+      await w.run()
+      const row = await db.product.findUniqueOrThrow({ where: { id }, select: { hiddenByPersonAt: true, hiddenByPersonId: true } })
+      assert.deepEqual([row.hiddenByPersonAt?.getTime(), row.hiddenByPersonId, await shown(id)], [at.getTime(), 'someone', false], status)
+    }
+    assert.equal(await hiddenSince(id), null)
   })
 })
