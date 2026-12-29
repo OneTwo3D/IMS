@@ -252,14 +252,10 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'PARTIAL')
     await refused(made)
     const rest = await refund(made, 1000, true)
-    assert.equal(rest.note.orderTotal, undefined, 'neither of two notes is the whole invoice')
-    // Neither note is held to the order total: the accounting system rounds each of its lines' net and VAT to the penny, and the order's own VAT
-    // total is rounded once. The refund's cut of a part's net is rounded to the penny too (up to 0.5p), but the last refund takes the remainder, so
-    // that cancels between the two notes. What is left is about 0.5p of VAT for each note line plus 0.5p for the order; the bound is wider.
-    const noteLines = [first, rest].reduce((sum, { note }) => sum + (note.lines as unknown[]).length, 0)
-    const apart = Math.abs(Math.round((first.total + rest.total - made.total) * 100))
-    t.diagnostic(`invoice ${made.total.toFixed(2)}, credit notes ${first.total.toFixed(2)} + ${rest.total.toFixed(2)}: ${apart}p apart over ${noteLines} lines`)
-    assert.ok(apart <= Math.floor(noteLines * 1.1), `${apart}p apart over ${noteLines} note lines`)
+    // The refund that closes the order is told what is left of the invoice (lib/domain/accounting/closing-credit-note-total.ts), so the two notes come to
+    // it exactly. Line by line they are a penny over: the accounting system rounds each note line's net and VAT to the penny.
+    assert.equal(rest.note.orderTotal, Math.round((made.total - first.total) * 100) / 100, 'the last note is told what is left')
+    assert.equal(Math.round((first.total + rest.total) * 100) / 100, made.total, `credit notes ${first.total} + ${rest.total}`)
     await cancelled(made)
   })
 
