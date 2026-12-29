@@ -13,6 +13,8 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
+import { countCostEstimates, estimatedLineCost, hasUnknownCost } from '@/lib/analytics/unshipped-cost'
+import { loadUnshippedCostEstimates } from '@/lib/analytics/unshipped-cost-server'
 import { marginFigureBound, netLinearFigureBound, netOfRefunds, refundLineBucket, refundPctOfSale, refundTotalsBasis, type DerivedFigureBound, type RefundSetBasis, type RefundTotalsBasis } from '@/lib/domain/sales/refund-basis-analytics'
 import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
 import { linearFigureBoundFromUnplacedCredit } from '@/lib/domain/sales/derived-figure-bound'
@@ -122,6 +124,10 @@ export type SalesStatSummary = {
   grossProfitBound: DerivedFigureBound
   /** Orders in the period that COGS, profit and margin leave out (historical, no cost recorded). */
   profitExcludedOrders: number
+  /** Orders whose COGS, profit and margin include an estimated cost for units not shipped yet. */
+  estimatedCostOrders: number
+  /** Orders left out of COGS, profit and margin because a unit still to ship has no cost on record. */
+  unknownCostOrders: number
   avgMarginPct: number
   /** As SalesStatRow.marginPctBound, for the whole-period Avg Margin figure. */
   avgMarginPctBound: DerivedFigureBound
@@ -143,10 +149,10 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       ...(hasDateFilter ? { createdAt: dateFilter } : {}),
     },
     select: {
-      id: true, totalBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
+      id: true, refundStatus: true, totalBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
       ...HISTORICAL_ORDER_MARKER_SELECT,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
+      lines: { select: { id: true, productId: true, sku: true, description: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
       // o3d-iigc: the basis was not even fetched before, so the report could not have respected it.
       refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
     },
@@ -159,6 +165,10 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   const productInfo = new Map(products.map((p) => [p.id, p]))
   // Switch return_condition_check_enabled: quarantine stock is on hand but not available (an empty map with the switch off).
   const quarantineByProduct = await loadQuarantineQtyByProduct(db, await readReturnConditionCheckEnabled(db), null)
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const withCost = ordersWithCostOnRecord(allOrders, owedDespatches)
+  // Units not shipped yet are costed at today's unit cost (lib/analytics/unshipped-cost.ts).
+  const estimates = await loadUnshippedCostEstimates(withCost)
   /**
    * Every figure of the report over ONE order list. Run over every order for revenue, quantities and counts, and again over the orders whose cost
    * is on record for COGS, profit and margin. A historical order (completed before the opening stock count, no cost booked) would otherwise
@@ -212,7 +222,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       const allocatedOrderDiscount = orderDiscountAllocations[lineIndex] ?? 0
       row.grossRevenue += allocatedOrderDiscount
       row.discounts += allocatedOrderDiscount
-      row.cogs += Number(line.cogsBase ?? 0)
+      row.cogs += Number(line.cogsBase ?? 0) + estimatedLineCost(estimates, order.id, line.id)
       row.orderCount++
     }
     // o3d-iigc: `grossRevenue` above is built from ex-VAT line totals, so `netRevenue` is a NET
@@ -319,7 +329,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     refundBasisComplete: period.refundBasisComplete,
     netRevenueBound: 'exact',
     totalNetRevenue: 0, totalCogs: m2(period.cogs),
-    totalGrossProfit: 0, profitNetRevenue: m2(period.netRevenue), grossProfitBound: 'exact', profitExcludedOrders: 0, avgMarginPct: 0, avgMarginPctBound: 'exact', avgOrderValue: 0,
+    totalGrossProfit: 0, profitNetRevenue: m2(period.netRevenue), grossProfitBound: 'exact', profitExcludedOrders: 0, estimatedCostOrders: 0, unknownCostOrders: 0, avgMarginPct: 0, avgMarginPctBound: 'exact', avgOrderValue: 0,
     // Quantity is left unrounded exactly as it was: it may carry fractional units, and rounding it
     // to two places here would be a change this finding did not call for.
     totalQtySold: period.netQty,
@@ -349,7 +359,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   return { rows, summary }
   }
   const full = buildStats(allOrders)
-  const costedOrders = ordersWithCostOnRecord(allOrders, await loadOwedDespatchOrderIds())
+  const costedOrders = withCost.filter((order) => !hasUnknownCost(estimates, order.id))
   const costed = buildStats(costedOrders)
   const costedByProduct = new Map(costed.rows.map((r) => [r.productId, r]))
   for (const row of full.rows) {
@@ -367,7 +377,10 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   full.summary.grossProfitBound = costed.summary.netRevenueBound
   full.summary.avgMarginPct = costed.summary.avgMarginPct
   full.summary.avgMarginPctBound = costed.summary.avgMarginPctBound
-  full.summary.profitExcludedOrders = allOrders.length - costedOrders.length
+  full.summary.profitExcludedOrders = allOrders.length - withCost.length
+  const counts = countCostEstimates(estimates, withCost)
+  full.summary.estimatedCostOrders = counts.estimated
+  full.summary.unknownCostOrders = counts.unknown
   return full
 }
 
