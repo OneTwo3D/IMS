@@ -815,6 +815,9 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 300s;
+        # All response headers must fit one buffer; the report exports send sizeable ones and the 4 KB default refuses them.
+        proxy_buffer_size 16k;
+        proxy_buffers 8 16k;
     }
 }
 EOF
