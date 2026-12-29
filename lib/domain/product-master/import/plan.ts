@@ -2,6 +2,7 @@ import { canonicalJson } from '@/lib/first-load/snapshot'
 import { barcodeVariants, gtinCheck } from '@/lib/products/scan-code'
 import { buildProductCategoryPathNormalized, cleanProductCategoryName } from '@/lib/products/categories'
 import { findShortcodes, safePublicAddress, sanitiseDescriptionHtml } from '../copy/sanitise'
+import { notShownBecause } from '../copy/publish'
 import { changedFields, fieldsOf, storedForm } from '../copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type ShopLocale } from '../copy/types'
 import { groupOfField, type ProductMasterGroup } from '../groups'
@@ -67,13 +68,16 @@ export const PLAN_LISTS = {
   pictureHosts: 'pictures at a host that is neither the shop nor a named one (not fetched)',
   translationsNotPaired: "translations of a product's own values that cannot be matched to the English ones (left out)",
   keptNotInShop: 'what the IMS holds and the shop no longer has (it stays)',
-  withdrawn: 'products the shop no longer shows: marked, so that the webshop does not show them (the publication stays as it is)',
+  withdrawn: 'published products the shop no longer shows: marked, so that the webshop does not show them (the publication stays as it is)',
+  neverPublic: 'products that are not public and were never published: marked like the others',
+  stillMarked: 'products marked as not shown that this run cannot match with one product of the shop: the mark stays',
+  skuChanged: 'products whose SKU changed in the shop: not withdrawn',
   returned: 'products the shop shows again: the mark is taken off',
   temporarySlugs: 'copies left with a temporary slug: give them their own slug (they are not published like this)',
 } as const
 export type PlanList = keyof typeof PLAN_LISTS
 /** The lists whose entries were left out and stay out until a person has put something right (in the shop or in the IMS). With the orphans and the pictures refused for good. */
-export const NEEDS_PERSON: readonly PlanList[] = ['refused', 'notInIms', 'nameTaken', 'sameCode', 'noCode', 'equalLabels', 'attributeSameLabel', 'attributesRefused', 'ambiguousNames', 'repeatedValues', 'noValues', 'notAssigned', 'notImported', 'slugTaken', 'invalidText', 'gtinRefused', 'picturesWithoutFile', 'pictureHosts', 'temporarySlugs']
+export const NEEDS_PERSON: readonly PlanList[] = ['refused', 'notInIms', 'nameTaken', 'sameCode', 'noCode', 'equalLabels', 'attributeSameLabel', 'attributesRefused', 'ambiguousNames', 'repeatedValues', 'noValues', 'notAssigned', 'notImported', 'slugTaken', 'invalidText', 'gtinRefused', 'picturesWithoutFile', 'pictureHosts', 'temporarySlugs', 'stillMarked', 'skuChanged']
 
 export type OrphanReason = 'no_english_source' | 'sku_unknown_to_ims' | 'sku_differs_between_copies'
 export type ImportPlan = {
@@ -95,6 +99,8 @@ export type ImportPlan = {
   confirmationNeeded: ProductMasterGroup[]
   /** Translations that are locked as edited by a person because the shop cannot say where they come from. */
   lockedUnknownOrigin: number
+  /** How many of the products that are shown now the run would stop showing (R269). While `brake` is true, apply needs that number. */
+  withdrawals: { losing: number; shown: number; brake: boolean }
   findings: Record<PlanList, Finding[]>
 }
 
@@ -138,7 +144,7 @@ export type FamilyIntent = ItemIntent & { variants: ItemIntent[]; inShop: boolea
 export type SlugMove = { productId: string; locale: ShopLocale; from: string; to: string; subject: string }
 /** Whether the shop shows the product (R265), only where the mark on it has to change. */
 export type Visibility = { productId: string; subject: string; hidden: boolean }
-/** `slugMoves`: the copies whose slugs move only together, one list per group that depends on itself. */
+/** `slugMoves`: the copies that give up a slug, one list per group that is written together: every language of a product, and the products that exchange slugs. */
 export type ImportIntents = { brands: TermIntent[]; tags: TermIntent[]; categories: CategoryIntent[]; attributes: AttributeIntent[]; families: FamilyIntent[]; slugMoves: SlugMove[][]; visibility: Visibility[] }
 
 export type ImportAnalysis = { plan: ImportPlan; intents: ImportIntents; snapshot: ShopSnapshot; state: ImportState }
@@ -160,6 +166,9 @@ export function selectedFamilies(families: readonly FamilyIntent[], { onlySkus, 
   const wanted = onlySkus && new Set(onlySkus)
   return families.filter((family) => !wanted || wanted.has(family.sku)).slice(0, limit)
 }
+
+/** So many at once are more likely a fault of the shop than a decision: more than 10 products AND more than 5 percent of those shown. */
+export const withdrawalBrake = (losing: number, shown: number): boolean => losing > 10 && losing * 20 > shown
 
 const named = (sku: string, name: string) => `${sku} (${name})`
 const lower = (text: string | undefined) => (text ?? '').trim().toLowerCase()
@@ -953,70 +962,12 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   families.sort((a, b) => a.sku.localeCompare(b.sku))
   const items = families.flatMap((family) => [family, ...family.variants])
 
-  // Slugs are judged as they will be after the run (M6), and only of what this run writes: one that its holder gives up in the same run is free. apply.ts moves those together.
-  const slugKey = (locale: string, slug: string) => `${locale}\n${slug}`
-  const holder = new Map(state.slugs.map((row) => [slugKey(row.locale, row.slug), row.productId]))
-  const current = new Map(state.slugs.map((row) => [`${row.productId}\n${row.locale}`, row.slug]))
   const writable = selectedFamilies(families, options).flatMap((family) => [family, ...family.variants])
-  const byProduct = new Map(writable.map((item) => [item.productId, item]))
-  const everyItem = new Map(items.map((item) => [item.productId, item]))
-  const movable = (productId: string, locale: ShopLocale) => {
-    const held = state.copies.get(productId)?.find((copy) => copy.locale === locale)
-    return held !== undefined && !held.lockedByPerson && state.masters[groupOfField('slug', locale)!] === 'woo'
-  }
-  const refuseSlug = (item: ItemIntent, copy: CopyIntent, why = '') => {
-    note('slugTaken', `${named(item.sku, copy.fields.name)} ${copy.locale}`, `${copy.fields.slug}${why}`)
-    holdBack(item.productId, `the ${copy.locale} copy is not saved (its slug is taken)`)
-    item.copies.splice(item.copies.indexOf(copy), 1)
-    if (copy.locale === SOURCE_LOCALE) item.englishSkipped = true
-  }
-  const claimed = new Map<string, string>()
-  for (const item of writable) {
-    for (const copy of [...item.copies]) {
-      const key = slugKey(copy.locale, copy.fields.slug)
-      if ((claimed.get(key) ?? item.productId) !== item.productId) refuseSlug(item, copy)
-      else claimed.set(key, item.productId)
-    }
-  }
-  for (let settled = false; !settled;) {
-    settled = true
-    for (const item of writable) {
-      for (const copy of [...item.copies]) {
-        const by = holder.get(slugKey(copy.locale, copy.fields.slug))
-        if (by === undefined || by === item.productId) continue
-        const next = byProduct.get(by)?.copies.find((each) => each.locale === copy.locale)
-        if (next && next.fields.slug !== current.get(`${by}\n${copy.locale}`) && movable(by, copy.locale)) continue
-        const outside = !byProduct.has(by) && everyItem.get(by)
-        refuseSlug(item, copy, outside ? `: held by ${outside.sku}, which this run does not import` : '')
-        settled = false
-      }
-    }
-  }
-  // Which copies have to give up their slug together: each with the one that takes it.
-  const groups = new Map<string, Set<string>>()
-  const together = (one: string, other: string) => {
-    const [a, b] = [groups.get(one) ?? new Set([one]), groups.get(other) ?? new Set([other])]
-    for (const each of b) a.add(each)
-    for (const each of a) groups.set(each, a)
-  }
-  const moving = new Map<string, SlugMove>()
-  for (const item of writable) {
-    for (const copy of item.copies) {
-      const by = holder.get(slugKey(copy.locale, copy.fields.slug))
-      if (by === undefined || by === item.productId) continue
-      const next = byProduct.get(by)!
-      const key = `${by}\n${copy.locale}`
-      moving.set(key, { productId: by, locale: copy.locale, from: current.get(key)!, to: next.copies.find((each) => each.locale === copy.locale)!.fields.slug, subject: named(next.sku, next.name) })
-      together(`${item.productId}\n${copy.locale}`, key)
-    }
-  }
-  const slugMoves = [...new Set(groups.values())].map((group) => [...group].flatMap((key) => moving.get(key) ?? []))
-
-  // Left with a temporary slug by a run that was stopped.
-  for (const row of state.temporarySlugs) note('temporarySlugs', `${named(row.product.sku, row.product.name)} ${row.locale}`, row.slug)
-
   // Whether the shop shows each product (R265). Only while WooCommerce masters the copy, and only from a complete list.
   const visibility: Visibility[] = []
+  const withdrawals = { losing: 0, shown: state.shown.length, brake: false }
+  /** The mark as it will be after the run. */
+  const marked = new Map(state.webshop.map((row) => [row.id, row.shopHiddenSince !== null]))
   if (snapshot.incomplete.length === 0 && state.masters.content === 'woo') {
     const decided = new Map<string, { hidden: boolean; why: string }>()
     const decide = (productId: string, why: string | null) => decided.set(productId, { hidden: why !== null, why: why ?? 'public' })
@@ -1028,14 +979,28 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         if (row && row.parentId === stored.id) decide(row.id, open !== null ? `its parent is ${open}` : isPublic(variation) ? null : stateOf(variation))
       }
     }
-    // What was not matched one to one: hidden only where nothing of that SKU is public.
-    const shownSkus = new Set([...snapshot.products.values()].flatMap((read) => (isPublic(read) ? read.sku?.trim() || [] : [])))
+    // What was not matched one to one: hidden only where nothing of that SKU is public. The English product decides, as above, and a variation is public only under a public parent.
+    const idsOf = (externalId: string) => [externalId, ...(snapshot.products.get(externalId)?.variationExternalIds ?? [])]
+    const translations = new Set(snapshot.groups.flatMap((group) => (group.source ? group.copies.flatMap((copy) => idsOf(copy.externalId)) : [])))
+    const shownSkus = new Set<string>()
+    const underHidden = new Map<string, string>()
+    for (const read of snapshot.products.values()) {
+      const sku = read.sku?.trim()
+      if (!sku || translations.has(read.externalId) || !isPublic(read)) continue
+      const parent = read.parentExternalId ? snapshot.products.get(read.parentExternalId) : undefined
+      if (parent && !isPublic(parent)) underHidden.set(sku, stateOf(parent))
+      else shownSkus.add(sku)
+    }
     const whole = !options.onlySkus && options.limit === undefined
     for (const row of state.webshop) {
       if (decided.has(row.id)) continue
       const sku = row.sku.trim()
-      if (!shopSkus.has(sku)) { if (whole) decide(row.id, 'the shop does not have it') }
-      else if (!shownSkus.has(sku)) decide(row.id, 'nothing of this SKU is public in the shop')
+      if (!shopSkus.has(sku)) {
+        const linked = row.externalProductId === null ? undefined : snapshot.products.get(String(row.externalProductId))
+        if (linked) note('skuChanged', named(row.sku, row.name), `the shop product ${linked.externalId} now has the SKU ${linked.sku?.trim() || '(none)'}: not withdrawn`)
+        else if (whole) decide(row.id, 'the shop does not have it')
+      } else if (!shownSkus.has(sku)) decide(row.id, underHidden.has(sku) ? `its parent is ${underHidden.get(sku)}` : 'nothing of this SKU is public in the shop')
+      if (!decided.has(row.id) && row.shopHiddenSince !== null && (whole || shopSkus.has(sku))) note('stillMarked', named(row.sku, row.name), `not shown since ${row.shopHiddenSince.toISOString()}`)
     }
     const rows = new Map([...state.products, ...state.webshop].map((row) => [row.id, row]))
     const chosen = new Set(writable.map((item) => item.productId))
@@ -1043,10 +1008,102 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       const row = rows.get(productId)!
       if (hidden === (row.shopHiddenSince !== null) || (!whole && !chosen.has(productId))) continue
       const subject = named(row.sku, row.name)
-      note(hidden ? 'withdrawn' : 'returned', subject, why)
+      note(!hidden ? 'returned' : state.published.has(productId) ? 'withdrawn' : 'neverPublic', subject, why)
       visibility.push({ productId, subject, hidden })
+      marked.set(productId, hidden)
+    }
+    const hide = new Set(visibility.filter((each) => each.hidden).map((each) => each.productId))
+    withdrawals.losing = state.shown.filter((row) => hide.has(row.id) || (row.parentId !== null && hide.has(row.parentId))).length
+    withdrawals.brake = withdrawalBrake(withdrawals.losing, withdrawals.shown)
+  }
+
+  // Slugs are judged as they will be after the run (M6), and only of what this run writes: one that its holder gives up in the same run is free. apply.ts moves those together.
+  const slugKey = (locale: string, slug: string) => `${locale}\n${slug}`
+  const holder = new Map(state.slugs.map((row) => [slugKey(row.locale, row.slug), row.productId]))
+  const current = new Map(state.slugs.map((row) => [`${row.productId}\n${row.locale}`, row.slug]))
+  const byProduct = new Map(writable.map((item) => [item.productId, item]))
+  const everyItem = new Map(items.map((item) => [item.productId, item]))
+  /** A translation that is there stays as it is while the English text is not taken: nothing of it is written. */
+  const writes = (item: ItemIntent, copy: CopyIntent) => !(copy.locale !== SOURCE_LOCALE && item.englishSkipped && current.has(`${item.productId}\n${copy.locale}`))
+  /** The copies that give up a slug. The slugs of one product move together, each with its text (apply.ts), or none of them does. */
+  const changes = (item: ItemIntent) => item.copies.filter((copy) => {
+    const from = current.get(`${item.productId}\n${copy.locale}`)
+    return from !== undefined && from !== copy.fields.slug && writes(item, copy) && state.masters[groupOfField('slug', copy.locale)!] === 'woo'
+  })
+  const movable = (productId: string, locale: ShopLocale) => {
+    const held = state.copies.get(productId)?.find((copy) => copy.locale === locale)
+    return held !== undefined && !held.lockedByPerson && state.masters[groupOfField('slug', locale)!] === 'woo'
+  }
+  const rowOf = new Map(state.webshop.map((row) => [row.id, row]))
+  /** Who has the slug, and why that one is not shown where it is not (R268). */
+  const holderOf = (productId: string) => {
+    const row = rowOf.get(productId)
+    if (!row) return ''
+    const why = notShownBecause({ lifecycleStatus: row.lifecycleStatus, shopHidden: marked.get(row.id)!, parent: row.parent && { lifecycleStatus: row.parent.lifecycleStatus, shopHidden: marked.get(row.parentId!) ?? row.parent.shopHiddenSince !== null } })
+    return `: held by ${row.sku} (${row.name})${why ? `, which is not shown (${why})` : ''}${byProduct.has(productId) || !everyItem.has(productId) ? '' : ', which this run does not import'}`
+  }
+  const drop = (item: ItemIntent, copy: CopyIntent, why: string) => {
+    note('slugTaken', `${named(item.sku, copy.fields.name)} ${copy.locale}`, `${copy.fields.slug}${why}`)
+    holdBack(item.productId, `the ${copy.locale} copy is not saved (its slug is taken)`)
+    item.copies.splice(item.copies.indexOf(copy), 1)
+    if (copy.locale === SOURCE_LOCALE) item.englishSkipped = true
+  }
+  const refuseSlug = (item: ItemIntent, copy: CopyIntent, why: string) => {
+    const moves = changes(item)
+    const others = moves.includes(copy) ? moves.filter((each) => each !== copy) : []
+    drop(item, copy, why)
+    for (const other of others) drop(item, other, `: not moved, because the ${copy.locale} slug of the product cannot move`)
+  }
+  const claimed = new Map<string, string>()
+  for (const item of writable) {
+    for (const copy of [...item.copies]) {
+      if (!item.copies.includes(copy)) continue
+      const key = slugKey(copy.locale, copy.fields.slug)
+      const first = claimed.get(key) ?? item.productId
+      if (first !== item.productId) refuseSlug(item, copy, holderOf(holder.get(key) ?? first))
+      else claimed.set(key, item.productId)
     }
   }
+  for (let settled = false; !settled;) {
+    settled = true
+    for (const item of writable) {
+      for (const copy of [...item.copies]) {
+        const by = holder.get(slugKey(copy.locale, copy.fields.slug))
+        if (!item.copies.includes(copy) || by === undefined || by === item.productId) continue
+        const other = byProduct.get(by)
+        const next = other?.copies.find((each) => each.locale === copy.locale)
+        if (next && writes(other!, next) && next.fields.slug !== current.get(`${by}\n${copy.locale}`) && movable(by, copy.locale)) continue
+        refuseSlug(item, copy, holderOf(by))
+        settled = false
+      }
+    }
+  }
+  // What has to be written together: every language of a product, and each product with the one that takes a slug it gives up.
+  const groups = new Map<string, Set<string>>()
+  const together = (one: string, other: string) => {
+    const [a, b] = [groups.get(one) ?? new Set([one]), groups.get(other) ?? new Set([other])]
+    for (const each of b) a.add(each)
+    for (const each of a) groups.set(each, a)
+  }
+  const moving = new Map<string, SlugMove[]>()
+  for (const item of writable) {
+    for (const copy of changes(item)) {
+      const from = current.get(`${item.productId}\n${copy.locale}`)!
+      moving.set(item.productId, [...(moving.get(item.productId) ?? []), { productId: item.productId, locale: copy.locale, from, to: copy.fields.slug, subject: named(item.sku, item.name) }])
+      together(item.productId, item.productId)
+    }
+  }
+  for (const item of writable) {
+    for (const copy of item.copies) {
+      const by = holder.get(slugKey(copy.locale, copy.fields.slug))
+      if (by !== undefined && by !== item.productId && moving.has(item.productId)) together(item.productId, by)
+    }
+  }
+  const slugMoves = [...new Set(groups.values())].map((group) => [...group].flatMap((productId) => moving.get(productId) ?? [])).filter((moves) => moves.length > 0)
+
+  // Left with a temporary slug by a run that was stopped.
+  for (const row of state.temporarySlugs) note('temporarySlugs', `${named(row.product.sku, row.product.name)} ${row.locale}`, row.slug)
+
   for (const item of items) item.incompleteFor = [...(incompleteFor.get(item.productId) ?? [])]
 
   // What the IMS holds and the shop no longer has stays (M5, M21).
@@ -1097,6 +1154,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     imsGroups,
     confirmationNeeded,
     lockedUnknownOrigin: items.flatMap((item) => item.copies).filter((copy) => copy.unknownOrigin).length,
+    withdrawals,
     findings,
   }
   return { plan, intents }

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { chmod, open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
@@ -13,7 +14,7 @@ import { getMaintenanceModeState } from '@/lib/maintenance-mode'
 
 /**
  * `npm run product-master:import -- [--plan] [--report <file>]`
- * `npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--report <file>]`
+ * `npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--confirm-withdrawals <n>] [--report <file>]`
  *
  * The import of product master data from WooCommerce (docs/product-master.md). Without --apply it writes nothing to the database. It only reads the shop. Refused while the product editor is
  * off, in maintenance mode, or while another run is going. The screen gets counts and the first few lines of each list; --report writes every line to a file, which is tried before anything
@@ -23,10 +24,10 @@ import { getMaintenanceModeState } from '@/lib/maintenance-mode'
  */
 
 const USAGE = 'Usage: npm run product-master:import -- [--plan] [--report <file>]\n'
-  + '       npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--report <file>]'
+  + '       npm run product-master:import -- --apply [--limit <n>] [--product <sku> ...] [--confirm-overwrite <group> ...] [--confirm-withdrawals <n>] [--report <file>]'
 const SHOWN = 5
 
-type Arguments = { apply: boolean; limit?: number; onlySkus: string[]; confirmOnceIms: string[]; report?: string }
+type Arguments = { apply: boolean; limit?: number; onlySkus: string[]; confirmOnceIms: string[]; confirmWithdrawals?: number; report?: string }
 
 function parseArguments(argv: readonly string[]): Arguments | null {
   const result: Arguments = { apply: false, onlySkus: [], confirmOnceIms: [] }
@@ -41,12 +42,13 @@ function parseArguments(argv: readonly string[]): Arguments | null {
     if (arg === '--product') result.onlySkus.push(value)
     else if (arg === '--confirm-overwrite') result.confirmOnceIms.push(value)
     else if (arg === '--report' && result.report === undefined) result.report = value
+    else if (arg === '--confirm-withdrawals' && result.confirmWithdrawals === undefined && /^[1-9]\d{0,6}$/.test(value)) result.confirmWithdrawals = Number(value)
     else if (arg === '--limit' && result.limit === undefined && /^[1-9]\d{0,6}$/.test(value)) result.limit = Number(value)
     else return null
   }
   // --limit, --product and the confirmation say what is written, so they belong to --apply.
   if (planned && result.apply) return null
-  if (!result.apply && (result.limit !== undefined || result.onlySkus.length > 0 || result.confirmOnceIms.length > 0)) return null
+  if (!result.apply && (result.limit !== undefined || result.onlySkus.length > 0 || result.confirmOnceIms.length > 0 || result.confirmWithdrawals !== undefined)) return null
   return result
 }
 
@@ -87,6 +89,8 @@ function printLists(stdout: Pick<Console, 'log'>, lists: Readonly<Record<string,
 }
 
 function printPlan(stdout: Pick<Console, 'log'>, plan: ImportPlan) {
+  const { losing, shown, brake } = plan.withdrawals
+  if (brake) stdout.log(`MANY WITHDRAWALS: this run would take ${losing} of ${shown} products now shown out of the webshop. --apply writes nothing unless given --confirm-withdrawals ${losing}.`)
   if (!plan.complete) {
     stdout.log('THE PLAN IS INCOMPLETE and cannot be applied:')
     for (const why of plan.incomplete.slice(0, SHOWN)) stdout.log(`  ${why}`)
@@ -152,8 +156,10 @@ export async function runImportCli(options: ImportCliOptions = {}): Promise<numb
         })
         if (there && !there.isFile()) throw new Error('not a file')
         file = args.report
-        await (await open(beside(), 'w', 0o600)).close()
-        await rm(beside())
+        // A name of its own, made new: no file that is there is opened.
+        const trial = `${args.report}.try-${randomUUID()}`
+        await (await open(trial, 'wx', 0o600)).close()
+        await rm(trial)
       } catch {
         file = null
         stderr.error(`Refused: the report file cannot be written: ${args.report}`)
@@ -184,7 +190,7 @@ export async function runImportCli(options: ImportCliOptions = {}): Promise<numb
     let sinceWritten = 0
     try {
       done = await applyProductMasterImport(port, {
-        ...hosts, limit: args.limit, ...(args.onlySkus.length > 0 && { onlySkus: args.onlySkus }), confirmOnceIms: args.confirmOnceIms,
+        ...hosts, limit: args.limit, ...(args.onlySkus.length > 0 && { onlySkus: args.onlySkus }), confirmOnceIms: args.confirmOnceIms, confirmWithdrawals: args.confirmWithdrawals,
         ...(options.ingest && { ingest: options.ingest }),
         signal: options.signal ?? stop.signal,
         started: (current) => { latest = current },

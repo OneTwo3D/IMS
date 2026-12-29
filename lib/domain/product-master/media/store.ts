@@ -135,10 +135,10 @@ async function lostFiles(root: string, row: ProductMedia): Promise<FileOfRow[]> 
   return lost
 }
 
-/** A repeat of the same bytes fills in what the row does not have yet and overwrites nothing. Under the product's lock, on the row as it is now. */
 /** The addresses remembered beside the first; the newest stay. A shop that changes its addresses on every read would else grow the list on every run. */
 const MAX_SOURCE_ALIASES = 10
 
+/** A repeat of the same bytes fills in what the row does not have yet and overwrites nothing. Under the product's lock, on the row as it is now. */
 async function fill(tx: Prisma.TransactionClient, existing: ProductMedia, source: MediaSource | undefined): Promise<void> {
   if (!source) return
   const alt = existing.alt as Partial<Record<ShopLocale, string>>

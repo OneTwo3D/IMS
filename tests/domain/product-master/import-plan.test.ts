@@ -14,7 +14,7 @@ process.env.DATABASE_URL ??= 'postgresql://nobody@127.0.0.1:1/none'
 const emptyState = (): ImportState => ({
   masters: { content: 'woo', seo: 'woo', translations: 'woo', media: 'woo', taxonomy: 'woo', identifiers: 'woo' } as ImportState['masters'],
   onceIms: [], products: [], optionParents: [], copies: new Map(), media: new Map(), assignments: new Map(), categoryLinks: new Map(), tagLinks: new Map(),
-  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [],
+  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [], published: new Set<string>(), shown: [],
 })
 let state = emptyState()
 mock.module('@/lib/domain/product-master/import/state', { namedExports: { readState: async () => state, CONNECTOR: 'woocommerce' } })

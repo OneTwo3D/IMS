@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import { SHOWN_TO_PUBLIC } from '../copy/publish'
 import { isTemporarySlug, TEMPORARY_SLUG_PREFIX } from '../copy/service'
 import { getProductMasterMap, getOnceImsGroups } from '../settings'
 
@@ -36,7 +37,13 @@ export async function readState(skus: readonly string[], gtins: readonly string[
   // The slugs of other products' copies, which a copy of the same language may not take.
   const slugs = await db.productCopy.findMany({ select: { productId: true, locale: true, slug: true } })
   // Every product the webshop could show: one the shop no longer has is withdrawn.
-  const webshop = await db.product.findMany({ where: { OR: [{ publications: { some: {} } }, { copies: { some: {} } }, { shopHiddenSince: { not: null } }] }, select: PRODUCT, orderBy: { sku: 'asc' } })
+  const webshop = await db.product.findMany({
+    where: { OR: [{ publications: { some: {} } }, { copies: { some: {} } }, { shopHiddenSince: { not: null } }] },
+    select: { ...PRODUCT, externalProductId: true, parent: { select: { lifecycleStatus: true, shopHiddenSince: true } } },
+    orderBy: { sku: 'asc' },
+  })
+  const published = new Set((await db.productPublication.groupBy({ by: ['productId'] })).map((row) => row.productId))
+  const shown = await db.product.findMany({ where: SHOWN_TO_PUBLIC, select: { id: true, parentId: true } })
   const temporarySlugs = (await db.productCopy.findMany({ where: { slug: { startsWith: TEMPORARY_SLUG_PREFIX } }, select: { slug: true, locale: true, product: { select: { sku: true, name: true } } }, orderBy: { slug: 'asc' } })).filter((row) => isTemporarySlug(row.slug))
   const byProduct = <T extends { productId: string }>(rows: T[]) => {
     const map = new Map<string, T[]>()
@@ -62,6 +69,8 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     barcodes,
     slugs,
     webshop,
+    published,
+    shown,
     temporarySlugs,
   }
 }

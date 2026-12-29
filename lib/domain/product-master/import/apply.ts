@@ -3,13 +3,13 @@ import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { PUBLISHED_GROUPS, publishImportedProduct } from '../copy/publish'
 import { lockProductRow, saveImportedCopy, TEMPORARY_SLUG_PREFIX } from '../copy/service'
-import { SOURCE_LOCALE } from '../copy/types'
+import { SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 import { groupOfField, PRODUCT_MASTER_GROUPS } from '../groups'
 import { ingestMediaFromUrl } from '../media/ingest'
 import { setImportedAlt, usableStorageRoot } from '../media/store'
 import { lockRows, mastersIn, taxonomyWrites, transaction, type TaxonomyResult } from '../taxonomy/common'
 import type { AttributeAssignmentInput } from '../taxonomy/attributes'
-import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, selectedFamilies, withoutQueries, type AttributeIntent, type FamilyIntent, type Finding, type Holding, type ImportAnalysis, type ImportPlan, type ItemIntent, type PlanOptions, type SlugMove, type Visibility } from './plan'
+import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, selectedFamilies, withoutQueries, type AttributeIntent, type CopyIntent, type FamilyIntent, type Finding, type Holding, type ImportAnalysis, type ImportPlan, type ItemIntent, type PlanOptions, type SlugMove, type Visibility } from './plan'
 import type { ProductMasterReadPort } from './read'
 import { CONNECTOR } from './state'
 import { importAttribute, importAttributeValue, importBrand, importCategory, importCategoryText, importProductAttributes, importProductBrand, importProductCategories, importProductTags, importTag } from './taxonomy'
@@ -23,6 +23,8 @@ import { removeLinksOfGoneTerms } from './term-links'
 export type ApplyOptions = PlanOptions & {
   /** The groups the IMS once mastered whose rows may be overwritten, by name (R253). */
   confirmOnceIms?: readonly string[]
+  /** How many shown products the run may stop showing, where that many brake it (R269): exactly the planned number. */
+  confirmWithdrawals?: number
   now?: () => Date
   /** Test seam: how a picture is taken. */
   ingest?: typeof ingestMediaFromUrl
@@ -43,6 +45,7 @@ export const APPLY_LISTS = {
   keptCategories: 'kept: the shop gives no category',
   notPublished: 'not published yet: a later run that completes the product makes the first publication',
   skipped: 'pictures refused for good: running again does not help, put them right in the shop',
+  addressTaken: 'not published: the published page of another product has the address',
 } as const
 export type ApplyList = keyof typeof APPLY_LISTS
 
@@ -170,6 +173,8 @@ function runner(options: ApplyOptions) {
 type Runner = ReturnType<typeof runner>
 /** What one run remembers of the pictures: the bytes already taken, and the addresses that did not give any (each is tried once). */
 type Pictures = { cache: PictureCache; failed: Map<string, string>; hosts: ReadonlySet<string> }
+/** What one run remembers. `notMoved`: the copies, as `product\nlocale`, whose slug could not be moved: nothing of them is written. */
+type Seen = Pictures & { notMoved: Set<string> }
 
 export async function applyProductMasterImport(port: ProductMasterReadPort, options: ApplyOptions = {}): Promise<ImportReport> {
   const analysis = await analyseProductMasterImport(port, options)
@@ -180,6 +185,10 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
   const unknown = [...confirmed].filter((name) => !(PRODUCT_MASTER_GROUPS as readonly string[]).includes(name))
   if (unknown.length > 0) throw new ImportRefused(`There is no group of product fields called ${unknown.join(', ')}.`, plan)
   const unconfirmed = plan.confirmationNeeded.filter((group) => !confirmed.has(group))
+  const { losing, shown, brake } = plan.withdrawals
+  if (brake && options.confirmWithdrawals !== losing) {
+    throw new ImportRefused(`This run would take ${losing} of ${shown} products now shown out of the webshop. Where that is meant, give --confirm-withdrawals ${losing}.`, plan)
+  }
   if (unconfirmed.length > 0) {
     throw new ImportRefused(`The IMS was once the master of ${unconfirmed.join(', ')}. The import would overwrite what was entered then (the plan lists the differences). Confirm by naming ${unconfirmed.length === 1 ? 'the group' : 'each group'}.`, plan)
   }
@@ -197,7 +206,7 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
   const report = (): ImportReport => ({
     ...plan,
     ...r.counts,
-    needsPerson: NEEDS_PERSON.reduce((count, list) => count + plan.findings[list].length, plan.orphans.length + r.run.skipped.length),
+    needsPerson: NEEDS_PERSON.reduce((count, list) => count + plan.findings[list].length, plan.orphans.length + r.run.skipped.length + r.run.addressTaken.length),
     endedEarly,
     run: r.run,
   })
@@ -208,9 +217,15 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
     await r.step(each.subject, 'shop visibility', () => setShopVisibility(each, now), { wrote: (changed) => changed })
   }
   const ids = await applyTaxonomy(r, analysis)
-  const seen: Pictures = { cache: new PictureCache(), failed: new Map(), hosts: pictureHostsOf(options) }
+  const seen: Seen = { cache: new PictureCache(), failed: new Map(), hosts: pictureHostsOf(options), notMoved: new Set() }
+  const items = new Map(intents.families.flatMap((family) => [family, ...family.variants]).map((item) => [item.productId, item]))
   for (const moves of intents.slugMoves) {
-    await r.step(moves.map((move) => move.subject).join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves), { person: true, wrote: () => true })
+    const done = await r.step([...new Set(moves.map((move) => move.subject))].join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves, items), { person: true, wrote: (changed) => changed })
+    if (done.ok) continue
+    for (const move of moves) {
+      seen.notMoved.add(`${move.productId}\n${move.locale}`)
+      if (done.code !== 'conflict' && done.code !== 'ims_master') r.block(move.productId, 'its slugs are not moved')
+    }
   }
   for (const family of families) {
     if (options.signal?.aborted) {
@@ -228,28 +243,62 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
   return report()
 }
 
+type ImportedCopyArgs = Parameters<typeof saveImportedCopy>[0]
+/** The English copy as this run saved it: a translation says it was made from it only where the IMS took the text whole. */
+type Source = { hash: string | null; whole: boolean } | null
+function copyArgs(productId: string, englishSkipped: boolean, copy: CopyIntent, source: Source): ImportedCopyArgs {
+  const sourceHash = copy.locale === SOURCE_LOCALE ? undefined : copy.sourceCurrent && source?.whole ? source.hash : null
+  // Translations of an English text the IMS did not take are not approved.
+  return { productId, locale: copy.locale, fields: copy.fields, origin: copy.origin, approve: copy.approve && !englishSkipped, sourceHash }
+}
+
+class NotMoved extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message)
+  }
+}
+
 /**
- * SLUGS THAT CAN ONLY MOVE TOGETHER (M6): a swap, or one product taking what another gives up. One transaction, every product locked, every copy and master judged again: all move or none.
- * The slugs are unique per language, so each copy is first given a name of its own; that name never leaves the transaction.
+ * SLUGS MOVE WITH THEIR TEXT, all together (M6): every language of a product that gives one up, and the products that exchange them. One transaction, every product locked, every copy and master
+ * judged again there: all are written or none. The slugs are unique per language, so each copy is first given a name of its own; that name never leaves the transaction. True where something
+ * was written.
  */
-async function moveSlugs(moves: readonly SlugMove[]): Promise<TaxonomyResult<void>> {
+async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, ItemIntent>): Promise<TaxonomyResult<boolean>> {
+  const productIds = [...new Set(moves.map((move) => move.productId))]
   try {
-    return await transaction(async (tx): Promise<TaxonomyResult<void>> => {
-      await lockRows(tx, 'products', [...new Set(moves.map((move) => move.productId))], 'NO KEY UPDATE')
+    return await transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
+      await lockRows(tx, 'products', productIds, 'NO KEY UPDATE')
       const masters = await mastersIn(tx)
-      const held: { id: string; to: string }[] = []
+      const held: string[] = []
       for (const move of moves) {
         const copy = await tx.productCopy.findUnique({ where: { productId_locale: { productId: move.productId, locale: move.locale } }, select: { id: true, slug: true, lockedByPerson: true } })
+        // Already there: another run was first.
+        if (copy?.slug === move.to) continue
         if (copy?.lockedByPerson) return { ok: false, code: 'conflict', message: `a person has edited the ${move.locale} copy of ${move.subject}, so no slug is moved` }
         if (copy?.slug !== move.from) return { ok: false, code: 'busy', message: `the ${move.locale} slug of ${move.subject} has changed meanwhile` }
         if (masters[groupOfField('slug', move.locale)!] !== 'woo') return { ok: false, code: 'ims_master', message: 'The IMS is the master.' }
-        held.push({ id: copy.id, to: move.to })
+        held.push(copy.id)
       }
-      for (const copy of held) await tx.productCopy.update({ where: { id: copy.id }, data: { slug: `${TEMPORARY_SLUG_PREFIX}${copy.id}` } })
-      for (const copy of held) await tx.productCopy.update({ where: { id: copy.id }, data: { slug: copy.to, version: { increment: 1 } } })
-      return { ok: true, value: undefined }
+      if (held.length === 0) return { ok: true, value: false }
+      for (const id of held) await tx.productCopy.update({ where: { id }, data: { slug: `${TEMPORARY_SLUG_PREFIX}${id}` } })
+      for (const productId of productIds) {
+        const item = items.get(productId)!
+        const moved = new Set<string>(moves.filter((move) => move.productId === productId).map((move) => move.locale))
+        let source: Source = null
+        // The English copy first (the order of the intents): the translations say which English text they were made from.
+        for (const copy of item.copies.filter((each) => each.locale === SOURCE_LOCALE || moved.has(each.locale))) {
+          const saved = await saveImportedCopy(copyArgs(productId, item.englishSkipped, copy, source), tx)
+          // Thrown, so that the temporary names and what was written are rolled back.
+          if (!saved.ok && moved.has(copy.locale)) throw new NotMoved(saved.code, saved.message)
+          if (!saved.ok) continue
+          if (moved.has(copy.locale) && saved.value.keptFields.includes('slug')) throw new NotMoved('ims_master', 'The IMS is the master.')
+          if (copy.locale === SOURCE_LOCALE) source = { hash: saved.value.currentSourceHash, whole: saved.value.keptFields.length === 0 }
+        }
+      }
+      return { ok: true, value: true }
     })
   } catch (error) {
+    if (error instanceof NotMoved) return { ok: false, code: error.code as 'conflict', message: error.message }
     if (!isUniqueConstraintViolation(error)) throw error
     return { ok: false, code: 'slug_taken', message: 'another product has taken one of the slugs meanwhile, so no slug is moved' }
   }
@@ -420,7 +469,7 @@ async function applyCategories(r: Runner, analysis: ImportAnalysis, ids: Ids, fa
   await r.step(subject, 'categories', () => importProductCategories({ productId, categoryIds: [...new Set([...(categoryIds as string[]), primaryCategoryId])], primaryCategoryId, keepPrimaryPath }), { item: productId })
 }
 
-async function applyFamily(r: Runner, analysis: ImportAnalysis, ids: Ids, family: FamilyIntent, seen: Pictures, options: ApplyOptions) {
+async function applyFamily(r: Runner, analysis: ImportAnalysis, ids: Ids, family: FamilyIntent, seen: Seen, options: ApplyOptions) {
   const { state, intents } = analysis
   const { productId } = family
   const subject = `${family.sku} (${family.name})`
@@ -490,15 +539,17 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
     return
   }
   let held: string | null = null
+  let addressHeld = false
   const done = await r.step(subject, 'first publication', async () => {
     const result = await publishImportedProduct({ productId, now: (options.now ?? (() => new Date()))() })
     if (result.ok) return result
     // Judged again in the writing transaction: what the IMS holds may have changed during the run.
     if (result.code !== 'invalid' && result.code !== 'not_master' && result.code !== 'address_taken') return result
     held = result.message
+    addressHeld = result.code === 'address_taken'
     return { ok: true as const, value: { version: 0, changed: false } }
   }, { wrote: (value) => value.changed })
-  if (held) r.note('notPublished', subject, held)
+  if (held) r.note(addressHeld ? 'addressTaken' : 'notPublished', subject, held)
   if (done.ok && done.value.changed) r.counts.published += 1
 }
 
@@ -506,28 +557,34 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
 type English = 'approved' | 'not' | 'draft_by_person' | 'none'
 
 /** Copies, pictures and barcode of a product or a variant. */
-async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent, subject: string, seen: Pictures, options: ApplyOptions): Promise<English> {
+async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent, subject: string, seen: Seen, options: ApplyOptions): Promise<English> {
   const { productId } = item
-  let english: English = item.englishSkipped ? 'not' : 'none'
-  let source = null as { hash: string | null; whole: boolean } | null
+  const stayed = (locale: ShopLocale) => seen.notMoved.has(`${productId}\n${locale}`)
+  const englishSkipped = item.englishSkipped || stayed(SOURCE_LOCALE)
+  let english: English = englishSkipped ? 'not' : 'none'
+  let source: Source = null
   let englishFailed = false
   for (const copy of item.copies) {
     const isSource = copy.locale === SOURCE_LOCALE
     if (isSource) english = 'not'
+    // Listed where the move was tried.
+    if (stayed(copy.locale)) continue
     if (!isSource && englishFailed) { r.note('failed', subject, `${copy.locale} copy: not saved because the English copy was not`); continue }
     // Made from an English text the IMS did not take: a translation that is there stays as it is.
-    if (!isSource && item.englishSkipped && state.copies.get(productId)?.some((held) => held.locale === copy.locale)) continue
-    const sourceHash: string | null | undefined = isSource ? undefined : copy.sourceCurrent && source?.whole ? source.hash : null
-    // Translations of an English text the IMS did not take are not approved.
-    const approve = copy.approve && !item.englishSkipped
-    const saved: Awaited<ReturnType<typeof r.step<Extract<Awaited<ReturnType<typeof saveImportedCopy>>, { ok: true }>['value']>>> = await r.step(subject, `${copy.locale} copy`, () => saveImportedCopy({ productId, locale: copy.locale, fields: copy.fields, origin: copy.origin, approve, sourceHash }), { again: true, person: true, wrote: (value) => value.written, item: productId })
+    if (!isSource && englishSkipped && state.copies.get(productId)?.some((held) => held.locale === copy.locale)) continue
+    const args = copyArgs(productId, englishSkipped, copy, source)
+    const saved: Awaited<ReturnType<typeof r.step<Extract<Awaited<ReturnType<typeof saveImportedCopy>>, { ok: true }>['value']>>> = await r.step(subject, `${copy.locale} copy`, () => saveImportedCopy(args), { again: true, person: true, wrote: (value) => value.written, item: productId })
     if (!saved.ok) {
       // Kept by a person or by the IMS, there is an English copy or none is to be made; anything else leaves the translations out.
       if (isSource && !['conflict', 'not_master', 'ims_master'].includes(saved.code)) englishFailed = true
       continue
     }
     if (saved.value.keptFields.length > 0) r.note('keptByIms', subject, `${copy.locale} copy: ${saved.value.keptFields.join(', ')}`)
-    if (approve && saved.value.state !== 'APPROVED') r.note('keptByPerson', subject, `${copy.locale} copy stays draft: a person set it`)
+    if (args.approve && saved.value.state !== 'APPROVED') {
+      const held = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale: copy.locale } }, select: { updatedById: true } })
+      if (held?.updatedById) r.note('keptByPerson', subject, `${copy.locale} copy stays draft: a person set it`)
+      else r.note('keptByIms', subject, `${copy.locale} copy stays draft: the IMS is the master of ${isSource ? 'content' : 'translations'} now`)
+    }
     if (isSource) {
       source = { hash: saved.value.currentSourceHash, whole: saved.value.keptFields.length === 0 }
       if (saved.value.state === 'APPROVED') english = 'approved'

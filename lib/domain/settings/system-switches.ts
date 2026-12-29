@@ -4,6 +4,7 @@ import { reservedSettingKeyRefusal } from '@/lib/domain/settings/reserved-settin
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { CART_TRANSPORT_MODES, isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
+import { HOST_NAME } from './host-name'
 
 /**
  * THE SYSTEM-MANAGED SWITCHES AN OPERATOR MAY SET FROM THE COMMAND LINE (`npm run settings:get` / `settings:set`).
@@ -90,7 +91,7 @@ const valueSetting = (key: string, defaultValue: string, valueRule: string, pars
 
 const hostNames = (raw: string) => {
   const hosts = raw.split(',').map((host) => host.trim().toLowerCase()).filter(Boolean)
-  return hosts.every((host) => /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host)) ? hosts.join(',') : null
+  return hosts.every((host) => HOST_NAME.test(host)) ? hosts.join(',') : null
 }
 const roleSlugs = (raw: string) => {
   const roles = raw.split(',').map((role) => role.trim()).filter(Boolean)

@@ -1,6 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { getSettingValue } from '@/lib/settings-store'
 import { parseProductMasterMap, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
+import { HOST_NAME } from '../settings/host-name'
 
 /** The switch of the product editor. Off by default, on only for the exact string `true`; registered in lib/domain/settings/system-switches.ts. */
 export const PRODUCT_EDITOR_SWITCH_KEY = 'product_editor_enabled'
@@ -39,13 +40,10 @@ export async function getOnceImsGroups(): Promise<ProductMasterGroup[]> {
 /** Hosts besides the shop's own that the product import may fetch pictures from; none unless named (lib/domain/settings/system-switches.ts). */
 export const PRODUCT_IMPORT_PICTURE_HOSTS_SETTING = 'product_import_picture_hosts'
 
-/** A host name with a domain: no address, port, path or `localhost`. The rule of the setting (lib/domain/settings/system-switches.ts holds the same one). */
-export const PICTURE_HOST_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
-
 /** Judged again where it is read: the row can have been written past the settings command. What is no host name is left out and named in `invalid`. */
 export async function getProductImportPictureHostSetting(): Promise<{ hosts: string[]; invalid: string[] }> {
   const named = ((await getSettingValue(PRODUCT_IMPORT_PICTURE_HOSTS_SETTING)) ?? '').split(',').map((host) => host.trim().toLowerCase()).filter(Boolean)
-  return { hosts: named.filter((host) => PICTURE_HOST_NAME.test(host)), invalid: named.filter((host) => !PICTURE_HOST_NAME.test(host)) }
+  return { hosts: named.filter((host) => HOST_NAME.test(host)), invalid: named.filter((host) => !HOST_NAME.test(host)) }
 }
 
 export async function getProductImportPictureHosts(): Promise<string[]> {

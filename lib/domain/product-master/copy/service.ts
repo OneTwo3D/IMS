@@ -209,64 +209,68 @@ async function writeCopy(args: {
   judge: (current: ProductCopy | null, english: string | null, masters: ProductMasterMap) => Refusal | 'unchanged' | 'rehash' | { restate: CopyState; rehash: boolean } | { fields: CopyFields }
   /** Told when a row was written. */
   written?: () => void
+  /** Written as part of this transaction, which the caller commits or rolls back. A violation of the unique slug is then thrown to the caller. */
+  tx?: Prisma.TransactionClient
 }): Promise<CopyResult<ProductCopyView>> {
   const { productId, locale, userId, origin } = args
   const translation = locale !== SOURCE_LOCALE
   const slugTaken = (slug: string) => refuse('slug_taken', `Another product already uses the slug ${slug} in this language.`)
   let slug = args.fields.slug
-  try {
-    return await db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
-      if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
-      const current = await copyOf(tx, productId, locale)
-      const before = await englishHash(tx, productId)
-      // Read after the product's lock, the order every writer takes them in.
-      const verdict = args.judge(current, before, await mastersIn(tx))
-      if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
-      if (verdict === 'rehash') {
-        const rehashed = await tx.productCopy.update({ where: { id: current!.id }, data: { sourceHash: args.sourceHash, stale: args.sourceHash !== before, version: { increment: 1 } } })
-        args.written?.()
-        return { ok: true, value: viewOf(rehashed, before) }
-      }
-      if ('ok' in verdict) return verdict
-      if ('restate' in verdict) {
-        const restated = await tx.productCopy.update({
-          where: { id: current!.id },
-          data: { state: verdict.restate, approvedById: null, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, stale: args.sourceHash !== before }) },
-        })
-        args.written?.()
-        return { ok: true, value: viewOf(restated, before) }
-      }
-      const { fields } = verdict
-      slug = fields.slug
-      const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
-      if (noPicture) return noPicture
-      const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug } }, select: { productId: true } })
-      if (holder && holder.productId !== productId) return slugTaken(slug)
-
-      const english = translation ? await englishHash(tx, productId) : sourceHashOf(fields)
-      const worked = !current || sourceHashOf(fieldsOf(current)) !== sourceHashOf(fields)
-      const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
-      // What a person set back to draft (or sent to review) stays so, whatever the shop says.
-      const state = (args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState
-      const data = {
-        ...fields,
-        state,
-        origin,
-        lockedByPerson: origin === 'person',
-        stale: translation && sourceHash !== english,
-        sourceHash,
-        approvedById: null,
-        approvedAt: state === 'APPROVED' ? new Date() : null,
-        // An import keeps the mark that a person has had the copy in hand.
-        updatedById: userId ?? (args.approve !== undefined ? (current?.updatedById ?? null) : null),
-      }
-      const saved = current
-        ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
-        : await tx.productCopy.create({ data: { ...data, productId, locale } })
-      if (!translation) await markTranslations(tx, productId, english!)
+  const work = async (tx: Prisma.TransactionClient): Promise<CopyResult<ProductCopyView>> => {
+    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    const current = await copyOf(tx, productId, locale)
+    const before = await englishHash(tx, productId)
+    // Read after the product's lock, the order every writer takes them in.
+    const verdict = args.judge(current, before, await mastersIn(tx))
+    if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
+    if (verdict === 'rehash') {
+      const rehashed = await tx.productCopy.update({ where: { id: current!.id }, data: { sourceHash: args.sourceHash, stale: args.sourceHash !== before, version: { increment: 1 } } })
       args.written?.()
-      return { ok: true, value: viewOf(saved, english) }
-    })
+      return { ok: true, value: viewOf(rehashed, before) }
+    }
+    if ('ok' in verdict) return verdict
+    if ('restate' in verdict) {
+      const restated = await tx.productCopy.update({
+        where: { id: current!.id },
+        data: { state: verdict.restate, approvedById: null, approvedAt: verdict.restate === 'APPROVED' ? new Date() : null, version: { increment: 1 }, ...(verdict.rehash && { sourceHash: args.sourceHash, stale: args.sourceHash !== before }) },
+      })
+      args.written?.()
+      return { ok: true, value: viewOf(restated, before) }
+    }
+    const { fields } = verdict
+    slug = fields.slug
+    const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
+    if (noPicture) return noPicture
+    const holder = await tx.productCopy.findUnique({ where: { locale_slug: { locale, slug } }, select: { productId: true } })
+    if (holder && holder.productId !== productId) return slugTaken(slug)
+
+    const english = translation ? await englishHash(tx, productId) : sourceHashOf(fields)
+    const worked = !current || sourceHashOf(fieldsOf(current)) !== sourceHashOf(fields)
+    const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
+    // What a person set back to draft (or sent to review) stays so, whatever the shop says.
+    const state = (args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState
+    const data = {
+      ...fields,
+      state,
+      origin,
+      lockedByPerson: origin === 'person',
+      stale: translation && sourceHash !== english,
+      sourceHash,
+      approvedById: null,
+      approvedAt: state === 'APPROVED' ? new Date() : null,
+      // An import keeps the mark that a person has had the copy in hand.
+      updatedById: userId ?? (args.approve !== undefined ? (current?.updatedById ?? null) : null),
+    }
+    const saved = current
+      ? await tx.productCopy.update({ where: { id: current.id }, data: { ...data, version: { increment: 1 } } })
+      : await tx.productCopy.create({ data: { ...data, productId, locale } })
+    if (!translation) await markTranslations(tx, productId, english!)
+    args.written?.()
+    return { ok: true, value: viewOf(saved, english) }
+  }
+  if (args.tx) return work(args.tx)
+  try {
+    return await db.$transaction(work)
   } catch (error) {
     // Another product took the slug between the check and the write: the two hold different product locks.
     if (isUniqueConstraintViolation(error) && (await db.productCopy.count({ where: { locale, slug, productId: { not: productId } } })) > 0) return slugTaken(slug)
@@ -326,7 +330,7 @@ export function storedForm(fields: CopyFields): CopyFields | null {
  */
 export async function saveImportedCopy(args: {
   productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null; origin?: 'imported' | 'machine' | 'person'; approve?: boolean
-}): Promise<CopyResult<ProductCopyView & { keptFields: string[]; written: boolean }>> {
+}, within?: Prisma.TransactionClient): Promise<CopyResult<ProductCopyView & { keptFields: string[]; written: boolean }>> {
   const parsed = importSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, fields, userId, sourceHash, origin, approve } = parsed.data
@@ -341,6 +345,7 @@ export async function saveImportedCopy(args: {
     sourceHash,
     approve,
     written: () => { written = true },
+    tx: within,
     judge: (current, english, masters) => {
       written = false
       const imsHeld = (field: string) => masters[groupOfField(field, locale)!] === 'ims'
