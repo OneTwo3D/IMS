@@ -267,7 +267,7 @@ export async function isRefundedInFull(client: Prisma.TransactionClient, orderId
   const limits = refundLimitsOfOrder(order, order.refunds)
   // A legacy refund stored with its VAT cannot be taken off the net total: only the gross total covered says that nothing is left.
   if (!limits.allNet) return limits.netOrderTotal > 0 && limits.refunded >= limits.grossOrderTotal - 0.005
-  return limits.netOrderTotal > 0 && limits.stillRefundableToCeiling < 0.005
+  return limits.netOrderTotal > 0 && limits.stillRefundable < 0.005
 }
 
 export type ReturnableLine = {
