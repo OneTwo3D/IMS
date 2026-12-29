@@ -23,6 +23,7 @@ export interface InvoiceSyncRowReader {
  * The order total of the invoice VERSION XERO HOLDS; null when it carried none (posted per line) or when which version Xero holds is not known.
  * The version is chosen by `invoiceToReverse`, the same rule a whole-order reversal uses: the newest row not proven unposted must be CONFIRMED_POSTED. A newer queued, failed-unknown
  * or cancelled-unproven row is never read from, and when the newest version's standing is unknown nothing is carried (the credit note posts per line, which can differ by pennies).
+ * The document at full goods value: store credit lines the connector adds when it posts (store-credit-settlement.ts) are not taken off, as a credit note carries none.
  */
 export async function invoicePostedOrderTotal(client: InvoiceSyncRowReader, orderId: string): Promise<number | null> {
   const rows = await client.accountingSyncLog.findMany({
@@ -70,7 +71,7 @@ function refundsWholeInvoice(refund: ReversingRefund, order: OrderAmounts, invoi
 }
 
 /**
- * The `orderTotal` a credit note carries: the invoice's own, for a chargeback, or for the order's single FULL refund when that refund's amount is the invoice total.
+ * The `orderTotal` a credit note carries: the invoice's own, for a chargeback, or for the order's single FULL refund when that refund's amount is the invoice total at full goods value (`invoicePostedOrderTotal`).
  * "FULL" alone is not enough: a rounding allowance of the net total may still be left.
  */
 export async function fullReversalOrderTotal(

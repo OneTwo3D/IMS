@@ -112,7 +112,7 @@ test('goods refunded and a small shipping charge kept: the note posts its own to
 
 test('an order part-paid with store credit, what was paid refunded: the invoice\'s total is not carried', async () => {
   // Invoice 120 (net 100, VAT 20): 50 came off store credit and the 70 paid is refunded.
-  assert.deepEqual(await carried(readerWith([{ orderTotal: 120 }]), order([refund('r1', { net: 58.3333 })], { totalForeign: 70 })), {})
+  assert.deepEqual(await carried(readerWith([{ orderTotal: 120 }]), order([refund('r1', { net: 58.3333 })], { totalForeign: 70, storeCreditForeign: 50, storeCreditAssessment: 'ASSESSED' })), {})
 })
 
 // Invoice 60 (net 50, VAT 10). `totalForeign` is the money left to pay after store credit; the VAT is on all of it.
@@ -181,6 +181,14 @@ test('a kept part is judged with its VAT: 0.90 net kept is 1.08 gross, beyond wh
 
 test('an order with no net has no proportion to take: the refund is judged with the order\'s whole VAT', async () => {
   assert.deepEqual(await carried(readerWith([{ orderTotal: 100 }]), order([refund('r1')], { totalForeign: 20 })), { orderTotal: 100 })
+})
+
+test('uncounted store credit that leaves less money than the VAT: the order net is 0, not below it, and the whole VAT is added', async () => {
+  // Invoice 60 (net 50, VAT 10): 55 of store credit held for review, 5 left in money.
+  const reader = readerWith([{ orderTotal: 60 }])
+  const over = { taxForeign: 10, totalForeign: 5, storeCreditForeign: 55, storeCreditAssessment: 'REVIEW_REQUIRED' }
+  assert.deepEqual(await carried(reader, order([refund('r1', { net: 50 })], over)), { orderTotal: 60 })
+  assert.deepEqual(await carried(reader, order([refund('r1', { net: 20 })], over)), {})
 })
 
 test('a refund stored before the net basis keeps the old rule: its total is not net, so it cannot be judged', async () => {
