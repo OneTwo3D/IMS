@@ -19,11 +19,12 @@ mock.module('@/lib/auth/server', {
   },
 })
 mock.module('@/lib/domain/product-master/settings', { namedExports: { isProductEditorEnabled: async () => enabled } })
+mock.module('@/lib/products/categories', { namedExports: { listProductCategoryNodes: async () => [] } })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined } })
 const services = {
   brands: ['saveBrand', 'deleteBrand', 'setProductBrand', 'listBrands'],
   tags: ['saveTag', 'deleteTag', 'setProductTags', 'listTags'],
-  categories: ['setProductCategories', 'saveCategoryCopy', 'removeCategoryCopy', 'getCategoryCopies'],
+  categories: ['setProductCategories', 'saveCategoryCopy', 'removeCategoryCopy', 'getCategoryCopies', 'productCategoriesOf'],
   attributes: ['saveAttribute', 'deleteAttribute', 'saveAttributeValue', 'deleteAttributeValue', 'setProductAttributes', 'listAttributes'],
 }
 for (const [file, names] of Object.entries(services)) {
