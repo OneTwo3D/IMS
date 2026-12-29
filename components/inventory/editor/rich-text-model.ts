@@ -1,4 +1,4 @@
-import { SHORTCODE_ALLOWLIST, sanitiseDescriptionHtml } from '@/lib/domain/product-master/copy/sanitise'
+import { SHORTCODE_ALLOWLIST, findShortcodes, sanitiseDescriptionHtml } from '@/lib/domain/product-master/copy/sanitise'
 
 /**
  * WHAT THE FORMATTED-TEXT FIELD DOES WITH A DESCRIPTION, without a browser. The server's sanitiser (copy/sanitise.ts) decides what may be stored; this only says which parts of a stored text
@@ -118,14 +118,47 @@ export function splitRichText(value: string): Segment[] {
 
 export const joinSegments = (segments: readonly Segment[]): string => segments.map((segment) => segment.html).join('') // wms-connector-boundary-ok: 2026-12-29: joins the pieces of a product's own HTML, spells no connector id.
 
-const EMPTY_PARAGRAPHS = /^(?:\s|<p>(?:\s|<br>|&nbsp;|\u00a0)*<\/p>)*$/
+// `\s` already takes a no-break space: naming it again made a run of them take exponential time.
+const EMPTY_PARAGRAPHS = /^(?:\s|<p>(?:\s|<br>|&nbsp;)*<\/p>)*$/
+const EMPTY_HEADINGS = /<(h[2-4])>(?:\s|<br>|&nbsp;)*<\/\1>/g
+/** A browser makes a list inside the paragraph the cursor is in, which no document may hold. */
+const LIST_IN_PARAGRAPH = /<p>(<([uo])l>(?:(?!<\/?p>)[\s\S])*<\/\2l>)<\/p>/g
 /** A browser writes `div` where it starts a new line: a paragraph. */
 const asParagraphs = (html: string) => html.replace(/<(\/?)div(?=[\s/>])/gi, '<$1p')
 
 /** What an editable area holds, as it is to be stored. */
 export function editedHtml(browserHtml: string): string {
-  const html = sanitiseDescriptionHtml(asParagraphs(browserHtml)).replace(/<p><\/p>/g, '')
+  const html = sanitiseDescriptionHtml(asParagraphs(browserHtml)).replace(/<p><\/p>/g, '').replace(EMPTY_HEADINGS, '').replace(LIST_IN_PARAGRAPH, '$1')
   return EMPTY_PARAGRAPHS.test(html) ? '' : html
+}
+
+/** Google Docs wraps what it copies in a `b` that says it is not bold. The wrapper goes, its contents stay. */
+function withoutPlainBold(html: string): string {
+  const plain: boolean[] = []
+  return html.replace(/<(\/?)b(?=[\s/>])[^>]*>/gi, (tag, closing: string) => {
+    if (closing) return plain.pop() ? '' : tag
+    const not = /font-weight\s*:\s*(?:normal|400)/i.test(tag)
+    plain.push(not)
+    return not ? '' : tag
+  })
+}
+
+/** Elements the sanitiser keeps or turns into one that it keeps; `div` is made a paragraph by the field. */
+const KEPT: ReadonlySet<string> = new Set([
+  'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'blockquote', 'pre', 'hr', 'br', 'strong', 'b', 'em', 'i', 'code', 'sup', 'sub', 'del', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'img',
+  'div', 'caption', 'figcaption', 'figure',
+])
+const CALLED: Record<string, string> = { u: 'underline', s: 'strikethrough', strike: 'strikethrough' }
+
+/** What a text holds that saving drops, by name: formatting and elements without a place here, and shortcodes that are removed. */
+export function notKept(html: string): string[] {
+  const names = new Set<string>()
+  for (const match of html.matchAll(/<([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/g)) {
+    const tag = match[1]!.toLowerCase()
+    if (!KEPT.has(tag)) names.add(CALLED[tag] ?? tag)
+  }
+  for (const shortcode of findShortcodes(html).removed) names.add(`the shortcode [${shortcode}]`)
+  return [...names]
 }
 
 /** What may be pasted: the elements the field has commands for. Anything else loses its tags and keeps its text; a picture is left out. */
@@ -138,7 +171,7 @@ export function pastedHtml(html: string, text: string): string {
     const lines = (part: string) => part.replace(/\n/g, '<br>')
     return paragraphs.length === 1 ? lines(paragraphs[0]) : paragraphs.map((part) => `<p>${lines(part)}</p>`).join('') // wms-connector-boundary-ok: 2026-12-29: joins the pieces of a product's own HTML, spells no connector id.
   }
-  return sanitiseDescriptionHtml(asParagraphs(html)).replace(TAG, (tag, closing: string, name: string) => {
+  return sanitiseDescriptionHtml(asParagraphs(withoutPlainBold(html))).replace(TAG, (tag, closing: string, name: string) => {
     if (PASTE_TAGS.has(name)) return tag
     // Cells and rows would else run into one another.
     return closing && (name === 'td' || name === 'th') ? ' ' : closing && (name === 'tr' || name === 'pre' || name === 'blockquote') ? '<br>' : ''

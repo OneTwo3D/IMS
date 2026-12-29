@@ -4,7 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import { RichTextField } from '@/components/inventory/editor/rich-text-field'
-import { editedHtml, joinSegments, lockedBlock, pastedHtml, splitRichText } from '@/components/inventory/editor/rich-text-model'
+import { editedHtml, joinSegments, lockedBlock, pastedHtml, splitRichText, notKept } from '@/components/inventory/editor/rich-text-model'
 import { sanitiseDescriptionHtml } from '@/lib/domain/product-master/copy/sanitise'
 
 // The formatted-text field of the product editor. What the browser does with it (typing, pasting, saving) is in e2e/product-editor.spec.ts.
@@ -83,3 +83,30 @@ test('the field: named commands, a source switch, editable areas with a name, an
   assert.match(off, /contentEditable="false"/i)
   assert.match(off, /<button[^>]*disabled=""[^>]*>Bold<\/button>/)
 })
+
+test('I2: a run of non-breaking spaces does not freeze the field', () => {
+  const started = performance.now()
+  editedHtml(`<p>${'\u00a0'.repeat(60)}x</p>`)
+  editedHtml(`<p>${'&nbsp;'.repeat(60)}x</p>`)
+  assert.ok(performance.now() - started < 1000)
+  assert.equal(editedHtml('<p>\u00a0 </p><p><br></p>'), '')
+})
+
+test('M12, I1: empty headings are not stored, and a list is not left inside a paragraph', () => {
+  assert.equal(editedHtml('<h2></h2><p>a</p><h3><br></h3>'), '<p>a</p>')
+  assert.equal(editedHtml('<p><ul><li>one</li></ul></p>'), '<ul><li>one</li></ul>')
+  assert.equal(editedHtml('<p><ol><li>one<ul><li>two</li></ul></li></ol></p><p>b</p>'), '<ol><li>one<ul><li>two</li></ul></li></ol><p>b</p>')
+})
+
+test('M10: the wrapper Google Docs pastes does not make everything bold', () => {
+  const pasted = pastedHtml('<b style="font-weight:normal;" id="docs-internal-guid-1"><p>plain <b>bold</b></p></b>', '')
+  assert.equal(pasted, '<p>plain <strong>bold</strong></p>')
+})
+
+test('M11: what will not be kept is named', () => {
+  assert.deepEqual(notKept('<p><u>a</u><s>b</s><strike>c</strike></p>'), ['underline', 'strikethrough'])
+  assert.deepEqual(notKept('<p><b>a</b><i>b</i></p><div>c</div><h1>d</h1><table><caption>e</caption></table>'), [])
+  assert.deepEqual(notKept('<p>a</p><iframe src="x"></iframe><marquee>m</marquee>'), ['iframe', 'marquee'])
+  assert.deepEqual(notKept('<p>[video src="a"] and [stepper_z]</p>'), ['the shortcode [video]'])
+})
+
