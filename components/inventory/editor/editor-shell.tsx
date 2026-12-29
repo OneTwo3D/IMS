@@ -263,7 +263,8 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
               unsaved={anythingUnsaved}
               canSave={Boolean(draft) && !waitingForSave && !inConflict}
               pending={pending}
-              message={message}
+              // Said once the page holds what was done and the fields take typing again.
+              message={pending ? null : message}
               error={error}
               findings={findings}
               together={together}

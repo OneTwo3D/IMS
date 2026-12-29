@@ -10,18 +10,18 @@ import { safePublicAddress } from '@/lib/domain/product-master/copy/sanitise'
 import { editedHtml, joinSegments, lockedBlock, pastedHtml, splitRichText, type Segment } from './rich-text-model'
 
 /** The buttons over the field, in their order. The one without a command opens the link form. */
-const COMMANDS: { text: string; name: string; command?: string; argument?: string }[] = [
-  { text: 'Paragraph', name: 'Paragraph', command: 'formatBlock', argument: '<p>' },
-  { text: 'H2', name: 'Heading 2', command: 'formatBlock', argument: '<h2>' },
-  { text: 'H3', name: 'Heading 3', command: 'formatBlock', argument: '<h3>' },
-  { text: 'H4', name: 'Heading 4', command: 'formatBlock', argument: '<h4>' },
-  { text: 'Bold', name: 'Bold', command: 'bold' },
-  { text: 'Italic', name: 'Italic', command: 'italic' },
-  { text: 'Bulleted list', name: 'Bulleted list', command: 'insertUnorderedList' },
-  { text: 'Numbered list', name: 'Numbered list', command: 'insertOrderedList' },
-  { text: 'Link', name: 'Link' },
-  { text: 'Remove link', name: 'Remove link', command: 'unlink' },
-  { text: 'Undo', name: 'Undo', command: 'undo' },
+const COMMANDS: { name: string; command?: string; argument?: string }[] = [
+  { name: 'Paragraph', command: 'formatBlock', argument: '<p>' },
+  { name: 'Heading 2', command: 'formatBlock', argument: '<h2>' },
+  { name: 'Heading 3', command: 'formatBlock', argument: '<h3>' },
+  { name: 'Heading 4', command: 'formatBlock', argument: '<h4>' },
+  { name: 'Bold', command: 'bold' },
+  { name: 'Italic', command: 'italic' },
+  { name: 'Bulleted list', command: 'insertUnorderedList' },
+  { name: 'Numbered list', command: 'insertOrderedList' },
+  { name: 'Link' },
+  { name: 'Remove link', command: 'unlink' },
+  { name: 'Undo', command: 'undo' },
 ]
 
 /**
@@ -113,8 +113,8 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
     <div className="space-y-2" data-rich-text={label}>
       <p className="text-sm font-medium">{label}</p>
       <div role="group" aria-label={`Formatting of ${label}`} className="flex flex-wrap gap-1">
-        {COMMANDS.map(({ text, name, command: commandName, argument }) => (
-          <Button key={name} type="button" size="sm" variant="outline" aria-label={name} disabled={disabled || source} onMouseDown={(event) => event.preventDefault()} onClick={() => (commandName ? command(commandName, argument) : openLink())}>{text}</Button>
+        {COMMANDS.map(({ name, command: commandName, argument }) => (
+          <Button key={name} type="button" size="sm" variant="outline" disabled={disabled || source} onMouseDown={(event) => event.preventDefault()} onClick={() => (commandName ? command(commandName, argument) : openLink())}>{name}</Button>
         ))}
         <Button type="button" size="sm" variant={source ? 'default' : 'outline'} aria-pressed={source} onClick={() => { setSource((on) => !on); setLinking(false); setNotice(null) }}>Source</Button>
       </div>

@@ -73,7 +73,7 @@ test('the field: named commands, a source switch, editable areas with a name, an
   const calls: string[] = []
   const html = renderToStaticMarkup(React.createElement(RichTextField, { label: 'Description', value: RICH, onChange: (value: string) => calls.push(value) }))
   assert.deepEqual(calls, [], 'opening a text does not change it')
-  for (const name of ['Paragraph', 'Heading 2', 'Heading 3', 'Heading 4', 'Bold', 'Italic', 'Bulleted list', 'Numbered list', 'Link', 'Undo']) assert.match(html, new RegExp(`<button[^>]*aria-label="${name}"`))
+  for (const name of ['Paragraph', 'Heading 2', 'Heading 3', 'Heading 4', 'Bold', 'Italic', 'Bulleted list', 'Numbered list', 'Link', 'Undo']) assert.match(html, new RegExp(`<button[^>]*>${name}</button>`))
   assert.match(html, /<button[^>]*aria-pressed="false"[^>]*>Source<\/button>/)
   assert.match(html, /role="textbox" aria-multiline="true" aria-label="Description, part 1"/)
   assert.match(html, /contentEditable="true"/i)
@@ -81,5 +81,5 @@ test('the field: named commands, a source switch, editable areas with a name, an
   assert.ok(!html.includes('<table>') && !html.includes('<img'), 'kept blocks are not drawn as markup')
   const off = renderToStaticMarkup(React.createElement(RichTextField, { label: 'Description', value: '<p>a</p>', onChange: () => {}, disabled: true }))
   assert.match(off, /contentEditable="false"/i)
-  assert.match(off, /<button[^>]*disabled=""[^>]*aria-label="Bold"|<button[^>]*aria-label="Bold"[^>]*disabled=""/)
+  assert.match(off, /<button[^>]*disabled=""[^>]*>Bold<\/button>/)
 })
