@@ -35,6 +35,9 @@ async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
   const rates = new Map<string, { id: string; name: string }>()
   t.after(async () => {
     for (const orderId of orderIds) {
+      // A refund of a shop order leaves a "Refund in WooCommerce" task and the order a link: later files read both tables.
+      await db.wmsOperatorTask.deleteMany({ where: { orderId } }).catch(() => {})
+      await db.shoppingOrderLink.deleteMany({ where: { orderId } }).catch(() => {})
       await db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } }).catch(() => {})
       await db.activityLog.deleteMany({ where: { entityId: orderId } }).catch(() => {})
       await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId } } }).catch(() => {})
@@ -298,7 +301,6 @@ test('[db] a shop order gets no closing figure: its WooCommerce task asks for th
   const s = await scenario(t)
   const o = await s.order({ lines: lines(L2499, 4), total: '99.96', tax: '16.64' })
   await s.db.shoppingOrderLink.create({ data: { orderId: o.id, connector: 'woocommerce', externalOrderId: `CG-${randomUUID()}` } })
-  t.after(async () => { await s.db.shoppingOrderLink.deleteMany({ where: { orderId: o.id } }) })
   assert.equal(await closingOf(s, o.id, all(o)), null)
 })
 
