@@ -33,7 +33,7 @@ import {
 } from '@/lib/products/bom-recipe'
 import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
-import { buildProductListWhere } from '@/lib/products/list-filter'
+import { buildProductListWhere, type ShopVisibility } from '@/lib/products/list-filter'
 import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, VARIANT_ATTRIBUTE_LIMIT_MESSAGE, combinationKey, countVariantCombinations, createCombinationReader, parseOptionValues, variantCombinationLimitMessage, variantCombinations } from '@/lib/products/variant-combinations'
 import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
@@ -182,6 +182,7 @@ export async function listProducts(params: {
   lifecycleStatus?: ProductLifecycleStatus | 'ALL'
   categoryId?: string
   supplierId?: string
+  shopVisibility?: ShopVisibility
   page?: number
   pageSize?: number
   sort?: SortField

@@ -10,6 +10,8 @@ import { getSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import Link from 'next/link'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+import { shopStatuses } from '@/lib/domain/product-master/list-status'
+import { SHOP_VISIBILITIES } from '@/lib/products/list-filter'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import { readSavedColumns } from '@/lib/ui/saved-columns-server'
 import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
@@ -22,6 +24,7 @@ type SearchParams = {
   lifecycleStatus?: string
   categoryId?: string
   supplierId?: string
+  shopVisibility?: string
   page?: string
   sort?: string
   dir?: string
@@ -40,6 +43,7 @@ export default async function InventoryPage({
   const savedColumns = await readSavedColumns(SAVED_COLUMNS_KEYS.products)
   // The product editor's pages are linked only while it is switched on; a switch that cannot be read is off.
   const editorOn = canEdit && (await isProductEditorEnabled().catch(() => false))
+  const shopVisibility = editorOn ? SHOP_VISIBILITIES.find((value) => value === sp.shopVisibility) : undefined
 
   const [result, variableProducts, stockUnitOptions, categories, supplierOptions, hsReviewCount] = await Promise.all([
     listProducts({
@@ -48,6 +52,7 @@ export default async function InventoryPage({
       lifecycleStatus: sp.lifecycleStatus as ProductLifecycleStatus | 'ALL' | undefined,
       categoryId: sp.categoryId,
       supplierId: sp.supplierId,
+      shopVisibility,
       page,
       sort: (sp.sort as SortField) || undefined,
       dir: (sp.dir as SortDir) || undefined,
@@ -65,6 +70,9 @@ export default async function InventoryPage({
       : Promise.resolve(null),
   ])
 
+  // For the rows of this page only, in a fixed number of queries.
+  const shopStatus = editorOn ? await shopStatuses(result.products.map((product) => product.id)) : undefined
+
   return (
     <div className="space-y-4">
       <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} canEditPrices={canEditPrices} />
@@ -73,6 +81,7 @@ export default async function InventoryPage({
         <nav aria-label="Product editor" className="flex gap-4 text-sm">
           <Link href="/inventory/brands" className="underline">Brands</Link>
           <Link href="/inventory/attributes" className="underline">Attributes</Link>
+          <Link href="/inventory/tags" className="underline">Tags</Link>
         </nav>
       ) : null}
 
@@ -83,6 +92,7 @@ export default async function InventoryPage({
         categoryId={sp.categoryId}
         productCategories={categories}
         supplierId={sp.supplierId}
+        shopVisibility={editorOn ? (shopVisibility ?? '') : undefined}
         supplierOptions={supplierOptions}
         canSeeStockValue={canEditPrices}
         savedColumns={savedColumns}
@@ -93,7 +103,8 @@ export default async function InventoryPage({
         total={result.total}
         page={result.page}
         pageSize={result.pageSize}
-        searchParams={{ search: sp.search, type: sp.type, lifecycleStatus: sp.lifecycleStatus, categoryId: sp.categoryId, supplierId: sp.supplierId, sort: sp.sort, dir: sp.dir }}
+        searchParams={{ search: sp.search, type: sp.type, lifecycleStatus: sp.lifecycleStatus, categoryId: sp.categoryId, supplierId: sp.supplierId, shopVisibility, sort: sp.sort, dir: sp.dir }}
+        shopStatus={shopStatus}
         canEdit={canEdit}
         canEditPrices={canEditPrices}
         canSeeStockValue={canEditPrices}

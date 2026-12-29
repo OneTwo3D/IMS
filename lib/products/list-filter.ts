@@ -13,6 +13,20 @@ export type ProductListFilter = {
   lifecycleStatus?: ProductLifecycleStatus | 'ALL'
   categoryId?: string
   supplierId?: string
+  /** What the webshop does with the product; offered only while the product editor is switched on. */
+  shopVisibility?: ShopVisibility
+}
+
+/** `listed`: nothing keeps it out of the shop's listings. The others name one thing that does; a product can be under several. */
+export const SHOP_VISIBILITIES = ['listed', 'unlisted', 'hidden', 'withdrawn'] as const
+export type ShopVisibility = (typeof SHOP_VISIBILITIES)[number]
+export const SHOP_VISIBILITY_LABELS: Record<ShopVisibility, string> = { listed: 'In shop listings', unlisted: 'Left out of listings', hidden: 'Hidden by a person', withdrawn: 'Not shown by the shop' }
+
+const VISIBILITY_WHERE: Record<ShopVisibility, Prisma.ProductWhereInput> = {
+  listed: { catalogueVisible: true, hiddenByPersonAt: null, shopHiddenSince: null },
+  unlisted: { catalogueVisible: false },
+  hidden: { hiddenByPersonAt: { not: null } },
+  withdrawn: { shopHiddenSince: { not: null } },
 }
 
 export function buildProductListWhere(params: ProductListFilter): Prisma.ProductWhereInput {
@@ -44,5 +58,6 @@ export function buildProductListWhere(params: ProductListFilter): Prisma.Product
       : {}),
     ...(params.categoryId ? { categoryId: params.categoryId } : {}),
     ...(params.supplierId ? { preferredSupplierId: params.supplierId } : {}),
+    ...(params.shopVisibility ? VISIBILITY_WHERE[params.shopVisibility] : {}),
   }
 }

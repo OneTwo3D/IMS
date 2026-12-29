@@ -7,6 +7,8 @@ import { Package, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
 import { useSavedColumns } from '@/lib/react/use-saved-columns'
 import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Badge } from '@/components/ui/badge'
+import { ToneBadge } from '@/components/ui/status-badge'
+import type { ShopStatus } from '@/lib/domain/product-master/list-status'
 import { Button } from '@/components/ui/button'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
@@ -74,6 +76,8 @@ type Props = {
   canEditPrices?: boolean
   /** inventory.prices: shows the COGS Value (stock value) column; the server sends no value to other roles. */
   canSeeStockValue?: boolean
+  /** Given only while the product editor is switched on: the "Shop" column, by product id. */
+  shopStatus?: Record<string, ShopStatus>
 }
 
 const STATUS_LABELS: Record<ProductLifecycleStatus, string> = {
@@ -90,7 +94,13 @@ const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 
   ARCHIVED: 'outline',
 }
 
-export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null }: Props) {
+const SHOP_STATUS: Record<ShopStatus, { tone: 'neutral' | 'success' | 'warning'; text: string }> = {
+  not_published: { tone: 'neutral', text: 'Not published' },
+  published: { tone: 'success', text: 'Published' },
+  changes_waiting: { tone: 'warning', text: 'Changes waiting' },
+}
+
+export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null, shopStatus }: Props) {
   const baseCurrency = useBaseCurrency()
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   const router = useRouter()
@@ -173,6 +183,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
     if (searchParams.lifecycleStatus) params.set('lifecycleStatus', searchParams.lifecycleStatus)
     if (searchParams.categoryId) params.set('categoryId', searchParams.categoryId)
     if (searchParams.supplierId) params.set('supplierId', searchParams.supplierId)
+    if (searchParams.shopVisibility) params.set('shopVisibility', searchParams.shopVisibility)
     if (searchParams.sort) params.set('sort', searchParams.sort)
     if (searchParams.dir) params.set('dir', searchParams.dir)
     return params
@@ -191,6 +202,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
     if (searchParams.lifecycleStatus) params.set('lifecycleStatus', searchParams.lifecycleStatus)
     if (searchParams.categoryId) params.set('categoryId', searchParams.categoryId)
     if (searchParams.supplierId) params.set('supplierId', searchParams.supplierId)
+    if (searchParams.shopVisibility) params.set('shopVisibility', searchParams.shopVisibility)
     params.set('sort', field)
     params.set('dir', currentSort === field && currentDir === 'asc' ? 'desc' : 'asc')
     params.set('page', '1')
@@ -286,6 +298,17 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
     }
   }
 
+  /** A plain link: the editor's page has a content policy of its own, which only a full load brings. */
+  function renderShop(p: ProductRow) {
+    const status = shopStatus?.[p.id] ?? 'not_published'
+    const { tone, text } = SHOP_STATUS[status]
+    return (
+      <a href={`/inventory/${p.id}/editor`} aria-label={`Webshop page of ${p.sku}: ${text}`}>
+        <ToneBadge tone={tone}>{text}</ToneBadge>
+      </a>
+    )
+  }
+
   const numericCols = new Set<ColKey>(['totalStock', 'allocatedStock', 'availableStock', 'incomingStock', 'inventoryValue', 'salesPriceBase', 'salePriceBase', 'variantCount'])
 
   return (
@@ -308,6 +331,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
             lifecycleStatus: searchParams.lifecycleStatus,
             categoryId: searchParams.categoryId,
             supplierId: searchParams.supplierId,
+            shopVisibility: searchParams.shopVisibility,
           }}
           filterTotal={total}
           canEditPrices={canEditPrices}
@@ -423,6 +447,12 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                         <p className="mt-1 font-medium">{renderCell(p, 'inventoryValue')}</p>
                       </div>
                     )}
+                    {shopStatus && (
+                      <div className="rounded-md bg-muted/50 px-2.5 py-2">
+                        <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Shop</p>
+                        <p className="mt-1 font-medium">{renderShop(p)}</p>
+                      </div>
+                    )}
                     <div className="rounded-md bg-muted/50 px-2.5 py-2">
                       <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Updated</p>
                       <p className="mt-1 font-medium">{renderCell(p, 'updatedAt')}</p>
@@ -475,12 +505,13 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                   </TableHead>
                 )
               })}
+              {shopStatus && <TableHead>Shop</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
             {products.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={visibleCols.length + 2} className="text-center text-muted-foreground py-10">
+                <TableCell colSpan={visibleCols.length + (shopStatus ? 3 : 2)} className="text-center text-muted-foreground py-10">
                   No products found.{' '}
                   <Link href="/inventory/new" className="text-primary underline underline-offset-2">
                     Add one
@@ -527,6 +558,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                       {renderCell(p, c.key)}
                     </TableCell>
                   ))}
+                  {shopStatus && <TableCell>{renderShop(p)}</TableCell>}
                 </TableRow>
               ))
             )}

@@ -12,7 +12,7 @@ import {
 } from '@/lib/products/csv-roundtrip/selection'
 import { createProductCsvStore, type ProductCsvDb } from '@/lib/products/csv-roundtrip/store'
 import { buildProductCsvTemplate } from '@/lib/products/csv-roundtrip/template'
-import type { ProductListFilter } from '@/lib/products/list-filter'
+import { SHOP_VISIBILITIES, type ProductListFilter } from '@/lib/products/list-filter'
 
 const PRODUCT_TYPES = new Set(['ALL', 'SIMPLE', 'VARIABLE', 'VARIANT', 'KIT', 'BOM', 'NON_INVENTORY'])
 const LIFECYCLES = new Set(['ALL', 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'])
@@ -33,12 +33,15 @@ function parseSelection(body: Record<string, unknown>): ProductCsvSelection | st
     const lifecycleStatus = str(raw.lifecycleStatus)
     if (type && !PRODUCT_TYPES.has(type)) return 'Unknown product type filter.'
     if (lifecycleStatus && !LIFECYCLES.has(lifecycleStatus)) return 'Unknown lifecycle filter.'
+    const shopVisibility = str(raw.shopVisibility)
+    if (shopVisibility && !(SHOP_VISIBILITIES as readonly string[]).includes(shopVisibility)) return 'Unknown webshop visibility filter.'
     const filter: ProductListFilter = {
       search: str(raw.search),
       type: type as ProductType | 'ALL' | undefined,
       lifecycleStatus: lifecycleStatus as ProductLifecycleStatus | 'ALL' | undefined,
       categoryId: str(raw.categoryId),
       supplierId: str(raw.supplierId),
+      shopVisibility: shopVisibility as ProductListFilter['shopVisibility'],
     }
     return { mode: 'filter', filter }
   }

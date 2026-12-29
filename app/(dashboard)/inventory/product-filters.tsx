@@ -16,6 +16,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { ALL_COLUMNS, defaultVisibility } from '@/components/inventory/product-columns'
 import type { ColKey } from '@/components/inventory/product-columns'
+import { SHOP_VISIBILITIES, SHOP_VISIBILITY_LABELS } from '@/lib/products/list-filter'
 
 type Props = {
   search?: string
@@ -23,6 +24,8 @@ type Props = {
   lifecycleStatus?: string
   categoryId?: string
   supplierId?: string
+  /** Given (also as '') only while the product editor is switched on: the webshop visibility filter. */
+  shopVisibility?: string
   productCategories: { id: string; name: string; parentId: string | null; path: string }[]
   supplierOptions: { id: string; name: string }[]
   /** inventory.prices: offers the COGS Value column in the column picker. */
@@ -31,7 +34,7 @@ type Props = {
   savedColumns?: string | null
 }
 
-export function ProductFilters({ search, type, lifecycleStatus, categoryId, supplierId, productCategories, supplierOptions, canSeeStockValue = false, savedColumns = null }: Props) {
+export function ProductFilters({ search, type, lifecycleStatus, categoryId, supplierId, shopVisibility, productCategories, supplierOptions, canSeeStockValue = false, savedColumns = null }: Props) {
   const router = useRouter()
   const pathname = usePathname()
   const [isPending, startTransition] = useTransition()
@@ -53,13 +56,14 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
       if (key !== 'lifecycleStatus' && lifecycleStatus && lifecycleStatus !== 'ALL') params.set('lifecycleStatus', lifecycleStatus)
       if (key !== 'categoryId' && categoryId) params.set('categoryId', categoryId)
       if (key !== 'supplierId' && supplierId) params.set('supplierId', supplierId)
+      if (key !== 'shopVisibility' && shopVisibility) params.set('shopVisibility', shopVisibility)
       if (value) params.set(key, value)
       // reset page on filter change
       startTransition(() => {
         router.push(`${pathname}?${params.toString()}`)
       })
     },
-    [router, pathname, search, type, lifecycleStatus, categoryId, supplierId]
+    [router, pathname, search, type, lifecycleStatus, categoryId, supplierId, shopVisibility]
   )
 
   useEffect(() => {
@@ -154,6 +158,23 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
           ))}
         </Select>
       </div>
+
+      {shopVisibility === undefined ? null : (
+        <div className="w-full sm:w-48">
+          <label htmlFor="inventory-shop-visibility" className="sr-only">Filter by webshop visibility</label>
+          <Select
+            id="inventory-shop-visibility"
+            className="w-full"
+            value={shopVisibility}
+            onChange={(e) => update('shopVisibility', e.target.value)}
+          >
+            <option value="">Shop: any visibility</option>
+            {SHOP_VISIBILITIES.map((value) => (
+              <option key={value} value={value}>{SHOP_VISIBILITY_LABELS[value]}</option>
+            ))}
+          </Select>
+        </div>
+      )}
 
       <div className="hidden sm:block">
         <DropdownMenu>
