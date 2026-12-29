@@ -124,7 +124,8 @@ export function netRoundingShortfall(order: NetShortfallOrder): Decimal {
 
 /**
  * The same for the total WITH VAT, against the parts with their VAT, for the VAT-inclusive ceiling. The net figure above is not it: an order can be
- * short without VAT and exact with it. An order stores no VAT for shipping, so shipping is taken as taxed at the order's rate unless the order's
+ * short without VAT and exact with it. It is never more than the net figure: where the net parts do not exceed the net total, the per-part VAT
+ * allowance already covers what rounding can do, and more room would let a credit note pass what was paid. An order stores no VAT for shipping, so shipping is taken as taxed at the order's rate unless the order's
  * VAT holds less than that, beyond a minor unit, once the lines' and the discount's are out of it.
  */
 export function grossRoundingShortfall(order: NetShortfallOrder): Decimal {
@@ -135,7 +136,9 @@ export function grossRoundingShortfall(order: NetShortfallOrder): Decimal {
   const held = toDecimal(order.taxForeign ?? 0).minus(parts.lineTax).plus(parts.discountTax)
   const shippingTax = held.plus(10 ** -parts.minorUnits).gte(atRate) ? atRate : held.gt(0) ? held : toDecimal(0)
   const gross = parts.lineNet.plus(parts.lineTax).plus(parts.shipping).plus(shippingTax).minus(parts.discountNet).minus(parts.discountTax)
-  return withinRounding(gross.minus(header.gross).toDecimalPlaces(4), parts.bound)
+  const short = withinRounding(gross.minus(header.gross).toDecimalPlaces(4), parts.bound)
+  const net = netRoundingShortfall(order)
+  return short.lt(net) ? short : net
 }
 
 /**

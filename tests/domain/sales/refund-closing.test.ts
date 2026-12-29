@@ -106,8 +106,10 @@ test('the shortfall with VAT is the gross parts\' own: an order short without VA
   assert.equal(netRoundingShortfall(exact).toString(), '0.01')
   assert.equal(grossRoundingShortfall(exact).toString(), '0')
   assert.equal(grossRoundingShortfall(header).toString(), '0.02')
+  // Short with VAT only (the net parts come to the net total): the VAT allowance of each part already covers rounding.
+  assert.equal(grossRoundingShortfall({ ...header, totalForeign: '49.98', taxForeign: '8.32' }).toString(), '0')
   // Shipping is taxed at the order's rate: 25.00 and 6.00 + 1.20 on 32.19.
-  const shipped = { ...exact, totalForeign: '32.19', taxForeign: '5.36', shippingForeign: 6 }
+  const shipped = { ...exact, totalForeign: '32.19', taxForeign: '5.37', shippingForeign: 6 }
   assert.equal(grossRoundingShortfall(shipped).toString(), '0.01')
   // Shipping the order's VAT holds nothing for is not taken as taxed.
   assert.equal(grossRoundingShortfall({ ...exact, totalForeign: '30.99', taxForeign: '4.17', shippingForeign: 6 }).toString(), '0.01')

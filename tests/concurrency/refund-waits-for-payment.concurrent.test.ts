@@ -170,6 +170,7 @@ test('settling for another amount may reach the parts of an order whose total is
     // Asked 10.00, paid 9.99: 39.99 refunded in all, above the stored total.
     await w.settle(id, 9.99)
     assert.equal(Number((await w.row(id)).totalForeign), 9.99)
+    await w.cleanRefunds()
   })
 })
 
