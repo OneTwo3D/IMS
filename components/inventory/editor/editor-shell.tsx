@@ -19,6 +19,7 @@ import {
   afterSave, boxNotes, carried, conflicting, differences, discontinuedChanged, discontinuedProblem, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, pickAfterSave, plainRefusal, publishedText, rebased, refusedFields, unsavedOf, type Finding, type RulePick, type ShellDraft,
 } from './editor-model'
 import { FromProductPanel } from './from-product-panel'
+import { Gallery, ProductPicture } from './gallery'
 import { LanguageBox, LanguagePanel, LanguageRoot } from './language-box'
 import { ProductCategories, type ProductCategoriesProps } from './product-categories'
 import { ProductData } from './product-data'
@@ -350,9 +351,13 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
     onSaveText: saveMediaText,
     onDelete: remove,
   }
-  const mediaSection = (kind: MediaItem['kind']) => (
-    <SectionMedia {...media} kind={kind} error={mediaError?.kind === kind ? mediaError.message : null} onOrder={order(kind)} textsReadOnly={readOnly.has(kind === 'image' ? 'media.alt' : 'media.title')} onUpload={(file) => upload(kind, file)} />
-  )
+  const mediaOf = (kind: MediaItem['kind']) => ({
+    ...media,
+    error: mediaError?.kind === kind ? mediaError.message : null,
+    onOrder: order(kind),
+    textsReadOnly: readOnly.has(kind === 'image' ? 'media.alt' : 'media.title'),
+    onUpload: (file: File) => upload(kind, file),
+  })
 
   const notes = (names: readonly string[]) => boxNotes(names, { fields, stored: fieldsOfCopy(copy), typed: Boolean(draft) && !waitingForSave, refused: refusedIn, findings })
   const images = editor.media.items.filter((item) => item.kind === 'image')
@@ -412,7 +417,7 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
                   content: <SeoPanel {...section} shopHost={editor.shopHost} findings={findings} pictures={images.map((item) => ({ id: item.id, label: item.alt[locale] || item.name, src: thumbnail(item) }))} />,
                 },
                 { id: 'specs', label: 'Specifications', notes: notes(['specs']), content: <SectionSpecs {...section} /> },
-                { id: 'downloads', label: 'Downloads', notes: mediaNotes('download'), content: mediaSection('download') },
+                { id: 'downloads', label: 'Downloads', notes: mediaNotes('download'), content: <SectionMedia {...mediaOf('download')} /> },
                 {
                   id: 'discontinued', label: 'When discontinued', notes: ruleNotes,
                   content: (
@@ -441,7 +446,8 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
         </LanguagePanel>
 
         <div className="space-y-4 lg:col-start-2 lg:row-start-2">
-          <Box id="gallery" title="Pictures" notes={mediaNotes('image')}>{mediaSection('image')}</Box>
+          <Box id="picture" title="Product picture" notes={mediaNotes('image')}><ProductPicture {...mediaOf('image')} /></Box>
+          <Box id="gallery" title="Gallery" count={Math.max(0, images.length - 1)} notes={mediaNotes('image')}><Gallery {...mediaOf('image')} /></Box>
           {categories ? <ProductCategories productId={productId} readOnly={editor.masters.taxonomy !== 'ims'} {...categories} /> : null}
         </div>
       </div>
