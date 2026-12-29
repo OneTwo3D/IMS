@@ -2315,7 +2315,9 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const suppliers = await db.supplier.findMany({ select: { id: true, name: true, currency: true } })
   const supplierMap = new Map(suppliers.map((s) => [s.name.toUpperCase(), s]))
   const warehouses = await db.warehouse.findMany({ select: { id: true, code: true, name: true, availableForPurchaseOrders: true } })
-  const activeUnits = await db.purchaseUnit.findMany({ where: { active: true }, select: { id: true, name: true, conversionFactor: true } })
+  // Read only for a file that names a pack unit on some row.
+  const namesUnits = rows.some((row) => readCsvValue(row, 'purchaseUnit', 'purchaseunit').trim() !== '')
+  const activeUnits = namesUnits ? await db.purchaseUnit.findMany({ where: { active: true }, select: { id: true, name: true, conversionFactor: true } }) : []
   const warehouseCodeToId = new Map(warehouses.map((w) => [w.code.toUpperCase(), w.id]))
   const warehouseById = new Map(warehouses.map((w) => [w.id, w]))
   const taxRates = (await db.taxRate.findMany({
