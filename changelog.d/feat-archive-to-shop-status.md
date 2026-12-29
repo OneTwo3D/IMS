@@ -6,3 +6,5 @@
 - A WooCommerce import does not read the draft IMS set as a Draft status, and ignores a delivery older than IMS's last status write.
 - New writer-ownership row `woocommerce / product.status` (switch-over step M).
 - Migration (expand-only): new columns `products.shopHiddenByImsAt` and `products.shopStatusWrittenAt`.
+- The IMS to WooCommerce product push no longer sends a status, in any direction. Changing Draft/Active in IMS is not sent to the shop; only archiving (and coming back from it) writes a shop status.
+- A stored shop ID the store answers "no such product" for is looked up by SKU.

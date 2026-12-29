@@ -25,6 +25,9 @@ const shop = {
   puts: [] as Array<{ path: string; body: unknown }>,
   putAnswer: null as null | { data: null; error: string; held?: true },
   onGet: null as null | (() => Promise<void>),
+  /** Answers a read of exactly this path with this error instead. */
+  getErrors: new Map<string, string>(),
+  gets: [] as string[],
   /** wcPut throws: before anything left, after it left and was applied, or after it left and was lost. */
   putThrows: null as null | 'unsent' | 'applied' | 'lost',
   clock: Date.parse('2026-01-01T00:00:00Z'),
@@ -50,6 +53,12 @@ mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
     wcFetch: async (path: string, params?: { sku?: string }) => {
       if (shop.onGet) await shop.onGet()
+      shop.gets.push(params?.sku ? `${path}?sku` : path)
+      const failure = shop.getErrors.get(params?.sku ? `${path}?sku` : path)
+      if (failure) return { data: null, totalPages: 0, totalItems: 0, error: failure }
+      const notFound = { data: null, totalPages: 0, totalItems: 0, error: 'WC API error: 404 woocommerce_rest_product_invalid_id Invalid ID.' }
+      // The variations of a product that is not there.
+      if (path.endsWith('/variations') && !shop.objects.has(path.slice(0, -'/variations'.length))) return notFound
       if (params?.sku) {
         const prefix = path === '/products' ? /^\/products\/\d+$/ : new RegExp(`^${path}/\\d+$`)
         const data = [...shop.objects].filter(([key, object]) => prefix.test(key) && object.sku === params.sku)
@@ -57,7 +66,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
         return { data, totalPages: 1, totalItems: data.length }
       }
       const object = shop.objects.get(path)
-      return object ? { data: { ...object }, totalPages: 1, totalItems: 1 } : { data: [], totalPages: 1, totalItems: 0 }
+      return object ? { data: { ...object }, totalPages: 1, totalItems: 1 } : notFound
     },
     wcPut: async (path: string, body: { status: string }) => {
       if (shop.putAnswer) return shop.putAnswer
@@ -483,6 +492,83 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     await setStatus(p.id, 'ARCHIVED')
     await drain()
     assert.deepEqual(putsTo(p), [{ status: 'draft' }])
+  })
+
+  /** The shop object now lives under another id (deleted and created again). */
+  const move = (from: string, to: string) => {
+    shop.objects.set(to, shop.objects.get(from)!)
+    shop.objects.delete(from)
+  }
+
+  await t.test('a stored id the shop answers 404 for is looked up by SKU, and is not rewritten', async () => {
+    const p = await simple()
+    const moved = { path: `/products/${p.wcId + 500_000_000}` }
+    move(p.path, moved.path)
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    assert.equal(shopStatus(moved), 'draft')
+    assert.equal((await row(p.id)).externalProductId, BigInt(p.wcId))
+    await setStatus(p.id, 'ACTIVE')
+    await drain()
+    assert.equal(shopStatus(moved), 'publish')
+  })
+
+  await t.test('a stale variation id, and a stale parent id, are looked up by SKU too', async () => {
+    const stale = await family('ACTIVE')
+    const moved = { path: `${stale.parent.path}/variations/${stale.parent.wcId + 500_000_000}` }
+    move(stale.children[0]!.path, moved.path)
+    await setStatus(stale.children[0]!.id, 'ARCHIVED')
+    await drain()
+    assert.equal(shopStatus(moved), 'private')
+
+    const both = await family('ACTIVE')
+    const parent = { path: `/products/${both.parent.wcId + 500_000_000}` }
+    const child = { path: `${parent.path}/variations/${both.parent.wcId + 500_000_001}` }
+    move(both.parent.path, parent.path)
+    move(both.children[0]!.path, child.path)
+    await setStatus(both.children[0]!.id, 'ARCHIVED')
+    await drain()
+    assert.equal(shopStatus(child), 'private')
+    await setStatus(both.parent.id, 'ARCHIVED')
+    await drain()
+    assert.equal(shopStatus(parent), 'draft')
+    assert.equal((await row(both.parent.id)).externalProductId, BigInt(both.parent.wcId))
+  })
+
+  await t.test('gone from the shop altogether is left, not retried', async () => {
+    const p = await simple()
+    shop.objects.delete(p.path)
+    const f = await family('ACTIVE')
+    shop.objects.delete(f.parent.path)
+    shop.objects.delete(f.children[0]!.path)
+    await setStatus(p.id, 'ARCHIVED')
+    await setStatus(f.children[0]!.id, 'ARCHIVED')
+    await drain()
+    for (const id of [p.id, f.children[0]!.id]) {
+      const [job] = (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === id)
+      assert.equal(job!.status, 'SUCCEEDED')
+      assert.equal(await db.activityLog.count({ where: { entityId: id, action: 'wc_product_status_left' } }), 1)
+      assert.equal((await row(id)).shopHiddenByImsAt, null)
+    }
+  })
+
+  await t.test('a failed read is retried and is not looked up by SKU', async () => {
+    for (const error of ['WC API error: 500 internal', 'WC API error: 404 rest_no_route No route was found']) {
+      const p = await simple()
+      shop.getErrors.set(p.path, error)
+      shop.gets.length = 0
+      try {
+        await setStatus(p.id, 'ARCHIVED')
+        await drain()
+        assert.deepEqual(shop.gets, [p.path], error)
+        const [job] = (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === p.id)
+        assert.equal(job!.status, 'RETRYABLE_FAILED', error)
+      } finally {
+        shop.getErrors.clear()
+      }
+      await drain()
+      assert.equal(shopStatus(p), 'draft', error)
+    }
   })
 
   await t.test('with the producer hold standing, nothing is queued for sending', async () => {

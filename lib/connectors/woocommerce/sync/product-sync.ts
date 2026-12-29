@@ -46,7 +46,6 @@ import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger
 import { extractWcCustomsFields, type WcCustomsFields, type WcRejectedCustomsValue } from './customs-fields'
 import {
   deriveLifecycleStatusFromWooStatus,
-  deriveWooStatusFromLifecycleStatus,
 } from '@/lib/products/lifecycle'
 import {
   changesSince,
@@ -2378,7 +2377,11 @@ async function applyProductOptions(
 // ---------------------------------------------------------------------------
 
 /**
- * What IMS sends WooCommerce when a product is pushed: name, status, prices and barcode. NEVER content.
+ * What IMS sends WooCommerce when a product is pushed: name, prices and barcode. NEVER content, and NEVER status.
+ *
+ * `woocommerce/product.status` (product-status-jobs.ts) is the only writer of a shop status. A push that also sent one
+ * could draft an archived product before that job ran, so IMS would not know the draft was its own, and could publish a
+ * product somebody had drafted by hand.
  *
  * Descriptions and pictures are authored in WooCommerce and flow Woo -> IMS -> the warehouse; IMS holds a copy and
  * must not answer the storefront with it. This payload used to carry `description`, which IMS fills from the
@@ -2388,10 +2391,6 @@ async function applyProductOptions(
  */
 export function buildImsToWcProductPayload(product: {
   name: string
-  lifecycleStatus: ProductLifecycleStatus
-  ownLifecycleStatus?: ProductLifecycleStatus | null
-  /** Set for a variation, which is sent its OWN status: hiding a parent never changes a variation's status in the shop. */
-  parent?: unknown
   salesPriceBase: Prisma.Decimal | number | null
   salePriceBase: Prisma.Decimal | number | null
   barcode: string | null
@@ -2399,7 +2398,6 @@ export function buildImsToWcProductPayload(product: {
   mpn?: string | null
 }): Record<string, unknown> {
   const updateData: Record<string, unknown> = { name: product.name }
-  updateData.status = deriveWooStatusFromLifecycleStatus(product.parent ? ownStatusOf(product) : product.lifecycleStatus)
   if (product.salesPriceBase) updateData.regular_price = String(Number(product.salesPriceBase))
   updateData.sale_price = product.salePriceBase ? String(Number(product.salePriceBase)) : ''
 
@@ -2583,8 +2581,6 @@ async function pushImsProductToWcOnce(
         mpn: true,
         type: true,
         externalProductId: true,
-        lifecycleStatus: true,
-        ownLifecycleStatus: true,
         parent: { select: { sku: true, externalProductId: true } },
       },
     })

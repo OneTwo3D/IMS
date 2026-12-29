@@ -22,7 +22,7 @@ test('an absent or unparseable field leaves IMS alone', () => {
 test('after the clear, the next IMS push sends an empty sale_price, not the stale discount', () => {
   const cleared = resolveWcSalePriceUpdate('')
   const payload = buildImsToWcProductPayload({
-    name: 'x', lifecycleStatus: 'ACTIVE', salesPriceBase: 20, salePriceBase: cleared ?? null, barcode: null,
+    name: 'x', salesPriceBase: 20, salePriceBase: cleared ?? null, barcode: null,
   })
   assert.equal(payload.sale_price, '')
 })

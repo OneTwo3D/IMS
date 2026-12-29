@@ -4,7 +4,6 @@ import { test } from 'node:test'
 import {
   deriveLifecycleStatusFromLegacyActive,
   deriveLifecycleStatusFromWooStatus,
-  deriveWooStatusFromLifecycleStatus,
   isPurchasableProductStatus,
   isReorderEligibleProductStatus,
   isSellableProductStatus,
@@ -37,11 +36,6 @@ test('product lifecycle helpers map legacy and shopping statuses consistently', 
   assert.equal(deriveLifecycleStatusFromWooStatus('draft'), 'DRAFT')
   assert.equal(deriveLifecycleStatusFromWooStatus('draft', 'EOL'), 'EOL')
   assert.equal(deriveLifecycleStatusFromWooStatus('draft', 'ARCHIVED'), 'ARCHIVED')
-
-  assert.equal(deriveWooStatusFromLifecycleStatus('ACTIVE'), 'publish')
-  assert.equal(deriveWooStatusFromLifecycleStatus('EOL'), 'publish')
-  assert.equal(deriveWooStatusFromLifecycleStatus('DRAFT'), 'draft')
-  assert.equal(deriveWooStatusFromLifecycleStatus('ARCHIVED'), 'draft')
 
   assert.equal(shouldForceWooDraft('DRAFT'), true)
   assert.equal(shouldForceWooDraft('EOL'), false)

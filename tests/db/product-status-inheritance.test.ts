@@ -51,7 +51,7 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
   const { db } = await import('@/lib/db')
   const { updateProduct, bulkDeactivateProducts, deleteOrDeactivateVariant, getProduct } = await import('@/app/actions/products')
   const { importProductsCsv } = await import('@/app/actions/import')
-  const { syncWcProductToIms, buildImsToWcProductPayload } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  const { syncWcProductToIms } = await import('@/lib/connectors/woocommerce/sync/product-sync')
   const { archiveExhaustedEolProducts } = await import('@/lib/domain/inventory/product-lifecycle-archive')
   const { createProductCsvStore } = await import('@/lib/products/csv-roundtrip/store')
   const { GET: exportProducts } = await import('@/app/api/export/products/route')
@@ -262,12 +262,6 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
     await shop('publish')
     assert.equal(await read(parent.id), 'ARCHIVED/ARCHIVED/off', 'Archived set in IMS survives the shop')
     assert.deepEqual(await readAll(rows), ['ARCHIVED/ACTIVE/off', 'ARCHIVED/EOL/off'])
-  })
-
-  await t.test('the shop is sent a variation\'s own status, never the inherited one', async () => {
-    const base = { name: 'x', salesPriceBase: null, salePriceBase: null, barcode: null }
-    assert.equal(buildImsToWcProductPayload({ ...base, lifecycleStatus: 'DRAFT', ownLifecycleStatus: 'ACTIVE', parent: { sku: 'p' } }).status, 'publish')
-    assert.equal(buildImsToWcProductPayload({ ...base, lifecycleStatus: 'DRAFT', ownLifecycleStatus: 'ACTIVE', parent: null }).status, 'draft')
   })
 
   await t.test('auto-archive: an inherited EOL is never archived on its own', async () => {

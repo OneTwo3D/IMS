@@ -83,20 +83,28 @@ async function log(productId: string, action: string, level: 'INFO' | 'WARNING' 
   await logActivity({ entityType: 'PRODUCT', entityId: productId, action, tag: 'sync', level, description, resolveUser: false }).catch(() => {})
 }
 
-type Located = { path: string; status: string } | 'missing' | { error: string; permanent?: boolean }
+type Located = { path: string; status: string } | 'missing' | { error: string; permanent?: boolean; notFound?: boolean }
 type ShopObject = { id: number; sku: string; status: string }
 
-/** One object of the shop, by the stored id or else by SKU. A stored id that now names another SKU is never written to. */
+/** The shop's explicit "no such object": 404 with WooCommerce's invalid-id code. A 404 for a missing route says nothing. */
+const isShopNotFound = (error: string) => /^WC API error: 404 woocommerce_rest_[a-z_]*invalid_id\b/.test(error)
+
+/**
+ * One object of the shop, by the stored id, or by SKU where there is none or the shop says it is gone. A stored id that
+ * now names another SKU is never written to. The stored id is not rewritten here.
+ */
 async function locateIn(collection: `/${string}`, storedId: bigint | null, sku: string): Promise<Located> {
   if (storedId !== null) {
     const { data, error } = await wcFetch(`/${collection.slice(1)}/${storedId}`)
-    if (error) return { error }
-    const object = data as ShopObject
-    if (object.sku !== sku) return { error: `the shop object ${storedId} no longer has SKU ${sku}`, permanent: true }
-    return { path: `${collection}/${storedId}`, status: object.status }
+    if (!error) {
+      const object = data as ShopObject
+      if (object.sku !== sku) return { error: `the shop object ${storedId} no longer has SKU ${sku}`, permanent: true }
+      return { path: `${collection}/${storedId}`, status: object.status }
+    }
+    if (!isShopNotFound(error)) return { error }
   }
   const { data, error } = await wcFetch(collection, { sku, per_page: '100' })
-  if (error) return { error }
+  if (error) return { error, notFound: isShopNotFound(error) }
   const matches = (data as ShopObject[]).filter((object) => object.sku === sku)
   if (matches.length > 1) return { error: `the shop has ${matches.length} objects with SKU ${sku}`, permanent: true }
   return matches.length === 0 ? 'missing' : { path: `${collection}/${matches[0]!.id}`, status: matches[0]!.status }
@@ -105,13 +113,20 @@ async function locateIn(collection: `/${string}`, storedId: bigint | null, sku: 
 async function locate(product: ShopStatusRow): Promise<Located> {
   if (!product.parentId) return locateIn('/products', product.externalProductId, product.sku)
   const parent = product.parent!
-  let parentId = parent.externalProductId
-  if (parentId === null) {
-    const found = await locateIn('/products', null, parent.sku)
-    if (found === 'missing' || 'error' in found) return found
-    parentId = BigInt(found.path.split('/').pop()!)
+  const under = (parentId: bigint | string) => locateIn(`/products/${parentId}/variations`, product.externalProductId, product.sku)
+  const storedParentId = parent.externalProductId
+  if (storedParentId !== null) {
+    const found = await under(storedParentId)
+    if (found !== 'missing' && !('error' in found && found.notFound)) return found
+    // Not there. If the stored PARENT is gone too, look for the parent by SKU.
+    const { error } = await wcFetch(`/products/${storedParentId}`)
+    if (!error) return 'missing'
+    if (!isShopNotFound(error)) return { error }
   }
-  return locateIn(`/products/${parentId}/variations`, product.externalProductId, product.sku)
+  const bySku = await locateIn('/products', null, parent.sku)
+  if (bySku === 'missing' || 'error' in bySku) return bySku
+  const found = await under(bySku.path.split('/').pop()!)
+  return found !== 'missing' && 'error' in found && found.notFound ? 'missing' : found
 }
 
 async function attempt(productId: string, ledger: WriteLedger): Promise<Verdict> {

@@ -518,7 +518,7 @@ While a variable product is **Active**, each of its variations (including Kit an
 - The edit form of a variation shows and changes its **own** status, also while the parent overrides it. A note under the field says which status is shown at the moment and why.
 - Moving a variation to another parent, or detaching it, applies the new parent's status (or its own, without a parent) at once.
 - The parent's activity log records how many variations changed. Changing a variation's own status is recorded on the variation.
-- The shop is sent a variation's own status, not the inherited one. WooCommerce hides the variations of a draft product by itself.
+- A parent's status never changes a variation's status in the shop. WooCommerce hides the variations of a draft product by itself.
 - Changing the parent queues a shop stock sync for its variations (forced on the way into and out of Archived). The warehouse (Mintsoft) products are queued too when a warehouse connector is on and, for a change made by a person, that person holds the sync permission.
 - Orders that already exist are not affected. Saving changes to a sales order in IMS that has a line for a variation now shown as Draft or Archived is refused, as for any product in that status.
 
@@ -542,6 +542,8 @@ When a product is imported from WooCommerce, **Published** makes it Active and a
 
 Setting a product to **Archived** (on the product page, by CSV import or bulk edit, or by the automatic archive) switches it off in WooCommerce. Only the status is written there, never the name, price, barcode or content, and this does not depend on the product sync **direction**. It does need product sync to be switched on.
 
+This is the only way IMS changes a status in the shop. The **IMS to WooCommerce** product push sends no status, so changing a product between **Draft** and **Active** in IMS changes nothing in the shop: publish or unpublish it there. Where WooCommerce products are also imported (direction *WC to IMS* or *Both*), the next import sets Draft or Active from the shop again.
+
 | In IMS | In the shop |
 |---|---|
 | A product without a parent, or a variable product, set to **Archived** | the product becomes a **draft**; its variations are left as they are |
@@ -553,6 +555,7 @@ Setting a product to **Archived** (on the product page, by CSV import or bulk ed
 - A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on.
 - A variation set to Archived while its parent is not Active becomes private when the parent is Active again.
 - A product that is already not published in the shop is left as it is.
+- If the shop no longer has the product under its stored ID, IMS finds it by SKU. If it is not there either, nothing is changed and the activity log says so.
 - The language copies of the product are followed by the shop's own translation plugins; IMS writes the original only. A translation that was edited while it was off is not published again automatically: check the languages after bringing a product back.
 - The write is queued and sent just after the change is saved. While the WooCommerce integration or product sync is switched off, or shop writes are held on the installation, it waits and goes out later. A failure is retried; after 8 attempts it is listed on **Sync > Exceptions**, where **Replay** sends it again after re-reading both systems. The product's activity log records each write.
 - On an installation where the switch-over step that hands this write to IMS is not live yet, the change is recorded as held back and is **not** sent later: change the shop by hand.
