@@ -8,6 +8,7 @@ import {
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { receiptArrivalDate } from '@/lib/domain/purchasing/arrival-date'
 import { headerDiscountFactorForPo } from '@/lib/domain/purchasing/landed-cost-allocation'
 import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
@@ -192,6 +193,7 @@ type OpenPoRow = {
 type ReceiptRow = {
   id: string
   receivedAt: Date
+  arrivedAt?: Date | null
   po: {
     id: string
     reference: string
@@ -507,10 +509,12 @@ export async function getOpenPurchaseOrdersReport(
 
 async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }): Promise<ReceiptRow[]> {
   const receipts = await client.purchaseReceipt.findMany({
-    where: { receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } },
+    // A receipt is dated by when the goods arrived (arrival-date.ts).
+    where: { OR: [{ arrivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } }, { arrivedAt: null, receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } }] },
     select: {
       id: true,
       receivedAt: true,
+      arrivedAt: true,
       po: {
         select: {
           id: true,
@@ -546,7 +550,11 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
     take: SOURCE_ROW_LIMIT + 1,
   }) as ReceiptRow[]
   assertSourceLimit(receipts.length, SOURCE_ROW_LIMIT, 'Purchase receipt source rows')
-  return receipts.flatMap(orderedUnitsOfReceipt)
+  // From here on `receivedAt` is the arrival instant.
+  return receipts
+    .map((receipt) => ({ ...receipt, receivedAt: receiptArrivalDate(receipt) }))
+    .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime())
+    .flatMap(orderedUnitsOfReceipt)
 }
 
 /**
@@ -645,7 +653,8 @@ export async function getSupplierPerformanceReport(
       supplier.receiptIds.add(receipt.id)
       if (receipt.po.expectedDelivery) {
         supplier.expectedReceiptCount += 1
-        if (receipt.receivedAt.getTime() <= receipt.po.expectedDelivery.getTime()) supplier.onTimeReceiptCount += 1
+        // By business day: the expected date is a day, so goods that arrive on it are on time.
+        if (businessDateYmd(receipt.receivedAt) <= businessDateYmd(receipt.po.expectedDelivery)) supplier.onTimeReceiptCount += 1
       }
       const sentAt = receipt.po.poSentAt ?? receipt.po.createdAt
       supplier.leadTimes.push(daysBetween(sentAt, receipt.receivedAt))
@@ -706,8 +715,8 @@ export async function getSupplierPerformanceReport(
     supplierCount: String(rows.length),
     receipts: String(rows.reduce((total, row) => total + row.receiptCount, 0)),
   }, [
-    'On-time rate compares PurchaseReceipt.receivedAt with PurchaseOrder.expectedDelivery for receipts that have an expected date. Supplier replacements are not counted.',
-    'Actual lead time is measured from poSentAt/createdAt to PurchaseReceipt.receivedAt, so it includes carrier transit plus any internal receiving delay before IMS receipt posting. Supplier replacements are not counted.',
+    'On time means the goods arrived on or before the expected delivery day, for receipts that have an expected date. Supplier replacements are not counted.',
+    'Actual lead time is measured from the order date to the day the goods arrived. A receipt entered in IMS counts as arriving when it was entered. Supplier replacements are not counted.',
     'RFQ response days use updatedAt for RFQs that reached QUOTE_RECEIVED or later because the schema does not store a dedicated quoteReceivedAt timestamp.',
   ], options.paginate !== false)
 }
@@ -951,7 +960,7 @@ export async function getLeadTimeReport(
     supplierSkuPairs: String(rows.length),
     maxP95LeadTimeDays: rows[0]?.p95LeadTimeDays ?? '0',
   }, [
-    'Lead time is PurchaseReceipt.receivedAt minus PurchaseOrder.poSentAt, falling back to PO createdAt when poSentAt is absent; it includes carrier transit plus any internal receiving delay before IMS receipt posting. Supplier replacements are not counted.',
+    'Lead time is from the order date to the day the goods arrived. A receipt entered in IMS counts as arriving when it was entered. Supplier replacements are not counted.',
     'The Reorder Planning report uses observed P95 lead time for a supplier/product when SupplierProduct.leadTimeDays is not configured.',
   ], options.paginate !== false)
 }

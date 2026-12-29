@@ -1,5 +1,6 @@
 'use server'
 
+import { ORDER_ARRIVAL_RECEIPT_SELECT, orderArrivalDate } from '@/lib/domain/purchasing/arrival-date'
 import { resolveWritableTaxRateId } from '@/lib/tax/writable-tax-rate'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
@@ -167,25 +168,22 @@ async function getAvgDeliveryDaysBySupplier(
 ): Promise<Map<string, { days: number; count: number }>> {
   const result = new Map<string, { days: number; count: number }>()
   if (supplierIds.length === 0) return result
-  const rows = await db.$queryRaw<
-    { supplierId: string; avgDays: number | null; count: bigint }[]
-  >`
-    SELECT
-      "supplierId",
-      AVG(EXTRACT(EPOCH FROM ("receivedAt" - COALESCE("poSentAt", "createdAt"))) / 86400)::float AS "avgDays",
-      COUNT(*)::bigint AS "count"
-    FROM "purchase_orders"
-    WHERE "receivedAt" IS NOT NULL
-      AND "supplierId" = ANY(${supplierIds}::text[])
-    GROUP BY "supplierId"
-  `
-  for (const r of rows) {
-    if (r.avgDays != null) {
-      result.set(r.supplierId, {
-        days: Math.round(r.avgDays * 10) / 10,
-        count: Number(r.count),
-      })
-    }
+  const orders = await db.purchaseOrder.findMany({
+    // An order with a received date, or one closed short after a delivery.
+    where: { supplierId: { in: supplierIds }, OR: [{ receivedAt: { not: null } }, { status: 'CLOSED', receipts: { some: {} } }] },
+    select: { supplierId: true, status: true, poSentAt: true, createdAt: true, receivedAt: true, receipts: { select: ORDER_ARRIVAL_RECEIPT_SELECT } },
+  })
+  const totals = new Map<string, { sum: number; count: number }>()
+  for (const order of orders) {
+    const arrived = orderArrivalDate(order)
+    if (!arrived) continue
+    const total = totals.get(order.supplierId) ?? { sum: 0, count: 0 }
+    total.sum += (arrived.getTime() - (order.poSentAt ?? order.createdAt).getTime()) / 86400000
+    total.count += 1
+    totals.set(order.supplierId, total)
+  }
+  for (const [supplierId, total] of totals) {
+    result.set(supplierId, { days: Math.round((total.sum / total.count) * 10) / 10, count: total.count })
   }
   return result
 }

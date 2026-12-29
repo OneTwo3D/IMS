@@ -1,5 +1,6 @@
 'use server'
 
+import { ORDER_ARRIVAL_RECEIPT_SELECT, orderArrivalDate } from '@/lib/domain/purchasing/arrival-date'
 import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
@@ -265,13 +266,15 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
   // 3. Calculate avg lead time per supplier from PO history
   const poLeadTimes = await db.purchaseOrder.findMany({
     // An order reopened only to wait for a supplier replacement was received, and stays in the history.
-    where: { OR: [{ status: 'RECEIVED' }, { id: { in: await loadReplacementWaitOrderIds(db) } }], poSentAt: { not: null }, receivedAt: { not: null } },
-    select: { supplierId: true, poSentAt: true, receivedAt: true },
+    // So does an order closed after a delivery.
+    where: { OR: [{ status: 'RECEIVED', receivedAt: { not: null } }, { id: { in: await loadReplacementWaitOrderIds(db) } }, { status: 'CLOSED', receipts: { some: {} } }], poSentAt: { not: null } },
+    select: { supplierId: true, status: true, poSentAt: true, receivedAt: true, receipts: { select: ORDER_ARRIVAL_RECEIPT_SELECT } },
   })
   const leadTimeBySupplier = new Map<string, number[]>()
   for (const po of poLeadTimes) {
-    if (!po.poSentAt || !po.receivedAt) continue
-    const days = Math.round((po.receivedAt.getTime() - po.poSentAt.getTime()) / 86400000)
+    const arrived = orderArrivalDate(po)
+    if (!po.poSentAt || !arrived) continue
+    const days = Math.round((arrived.getTime() - po.poSentAt.getTime()) / 86400000)
     if (days > 0 && days < 365) {
       const list = leadTimeBySupplier.get(po.supplierId) ?? []
       list.push(days)
