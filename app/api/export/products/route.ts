@@ -7,6 +7,7 @@ import { hasPermission, type Permission } from '@/lib/permissions'
 import { toIsoCountryCode } from '@/lib/countries'
 import { gateLegacyExportPrices } from '@/lib/products/legacy-export-price-gate'
 import { loadActiveDefinitions } from '@/lib/custom-fields/values-service'
+import { loadBundleAvailability, type BundleAvailability } from '@/lib/products/bundle-availability'
 import { customFieldCsvHeader, formatCustomFieldValue } from '@/lib/custom-fields/values'
 
 const HEADERS = [
@@ -18,6 +19,8 @@ const HEADERS = [
   'stockUnit', 'oversellAllowed', 'imageUrl', 'active', 'lifecycleStatus',
   'components',
   'totalStock', 'inventoryValue', 'category',
+  // Bundles only: whole bundles buildable from the parts. Their totalStock stays 0, so the parts are never counted twice.
+  'bundleAvailable',
 ]
 
 const TEMPLATE_HEADERS = [
@@ -116,7 +119,7 @@ export async function GET(req: Request) {
     return { batch, values, lastId }
   }
 
-  const buildRows = (products: ProductBatch, customValues: Map<string, Map<string, string>>) => products.map((p) => {
+  const buildRows = (products: ProductBatch, customValues: Map<string, Map<string, string>>, bundles: Map<string, BundleAvailability>) => products.map((p) => {
     // Format components as "SKU1:qty;SKU2:qty"
     const componentsStr = p.productComponents
       .map((c) => `${c.component.sku}:${Number(c.qty)}`)
@@ -157,6 +160,7 @@ export async function GET(req: Request) {
       inventoryValue: (p.costLayers ?? [])
         .reduce((s, c) => s + Number(c.remainingQty) * Number(c.unitCostBase), 0)
         .toFixed(2),
+      bundleAvailable: p.type === 'KIT' ? (bundles.get(p.id)?.available ?? 0).toFixed(2) : '',
       ...Object.fromEntries(customFields.map((f) => [customFieldCsvHeader(f.key), customValues.get(p.id)?.get(f.id) ?? ''])),
     }
   })
@@ -182,7 +186,8 @@ export async function GET(req: Request) {
       if (batch.length === 0) { done = true; controller.close(); return }
       cursor = lastId
       if (batch.length < EXPORT_BATCH_SIZE) done = true
-      const body = toCsv(gateLegacyExportPrices(buildRows(batch, values), canSeePrices), headers).slice(headerLine.length)
+      const bundles = await loadBundleAvailability(db, batch.filter((p) => p.type === 'KIT').map((p) => p.id))
+      const body = toCsv(gateLegacyExportPrices(buildRows(batch, values, bundles), canSeePrices), headers).slice(headerLine.length)
       controller.enqueue(encoder.encode(body))
     },
   })

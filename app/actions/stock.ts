@@ -23,6 +23,7 @@ import {
   type StockLevelMap,
   type StockLevelMapScope,
 } from '@/lib/domain/inventory/stock-level-map'
+import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { toInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-errors'
 import { adjustmentJournalMayHaveReachedLedger, calculateAdjustmentStockDelta, assertAdjustmentEditFifoFeasible } from '@/lib/domain/inventory/stock-adjustment-edit'
 import { addMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -836,7 +837,17 @@ const readScopedStockLevelMap = cache(async (
     skip: skip ?? undefined,
     take: take ?? undefined,
   })
-  return buildStockLevelMap(levels)
+  const map = buildStockLevelMap(levels)
+  // A bundle holds no stock rows: the order form and order page get its buildable figure, per warehouse, from its parts.
+  if (productIds && !updatedSinceIso && skip == null && take == null) {
+    const kits = await db.product.findMany({ where: { id: { in: productIds }, type: 'KIT' }, select: { id: true } })
+    for (const [bundleId, bundle] of await loadBundleAvailability(db, kits.map((kit) => kit.id))) {
+      map[bundleId] = Object.fromEntries(bundle.warehouses
+        .filter((row) => !warehouseIds || warehouseIds.includes(row.warehouseId))
+        .map((row) => [row.warehouseId, { total: 0, available: row.counted ? row.calculatedQty : 0 }]))
+    }
+  }
+  return map
 })
 
 export async function getScopedStockLevelMap(scope: StockLevelMapScope = {}): Promise<StockLevelMap> {
