@@ -56,7 +56,7 @@ const BASE_HEADERS = [
   'productId', 'parentProductId', 'sku', 'name', 'description', 'type', 'parentSku', 'barcode', 'mpn', 'countryOfOrigin',
   'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked', 'weight', 'widthCm', 'heightCm', 'depthCm',
   'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'imageUrl', 'active', 'lifecycleStatus',
-  'components', 'totalStock', 'inventoryValue', 'category',
+  'components', 'totalStock', 'inventoryValue', 'category', 'bundleAvailable',
 ]
 
 const d = (over: Record<string, unknown>) => ({ entity: 'PRODUCT', namespace: 'logistics', options: null, required: false, sortOrder: 0, active: true, ...over })
@@ -74,14 +74,14 @@ async function exportRows() {
   return { text, headers: text.split('\r\n')[0]!.split(','), rows: parseCsv(text) }
 }
 
-test('with no custom field the header row is exactly the existing one (the last-column pin is still `category`)', async () => {
+test('with no custom field the header row is exactly the existing one (the last built-in column is `bundleAvailable`)', async () => {
   definitions = []; values = []
   const { headers } = await exportRows()
   assert.deepEqual(headers, BASE_HEADERS)
-  assert.equal(headers.at(-1), 'category')
+  assert.equal(headers.at(-1), 'bundleAvailable')
 })
 
-test('active fields are appended after `category`, in namespace then sort order; every earlier column is unchanged', async () => {
+test('active fields are appended after the built-in columns, in namespace then sort order; every earlier column is unchanged', async () => {
   definitions = [
     d({ id: 'dB', key: 'zone', label: 'Zone', type: 'STRING', namespace: 'logistics', sortOrder: 2 }),
     d({ id: 'dA', key: 'hazard', label: 'Hazard', type: 'BOOLEAN', namespace: 'logistics', sortOrder: 1 }),
