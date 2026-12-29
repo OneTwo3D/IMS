@@ -8686,6 +8686,7 @@ export async function processClaimedEntry(
         reference: payload.reference as string | undefined,
         lineAmountsIncludeTax: payload.lineAmountsIncludeTax as boolean | undefined,
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
+        ...(payload.closingTarget ? { closingTarget: payload.closingTarget as { previous: number | null } } : {}),
         ...(creditShapeStamped ? { couponDiscountToAccount: true, discountAccountCode: typeof payload.discountAccountCode === 'string' ? payload.discountAccountCode : undefined } : {}),
       }, resolveInvoiceStatus(postingMode), { idempotencyKey: buildXeroIdempotencyKey(entryId, 'credit-note'), customerId: creditCustomerId, ...(creditNoteBeforePostHook ? { beforePost: creditNoteBeforePostHook } : {}), ...(creditRefund ? { onCouponTotalsMismatch: couponTotalsMismatchHook(creditRefund.orderId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) }).then(r => ({ success: r.success, externalId: r.creditNoteId, error: r.error }))
     }

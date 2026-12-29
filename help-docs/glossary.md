@@ -54,6 +54,8 @@ The publishing state of a product. Four values:
 - **EOL (End of Life)** — the product is being sold off. Can still be sold from existing stock, but cannot be re-ordered and is excluded from reorder forecasts. When EOL stock and incoming supply reach zero, the system auto-archives it.
 - **Archived** — the product is withdrawn. Cannot be sold or re-ordered. Stock and incoming supply are zero (or have been zeroed out).
 
+While a variable product is not Active, its variations show and behave as the parent's status. Their own status is kept and applies again when the parent is Active.
+
 **Preferred supplier**
 The supplier the system associates with a product for reorder forecasting. Updated automatically the first time you send a purchase order to a supplier for that product. If you ever need to override (for example, you placed a one-off PO with a backup supplier), you can lock the preferred supplier on the product page.
 

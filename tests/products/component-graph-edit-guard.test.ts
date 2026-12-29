@@ -526,7 +526,7 @@ test('o3d-4kfh r5 (finding 1): updateProduct guards KIT-ness BEFORE it writes th
   // neither: no check ran at all, and any later refusal would have come after the invalid state had
   // already been committed to.
   // Widened when the read and lock of the primary category came between the guard and the write.
-  const body = await bodyFrom(PRODUCTS_ACTIONS, 'let updatedCategoryChange', 6600)
+  const body = await bodyFrom(PRODUCTS_ACTIONS, 'let updatedCategoryChange', 7200)
 
   const affectsAt = body.indexOf('componentGraphMutationAffectsFulfillment(kitnessMutation)')
   const guardAt = body.indexOf('findComponentGraphEditBlockers(tx, id, kitnessMutation)')
@@ -546,7 +546,7 @@ test('o3d-4kfh r5 (finding 1): the CSV row update guards KIT-ness before its pro
   const source = await readFile(IMPORT_ACTIONS, 'utf8')
   const at = source.indexOf('const outcome: RenameOutcome = await retryOnceOnDeadlock(() => db.$transaction')
   assert.notEqual(at, -1)
-  const body = source.slice(at, at + 5700)
+  const body = source.slice(at, at + 7000)
 
   const guardAt = body.indexOf('findComponentGraphEditBlockers(tx, existingProduct.id, kitnessMutation)')
   const updateAt = body.indexOf('await tx.product.update(')
@@ -596,7 +596,7 @@ test('o3d-4kfh r6 (finding 1): all six graph-mutation sites bump the version aft
       label: 'updateProduct (KIT-ness)',
       source: productsSource,
       anchor: 'let updatedCategoryChange',
-      length: 10100,
+      length: 10800,
       write: 'await tx.product.update(',
     },
     {
@@ -610,7 +610,7 @@ test('o3d-4kfh r6 (finding 1): all six graph-mutation sites bump the version aft
       label: 'CSV row update (KIT-ness)',
       source: importSource,
       anchor: 'const outcome: RenameOutcome = await retryOnceOnDeadlock(() => db.$transaction',
-      length: 7300,
+      length: 8500,
       write: 'await tx.product.update(',
     },
     {

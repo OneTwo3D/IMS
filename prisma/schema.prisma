@@ -893,7 +893,11 @@ model Product {
   ///
   /// Starts at 0 for every product and every allocation row, so nothing pre-existing reads as stale.
   fulfillmentGraphVersion Int @default(0) @map("fulfillment_graph_version")
+  /// The EFFECTIVE status, which every reader and filter uses: a variation under a parent that is not Active carries the parent's.
+  /// Written only through lib/products/status-inheritance.ts.
   lifecycleStatus ProductLifecycleStatus @default(ACTIVE)
+  /// The product's OWN status, shown and edited on its edit form. NULL reads as lifecycleStatus.
+  ownLifecycleStatus ProductLifecycleStatus?
   categoryId      String?
   parentId        String?     // set for VARIANT products
   barcode         String?     @unique

@@ -46,10 +46,20 @@ import { DEFAULT_COUNTRY_OF_ORIGIN } from '@/lib/countries'
 import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger'
 import { extractWcCustomsFields, type WcCustomsFields, type WcRejectedCustomsValue } from './customs-fields'
 import {
-  deriveLegacyActiveFromLifecycleStatus,
   deriveLifecycleStatusFromWooStatus,
   deriveWooStatusFromLifecycleStatus,
 } from '@/lib/products/lifecycle'
+import {
+  changesSince,
+  lifecycleFields,
+  lockOwnStatuses,
+  lockProductStatus,
+  ownStatusOf,
+  rederiveChildren,
+  snapshotChildren,
+  type StatusChange,
+} from '@/lib/products/status-inheritance'
+import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import {
   connectorVariationAdoptionChangesStructure,
   decideConnectorParentWrite,
@@ -1010,7 +1020,7 @@ export async function syncWcProductToIms(
     )
 
     // --- Local writes: all of them, in ONE transaction ---
-    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts } = await db.$transaction(
+    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts, followedParent } = await db.$transaction(
       async (tx: Prisma.TransactionClient) => {
         // Fence step 3 (o3d-mlc7): the settings lock comes FIRST, before any per-SKU lock.
         // Both families are taken inside this transaction, so a fixed order between them is
@@ -1068,11 +1078,16 @@ export async function syncWcProductToIms(
         // conflict fails BEFORE any write, and re-checked atomically inside the update itself.
         const parentClaimants = new Set([BigInt(wcProduct.id)])
         if (existing) assertWcRowNotClaimedByAnotherWcObject(existing, parentClaimants)
-        const lifecycleStatus = deriveLifecycleStatusFromWooStatus(
-          wcProduct.status,
-          existing?.lifecycleStatus ?? null,
+        // The shop decides the OWN status (from the own one, never an inherited one). The parent row is locked first.
+        const ownParentStatus = await lockProductStatus(tx, existing?.parentId ?? null)
+        const stored = existing ? (await lockOwnStatuses(tx, [existing.id])).get(existing.id) : undefined
+        const status = lifecycleFields(
+          deriveLifecycleStatusFromWooStatus(wcProduct.status, stored?.own ?? (existing ? ownStatusOf(existing) : null)),
+          ownParentStatus,
         )
-        const active = deriveLegacyActiveFromLifecycleStatus(lifecycleStatus)
+        const childrenBefore = existing && imsRowHasChildren(existing) && status.lifecycleStatus !== (stored?.shown ?? existing.lifecycleStatus)
+          ? await snapshotChildren(tx, existing.id)
+          : []
 
         let productId: string
         let productSku: string
@@ -1175,8 +1190,7 @@ export async function syncWcProductToIms(
               depthCm: depthCm ?? existing.depthCm,
               widthCm: widthCm ?? existing.widthCm,
               heightCm: heightCm ?? existing.heightCm,
-              active,
-              lifecycleStatus,
+              ...status,
               ...(decision.suppressTypeWrite ? {} : { type: productType }),
               externalProductId: BigInt(wcProduct.id),
             }
@@ -1357,8 +1371,7 @@ export async function syncWcProductToIms(
               heightCm,
               salesPriceBase: productType === 'VARIABLE' ? null : salesPriceBase,
               salePriceBase: productType === 'VARIABLE' ? null : salePriceBase,
-              active,
-              lifecycleStatus,
+              ...status,
               type: productType,
               hsCode: hsCodeAttr,
               wcUsHsCode: hsCodeMirror.wcUsHsCode ?? null,
@@ -1446,6 +1459,13 @@ export async function syncWcProductToIms(
           )
         }
 
+        // Variations the payload did not write (IMS-only, excluded, refused) follow the parent too.
+        let followedParent: StatusChange[] = []
+        if (childrenBefore.length > 0) {
+          await rederiveChildren(tx, productId)
+          followedParent = await changesSince(tx, childrenBefore)
+        }
+
         // --- Product options (variation attributes) ---
         //
         // Gated on the SAME decision as the children (o3d-y89x r2). These rows are the parent
@@ -1487,6 +1507,7 @@ export async function syncWcProductToIms(
           tradeChanges: changes,
           wasUpdate: Boolean(existing),
           structureConflicts,
+          followedParent,
         }
       },
       { timeout: PRODUCT_WRITE_TX_TIMEOUT_MS, maxWait: PRODUCT_WRITE_TX_MAX_WAIT_MS },
@@ -1500,6 +1521,8 @@ export async function syncWcProductToIms(
     if (wasUpdate) {
       void invalidateStaleHsProposal(syncedProductId).catch((err) => console.error(err))
     }
+    // Every way into this import (webhook, cron, admin or `sync` action) may queue the warehouse.
+    await runStatusChangeSideEffects(followedParent, { warehouse: true })
 
     // Customs values IMS could not use (and a defaulted origin on a new row): a durable WARNING the
     // operator can see, never a failure of the import. logActivity swallows its own errors.
@@ -2053,6 +2076,9 @@ async function applyVariations(
     existingRows.push(...await loadSkuChunk(lookupSkus.slice(start, start + WC_VARIATION_SKU_LOOKUP_CHUNK)))
   }
   const existingBySku = new Map(existingRows.map((row) => [row.sku, row]))
+  // The parent row (written, so locked, by the caller), then the variations in one statement in id order.
+  const parentStatus = await lockProductStatus(tx, imsParentId)
+  const storedStatuses = await lockOwnStatuses(tx, existingRows.map((row) => row.id))
 
   // Every WC variation id this payload maps to each SKU (o3d-fsi). WC permits one SKU on
   // several variations of a parent, and the sync has always resolved that last-one-wins —
@@ -2192,10 +2218,11 @@ async function applyVariations(
         depthCm: depthCm ?? existing.depthCm,
         widthCm: widthCm ?? existing.widthCm,
         heightCm: heightCm ?? existing.heightCm,
-        active: deriveLegacyActiveFromLifecycleStatus(
-          deriveLifecycleStatusFromWooStatus(v.status, existing.lifecycleStatus),
+        ...lifecycleFields(
+          // A row an earlier sibling with the same SKU wrote carries its new status; otherwise the locked one.
+          deriveLifecycleStatusFromWooStatus(v.status, storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing)),
+          parentStatus,
         ),
-        lifecycleStatus: deriveLifecycleStatusFromWooStatus(v.status, existing.lifecycleStatus),
         ...(preserveType ? {} : { type: 'VARIANT' }),
         parentId: imsParentId,
         externalProductId: BigInt(v.id),
@@ -2290,8 +2317,7 @@ async function applyVariations(
           heightCm,
           salesPriceBase,
           salePriceBase,
-          active: deriveLegacyActiveFromLifecycleStatus(deriveLifecycleStatusFromWooStatus(v.status)),
-          lifecycleStatus: deriveLifecycleStatusFromWooStatus(v.status),
+          ...lifecycleFields(deriveLifecycleStatusFromWooStatus(v.status), parentStatus),
           type: 'VARIANT',
           parentId: imsParentId,
           ...(parentCategoryId != null ? { categoryId: parentCategoryId } : {}),
@@ -2363,6 +2389,9 @@ async function applyProductOptions(
 export function buildImsToWcProductPayload(product: {
   name: string
   lifecycleStatus: ProductLifecycleStatus
+  ownLifecycleStatus?: ProductLifecycleStatus | null
+  /** Set for a variation, which is sent its OWN status: hiding a parent never changes a variation's status in the shop. */
+  parent?: unknown
   salesPriceBase: Prisma.Decimal | number | null
   salePriceBase: Prisma.Decimal | number | null
   barcode: string | null
@@ -2370,7 +2399,7 @@ export function buildImsToWcProductPayload(product: {
   mpn?: string | null
 }): Record<string, unknown> {
   const updateData: Record<string, unknown> = { name: product.name }
-  updateData.status = deriveWooStatusFromLifecycleStatus(product.lifecycleStatus)
+  updateData.status = deriveWooStatusFromLifecycleStatus(product.parent ? ownStatusOf(product) : product.lifecycleStatus)
   if (product.salesPriceBase) updateData.regular_price = String(Number(product.salesPriceBase))
   updateData.sale_price = product.salePriceBase ? String(Number(product.salePriceBase)) : ''
 
@@ -2555,6 +2584,7 @@ async function pushImsProductToWcOnce(
         type: true,
         externalProductId: true,
         lifecycleStatus: true,
+        ownLifecycleStatus: true,
         parent: { select: { sku: true, externalProductId: true } },
       },
     })

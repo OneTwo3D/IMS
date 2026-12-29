@@ -36,7 +36,6 @@ import {
   type CostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
 import { eas182RefundFigures } from '@/lib/domain/accounting/eu-vat-credit-note'
-import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
 import { readPaidUnits } from '@/lib/domain/returns/case-paid-units'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
@@ -61,7 +60,7 @@ import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
-import { exceedsNetPaidForeign, findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
+import { exceedsNetPaidForeign, findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal, refundAllowancePart, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
@@ -70,7 +69,7 @@ import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxTyp
 import { planSplitDiscountReversal } from '@/lib/domain/sales/discount-tax-split-plan'
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
-import { resolveSchemePostingSnapshot } from '@/lib/domain/sales/refund-scheme-posting'
+import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import {
   RATE_EPSILON,
   chargedShippingMoney,
@@ -142,7 +141,8 @@ import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
-import { amountsCoverUnshippedGoods, countedStoreCredit, orderRefundTotals, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { amountsCoverUnshippedGoods, closingGross, countedStoreCredit, grossRoundingShortfall, netRoundingShortfall, orderRefundTotals, ownRoundingGross, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { readRefundClosingFacts, refundLineRates } from '@/lib/domain/sales/refund-closing-facts'
 import { readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
@@ -591,6 +591,8 @@ export type CreateSalesOrderRefundResult =
       returnedRows: Array<{ productId: string; sku: string; qty: number }>
       /** A restock-at-once refund whose stock could not be booked: the goods are NOT in stock until the accounting retry books them. */
       returnStockNotBooked?: boolean
+      /** Set where this refund took the last of the order and its figure with VAT is what was left of the order's total (`closingGross`). Stored nowhere. */
+      closing?: { grossForeign: number; adjustmentForeign: number }
       /** What became of the refunded product units, in order-line units. Absent on a replay. */
       unitSplit?: RefundUnitSplit
       /** Returned units the returns inbox had already put into stock although this refund did not adopt them. */
@@ -6389,7 +6391,9 @@ export async function createSalesOrderRefund(
         quarantine: true as const,
       } as const
     }
-    const limits = refundLimits({ ...so, fxRateToBase: fxRate }, existingRefunds)
+    // An order whose total is a rounding penny below its own parts may be refunded up to the parts (netRoundingShortfall).
+    const netShortfall = netRoundingShortfall(so)
+    const limits = refundLimits({ ...so, fxRateToBase: fxRate, netShortfallForeign: netShortfall }, existingRefunds)
     // Store credit IMS cannot vouch for is not counted: a refusal says so, or the lower ceiling reads as a fault.
     const uncounted = uncountedStoreCreditReason(so, so.currency)
     const creditNotCounted = uncounted ? ` ${uncounted}` : ''
@@ -6439,7 +6443,7 @@ export async function createSalesOrderRefund(
       const storedForeign = (line: RefundRequestLine) => line.totalForeign ?? Math.round(line.totalBase * fxRate * 10000) / 10000
       const priorNetForeign = existingRefundLines.reduce((sum, line) => sum + refundBoundaryNumber(line.totalForeign), 0)
       const newNetForeign = refundLines.reduce((sum, line) => sum + storedForeign(line), 0)
-      if (exceedsNetPaidForeign(so, priorNetForeign, newNetForeign)) {
+      if (exceedsNetPaidForeign({ ...so, netShortfallForeign: netShortfall }, priorNetForeign, newNetForeign)) {
         return { error: `Refund total would exceed what the order was paid in its own currency.${creditNotCounted}`, quarantine: true as const } as const
       }
       // Earlier refunds are valued line by line at the rate each was posted at. A line whose rate cannot be established is valued conservatively:
@@ -6454,7 +6458,7 @@ export async function createSalesOrderRefund(
       const partRates = new Map<string, number>()
       const grossUp = (row: { lineId: string | null; lineKind?: string | null }, net: number, rate: number) => {
         if (net !== 0) {
-          const part = row.lineId ?? `${row.lineKind ?? 'sale'}:${rate}`
+          const part = refundAllowancePart(row.lineId, row.lineKind, rate)
           partRates.set(part, Math.max(rate, partRates.get(part) ?? 0))
         }
         return net * (1 + rate)
@@ -6474,7 +6478,8 @@ export async function createSalesOrderRefund(
       ), 0)
       // The order's total adds up figures rounded part by part, so that rounding is not money the customer never paid. (1e-6: binary float.)
       const allowance = refundRoundingAllowance(partRates.values(), currencyMinorUnits(so.currency))
-      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + 1e-6) {
+      // An order whose total is short of its own parts with VAT, by rounding, may be refunded up to them.
+      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + grossRoundingShortfall(so).toNumber() + 1e-6) {
         return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}${creditNotCounted}`, quarantine: true as const } as const
       }
     }
@@ -6953,14 +6958,9 @@ export async function createSalesOrderRefund(
     const costedShipmentsOnlyStaging = costedShipmentCount > 0 || awaitingCostedReturn
     const accountingStagingFollows = Boolean((so.revenueDeferredDate || costedShipmentsOnlyStaging) && input.accountingSettings)
     // Under the order lock this transaction holds: the stamp it reads cannot change before the lines are written. Not read at all unless the caller says the switch is on.
-    const schemeSnapshot = input.euVatSchemeSnapshot === true ? await resolveSchemePostingSnapshot(tx, input.orderId) : null
     // THE SCHEME DECISION, RECORDED EXPLICITLY: whenever the refund is created under the scheme path (the switch is on and the order is scheme-stamped, or it is unstamped and classified a scheme order on immutable evidence), regardless of whether any pricing field below could be filled, so a later switch-off
     // cannot make the refund look ordinary. Never written with the switch off (`euVatSchemeSnapshot` unset) or for an order outside the scheme.
-    let schemeTreated = schemeSnapshot?.scheme === true
-    if (input.euVatSchemeSnapshot === true && !schemeTreated) {
-      const stamp = await tx.salesOrder.findUnique({ where: { id: input.orderId }, select: { euVatRegimeStampedAt: true } })
-      if (stamp !== null && stamp.euVatRegimeStampedAt === null) schemeTreated = await unstampedOrderIsScheme(tx, input.orderId)
-    }
+    const { snapshot: schemeSnapshot, treated: schemeTreated } = await resolveRefundScheme(tx, input.orderId, input.euVatSchemeSnapshot === true)
     // SCHEME REFUNDS FREEZE THEIR PRICING HERE, under the order lock: each line's VAT rate (the rate of the code it is priced under) and the gross the refund comes to. The credit note is built from these only, never from a TaxRate read later,
     // so an accounting retry after a rate changed posts what this refund was. The gross is the source's own figure when it states one, else the lines' unrounded totals with their tax, rounded once.
     let frozenRates: Array<string | null> | null = null
@@ -6993,6 +6993,23 @@ export async function createSalesOrderRefund(
         const priced = code ? priceSnapshottedTaxIdentity({ accountingTaxType: code, rateByTaxType: postedIndex, label: 'refund line' }) : null
         return priced !== null && priced.ok ? priced.rate.toString() : null
       })
+    }
+    // WHAT THE LAST REFUND OF THE ORDER COMES TO WITH VAT (closingGross): read here, under the order lock, before this refund's own row. Operator
+    // refunds only: a shop refund or a chargeback states its own money, a scheme refund its own gross. Derived, stored on no column, and the credit note is unchanged.
+    let closing: { grossForeign: number; adjustmentForeign: number } | null = null
+    // Nor with an exchange: its difference is worked out from the credit note's own figure.
+    if (input.deriveSaleLineNetsFromStoredBalance && !input.returnCaseRequest && !input.exchange && !schemeTreated) {
+      const facts = await readRefundClosingFacts(tx, input.orderId, so)
+      const minorUnits = currencyMinorUnits(so.currency)
+      const own = refundLineRates(refundLines.map((refundLine, index) => ({
+        totalForeign: refundLine.totalForeign ?? Math.round(refundLine.totalBase * fxRate * 10000) / 10000,
+        reverseCharge: resolveRefundLineTaxIdentity(refundLine.lineId, refundLine.lineKind ?? 'sale', refundLine.discountTaxIdentity).reverseCharge,
+        postedTaxRate: postedLineRates[index] ?? null,
+      })))
+      if (facts && own) {
+        const figure = closingGross({ ...facts, thisNet: totalForeign, thisGross: ownRoundingGross(own, minorUnits), thisParts: refundLines.length, minorUnits })
+        if (figure.applies) closing = { grossForeign: figure.gross, adjustmentForeign: figure.adjustment }
+      }
     }
     // The order's marks as they are before this refund's staging: a full refund clears them, and a smaller payment has to put them back.
     const stampsBefore = waits
@@ -7436,6 +7453,7 @@ export async function createSalesOrderRefund(
         loadFree: () => adoptedUnitsByProduct(tx, inboxAdoptions),
       })),
       alreadyInStock,
+      closing,
       costedShipmentsOnlyStaging,
       returnedRows,
     }
@@ -7741,6 +7759,7 @@ export async function createSalesOrderRefund(
     returnedRows,
     returnStockNotBooked,
     unitSplit: txResult.unitSplit,
+    ...(txResult.closing ? { closing: txResult.closing } : {}),
     ...(txResult.alreadyInStock?.length ? { alreadyInStock: txResult.alreadyInStock } : {}),
     ...(stagedElsewhere ? { stagedElsewhere: true as const } : {}),
     releaseEligible: txResult.releaseEligible,

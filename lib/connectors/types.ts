@@ -311,6 +311,8 @@ export type CreditNoteData = {
    * whose invoice carried one: the connector then posts the same Rounding line, so the credit note totals what the invoice does and its allocation does not fail. Absent = none.
    */
   orderTotal?: number
+  /** `orderTotal` is what is left of the invoice (the closing credit note), and `previous` what it replaced. If the Rounding line cannot be planned for it, the document posts with `previous`. */
+  closingTarget?: { previous: number | null }
   reference?: string
   /** The SHAPE this credit note was built in, as `InvoiceData.couponDiscountToAccount`: lines carrying a `couponDiscountShare` return it on `discountAccountCode`. Absent = the netted credit note, as ever. */
   couponDiscountToAccount?: boolean

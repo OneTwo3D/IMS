@@ -565,6 +565,10 @@ or raise the ceiling).
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you
 to re-run the same dates.
 
+### Product status
+
+A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to, and IMS to WC sends a variation its own status (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
+
 ### Products the pull must never create
 
 Some WooCommerce products are kept out of IMS on purpose. In **Sync > WooCommerce > Product Sync**, the box **Never create these SKUs from WooCommerce** takes one SKU per line (commas also separate; a JSON array is accepted), saved with **Save Settings** under the setting `wc_product_pull_excluded_skus`.

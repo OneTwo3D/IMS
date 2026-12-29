@@ -34,7 +34,7 @@
 | Supplier | `preferredSupplierName`, `preferredSupplierLocked` |
 | Status | `lifecycleStatus` (DRAFT, ACTIVE, EOL, ARCHIVED) |
 
-These are the columns the ordinary product import already updates, under the same headings, so a file edited here is also a valid import file. The blank import template does not list `webshopPreorder` or `soldFree`; add the column to a file to set it. Commodity code (HS code) is not editable this way.
+These are the columns the ordinary product import already updates, under the same headings, so a file edited here is also a valid import file. The blank import template does not list `webshopPreorder` or `soldFree`; add the column to a file to set it. For a variation, `lifecycleStatus` is its own status: while the parent is not Active the variation shows the parent's status instead, and the value in the file applies again when the parent is Active (see [Variations follow their parent](inventory.md#variations-follow-their-parent)). Commodity code (HS code) is not editable this way.
 
 ## Permissions
 

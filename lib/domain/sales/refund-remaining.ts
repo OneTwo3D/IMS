@@ -1,5 +1,10 @@
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
+import { currencyMinorUnits } from '@/lib/domain/math/decimal'
+import { partsRoundingBound } from '@/lib/domain/sales/refund-closing'
+import { parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split-plan'
+import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { isMirroredFeeLine, type FeeLineCandidate } from '@/lib/domain/wms/mirrored-fee-line'
 
 /**
@@ -50,6 +55,90 @@ export function orderRefundTotals(order: { total: DecimalInput; tax: DecimalInpu
   const gross = money.plus(toDecimal(order.storeCredit))
   const net = gross.minus(toDecimal(order.tax ?? 0))
   return { net: net.lt(0) ? toDecimal(0) : net, gross, money }
+}
+
+export { closingGross, ownRoundingGross, partsRoundingBound, type RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
+
+/** An order as the two checks below read it, in its own currency. */
+export type NetShortfallOrder = StoreCreditFacts & {
+  currency: string
+  totalForeign: DecimalInput
+  taxForeign: DecimalInput | null | undefined
+  shippingForeign: DecimalInput | null | undefined
+  discountAmount: DecimalInput | null | undefined
+  /** The stored `SalesOrder.discountTaxSplit`, where the order has one: its figures are the discount's net and VAT. */
+  discountTaxSplit: unknown
+  taxRatePercent: DecimalInput | null | undefined
+  pricesIncludeVat: boolean | null | undefined
+  shoppingLinks?: ReadonlyArray<ShoppingLinkBasis> | null
+  lines: ReadonlyArray<{ totalForeign?: DecimalInput; taxForeign?: DecimalInput }>
+}
+
+/** The order's parts, net and VAT, as stored; the discount at its stored split, else at the order's default rate. */
+function orderParts(order: NetShortfallOrder) {
+  const zero = toDecimal(0)
+  const sum = (values: ReadonlyArray<DecimalInput>) => values.reduce<Decimal>((total, value) => total.plus(toDecimal(value)), zero)
+  const rate = toDecimal(order.taxRatePercent ?? 0)
+  const lineNet = sum(order.lines.map((line) => line.totalForeign ?? 0))
+  const lineTax = sum(order.lines.map((line) => line.taxForeign ?? 0))
+  const shipping = toDecimal(order.shippingForeign ?? 0)
+  const split = parseDiscountTaxSplit(order.discountTaxSplit)
+  let discountNet = zero
+  let discountTax = zero
+  if (split) {
+    discountNet = sum(split.map((entry) => entry.netForeign))
+    discountTax = sum(split.map((entry) => entry.taxForeign))
+  } else {
+    const amount = toDecimal(order.discountAmount ?? 0)
+    if (amount.gt(0)) {
+      discountNet = storedAmountsIncludeVat(order) ? amount.div(rate.plus(1)) : amount
+      discountTax = storedAmountsIncludeVat(order) ? amount.minus(discountNet) : amount.mul(rate)
+    }
+  }
+  const count = order.lines.length + (shipping.gt(0) ? 1 : 0) + (discountNet.gt(0) ? 1 : 0)
+  const minorUnits = currencyMinorUnits(order.currency)
+  return { lineNet, lineTax, shipping, rate, discountNet, discountTax, minorUnits, bound: partsRoundingBound(count, minorUnits) }
+}
+
+/** The order's total and what of it is without VAT, or null where store credit that is not counted makes them say nothing about the parts. */
+function headerTotals(order: NetShortfallOrder) {
+  if (uncountedStoreCreditReason(order, order.currency) !== null) return null
+  return orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) })
+}
+
+const withinRounding = (short: Decimal, bound: number): Decimal => (short.gt(0) && short.lte(bound) ? short : toDecimal(0))
+
+/**
+ * HOW FAR AN ORDER'S NET TOTAL FALLS SHORT OF ITS OWN PARTS THROUGH ROUNDING, in the order currency. An imported order's total is the shop's, its
+ * line nets and VAT are rounded one by one, so total less VAT can be a penny below the lines and shipping (less the discount), and a refund of
+ * every part was then refused. The net refund ceilings are raised by exactly that shortfall, and only where it is within a minor unit for each part
+ * (`partsRoundingBound`); a larger difference is not rounding and raises nothing. Nor does an order with store credit that is not counted: its
+ * total is short of its parts by money, not by rounding.
+ */
+export function netRoundingShortfall(order: NetShortfallOrder): Decimal {
+  const header = headerTotals(order)
+  if (!header) return toDecimal(0)
+  const parts = orderParts(order)
+  return withinRounding(parts.lineNet.plus(parts.shipping).minus(parts.discountNet).minus(header.net).toDecimalPlaces(4), parts.bound)
+}
+
+/**
+ * The same for the total WITH VAT, against the parts with their VAT, for the VAT-inclusive ceiling. The net figure above is not it: an order can be
+ * short without VAT and exact with it. It is never more than the net figure: where the net parts do not exceed the net total, the per-part VAT
+ * allowance already covers what rounding can do, and more room would let a credit note pass what was paid. An order stores no VAT for shipping, so shipping is taken as taxed at the order's rate unless the order's
+ * VAT holds less than that, beyond a minor unit, once the lines' and the discount's are out of it.
+ */
+export function grossRoundingShortfall(order: NetShortfallOrder): Decimal {
+  const header = headerTotals(order)
+  if (!header) return toDecimal(0)
+  const parts = orderParts(order)
+  const atRate = parts.shipping.mul(parts.rate).toDecimalPlaces(parts.minorUnits)
+  const held = toDecimal(order.taxForeign ?? 0).minus(parts.lineTax).plus(parts.discountTax)
+  const shippingTax = held.plus(10 ** -parts.minorUnits).gte(atRate) ? atRate : held.gt(0) ? held : toDecimal(0)
+  const gross = parts.lineNet.plus(parts.lineTax).plus(parts.shipping).plus(shippingTax).minus(parts.discountNet).minus(parts.discountTax)
+  const short = withinRounding(gross.minus(header.gross).toDecimalPlaces(4), parts.bound)
+  const net = netRoundingShortfall(order)
+  return short.lt(net) ? short : net
 }
 
 /**

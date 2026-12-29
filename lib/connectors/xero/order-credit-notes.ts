@@ -431,7 +431,7 @@ export function creditNoteCreateDuplicates(creditNotes: readonly OrderCreditNote
  * The gross a credit note payload credits, in minor units (#1127 R1 M5): the refund's stated gross where IMS kept it; else the payload's own lines when they are
  * tax-inclusive; else its `orderTotal` (a full refund or a chargeback). Null when none of those can be read (the same-total test is then not made).
  */
-export function creditNotePayloadGrossCents(payload: { lines?: unknown; lineAmountsIncludeTax?: unknown; orderTotal?: unknown }, statedGross: number | null): number | null {
+export function creditNotePayloadGrossCents(payload: { lines?: unknown; lineAmountsIncludeTax?: unknown; orderTotal?: unknown; closingTarget?: unknown }, statedGross: number | null): number | null {
   if (statedGross !== null && Number.isFinite(statedGross)) return Math.round(Math.abs(statedGross) * 100)
   if (payload.lineAmountsIncludeTax === true && Array.isArray(payload.lines)) {
     let cents = 0
@@ -443,7 +443,10 @@ export function creditNotePayloadGrossCents(payload: { lines?: unknown; lineAmou
     }
     return Math.abs(cents)
   }
-  if (typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal)) return Math.round(Math.abs(payload.orderTotal) * 100)
+  // A closing target only sizes a Rounding line: the same-total test is made on what the payload carried without it, as it always was.
+  const closing = payload.closingTarget as { previous?: unknown } | null | undefined
+  const orderTotal = closing ? closing.previous : payload.orderTotal
+  if (typeof orderTotal === 'number' && Number.isFinite(orderTotal)) return Math.round(Math.abs(orderTotal) * 100)
   return null
 }
 

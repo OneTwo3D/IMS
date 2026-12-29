@@ -31,6 +31,7 @@ import { getSettingValue } from '@/lib/settings-store'
 import { liveRemovalCreditNotes, orderHasRemovalPendingChargeback, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
+import type { ClosingCreditNoteReader } from '@/lib/domain/accounting/closing-credit-note-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
@@ -126,7 +127,7 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { creditNoteLineFacts } from '@/lib/domain/sales/credit-note-display'
 import { refundSafeguards } from '@/lib/domain/sales/refund-target-balances'
-import { readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
+import { euVatSchemeSnapshotOn, readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
 import { decimalToNumber } from '@/lib/decimal'
 import { addMoney, compareDecimal, currencyMinorUnits, ledgerAmountEpsilon, multiplyMoney, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { validateManualSalesOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
@@ -172,6 +173,9 @@ import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/d
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
+import { readRefundClosingFacts } from '@/lib/domain/sales/refund-closing-facts'
+import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
+import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { rebuildableInvoiceRows, INVOICE_REBUILD_ROWS_WHERE } from '@/lib/domain/sales/invoice-rebuild'
 import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
@@ -413,6 +417,8 @@ export type SoDetail = SoRow & {
   partlyShipped?: boolean
   /** Unshipped, invoice posted, and only a refund made in IMS lets it be cancelled (see `readRefundBeforeCancel`). */
   refundBeforeCancel?: boolean
+  /** For the refund dialog's figure with VAT on a refund that takes the last of the order (`closingGross`); null where nothing is absorbed. */
+  refundClosing?: RefundClosingFacts | null
   /** The NET shipping charge still left to refund (order currency), which the refund dialog offers (see `refundLeftToOffer`). */
   refundShippingLeft?: number
   /** Marked fully refunded with this much NET still left (order currency); 0 otherwise. */
@@ -1258,6 +1264,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const partlyShipped = await isOrderPartlyShipped(db, id)
   const refundBeforeCancel = await readRefundBeforeCancel(db, id)
   const refundLeft = refundLeftToOffer(so, so.refunds)
+  // What the dialog needs to show the same figure with VAT as the writer for a refund that takes the last of the order. A scheme refund states its own, decided as the writer decides it.
+  const refundClosing = (await resolveRefundScheme(db, id, await euVatSchemeSnapshotOn(accountingSettingsForCn))).treated ? null : await readRefundClosingFacts(db, id, so)
   const storeCredit = await readOrderStoreCredit(db, id)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
@@ -1268,6 +1276,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     refundBeforeCancel,
     refundShippingLeft: refundLeft.shipping,
     refundAmountLeft: refundLeft.amountLeft,
+    refundClosing,
     refundMoney: storeCredit ? { creditForeign: storeCredit.credit.toNumber(), moneyLeftForeign: storeCredit.moneyLeft.toNumber(), notCounted: storeCredit.notCounted } : null,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
@@ -3405,6 +3414,11 @@ async function queueRefundAccountingActions(input: {
         : creditNoteTreatment.kind === 'refused'
           ? heldCreditNoteRow(creditNoteTreatment.reason)
           : builtCreditNotePayload
+      // The refund that closes the order is told what is left of the invoice (never a refused, hand-posted row). Anything unsure leaves it as built.
+      if (preparedCreditNote !== null && creditNoteTreatment.kind !== 'refused') {
+        const { closingCreditNoteTotal } = await import('@/lib/domain/accounting/closing-credit-note-total')
+        preparedCreditNote = await closingCreditNoteTotal(db as unknown as ClosingCreditNoteReader, { orderId: input.orderId, refundId: input.refundId, connector: settings.connector, currency: orderForCN?.currency ?? baseCurrency, roundingAccount: settings.roundingDifferenceAccount, payload: preparedCreditNote }, { loadRates: async () => (await import('@/lib/connectors/xero/tax-rate-lookup')).loadStoredXeroRateOf() })
+      }
     }
   }
   // The credit note row, built and checked above; queued below beside the journals.
@@ -3984,6 +3998,8 @@ export async function createRefund(
   returnStock?: { bookedUnits: number; notBooked: boolean; waiting?: true; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
   recordedNetForeign?: number
+  /** The refund's VAT-inclusive figure where it took the last of the order (`closingGross`), order currency. */
+  closingGrossForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
   moneyBackAboveTotal?: string
@@ -4225,6 +4241,7 @@ export async function runRefundFollowUps(
         totalBase: refundResult.totalBase,
         creditNoteNumber: refundResult.creditNoteNumber,
         reason,
+        ...(refundResult.closing ? { closingGrossForeign: refundResult.closing.grossForeign, roundingAdjustmentForeign: refundResult.closing.adjustmentForeign } : {}),
         ...(conditionCheck && returnWarehouseId ? { returnCondition, returnWarehouseId } : {}),
       },
     })
@@ -4483,6 +4500,7 @@ export async function runRefundFollowUps(
         },
       }),
       recordedNetForeign: Math.round(refundResult.createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) * 10000) / 10000,
+      ...(refundResult.closing ? { closingGrossForeign: refundResult.closing.grossForeign } : {}),
       ...(exchangeDone ? { exchange: { lineCount: exchangeDone.lineCount, replacementGrossForeign: exchangeDone.replacementGross } } : {}),
     }
 }

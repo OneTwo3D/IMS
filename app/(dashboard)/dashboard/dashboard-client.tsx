@@ -22,6 +22,7 @@ import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
 
 type Props = {
@@ -109,7 +110,8 @@ export function marginChartTooltip(
       : bound === 'indeterminate'
       ? ' ? (direction not established — the unsubtracted refunds move this ratio\u2019s numerator and denominator together)'
       : ''
-  return [`${pct}${note}`, isComp ? compLabel : periodLabel]
+  const estimated = (isComp ? point?.compEstimated : point?.estimated) ? ' (estimated)' : ''
+  return [`${pct}${estimated}${note}`, isComp ? compLabel : periodLabel]
 }
 
 /**
@@ -132,7 +134,7 @@ export function cashBridgeRows(kpi: KpiSummary): { name: string; value: number; 
     { name: 'Net Sales', value: kpi.netSalesCurrent, fill: 'hsl(221, 83%, 63%)', bound },
     // Net Sales includes orders completed before the opening stock count, which carry no cost and are left out of the profit; this step
     // takes them off so the bridge adds up: Net Sales - Excluded - COGS = Margin.
-    ...(kpi.profitExcludedOrdersCurrent > 0
+    ...(kpi.profitExcludedOrdersCurrent + (kpi.unknownCostOrdersCurrent ?? 0) > 0
       ? [{ name: 'Excluded (no cost recorded)', value: -kpi.profitExcludedNetSalesCurrent, fill: 'hsl(215, 14%, 60%)', bound: kpi.profitExcludedNetSalesBoundCurrent, deducted: true }]
       : []),
     { name: 'COGS', value: -kpi.cogsCurrent, fill: 'hsl(0, 72%, 51%)', bound: 'exact' },
@@ -310,6 +312,10 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
     const note = bridgeTooltipNote(bound)
     return [`${amount}${note}`, isComp ? compLabel : periodLabel]
   }
+  const cogsTooltipFormatter = (value: unknown, name: unknown, item?: { payload?: ChartPoint }): [string, string] => {
+    const estimated = (name === 'cogs' ? item?.payload?.estimated : item?.payload?.compEstimated) ? ' (estimated)' : ''
+    return [`${fmtBaseFull(Number(value))}${estimated}`, name === 'cogs' ? periodLabel : compLabel]
+  }
   const marginTooltipFormatter = (value: unknown, name: unknown, item?: { payload?: ChartPoint }): [string, string] =>
     marginChartTooltip(value, name, item?.payload, periodLabel, compLabel)
   const [isPending, startTransition] = useTransition()
@@ -471,6 +477,11 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               {historicalOrdersNote(kpi.profitExcludedOrdersCurrent)}
             </p>
           )}
+          {estimatedCostNote(kpi.estimatedCostOrdersCurrent, kpi.unknownCostOrdersCurrent) && (
+            <p className="text-[10px] text-muted-foreground mt-0.5" data-testid="estimated-cost-note" title="Units not shipped yet are costed at today's unit cost until they ship. An order with a unit that has no cost on record is left out of COGS, profit and margin; sales, orders and units include it.">
+              {estimatedCostNote(kpi.estimatedCostOrdersCurrent, kpi.unknownCostOrdersCurrent)}
+            </p>
+          )}
         </Card>
         )}
         {costFiguresVisible && (
@@ -536,7 +547,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                   <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
                   <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
                   <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={36} />
-                  <Tooltip formatter={(value, name) => [fmtBaseFull(Number(value)), name === 'cogs' ? periodLabel : compLabel]} contentStyle={{ fontSize: 11 }} />
+                  <Tooltip formatter={cogsTooltipFormatter} contentStyle={{ fontSize: 11 }} />
                   <Legend formatter={(v) => v === 'cogs' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 11 }} />
                   <Line type="monotone" dataKey="cogs" stroke="hsl(0, 72%, 51%)" strokeWidth={2} dot={{ r: 2 }} name="cogs" />
                   <Line type="monotone" dataKey="compCogs" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compCogs" />
@@ -548,7 +559,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                 <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
                 <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
                 <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
-                <Tooltip formatter={(value, name) => [fmtBaseFull(Number(value)), name === 'cogs' ? periodLabel : compLabel]} contentStyle={{ fontSize: 11 }} />
+                <Tooltip formatter={cogsTooltipFormatter} contentStyle={{ fontSize: 11 }} />
                 <Legend formatter={(v) => v === 'cogs' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 11 }} />
                 <Line type="monotone" dataKey="cogs" stroke="hsl(0, 72%, 51%)" strokeWidth={2} dot={{ r: 2 }} name="cogs" />
                 <Line type="monotone" dataKey="compCogs" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compCogs" />

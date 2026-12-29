@@ -256,6 +256,18 @@ Below the Returns report a **By return reason** table counts refunds and totals 
 
 The **Returns** report shows each credit on its own recorded basis. Where a row -- or the period -- mixes ex-VAT and VAT-inclusive credits, no single total is shown, because adding the two gives an amount on neither basis; the net-basis, gross-basis and unproven-basis columns carry the whole credit instead, and rows with no single stated value sort last rather than among the zeroes.
 
+### Orders not shipped yet (estimated cost)
+
+A line gets its cost only when it is despatched, so a new order would otherwise look like 100% margin. The pages that count a sale on its **order date** (the dashboard, Sales Statistics, Product Profitability and Customer Mix) therefore use an **estimated** cost until the order ships.
+
+- **What is estimated.** For each line: the booked cost of the units already shipped, plus an estimate for the units still to ship (ordered, less shipped, less units refunded before shipping). A fully refunded order has nothing still to ship.
+- **The estimate.** Today's unit cost: the average of the stock on hand, weighted by quantity, or the latest cost if none is on hand. A kit is the sum of its components. Services and lines with no product carry no cost.
+- **It is never stored.** It is worked out when the page is opened, so it can change from day to day as stock costs change. Once the order ships, the real cost is used instead. Nothing is written to the order or to Xero.
+- **No cost known.** If a unit still to ship has no cost on record (no cost layers, or only zero cost), the whole order is left out of COGS, profit and margin. Revenue, order counts and units still include it.
+- **The note.** For example *Includes estimated cost for 29 orders not shipped yet. 3 orders left out: no cost known.* In Customer Mix it is one of the report notices.
+- **Customer Mix** still withholds a customer's profit where a unit that *has* shipped shows no despatch or posted cost inside the period.
+- **Not affected:** the COGS, Gross Margin and Inventory Turnover reports (they count by despatch date), the sales order screens, and accounting.
+
 ## Purchasing and Supplier Analytics
 
 These reports, **Purchase Statistics** (page, data and the `po_*` CSV exports) and the purchasing CSV export are open to Admin, Manager and Finance users only; any other role is sent back to the dashboard.
