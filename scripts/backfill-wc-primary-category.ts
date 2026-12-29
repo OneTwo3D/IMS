@@ -35,7 +35,7 @@ async function main() {
 
   const mirror = await ensureWcCategoryTreeMirrored()
   if (!mirror) {
-    console.error('Could not build the WC category mirror (categories endpoint unreachable). Aborting.')
+    console.error('Could not build the WC category mirror (categories endpoint unreadable, or no category in the source language: see the activity log). Aborting.')
     process.exit(1)
   }
 

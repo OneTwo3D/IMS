@@ -66,17 +66,19 @@ export default async function InventorySettingsPage() {
           currentId={goodsInWarehouse.configuredId}
         />
         <p className="mt-4 mb-2 text-sm text-muted-foreground">
-          Returns can be booked on the scanner into this warehouse, and with Book arrival (on an order, or Stock Control → Returns in transit) into this
-          warehouse or a returns warehouse, once an adjustment reason is chosen here. Its GL account takes the value of returned units that no
-          refund covers. The reason must be active, able to add stock and have an account.
+          Choose a reason here to switch on booking returns. Until then, returns cannot be booked on the scanner or with Book arrival (on the
+          order, or under Stock Control → Returns in transit). Returns booked on the scanner go into the goods-in warehouse above. With Book
+          arrival they can also go into a returns warehouse. If goods come back without a refund, IMS books their value to the account of this
+          reason. The list only shows active reasons that can add stock and have an account.
         </p>
         <ScannedReturnReasonSetting
           reasons={reasons.filter((r) => r.active && canAddStock(r.direction) && r.accountCode).map((r) => ({ id: r.id, name: r.name }))}
           currentId={scannedReturnReasonId}
         />
         <p className="mt-4 mb-2 text-sm text-muted-foreground">
-          Billed units of a purchase order that are closed as never arriving can be written off once a reason is chosen here. Its GL account
-          takes their goods value. The reason must be active, able to reduce stock and have an account other than Stock in Transit.
+          Sometimes a supplier bills goods that never arrive. Choose a reason here so that these missing units can be written off when you close
+          them on the purchase order. IMS then books their value to the account of this reason. The list only shows active reasons that can
+          reduce stock and have an account. A reason that uses the Stock in Transit account cannot be saved.
         </p>
         <PoShortWriteOffReasonSetting
           reasons={reasons.filter((r) => r.active && canReduceStock(r.direction) && r.accountCode).map((r) => ({ id: r.id, name: r.name }))}
