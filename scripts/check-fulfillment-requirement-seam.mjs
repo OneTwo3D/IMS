@@ -65,12 +65,20 @@ const OWNERS = [
  * number of calls it makes today. The count is what stops an entry from being a licence: an extra
  * call in an allowlisted file fails this check, and so does a removed one.
  *
- * EMPTY since o3d-4gw0. Its two entries (the external-fulfilment shortfall, a sales line and a refund
- * line) now go through the seam; the o3d-moc9 entry went with an archived connector's daily-sync.
+ * The one entry is not a deferral: it reads no sales line at all. The deferrals were cleared by
+ * o3d-4gw0 (the external-fulfilment shortfall now goes through the seam).
  * The mechanism stays so a future deferral is enumerated with a count and a ticket rather than waived
  * by a comment. Entry shape: `{ file, calls, issue, why }`.
  */
-const KNOWN_CURRENT_GRAPH_READERS = []
+const KNOWN_CURRENT_GRAPH_READERS = [
+  {
+    file: 'lib/products/bundle-availability.ts',
+    calls: 1,
+    issue: 'bundle figures (permanent, by design)',
+    why: 'What a bundle can be built from TODAY (stock figures) and what its line-less historical sales are planned '
+      + 'as (demand). Neither has a sales line, so there is no pin to read: the current recipe is the answer.',
+  },
+]
 
 function listFiles(dir, out) {
   for (const entry of readdirSync(dir)) {
