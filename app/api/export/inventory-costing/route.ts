@@ -186,7 +186,8 @@ export async function getInventoryCostingExportResponse(
         poReference: row.poReference,
         supplierName: row.supplierName,
         status: row.status,
-        createdDate: row.createdDate,
+        orderDate: row.orderDate,
+        basis: row.basis,
         sku: row.sku,
         mpn: mpnByProductId.get(row.productId) ?? '',
         productName: row.productName,
@@ -203,7 +204,7 @@ export async function getInventoryCostingExportResponse(
       }))
       return csvBufferedStreamResponseFor(req, 
         rows,
-        ['poReference', 'supplierName', 'status', 'createdDate', 'sku', 'mpn', 'productName', 'categoryName', 'qty', 'goodsUnitCostBase', 'landedUnitCostBase', 'landedUpliftUnitBase', 'landedUpliftPct', 'goodsValueBase', 'landedValueBase', 'landedCostMethod', 'revaluationCount'],
+        ['poReference', 'supplierName', 'status', 'orderDate', 'basis', 'sku', 'mpn', 'productName', 'categoryName', 'qty', 'goodsUnitCostBase', 'landedUnitCostBase', 'landedUpliftUnitBase', 'landedUpliftPct', 'goodsValueBase', 'landedValueBase', 'landedCostMethod', 'revaluationCount'],
         `landed-cost-${date}.csv`,
         { dateFrom: report.dateFrom, dateTo: report.dateTo, generatedAt: report.generatedAt },
       )

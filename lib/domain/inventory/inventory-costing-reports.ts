@@ -288,10 +288,12 @@ export type LandedCostReportRow = {
   poReference: string
   supplierName: string
   status: string
-  /** The UTC instant the PO was created. Operators read `createdDate`: a UTC instant near midnight reads as the wrong day in BST. */
-  createdAt: string
-  /** The LONDON business day the PO was created (YYYY-MM-DD): the day the Landed Cost window filtered on. */
-  createdDate: string
+  /** The UTC instant the order was placed (entered, if never placed). Operators read `orderDate`. */
+  orderedAt: string
+  /** The LONDON business day of `orderedAt` (YYYY-MM-DD): the day the Landed Cost window filtered on. */
+  orderDate: string
+  /** `received`: cost from the stock cost layers. `expected`: not yet received, costed as a receipt would cost it. */
+  basis: 'received' | 'expected'
   productId: string
   sku: string
   productName: string
@@ -366,15 +368,13 @@ type SalesOrderRevenueRow = {
 
 type LandedCostLineRow = {
   id: string
-  qty: DecimalInput
-  unitCostBase: DecimalInput
-  landedUnitCostBase: DecimalInput
   product: ProductMeta
   po: {
     id: string
     reference: string
     status: string
     createdAt: Date
+    poSentAt: Date | null
     landedCostMethod: LandedCostMethod
     supplier: { name: string }
   }
@@ -2116,7 +2116,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
   const { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById } = await loadRevenueByOrderProduct(sourceOrderIds)
   const resolvedRevenue = resolveCogsRevenueKeys(
-    rows.map((row) => ({
+    rows.map((row, index) => ({
       // Revenue (including the shipment-line link, which carries its own line total) only for invoiced orders.
       orderId: row.movement.referenceType === 'SalesOrder' && row.movement.referenceId != null && invoicedOrderIds.has(row.movement.referenceId) ? row.movement.referenceId : null,
       productId: row.movement.product.id,
@@ -2458,7 +2458,8 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
   const { from, toExclusive } = businessWindow(dateFrom, dateTo, daysAgo(90), today())
   const landedCostWhere: Prisma.PurchaseOrderLineWhereInput = {
     po: {
-      createdAt: { gte: from, lt: toExclusive },
+      // The order's date: when it was placed with the supplier; an order not yet placed, when it was entered.
+      OR: [{ poSentAt: { gte: from, lt: toExclusive } }, { poSentAt: null, createdAt: { gte: from, lt: toExclusive } }],
       ...(filters.landedCostMethod ? { landedCostMethod: filters.landedCostMethod } : {}),
       ...(filters.supplierId ? { supplierId: filters.supplierId } : {}),
       ...(filters.warehouseId ? { destinationWarehouseId: filters.warehouseId } : {}),
@@ -2472,9 +2473,6 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
       where: landedCostWhere,
       select: {
         id: true,
-        qty: true,
-        unitCostBase: true,
-        landedUnitCostBase: true,
         product: {
           select: {
             id: true,
@@ -2491,6 +2489,7 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
             reference: true,
             status: true,
             createdAt: true,
+            poSentAt: true,
             landedCostMethod: true,
             supplier: { select: { name: true } },
           },
@@ -2504,7 +2503,10 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
     if (chunk.length < SOURCE_SCAN_PAGE_SIZE) break
     cursor = { id: chunk[chunk.length - 1]!.id }
   }
+  const orderedAt = (row: LandedCostLineRow) => row.po.poSentAt ?? row.po.createdAt
+  rows.sort((a, b) => orderedAt(b).getTime() - orderedAt(a).getTime())
   const poIds = [...new Set(rows.map((row) => row.po.id))]
+  const costs = await loadPoLineReportCosts(db, poIds)
   const revaluationRows = poIds.length === 0
     ? []
     : await db.landedCostRevaluationRun.findMany({
@@ -2517,54 +2519,67 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
     revaluationCountByPo.set(run.primaryPoId, (revaluationCountByPo.get(run.primaryPoId) ?? 0) + 1)
   }
   let nearZeroGoodsUnitCostRows = 0
+  let uncostedReceivedRows = 0
   const methodInputs: LandedCostAggregationInput[] = []
-  const allRows: LandedCostReportRow[] = rows.map((row) => {
-    const qty = toDecimal(row.qty)
-    const goodsUnit = toDecimal(row.unitCostBase)
-    const landedUnit = toDecimal(row.landedUnitCostBase)
-    const goodsValue = qty.mul(goodsUnit)
-    const landedValue = qty.mul(landedUnit)
-    const upliftUnit = landedUnit.sub(goodsUnit)
-    const upliftPct = goodsUnit.abs().lt(NEAR_ZERO_LANDED_GOODS_UNIT_COST_BASE)
-      ? null
-      : upliftUnit.div(goodsUnit).mul(100)
-    if (goodsUnit.abs().lt(NEAR_ZERO_LANDED_GOODS_UNIT_COST_BASE)) nearZeroGoodsUnitCostRows += 1
+  // A line gives one row for what has been received (at its stock cost) and one for what is still to come (at the expected cost).
+  const allRows: LandedCostReportRow[] = rows.flatMap((row) => {
+    const cost = costs.get(row.id)
+    if (!cost) return []
+    const parts = [
+      { basis: cost.costedQty.gt(0) ? 'received' as const : 'expected' as const, qty: cost.receivedQty, goodsUnit: cost.actualGoodsUnit, landedUnit: cost.actualLandedUnit },
+      { basis: 'expected' as const, qty: cost.outstandingQty, goodsUnit: cost.expectedGoodsUnit, landedUnit: cost.expectedLandedUnit },
+    ].filter((part) => part.qty.gt(0))
+    if (parts.length === 0) return []
+    if (cost.receivedQty.gt(0) && !cost.costedQty.gt(0)) uncostedReceivedRows += 1
+    let lineGoods = decimalZero()
+    let lineLanded = decimalZero()
+    const lineRows = parts.map((part) => {
+      const goodsValue = part.qty.mul(part.goodsUnit)
+      const landedValue = part.qty.mul(part.landedUnit)
+      const upliftUnit = part.landedUnit.sub(part.goodsUnit)
+      const nearZero = part.goodsUnit.abs().lt(NEAR_ZERO_LANDED_GOODS_UNIT_COST_BASE)
+      const upliftPct = nearZero ? null : upliftUnit.div(part.goodsUnit).mul(100)
+      if (nearZero) nearZeroGoodsUnitCostRows += 1
+      lineGoods = lineGoods.add(goodsValue)
+      lineLanded = lineLanded.add(landedValue)
+      return {
+        poId: row.po.id,
+        poReference: row.po.reference,
+        supplierName: row.po.supplier.name,
+        status: row.po.status,
+        orderedAt: formatDateTime(orderedAt(row)),
+        orderDate: businessDateYmd(orderedAt(row)),
+        basis: part.basis,
+        productId: row.product.id,
+        sku: row.product.sku,
+        productName: row.product.name,
+        categoryName: row.product.category?.name ?? null,
+        qty: decimalString(part.qty, 4),
+        goodsUnitCostBase: moneyString(part.goodsUnit),
+        landedUnitCostBase: moneyString(part.landedUnit),
+        landedUpliftUnitBase: moneyString(upliftUnit),
+        landedUpliftPct: upliftPct ? decimalString(upliftPct, 2) : null,
+        goodsValueBase: moneyString(goodsValue),
+        landedValueBase: moneyString(landedValue),
+        landedCostMethod: row.po.landedCostMethod,
+        revaluationCount: revaluationCountByPo.get(row.po.id) ?? 0,
+      }
+    })
     methodInputs.push({
       method: row.po.landedCostMethod,
-      qty,
-      goodsValueBase: goodsValue,
-      landedValueBase: landedValue,
+      qty: parts.reduce((sum, part) => sum.add(part.qty), decimalZero()),
+      goodsValueBase: lineGoods,
+      landedValueBase: lineLanded,
     })
-    return {
-      poId: row.po.id,
-      poReference: row.po.reference,
-      supplierName: row.po.supplier.name,
-      status: row.po.status,
-      createdAt: formatDateTime(row.po.createdAt),
-      createdDate: businessDateYmd(row.po.createdAt),
-      productId: row.product.id,
-      sku: row.product.sku,
-      productName: row.product.name,
-      categoryName: row.product.category?.name ?? null,
-      qty: decimalString(qty, 4),
-      goodsUnitCostBase: moneyString(goodsUnit),
-      landedUnitCostBase: moneyString(landedUnit),
-      landedUpliftUnitBase: moneyString(upliftUnit),
-      landedUpliftPct: upliftPct ? decimalString(upliftPct, 2) : null,
-      goodsValueBase: moneyString(goodsValue),
-      landedValueBase: moneyString(landedValue),
-      landedCostMethod: row.po.landedCostMethod,
-      revaluationCount: revaluationCountByPo.get(row.po.id) ?? 0,
-    }
+    return lineRows
   })
   const totals = allRows.reduce(
     (sum, row) => ({
       qty: sum.qty.add(toDecimal(row.qty)),
       goodsValueBase: sum.goodsValueBase.add(toDecimal(row.goodsValueBase)),
       landedValueBase: sum.landedValueBase.add(toDecimal(row.landedValueBase)),
-      revaluationRuns: sum.revaluationRuns + row.revaluationCount,
     }),
-    { qty: decimalZero(), goodsValueBase: decimalZero(), landedValueBase: decimalZero(), revaluationRuns: 0 },
+    { qty: decimalZero(), goodsValueBase: decimalZero(), landedValueBase: decimalZero() },
   )
   const methodSummary = aggregateLandedCostMethods(methodInputs)
   const paged = paginate(allRows, filters, options)
@@ -2579,10 +2594,15 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
       goodsValueBase: moneyString(totals.goodsValueBase),
       landedValueBase: moneyString(totals.landedValueBase),
       upliftBase: moneyString(totals.landedValueBase.sub(totals.goodsValueBase)),
-      revaluationRuns: totals.revaluationRuns,
+      // Per order line, however many rows the line shows.
+      revaluationRuns: rows.reduce((sum, row) => sum + (costs.has(row.id) ? revaluationCountByPo.get(row.po.id) ?? 0 : 0), 0),
     },
     methodSummary,
     notices: [
+      'Received units show what they cost in stock (their cost layers); units still to come show the expected landed cost, at the order\u2019s exchange rate. Goods cost is after the order discount. The period is by order date.',
+      uncostedReceivedRows > 0
+        ? `${uncostedReceivedRows.toLocaleString()} order lines were received with no stock cost on record, so the expected cost is shown for them.`
+        : '',
       nearZeroGoodsUnitCostRows > 0
         ? `${nearZeroGoodsUnitCostRows.toLocaleString()} landed-cost rows have near-zero goods unit cost, so uplift percentage is left blank.`
         : '',

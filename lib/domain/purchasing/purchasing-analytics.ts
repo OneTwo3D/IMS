@@ -9,6 +9,7 @@ import {
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { receiptArrivalDate } from '@/lib/domain/purchasing/arrival-date'
+import { landedUnit, loadPoLineReportCosts } from '@/lib/domain/purchasing/po-line-report-costs'
 import { headerDiscountFactorForPo } from '@/lib/domain/purchasing/landed-cost-allocation'
 import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
@@ -184,8 +185,6 @@ type OpenPoRow = {
     qtyReplaced: PoLineQty
     qtyClosedShort: PoLineQty
     qtyClosedBilled: PoLineQty
-    unitCostBase: DecimalInput
-    landedUnitCostBase?: DecimalInput
     expectedDelivery?: Date | null
   }>
 }
@@ -250,10 +249,8 @@ type PurchaseOrderLineRow = {
   productId: string
   qty: PoLineQty
   qtyClosedShort: PoLineQty
-  unitCostBase: DecimalInput
-  landedUnitCostBase: DecimalInput
-  totalBase: DecimalInput
   po: {
+    id: string
     reference: string
     supplierId: string
     poSentAt: Date | null
@@ -440,8 +437,6 @@ export async function getOpenPurchaseOrdersReport(
           qtyReplaced: true,
           qtyClosedShort: true,
           qtyClosedBilled: true,
-          unitCostBase: true,
-          landedUnitCostBase: true,
           expectedDelivery: true,
         },
       },
@@ -454,6 +449,8 @@ export async function getOpenPurchaseOrdersReport(
     client,
     orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: order.status }))),
   )
+
+  const costs = await loadPoLineReportCosts(client, orders.map((order) => order.id))
 
   const rows = orders.map<OpenPurchaseOrderReportRow>((order) => {
     let outstandingQty = new Prisma.Decimal(0)
@@ -468,10 +465,7 @@ export async function getOpenPurchaseOrdersReport(
         const eta = effectiveLineEta(line.expectedDelivery, order.expectedDelivery)
         if (eta && (!earliestEta || eta.getTime() < earliestEta.getTime())) earliestEta = eta
       }
-      const unitCost = line.landedUnitCostBase != null && toDecimal(line.landedUnitCostBase).gt(0)
-        ? line.landedUnitCostBase
-        : line.unitCostBase
-      outstandingValueBase = outstandingValueBase.add(outstandingToPay.mul(toDecimal(unitCost)))
+      outstandingValueBase = outstandingValueBase.add(outstandingToPay.mul(costs.get(line.id)?.expectedLandedUnit ?? 0))
     }
     const sentAt = order.poSentAt ?? order.createdAt
     return {
@@ -503,7 +497,7 @@ export async function getOpenPurchaseOrdersReport(
     outstandingValueBase: moneyString(totals.outstandingValueBase, baseCurrency),
     overdue: String(totals.overdue),
   }, [
-    'Open POs are PurchaseOrder.status in PO_SENT, PARTIALLY_RECEIVED, or SHIPPED, with poSentAt/createdAt inside the selected period; outstanding quantity is ordered less arrived per PO line (received, or booked in by the warehouse stock sync; a supplier return does not reopen it) and values open qty with landed unit cost when present.',
+    'Open POs are PurchaseOrder.status in PO_SENT, PARTIALLY_RECEIVED, or SHIPPED, with poSentAt/createdAt inside the selected period; outstanding quantity is ordered less arrived per PO line (received, or booked in by the warehouse stock sync; a supplier return does not reopen it) and values open qty at the expected landed cost (goods after the order discount, plus its share of the order\'s landed costs).',
   ], options.paginate !== false)
 }
 
@@ -738,11 +732,9 @@ export async function getPurchasePriceVarianceReport(
       productId: true,
       qty: true,
       qtyClosedShort: true,
-      unitCostBase: true,
-      landedUnitCostBase: true,
-      totalBase: true,
       po: {
         select: {
+          id: true,
           reference: true,
           supplierId: true,
           poSentAt: true,
@@ -759,6 +751,7 @@ export async function getPurchasePriceVarianceReport(
   }) as PurchaseOrderLineRow[]
   assertSourceLimit(lines.length, SOURCE_ROW_LIMIT, 'PPV source rows')
 
+  const costs = await loadPoLineReportCosts(client, [...new Set(lines.map((line) => line.po.id))])
   const priorBySupplierProduct = new Map<string, Prisma.Decimal>()
   const rows: PurchasePriceVarianceReportRow[] = []
   for (const line of lines) {
@@ -766,7 +759,7 @@ export async function getPurchasePriceVarianceReport(
     const quantity = purchaseOrderLineExpectedQty(line)
     if (quantity.lte(0) && toDecimal(line.qtyClosedShort).gt(0)) continue
     const receivedAt = line.po.receivedAt ?? line.po.createdAt
-    const actual = toDecimal(line.landedUnitCostBase).gt(0) ? toDecimal(line.landedUnitCostBase) : toDecimal(line.unitCostBase)
+    const actual = landedUnit(costs.get(line.id))
     const key = `${line.po.supplierId}:${line.productId}`
     const prior = priorBySupplierProduct.get(key)
     if (receivedAt.getTime() >= window.dateFrom.getTime() && receivedAt.getTime() < window.dateToExclusive.getTime()) {
@@ -797,6 +790,7 @@ export async function getPurchasePriceVarianceReport(
     varianceTotalBase: moneyString(totalVariance, baseCurrency),
     rowCount: String(rows.length),
   }, [
+    'Landed unit cost is what the received units cost in stock (their cost layers), with any units still to come at the expected landed cost.',
     'PPV reference price source is the previous received PO line for the same supplier and SKU in base currency; supplier_products.lastUnitCost is stored in supplier currency and is not used as a base-currency standard.',
   ], options.paginate !== false)
 }
