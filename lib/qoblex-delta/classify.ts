@@ -141,22 +141,39 @@ function poLines(po: QxPurchaseOrder, units: readonly QxUnit[]): DeltaLine[] {
   return (po.line_items ?? []).map((l) => inPieces({ sku: skuOf(l.product_variant), quantity: l.quantity ?? null, cost: l.price ?? null, discountPct: l.discount ?? null, poLineId: l.id ?? null }, lineUnit(l.quantity_unit, units)))
 }
 
-/** A receipt line's quantity is in packs of its order line's unit, which only `order_item` carries. */
+/**
+ * A receipt line's quantity is in packs of its order line's unit. `order_item` names that line and its unit; where either cannot be told, and the order has any line
+ * in packs, the receipt line is marked, never read as pieces.
+ */
 function receiptLines(d: QxGoodsReceiptDetail, po: QxPurchaseOrder, units: readonly QxUnit[]): DeltaLine[] {
   const orderLines = po.line_items ?? []
   const hasPackLine = orderLines.some((l) => lineUnit(l.quantity_unit, units).kind !== 'pieces')
+  const said = (name: string | null | undefined) => JSON.stringify(name ?? 'Each')
   return (d.line_items ?? []).map((l) => {
     const line: DeltaLine = { sku: skuOf(l.product_variant), quantity: l.quantity ?? null, poLineId: l.order_item?.id ?? null }
-    if (!l.order_item) return hasPackLine ? { ...line, unitProblem: 'a receipt line names no order line, so its unit is unknown, and the order has lines in packs' } : line
-    const unit = lineUnit(l.order_item.quantity_unit, units)
-    const ordered = l.order_item.id == null ? undefined : orderLines.find((o) => o.id === l.order_item?.id)
-    if (ordered) {
-      const orderUnit = lineUnit(ordered.quantity_unit, units)
-      const size = (u: LineUnit) => (u.kind === 'pack' ? u.factor : u.kind === 'pieces' ? 1 : null)
-      if (size(unit) !== null && size(orderUnit) !== null && size(unit) !== size(orderUnit)) return { ...line, unitProblem: `a receipt line is in ${JSON.stringify(l.order_item.quantity_unit ?? 'Each')} and its order line in ${JSON.stringify(ordered.quantity_unit ?? 'Each')}` }
+    const unit = lineUnit(l.order_item?.quantity_unit, units)
+    const ordered = l.order_item?.id == null ? undefined : orderLines.find((o) => o.id === l.order_item?.id)
+    if (!ordered) {
+      if (!hasPackLine && unit.kind === 'pieces') return line
+      return { ...line, unitProblem: 'a receipt line names no line of the order, so its unit is unknown, and lines in packs are involved' }
     }
+    const orderUnit = lineUnit(ordered.quantity_unit, units)
+    if (orderUnit.kind === 'refused') return { ...line, unitProblem: orderUnit.reason }
+    if (orderUnit.kind === 'pack' && !l.order_item?.quantity_unit?.trim()) return { ...line, unitProblem: `a receipt line does not say its unit and its order line is in ${said(ordered.quantity_unit)}` }
+    if (unit.kind === 'refused') return { ...line, unitProblem: unit.reason }
+    const size = (u: typeof unit) => (u.kind === 'pack' ? u.factor : 1)
+    if (size(unit) !== size(orderUnit)) return { ...line, unitProblem: `a receipt line is in ${said(l.order_item?.quantity_unit)} and its order line in ${said(ordered.quantity_unit)}` }
     return inPieces(line, unit)
   })
+}
+
+/**
+ * The part of the order's fingerprint a line's unit adds: nothing for a line in pieces (so fingerprints already stored for such orders stay equal), otherwise the
+ * unit's name and size, so that changing the unit of a line in Qoblex is seen.
+ */
+function unitFingerprint(unitName: string | null | undefined, units: readonly QxUnit[]): Array<string | number | null> {
+  const unit = lineUnit(unitName, units)
+  return unit.kind === 'pieces' ? [] : [(unitName as string).trim().toLowerCase(), unit.kind === 'pack' ? unit.factor : null]
 }
 
 /**
@@ -249,7 +266,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
     if (!created && !updated) continue
     const supplier = { id: po.supplier?.id ?? null, name: s(po.supplier?.name) }
     const integration = s(po.sync_summary?.integration_name)
-    const fingerprint = createHash('sha256').update(JSON.stringify([po.status, po.currency, po.supplier?.id ?? null, (po.line_items ?? []).map((l) => [l.product_variant?.sku ?? null, l.quantity ?? null, l.price ?? null, l.discount ?? null])])).digest('hex').slice(0, 16)
+    const fingerprint = createHash('sha256').update(JSON.stringify([po.status, po.currency, po.supplier?.id ?? null, (po.line_items ?? []).map((l) => [l.product_variant?.sku ?? null, l.quantity ?? null, l.price ?? null, l.discount ?? null, ...unitFingerprint(l.quantity_unit, units)])])).digest('hex').slice(0, 16)
     const base = { kind: 'purchase-order' as const, fingerprint, sourceId: String(po.id), number: s(po.number), revision: s(po.last_updated_at) ?? s(po.created_at), supplier, poNumber: s(po.number), currency: s(po.currency), location: po.shipping_location_id != null ? locName.get(po.shipping_location_id) ?? `unknown location ${po.shipping_location_id}` : null, lines: poLines(po, units) }
     const evidence: Record<string, unknown> = { type: po.type ?? null, status: po.status ?? null, receivingStatus: po.receiving_status ?? null, createdAt: po.created_at ?? null, lastUpdatedAt: po.last_updated_at ?? null, integration, hasDropShip: po.drop_ship_order != null, pricesIncludeVat: po.is_tax_inclusive === true, lineCount: (po.line_items ?? []).length, customLineCount: (po.custom_lines ?? []).length }
 
