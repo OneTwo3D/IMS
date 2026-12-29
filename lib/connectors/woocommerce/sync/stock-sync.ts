@@ -60,6 +60,7 @@ import {
   shouldForceWooZeroStock,
   WOO_STOCK_SYNC_PRODUCT_STATUSES,
 } from '@/lib/products/lifecycle'
+import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import type { WcFullProduct, StockSyncResult, WcVariation } from './types'
 import { trustedStockBaselineMs, WC_STOCK_BASELINE_KEY, completedOrdersModifiedAfter, incompleteFullReadIsFresh, encodeIncompleteFullReadMarker, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, loadWcHeldUnitsByProduct, WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, encodeCoveredHistoryBoundary, trustedCoveredHistoryBoundary, type HeldProductRef, type WcHeldUnitsDeps } from './stock-held-orders'
 
@@ -347,7 +348,7 @@ export type CandidateProduct = {
   id: string
   sku: string
   type: 'SIMPLE' | 'VARIANT' | 'KIT' | 'BOM'
-  lifecycleStatus: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+  lifecycleStatus: ProductLifecycleStatus
   externalProductId: bigint | null
   parent: { sku: string; externalProductId: bigint | null } | null
   productComponents: {
@@ -355,7 +356,7 @@ export type CandidateProduct = {
     qty: Prisma.Decimal
     component: {
       type: 'SIMPLE' | 'VARIABLE' | 'VARIANT' | 'KIT' | 'BOM' | 'NON_INVENTORY'
-      lifecycleStatus: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+      lifecycleStatus: ProductLifecycleStatus
     }
   }[]
 }
