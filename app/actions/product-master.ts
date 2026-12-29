@@ -11,7 +11,7 @@ import {
   changeDiscontinued,
   confirmTranslationChecked as markChecked,
   getProductEditor as readEditor,
-  hideByPerson,
+  hideByPerson, showInShopLists,
   publishByPerson,
   readPublicationPlan,
   returnCopyToDraft as returnToDraft,
@@ -107,6 +107,10 @@ export async function takeLanguageOffPublication(input: { productId: string; loc
 
 export async function setProductHidden(productId: string, hidden: boolean): Promise<CopyResult<{ changed: boolean }>> {
   return change((userId) => hideByPerson(String(productId), hidden === true, userId, new Date()))
+}
+
+export async function setShownInShopLists(productId: string, shown: boolean): Promise<CopyResult<{ changed: boolean }>> {
+  return change((userId) => showInShopLists(String(productId), shown === true, userId))
 }
 
 export async function setDiscontinuedRule(input: { productId: string; rule: DiscontinuedRule | null; successorProductId?: string | null }): Promise<CopyResult<{ changed: boolean }>> {

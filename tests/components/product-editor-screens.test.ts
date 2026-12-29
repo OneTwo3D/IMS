@@ -34,10 +34,19 @@ async function bar(over: Record<string, unknown> = {}) {
   const { PublishBar } = await import('@/components/inventory/editor/publish-bar')
   return html(React.createElement(PublishBar, {
     editor: editor({ copies: { en: copy('en') } }), locale: 'en', unsaved: false, canSave: false, pending: false, message: null, error: null, findings: [], together: [], takeOff: null,
-    onSave: nothing, onSubmit: nothing, onApprove: nothing, onReturnToDraft: nothing, checked: false, onChecked: nothing, onMarkChecked: nothing, onPublish: nothing, onAskTakeOff: nothing, onTakeOff: nothing, onCancelTakeOff: nothing, onHidden: nothing, onUnlock: nothing,
+    onSave: nothing, onSubmit: nothing, onApprove: nothing, onReturnToDraft: nothing, checked: false, onChecked: nothing, onMarkChecked: nothing, onPublish: nothing, onAskTakeOff: nothing, onTakeOff: nothing, onCancelTakeOff: nothing, onHidden: nothing, onShown: nothing, onUnlock: nothing,
     ...over,
   }))
 }
+
+test('shown in shop lists is a switch in the publish box; while WooCommerce masters content it is read only with the reason', async () => {
+  const product = { ...editor().product, catalogueVisible: false }
+  const writable = await bar({ editor: editor({ product, copies: { en: copy('en') } }) })
+  assert.match(writable, /role="switch"[^>]*aria-checked="false"[^>]*aria-label="Shown in shop lists"|aria-label="Shown in shop lists"[^>]*aria-checked="false"|aria-checked="false"[^>]*aria-label="Shown in shop lists"/)
+  const readOnly = await bar({ editor: editor({ product, masters: ['seo'], copies: { en: copy('en') } }) })
+  assert.doesNotMatch(readOnly, /role="switch"/)
+  assert.match(readOnly.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' '), /Shown in shop lists No .*WooCommerce is the master/)
+})
 
 test('nothing is sent on, approved or published over something typed and not saved', async () => {
   const saved = await bar()

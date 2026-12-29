@@ -98,6 +98,7 @@ const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 
 const SHOP_STATUS: Record<ShopStatus, { tone: 'neutral' | 'success' | 'warning'; text: string }> = {
   not_published: { tone: 'neutral', text: 'Not published' },
   published: { tone: 'success', text: 'Published' },
+  published_unlisted: { tone: 'neutral', text: 'Published, not in lists' },
   changes_waiting: { tone: 'warning', text: 'Changes waiting' },
 }
 

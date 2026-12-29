@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation'
 
 import {
   approveCopy, confirmTranslationChecked, deleteProductMedia, getPublicationPlan, getTakeOffPlan, publishProductAction, returnCopyToDraft, saveProductCopy, setDiscontinuedRule, setMediaTexts,
-  setProductHidden, submitCopyForReview, takeLanguageOffPublication, unlockProductCopyForImport,
+  setProductHidden, setShownInShopLists, submitCopyForReview, takeLanguageOffPublication, unlockProductCopyForImport,
 } from '@/app/actions/product-master'
 import { reorderProductMedia } from '@/app/actions/product-media'
 import { setProductAttributes } from '@/app/actions/product-taxonomy'
@@ -292,6 +292,8 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
 
   const hide = (hidden: boolean) => run(() => setProductHidden(productId, hidden), () => setMessage(hidden ? 'Hidden from the webshop.' : 'No longer hidden.'))
 
+  const showInLists = (shown: boolean) => run(() => setShownInShopLists(productId, shown), () => setMessage(`${shown ? 'Shown in shop lists.' : 'Kept out of shop lists.'} The page follows at the next publication.`))
+
   const unlock = () => restate(
     (at, expectedVersion) => unlockProductCopyForImport({ productId, locale: at, expectedVersion }),
     () => setMessage('Given back to the import: the next run brings the shop\'s text.'),
@@ -444,6 +446,7 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
             onTakeOff={confirmTakeOff}
             onCancelTakeOff={() => setTakeOff(null)}
             onHidden={hide}
+            onShown={showInLists}
             onUnlock={unlock}
           />
         </div>

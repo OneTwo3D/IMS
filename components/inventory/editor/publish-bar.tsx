@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { ToneBadge } from '@/components/ui/status-badge'
+import { Switch } from '@/components/ui/switch'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import type { PublicationDifference } from '@/lib/domain/product-master/copy/publish'
 import type { AddressTaken, ShopLocale } from '@/lib/domain/product-master/copy/types'
@@ -48,6 +49,7 @@ export type PublishBarProps = {
   onTakeOff: () => void
   onCancelTakeOff: () => void
   onHidden: (hidden: boolean) => void
+  onShown: (shown: boolean) => void
   onUnlock: () => void
 }
 
@@ -97,6 +99,15 @@ export function PublishBar(props: PublishBarProps) {
               <div className={row}><dt>On the page</dt><dd className="text-muted-foreground">{publication.languages.map((each) => LANGUAGE_NAMES[each]).join(', ')}</dd></div>
             </>
           ) : null}
+          <div className={row}>
+            <dt>Shown in shop lists</dt>
+            <dd>
+              {editor.masters.content === 'ims'
+                ? <Switch aria-label="Shown in shop lists" checked={editor.product.catalogueVisible} onCheckedChange={(shown) => { if (!pending) props.onShown(shown) }} />
+                : <span className="font-semibold">{editor.product.catalogueVisible ? 'Yes' : 'No'}</span>}
+            </dd>
+          </div>
+          {editor.masters.content === 'ims' ? null : <p className="text-muted-foreground">Read only: WooCommerce is the master of whether shop lists show the product (group content).</p>}
           <div className={row}>
             <dt>Checks</dt>
             <dd>

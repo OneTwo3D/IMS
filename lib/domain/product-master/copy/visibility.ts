@@ -25,6 +25,19 @@ export async function setHiddenByPerson(args: { productId: string; hidden: boole
   })
 }
 
+/** Whether the shop's lists and searches name the product; its page is there either way. A field of the group `content`, which the import writes while WooCommerce masters it. */
+export async function setCatalogueVisible(args: { productId: string; shown: boolean }): Promise<CopyResult<{ changed: boolean }>> {
+  const { productId, shown } = args
+  return db.$transaction(async (tx): Promise<CopyResult<{ changed: boolean }>> => {
+    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    const current = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { catalogueVisible: true } })
+    if (current.catalogueVisible === shown) return { ok: true, value: { changed: false } }
+    if ((await mastersIn(tx)).content !== 'ims') return { ok: false, code: 'not_master', message: 'Not saved: WooCommerce is still the master of whether shop lists show the product (group content).' }
+    await tx.$executeRaw`UPDATE "products" SET "catalogueVisible" = ${shown} WHERE "id" = ${productId}`
+    return { ok: true, value: { changed: true } }
+  })
+}
+
 export const DISCONTINUED_RULES = ['keep', 'redirect', 'gone'] as const
 export type DiscontinuedRule = (typeof DISCONTINUED_RULES)[number]
 

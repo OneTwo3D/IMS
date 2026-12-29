@@ -7,7 +7,7 @@ import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '@/lib/domain/pro
 import type { Role } from '@/lib/permissions'
 
 /**
- * WHAT THE WEBSHOP TAB SAVES AT ONCE (brand, tags, attributes), against a real database with a replaced session: rights, the switch, who masters it, two people at once, and the activity
+ * WHAT THE WEBSHOP TAB SAVES AT ONCE (brand, tags, attributes, whether the shop lists name the product), against a real database with a replaced session: rights, the switch, who masters it, two people at once, and the activity
  * entry. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
@@ -40,6 +40,8 @@ test('brand, tags and attributes of one product from the webshop tab', { skip },
   mock.module('next/cache', { namedExports: { revalidatePath: () => {}, unstable_cache: (f: unknown) => f, revalidateTag: () => {} } })
   const { db } = await import('@/lib/db')
   const actions = await import('@/app/actions/product-taxonomy')
+  const master = await import('@/app/actions/product-master')
+  const { shopStatuses } = await import('@/lib/domain/product-master/list-status')
 
   const RUN = `edt-${randomUUID().slice(0, 8)}`
   state.userId = (await db.user.create({ data: { email: `${RUN}@example.test`, name: 'Editor', passwordHash: 'x' }, select: { id: true } })).id
@@ -134,5 +136,54 @@ test('brand, tags and attributes of one product from the webshop tab', { skip },
     assert.deepEqual(result.value.held, [{ attributeId: colour.id, valueId: first!.id }])
     assert.equal(result.value.variant, false)
     assert.deepEqual(result.value.attributes.find((row) => row.id === colour.id)?.values.map((row) => row.label), ['a', 'b'])
+  })
+
+  await t.test('shown in shop lists: rights, the switch, content mastered by WooCommerce, the entry, and the publication that carries it', async () => {
+    const visible = async () => (await db.product.findUniqueOrThrow({ where: { id: product }, select: { catalogueVisible: true, updatedAt: true } }))
+    const start = await visible()
+    assert.equal(start.catalogueVisible, true)
+    state.role = 'VIEWER' as Role
+    await assert.rejects(master.setShownInShopLists(product, false), /Forbidden/)
+    state.role = 'ADMIN'
+    await set('product_editor_enabled', 'false')
+    refused(await master.setShownInShopLists(product, false), 'not_found')
+    await set('product_editor_enabled', 'true')
+    await masters(PRODUCT_MASTER_GROUPS.filter((group) => group !== 'content'))
+    refused(await master.setShownInShopLists(product, false), 'not_master')
+    // The same value again is no change, and so no refusal.
+    ok(await master.setShownInShopLists(product, true))
+    assert.equal((await visible()).catalogueVisible, true)
+    await masters(PRODUCT_MASTER_GROUPS)
+
+    const before = await entries()
+    const saved = await master.saveProductCopy({ productId: product, locale: 'en', expectedVersion: 0, fields: { name: `${RUN} listed`, slug: `${RUN}-listed`, shortDescription: null, description: '<p>A text.</p>', specs: [], seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } } })
+    ok(saved)
+    ok(await master.approveCopy({ productId: product, locale: 'en', expectedVersion: (saved as { ok: true; value: { version: number } }).value.version }))
+    const publish = async () => {
+      const plans = await master.getPublicationPlan([product])
+      assert.equal(plans.ok, true)
+      if (!plans.ok) return
+      ok(await master.publishProductAction([product], Object.fromEntries(plans.value.map((plan) => [plan.productId, plan.token]))))
+    }
+    await publish()
+    assert.deepEqual(await shopStatuses([product]), { [product]: 'published' })
+
+    const written = await entries()
+    ok(await master.setShownInShopLists(product, false))
+    const after = await visible()
+    assert.equal(after.catalogueVisible, false)
+    // Past Prisma, as the other facts of the page: the product's own change stamp does not move.
+    assert.equal(after.updatedAt.getTime(), start.updatedAt.getTime())
+    assert.equal(await entries(), written + 1)
+    assert.equal(await db.activityLog.count({ where: { entityId: product, action: 'shop_lists_changed' } }), 1)
+    ok(await master.setShownInShopLists(product, false))
+    assert.equal(await entries(), written + 1)
+    assert.ok(written > before)
+
+    const plans = await master.getPublicationPlan([product])
+    assert.equal(plans.ok && plans.value[0]!.product, true)
+    assert.deepEqual(await shopStatuses([product]), { [product]: 'changes_waiting' })
+    await publish()
+    assert.deepEqual(await shopStatuses([product]), { [product]: 'published_unlisted' })
   })
 })

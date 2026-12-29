@@ -4,7 +4,7 @@ import { db } from '@/lib/db'
 import { planPublication, planTakeOff, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff, type TakeOffPlan } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
-import { setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
+import { setCatalogueVisible, setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
 import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
 import { checkSeo, type SeoFinding } from './seo/checks'
 import { mastersIn } from './taxonomy/common'
@@ -292,6 +292,12 @@ export async function publishByPerson(productIds: readonly string[], userId: str
 export async function hideByPerson(productId: string, hidden: boolean, userId: string, now: Date): Promise<CopyResult<{ changed: boolean }>> {
   const result = await setHiddenByPerson({ productId, hidden, userId, now })
   if (result.ok && result.value.changed) await record(productId, userId, hidden ? 'webshop_hidden' : 'webshop_shown', hidden ? 'Hid from the webshop the page' : 'Took the hiding off the webshop page', { hidden })
+  return result
+}
+
+export async function showInShopLists(productId: string, shown: boolean, userId: string): Promise<CopyResult<{ changed: boolean }>> {
+  const result = await setCatalogueVisible({ productId, shown })
+  if (result.ok && result.value.changed) await record(productId, userId, 'shop_lists_changed', shown ? 'Put back into the shop lists' : 'Kept out of the shop lists', { catalogueVisible: shown })
   return result
 }
 
