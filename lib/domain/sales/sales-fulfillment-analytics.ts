@@ -55,7 +55,8 @@ import {
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder, notHistoricalOrderWhere } from '@/lib/analytics/historical-orders'
 import { owedDespatchOrderIdsFrom } from '@/lib/analytics/historical-orders-server'
-import { countCostEstimates, estimatedCostNote, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
+import { countCostEstimates, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { loadUnshippedCostEstimates } from '@/lib/analytics/unshipped-cost-server'
 
 const DEFAULT_PAGE_SIZE = 100

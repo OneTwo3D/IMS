@@ -136,7 +136,7 @@ test('a role without cost permission gets no estimate, count or flag', async () 
 })
 
 test('the note and the chart tooltip say what is estimated and what is left out', async () => {
-  const { estimatedCostNote } = await import('@/lib/analytics/unshipped-cost')
+  const { estimatedCostNote } = await import('@/lib/analytics/unshipped-cost-note')
   assert.equal(estimatedCostNote(29, 3), 'Includes estimated cost for 29 orders not shipped yet. 3 orders left out: no cost known.')
   assert.equal(estimatedCostNote(1, 0), 'Includes estimated cost for 1 order not shipped yet.')
   assert.equal(estimatedCostNote(0, 1), '1 order left out: no cost known.')

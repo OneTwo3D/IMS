@@ -19,7 +19,7 @@ import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
 import { boundSuffix, boundDisclosureSentence, receivableBoundPrefix, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
-import { estimatedCostNote } from '@/lib/analytics/unshipped-cost'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
 type FilterRule = { id: string; field: string; operator: string; value: string }

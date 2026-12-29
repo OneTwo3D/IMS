@@ -15,7 +15,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { roundDecimalString, sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
-import { estimatedCostNote } from '@/lib/analytics/unshipped-cost'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import type { ProfitabilityFyFigures, ProfitabilityRow, ProfitabilitySummary } from '@/app/actions/product-profitability'
 import { buildGuardedCsv } from '@/lib/csv-escape'
 import {

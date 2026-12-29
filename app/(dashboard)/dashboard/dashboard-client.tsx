@@ -22,7 +22,7 @@ import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
-import { estimatedCostNote } from '@/lib/analytics/unshipped-cost'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
 
 type Props = {
