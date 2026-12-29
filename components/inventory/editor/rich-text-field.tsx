@@ -380,7 +380,7 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
                   <img src={picture.thumb} alt="" width={80} height={80} className="h-20 w-20 object-contain" />
                   {/* The name of the button holds what is read on it, after what it does. */}
                   <span className="sr-only">Insert {picture.name}: </span>
-                  <span className="break-all text-muted-foreground">{picture.alt || `No alt text in ${language}`}</span>
+                  <span className="wrap-anywhere text-muted-foreground">{picture.alt || `No alt text in ${language}`}</span>
                 </button>
               </li>
             ))}
@@ -579,7 +579,7 @@ function Locked({ html, picture, onRemove }: { html: string; picture?: TextPictu
       {/* The staff address of the same file: the editor page loads nothing from the public one. */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       {picture ? <img src={picture.thumb} alt={picture.alt} width={160} height={160} className="my-1 max-h-40 w-auto object-contain" /> : null}
-      {excerpt ? <p className="mt-1 break-all text-muted-foreground">{excerpt}</p> : null}
+      {excerpt ? <p className="mt-1 wrap-anywhere text-muted-foreground">{excerpt}</p> : null}
       {onRemove ? (
         <>
           <Button type="button" size="sm" variant="outline" className="mt-1" onClick={() => setRemoving(true)}>Remove picture from the text</Button>

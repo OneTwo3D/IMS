@@ -98,7 +98,7 @@ export function PictureDetails(props: PictureProps & { item: MediaItem }) {
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img src={thumbnail(item)} alt="" width={160} height={160} className="h-40 w-40 rounded border bg-muted object-contain" />
       <div className="min-w-0 space-y-2">
-        <p className="break-all text-sm">
+        <p className="wrap-anywhere text-sm">
           <a className="underline" href={`/api/product-media/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.name}</a>
           <span className="text-muted-foreground"> ({size(item.bytes)}){item.shareIn.length > 0 ? `, share picture in ${item.shareIn.map((each) => LANGUAGE_NAMES[each]).join(', ')}` : ''}</span>
         </p>
@@ -126,7 +126,7 @@ export function PictureDetails(props: PictureProps & { item: MediaItem }) {
         onOpenChange={setDeleting}
         title={`Remove ${item.name}?`}
         description={<>
-          <p className="break-all">The picture is removed from this product. Nothing that is published changes: the page follows at the next publication.</p>
+          <p className="wrap-anywhere">The picture is removed from this product. Nothing that is published changes: the page follows at the next publication.</p>
           {deleteWarning(item.textIn) ? <p>{deleteWarning(item.textIn)}</p> : null}
         </>}
         confirmLabel="Remove picture"

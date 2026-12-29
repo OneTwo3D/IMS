@@ -57,7 +57,7 @@ export function SeoPanel({ fields, onChange, readOnly, disabled = false, shopHos
     <div className="space-y-4">
       <div className="space-y-0.5 rounded-md border p-3" aria-label="Preview in Google" role="group">
         <p className="text-xs text-muted-foreground">Preview in Google</p>
-        <p className="break-all text-xs text-muted-foreground">{shopHost ?? 'the webshop'} › … › {fields.slug}</p>
+        <p className="wrap-anywhere text-xs text-muted-foreground">{shopHost ?? 'the webshop'} › … › {fields.slug}</p>
         <p className="text-lg text-primary">{fields.seo.titleOverride || fields.name}</p>
         <p className="text-sm">{description}</p>
       </div>
@@ -79,7 +79,7 @@ export function SeoPanel({ fields, onChange, readOnly, disabled = false, shopHos
               <img src={shared.src} alt="" width={64} height={64} className="h-16 w-16 rounded border bg-muted object-contain" />
             ) : null}
             <div className="text-sm">
-              <p className="break-all">{fields.seo.shareImageMediaId ? (chosen?.label ?? 'A picture that is gone') : 'Product picture'}</p>
+              <p className="wrap-anywhere">{fields.seo.shareImageMediaId ? (chosen?.label ?? 'A picture that is gone') : 'Product picture'}</p>
               <button type="button" id="copy-share" className="underline" aria-expanded={choosing} disabled={off('seo.shareImageMediaId')} onClick={() => setChoosing(!choosing)}>Choose another</button>
             </div>
           </div>

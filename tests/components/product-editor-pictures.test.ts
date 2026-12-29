@@ -50,7 +50,7 @@ test('a picture’s dialog has the file name, size, alt text of the open languag
   const { PictureDetails } = await import('@/components/inventory/editor/gallery')
   const long = `${'x'.repeat(200)}.webp`
   const markup = html(React.createElement(PictureDetails, { ...base, locale: 'de', item: picture('two', { name: long, shareIn: ['de'] }), items: [items[0]!, picture('two', { name: long }), items[2]!], drafts: { 'two:de': { base: '', value: 'Vorne' } } }))
-  assert.match(markup, new RegExp(`class="[^"]*break-all[^"]*"[^>]*>[^<]*<a[^>]*>${long}</a>`))
+  assert.match(markup, new RegExp(`class="[^"]*wrap-anywhere[^"]*"[^>]*>[^<]*<a[^>]*>${long}</a>`))
   assert.match(text(markup), /2 KB.*share picture in German/)
   assert.match(text(markup), /Alt text \(German\)/)
   assert.match(markup, /value="Vorne"/)

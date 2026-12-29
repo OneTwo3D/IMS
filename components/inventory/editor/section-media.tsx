@@ -73,12 +73,12 @@ export function SectionMedia(props: MediaSectionProps) {
             return (
               <li key={item.id} className="flex flex-wrap items-start gap-3 rounded-md border p-3">
                 <div className="min-w-0 flex-1 space-y-2">
-                  <p className="break-all text-sm">
+                  <p className="wrap-anywhere text-sm">
                     <a className="underline" href={`/api/product-media/${encodeURIComponent(item.id)}`} download={item.name}>{item.name}</a>
                     <span className="text-muted-foreground"> ({size(item.bytes)})</span>
                   </p>
                   <div className="space-y-1">
-                    <Label htmlFor={id} className="break-all">Title of {item.name}</Label>
+                    <Label htmlFor={id} className="wrap-anywhere">Title of {item.name}</Label>
                     <div className="flex flex-wrap gap-2">
                       <Input id={id} className="min-w-0 flex-1" value={draft?.value ?? stored} disabled={textsReadOnly} onChange={(event) => props.onText(item, event.target.value)} />
                       <Button type="button" size="sm" variant="outline" focusableWhenDisabled className="aria-disabled:pointer-events-none aria-disabled:opacity-50" disabled={disabled || textsReadOnly || !draft} onClick={() => props.onSaveText(item)}>Save title</Button>

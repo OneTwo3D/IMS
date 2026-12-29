@@ -37,7 +37,7 @@ export function NameAndAddress({ fields, onChange, readOnly, disabled = false, s
         </div>
       ) : (
         <p className="text-sm text-muted-foreground">
-          Address: {shopHost ?? 'the webshop'}/…/<strong className="break-all text-foreground">{fields.slug}</strong>{' '}
+          Address: {shopHost ?? 'the webshop'}/…/<strong className="wrap-anywhere text-foreground">{fields.slug}</strong>{' '}
           <button type="button" id="copy-slug-edit" className="underline" aria-label="Edit the address" disabled={off('slug')} onClick={() => { asked.current = true; setEditing(true) }}>Edit</button>
         </p>
       )}
