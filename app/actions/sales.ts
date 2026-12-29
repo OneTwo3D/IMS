@@ -131,7 +131,7 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { creditNoteLineFacts } from '@/lib/domain/sales/credit-note-display'
 import { refundSafeguards } from '@/lib/domain/sales/refund-target-balances'
-import { readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
+import { euVatSchemeSnapshotOn, readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
 import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
 import { decimalToNumber } from '@/lib/decimal'
 import { addMoney, compareDecimal, currencyMinorUnits, ledgerAmountEpsilon, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -183,7 +183,7 @@ import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
 import { readRefundClosingFacts } from '@/lib/domain/sales/refund-closing-facts'
-import { resolveSchemePostingSnapshot } from '@/lib/domain/sales/refund-scheme-posting'
+import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
@@ -1265,8 +1265,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const partlyShipped = await isOrderPartlyShipped(db, id)
   const refundBeforeCancel = await readRefundBeforeCancel(db, id)
   const refundLeft = refundLeftToOffer(so, so.refunds)
-  // What the dialog needs to show the same figure with VAT as the writer for a refund that takes the last of the order. A scheme order states its own.
-  const refundClosing = (await resolveSchemePostingSnapshot(db, id)).scheme ? null : await readRefundClosingFacts(db, id, so)
+  // What the dialog needs to show the same figure with VAT as the writer for a refund that takes the last of the order. A scheme refund states its own, decided as the writer decides it.
+  const refundClosing = (await resolveRefundScheme(db, id, await euVatSchemeSnapshotOn(accountingSettingsForCn))).treated ? null : await readRefundClosingFacts(db, id, so)
   const storeCredit = await readOrderStoreCredit(db, id)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 

@@ -273,7 +273,8 @@ export function buildRefundRequest(
   /** The order discount the server adds back (negative amounts), at the order's default rate; zeros when there is none. */
   discountReversal: RefundAmounts
   total: RefundAmounts
-  /** What `total.gross` differs by from the lines' own rounding, because it is what is left of the order (`closingGross`); 0 otherwise. */
+  /** What `total.gross` differs by from the lines' own rounding, because it is what is left of the order (`closingGross`); 0 otherwise. It is
+   *  rounding, not VAT: `total.vat` stays the lines' own, so net + VAT + this is the gross. */
   closingAdjustment: number
 } {
   const perLine: Record<string, RefundAmounts> = {}
@@ -347,9 +348,10 @@ export function buildRefundRequest(
   const total = sumRefundAmounts([...Object.values(perLine), discountReversal, ...(shipping ? [shipping] : [])])
   if (order.closing && lines.length > 0) {
     const minorUnits = order.currencyMinorUnits ?? 2
-    const figure = closingGross({ ...order.closing, thisNet: total.net, thisGross: ownRoundingGross(rated, minorUnits), thisParts: rated.length, minorUnits })
+    const thisGross = ownRoundingGross(rated, minorUnits)
+    const figure = closingGross({ ...order.closing, thisNet: total.net, thisGross, thisParts: rated.length, minorUnits })
     if (figure.applies) {
-      return { lines, perLine, discountReversal, total: { net: total.net, vat: roundTo(figure.gross - total.net, minorUnits), gross: figure.gross }, closingAdjustment: figure.adjustment }
+      return { lines, perLine, discountReversal, total: { net: total.net, vat: roundTo(thisGross - total.net, minorUnits), gross: figure.gross }, closingAdjustment: figure.adjustment }
     }
   }
   return { lines, perLine, discountReversal, total, closingAdjustment: 0 }

@@ -354,6 +354,18 @@ test('[db] no closing figure on a scheme refund, nor after one', { skip }, async
   const [first, second] = all(after)
   await refundUnder(after.id, [first!], true)
   assert.equal(await refundUnder(after.id, [second!], false), undefined)
+  // The order page decides with the same function, so its preview and the writer agree: unstamped with evidence of a scheme sale, and the switch off.
+  const { resolveRefundScheme } = await import('../../lib/domain/sales/refund-scheme-posting')
+  const unstamped = await s.order(spec)
+  assert.equal((await resolveRefundScheme(s.db, unstamped.id, true)).treated, false, 'no evidence: an ordinary order')
+  await s.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: unstamped.id, status: 'SYNCED', payload: { _euVatTreatment: { applied: true } } } })
+  assert.equal((await resolveRefundScheme(s.db, unstamped.id, true)).treated, true)
+  assert.equal((await resolveRefundScheme(s.db, unstamped.id, false)).treated, false, 'the switch is off: written as an ordinary refund')
+  assert.equal(await refundUnder(unstamped.id, all(unstamped), true), undefined)
+  const off = await s.order(spec)
+  await scheme(off.id)
+  assert.equal((await resolveRefundScheme(s.db, off.id, false)).treated, false)
+  assert.equal((await refundUnder(off.id, all(off), false))?.grossForeign, 49.98)
 })
 
 test('[db] a deleted refund is not counted, even while its lines are still there', { skip }, async (t) => {

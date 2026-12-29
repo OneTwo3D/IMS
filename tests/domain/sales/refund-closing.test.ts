@@ -55,14 +55,21 @@ const order = { taxRatePercent: 0.2, fxRateToBase: 1, lines: ['a', 'b', 'c', 'd'
 
 test('the dialog shows the figure the server takes: the whole order at once, and the last line of four', () => {
   const once = buildRefundRequest({ ...order, closing: { ...facts, priorNet: 0, priorGross: 0, priorParts: 0 } }, order.lines.map((l) => ({ lineId: l.id, qty: 1 })))
-  assert.deepEqual(once.total, { net: 83.32, vat: 16.64, gross: 99.96 })
+  assert.deepEqual(once.total, { net: 83.32, vat: 16.68, gross: 99.96 })
   assert.equal(once.closingAdjustment, -0.04)
   const priorRefundLines = ['a', 'b', 'c'].map((id) => ({ salesOrderLineId: id, qty: 1, totalForeign: 20.83, totalBase: 20.83, lineKind: 'sale' }))
   const fourth = buildRefundRequest({ ...order, priorRefundLines, closing: facts }, [{ lineId: 'd', qty: 1 }])
-  assert.deepEqual(fourth.total, { net: 20.83, vat: 4.13, gross: 24.96 })
+  assert.deepEqual(fourth.total, { net: 20.83, vat: 4.17, gross: 24.96 })
   // Without the facts, and where the refund closes nothing, the figure is the lines' own.
   assert.equal(buildRefundRequest({ ...order, priorRefundLines }, [{ lineId: 'd', qty: 1 }]).total.gross, 25)
   assert.equal(buildRefundRequest({ ...order, closing: { ...facts, priorNet: 0, priorGross: 0, priorParts: 0 } }, [{ lineId: 'a', qty: 1 }]).total.gross, 25)
+})
+
+test('the closing difference is rounding, not VAT: a reverse-charge refund closed a penny down shows no VAT', () => {
+  const reverse = { ...order, taxRatePercent: 0, lines: [{ ...line('a'), taxForeign: 0, taxRatePercent: 0 }] }
+  const request = buildRefundRequest({ ...reverse, closing: { ...facts, orderGross: 20.82, orderNet: 20.82, netShortfall: 0.01, priorNet: 0, priorGross: 0, priorParts: 0 } }, [{ lineId: 'a', qty: 1 }])
+  assert.deepEqual(request.total, { net: 20.83, vat: 0, gross: 20.82 })
+  assert.equal(request.closingAdjustment, -0.01)
 })
 
 const header = {

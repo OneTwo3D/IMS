@@ -408,7 +408,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
           {request.discountReversal.net !== 0 && (
             <span className="text-xs text-muted-foreground">Order discount reversed: {formatMoney(request.discountReversal.gross, sym)} incl. VAT (net {formatMoney(request.discountReversal.net, sym)}), added by the server</span>
           )}
-          <span className="text-xs text-muted-foreground">Net {formatMoney(totalRefund.net, sym)} + VAT {formatMoney(totalRefund.vat, sym)}</span>
+          <span className="text-xs text-muted-foreground">Net {formatMoney(totalRefund.net, sym)} + VAT {formatMoney(totalRefund.vat, sym)}{request.closingAdjustment !== 0 ? ` + rounding ${formatMoney(request.closingAdjustment, sym)}` : ''}</span>
           <span className="font-medium">{request.closingAdjustment !== 0 ? 'Refund total' : 'Credit note total'} (incl. VAT): {formatMoney(totalRefund.gross, sym)}</span>
           {request.closingAdjustment !== 0 && (
             <span className="text-xs text-muted-foreground" data-testid="refund-closing-adjustment">This takes the last of the order, so it is what is left of the order&apos;s total ({formatMoney(request.closingAdjustment, sym)} rounding). The credit note may still show the figure before this adjustment.</span>
