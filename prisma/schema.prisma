@@ -2930,6 +2930,7 @@ model SalesOrder {
   @@index([status])
   @@index([status, updatedAt(sort: Desc)], map: "sales_orders_status_updatedAt_idx")
   @@index([createdAt])
+  @@index([externalCreatedAt])
   /// A customer's timeline: their orders newest first (CRM). Built CONCURRENTLY in its own migration.
   @@index([customerId, createdAt(sort: Desc)], map: "sales_orders_customerId_createdAt_idx")
   // o3d-0qoo: "which orders are in batch <ref>" — the reverse of the delete guard's lookup.
@@ -3206,6 +3207,9 @@ model SalesOrderRefund {
   /// The entries of a refund that waits, and the order marks as they were before it (lib/domain/sales/refund-settlement.ts). NULL: the refund never waited.
   heldEntries     Json?      @map("held_entries")
   refundedAt      DateTime   @default(now())
+  /// When the SHOP made the refund (`date_created_gmt`). NULL for a refund made in IMS, and for one imported before the column existed until
+  /// scripts/backfill-refund-shop-dates.ts fills it. Read by REPORTS only (else `refundedAt`); credit note days and the daily batch keep `refundedAt`.
+  shopRefundedAt  DateTime?  @map("shop_refunded_at")
   createdAt       DateTime   @default(now())
   /// SOFT DELETE (owner decision 2026-11-18): set when an operator deletes a refund recorded in error. The row and its credit note
   /// number stay for audit (the lines are hard-deleted and copied whole into the deletion record's `reversal`); every ordinary reader (order refund list, refund status and ceiling, analytics, accounting checks) skips a row with

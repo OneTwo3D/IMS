@@ -40,7 +40,6 @@ import {
   emptyCredits,
   mergeCredits,
   offRowCreditSummary,
-  refundLinesRaisedInPeriodWhere,
   unplacedCreditInterval,
   type CreditBuckets,
 } from '@/lib/domain/sales/refund-credit-buckets'
@@ -53,6 +52,16 @@ import {
   RETURNS_MIXED_BASIS_NOTICE,
 } from '@/lib/analytics/refund-figure-surfaces'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { orderDate, orderDateClause, refundDateClause } from '@/lib/domain/sales/order-period'
+import {
+  DELETED_PRODUCT_PREFIX,
+  isDeletedProductLine,
+  isFeeLine,
+  lineLabel,
+  orderSplit,
+  splitRefund,
+  type FigureRefundLine,
+} from '@/lib/domain/sales/order-figures'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder, notHistoricalOrderWhere } from '@/lib/analytics/historical-orders'
 import { owedDespatchOrderIdsFrom } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
@@ -333,6 +342,9 @@ type SalesOrderLineRow = {
   sku: string | null
   description: string
   qty: DecimalInput
+  /** With `sku` and `productId`, what tells a duty or fee line from goods (order-figures.ts). */
+  externalLineItemId?: number | null
+  wclcFeeKind?: string | null
   /**
    * o3d-4gh9: the line's PINNED fulfilment requirements (o3d-kouj). Optional in the type because
    * `lineFulfillmentRequirements` treats an absent snapshot as "expand the current graph", which is
@@ -370,6 +382,9 @@ type SalesOrderRow = {
   customerName: string | null
   customerEmail: string | null
   createdAt: Date
+  externalCreatedAt?: Date | null
+  storeCreditForeign?: DecimalInput | null
+  fxRateToBase?: DecimalInput | null
   expectedDelivery: Date | null
   paidAt: Date | null
   totalForeign: DecimalInput
@@ -447,6 +462,7 @@ type OrderRefundRow = {
   totalForeign: DecimalInput
   /** NET / GROSS / null. Governs what the two totals above MEAN. */
   totalsBasis: string | null
+  lines?: Array<FigureRefundLine & { totalForeign?: DecimalInput | null }>
 }
 
 /**
@@ -466,7 +482,10 @@ async function loadOrderRefunds(client: SalesFulfillmentAnalyticsClient, orderId
   if (orderIds.length === 0) return []
   const rows = await client.salesOrderRefund.findMany({
     where: { orderId: { in: [...new Set(orderIds)] }, deletedAt: null },
-    select: { orderId: true, totalBase: true, totalForeign: true, totalsBasis: true },
+    select: {
+      orderId: true, totalBase: true, totalForeign: true, totalsBasis: true,
+      lines: { select: { salesOrderLineId: true, productId: true, lineKind: true, totalBase: true, totalForeign: true, chargedTaxForeign: true, postedTaxRate: true } },
+    },
     take: SOURCE_ROW_LIMIT + 1,
   }) as OrderRefundRow[]
   assertSourceLimit(rows.length, SOURCE_ROW_LIMIT, 'Sales analytics refund source rows')
@@ -529,6 +548,7 @@ type ShipmentRow = {
   order: {
     id: string
     createdAt: Date
+    externalCreatedAt?: Date | null
     expectedDelivery: Date | null
     lines: Array<{ id: string; productId: string | null; qty: DecimalInput; fulfillmentRequirements?: unknown }>
   }
@@ -660,7 +680,7 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
   return client.salesOrder.findMany({
     where: {
       ...INVOICED_ORDER_WHERE,
-      createdAt: { gte: window.dateFrom, lt: window.dateToExclusive },
+      AND: [orderDateClause({ gte: window.dateFrom, lt: window.dateToExclusive })],
     },
     select: {
       id: true,
@@ -670,6 +690,9 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
       customerName: true,
       customerEmail: true,
       createdAt: true,
+      externalCreatedAt: true,
+      storeCreditForeign: true,
+      fxRateToBase: true,
       expectedDelivery: true,
       paidAt: true,
       refundStatus: true,
@@ -686,6 +709,8 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
           id: true,
           productId: true,
           sku: true,
+          externalLineItemId: true,
+          wclcFeeKind: true,
           description: true,
           qty: true,
           totalForeign: true,
@@ -724,6 +749,9 @@ async function loadSalesOrdersByIds(client: SalesFulfillmentAnalyticsClient, ord
       customerName: true,
       customerEmail: true,
       createdAt: true,
+      externalCreatedAt: true,
+      storeCreditForeign: true,
+      fxRateToBase: true,
       expectedDelivery: true,
       paidAt: true,
       totalForeign: true,
@@ -738,6 +766,8 @@ async function loadSalesOrdersByIds(client: SalesFulfillmentAnalyticsClient, ord
           id: true,
           productId: true,
           sku: true,
+          externalLineItemId: true,
+          wclcFeeKind: true,
           description: true,
           qty: true,
           totalForeign: true,
@@ -768,22 +798,69 @@ function allocatedOrderAmount(orderAmount: DecimalInput, lineAmount: DecimalInpu
   return toDecimal(orderAmount).mul(fallbackShare)
 }
 
+/** An order in the report's currency mode: the stored base figures, or the stored foreign ones under the same names. */
+function orderInMode(order: SalesOrderRow, mode: SalesCurrencyMode) {
+  if (mode !== 'foreign') return order
+  return {
+    ...order,
+    totalBase: order.totalForeign,
+    taxBase: order.taxForeign,
+    shippingBase: order.shippingForeign,
+    fxRateToBase: 1,
+    lines: order.lines.map((line) => ({ ...line, totalBase: line.totalForeign, taxBase: line.taxForeign })),
+  }
+}
+
+function refundInMode(refund: OrderRefundRow, mode: SalesCurrencyMode): OrderRefundRow {
+  if (mode !== 'foreign') return refund
+  return { ...refund, totalBase: refund.totalForeign, lines: (refund.lines ?? []).map((line) => ({ ...line, totalBase: line.totalForeign ?? 0 })) }
+}
+
+type OrderCredit = {
+  /** Refunds of GOODS: excluding VAT (basis NET), and any the stored figures cannot convert, on their own basis. */
+  goods: Array<{ basis: string | null; amount: Prisma.Decimal }>
+  /** Refunds of shipping, duty and fees, excluding VAT. */
+  shippingAndFees: Prisma.Decimal
+}
+
+/** An order's refunds as the reports subtract them: excluding VAT, goods apart from shipping, duty and fees. */
+function orderCredit(order: { totalBase: DecimalInput; taxBase: DecimalInput; lines: SalesOrderLineRow[] }, refunds: OrderRefundRow[]): OrderCredit {
+  const feeLineIds = new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id))
+  const credit: OrderCredit = { goods: [], shippingAndFees: new Prisma.Decimal(0) }
+  for (const refund of refunds) {
+    const split = splitRefund(refund, { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds })
+    if (!split.goods.isZero()) credit.goods.push({ basis: 'NET', amount: split.goods })
+    if (!split.unconverted.isZero()) credit.goods.push({ basis: refund.totalsBasis, amount: split.unconverted })
+    credit.shippingAndFees = credit.shippingAndFees.add(split.shipping).add(split.fees)
+  }
+  return credit
+}
+
+/**
+ * WHY A FIGURE IS NOT EXACT, IN WORDS: the sentence the report states beside an "at most" figure.
+ */
+function unsubtractedRefundNotice(label: string, published: string, credits: CreditBuckets): string[] {
+  const left = [credits.gross, credits.unknown].filter((amount) => !amount.isZero())
+  if (left.length === 0) return []
+  const amount = credits.gross.add(credits.unknown)
+  const ceiling = credits.gross.gte(0) && credits.unknown.gte(0)
+  return [`${label} is ${ceiling ? 'at most' : 'about'} ${published}, because refunds of ${moneyString(amount)} could not be subtracted: they are recorded including VAT, or on a basis nobody recorded, and IMS holds no VAT figure to convert them.`]
+}
+
 export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {}, deps?: SalesFulfillmentAnalyticsDeps): Promise<SalesAnalyticsReport<SalesReportRow>> {
   const client = clientFromDeps(deps)
   const generatedAt = nowFromDeps(deps)
   const baseCurrency = await baseCurrencyFromDeps(deps)
   const window = period(filters, generatedAt)
-  const rowsByKey = new Map<string, SalesReportRow & { revenueDecimal: Prisma.Decimal; taxDecimal: Prisma.Decimal; shippingDecimal: Prisma.Decimal; discountDecimal: Prisma.Decimal; credits: CreditBuckets; orderIds: Set<string> }>()
+  type Group = SalesReportRow & { revenueDecimal: Prisma.Decimal; taxDecimal: Prisma.Decimal; shippingDecimal: Prisma.Decimal; discountDecimal: Prisma.Decimal; credits: CreditBuckets; orderIds: Set<string> }
+  const rowsByKey = new Map<string, Group>()
   const orders = await loadSalesOrders(client, filters, window)
   assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'Sales analytics source orders')
   const grouping = groupBy(filters)
   const mode = currencyMode(filters)
   // o3d-kyey: the credit raised against these orders, WHENEVER it was raised. The report's rows are
-  // an ORDER COHORT (orders created in the window), so its refund-aware figure is "what these orders
-  // were finally worth" — the same reading `getProductSalesStats` takes, and the reason neither
-  // filters credits by `refundedAt`. Attributed by order id and then, in the product/category views,
-  // spread across that order's lines by line value: the report's OWN allocation rule, already used
-  // for tax, shipping and discount, which is what keeps the credit total reconciling to the refunds.
+  // an ORDER COHORT (orders placed in the window), so its refund-aware figure is "what these orders
+  // were finally worth" — the same reading `getProductSalesStats` takes.
   const refunds = await loadOrderRefunds(client, orders.map((order) => order.id))
   const refundsByOrder = new Map<string, OrderRefundRow[]>()
   for (const refund of refunds) {
@@ -791,116 +868,100 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     if (existing) existing.push(refund)
     else refundsByOrder.set(refund.orderId, [refund])
   }
-  const creditAmount = (refund: OrderRefundRow) => mode === 'foreign' ? refund.totalForeign : refund.totalBase
+  const zero = () => new Prisma.Decimal(0)
+  // Totals are summed over ORDERS, not rows: an order with no goods line still has shipping, fees and VAT.
+  const totals = { revenue: zero(), tax: zero(), shipping: zero(), fees: zero(), orderTotal: zero(), discount: zero(), shippingAndFeesRefunded: zero(), credits: emptyCredits() }
 
-  for (const order of orders) {
+  function group(key: string, label: string, currency: string): Group {
+    const current = rowsByKey.get(key) ?? {
+      key,
+      label,
+      groupBy: grouping,
+      currency,
+      orderCount: 0,
+      lineCount: 0,
+      revenue: '0',
+      tax: '0',
+      shipping: '0',
+      discount: '0',
+      netRevenue: '0',
+      netRevenueBound: 'exact' as const,
+      refundsGrossBasis: '0',
+      refundsNetBasis: '0',
+      refundsUnknownBasis: '0',
+      revenueDecimal: zero(),
+      taxDecimal: zero(),
+      shippingDecimal: zero(),
+      discountDecimal: zero(),
+      credits: emptyCredits(),
+      orderIds: new Set<string>(),
+    }
+    rowsByKey.set(key, current)
+    return current
+  }
+
+  for (const stored of orders) {
+    const order = orderInMode(stored, mode)
+    const split = orderSplit(order)
+    const credit = orderCredit(order, (refundsByOrder.get(stored.id) ?? []).map((refund) => refundInMode(refund, mode)))
+    const goodsLines = order.lines.map((line, index) => ({ line, goods: split.lineGoods[index]! })).filter(({ line }) => !isFeeLine(line))
+    const discount = goodsLines.reduce((sum, { line }) => sum.add(toDecimal(line.discountAmount)), toDecimal(order.discountAmount))
+    totals.revenue = totals.revenue.add(split.goods)
+    totals.tax = totals.tax.add(split.vat)
+    totals.shipping = totals.shipping.add(split.shipping)
+    totals.fees = totals.fees.add(split.fees)
+    totals.orderTotal = totals.orderTotal.add(split.total)
+    totals.discount = totals.discount.add(discount)
+    totals.shippingAndFeesRefunded = totals.shippingAndFeesRefunded.add(credit.shippingAndFees)
+    for (const entry of credit.goods) addCredit(totals.credits, entry.basis, entry.amount)
+    const currencyKey = mode === 'foreign' ? `:${order.currency}` : ''
+    const currency = mode === 'foreign' ? order.currency : baseCurrency
+
     if (grouping === 'customer' || grouping === 'channel') {
-      const currencyKey = mode === 'foreign' ? `:${order.currency}` : ''
       const key = grouping === 'customer'
         ? `${order.customerId ?? (order.customerEmail ? `guest-email:${order.customerEmail.toLowerCase()}` : `guest-name:${customerName(order)}`)}${currencyKey}`
         : `${channel(order)}${currencyKey}`
-      const label = grouping === 'customer' ? customerName(order) : channel(order)
-      const current = rowsByKey.get(key) ?? {
-        key,
-        label,
-        groupBy: grouping,
-        currency: mode === 'foreign' ? order.currency : baseCurrency,
-        orderCount: 0,
-        lineCount: 0,
-        revenue: '0',
-        tax: '0',
-        shipping: '0',
-        discount: '0',
-        netRevenue: '0',
-        netRevenueBound: 'exact',
-        refundsGrossBasis: '0',
-        refundsNetBasis: '0',
-        refundsUnknownBasis: '0',
-        revenueDecimal: new Prisma.Decimal(0),
-        taxDecimal: new Prisma.Decimal(0),
-        shippingDecimal: new Prisma.Decimal(0),
-        discountDecimal: new Prisma.Decimal(0),
-        credits: emptyCredits(),
-        orderIds: new Set<string>(),
-      }
+      const current = group(key, grouping === 'customer' ? customerName(order) : channel(order), currency)
       current.orderIds.add(order.id)
       current.orderCount = current.orderIds.size
-      current.lineCount += order.lines.length
-      for (const refund of refundsByOrder.get(order.id) ?? []) addCredit(current.credits, refund.totalsBasis, creditAmount(refund))
-      current.revenueDecimal = current.revenueDecimal.add(toDecimal(mode === 'foreign' ? order.totalForeign : order.totalBase))
-      current.taxDecimal = current.taxDecimal.add(toDecimal(mode === 'foreign' ? order.taxForeign : order.taxBase))
-      current.shippingDecimal = current.shippingDecimal.add(toDecimal(mode === 'foreign' ? order.shippingForeign : order.shippingBase))
-      // The order's WHOLE discount: the order-level field PLUS what the lines carry. Adding only the
-      // order-level field made a WooCommerce coupon report as zero here while the product/category
-      // grouping below (which reads line discounts) reported the full amount — the same order, two
-      // answers. It is also simply wrong for a native order with a per-line markdown (o3d-y14).
-      current.discountDecimal = current.discountDecimal.add(
-        order.lines.reduce((sum, line) => sum.add(toDecimal(line.discountAmount)), toDecimal(order.discountAmount)),
-      )
-      current.currency = current.currency === (mode === 'foreign' ? order.currency : baseCurrency) ? current.currency : 'Multiple'
-      rowsByKey.set(key, current)
+      current.lineCount += goodsLines.length
+      for (const entry of credit.goods) addCredit(current.credits, entry.basis, entry.amount)
+      current.revenueDecimal = current.revenueDecimal.add(split.goods)
+      current.taxDecimal = current.taxDecimal.add(split.vat)
+      current.shippingDecimal = current.shippingDecimal.add(split.shipping)
+      current.discountDecimal = current.discountDecimal.add(discount)
+      current.currency = current.currency === currency ? current.currency : 'Multiple'
       continue
     }
 
-    const lineTotal = orderLineTotal(order, mode)
-    const fallbackShare = order.lines.length > 0 ? new Prisma.Decimal(1).div(order.lines.length) : new Prisma.Decimal(0)
-    for (const line of order.lines) {
-      const currencyKey = mode === 'foreign' ? `:${order.currency}` : ''
-      const key = `${grouping === 'category' ? (line.product?.category?.name ?? 'Uncategorised') : (line.productId ?? `sku:${line.sku ?? line.description}`)}${currencyKey}`
-      const label = grouping === 'category' ? key : `${line.sku ?? line.product?.sku ?? 'No SKU'} ${line.product?.name ?? line.description}`.trim()
-      const lineAmount = mode === 'foreign' ? line.totalForeign : line.totalBase
-      const current = rowsByKey.get(key) ?? {
-        key,
-        label,
-        groupBy: grouping,
-        currency: mode === 'foreign' ? order.currency : baseCurrency,
-        orderCount: 0,
-        lineCount: 0,
-        revenue: '0',
-        tax: '0',
-        shipping: '0',
-        discount: '0',
-        netRevenue: '0',
-        netRevenueBound: 'exact',
-        refundsGrossBasis: '0',
-        refundsNetBasis: '0',
-        refundsUnknownBasis: '0',
-        revenueDecimal: new Prisma.Decimal(0),
-        taxDecimal: new Prisma.Decimal(0),
-        shippingDecimal: new Prisma.Decimal(0),
-        discountDecimal: new Prisma.Decimal(0),
-        credits: emptyCredits(),
-        orderIds: new Set<string>(),
-      }
+    const lineTotal = goodsLines.reduce((sum, { goods }) => sum.add(goods), zero())
+    const fallbackShare = goodsLines.length > 0 ? new Prisma.Decimal(1).div(goodsLines.length) : zero()
+    for (const { line, goods } of goodsLines) {
+      const deleted = isDeletedProductLine(line)
+      const identity = line.productId ?? (deleted ? `deleted:${line.description}` : `sku:${line.sku ?? line.description}`)
+      const key = `${grouping === 'category' ? (line.product?.category?.name ?? 'Uncategorised') : identity}${currencyKey}`
+      const label = grouping === 'category'
+        ? key
+        : deleted
+          ? `${DELETED_PRODUCT_PREFIX}${line.description}`
+          : `${line.sku ?? line.product?.sku ?? 'No SKU'} ${line.product?.name ?? line.description}`.trim()
+      const current = group(key, label, currency)
       current.orderIds.add(order.id)
       current.orderCount = current.orderIds.size
       current.lineCount += 1
-      // This line's share of the order's credit, allocated by line value exactly as revenue, tax,
-      // shipping and discount are above. Allocating a GROSS credit by EX-VAT line value is the same
-      // approximation the report already makes for the order-level tax and shipping it apportions;
-      // it is exact whenever the order carries one rate, and the whole credit reaches SOME row of
-      // the order either way, so the grand total is unaffected by how it splits.
-      for (const refund of refundsByOrder.get(order.id) ?? []) {
-        addCredit(current.credits, refund.totalsBasis, allocatedOrderAmount(creditAmount(refund), lineAmount, lineTotal, fallbackShare))
-      }
-      current.revenueDecimal = current.revenueDecimal.add(allocatedOrderAmount(mode === 'foreign' ? order.totalForeign : order.totalBase, lineAmount, lineTotal, fallbackShare))
-      current.taxDecimal = current.taxDecimal.add(allocatedOrderAmount(mode === 'foreign' ? order.taxForeign : order.taxBase, lineAmount, lineTotal, fallbackShare))
-      current.shippingDecimal = current.shippingDecimal.add(allocatedOrderAmount(mode === 'foreign' ? order.shippingForeign : order.shippingBase, lineAmount, lineTotal, fallbackShare))
-      // The line's own discount PLUS this line's share of any order-level residual — the same whole
-      // that the customer/channel grouping above reports, allocated the way revenue, tax and shipping
-      // already are. Reading only the line field omitted a retained unallocated coupon, so the same
-      // orders reported different discount totals purely as a function of grouping (o3d-3gp).
-      current.discountDecimal = current.discountDecimal.add(
-        toDecimal(line.discountAmount).add(allocatedOrderAmount(order.discountAmount, lineAmount, lineTotal, fallbackShare)),
-      )
-      current.currency = current.currency === (mode === 'foreign' ? order.currency : baseCurrency) ? current.currency : 'Multiple'
-      rowsByKey.set(key, current)
+      // This line's share of the order's refunds, shipping, VAT and order discount, by line value.
+      const share = (amount: DecimalInput) => allocatedOrderAmount(amount, goods, lineTotal, fallbackShare)
+      for (const entry of credit.goods) addCredit(current.credits, entry.basis, share(entry.amount))
+      current.revenueDecimal = current.revenueDecimal.add(goods)
+      current.taxDecimal = current.taxDecimal.add(share(split.vat))
+      current.shippingDecimal = current.shippingDecimal.add(share(split.shipping))
+      current.discountDecimal = current.discountDecimal.add(toDecimal(line.discountAmount).add(share(order.discountAmount)))
+      current.currency = current.currency === currency ? current.currency : 'Multiple'
     }
   }
 
-  // Revenue here is `SalesOrder.totalBase` (or totalForeign), which is VAT-INCLUSIVE, so GROSS is
-  // the basis every net figure below is on and the GROSS-basis credit is the comparable one.
-  const FIGURE_BASIS = 'GROSS' as const
+  // Revenue is goods excluding VAT, so NET is the basis and the refunds converted to it are subtracted.
+  const FIGURE_BASIS = 'NET' as const
   const rows = [...rowsByKey.values()]
     .map((row) => {
       const currency = row.currency === 'Multiple' ? baseCurrency : row.currency
@@ -928,28 +989,14 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
         refundsUnknownBasis: moneyString(row.credits.unknown, currency),
       }
     })
-    // Ranked on the refund-aware figure. Ranking on `revenue` put a group that credited everything
-    // back above one that kept a smaller sale, which is the ordering defect o3d-kyey names.
     .sort((a, b) => toDecimal(b.netRevenue).cmp(a.netRevenue) || a.label.localeCompare(b.label))
 
-  const totals = [...rowsByKey.values()].reduce(
-    (total, row) => {
-      mergeCredits(total.credits, row.credits)
-      return {
-        revenue: total.revenue.add(row.revenueDecimal),
-        tax: total.tax.add(row.taxDecimal),
-        shipping: total.shipping.add(row.shippingDecimal),
-        discount: total.discount.add(row.discountDecimal),
-        credits: total.credits,
-      }
-    },
-    { revenue: new Prisma.Decimal(0), tax: new Prisma.Decimal(0), shipping: new Prisma.Decimal(0), discount: new Prisma.Decimal(0), credits: emptyCredits() },
-  )
   const paged = paginate(rows, filters, deps?.paginate !== false)
   const totalsNetRevenueBound = netLinearFigureBoundDecimal({
     basisComplete: creditBasisComplete(totals.credits, FIGURE_BASIS),
     unplacedCredit: unplacedCreditInterval(totals.credits, FIGURE_BASIS),
   })
+  const totalNetRevenue = boundedMoneyString(totals.revenue.sub(comparableCredit(totals.credits, FIGURE_BASIS)), baseCurrency, totalsNetRevenueBound)
 
   return {
     generatedAt: generatedAt.toISOString(),
@@ -961,15 +1008,20 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
       revenue: moneyString(totals.revenue, baseCurrency),
       tax: moneyString(totals.tax, baseCurrency),
       shipping: moneyString(totals.shipping, baseCurrency),
+      dutyAndFees: moneyString(totals.fees, baseCurrency),
+      orderTotal: moneyString(totals.orderTotal, baseCurrency),
       discount: moneyString(totals.discount, baseCurrency),
-      netRevenue: boundedMoneyString(totals.revenue.sub(comparableCredit(totals.credits, FIGURE_BASIS)), baseCurrency, totalsNetRevenueBound),
+      netRevenue: totalNetRevenue,
       netRevenueBound: totalsNetRevenueBound,
+      shippingAndFeesRefunded: moneyString(totals.shippingAndFeesRefunded, baseCurrency),
       refundsGrossBasis: moneyString(totals.credits.gross, baseCurrency),
       refundsNetBasis: moneyString(totals.credits.net, baseCurrency),
       refundsUnknownBasis: moneyString(totals.credits.unknown, baseCurrency),
     },
     notices: [
-      'Sales totals exclude cancelled orders. Product/category views allocate order-level totals across lines by line value so grand totals reconcile to SalesOrder totals.',
+      ...unsubtractedRefundNotice('Net revenue', totalNetRevenue, totals.credits),
+      'Orders are counted on the day the shop took them. Cancelled orders are left out.',
+      'Revenue is goods sold, excluding VAT, after discounts. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately. Revenue + shipping + duty and fees + VAT is the order total.',
       REFUND_BASIS_NOTICE_SALES,
       mode === 'foreign' ? 'Foreign-currency product/category rows are split by original order currency; customer/channel rows show Multiple when a group contains more than one original currency.' : `Base-currency rows use ${baseCurrency} amounts recorded on the order.`,
     ],
@@ -1468,6 +1520,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     orderIds: Set<string>
   }
   const groups = new Map<string, CustomerGroup>()
+  let totalDutyAndFees = new Prisma.Decimal(0)
+  let totalShipping = new Prisma.Decimal(0)
   for (const order of orders) {
     // Through the same function the notice's `group=` is printed from, so the label the operator is
     // sent after is the identity the row was actually grouped under and not a re-derivation of it.
@@ -1503,9 +1557,14 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       profitExcludedOrderCount: 0,
       orderIds: new Set<string>(),
     }
+    const split = orderSplit(order)
+    const orderRefunds = refundsByOrder.get(order.id) ?? []
+    const credit = orderCredit(order, orderRefunds)
+    totalDutyAndFees = totalDutyAndFees.add(split.fees)
+    totalShipping = totalShipping.add(split.shipping)
     current.orderIds.add(order.id)
     current.orderCount = current.orderIds.size
-    current.revenue = current.revenue.add(toDecimal(order.totalBase))
+    current.revenue = current.revenue.add(split.goods)
     // The EX-VAT revenue gross profit is measured against. `SalesOrder.totalBase` is VAT-INCLUSIVE
     // and `CogsEntry.totalCostBase` is ex-tax, so the old `totalBase - cogs` was a subtraction
     // between two different units and overstated profit by the whole VAT on every taxable order.
@@ -1519,7 +1578,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     if (historical) current.profitExcludedOrderCount += 1
     if (!leftOut) {
       current.profitOrderIds.add(order.id)
-      current.revenueExVat = current.revenueExVat.add(toDecimal(order.totalBase).sub(toDecimal(order.taxBase)))
+      current.revenueExVat = current.revenueExVat.add(split.goods)
     }
     // A MISSING COST IS NOT A ZERO COST, AND A PARTIAL COST IS NOT A COMPLETE ONE.
     //
@@ -1573,16 +1632,21 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       // downgrading it to `incomplete` would send the operator after the wrong thing.
       current.costEvidence = 'incomplete'
     }
-    const orderRefunds = refundsByOrder.get(order.id) ?? []
-    for (const refund of orderRefunds) {
-      addCredit(current.credits, refund.totalsBasis, refund.totalBase)
-      if (!leftOut) addCredit(current.profitCredits, refund.totalsBasis, refund.totalBase)
+    for (const entry of credit.goods) {
+      addCredit(current.credits, entry.basis, entry.amount)
+      if (!leftOut) addCredit(current.profitCredits, entry.basis, entry.amount)
     }
     if (!order.paidAt) {
       current.arExposure = current.arExposure.add(toDecimal(order.totalBase))
       // Only an UNPAID order's credit reduces exposure: a credit note against an order already paid
       // is a debt to the customer, not less money owed by them.
-      for (const refund of orderRefunds) addCredit(current.unpaidCredits, refund.totalsBasis, refund.totalBase)
+      // What is owed includes VAT, so here the credit is taken INCLUDING it.
+      const feeLineIds = new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id))
+      for (const refund of orderRefunds) {
+        const gross = splitRefund(refund, { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds }, 'GROSS')
+        addCredit(current.unpaidCredits, 'GROSS', gross.goods.add(gross.shipping).add(gross.fees))
+        addCredit(current.unpaidCredits, refund.totalsBasis, gross.unconverted)
+      }
     }
     groups.set(key, current)
   }
@@ -1607,7 +1671,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   }
   const netRevenueByGroup = new Map<string, Prisma.Decimal>()
   for (const [key, group] of groups) {
-    const netRevenue = group.revenue.sub(comparableCredit(group.credits, 'GROSS'))
+    const netRevenue = group.revenue.sub(comparableCredit(group.credits, 'NET'))
     netRevenueByGroup.set(key, netRevenue)
     period_.revenue = period_.revenue.add(group.revenue)
     period_.netRevenue = period_.netRevenue.add(netRevenue)
@@ -1627,7 +1691,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   }
   // A ratio is bounded by the WHOLE report's completeness, not the row's: a row with no unplaced
   // credit of its own still had its denominator moved by another row's.
-  const shareBound = shareFigureBound({ reportBasisComplete: creditBasisComplete(period_.credits, 'GROSS') })
+  const shareBound = shareFigureBound({ reportBasisComplete: creditBasisComplete(period_.credits, 'NET') })
 
   const rows: CustomerReportRow[] = [...groups.entries()]
     .map(([key, row]) => {
@@ -1639,8 +1703,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       // The single derivation of the decision from the reason — see `CustomerReportRow.costEvidence`.
       const costCaptured = costEvidence === 'complete'
       const netRevenueBaseBound = netLinearFigureBoundDecimal({
-        basisComplete: creditBasisComplete(row.credits, 'GROSS'),
-        unplacedCredit: unplacedCreditInterval(row.credits, 'GROSS'),
+        basisComplete: creditBasisComplete(row.credits, 'NET'),
+        unplacedCredit: unplacedCreditInterval(row.credits, 'NET'),
       })
       const exVatBound = netLinearFigureBoundDecimal({
         basisComplete: creditBasisComplete(row.profitCredits, 'NET'),
@@ -1690,8 +1754,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   const inconsistentCustomers = rows.filter((row) => row.costEvidence === 'inconsistent').map(inconsistentCustomerLabel)
   const paged = paginate(rows, filters, deps?.paginate !== false)
   const totalNetRevenueBound = netLinearFigureBoundDecimal({
-    basisComplete: creditBasisComplete(period_.credits, 'GROSS'),
-    unplacedCredit: unplacedCreditInterval(period_.credits, 'GROSS'),
+    basisComplete: creditBasisComplete(period_.credits, 'NET'),
+    unplacedCredit: unplacedCreditInterval(period_.credits, 'NET'),
   })
   const totalExVatBound = netLinearFigureBoundDecimal({
     basisComplete: creditBasisComplete(period_.capturedProfitCredits, 'NET'),
@@ -1719,6 +1783,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       grossProfitBase: boundedMoneyString(period_.grossProfit, baseCurrency, totalExVatBound),
       grossProfitBaseBound: totalExVatBound,
       costCapturedRows: String(period_.costCapturedRows),
+      dutyAndFees: moneyString(totalDutyAndFees, baseCurrency),
+      shipping: moneyString(totalShipping, baseCurrency),
       profitExcludedOrders: String(period_.profitExcludedOrders),
       // Travels beside the count it is NOT part of: an inconsistent customer is withheld like an
       // incomplete one, and unlike one it will still be withheld next month if nobody acts.
@@ -1730,7 +1796,9 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       refundsUnknownBasis: moneyString(period_.credits.unknown, baseCurrency),
     },
     notices: [
-      'AR exposure is unpaid sales-order totalBase for the selected period, less the gross-basis credit raised against those unpaid orders. COGS comes from CogsEntry rows linked to SALE_DISPATCH movements.',
+      ...unsubtractedRefundNotice('Net revenue', boundedMoneyString(period_.netRevenue, baseCurrency, totalNetRevenueBound), period_.credits),
+      'Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the period. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately.',
+      'AR exposure is unpaid sales-order totalBase (including VAT) for the selected period, less the refunds against those unpaid orders including VAT. COGS comes from CogsEntry rows linked to SALE_DISPATCH movements.',
       `Gross profit is withheld for a customer with an in-period order whose posted cost does not cover the revenue it is measured against — no COGS posted in the period, not every ordered stock unit dispatched within it, or a dispatch costed for more units than it moved — and the period total covers ${period_.costCapturedRows} of ${groups.size} customers. A missing cost is not a zero cost, and a partially dispatched order's cost is not the whole order's cost.`,
       // Named separately, and only when there is one: it is the cause an operator has to ACT on,
       // and the only one of the three that will still be here next month if nobody does.
@@ -2014,6 +2082,8 @@ function orderCostCoverage(order: SalesOrderRow, dispatchedQtyByLine: Map<string
   for (const line of order.lines) {
     const ordered = toDecimal(line.qty)
     if (ordered.lte(0)) continue
+    // A duty or fee line is not a sale: it has no goods and no cost to wait for.
+    if (isFeeLine(line)) continue
     if (!line.productId || !line.product) return 'incomplete'
     if (line.product.type === ProductType.NON_INVENTORY) {
       sawNonStock = true
@@ -2087,14 +2157,20 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   const marginRefundLines = await client.salesOrderRefundLine.findMany({
     // The shared period clause (`refund-credit-buckets.ts`), so this report and the COGS report cannot
     // drift on which period a credit belongs to. o3d-rv4a r2 is what that drift looks like.
-    where: { AND: [refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } } }] },
+    // The shop's refund date (order-period.ts), and goods only: a refund of shipping, duty or a fee is not goods.
+    where: { refund: { AND: [refundDateClause({ gte: window.dateFrom, lt: window.dateToExclusive })], deletedAt: null, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } } },
     select: {
       productId: true,
+      lineKind: true,
+      salesOrderLineId: true,
       totalBase: true,
+      totalForeign: true,
+      chargedTaxForeign: true,
+      postedTaxRate: true,
       // The sales line the credit reverses. Its product is the bucket the revenue was booked into;
       // for a KIT it differs from the refund line's own product, exactly as in marginCogsBucket.
-      salesOrderLine: { select: { productId: true } },
-      refund: { select: { totalsBasis: true } },
+      salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
+      refund: { select: { totalsBasis: true, order: { select: { totalBase: true, taxBase: true } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as MarginRefundLineRow[]
@@ -2125,8 +2201,11 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
     lineIds: new Set<string>(),
   })
   const groups = new Map<string, MarginGroup>()
+  let dutyAndFees = new Prisma.Decimal(0)
   for (const order of orders) {
-    for (const line of order.lines) {
+    const split = orderSplit(order)
+    dutyAndFees = dutyAndFees.add(split.fees)
+    for (const [lineIndex, line] of order.lines.entries()) {
       if (!line.productId || !cogsProductIds.has(line.productId)) continue
       const key = line.productId ?? `sku:${line.sku ?? line.description}`
       const current = groups.get(key) ?? emptyMarginGroup(
@@ -2139,7 +2218,8 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       current.lineCount = current.lineIds.size
       const dispatchedQty = dispatchedQtyByLine.get(`${line.id}|${line.productId}`) ?? new Prisma.Decimal(0)
       const lineQty = toDecimal(line.qty)
-      const unitRevenue = lineQty.gt(0) ? toDecimal(line.totalBase).div(lineQty) : new Prisma.Decimal(0)
+      // After the order-level discount too.
+      const unitRevenue = lineQty.gt(0) ? split.lineGoods[lineIndex]!.div(lineQty) : new Prisma.Decimal(0)
       current.revenue = current.revenue.add(unitRevenue.mul(dispatchedQty))
       groups.set(key, current)
     }
@@ -2168,10 +2248,16 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   const refundsUnattributed = emptyCredits()
   const refundsOutsideReport = emptyCredits()
   for (const refundLine of marginRefundLines) {
+    const feeLine = refundLine.salesOrderLine && isFeeLine({ ...refundLine.salesOrderLine })
+    const feeLineIds = new Set(feeLine && refundLine.salesOrderLineId ? [refundLine.salesOrderLineId] : [])
+    const orderFacts = refundLine.refund.order ?? { totalBase: 0, taxBase: 1 }
+    const net = splitRefund({ totalBase: refundLine.totalBase, totalForeign: refundLine.totalForeign, totalsBasis: refundLine.refund.totalsBasis, lines: [refundLine] }, { ...orderFacts, feeLineIds })
+    const goods = net.goods.add(net.unconverted)
+    if (goods.isZero()) continue
     const productId = refundLine.salesOrderLine?.productId ?? refundLine.productId
     const target = productId ? groups.get(productId) : undefined
     const buckets = target ? target.credits : productId ? refundsOutsideReport : refundsUnattributed
-    addCredit(buckets, refundLine.refund.totalsBasis, refundLine.totalBase)
+    addCredit(buckets, net.unconverted.isZero() ? 'NET' : refundLine.refund.totalsBasis, goods)
   }
   // Line revenue here is `SalesOrderLine.totalBase`, which is ex-VAT, so this report's basis is NET
   // and the NET-basis credit is the comparable one. Every net figure is computed from the UNROUNDED
@@ -2260,6 +2346,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       revenueBase: boundedMoneyString(totalRevenue, baseCurrency, totalLinearBound),
       revenueBaseBound: totalLinearBound,
       cogsBase: moneyString(totalCogs, baseCurrency),
+      dutyAndFees: moneyString(dutyAndFees, baseCurrency),
       grossProfitBase: boundedMoneyString(totalGrossProfit, baseCurrency, totalLinearBound),
       grossProfitBaseBound: totalLinearBound,
       marginPct: boundedPctString(totalGrossProfit, totalRevenue, totalMarginPctBound),
@@ -2284,6 +2371,8 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       'Margin rows are product-level buckets: COGS is grouped by the sales line product behind the dispatch (the movement product for unlinked rows) and revenue is grouped from sales-order lines for COGS-linked orders. Duplicate SKU lines share the same product bucket; this report is not line-level COGS attribution.',
       'Line revenue is prorated to the quantity each line dispatched within the window (via the shipment-line link on dispatch movements), so a line shipped across periods books only its in-window revenue against in-window COGS.',
     'Kit lines are converted from component dispatch quantities to whole ordered units through the fulfillment-requirement graph, so a kit contributes revenue in the same units its line is priced in.',
+      'Revenue is goods excluding VAT, after discounts. Shipping is not in it. Duty and fees charged on these orders are not sales and are shown separately.',
+      ...unsubtractedRefundNotice('Revenue', boundedMoneyString(totalRevenue, baseCurrency, totalLinearBound), reportCredits),
       REFUND_BASIS_NOTICE_GROSS_MARGIN,
     ],
   }
@@ -2677,7 +2766,7 @@ export async function getFulfillmentAnalyticsReport(filters: SalesAnalyticsFilte
       // o3d-4kfh r5 left open when it stopped freezing the catalogue: completed history was still
       // read from the current graph, so editing a KIT rewrote what past orders appeared to require
       // and moved their shipped-coverage figures with it.
-      order: { select: { id: true, createdAt: true, expectedDelivery: true, lines: { select: { id: true, productId: true, qty: true, fulfillmentRequirements: true } } } },
+      order: { select: { id: true, createdAt: true, externalCreatedAt: true, expectedDelivery: true, lines: { select: { id: true, productId: true, qty: true, fulfillmentRequirements: true } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as ShipmentRow[]
@@ -2754,7 +2843,7 @@ export async function getFulfillmentAnalyticsReport(filters: SalesAnalyticsFilte
     orderedQty = orderedQty.add(orderQty)
     shippedQty = shippedQty.add(shipmentQty)
     if (group.shipments.length > 1 || shipmentQty.lt(orderQty)) partialOrders += 1
-    totalDays = totalDays.add(new Prisma.Decimal(firstShipped.getTime() - group.order.createdAt.getTime()).div(86_400_000))
+    totalDays = totalDays.add(new Prisma.Decimal(firstShipped.getTime() - orderDate(group.order).getTime()).div(86_400_000))
   }
   const avgDays = shippedOrders > 0 ? totalDays.div(shippedOrders) : new Prisma.Decimal(0)
   const rows: FulfillmentReportRow[] = [
