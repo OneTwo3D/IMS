@@ -58,7 +58,7 @@ import {
   type StatusChange,
 } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
-import { ownStatusFromShop } from '@/lib/products/shop-status'
+import { kickShopStatusSync, ownStatusFromShop, queueShopStatusSync } from '@/lib/products/shop-status'
 import {
   connectorVariationAdoptionChangesStructure,
   decideConnectorParentWrite,
@@ -1019,7 +1019,7 @@ export async function syncWcProductToIms(
     )
 
     // --- Local writes: all of them, in ONE transaction ---
-    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts, followedParent } = await db.$transaction(
+    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts, followedParent, switchedOffAgain } = await db.$transaction(
       async (tx: Prisma.TransactionClient) => {
         // Fence step 3 (o3d-mlc7): the settings lock comes FIRST, before any per-SKU lock.
         // Both families are taken inside this transaction, so a fixed order between them is
@@ -1077,6 +1077,8 @@ export async function syncWcProductToIms(
         // conflict fails BEFORE any write, and re-checked atomically inside the update itself.
         const parentClaimants = new Set([BigInt(wcProduct.id)])
         if (existing) assertWcRowNotClaimedByAnotherWcObject(existing, parentClaimants)
+        // Components this delivery shows as published: switched off again after the writes.
+        const publishedComponents = new Set<string>()
         // The shop decides the OWN status (from the own one, never an inherited one). The parent row is locked first.
         const ownParentStatus = await lockProductStatus(tx, existing?.parentId ?? null)
         const stored = existing ? (await lockOwnStatuses(tx, [existing.id])).get(existing.id) : undefined
@@ -1084,7 +1086,7 @@ export async function syncWcProductToIms(
           existing
             ? await ownStatusFromShop(tx, existing.id, {
                 shopStatus: wcProduct.status, modifiedGmt: wcProduct.date_modified_gmt, own: stored?.own ?? ownStatusOf(existing), isVariation: false,
-              }, stored)
+              }, stored, publishedComponents)
             : deriveLifecycleStatusFromWooStatus(wcProduct.status),
           ownParentStatus,
         )
@@ -1458,6 +1460,7 @@ export async function syncWcProductToIms(
               pullExclusions,
               excludedVariationCounter,
               storableGtin,
+              publishedComponents,
             ),
           )
         }
@@ -1502,7 +1505,11 @@ export async function syncWcProductToIms(
           }),
         )
 
+        const queued = await queueShopStatusSync(tx, [...publishedComponents])
+        const switchedOffAgain = queued.length === 0 ? [] : await tx.product.findMany({ where: { id: { in: queued } }, select: { id: true, sku: true } })
+
         return {
+          switchedOffAgain,
           syncedProductId: productId,
           syncedSku: productSku,
           customsWarnings,
@@ -1526,6 +1533,18 @@ export async function syncWcProductToIms(
     }
     // Every way into this import (webhook, cron, admin or `sync` action) may queue the warehouse.
     await runStatusChangeSideEffects(followedParent, { warehouse: true })
+    for (const product of switchedOffAgain) {
+      await logActivity({
+        entityType: 'PRODUCT',
+        entityId: product.id,
+        action: 'component_published_in_shop',
+        tag: 'sync',
+        level: 'WARNING',
+        description: `${product.sku} is a Component in IMS but the shop shows it as published, so it is being switched off there again`,
+        resolveUser: false,
+      })
+    }
+    await kickShopStatusSync(switchedOffAgain.map((product) => product.id))
 
     // Customs values IMS could not use (and a defaulted origin on a new row): a durable WARNING the
     // operator can see, never a failure of the import. logActivity swallows its own errors.
@@ -2044,6 +2063,8 @@ async function applyVariations(
   excludedVariationCounter: ExcludedVariationCounter,
   /** The variation's GTIN, or null (and a warning) when another product has its other spelling. */
   storableGtin: (code: string, productId: string | null, rowSku: string) => Promise<string | null>,
+  /** Components this delivery shows as published (lib/products/shop-status.ts). */
+  publishedComponents: Set<string>,
 ): Promise<WcProductStructureConflict[]> {
   const conflicts: WcProductStructureConflict[] = []
   const variationContent: Array<{ productId: string; source: Parameters<typeof storeWcProductContent>[2] }> = []
@@ -2219,7 +2240,7 @@ async function applyVariations(
         heightCm: heightCm ?? existing.heightCm,
         ...lifecycleFields(
           // A row an earlier sibling with the same SKU wrote carries its new status; otherwise the locked one.
-          await ownStatusFromShop(tx, existing.id, { shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true }, storedStatuses.get(existing.id)),
+          await ownStatusFromShop(tx, existing.id, { shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true }, storedStatuses.get(existing.id), publishedComponents),
           parentStatus,
         ),
         ...(preserveType ? {} : { type: 'VARIANT' }),

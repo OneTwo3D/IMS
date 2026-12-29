@@ -14,7 +14,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/product-shop-status.test.ts would have been skipped')
 }
 
-type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
 type ShopObject = { sku: string; status: string; date_modified_gmt: string }
 
 const session = { user: { id: undefined as unknown as string, role: 'ADMIN', name: 'Test', email: 'shop-status@example.test' } }
@@ -62,6 +62,14 @@ mock.module('@/lib/connectors/woocommerce/api', {
       const notFound = { data: null, totalPages: 0, totalItems: 0, error: 'WC API error: 404 woocommerce_rest_product_invalid_id Invalid ID.' }
       // The variations of a product that is not there.
       if (path.endsWith('/variations') && !shop.objects.has(path.slice(0, -'/variations'.length))) return notFound
+      // The variations page a product import reads.
+      if (path.endsWith('/variations') && !params?.sku) {
+        const data = [...shop.objects].filter(([key]) => key.startsWith(`${path}/`)).map(([key, object]) => ({
+          id: Number(key.split('/').pop()), ...object, description: '', regular_price: '', sale_price: '', weight: '',
+          dimensions: { length: '', width: '', height: '' }, image: null, attributes: [], meta_data: [],
+        }))
+        return { data, totalPages: 1, totalItems: data.length }
+      }
       if (params?.sku) {
         const prefix = path === '/products' ? /^\/products\/\d+$/ : new RegExp(`^${path}/\\d+$`)
         const data = [...shop.objects].filter(([key, object]) => prefix.test(key) && object.sku === params.sku)
@@ -194,6 +202,16 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
       id: object.wcId, sku: object.sku, name: object.sku, type: 'simple', status: state.status, date_modified_gmt: state.date_modified_gmt,
       description: '', short_description: '', regular_price: '', sale_price: '', weight: '', dimensions: { length: '', width: '', height: '' },
       images: [], categories: [], attributes: [], meta_data: [], variations: [],
+    } as never)
+    assert.equal(result.success, true, JSON.stringify(result))
+  }
+  /** A shop import of a variable product with its variations. */
+  async function importFamily(parent: { sku: string; wcId: number; path: string }, children: Array<{ wcId: number }>) {
+    const state = shop.objects.get(parent.path)!
+    const result = await syncWcProductToIms({
+      id: parent.wcId, sku: parent.sku, name: parent.sku, type: 'variable', status: state.status, date_modified_gmt: state.date_modified_gmt,
+      description: '', short_description: '', regular_price: '', sale_price: '', weight: '', dimensions: { length: '', width: '', height: '' },
+      images: [], categories: [], attributes: [], meta_data: [], variations: children.map((child) => child.wcId),
     } as never)
     assert.equal(result.success, true, JSON.stringify(result))
   }
@@ -593,8 +611,127 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     for (let i = 0; i < 1000 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
     assert.ok(condition(), 'timed out waiting')
   }
-  const jobsOf = async (id: string) => (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === id)
   const runFor = (id: string) => processWcProductStatusJobs({ productIds: [id], limit: 10 })
+
+  const logged = (id: string) => db.activityLog.count({ where: { entityId: id, action: 'component_published_in_shop' } })
+  const jobsFor = async (id: string) => (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === id)
+
+  await t.test('Component drafts the shop product with the status alone, and Active publishes it again', async () => {
+    const p = await simple()
+    await setStatus(p.id, 'COMPONENT')
+    await drain()
+    assert.deepEqual(putsTo(p), [{ status: 'draft' }])
+    assert.ok((await row(p.id)).shopHiddenByImsAt)
+    await setStatus(p.id, 'ACTIVE')
+    await drain()
+    assert.deepEqual(putsTo(p), [{ status: 'draft' }, { status: 'publish' }])
+    assert.equal((await row(p.id)).shopHiddenByImsAt, null)
+  })
+
+  await t.test('a Component drafted in the shop by hand is not published when it comes back to Active', async () => {
+    const p = await simple('ACTIVE', 'draft')
+    await setStatus(p.id, 'COMPONENT')
+    await drain()
+    await setStatus(p.id, 'ACTIVE')
+    await drain()
+    assert.deepEqual(putsTo(p), [])
+  })
+
+  await t.test('the shop never changes a Component: a draft there does not make it Draft', async () => {
+    const p = await simple('COMPONENT', 'draft')
+    await importShop(p)
+    assert.equal((await row(p.id)).lifecycleStatus, 'COMPONENT')
+    assert.equal((await row(p.id)).ownLifecycleStatus, 'COMPONENT')
+    assert.deepEqual(await jobsFor(p.id), [])
+    assert.equal(await logged(p.id), 0)
+  })
+
+  await t.test('a Component published in the shop stays a Component, is switched off again, and our own draft queues nothing', async () => {
+    const p = await simple()
+    await setStatus(p.id, 'COMPONENT')
+    await drain()
+    const published = { ...shop.objects.get(p.path)!, status: 'publish' }
+    changeByHand(p, 'publish')
+    await importShop(p)
+    assert.equal((await row(p.id)).lifecycleStatus, 'COMPONENT', 'publish does not make it Active')
+    assert.equal(await logged(p.id), 1)
+    assert.equal((await jobsFor(p.id)).length, 2)
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+    assert.ok((await row(p.id)).shopHiddenByImsAt)
+
+    await importShop(p)
+    assert.equal((await jobsFor(p.id)).length, 2, 'the draft IMS set queues nothing')
+
+    // A delivery made before IMS's last write says nothing about the status now.
+    const current = shop.objects.get(p.path)!
+    shop.objects.set(p.path, { ...published, date_modified_gmt: '2025-01-01T00:00:00' })
+    await importShop(p)
+    shop.objects.set(p.path, current)
+    assert.equal((await jobsFor(p.id)).length, 2)
+    assert.equal(await logged(p.id), 1)
+  })
+
+  await t.test('a variation that is a Component under an Active parent goes private, and is switched off again if published', async () => {
+    const { parent, children: [component, other] } = await family('ACTIVE', 'ACTIVE')
+    await setStatus(component!.id, 'COMPONENT')
+    await drain()
+    assert.equal(shopStatus(component!), 'private')
+    assert.equal(shopStatus(other!), 'publish')
+
+    changeByHand(component!, 'publish')
+    await importFamily(parent, [component!, other!])
+    assert.equal((await row(component!.id)).lifecycleStatus, 'COMPONENT')
+    assert.equal(await logged(component!.id), 1)
+    assert.equal(await logged(other!.id), 0)
+    await drain()
+    assert.equal(shopStatus(component!), 'private')
+
+    await importFamily(parent, [component!, other!])
+    assert.equal((await jobsFor(component!.id)).length, 2, 'private is what IMS set')
+    assert.equal(await logged(component!.id), 1)
+  })
+
+  await t.test('variations of a Component parent show Component, keep their own status, and only the parent is drafted', async () => {
+    const { parent, children: [child] } = await family('ACTIVE')
+    await setStatus(parent.id, 'COMPONENT')
+    assert.equal((await row(child!.id)).lifecycleStatus, 'COMPONENT')
+    assert.equal((await row(child!.id)).ownLifecycleStatus, 'ACTIVE')
+    await drain()
+    assert.equal(shopStatus(parent), 'draft')
+    assert.deepEqual(putsTo(child!), [])
+    await importFamily(parent, [child!])
+    assert.equal(await logged(child!.id), 0)
+    assert.equal((await row(child!.id)).ownLifecycleStatus, 'ACTIVE', 'the publish of a variation under a drafted parent changes nothing')
+  })
+
+  await t.test('a Component that was never in the shop: nothing is sent or created', async () => {
+    const sku = `${RUN}-NEW`
+    const product = await db.product.create({ data: { sku, name: sku, type: 'SIMPLE' } })
+    const before = shop.puts.length
+    const objects = shop.objects.size
+    await setStatus(product.id, 'COMPONENT')
+    await drain()
+    assert.equal(shop.puts.length, before)
+    assert.equal(shop.objects.size, objects)
+    assert.deepEqual((await jobsFor(product.id)).map((j) => j.status), ['SUCCEEDED'])
+  })
+
+  await t.test('a CSV bulk edit to Component drafts it, and the automatic archive leaves it', async () => {
+    const p = await simple()
+    const store = createProductCsvStore(db)
+    const found = (await store.findProductsBySku([p.sku]))[0]!
+    const columns = (await import('@/lib/products/csv-roundtrip/columns')).PRODUCT_CSV_COLUMNS.filter((c) => c.key === 'lifecycleStatus')
+    const written = await store.writeBatch([{
+      id: found.id, sku: found.sku, expectedUpdatedAt: found.updatedAt,
+      changes: [{ column: 'lifecycleStatus', label: 'Lifecycle status', field: 'lifecycleStatus', from: 'ACTIVE', to: 'COMPONENT', value: 'COMPONENT' }],
+    }], columns)
+    assert.equal(written.written, 1)
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+    await archiveExhaustedEolProducts()
+    assert.equal((await row(p.id)).lifecycleStatus, 'COMPONENT')
+  })
 
   await t.test('CONCURRENT: restored while the archive write is on the wire, the show job waits and the product ends published', async () => {
     await drain()
@@ -607,7 +744,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
       await setStatus(p.id, 'ACTIVE')
       const meanwhile = await runFor(p.id)
       assert.equal(meanwhile.claimed, 0, 'one attempt per product at a time')
-      const waiting = (await jobsOf(p.id)).at(-1)!
+      const waiting = (await jobsFor(p.id)).at(-1)!
       assert.equal(waiting.status, 'PENDING')
       assert.equal(waiting.attempts, 0)
       assert.ok((await row(p.id)).shopHiddenByImsAt, 'the mark of the write on the wire is kept')
@@ -618,7 +755,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     await drain()
     assert.equal(shopStatus(p), 'publish')
     assert.equal((await row(p.id)).shopHiddenByImsAt, null)
-    assert.deepEqual((await jobsOf(p.id)).map((j) => j.status), ['SUCCEEDED', 'SUCCEEDED'])
+    assert.deepEqual((await jobsFor(p.id)).map((j) => j.status), ['SUCCEEDED', 'SUCCEEDED'])
   })
 
   await t.test('CONCURRENT: two workers claiming two rows of one product at the same instant: one proceeds, the other waits', async () => {
@@ -627,7 +764,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     await setStatus(p.id, 'ARCHIVED')
     await setStatus(p.id, 'ACTIVE')
     await setStatus(p.id, 'ARCHIVED')
-    assert.equal((await jobsOf(p.id)).length, 2, 'precondition: two rows')
+    assert.equal((await jobsFor(p.id)).length, 2, 'precondition: two rows')
     const release = holdWrites()
     let finished = 0
     const workers = [runFor(p.id), runFor(p.id)].map((run) => run.then((summary) => { finished++; return summary }))
@@ -640,7 +777,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     }
     await drain()
     assert.equal(shopStatus(p), 'draft')
-    assert.deepEqual((await jobsOf(p.id)).map((j) => [j.status, j.attempts]), [['SUCCEEDED', 0], ['SUCCEEDED', 0]])
+    assert.deepEqual((await jobsFor(p.id)).map((j) => [j.status, j.attempts]), [['SUCCEEDED', 0], ['SUCCEEDED', 0]])
   })
 
   await t.test('a worker that died blocks only for its lease, and its write is still undone whether it landed or lands late', async () => {
@@ -650,7 +787,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
       await setStatus(p.id, 'ARCHIVED')
       // The worker marked, sent and died.
       const sentAt = new Date(Date.now() - 11 * 60_000)
-      const [dead] = await jobsOf(p.id)
+      const [dead] = await jobsFor(p.id)
       await db.integrationOutbox.update({ where: { id: dead!.id }, data: { status: 'PROCESSING', lockedBy: 'dead', lockedAt: new Date() } })
       await db.product.update({ where: { id: p.id }, data: { shopHiddenByImsAt: sentAt, shopWriteUnconfirmedAt: sentAt } })
       if (landed) changeByHand(p, 'draft')
@@ -680,7 +817,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     }
     await setStatus(p.id, 'ACTIVE')
     await drain()
-    const waiting = (await jobsOf(p.id)).at(-1)!
+    const waiting = (await jobsFor(p.id)).at(-1)!
     assert.equal(waiting.status, 'RETRYABLE_FAILED')
     assert.equal(waiting.attempts, 0)
     changeByHand(p, 'publish')
@@ -707,7 +844,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     }
     await setStatus(p.id, 'ARCHIVED')
     await drain()
-    assert.equal((await jobsOf(p.id)).at(-1)!.status, 'RETRYABLE_FAILED', 'the draft it reads is not final yet')
+    assert.equal((await jobsFor(p.id)).at(-1)!.status, 'RETRYABLE_FAILED', 'the draft it reads is not final yet')
     changeByHand(p, 'publish')
     await drain()
     assert.equal(shopStatus(p), 'draft')
