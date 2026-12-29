@@ -318,3 +318,45 @@ test('every list of the plan and of a run is explained in the documentation', as
   const docs = readFileSync(new URL('../../../docs/product-master.md', import.meta.url), 'utf8')
   for (const list of [...Object.keys(PLAN_LISTS), ...Object.keys(APPLY_LISTS)]) assert.ok(docs.includes(`\`${list}\``), `${list} is not in docs/product-master.md`)
 })
+
+const analyse = async (shop: ReturnType<typeof fixtureShop>) => (await load()).analyseProductMasterImport(shop.port(), { shopHosts: ['shop.example'] })
+
+test('a choice for an attribute the parent does not use for variations is ignored, as the shop does, and counted once per parent', async () => {
+  const shop = world()
+  shop.attribute('pa_colour', 'Colour')
+  shop.attribute('pa_material', 'Material')
+  const red = shop.term('pa_colour', { en: 'Red' })
+  const blue = shop.term('pa_colour', { en: 'Blue' })
+  const pla = shop.term('pa_material', { en: 'PLA' })
+  stored('P', { type: 'VARIABLE' })
+  for (const sku of ['P-1', 'P-2', 'P-3']) stored(sku, { type: 'VARIANT', parentId: 'id-P' })
+  const attributes = (length: string) => [shop.uses('pa_colour', [red.en!, blue.en!], true), shop.uses('pa_material', [pla.en!]), shop.uses('Length', [length])]
+  const ids = shop.family({ sku: 'P', attributes: attributes('1 m') }, ['en', 'de'], (locale) => (locale === 'de' ? { attributes: attributes('ein Meter') } : {}))
+  const choice = (key: string, taxonomy: string | null, term_id: string | null, value: string) => ({ key, taxonomy, term_id, value })
+  const colour = (term: string) => choice('pa_colour', 'pa_colour', term, 'x')
+  for (const locale of ['en', 'de'] as const) {
+    const length = choice('length', null, null, locale === 'en' ? '1 m' : 'falsch')
+    shop.variations(ids[locale]!, [
+      { sku: 'P-1', variation_values: [colour(red.en!), choice('pa_material', 'pa_material', null, ''), length] },
+      { sku: 'P-2', variation_values: [colour(blue.en!), choice('gone', null, null, '9 m'), choice('pa_material', 'pa_material', pla.en!, 'pla')] },
+      // Only leftovers: the attribute it needs has no choice.
+      { sku: 'P-3', variation_values: [choice('pa_material', 'pa_material', pla.en!, 'pla'), choice('length', null, null, '7 m')] },
+    ])
+  }
+  // Another product uses the own attribute for variations, so it has values, and their translations come from the variations of products that do.
+  stored('Q')
+  shop.family({ sku: 'Q', attributes: [shop.uses('Length', ['1 m'], true)] }, ['en'])
+  const { plan: result, intents } = await analyse(shop)
+  const [family] = intents.families
+  assert.deepEqual(family!.variants.map((variant) => [variant.sku, variant.holds.map((hold) => hold.attribute)]), [['P-1', ['pa_colour']], ['P-2', ['pa_colour']], ['P-3', []]])
+  assert.deepEqual(lines(result, 'noValues').map((line) => line.split(' ')[0]), ['P-3'])
+  assert.equal(result.findings.leftoverChoices.length, 1)
+  listed(result, 'leftoverChoices', /^P \(P en\): 6 choices of its variations .*gone, Length, Material/)
+  const length = intents.attributes.find((attribute) => attribute.key === 'own:length')!
+  assert.deepEqual([length.usedForVariations, [...length.values.keys()]], [true, ['1-m']])
+  // Nor does a leftover choice pair a translation.
+  assert.equal(length.values.get('1-m')!.label.de, undefined)
+  const { NEEDS_PERSON } = await load()
+  assert.ok(!NEEDS_PERSON.includes('leftoverChoices'))
+})
+

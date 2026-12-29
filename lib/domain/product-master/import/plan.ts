@@ -37,6 +37,7 @@ export const PLAN_LISTS = {
   ambiguousNames: 'variant names that read, or may read, as more than one combination: no values from the name',
   repeatedValues: 'variants with the same values as another variant of the product',
   noValues: 'variants that get no values',
+  leftoverChoices: 'choices of variations for attributes their parent does not use for variations (ignored, as the shop ignores them)',
   notAssigned: 'what a product holds that is not written, because not all of it can be matched',
   storedDiffers: 'stored attributes that differ from what the shop says (type, use for variations, translations)',
   ownTranslationsDiffer: "translations of a product's own attributes that differ between products (the most frequent is taken)",
@@ -194,6 +195,8 @@ function joined() {
   return { groups, together }
 }
 const lower = (text: string | undefined) => (text ?? '').trim().toLowerCase()
+/** The choices of a variation that count: those for an attribute its parent uses for variations. The shop ignores the others, which are left over from an earlier set-up. */
+const choicesFor = (parent: WooProductRead, variation: WooProductRead) => variation.variationValues.filter((choice) => parent.attributes.some((each) => each.variation && each.key === choice.key))
 const file = (url: string) => url.split(/[?#]/)[0]!.split('/').pop() || 'picture'
 const hex = /^#[0-9a-fA-F]{6}$/
 
@@ -544,7 +547,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       return pairs.map((pair) => {
         const found = new Map<string, Set<string>>()
         const say = (from: string, to: string) => found.set(codeOf(from), (found.get(codeOf(from)) ?? new Set()).add(to))
-        for (const variation of variationsOf(read)) {
+        // Only an attribute used for variations is chosen by them: a left-over choice pairs nothing.
+        for (const variation of pair.english.variation ? variationsOf(read) : []) {
           const other = variation.sku?.trim() ? bySku.get(variation.sku.trim()) : undefined
           const [from, to] = [chosen(variation, pair.english), other && chosen(other, pair.translated)]
           if (from && to) say(from, to)
@@ -570,7 +574,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     for (const attribute of read.attributes.filter((each) => each.taxonomy === null)) {
       const code = codeOf(attribute.name)
       needed.add(code)
-      const chosen = variationsOf(read).flatMap((variation) => variation.variationValues.filter((choice) => choice.key === attribute.key && choice.taxonomy === null && choice.value).map((choice) => choice.value))
+      const chosen = variationsOf(read).flatMap((variation) => choicesFor(read, variation).filter((choice) => choice.key === attribute.key && choice.taxonomy === null && choice.value).map((choice) => choice.value))
       for (const value of [...attribute.values, ...chosen]) needed.add(`${code}\n${codeOf(value)}`)
     }
   }
@@ -588,7 +592,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       entry.used ||= attribute.variation
       for (const value of attribute.values) ownValue(entry, value)
       for (const variation of variationsOf(product.read)) {
-        for (const choice of variation.variationValues) if (choice.key === attribute.key && choice.taxonomy === null && choice.value) ownValue(entry, choice.value)
+        for (const choice of choicesFor(product.read, variation)) if (choice.key === attribute.key && choice.taxonomy === null && choice.value) ownValue(entry, choice.value)
       }
     }
     for (const { locale, english, translated, values } of paired(product)) {
@@ -854,11 +858,12 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   /** What a variation chose, by the variation the shop has: its values, never its name. All of them, or none (M4). */
   const choicesOf = (subject: string, parent: WooProductRead, variation: WooProductRead): Holding[] => {
     const holds: Holding[] = []
-    let whole = variation.variationValues.length >= parent.attributes.filter((each) => each.variation).length
-    if (!whole && variation.variationValues.length > 0) note('noValues', subject, 'the shop gives a value for only some of the attributes: none is written')
-    for (const choice of variation.variationValues) {
-      const attribute = parent.attributes.find((each) => each.key === choice.key)
-      const key = choice.taxonomy ?? (attribute ? `own:${codeOf(attribute.name)}` : '')
+    const choices = choicesFor(parent, variation)
+    let whole = parent.attributes.every((each) => !each.variation || choices.some((choice) => choice.key === each.key))
+    if (!whole && choices.length > 0) note('noValues', subject, 'the shop gives a value for only some of the attributes: none is written')
+    for (const choice of choices) {
+      const attribute = parent.attributes.find((each) => each.variation && each.key === choice.key)!
+      const key = choice.taxonomy ?? `own:${codeOf(attribute.name)}`
       const intent = attributeOfKey.get(key)
       const what = intent?.label.en ?? choice.key
       if (!choice.value) { note('noValues', subject, `any ${what}: the variation stands for every value, so no value is written`); whole = false; continue }
@@ -920,6 +925,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const variants: ItemIntent[] = []
     const seen = new Set<string>()
     const combinations = new Map<string, string[]>()
+    /** The choices of the variations that are ignored, and what they are for. */
+    const leftover = { choices: 0, names: new Set<string>() }
     for (const variation of variationsOf(read)) {
       const sku = variation.sku?.trim()
       const what = named(sku || `shop variation ${variation.externalId}`, variation.name)
@@ -947,11 +954,16 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         return intent ? [intent] : []
       })
       const holds = choicesOf(what, read, variation)
+      const counted = choicesFor(read, variation)
+      for (const choice of variation.variationValues.filter((each) => !counted.includes(each))) {
+        leftover.choices += 1
+        leftover.names.add((choice.taxonomy && byTaxonomy.get(choice.taxonomy)?.label.en) || (read.attributes.find((each) => each.key === choice.key)?.name ?? choice.key))
+      }
       for (const [locale, each] of [[SOURCE_LOCALE, variation] as const, ...translated]) if (!isPublic(each)) note('unpublishedInShop', `${what} ${locale}`, stateOf(each))
       if (!open) note('unpublishedInShop', what, `its parent is ${stateOf(read)}`)
       if (archived || row.lifecycleStatus === 'ARCHIVED') note('unpublishedInShop', what, 'archived in the IMS')
       if (holds.length === 0) holdBack(row.id, 'it has no values')
-      if (holds.length === 0) note('noValues', what, variation.variationValues.length === 0 ? 'the shop gives no value for it' : 'none of its values is written')
+      if (holds.length === 0) note('noValues', what, counted.length === 0 ? 'the shop gives no value for it' : 'none of its values is written')
       else {
         const key = holds.map((hold) => `${hold.attribute}=${'values' in hold ? hold.values.join() : ''}`).sort().join(' ')
         combinations.set(key, [...(combinations.get(key) ?? []), sku])
@@ -969,6 +981,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         shown: open && isPublic(variation),
       })
     }
+    if (leftover.choices > 0) note('leftoverChoices', subject, `${leftover.choices} choices of its variations are for attributes it does not use for variations, and are ignored: ${[...leftover.names].sort((a, b) => a.localeCompare(b)).join(', ')}`)
     for (const same of combinations.values()) {
       if (same.length < 2) continue
       note('repeatedValues', subject, `${same.join(', ')}: the same values, so none of them gets any`)
