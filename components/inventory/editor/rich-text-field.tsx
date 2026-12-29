@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -8,6 +8,21 @@ import { Label } from '@/components/ui/label'
 import { safePublicAddress } from '@/lib/domain/product-master/copy/sanitise'
 
 import { editedHtml, joinSegments, lockedBlock, pastedHtml, splitRichText, type Segment } from './rich-text-model'
+
+/** The buttons over the field, in their order. The one without a command opens the link form. */
+const COMMANDS: { text: string; name: string; command?: string; argument?: string }[] = [
+  { text: 'Paragraph', name: 'Paragraph', command: 'formatBlock', argument: '<p>' },
+  { text: 'H2', name: 'Heading 2', command: 'formatBlock', argument: '<h2>' },
+  { text: 'H3', name: 'Heading 3', command: 'formatBlock', argument: '<h3>' },
+  { text: 'H4', name: 'Heading 4', command: 'formatBlock', argument: '<h4>' },
+  { text: 'Bold', name: 'Bold', command: 'bold' },
+  { text: 'Italic', name: 'Italic', command: 'italic' },
+  { text: 'Bulleted list', name: 'Bulleted list', command: 'insertUnorderedList' },
+  { text: 'Numbered list', name: 'Numbered list', command: 'insertOrderedList' },
+  { text: 'Link', name: 'Link' },
+  { text: 'Remove link', name: 'Remove link', command: 'unlink' },
+  { text: 'Undo', name: 'Undo', command: 'undo' },
+]
 
 /**
  * THE FORMATTED-TEXT FIELD (R280): a small field of our own on `contentEditable`, with a fixed set of commands. What it takes and gives is `value` and `onChange`, so that a library can
@@ -25,6 +40,8 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
   /** The area last typed in, and where its cursor was: a command from a button works there. */
   const area = useRef<HTMLElement | null>(null)
   const range = useRef<Range | null>(null)
+  const linkAddress = useRef<HTMLInputElement>(null)
+  useEffect(() => { if (linking) linkAddress.current?.focus() }, [linking])
 
   function emit(segments: Segment[]) {
     const next = joinSegments(segments)
@@ -60,6 +77,11 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
     remember()
   }
 
+  function openLink() {
+    remember()
+    setLinking((open) => !open)
+  }
+
   function addLink() {
     const url = safePublicAddress(address) ?? (/^(https?:\/\/|mailto:|tel:)\S+$/i.test(address.trim()) ? address.trim() : null)
     if (!url) return setNotice('A link starts with https://, mailto:, tel: or /.')
@@ -87,32 +109,20 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
     }
   }
 
-  const button = (text: string, run: () => void, name = text) => (
-    <Button type="button" size="sm" variant="outline" aria-label={name} disabled={disabled || source} onMouseDown={(event) => event.preventDefault()} onClick={run}>{text}</Button>
-  )
-
   return (
     <div className="space-y-2" data-rich-text={label}>
       <p className="text-sm font-medium">{label}</p>
       <div role="group" aria-label={`Formatting of ${label}`} className="flex flex-wrap gap-1">
-        {button('Paragraph', () => command('formatBlock', '<p>'))}
-        {button('H2', () => command('formatBlock', '<h2>'), 'Heading 2')}
-        {button('H3', () => command('formatBlock', '<h3>'), 'Heading 3')}
-        {button('H4', () => command('formatBlock', '<h4>'), 'Heading 4')}
-        {button('Bold', () => command('bold'))}
-        {button('Italic', () => command('italic'))}
-        {button('Bulleted list', () => command('insertUnorderedList'))}
-        {button('Numbered list', () => command('insertOrderedList'))}
-        {button('Link', () => { remember(); setLinking((open) => !open) })}
-        {button('Remove link', () => command('unlink'))}
-        {button('Undo', () => command('undo'))}
+        {COMMANDS.map(({ text, name, command: commandName, argument }) => (
+          <Button key={name} type="button" size="sm" variant="outline" aria-label={name} disabled={disabled || source} onMouseDown={(event) => event.preventDefault()} onClick={() => (commandName ? command(commandName, argument) : openLink())}>{text}</Button>
+        ))}
         <Button type="button" size="sm" variant={source ? 'default' : 'outline'} aria-pressed={source} onClick={() => { setSource((on) => !on); setLinking(false); setNotice(null) }}>Source</Button>
       </div>
       {linking && !source ? (
         <div className="flex flex-wrap items-end gap-2">
           <div className="min-w-0 flex-1 space-y-1">
             <Label htmlFor={`link-${label}`}>Link address</Label>
-            <Input id={`link-${label}`} autoFocus value={address} onChange={(event) => setAddress(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addLink() } }} />
+            <Input id={`link-${label}`} ref={linkAddress} value={address} onChange={(event) => setAddress(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addLink() } }} />
           </div>
           <Button type="button" size="sm" onClick={addLink}>Add link</Button>
           <Button type="button" size="sm" variant="ghost" onClick={() => setLinking(false)}>Cancel</Button>
