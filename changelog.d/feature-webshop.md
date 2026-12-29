@@ -210,3 +210,11 @@
 - A term renamed away from a value it shared with another becomes a value of its own.
 - A refused picture redirect holds back a first publication.
 - Also in a run of a part of the shop, a variant gives way to every product's slug.
+
+### Webshop page: nothing typed lost, nothing published unseen
+
+- Taking a language off the webshop page shows again what would go out where the product changed in the meantime.
+
+- A category's webshop texts ask before unsaved text is closed away.
+
+- In the product editor Back and Forward ask before unsaved text is left also on a page come back to, and one press of Back leaves it.

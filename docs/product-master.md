@@ -92,7 +92,8 @@ While WooCommerce masters every group, which is the case today: no text can be c
 | `confirmTranslationChecked` | Takes the out-of-date mark off a translation that a person has checked against the English text |
 | `getPublicationPlan` | What publishing one product or a set would put out now. Writes nothing |
 | `publishProductAction` | Publishes one product or a set of at most 50, only as their plans showed them |
-| `takeLanguageOffPublication` | Takes German, French or Spanish off the published page: the copy becomes a draft that the import leaves a draft, and the product is published without it, with whatever else is approved and waiting; the answer and the activity entry name what else that changed (texts, media, taxonomy, product). Refused for English (hide the product instead), while WooCommerce masters every group, and wherever publishing would be refused; then nothing changes |
+| `getTakeOffPlan` | What taking a language off would publish at the same time, and the token for it. Writes nothing |
+| `takeLanguageOffPublication` | Takes German, French or Spanish off the published page: the copy becomes a draft that the import leaves a draft, and the product is published without it, with whatever else is approved and waiting; the answer and the activity entry name what else that changed (texts, media, taxonomy, product). Refused for English (hide the product instead), while WooCommerce masters every group, and wherever publishing would be refused; then nothing changes. It must carry the token of `getTakeOffPlan`: where what would be published has changed since, it is refused (`conflict`) and nothing changes |
 | `setProductHidden` | Hides the product from the webshop, or takes that off |
 | `setDiscontinuedRule` | The rule and the successor; needs `content` mastered by the IMS. `redirect` needs a successor, and two products cannot redirect to each other |
 | `deleteProductMedia` | Removes a picture or download; needs `media` mastered by the IMS. Refused while a copy or the newest publication uses it as share picture, naming the languages. The files stay, and a publication that names the picture still shows it |
@@ -117,6 +118,7 @@ Saves, approvals, publications and the other changes are written to the activity
 - Webshop categories that somebody else has set since the page was read are not written over: the list is read again.
 - Where the stored copy changed while somebody was typing, both texts are shown and the person chooses; nothing typed is discarded unasked.
 - Sending to review, approving, publishing, hiding, going back to draft, marking as checked and taking a language off are refused by the screen while something on it is not saved. Before a language is taken off, what would be published at the same time is listed.
+- Back and Forward ask also on a page that was left and come back to. One `popstate` listener for the whole application (`components/layout/history-listener.tsx`, in the root layout) is added before the router's and calls the guards registered with it; with none registered it does nothing.
 - A refused address names the product that holds it and offers to publish the products together.
 - A page reached by a navigation inside the application would keep the earlier page's policy, which lets no frame load: the editor loads itself anew then.
 - The preview is framed with `sandbox="allow-same-origin"` and no other token; downloads are offered beside it.
