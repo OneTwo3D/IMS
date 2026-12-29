@@ -8,10 +8,15 @@ import {
   setProductHidden, submitCopyForReview, takeLanguageOffPublication, unlockProductCopyForImport,
 } from '@/app/actions/product-master'
 import { reorderProductMedia } from '@/app/actions/product-media'
+import { setProductAttributes } from '@/app/actions/product-taxonomy'
 import type { PublicationPlan, Published, TakenOff, TakeOffPlan } from '@/lib/domain/product-master/copy/publish'
 import { SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ProductCopyView, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
+import type { AttributeAssignmentInput } from '@/lib/domain/product-master/taxonomy/attributes'
+import type { ProductTaxonomy } from '@/lib/domain/product-master/taxonomy/of-product'
 
+import { attributeDraftChanged, type AttributeDraft } from './attribute-drafts'
+import { AttributesPanel } from './attributes-panel'
 import { Box } from './box'
 import { ConflictPanel } from './conflict-panel'
 import { DiscontinuedRuleForm } from './discontinued-rule'
@@ -21,8 +26,10 @@ import {
 import { FromProductPanel } from './from-product-panel'
 import { Gallery, ProductPicture } from './gallery'
 import { LanguageBox, LanguagePanel, LanguageRoot } from './language-box'
+import { ProductBrand } from './product-brand'
 import { ProductCategories, type ProductCategoriesProps } from './product-categories'
 import { ProductData } from './product-data'
+import { ProductTags } from './product-tags'
 import { PublishBar, type TakeOff } from './publish-bar'
 import { PublishDialog } from './publish-dialog'
 import { RichTextField } from './rich-text-field'
@@ -40,7 +47,12 @@ const ALSO = { texts: 'texts', media: 'pictures and downloads', taxonomy: 'brand
  * The product editor. What is typed is kept here, one draft per language, so that changing language loses nothing; everything else is what the server read (the actions revalidate the
  * page, and a refusal that says the data moved reads it again).
  */
-export function EditorShell({ editor, currency, categories }: { editor: ProductEditor; currency: string; categories: Omit<ProductCategoriesProps, 'productId' | 'readOnly'> | null }) {
+export function EditorShell({ editor, currency, categories, taxonomy }: {
+  editor: ProductEditor
+  currency: string
+  categories: Omit<ProductCategoriesProps, 'productId' | 'readOnly'> | null
+  taxonomy: ProductTaxonomy | null
+}) {
   const router = useRouter()
   // A page's policy is the one of the document it arrived in, and only the editor's own lets it frame the preview: reached by a navigation inside the application, it is loaded anew. At
   // the start of the page, when nothing has been typed.
@@ -64,6 +76,8 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
   /** What the dialog before a publication shows (R295). */
   const [publishing, setPublishing] = useState<{ ids: string[]; plans: PublicationPlan[]; again: string | null } | null>(null)
   const [rulePick, setRulePick] = useState<RulePick | null>(null)
+  const [attributeDrafts, setAttributeDrafts] = useState<Partial<Record<string, AttributeDraft>>>({})
+  const [attributeError, setAttributeError] = useState<string | null>(null)
   /** The tick "checked against the English text" of the language on screen (R296): off whenever it is opened. */
   const [checked, setChecked] = useState(false)
 
@@ -78,6 +92,8 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
   const inConflict = !waitingForSave && conflicting(draft, copy)
   const fields = draft?.fields ?? fieldsOfCopy(copy)
   const unsaved = unsavedOf({ drafts, copies: editor.copies, mediaDrafts, items: editor.media.items, discontinued: discontinuedChanged(rulePick, editor.discontinued) })
+  const attributesTyped = Object.values(attributeDrafts).some(attributeDraftChanged)
+  unsaved.page ||= attributesTyped
   // A saved draft that the page has caught up with is not waiting.
   for (const each of unsaved.languages) if (!draftOf(each)) unsaved.languages.delete(each)
   useUnsavedWarning(unsaved.page)
@@ -340,6 +356,39 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
     refusedMedia(kind),
   )
 
+  const draftAttribute = (attributeId: string, next: AttributeDraft | undefined) => setAttributeDrafts((current) => {
+    const rest = { ...current }
+    if (next) rest[attributeId] = next
+    else delete rest[attributeId]
+    return rest
+  })
+  const saveAttribute = (attributeId: string, entries: AttributeAssignmentInput[], loaded: AttributeAssignmentInput[]) => {
+    const sent = attributeDrafts[attributeId]
+    setAttributeError(null)
+    run(
+      async (): Promise<CopyResult<null>> => {
+        const saved = await setProductAttributes(productId, entries, loaded)
+        return saved.ok ? { ok: true, value: null } : { ok: false, code: saved.code === 'conflict' ? 'conflict' : 'invalid', message: saved.message }
+      },
+      () => {
+        // What was typed while it ran stays, over what is stored now.
+        setAttributeDrafts((current) => {
+          const rest = { ...current }
+          const typed = rest[attributeId]
+          if (typed === sent) delete rest[attributeId]
+          else if (typed) rest[attributeId] = { ...typed, base: entries }
+          return rest
+        })
+        router.refresh()
+        setMessage('Saved.')
+      },
+      (result) => {
+        setAttributeError(result.message)
+        if (result.code === 'conflict') router.refresh()
+      },
+    )
+  }
+
   const section = { fields, onChange: edit, readOnly, disabled: inConflict }
   const media = {
     items: editor.media.items,
@@ -417,6 +466,10 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
                   content: <SeoPanel {...section} shopHost={editor.shopHost} findings={findings} pictures={images.map((item) => ({ id: item.id, label: item.alt[locale] || item.name, src: thumbnail(item) }))} />,
                 },
                 { id: 'specs', label: 'Specifications', notes: notes(['specs']), content: <SectionSpecs {...section} /> },
+                ...(taxonomy ? [{
+                  id: 'attributes', label: 'Attributes', notes: [attributesTyped ? 'not saved' : null, attributeError ? 'refused' : null].filter((note): note is string => note !== null),
+                  content: <AttributesPanel taxonomy={taxonomy} locale={locale} drafts={attributeDrafts} onDraft={draftAttribute} pending={pending} readOnly={editor.masters.taxonomy !== 'ims'} error={attributeError} onSave={saveAttribute} />,
+                }] : []),
                 { id: 'downloads', label: 'Downloads', notes: mediaNotes('download'), content: <SectionMedia {...mediaOf('download')} /> },
                 {
                   id: 'discontinued', label: 'When discontinued', notes: ruleNotes,
@@ -449,6 +502,8 @@ export function EditorShell({ editor, currency, categories }: { editor: ProductE
           <Box id="picture" title="Product picture" notes={mediaNotes('image')}><ProductPicture {...mediaOf('image')} /></Box>
           <Box id="gallery" title="Gallery" count={Math.max(0, images.length - 1)} notes={mediaNotes('image')}><Gallery {...mediaOf('image')} /></Box>
           {categories ? <ProductCategories productId={productId} readOnly={editor.masters.taxonomy !== 'ims'} {...categories} /> : null}
+          {taxonomy ? <ProductTags productId={productId} tags={taxonomy.tags} selected={taxonomy.tagIds} readOnly={editor.masters.taxonomy !== 'ims'} /> : null}
+          {taxonomy ? <ProductBrand productId={productId} brands={taxonomy.brands} brandId={taxonomy.brandId} readOnly={editor.masters.taxonomy !== 'ims'} /> : null}
         </div>
       </div>
       <PublishDialog plans={publishing?.plans ?? null} again={publishing?.again ?? null} pending={pending} onPublish={confirmPublish} onCancel={() => setPublishing(null)} />

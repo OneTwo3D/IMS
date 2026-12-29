@@ -17,8 +17,8 @@ export async function deleteTag(tagId: string, userId: string): Promise<Taxonomy
   return deleteTerm(TAG, tagId, userId)
 }
 
-/** The product's tags become exactly these. */
-export async function setProductTags(args: { productId: string; tagIds: string[]; userId: string | undefined }, door: Door = 'person'): Promise<TaxonomyResult<void>> {
+/** The product's tags become exactly these. `expected`: the tags the screen showed; where the stored ones are others by now, nothing is written. */
+export async function setProductTags(args: { productId: string; tagIds: string[]; userId: string | undefined; expected?: readonly string[] }, door: Door = 'person'): Promise<TaxonomyResult<void>> {
   const parsed = z.object({ productId: id, tagIds: idList, userId: isImport(door) ? id.optional() : id }).safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, userId } = parsed.data
@@ -33,6 +33,7 @@ export async function setProductTags(args: { productId: string; tagIds: string[]
     if (found.length !== tagIds.length) return refuse('invalid', 'One of the tags does not exist.')
     const stored = (await tx.productTagLink.findMany({ where: { productId }, select: { tagId: true } })).map((row) => row.tagId).sort()
     if (stored.join() === tagIds.join()) return done
+    if (args.expected && [...new Set(args.expected)].sort().join() !== stored.join()) return refuse('conflict', 'The tags have changed since they were read. Nothing was saved.')
     const barred = await gate.onChange(tx)
     if (barred) return barred
     await tx.productTagLink.deleteMany({ where: { productId } })

@@ -17,12 +17,12 @@ const text = (markup: string) => markup.replace(/<!-- -->/g, '').replace(/<[^>]*
 
 test('a box is a real button with aria-expanded; a closed one says in its heading what it holds that is not saved or refused', async () => {
   const { Box } = await import('@/components/inventory/editor/box')
-  const open = html(React.createElement(Box, { id: 'gallery', title: 'Gallery', count: 11, notes: ['not saved'], children: 'inside' }))
+  const open = html(React.createElement(Box, { id: 'gallery', title: 'Gallery', count: 11, notes: ['not saved'] } as never, 'inside'))
   assert.match(open, /<span[^>]*>11<\/span>/)
   assert.match(open, /<h2[^>]*><button[^>]*aria-expanded="true"[^>]*aria-controls="box-gallery-content"/)
   assert.doesNotMatch(open, /id="box-gallery-content"[^>]*hidden/)
   assert.doesNotMatch(text(open), /not saved/)
-  const closed = html(React.createElement(Box, { id: 'gallery', title: 'Gallery', notes: ['not saved', 'refused'], defaultOpen: false, children: 'inside' }))
+  const closed = html(React.createElement(Box, { id: 'gallery', title: 'Gallery', notes: ['not saved', 'refused'], defaultOpen: false } as never, 'inside'))
   assert.match(closed, /aria-expanded="false"/)
   assert.match(closed, /id="box-gallery-content"[^>]*hidden=""/)
   // Kept in the document while closed: what is typed in it, and a jump to a field, need it there.

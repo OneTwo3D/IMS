@@ -8,11 +8,11 @@ const TAX = { STANDARD: 'Standard', REDUCED: 'Reduced', SECOND_REDUCED: 'Second 
 
 function Table({ caption, head, rows }: { caption: string; head: string[]; rows: ReactNode[][] }) {
   return (
-    <div className="overflow-x-auto" role="region" aria-label={caption} tabIndex={0}>
+    <div>
       <table className="w-full text-sm">
         <caption className="text-left font-medium">{caption}</caption>
         <thead><tr>{head.map((each) => <th key={each} scope="col" className="pr-3 text-left text-xs font-normal text-muted-foreground">{each}</th>)}</tr></thead>
-        <tbody>{rows.map((row, index) => <tr key={index}>{row.map((cell, at) => <td key={at} className="border-t py-1 pr-3 break-words">{cell}</td>)}</tr>)}</tbody>
+        <tbody>{rows.map((row, index) => <tr key={index}>{row.map((cell, at) => <td key={at} className="border-t py-1 pr-3 [overflow-wrap:anywhere]">{cell}</td>)}</tr>)}</tbody>
       </table>
     </div>
   )

@@ -26,6 +26,7 @@ const services = {
   tags: ['saveTag', 'deleteTag', 'setProductTags', 'listTags'],
   categories: ['setProductCategories', 'saveCategoryCopy', 'removeCategoryCopy', 'getCategoryCopies', 'productCategoriesOf'],
   attributes: ['saveAttribute', 'deleteAttribute', 'saveAttributeValue', 'deleteAttributeValue', 'setProductAttributes', 'listAttributes'],
+  'of-product': ['productTaxonomyOf'],
 }
 for (const [file, names] of Object.entries(services)) {
   mock.module(`@/lib/domain/product-master/taxonomy/${file}`, {

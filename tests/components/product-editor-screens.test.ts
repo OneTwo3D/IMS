@@ -126,8 +126,10 @@ test('categories: the first added is the primary, a removed primary passes on, a
   assert.match(readOnly, /Read only: WooCommerce is the master/)
   assert.doesNotMatch(readOnly.replace(/<h2[\s\S]*?<\/h2>/, ''), /<select|<button/)
   const writable = html(React.createElement(ProductCategories, { ...props, readOnly: false }))
-  assert.match(writable, /<select/)
-  assert.match(writable, /aria-label="Remove the category Parts &gt; Nozzles"/)
+  // Ticking adds and unticking removes; the one that is not main can be made it.
+  assert.equal((writable.match(/type="checkbox"/g) ?? []).length, 2)
+  assert.match(writable, /type="checkbox"[^>]*checked=""/)
+  assert.doesNotMatch(writable, /aria-label="Make Parts &gt; Nozzles the main category"/)
 })
 
 test('tags: read only with the reason while WooCommerce masters the taxonomy', async () => {

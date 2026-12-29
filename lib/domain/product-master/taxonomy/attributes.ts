@@ -329,9 +329,10 @@ function toRow(entry: AttributeAssignmentInput, attribute: { code: string; type:
 
 /**
  * The attributes NAMED here get exactly what is given for them; an entry with nothing but the attribute empties it; an attribute that is not named stays as it is.
- * Several entries of one list attribute are its values.
+ * Several entries of one list attribute are its values. `expected`: what the screen showed of the attributes named, in the same shape; where the product holds something else of them by
+ * now, nothing is written.
  */
-export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[], userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<void>> {
+export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[], userId: string | undefined, door: Door = 'person', expected?: readonly AttributeAssignmentInput[]): Promise<TaxonomyResult<void>> {
   const parsed = assignmentSchema.safeParse(assignments)
   if (!parsed.success) return invalid(parsed.error)
   const named = [...new Set(parsed.data.map((entry) => entry.attributeId))].sort()
@@ -372,6 +373,20 @@ export async function setProductAttributes(productId: string, assignments: Attri
     }
 
     const stored = await tx.productAttributeAssignment.findMany({ where: { productId, attributeId: { in: named } } })
+    const current: Row[] = stored.map((row) => ({
+      attributeId: row.attributeId, attributeType: row.attributeType as AttributeType, valueId: row.valueId, text: row.text as Labels | null,
+      number: row.number?.toFixed() ?? null, yesNo: row.yesNo, linkedProductId: row.linkedProductId,
+    }))
+    const unchanged = canonicalRows(current) === canonicalRows([...wanted.values()])
+    if (expected && !unchanged) {
+      const shown = expected.map((entry) => {
+        const attribute = attributes.get(entry.attributeId)
+        return attribute ? toRow(entry, attribute, productId) : 'gone'
+      }).filter((row) => row !== 'empty')
+      if (shown.some((row) => typeof row === 'string') || canonicalRows(shown as Row[]) !== canonicalRows(current)) {
+        return refuse('conflict', 'The attributes have changed since they were read. Nothing was saved.')
+      }
+    }
     // Any product under a parent is a variant of it: a bundle or a manufactured one too.
     const variant = product.parentId !== null
     const children = await tx.productAttributeAssignment.findMany({ where: { attributeId: { in: named }, product: { parentId: productId } }, select: { attributeId: true, valueId: true } })
@@ -401,11 +416,7 @@ export async function setProductAttributes(productId: string, assignments: Attri
       return refuse('variation_guard', `Not saved: ${why}.`)
     }
 
-    const current: Row[] = stored.map((row) => ({
-      attributeId: row.attributeId, attributeType: row.attributeType as AttributeType, valueId: row.valueId, text: row.text as Labels | null,
-      number: row.number?.toFixed() ?? null, yesNo: row.yesNo, linkedProductId: row.linkedProductId,
-    }))
-    if (canonicalRows(current) === canonicalRows([...wanted.values()])) return done
+    if (unchanged) return done
     const barred = await gate.onChange(tx)
     if (barred) return barred
     await tx.productAttributeAssignment.deleteMany({ where: { productId, attributeId: { in: named } } })

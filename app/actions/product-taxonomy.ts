@@ -8,6 +8,7 @@ import { deleteBrand as deleteBrandService, listBrands as listBrandsService, sav
 import { getCategoryCopies as getCategoryCopiesService, removeCategoryCopy as removeCategoryCopyService, saveCategoryCopy as saveCategoryCopyService, setProductCategories as setProductCategoriesService, productCategoriesOf } from '@/lib/domain/product-master/taxonomy/categories'
 import { deleteTag as deleteTagService, listTags as listTagsService, saveTag as saveTagService, setProductTags as setProductTagsService } from '@/lib/domain/product-master/taxonomy/tags'
 import type { ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { productTaxonomyOf } from '@/lib/domain/product-master/taxonomy/of-product'
 import { listProductCategoryNodes } from '@/lib/products/categories'
 import type { TaxonomyResult } from '@/lib/domain/product-master/taxonomy/common'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
@@ -38,8 +39,9 @@ export async function saveBrand(input: Parameters<typeof saveBrandService>[0]) {
 export async function deleteBrand(brandId: string) {
   return change((userId) => deleteBrandService(String(brandId), userId))
 }
-export async function setProductBrand(productId: string, brandId: string | null) {
-  return change((userId) => setProductBrandService(String(productId), brandId === null ? null : String(brandId), userId))
+/** `loaded`: the brand the screen showed. Where the stored one is another by now, nothing is written. */
+export async function setProductBrand(productId: string, brandId: string | null, loaded: string | null) {
+  return change((userId) => setProductBrandService(String(productId), brandId === null ? null : String(brandId), userId, 'person', loaded ? String(loaded) : null))
 }
 
 export async function listTags() {
@@ -51,8 +53,9 @@ export async function saveTag(input: Parameters<typeof saveTagService>[0]) {
 export async function deleteTag(tagId: string) {
   return change((userId) => deleteTagService(String(tagId), userId))
 }
-export async function setProductTags(productId: string, tagIds: string[]) {
-  return change((userId) => setProductTagsService({ productId, tagIds, userId }))
+/** `loaded`: the tags the screen showed, as for the brand. */
+export async function setProductTags(productId: string, tagIds: string[], loaded: string[]) {
+  return change((userId) => setProductTagsService({ productId, tagIds, userId, expected: (loaded ?? []).map(String) }))
 }
 
 /** `loaded`: the categories the screen showed. Where the stored ones are others by now, nothing is written. */
@@ -90,6 +93,11 @@ export async function saveAttributeValue(input: AttributeValueInput) {
 export async function deleteAttributeValue(valueId: string) {
   return change((userId) => deleteAttributeValueService(String(valueId), userId))
 }
-export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[]) {
-  return change((userId) => setProductAttributesService(String(productId), assignments, userId))
+/** `loaded`: what the screen showed of the attributes named, as for the brand. */
+export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[], loaded: AttributeAssignmentInput[]) {
+  return change((userId) => setProductAttributesService(String(productId), assignments, userId, 'person', loaded ?? []))
+}
+/** The product's brand, tags and attributes, and what there is to choose from: what the webshop tab shows. */
+export async function getProductTaxonomy(productId: string) {
+  return read(() => productTaxonomyOf(String(productId)))
 }

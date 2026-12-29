@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 
 /**
@@ -25,18 +25,24 @@ export function reveal(id: string): void {
 
 const KEY = 'ims.product-editor.box.'
 
+const never = () => () => {}
+
+function stored(id: string): string | null {
+  try {
+    return window.localStorage.getItem(KEY + id)
+  } catch {
+    // Storage that cannot be read leaves the default.
+    return null
+  }
+}
+
 export function useBoxState(id: string, defaultOpen: boolean): [boolean, (open: boolean) => void] {
-  const [open, setOpen] = useState(defaultOpen)
-  useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(KEY + id)
-      if (stored === 'open' || stored === 'closed') setOpen(stored === 'open')
-    } catch {
-      // Storage that cannot be read leaves the default.
-    }
-  }, [id])
+  // What was left in this browser is read after the first render, which is the server's.
+  const left = useSyncExternalStore(never, () => stored(id), () => null)
+  const [chosen, setChosen] = useState<boolean | null>(null)
+  const open = chosen ?? (left === 'open' ? true : left === 'closed' ? false : defaultOpen)
   const set = useCallback((next: boolean) => {
-    setOpen(next)
+    setChosen(next)
     try {
       window.localStorage.setItem(KEY + id, next ? 'open' : 'closed')
     } catch {

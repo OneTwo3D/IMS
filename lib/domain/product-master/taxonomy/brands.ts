@@ -15,7 +15,8 @@ export async function deleteBrand(brandId: string, userId: string): Promise<Taxo
   return deleteTerm(BRAND, brandId, userId)
 }
 
-export async function setProductBrand(productId: string, brandId: string | null, userId: string | undefined, door: Door = 'person'): Promise<TaxonomyResult<void>> {
+/** `expected`: the brand the screen showed; where the stored one is another by now, nothing is written. */
+export async function setProductBrand(productId: string, brandId: string | null, userId: string | undefined, door: Door = 'person', expected?: string | null): Promise<TaxonomyResult<void>> {
   if (brandId !== null && !id.safeParse(brandId).success) return refuse('invalid', 'There is no such brand.')
   const gate = await taxonomyGate(door)
   if (gate.now) return gate.now
@@ -27,6 +28,7 @@ export async function setProductBrand(productId: string, brandId: string | null,
     if (!found) return refuse('invalid', 'There is no such brand.')
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { brandId: true } })
     if (product.brandId === brandId) return done
+    if (expected !== undefined && product.brandId !== expected) return refuse('conflict', 'The brand has changed since it was read. Nothing was saved.')
     const barred = await gate.onChange(tx)
     if (barred) return barred
     // Past Prisma on purpose: a brand does not move the product's `updatedAt`, which would make an open CSV edit refuse the row and list it for the scanners.

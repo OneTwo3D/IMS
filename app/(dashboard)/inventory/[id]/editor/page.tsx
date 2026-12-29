@@ -3,7 +3,7 @@ import { notFound } from 'next/navigation'
 import Link from 'next/link'
 
 import { getProductEditor } from '@/app/actions/product-master'
-import { getProductCategories } from '@/app/actions/product-taxonomy'
+import { getProductCategories, getProductTaxonomy } from '@/app/actions/product-taxonomy'
 import { AccessDenied } from '@/components/auth/access-denied'
 import { EditorShell } from '@/components/inventory/editor/editor-shell'
 import { ProductTabs } from '@/components/inventory/editor/product-tabs'
@@ -24,6 +24,7 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
   const result = await getProductEditor(id)
   if (!result.ok) notFound()
   const categories = await getProductCategories(id)
+  const taxonomy = await getProductTaxonomy(id)
   const { code: currency } = await getBaseCurrencyDisplay()
   const { product } = result.value
   return (
@@ -34,7 +35,7 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
         <p className="text-sm text-muted-foreground">SKU {product.sku}</p>
       </div>
       <ProductTabs productId={product.id} current="editor" />
-      <EditorShell editor={result.value} currency={currency} categories={categories.ok ? categories.value : null} />
+      <EditorShell editor={result.value} currency={currency} categories={categories.ok ? categories.value : null} taxonomy={taxonomy.ok ? taxonomy.value : null} />
     </div>
   )
 }
