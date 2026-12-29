@@ -421,3 +421,69 @@ test('a term renamed away from the value it is linked to with another leaves tha
   listed(result, 'nameTaken', 'Onyx')
 })
 
+/** A simple product Z and a variant of A-V that the shop gives one slug. */
+function slugClash(shop: ReturnType<typeof fixtureShop>, more: Record<string, unknown>[] = []) {
+  stored('A-V', { type: 'VARIABLE' })
+  stored('A-V 1', { id: 'id-V1', type: 'VARIANT', parentId: 'id-A-V' })
+  stored('Z')
+  const ids = shop.family({ sku: 'A-V' }, ['en'])
+  shop.variations(ids.en!, [{ sku: 'A-V 1', slug: 'same', description: '<p>Own</p>', variation_values: [] }])
+  shop.family({ sku: 'Z' }, ['en'], () => ({ slug: 'same' }))
+  for (const over of more) shop.family(over, ['en'], () => over)
+}
+const slugsIn = (families: { sku: string; copies: { fields: { slug: string } }[]; variants: { sku: string; copies: { fields: { slug: string } }[] }[] }[]) =>
+  Object.fromEntries(families.flatMap((family) => [family, ...family.variants]).map((item) => [item.sku, item.copies[0]?.fields.slug]))
+/** A copy the IMS holds, as an import left it. */
+function copy(productId: string, slug: string, editedHere = false) {
+  state.copies.set(productId, [{ productId, locale: 'en', name: slug, slug, shortDescription: null, description: null, specs: [], seo: {}, editedHere } as never])
+  state.slugs.push({ productId, locale: 'en', slug } as never)
+}
+
+test('a variant never takes a slug from a product: it gets its SKU behind it', async () => {
+  const shop = world()
+  slugClash(shop)
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual([slugsIn(intents.families).Z, slugsIn(intents.families)['A-V 1']], ['same', 'same-a-v-1'])
+  assert.deepEqual(lines(result, 'slugTaken'), [])
+  listed(result, 'slugChanged', 'same is written same-a-v-1')
+  assert.deepEqual(intents.families[0]!.variants[0]!.incompleteFor.filter((why) => why.includes('slug')), [])
+})
+
+test('where the address with the SKU is taken too, the copy of the variant is not saved', async () => {
+  const shop = world()
+  stored('Y')
+  slugClash(shop, [{ sku: 'Y', slug: 'same-a-v-1' }])
+  const { plan: result, intents } = await analyse(shop)
+  assert.equal(slugsIn(intents.families)['A-V 1'], undefined)
+  listed(result, 'slugTaken', 'en: same-a-v-1')
+})
+
+test('a variant keeps the address with its SKU once stored, also when nobody wants the other any more', async () => {
+  const shop = world()
+  slugClash(shop)
+  shop.shop.groups.pop()
+  copy('id-V1', 'same-a-v-1')
+  const { plan: result, intents } = await analyse(shop)
+  assert.equal(slugsIn(intents.families)['A-V 1'], 'same-a-v-1')
+  assert.deepEqual([intents.slugMoves, lines(result, 'slugTaken')], [[], []])
+})
+
+test('a variant that holds the address a product now wants gives it up', async () => {
+  const shop = world()
+  slugClash(shop)
+  copy('id-V1', 'same')
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual([slugsIn(intents.families).Z, slugsIn(intents.families)['A-V 1']], ['same', 'same-a-v-1'])
+  assert.deepEqual(intents.slugMoves.flat().map((move) => [move.productId, move.from, move.to]), [['id-V1', 'same', 'same-a-v-1']])
+  assert.deepEqual(lines(result, 'slugTaken'), [])
+})
+
+test('a variant copy a person edited keeps its address, and the product is told it is taken', async () => {
+  const shop = world()
+  slugClash(shop)
+  copy('id-V1', 'same', true)
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual([intents.slugMoves, slugsIn(intents.families)['A-V 1']], [[], 'same'])
+  listed(result, 'slugTaken', 'Z (')
+})
+

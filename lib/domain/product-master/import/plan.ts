@@ -1187,6 +1187,38 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const everyItem = new Map(items.map((item) => [item.productId, item]))
   /** A translation that is there stays as it is while the English text is not taken: nothing of it is written. */
   const writes = (item: ItemIntent, copy: CopyIntent) => !(copy.locale !== SOURCE_LOCALE && item.englishSkipped && current.has(`${item.productId}\n${copy.locale}`))
+  const movable = (productId: string, locale: ShopLocale) => {
+    const held = state.copies.get(productId)?.find((copy) => copy.locale === locale)
+    return held !== undefined && !held.editedHere && state.masters[groupOfField('slug', locale)!] === 'woo'
+  }
+  // A variant has no page address of its own in the shop, so products have first right to a slug (R293): where one is wanted or kept by another, a variant takes it with its SKU behind it.
+  const variantIds = new Set(families.flatMap((family) => family.variants.map((variant) => variant.productId)))
+  const productsFirst = [...writable.filter((item) => !variantIds.has(item.productId)), ...writable.filter((item) => variantIds.has(item.productId))]
+  const wantedSlugs = new Set<string>()
+  const keptByAnother = (productId: string, locale: ShopLocale, slug: string) => {
+    const by = holder.get(slugKey(locale, slug))
+    if (by === undefined || by === productId) return false
+    const other = byProduct.get(by)
+    const next = other?.copies.find((each) => each.locale === locale)
+    return !(next && writes(other!, next) && next.fields.slug !== current.get(`${by}\n${locale}`) && movable(by, locale))
+  }
+  for (const item of productsFirst) {
+    for (const copy of item.copies.filter((each) => writes(item, each))) {
+      const { slug } = copy.fields
+      const tail = slugFrom(item.sku)
+      if (variantIds.has(item.productId) && tail) {
+        const own = `${slug.slice(0, Math.max(0, 199 - tail.length)).replace(/-+$/, '')}-${tail}`.slice(0, 200)
+        const now = current.get(`${item.productId}\n${copy.locale}`)
+        // Once stored it stays, also when the other has let go of the address: nothing is written for that.
+        const taken = now === own || ((now === undefined || movable(item.productId, copy.locale)) && (wantedSlugs.has(slugKey(copy.locale, slug)) || keptByAnother(item.productId, copy.locale, slug)))
+        if (taken) {
+          note('slugChanged', `${named(item.sku, copy.fields.name)} ${copy.locale}`, `${slug} is written ${own}: a variant gives way to another's address`)
+          copy.fields = { ...copy.fields, slug: own }
+        }
+      }
+      wantedSlugs.add(slugKey(copy.locale, copy.fields.slug))
+    }
+  }
   /** The copies the shop has under another slug. The slugs of one product move together, each with its text (apply.ts), or none of them does. */
   const renamed = (item: ItemIntent) => item.copies.filter((copy) => {
     const from = current.get(`${item.productId}\n${copy.locale}`)
@@ -1238,10 +1270,6 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const isHeld = (productId: string, locale: ShopLocale) => held.has(`${productId}\n${locale}`)
   /** The copies that give up a slug in this run. */
   const changes = (item: ItemIntent) => renamed(item).filter((copy) => !isHeld(item.productId, copy.locale))
-  const movable = (productId: string, locale: ShopLocale) => {
-    const held = state.copies.get(productId)?.find((copy) => copy.locale === locale)
-    return held !== undefined && !held.editedHere && state.masters[groupOfField('slug', locale)!] === 'woo'
-  }
   const rowOf = new Map(state.webshop.map((row) => [row.id, row]))
   /** Who has the slug, and why that one is not shown where it is not (R268). */
   const holderOf = (productId: string) => {
@@ -1263,7 +1291,13 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     for (const other of others) drop(item, other, `: not moved, because the ${copy.locale} slug of the product cannot move`)
   }
   const claimed = new Map<string, string>()
-  for (const item of writable) {
+  // A variant's copy that already holds the slug and cannot be moved keeps it.
+  for (const item of writable.filter((each) => variantIds.has(each.productId))) {
+    for (const copy of item.copies) {
+      if (current.get(`${item.productId}\n${copy.locale}`) === copy.fields.slug && !movable(item.productId, copy.locale)) claimed.set(slugKey(copy.locale, copy.fields.slug), item.productId)
+    }
+  }
+  for (const item of productsFirst) {
     for (const copy of [...item.copies]) {
       if (!item.copies.includes(copy) || isHeld(item.productId, copy.locale)) continue
       const key = slugKey(copy.locale, copy.fields.slug)

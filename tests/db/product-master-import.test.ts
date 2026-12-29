@@ -2324,6 +2324,32 @@ test('the import of product master data', { skip }, async (t) => {
     await unchanged(before)
   })
 
+  await t.test('R293: a variant gives way to a product, moves off an address a product now wants, and keeps the one with its SKU', async () => {
+    const w = await variableShop()
+    const variantSlugs = async () => (await copies(w.ids.v1)).en!.slug
+    await w.run()
+    const own = await variantSlugs()
+
+    // A product new in the shop takes the address the variant holds.
+    const z = await w.make('Z')
+    const posts = w.shop.family({ sku: w.sku('Z') }, ['en'], () => ({ slug: own }))
+    const moved = await w.run()
+    const suffixed = `${own}-${w.sku('V1').toLowerCase()}`
+    assert.deepEqual([moved.run.failed, moved.findings.slugTaken], [[], []])
+    assert.deepEqual([(await copies(z)).en!.slug, await variantSlugs()], [own, suffixed])
+    let before = await contents()
+    assert.equal((await w.run()).written, 0)
+    await unchanged(before)
+
+    // The clash goes: the variant stays where it is.
+    w.shop.raw(posts.en!).slug = `${own}-elsewhere`
+    await w.run()
+    assert.equal(await variantSlugs(), suffixed)
+    before = await contents()
+    assert.equal((await w.run()).written, 0)
+    await unchanged(before)
+  })
+
   await t.test('M15: one moved address is listed once', async () => {
     const w = await world()
     await w.make('A')
