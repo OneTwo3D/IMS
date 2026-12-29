@@ -63,7 +63,7 @@ function topNodes(html: string): Node[] {
 
 /** The parts of a run of texts and inline elements (what stands between two blocks). */
 function runParts(run: readonly Node[]): Segment[] {
-  const whole = run.map((node) => node.html).join('')
+  const whole = run.map((node) => node.html).join('') // wms-connector-boundary-ok: 2026-12-29: joins the pieces of a product's own HTML, spells no connector id.
   const parts: Segment[] = []
   let found = 0
   for (const node of run) {
@@ -116,7 +116,7 @@ export function splitRichText(value: string): Segment[] {
   return segments
 }
 
-export const joinSegments = (segments: readonly Segment[]): string => segments.map((segment) => segment.html).join('')
+export const joinSegments = (segments: readonly Segment[]): string => segments.map((segment) => segment.html).join('') // wms-connector-boundary-ok: 2026-12-29: joins the pieces of a product's own HTML, spells no connector id.
 
 const EMPTY_PARAGRAPHS = /^(?:\s|<p>(?:\s|<br>|&nbsp;|\u00a0)*<\/p>)*$/
 /** A browser writes `div` where it starts a new line: a paragraph. */
@@ -136,7 +136,7 @@ export function pastedHtml(html: string, text: string): string {
     const escaped = text.replace(/\r\n?/g, '\n').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     const paragraphs = escaped.split(/\n{2,}/).filter((part) => part.trim())
     const lines = (part: string) => part.replace(/\n/g, '<br>')
-    return paragraphs.length === 1 ? lines(paragraphs[0]) : paragraphs.map((part) => `<p>${lines(part)}</p>`).join('')
+    return paragraphs.length === 1 ? lines(paragraphs[0]) : paragraphs.map((part) => `<p>${lines(part)}</p>`).join('') // wms-connector-boundary-ok: 2026-12-29: joins the pieces of a product's own HTML, spells no connector id.
   }
   return sanitiseDescriptionHtml(asParagraphs(html)).replace(TAG, (tag, closing: string, name: string) => {
     if (PASTE_TAGS.has(name)) return tag
