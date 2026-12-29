@@ -25,7 +25,7 @@ async function load() {
 }
 
 type LineSpec = { net: string; tax: string; rate: string; qty?: number; reverseCharge?: boolean }
-type OrderSpec = { lines: LineSpec[]; total: string; tax: string; currency?: string; fx?: number; shipping?: string; discount?: string }
+type OrderSpec = { lines: LineSpec[]; total: string; tax: string; currency?: string; fx?: number; shipping?: string; discount?: string; storeCredit?: string }
 
 async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
   const deps = await load()
@@ -73,6 +73,7 @@ async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
         taxRateName: header.name, taxRatePercent: D(spec.lines[0]!.rate),
         subtotalForeign: D(net), subtotalBase: base(net), taxForeign: D(spec.tax), taxBase: base(spec.tax), totalForeign: D(spec.total), totalBase: base(spec.total),
         shippingForeign: D(spec.shipping ?? 0), shippingBase: base(spec.shipping ?? '0'), discountAmount: D(spec.discount ?? 0),
+        ...(spec.storeCredit ? { storeCreditForeign: D(spec.storeCredit), storeCreditAssessment: 'ASSESSED' as const } : {}),
         lines: { create: lineData },
       },
       select: { id: true, lines: { select: { id: true, totalForeign: true }, orderBy: { id: 'asc' } } },
@@ -206,6 +207,16 @@ test('[db] an earlier refund counts at what was paid for it: 11.49, then 18.34 o
   await s.accept(o.id, [{ lineId: small!.id, qty: 1 }])
   await s.db.salesOrderRefund.updateMany({ where: { orderId: o.id }, data: { paidGrossForeign: '11.49' } })
   assert.equal((await closingOf(s, o.id, [{ lineId: large!.id, qty: 1 }]))?.grossForeign, 18.34)
+})
+
+test('[db] store credit counts in the total, and the money recorded as paid is not taken for an earlier refund figure', { skip }, async (t) => {
+  const s = await scenario(t)
+  // 29.98 in money and 20.00 in store credit: 49.98 in all.
+  const o = await s.order({ lines: lines(L2499, 2), total: '29.98', tax: '8.32', storeCredit: '20.00' })
+  const [first, second] = all(o)
+  await s.accept(o.id, [first!])
+  await s.db.salesOrderRefund.updateMany({ where: { orderId: o.id }, data: { paidGrossForeign: '5.00' } })
+  assert.equal((await closingOf(s, o.id, [second!]))?.grossForeign, 24.98)
 })
 
 test('[db] two rates, and a discount reversed with the lines', { skip }, async (t) => {

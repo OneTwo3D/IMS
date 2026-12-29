@@ -321,14 +321,24 @@ test('marked fully refunded by the old ratio rule, with the shipping left: the p
   })
 })
 
-test('an order a penny short of its parts: the shipping the page offers is what the server takes', { skip }, async () => {
+test('an order a penny short of its parts: the whole shipping charge is offered and taken', { skip }, async () => {
   await withOrder({}, async (s) => {
-    // Goods 50.00 and shipping 6.00 on a net of 55.99.
+    // Goods 50.00 and shipping 6.00 on a net of 55.99: rounding, so the parts may all be refunded.
     await s.db.salesOrder.update({ where: { id: s.orderId }, data: { discountAmount: 0, taxForeign: 11.2, taxBase: 11.2, totalForeign: 67.19, totalBase: 67.19 } })
     await refund(s, 5, false)
-    assert.equal((await page(s)).shippingLeft, 5.99)
+    assert.equal((await page(s)).shippingLeft, 6)
+    await refund(s, 0, true)
+  })
+})
+
+test('an order short of its parts by more than rounding: the shipping the page offers is what the server takes', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    // A net of 55.96 against parts of 56.00 is not rounding.
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { discountAmount: 0, taxForeign: 11.2, taxBase: 11.2, totalForeign: 67.16, totalBase: 67.16 } })
+    await refund(s, 5, false)
+    assert.equal((await page(s)).shippingLeft, 5.96)
     const full = await (await actions()).createRefund(s.orderId, shippingRow(6), 'the whole charge')
-    assert.deepEqual([full.success, full.error], [false, 'Refund total would exceed what the order was paid in its own currency.'])
+    assert.deepEqual([full.success, full.error], [false, 'Refund total would exceed order total'])
     await refund(s, 0, true)
   })
 })

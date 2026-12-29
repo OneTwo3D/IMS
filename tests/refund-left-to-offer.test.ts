@@ -37,10 +37,12 @@ test('an order in another currency: the same, in the order currency', () => {
   assert.deepEqual(refundLeftToOffer(eur, [refundOf(row(54, 'sale', 46.9565))]), { shipping: 6, amountLeft: 5.9955 })
 })
 
-test('an order a penny short of its parts: the shipping offered is what the server\'s own-currency ceiling takes', () => {
-  // Goods 50.00 and shipping 6.00, but the order's net is 55.99: within the base ceiling's slack, past the own-currency one.
-  const short = { ...large, totalForeign: 67.19, taxForeign: 11.2, totalBase: 67.19, taxBase: 11.2, shippingForeign: 6 }
-  assert.deepEqual(refundLeftToOffer(short, [refundOf(row(50))]), { shipping: 5.99, amountLeft: 0 })
+test('an order a penny short of its parts is offered the whole shipping charge; short by more than rounding, only what fits', () => {
+  // Goods 50.00 and shipping 6.00, but the order's net is 55.99.
+  const short = { ...large, totalForeign: 67.19, taxForeign: 11.2, totalBase: 67.19, taxBase: 11.2, shippingForeign: 6, discountAmount: 0, taxRatePercent: 0.2, pricesIncludeVat: false, lines: [{ totalForeign: 50 }] }
+  assert.deepEqual(refundLeftToOffer(short, [refundOf(row(50))]), { shipping: 6, amountLeft: 0 })
+  // 55.96 against 56.00 is more than a penny for each of the two parts.
+  assert.deepEqual(refundLeftToOffer({ ...short, totalForeign: 67.16, totalBase: 67.16 }, [refundOf(row(50))]), { shipping: 5.96, amountLeft: 0 })
 })
 
 test('a currency without minor units: whole yen, never above what the server accepts', () => {
