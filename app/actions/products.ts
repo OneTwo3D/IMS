@@ -17,7 +17,6 @@ import { Prisma, ProductType } from '@/app/generated/prisma/client'
 import { scheduleWmsProductSync, isAnyWmsConnectorEnabled } from '@/lib/domain/wms/product-sync-dispatch'
 import {
   COMPONENT_PRODUCT_STATUSES,
-  deriveLegacyActiveFromLifecycleStatus,
   deriveLifecycleStatusFromLegacyActive,
 } from '@/lib/products/lifecycle'
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, setOwnStatus } from '@/lib/products/status-inheritance'

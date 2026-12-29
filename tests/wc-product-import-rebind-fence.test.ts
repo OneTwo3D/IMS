@@ -201,7 +201,7 @@ const CREDENTIAL_ROWS = [
 
 const txClient = {
   // The status locks (lib/products/status-inheritance.ts): no row read back, so the sync uses the row it already has.
-  $queryRaw: async (..._args: unknown[]): Promise<unknown> => [],
+  $queryRaw: async (): Promise<unknown> => [],
   product: productDelegate,
   productContent: createProductContentDelegate(),
   productOption: {

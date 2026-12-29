@@ -296,7 +296,7 @@ function isOpenTransferLine(row: { status: string }): boolean {
 
 const txClient = {
   // The status locks (lib/products/status-inheritance.ts): no row read back, so the sync uses the row it already has.
-  $queryRaw: async (..._args: unknown[]): Promise<unknown> => [],
+  $queryRaw: async (): Promise<unknown> => [],
   product: productDelegate,
   // o3d-4kfh r7: the ancestor walk `bumpFulfillmentGraphVersions` shares with the component-graph
   // guard. Honours the `componentId: { in }` predicate and reports each parent's TYPE, because a
