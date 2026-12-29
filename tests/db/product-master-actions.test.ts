@@ -653,12 +653,12 @@ test('product editor actions', { skip }, async (t) => {
   })
 
   await t.test('the editor names the successor, and says of each file its name, size and width', async () => {
-    const successor = await product('next')
-    const id = await product('succ')
+    const successor = await product('named-next')
+    const id = await product('named-from')
     ok(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: successor }))
     await picture(id)
     const screen = await read(id)
-    assert.deepEqual(screen.successor, { id: successor, sku: `${RUN}-next`, name: 'Stock name next' })
+    assert.deepEqual(screen.successor, { id: successor, sku: `${RUN}-named-next`, name: 'Stock name named-next' })
     assert.deepEqual(screen.media.items.map(({ name, bytes, width }) => ({ name, bytes, width })), [{ name: 'x_01.png', bytes: 1, width: 800 }])
     // The successor is deleted: the redirect is left without one, which the screen shows as something to put right.
     await db.product.delete({ where: { id: successor } })
