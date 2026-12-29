@@ -13,7 +13,7 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type Pub
  * language whose copy is not APPROVED keeps what the previous publication held for it. A publish that would hold what the newest one already holds writes nothing.
  */
 
-const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
+export const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
 
 /** The groups whose fields a publication holds: the import publishes only while WooCommerce masters all of them. */
 export const PUBLISHED_GROUPS: readonly ProductMasterGroup[] = ['content', 'seo', 'translations', 'media', 'taxonomy']

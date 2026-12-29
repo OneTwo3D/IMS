@@ -1361,9 +1361,9 @@ test('the import of product master data', { skip }, async (t) => {
     assert.deepEqual([saved.name, saved.state, saved.approvedAt, saved.approvedById], ['Renamed', 'DRAFT', null, null])
   })
 
-  await t.test('N9: an English copy a person approved counts, locked or not; one a person left as a draft holds the publication and says so', async () => {
+  await t.test('N9: an English copy a person approved counts, unless its text is no longer the shop\'s (R278); one a person left as a draft holds the publication and says so', async () => {
     const { saveCopyDraft, setCopyState, fieldsOf } = await import('@/lib/domain/product-master/copy/service')
-    for (const approved of [true, false]) {
+    for (const [approved, renamed] of [[true, false], [true, true], [false, false]] as const) {
       const w = await world()
       const id = await w.make('A')
       const ids = w.shop.family({ sku: w.sku('A') }, ['en'])
@@ -1375,9 +1375,11 @@ test('the import of product master data', { skip }, async (t) => {
       assert.ok(saved.ok)
       if (approved) assert.equal((await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: copy.version + 1, userId: 'person' })).ok, true)
       await set('product_master_groups', {})
-      w.shop.raw(ids.en!).name = 'From the shop'
+      // The shop has the person's text, or another.
+      w.shop.raw(ids.en!).name = renamed ? 'From the shop' : 'By hand'
       const result = await w.run()
-      assert.equal(await publications(id), approved ? 1 : 0, `approved ${approved}`)
+      assert.equal(await publications(id), approved && !renamed ? 1 : 0, `approved ${approved}, renamed ${renamed}`)
+      if (approved && renamed) assert.ok(listedUnder(result.run.notPublished, w.sku('A')).some((line) => /held by a person's edit/.test(line.detail)), JSON.stringify(result.run.notPublished))
       if (!approved) assert.ok(listedUnder(result.run.notPublished, w.sku('A')).some((line) => /person/.test(line.detail) && /draft/.test(line.detail)), JSON.stringify(result.run.notPublished))
     }
   })
@@ -2021,5 +2023,41 @@ test('the import of product master data', { skip }, async (t) => {
     await link(other, `${report}.writing`)
     assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--report', report] }), 0)
     assert.equal(await readFile(other, 'utf8'), 'somebody else')
+  })
+
+  /** Takes a language of a family out of the shop altogether. */
+  const deletePost = (w: { shop: ReturnType<typeof fixtureShop> }, id: string) => {
+    w.shop.shop.groups = (w.shop.shop.groups as { members: { id: string }[] }[]).map((group) => ({ members: group.members.filter((member) => member.id !== id) }))
+    delete w.shop.shop.products[id]
+  }
+
+  await t.test('J1 (R278): no first publication while an approved copy is in a language the shop has set to draft or deleted', async () => {
+    for (const how of ['draft', 'deleted'] as const) {
+      const w = await unpublished(['A'])
+      const [id, post] = [w.ids[0]!, w.posts[0]!]
+      // A translation somebody edited in the shop is locked: the import cannot write it, so it stays approved.
+      await db.productCopy.updateMany({ where: { productId: id, locale: 'de' }, data: { lockedByPerson: true } })
+      if (how === 'draft') Object.assign(w.shop.raw(post.de!), { status: 'draft', name: 'Changed while a draft' })
+      else deletePost(w, post.de!)
+      const result = await w.run(w.named)
+      assert.equal(await publications(id), 0, how)
+      assert.ok(listedUnder(result.run.notPublished, w.sku('A')).some((line) => /German copy is approved .* does not show/.test(line.detail)), `${how}: ${JSON.stringify(result.run.notPublished)}`)
+    }
+  })
+
+  await t.test('J2 (R278): a locked copy whose text is not the shop\'s holds the first publication back and is listed', async () => {
+    for (const locale of ['de', 'en'] as const) {
+      const w = await unpublished(['A'])
+      const [id, post] = [w.ids[0]!, w.posts[0]!]
+      await db.productCopy.updateMany({ where: { productId: id, locale }, data: { lockedByPerson: true } })
+      w.shop.raw(post[locale]!).name = 'Changed in the shop'
+      const result = await w.run(w.named)
+      assert.equal(await publications(id), 0, locale)
+      assert.ok(listedUnder(result.run.notPublished, w.sku('A')).some((line) => line.detail.includes(`the ${locale} copy is held by a person's edit`)), `${locale}: ${JSON.stringify(result.run.notPublished)}`)
+      assert.ok(listedUnder(result.run.keptByPerson, w.sku('A')).length > 0, locale)
+      await unlock(id)
+      await w.run(w.named)
+      assert.equal(((await latest(id))!.locales[locale] as { name: string }).name, 'Changed in the shop', locale)
+    }
   })
 })

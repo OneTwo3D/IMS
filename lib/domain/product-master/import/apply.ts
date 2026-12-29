@@ -1,9 +1,9 @@
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
-import { PUBLISHED_GROUPS, publishImportedProduct } from '../copy/publish'
+import { LOCALE_NAMES, PUBLISHED_GROUPS, publishImportedProduct } from '../copy/publish'
 import { lockProductRow, saveImportedCopy, TEMPORARY_SLUG_PREFIX } from '../copy/service'
-import { SOURCE_LOCALE, type ShopLocale } from '../copy/types'
+import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 import { groupOfField, PRODUCT_MASTER_GROUPS } from '../groups'
 import { ingestMediaFromUrl } from '../media/ingest'
 import { setImportedAlt, usableStorageRoot } from '../media/store'
@@ -538,6 +538,11 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
   if ((await db.productPublication.count({ where: { productId } })) > 0) return
   const problems = [...new Set([...item.incompleteFor, ...(r.blocked.get(productId) ?? []), ...(item === family ? [] : [...family.incompleteFor, ...(r.blocked.get(family.productId) ?? [])])])]
   if (problems.length === 0 && english !== 'approved') problems.push(english === 'draft_by_person' ? 'the English copy was left as a draft by a person' : 'the English copy is not approved')
+  // Publishing takes every approved copy, so one in a language the shop does not show (draft or deleted there) would go public (R278).
+  const stored = await db.productCopy.findMany({ where: { productId, state: 'APPROVED' }, select: { locale: true } })
+  for (const locale of SHOP_LOCALES) {
+    if (!item.shownIn.includes(locale) && stored.some((copy) => copy.locale === locale)) problems.push(`the ${LOCALE_NAMES[locale]} copy is approved here but the shop does not show that language`)
+  }
   if (problems.length > 0) {
     r.note('notPublished', subject, problems.join('; '))
     return
@@ -581,6 +586,8 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
     if (!saved.ok) {
       // Kept by a person or by the IMS, there is an English copy or none is to be made; anything else leaves the translations out.
       if (isSource && !['conflict', 'not_master', 'ims_master'].includes(saved.code)) englishFailed = true
+      // A conflict here is a person's lock on a copy whose text is not the shop's: what would be published is not what the shop shows (R278). It waits until a person publishes it here.
+      if (saved.code === 'conflict') r.block(productId, `the ${copy.locale} copy is held by a person's edit and is not as the shop has it`)
       continue
     }
     if (saved.value.keptFields.length > 0) r.note('keptByIms', subject, `${copy.locale} copy: ${saved.value.keptFields.join(', ')}`)

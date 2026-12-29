@@ -142,6 +142,8 @@ export type ItemIntent = {
   incompleteFor: string[]
   /** The shop has an English text, and the IMS does not take it: the translations are not approved without it. */
   englishSkipped: boolean
+  /** The languages whose page of this product is public in the shop as this run read it (the variant's and its parent's, for a variant). */
+  shownIn: ShopLocale[]
 }
 export type FamilyIntent = ItemIntent & { variants: ItemIntent[]; inShop: boolean }
 /** A slug that one existing copy gives up and another takes (M6). `from` is what the copy holds now. */
@@ -844,6 +846,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     }
     const open = isPublic(read)
     const archived = stored.lifecycleStatus === 'ARCHIVED'
+    const shownIn = SHOP_LOCALES.filter((locale) => { const each = locale === SOURCE_LOCALE ? read : copies.get(locale); return open && each !== undefined && isPublic(each) })
     const intents = SHOP_LOCALES.flatMap((locale) => {
       const each = locale === SOURCE_LOCALE ? read : copies.get(locale)
       const intent = each && copyOfRead(stored, locale, each, { ...texts.get(locale)!, seo: true, approve: open && isPublic(each) })
@@ -916,6 +919,11 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         sku, name: variation.name, productId: row.id, copies: variantCopies, catalogueVisible: null, barcode, pictures: picturesOf(what, row.id, variation, translated), lists: [], holds,
         publishable: open && isPublic(variation) && !archived && row.lifecycleStatus !== 'ARCHIVED',
         incompleteFor: [], englishSkipped,
+        shownIn: SHOP_LOCALES.filter((locale) => {
+          const each = locale === SOURCE_LOCALE ? variation : translated.get(locale)
+          const parent = locale === SOURCE_LOCALE ? read : copies.get(locale)
+          return open && isPublic(variation) && each !== undefined && isPublic(each) && parent !== undefined && isPublic(parent)
+        }),
       })
     }
     for (const same of combinations.values()) {
@@ -942,6 +950,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       holds: holdingsOf(subject, member),
       publishable: open && !archived,
       incompleteFor: [],
+      shownIn,
       englishSkipped: !intents.some((intent) => intent.locale === SOURCE_LOCALE),
       variants,
     })
@@ -968,10 +977,10 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const items = result.variants.map((variant): ItemIntent => {
       const row = variants.find((each) => each.sku === variant.sku)!
       if (!variant.values) note('noValues', named(row.sku, row.name), result.repeated.includes(row.sku) ? 'another variant reads as the same values' : result.ambiguous.some((each) => each.sku === row.sku) ? 'its name has more than one reading' : 'its name is no combination of the options')
-      return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
+      return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [], holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
     })
     families.push({
-      sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false,
+      sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [],
       holds: result.attributes.flatMap((attribute) => holding(attribute.code, attribute.values.map((value) => value.code)) ?? []),
       variants: items,
     })
