@@ -202,3 +202,4 @@
 - A variant gives way to a product that has its slug: its own is written with its SKU behind it.
 - A picture the shop has no file for, or one refused for good, no longer holds back a first publication.
 - Terms and values that are refused every time end the run with exit code 6 instead of 5.
+- A video saved as a player around one link keeps the address of the link.

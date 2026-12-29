@@ -18,6 +18,13 @@ const attributeValue = (text: string) => {
   return found ? (found[1] ?? found[2] ?? found[3] ?? '') : ''
 }
 
+/** The address of the link inside, where there is exactly one. */
+function onlyLink(inner: string): string {
+  const links = inner.match(/<a(?![a-z0-9_-])[^>]{0,4000}>/gi) ?? []
+  const found = links.length === 1 ? /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(links[0]!) : null
+  return found?.[1] ?? found?.[2] ?? found?.[3] ?? ''
+}
+
 function embeddable(address: string, shopHosts: readonly string[]): boolean {
   try {
     const url = new URL(address)
@@ -58,6 +65,8 @@ export function replaceEmbeds(html: string, shopHosts: readonly string[]): { htm
     }
     let address = attributeValue(opening)
     if (!address && inner) address = shortcode === 'embed' ? inner.trim() : attributeValue(/<source[^>]{0,4000}>/i.exec(inner)?.[0] ?? '')
+    // WordPress saves its player as HTML: a video without a source, around one link to the file.
+    if (!address && tag?.toLowerCase() === 'video') address = onlyLink(inner)
     address = decodeHtmlEntities(address).trim()
     if (address.startsWith('//')) address = `https:${address}`
     const shown = address.split(/[?#]/)[0]!.slice(0, 300)

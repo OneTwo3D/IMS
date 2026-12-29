@@ -38,3 +38,14 @@ test('lost words, links, pictures and unknown tags are named; a shortcode that i
   assert.match(lost, /pictures: \/\/x\.example\/i\.jpg/)
   assert.match(lost, /tags: blink x1/)
 })
+
+test('a video that WordPress saved as a player around one link keeps the address of the link', () => {
+  const html = '<video class="wp-video-shortcode" id="video-1-1" width="640" preload="metadata" controls="controls"><a href="https://shop.example/wp-content/uploads/v.mp4">https://shop.example/wp-content/uploads/v.mp4</a></video><p>b</p>'
+  const result = replaceEmbeds(html, ['shop.example'])
+  assert.equal(result.html, '<p>https://shop.example/wp-content/uploads/v.mp4</p><p>b</p>')
+  assert.deepEqual([result.kept, result.leftOut], [['https://shop.example/wp-content/uploads/v.mp4'], []])
+  // As any other video: another host is left out by its address, and two links say nothing about which.
+  assert.deepEqual(replaceEmbeds('<video><a href="https://elsewhere.example/v.mp4">v</a></video>', ['shop.example']).leftOut, ['https://elsewhere.example/v.mp4'])
+  assert.deepEqual(replaceEmbeds('<video><a href="https://shop.example/a.mp4">a</a><a href="https://shop.example/b.mp4">b</a></video>', ['shop.example']).leftOut, ['(no address)'])
+  assert.deepEqual(replaceEmbeds('<iframe><a href="https://vimeo.com/1">v</a></iframe>', ['shop.example']).leftOut, ['(no address)'])
+})
