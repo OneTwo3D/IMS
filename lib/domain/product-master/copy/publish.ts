@@ -297,8 +297,9 @@ const shownState = (row: ParentState): Shown => ({ lifecycleStatus: row.lifecycl
 export function notShownReasons(product: Shown & { parent: Shown | null }): NotShown[] {
   const { parent } = product
   const reasons: (NotShown | false | null | undefined)[] = [
-    product.lifecycleStatus === 'ARCHIVED' && { code: 'archived', why: 'it is archived in the IMS' },
+    // The parent first: a variation under an archived parent shows as archived because of it.
     parent?.lifecycleStatus === 'ARCHIVED' && { code: 'parent_not_shown', why: 'its parent is archived in the IMS' },
+    product.lifecycleStatus === 'ARCHIVED' && { code: 'archived', why: 'it is archived in the IMS' },
     product.hiddenByPerson && { code: 'hidden_by_person', why: 'a person has hidden it' },
     parent?.hiddenByPerson && { code: 'parent_not_shown', why: 'a person has hidden its parent' },
     product.shopHidden && { code: 'withdrawn_by_shop', why: 'the shop does not show it' },
