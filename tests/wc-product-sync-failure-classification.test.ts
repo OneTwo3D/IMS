@@ -93,6 +93,8 @@ mock.module('@/lib/trade/hs-classification-trigger', {
 })
 
 const txClient = {
+  // The status locks (lib/products/status-inheritance.ts): no row read back, so the sync uses the row it already has.
+  $queryRaw: async (..._args: unknown[]): Promise<unknown> => [],
   product: {
     findFirst: async ({ where, include }: { where: { sku?: unknown }; include?: Row }) => {
       const row = state.products.find((candidate) => candidate.sku === where?.sku) ?? null

@@ -107,6 +107,8 @@ mock.module('@/lib/trade/hs-classification-trigger', {
 })
 
 const txClient = {
+  // The status locks (lib/products/status-inheritance.ts): no row read back, so the sync uses the row it already has.
+  $queryRaw: async (..._args: unknown[]): Promise<unknown> => [],
   product: {
     findFirst: async ({ where, include }: { where: { sku?: unknown }; include?: Row }) => {
       const row = state.products.find((candidate) => candidate.sku === where?.sku) ?? null
@@ -429,7 +431,7 @@ test('gate: an excluded variation that already exists is still updated', async (
   excludedSetting = 'CHILD-A'
   // Already linked to its parent and to its WooCommerce variation id, so the pull updates it in place (no adoption).
   state.products.push(
-    { id: 'ims-parent', sku: 'PARENT', name: 'Parent', type: 'VARIABLE', externalProductId: BigInt(42) },
+    { id: 'ims-parent', sku: 'PARENT', name: 'Parent', type: 'VARIABLE', lifecycleStatus: 'ACTIVE', externalProductId: BigInt(42) },
     { id: 'ims-child', sku: 'CHILD-A', name: 'Old child', type: 'SIMPLE', parentId: 'ims-parent', externalProductId: BigInt(1000) },
   )
   await withVariations(['CHILD-A'], async () => {

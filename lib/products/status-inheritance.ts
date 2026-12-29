@@ -37,16 +37,20 @@ export type StatusChange = {
 
 type Tx = Prisma.TransactionClient
 
-async function lockRows(tx: Tx, ids: readonly string[]): Promise<void> {
-  if (ids.length === 0) return
-  await tx.$queryRaw(Prisma.sql`SELECT id FROM "products" WHERE id IN (${Prisma.join([...ids])}) ORDER BY id FOR NO KEY UPDATE`)
+type LockedRow = { id: string; lifecycleStatus: ProductLifecycleStatus; ownLifecycleStatus: ProductLifecycleStatus | null }
+
+/** Lock rows in id order and read their statuses in the same statement, so what is read is what is locked. */
+async function lockRows(tx: Tx, ids: readonly string[]): Promise<LockedRow[]> {
+  if (ids.length === 0) return []
+  return tx.$queryRaw<LockedRow[]>(Prisma.sql`
+    SELECT id, "lifecycleStatus"::text AS "lifecycleStatus", "ownLifecycleStatus"::text AS "ownLifecycleStatus"
+    FROM "products" WHERE id IN (${Prisma.join([...ids])}) ORDER BY id FOR NO KEY UPDATE`)
 }
 
 /** Lock one product row and read the status it shows now. Null when there is no such row (or no id). */
 export async function lockProductStatus(tx: Tx, productId: string | null): Promise<ProductLifecycleStatus | null> {
   if (!productId) return null
-  await lockRows(tx, [productId])
-  const row = await tx.product.findUnique({ where: { id: productId }, select: { lifecycleStatus: true } })
+  const [row] = await lockRows(tx, [productId])
   return row?.lifecycleStatus ?? null
 }
 
@@ -57,9 +61,7 @@ export async function lifecycleFieldsFor(tx: Tx, parentId: string | null, own: P
 
 /** Lock several rows (in id order) and read their OWN statuses: what a writer that keeps or derives them must start from. */
 export async function lockOwnStatuses(tx: Tx, ids: readonly string[]): Promise<Map<string, { own: ProductLifecycleStatus; shown: ProductLifecycleStatus }>> {
-  await lockRows(tx, ids)
-  if (ids.length === 0) return new Map()
-  const rows = await tx.product.findMany({ where: { id: { in: [...ids] } }, select: { id: true, lifecycleStatus: true, ownLifecycleStatus: true } })
+  const rows = await lockRows(tx, ids)
   return new Map(rows.map((row) => [row.id, { own: ownStatusOf(row), shown: row.lifecycleStatus }]))
 }
 

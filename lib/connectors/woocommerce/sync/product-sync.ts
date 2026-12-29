@@ -1084,7 +1084,7 @@ export async function syncWcProductToIms(
           deriveLifecycleStatusFromWooStatus(wcProduct.status, stored?.own ?? (existing ? ownStatusOf(existing) : null)),
           ownParentStatus,
         )
-        const childrenBefore = existing && status.lifecycleStatus !== (stored?.shown ?? existing.lifecycleStatus)
+        const childrenBefore = existing && imsRowHasChildren(existing) && status.lifecycleStatus !== (stored?.shown ?? existing.lifecycleStatus)
           ? await snapshotChildren(tx, existing.id)
           : []
 
@@ -1520,7 +1520,8 @@ export async function syncWcProductToIms(
     if (wasUpdate) {
       void invalidateStaleHsProposal(syncedProductId).catch((err) => console.error(err))
     }
-    await runStatusChangeSideEffects(followedParent)
+    // Every way into this import (webhook, cron, admin or `sync` action) may queue the warehouse.
+    await runStatusChangeSideEffects(followedParent, { warehouse: true })
 
     // Customs values IMS could not use (and a defaulted origin on a new row): a durable WARNING the
     // operator can see, never a failure of the import. logActivity swallows its own errors.

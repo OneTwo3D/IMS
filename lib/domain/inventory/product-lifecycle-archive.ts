@@ -323,7 +323,7 @@ export async function archiveExhaustedEolProducts(
         return 'archived'
       })
 
-      if (followedParent.length > 0) await runStatusChangeSideEffects(followedParent)
+      if (followedParent.length > 0) await runStatusChangeSideEffects(followedParent, { warehouse: true })
 
       if (archived === 'stock') result.skippedWithStock++
       else if (archived === 'incoming') result.skippedWithIncoming++

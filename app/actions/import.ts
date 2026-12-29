@@ -324,8 +324,12 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   // inventory.prices gates every price column. The import runs under inventory.edit, so a user without
   // inventory.prices must not be able to set prices (which push to WooCommerce) through the file; refuse the
   // whole file rather than silently dropping the columns. The system actor has no session and is trusted.
+  // Whether variations that follow a changed parent are queued for the warehouse: the system import always, a person
+  // only with the sync permission.
+  let warehouseSync = system?.systemImportToken === SYSTEM_IMPORT
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     const session = await requirePermission('inventory.edit')
+    warehouseSync = hasPermission(session.user.role, 'sync')
     if (!hasPermission(session.user.role, 'inventory.prices') && rows.some((r) => hasCsvValue(
       r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive',
     ))) {
@@ -1337,7 +1341,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   // none of that: it reports the products those effects would have covered and leaves them unqueued.
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     scheduleProductImportShoppingSync(touchedProducts)
-    await runStatusChangeSideEffects(followedParent)
+    await runStatusChangeSideEffects(followedParent, { warehouse: warehouseSync })
     revalidatePath('/inventory')
   }
   if (result.errors.length > 0 && result.created === 0 && result.updated === 0) {

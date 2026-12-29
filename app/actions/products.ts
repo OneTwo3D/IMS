@@ -2168,7 +2168,7 @@ export async function deleteOrDeactivateVariant(
   id: string,
   forceDeactivate = false
 ): Promise<{ action: 'deleted' | 'deactivated' | 'error'; error?: string }> {
-  await requirePermission('inventory.edit')
+  const session = await requirePermission('inventory.edit')
   productIdSchema.parse(id)
   const product = await db.product.findUnique({
     where: { id },
@@ -2217,7 +2217,7 @@ export async function deleteOrDeactivateVariant(
     return { action: 'deleted' }
   } else {
     const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, [id], 'EOL'), PARENT_LOCK_TX)
-    await runStatusChangeSideEffects(inherited)
+    await runStatusChangeSideEffects(inherited, { warehouse: hasPermission(session.user.role, 'sync') })
 
     await logActivity({
       entityType: 'PRODUCT',
@@ -2302,7 +2302,7 @@ export async function bulkDeleteProducts(
 export async function bulkDeactivateProducts(
   ids: string[]
 ): Promise<{ deactivated: number }> {
-  await requirePermission('inventory.edit')
+  const session = await requirePermission('inventory.edit')
   const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, ids, 'EOL'), PARENT_LOCK_TX)
   await logActivity({
     entityType: 'PRODUCT',
@@ -2313,7 +2313,7 @@ export async function bulkDeactivateProducts(
     description: `Bulk deactivated ${ids.length} products`,
     metadata: { count: ids.length },
   })
-  await runStatusChangeSideEffects(inherited.filter((change) => !ids.includes(change.id)))
+  await runStatusChangeSideEffects(inherited.filter((change) => !ids.includes(change.id)), { warehouse: hasPermission(session.user.role, 'sync') })
 
   const syncTargets = [...new Set(ids)]
   const productSyncResults = await Promise.allSettled(syncTargets.map(async (id) => pushProductMetadata(id)))

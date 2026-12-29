@@ -43,7 +43,7 @@ async function main() {
   let changed = 0
   for (const parentId of new Set(rows.map((row) => row.parentId))) {
     const changes = await db.$transaction((tx) => rederiveChildren(tx, parentId), { maxWait: 15_000, timeout: 75_000 })
-    await runStatusChangeSideEffects(changes)
+    await runStatusChangeSideEffects(changes, { warehouse: true })
     changed += changes.length
   }
   console.log(`APPLIED: ${changed} variation(s) re-derived.`)

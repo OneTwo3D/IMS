@@ -15,8 +15,10 @@ const LABELS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED:
  *
  * Stock sync is forced when a variation enters OR leaves Archived (the shop stock is zeroed, then restored). The
  * warehouse product sync goes through the product-sync marks, so a large family is sent in the drain's paced batches.
+ * `warehouse` has no default: a person without the `sync` permission never queues a warehouse push (as for a single
+ * product); system callers pass true.
  */
-export async function runStatusChangeSideEffects(changes: readonly StatusChange[], options: { warehouse?: boolean; userId?: string } = {}): Promise<void> {
+export async function runStatusChangeSideEffects(changes: readonly StatusChange[], options: { warehouse: boolean; userId?: string }): Promise<void> {
   if (changes.length === 0) return
   const attempt = async (work: () => Promise<unknown>) => {
     try {
@@ -59,7 +61,7 @@ export async function runStatusChangeSideEffects(changes: readonly StatusChange[
     }
   }
 
-  if (options.warehouse === false) return
+  if (!options.warehouse) return
   await attempt(async () => {
     if (!await isAnyWmsConnectorEnabled()) return
     await db.$executeRaw(buildSyncMarkSql(changes.map((change) => change.id), true, { storefront: false }))
