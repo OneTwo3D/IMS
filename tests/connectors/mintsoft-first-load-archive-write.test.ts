@@ -381,7 +381,7 @@ test('an M rollback that resumed the bridge before the live-from was unset: the 
   const recorded = async (rolledBack: boolean) => {
     let row: { level: string; createdAt: string; metadata: unknown } | null = null
     const report = evaluateWritersCheck({
-      env, now, windowDays: 14, settings: new Map([['trackship_refire_enabled', 'true'], ['mintsoft_parent_sku_delete_enabled', 'true'], ['wc_withdrawal_outcome_enabled', 'true']]), cronEnabled: { 'wms-order-push': true },
+      env, now, windowDays: 14, settings: new Map([['trackship_refire_enabled', 'true'], ['wc_sync_product_enabled', 'true'], ['mintsoft_parent_sku_delete_enabled', 'true'], ['wc_withdrawal_outcome_enabled', 'true']]), cronEnabled: { 'wms-order-push': true },
       pluginEnabled: { woocommerce: true, mintsoft: true, xero: true },
       evidence: Object.fromEntries(['MINTSOFT_ORDER_ID', 'MINTSOFT_OTHER_META', 'XEROOM_MARKER', 'XERO_FOREIGN_NUMBER'].map((k) => [k, { counted: 0, total: 0, unpaid: 0, floor: LIVE_FROM }])) as never,
       stepEvidence: evidence(rolledBack) as never, evidenceUnrecorded: 0, unknownEvidenceKinds: 0,

@@ -21,6 +21,7 @@ import {
 } from '@/lib/products/lifecycle'
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, setOwnStatus } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
+import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import {
   validateProductStructureChange,
 } from '@/lib/products/type-transforms'
@@ -809,6 +810,7 @@ export async function createProduct(
   }
 
   let created
+  let shopQueuedOnCreate: string[] = []
   try {
     created = await db.$transaction(async (tx) => {
     // o3d-42hw: join the per-SKU write protocol. The uniqueness check above ran OUTSIDE any
@@ -830,7 +832,7 @@ export async function createProduct(
 
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
     const status = await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, data.lifecycleStatus)
-    return tx.product.create({
+    const row = await tx.product.create({
       data: {
         sku: data.sku,
         name: data.name,
@@ -867,6 +869,8 @@ export async function createProduct(
         leadTimeDays: parseLeadTimeOverride(data.leadTimeDays),
       },
     })
+    shopQueuedOnCreate = await queueShopStatusSync(tx, [row.id])
+    return row
     }, PARENT_LOCK_TX)
   } catch (error) {
     // The lock turned a P2002 race into a clean, reportable outcome — surface it exactly as
@@ -906,6 +910,7 @@ export async function createProduct(
   } catch (syncError) {
     console.error(syncError)
   }
+  await kickShopStatusSync(shopQueuedOnCreate)
   if (hasPermission(session.user.role, 'sync') && await isAnyWmsConnectorEnabled()) {
     scheduleWmsProductSync(created.id)
   }
@@ -997,6 +1002,7 @@ export async function updateProduct(
   const RefusalError = structureValidation.stockTrackingChange ? StockTrackingChangeRefusedError : ProductStructureChangedError
 
   let updatedCategoryChange
+  let shopQueued: string[] = []
   try {
     updatedCategoryChange = await db.$transaction(async (tx) => {
     // THE GRAPH LOCK FIRST, before the per-SKU locks and before anything is read or written. This edit
@@ -1147,6 +1153,9 @@ export async function updateProduct(
     })
 
     const followed = statusBefore.lifecycleStatus === status.lifecycleStatus ? [] : await rederiveChildren(tx, id)
+    if (statusBefore.lifecycleStatus !== status.lifecycleStatus || ownStatusOf(statusBefore) !== status.ownLifecycleStatus) {
+      shopQueued = await queueShopStatusSync(tx, [id])
+    }
 
     if (revalidated.clearComponents) {
       // Converting a component-bearing type to a non-component one deletes its components. When
@@ -1262,6 +1271,7 @@ export async function updateProduct(
     })
   }
   await runStatusChangeSideEffects(followed, { warehouse: hasPermission(session.user.role, 'sync') })
+  await kickShopStatusSync(shopQueued)
 
   try {
     const pushed = await pushProductMetadata(id)

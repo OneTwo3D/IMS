@@ -86,7 +86,7 @@ async function push(over: { flag?: string; product?: Record<string, unknown>; me
   return { result, put, body: put ? JSON.parse(put.body) as Record<string, unknown> : null }
 }
 
-const LEGACY_ALL_DIGITS_BODY = '{"name":"Widget","status":"publish","sale_price":"","global_unique_id":"00000287"}'
+const LEGACY_ALL_DIGITS_BODY = '{"name":"Widget","sale_price":"","global_unique_id":"00000287"}'
 
 test('flag OFF (absent): the PUT body is byte-identical to the legacy body, even with an mpn on the product', async () => {
   const { result, put } = await push({ product: { barcode: '00000287', mpn: 'LN00000282' } })
@@ -101,7 +101,7 @@ test('flag OFF for every non-true value, and for a part number: same legacy body
     assert.equal(put?.body, LEGACY_ALL_DIGITS_BODY, `flag ${JSON.stringify(flag)}`)
   }
   const letters = await push({ product: { barcode: 'LN00000287', mpn: 'LN1' } })
-  assert.equal(letters.put?.body, '{"name":"Widget","status":"publish","sale_price":""}')
+  assert.equal(letters.put?.body, '{"name":"Widget","sale_price":""}')
 })
 
 test('flag ON: a zero-padded counter is not sent as global_unique_id; it is written as the MPN', async () => {
@@ -204,7 +204,7 @@ test('flag ON: a clear that WooCommerce does not honour is a failed push', async
 
 test('flag OFF: the same stale counter is not touched (byte-identical legacy body)', async () => {
   const { put } = await push({ product: { barcode: 'LN1', mpn: null }, guid: '00000287' })
-  assert.equal(put?.body, '{"name":"Widget","status":"publish","sale_price":""}')
+  assert.equal(put?.body, '{"name":"Widget","sale_price":""}')
 })
 
 test('flag ON: identifiers changed by another writer between the read and the write: re-planned once from the fresh read, other sub-keys kept', async () => {

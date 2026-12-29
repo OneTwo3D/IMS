@@ -6,6 +6,7 @@ import { wmsAsnAwaitingUnitsWhere } from '@/lib/domain/wms/asn-awaiting-units'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { lifecycleFields, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
+import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
@@ -245,6 +246,7 @@ export async function archiveExhaustedEolProducts(
       result.scanned++
 
       let followedParent: StatusChange[] = []
+      let shopQueued: string[] = []
       const archived = await client.$transaction(async (tx) => {
         followedParent = []
         // Parent row first (lib/products/status-inheritance.ts).
@@ -302,6 +304,7 @@ export async function archiveExhaustedEolProducts(
           },
         })
         if (product.variants.length > 0) followedParent = await rederiveChildren(tx, candidate.id)
+        shopQueued = await queueShopStatusSync(tx, [candidate.id])
         await tx.activityLog.create({
           data: {
             entityType: 'PRODUCT',
@@ -324,6 +327,7 @@ export async function archiveExhaustedEolProducts(
       })
 
       if (followedParent.length > 0) await runStatusChangeSideEffects(followedParent, { warehouse: true })
+      if (archived === 'archived') await kickShopStatusSync(shopQueued)
 
       if (archived === 'stock') result.skippedWithStock++
       else if (archived === 'incoming') result.skippedWithIncoming++

@@ -35,7 +35,7 @@ import type { WcErasureSweepOutcome } from '@/lib/connectors/woocommerce/sync/an
 import type { purgeExpiredActivityLogs, purgeExpiredCronRuns } from '@/lib/activity-log-cleanup'
 import type { purgeExpiredData } from '@/lib/data-retention'
 import type { ProcessPendingWcWebhookEventsResult } from '@/lib/jobs/woocommerce/process-shopping-webhook-events'
-import type { reconcileShoppingTrackingPushes, processShoppingOrderCompletions, processShoppingOrderStatusPushes, processShoppingInvoiceDocumentPublications, processShoppingTrackshipRefires } from '@/lib/shopping'
+import type { reconcileShoppingTrackingPushes, processShoppingOrderCompletions, processShoppingOrderStatusPushes, processShoppingProductStatusPushes, processShoppingInvoiceDocumentPublications, processShoppingTrackshipRefires } from '@/lib/shopping'
 import type { XeroDailyBatchResult } from '@/lib/connectors/xero/daily-sync'
 import { counts, from, enumResult, noFailureSignal, num, permanentLists, structural, worstOutcome } from './cron-outcome-helpers'
 import { mintsoftCronOutcomes as warehouseConnectorCronOutcomes } from '@/lib/connectors/mintsoft/cron-outcomes' // wms-connector-boundary-ok: 2026-11-13: the registry spreads the connector's own entries
@@ -130,6 +130,7 @@ export type ShoppingTick =
 export type ShoppingDrain =
   | Ret<typeof processShoppingOrderCompletions>
   | Ret<typeof processShoppingOrderStatusPushes>
+  | Ret<typeof processShoppingProductStatusPushes>
   | Ret<typeof processShoppingInvoiceDocumentPublications>
   | Ret<typeof processShoppingTrackshipRefires>
   | { skipped: boolean; reason?: string; error?: string }
@@ -141,6 +142,7 @@ type ShoppingWebhookInboxCronResult = {
     woocommerce: ShoppingTick & {
       orderCompletions: ShoppingDrain
       orderStatusPushes: ShoppingDrain
+      productStatusPushes: ShoppingDrain
       invoiceDocumentPublications: ShoppingDrain
       trackingReconcile: TrackingReconcileDrain
       trackshipRefires: ShoppingDrain

@@ -429,7 +429,6 @@ test('loop safety: the IMS -> WooCommerce product push carries no content key, f
   const { buildImsToWcProductPayload } = await import('@/lib/connectors/woocommerce/sync/product-sync')
   const payload = buildImsToWcProductPayload({
     name: 'Widget',
-    lifecycleStatus: 'ACTIVE',
     salesPriceBase: 12.5,
     salePriceBase: null,
     barcode: '5012345678900',
@@ -438,10 +437,27 @@ test('loop safety: the IMS -> WooCommerce product push carries no content key, f
   } as Parameters<typeof buildImsToWcProductPayload>[0])
   const keys = Object.keys(payload).sort()
   console.log(`precondition: payload keys=${keys.join(',')}`)
-  assert.deepEqual(keys, ['global_unique_id', 'name', 'regular_price', 'sale_price', 'status'])
+  assert.deepEqual(keys, ['global_unique_id', 'name', 'regular_price', 'sale_price'])
   for (const content of ['description', 'short_description', 'images']) {
     assert.equal(content in payload, false, `${content} must never be pushed to WooCommerce`)
   }
+})
+
+test('the IMS -> WooCommerce product push carries no status: woocommerce/product.status is the only writer of a shop status', async () => {
+  const { buildImsToWcProductPayload } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  let checked = 0
+  for (const lifecycleStatus of ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'] as const) {
+    for (const parent of [null, { sku: 'PARENT' }]) {
+      const payload = buildImsToWcProductPayload({
+        name: 'Widget', salesPriceBase: 1, salePriceBase: null, barcode: null,
+        // A caller that still hands over the status columns must not be able to send them.
+        ...({ parent, lifecycleStatus, ownLifecycleStatus: lifecycleStatus, status: 'publish' } as object),
+      })
+      assert.equal('status' in payload, false, `${lifecycleStatus} parent=${parent ? 'yes' : 'no'}`)
+      checked++
+    }
+  }
+  assert.equal(checked, 8)
 })
 
 test('inbound: a variation that ALREADY exists in IMS (the update branch, not the create branch) gets its content too', async () => {

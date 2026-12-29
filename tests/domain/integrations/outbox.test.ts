@@ -981,6 +981,9 @@ test('every registered outbox operation declares a known replay-safety answer an
       // Releasing a hold: assessed as order.hold, for the opposite flip: a status PUT to processing behind a fresh IMS re-read, a fresh GET and
       // the classifier on every attempt, with the sync-log row and the activity log outside that guard. An effect sequence, hence unsafe-to-replay.
       'woocommerce/order.release-hold',
+      // The status of an archived (or restored) product: one status PUT behind a fresh IMS re-read and a fresh GET on every attempt, with the
+      // product's markers and the activity log outside that guard: an effect sequence, hence unsafe-to-replay; a dead claim is parked.
+      'woocommerce/product.status',
       'woocommerce/stock.push',
       // The TrackShip re-fire: a signed POST to the companion plugin that fires TrackShip for a tracking number it holds no shipment for, behind a
       // fresh read of the switch and the re-fire state, with the state row and the activity log outside that guard: an effect sequence, hence
@@ -1011,6 +1014,8 @@ test('the seven verdicts are the round-3 corrected ones', () => {
     'woocommerce/order.hold': 'unsafe-to-replay',
     // A hold release is the same effect sequence over a guarded status PUT, so no safe verdict.
     'woocommerce/order.release-hold': 'unsafe-to-replay',
+    // The product status of an archived or restored product: an effect sequence over one guarded status PUT, so no safe verdict.
+    'woocommerce/product.status': 'unsafe-to-replay',
     // The My Account invoice flag: an effect sequence over one guarded meta PUT, so no safe verdict.
     'woocommerce/order.invoice-document': 'unsafe-to-replay',
     // The TrackShip re-fire: an effect sequence over one signed POST to the companion plugin, so no safe verdict.

@@ -453,7 +453,7 @@ The **Products** tab controls bidirectional product synchronisation.
 ### Direction
 
 - **WC to IMS** — product changes in WooCommerce are imported into inventory (name, description, images, weight, dimensions, GTIN, HS code, country of origin)
-- **IMS to WC** — product changes in One Two Inventory are pushed to WooCommerce (name, status, prices, barcode). **This happens only when product sync is enabled AND the direction is IMS to WC or Both.** With product sync off, or with the default direction *WC to IMS* (WooCommerce is the product master), creating, editing or importing a product in IMS writes nothing to the storefront, so an IMS draft cannot unpublish a live product or clear its sale price. The settings are read again immediately before the write, so turning sync off stops every push that has not yet been sent. **Accepted limit:** a request already past that last read completes, so a push in flight at the moment you turn sync off may still land once. If either setting cannot be read, nothing is pushed. **Never descriptions or pictures:** those are written in WooCommerce and flow one way, WooCommerce to IMS to the warehouse (see *Product content* below). An earlier version also pushed the description, and because IMS fills it from the storefront's short description that overwrote the storefront's long description; that is removed
+- **IMS to WC** — product changes in One Two Inventory are pushed to WooCommerce (name, prices, barcode; never the status, see [Product status](#product-status)). **This happens only when product sync is enabled AND the direction is IMS to WC or Both.** With product sync off, or with the default direction *WC to IMS* (WooCommerce is the product master), creating, editing or importing a product in IMS writes nothing to the storefront, so an edit in IMS cannot clear a live sale price. Archiving is the one exception (see *Archived products* below). The settings are read again immediately before the write, so turning sync off stops every push that has not yet been sent. **Accepted limit:** a request already past that last read completes, so a push in flight at the moment you turn sync off may still land once. If either setting cannot be read, nothing is pushed. **Never descriptions or pictures:** those are written in WooCommerce and flow one way, WooCommerce to IMS to the warehouse (see *Product content* below). An earlier version also pushed the description, and because IMS fills it from the storefront's short description that overwrote the storefront's long description; that is removed
 - **Both** — sync runs in both directions
 
 ### What Syncs
@@ -567,7 +567,9 @@ to re-run the same dates.
 
 ### Product status
 
-A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to, and IMS to WC sends a variation its own status (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
+A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
+
+The product push never sends a status, so **Draft** and **Active** changed in IMS do not reach the shop in any direction. The one status IMS writes is that of an archived product (below).
 
 ### Products the pull must never create
 
@@ -587,6 +589,10 @@ By default IMS pushes the barcode to WooCommerce's GTIN field whenever it is all
 ### Tariff codes from WooCommerce (US HS code and per-country codes)
 
 The product import also copies two sets of tariff codes that WooCommerce holds, into their own read-only fields on the product: the **US HS code** (the `pa_us_hs_code` attribute) and the **per-destination codes** the duty plug-in captured (`_dutify_hs_codes`, one code per destination country). They are kept **separately** from the product's own **HS code**, which stays the store's approved code (copied from the `hs_code` attribute as described above) and which IMS never overwrites from these. They follow WooCommerce on every import: a changed code updates, and a code removed in WooCommerce is cleared. IMS does not calculate or correct any of them, and nothing in IMS edits them.
+
+### Archived products
+
+Archiving a product in IMS writes its status (and nothing else) to the shop, whatever the product sync direction is. See [Archiving switches the product off in the shop](inventory.md#archiving-switches-the-product-off-in-the-shop).
 
 ### What the connector will NOT change
 
@@ -621,9 +627,9 @@ When a refusal means WooCommerce data goes **unimported**, the import is reporte
 A kit or BOM paired with a **simple** WooCommerce product is **not** one of these. That is the ordinary bundle pairing: neither side claims the row is a parent, WooCommerce simply has nothing to say about composition, and nothing goes unimported — so the sync is clean and the product keeps receiving its price and status updates.
 
 **IMS to WooCommerce** (only when the direction allows it, see above):
-- Product name, status, regular price, sale price
+- Product name, regular price, sale price
 - GTIN (only if purely numeric)
-- Never the description or pictures
+- Never the status, the description or pictures
 
 ### Stock Sync (IMS to WC)
 
@@ -643,7 +649,7 @@ Use **Push Stock Now** for an immediate sync. While it runs, a live count shows 
 
 **Stock pushes stay current, and kits and variations are covered fully.** Each batch of a long push re-reads current availability just before it is sent and only ever lowers the figure, so a slow "Push Stock Now" cannot overwrite a newer, lower number a sale has just pushed. A change to a component re-pushes every kit above it, however deeply kits are nested. When a variation's WooCommerce id has to be looked up again (after a cache reset), every page of the parent's variations is read once per parent, not only the first 100. A parent with more than 2,000 variations, or whose variation list cannot be read, is skipped for that run and reported in the activity log; it does not hold the daily catch-up.
 
-**A failed product push is retried.** When IMS pushes a product's name, status or prices to WooCommerce and the push fails before the store accepts it (an error answer, a network error or a timeout), IMS records one open FAILED `Product` row in the WooCommerce sync log (with the error). The reconcile job pushes the product again after the stock work, with a growing wait per product (1 hour, 2 hours, 4 hours and so on) for up to 7 days; the row closes when a push succeeds. If WooCommerce accepted the push but did not store an identifier (MPN) or clear the old GTIN, the row is recorded as a permanent failure for an operator and is not sent again. Pushes the Sync settings or the outbound write hold skip are not recorded.
+**A failed product push is retried.** When IMS pushes a product's name or prices to WooCommerce and the push fails before the store accepts it (an error answer, a network error or a timeout), IMS records one open FAILED `Product` row in the WooCommerce sync log (with the error). The reconcile job pushes the product again after the stock work, with a growing wait per product (1 hour, 2 hours, 4 hours and so on) for up to 7 days; the row closes when a push succeeds. If WooCommerce accepted the push but did not store an identifier (MPN) or clear the old GTIN, the row is recorded as a permanent failure for an operator and is not sent again. Pushes the Sync settings or the outbound write hold skip are not recorded.
 
 **Changes that move no stock.** Saving a kit with a changed recipe (different components or quantities) queues a stock push for that kit and the kits that contain it. Saving a warehouse that enters or leaves the storefront stock (**Sync to store**, **Active**, or a change of type to or from quarantine while the condition check on returns is on; also deactivating it with the delete button) asks for a full stock pass, which starts at the next **WooCommerce Reconcile** run; a pass already part-way through starts again. One limit: the full pass covers kits and products that have a stock record in a storefront warehouse, so a product whose only stock record is in a warehouse you have just removed keeps its old shop quantity. Check those products and correct them in WooCommerce.
 

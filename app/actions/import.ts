@@ -23,6 +23,7 @@ import { deriveLegacyActiveFromLifecycleStatus, deriveLifecycleStatusFromLegacyA
 import { validateProductStructureChange } from '@/lib/products/type-transforms'
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
+import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import { detectComponentCycle } from '@/lib/products/component-cycle'
 import { normalizeCsvCountryOfOrigin } from '@/lib/products/country-of-origin'
 import {
@@ -390,6 +391,9 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   const createdProductIds = new Set<string>()
   /** Variations whose shown status changed because a row changed their parent's. */
   const followedParent: StatusChange[] = []
+  /** Shop status writes queued by rows; a system-actor import queues none, like its other vendor effects. */
+  const shopQueued: string[] = []
+  const queuesShop = system?.systemImportToken !== SYSTEM_IMPORT
   const updatedProductIds = new Set<string>()
   const categoryIdCache = new Map<string, string>()
   type ProductCategoryResolverClient = Pick<Prisma.TransactionClient, 'productCategory'> | Pick<typeof db, 'productCategory'>
@@ -696,6 +700,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             const statusRequested = updateData.lifecycleStatus as ProductLifecycleStatus | undefined
             let status: ReturnType<typeof lifecycleFields> | null = null
             let shownBefore: ProductLifecycleStatus | null = null
+            let ownBefore: ProductLifecycleStatus | null = null
             if (statusRequested !== undefined || (current.parentId ?? null) !== revalidated.normalizedParentId) {
               const parentStatus = await lockProductStatus(tx, revalidated.normalizedParentId)
               shownBefore = await lockProductStatus(tx, existingProduct.id)
@@ -704,6 +709,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                 select: { lifecycleStatus: true, ownLifecycleStatus: true },
               })
               status = lifecycleFields(statusRequested ?? ownStatusOf(stored), parentStatus)
+              ownBefore = ownStatusOf(stored)
             }
 
             await tx.product.update({
@@ -767,6 +773,9 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             // locked defaults can preserve a concurrent type/parent, so the pre-lock values
             // no longer describe the row (Codex review, r3).
             const followed = status && status.lifecycleStatus !== shownBefore ? await rederiveChildren(tx, existingProduct.id) : []
+            if (queuesShop && status && (status.lifecycleStatus !== shownBefore || status.ownLifecycleStatus !== ownBefore)) {
+              shopQueued.push(...await queueShopStatusSync(tx, [existingProduct.id]))
+            }
             return {
               conflict: null,
               status,
@@ -950,7 +959,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               }
 
               const createCategoryId = await resolveImportedCategoryId(categoryName, tx)
-              return tx.product.create({
+              const row = await tx.product.create({
                 data: {
                   ...createData,
                   categoryId: createCategoryId,
@@ -958,6 +967,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                   ...await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, lifecycleStatus),
                 },
               })
+              if (queuesShop) shopQueued.push(...await queueShopStatusSync(tx, [row.id]))
+              return row
             })
         if (created === 'parent-moved' || created === 'parent-not-variable') {
           result.errors.push(
@@ -1342,6 +1353,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     scheduleProductImportShoppingSync(touchedProducts)
     await runStatusChangeSideEffects(followedParent, { warehouse: warehouseSync })
+    await kickShopStatusSync(shopQueued)
     revalidatePath('/inventory')
   }
   if (result.errors.length > 0 && result.created === 0 && result.updated === 0) {
