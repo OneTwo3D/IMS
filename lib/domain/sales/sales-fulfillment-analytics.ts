@@ -55,6 +55,9 @@ import {
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder, notHistoricalOrderWhere } from '@/lib/analytics/historical-orders'
 import { owedDespatchOrderIdsFrom } from '@/lib/analytics/historical-orders-server'
+import { countCostEstimates, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
+import { loadUnshippedCostEstimates } from '@/lib/analytics/unshipped-cost-server'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -159,7 +162,7 @@ export type CostEvidenceStatus =
   | 'incomplete'
   /** Some dispatch is costed for MORE units than it moved. Cost evidence that contradicts itself. */
   | 'inconsistent'
-  /** Every in-period order is historical (no cost recorded), so there is nothing to measure profit over. */
+  /** Every in-period order is historical or has a unit still to ship with no known cost, so there is nothing to measure profit over. */
   | 'excluded'
 
 export type CustomerReportRow = {
@@ -378,6 +381,7 @@ type SalesOrderRow = {
   discountAmount: DecimalInput
   lines: SalesOrderLineRow[]
   shoppingLinks: Array<{ connector: string }>
+  refundStatus?: string | null
   /** Historical-order markers (lib/analytics/historical-orders.ts); absent on loaders that do not need them. */
   outsideImsFulfilmentAt?: Date | null
   shipments?: ReadonlyArray<unknown>
@@ -668,6 +672,7 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
       createdAt: true,
       expectedDelivery: true,
       paidAt: true,
+      refundStatus: true,
       ...HISTORICAL_ORDER_MARKER_SELECT,
       totalForeign: true,
       totalBase: true,
@@ -1387,6 +1392,8 @@ type DispatchCostEvidence = {
   fullyCosted: Set<string>
   /** Orders carrying a dispatch costed BEYOND its own quantity. Withheld, and separately named. */
   inconsistent: Set<string>
+  /** Orders carrying a dispatch costed for less than it moved. */
+  short: Set<string>
 }
 
 function dispatchCostEvidenceByOrder(
@@ -1409,7 +1416,7 @@ function dispatchCostEvidenceByOrder(
   }
   for (const orderId of shortOrders) fullyCosted.delete(orderId)
   for (const orderId of inconsistent) fullyCosted.delete(orderId)
-  return { fullyCosted, inconsistent }
+  return { fullyCosted, inconsistent, short: shortOrders }
 }
 
 export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters = {}, deps?: SalesFulfillmentAnalyticsDeps): Promise<SalesAnalyticsReport<CustomerReportRow>> {
@@ -1428,7 +1435,9 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   const { byLine: dispatchedQtyByLine, dispatchMovements } = await loadInWindowDispatchedQtyByLine(client, window, orders, 'Customer analytics')
   // ...and, from the SAME movements, which orders had every one of those dispatches costed — and
   // which carry a dispatch costed for more units than it moved, which is a different answer.
-  const { fullyCosted: fullyCostedOrders, inconsistent: inconsistentOrders } = dispatchCostEvidenceByOrder(dispatchMovements, costedQtyByMovement)
+  const { fullyCosted: fullyCostedOrders, inconsistent: inconsistentOrders, short: shortCostedOrders } = dispatchCostEvidenceByOrder(dispatchMovements, costedQtyByMovement)
+  // Units not shipped yet are costed at today's unit cost (lib/analytics/unshipped-cost.ts): this report measures by order date.
+  const estimates = await loadUnshippedCostEstimates(orders.filter((order) => !isHistoricalSalesOrder(order, owedDespatches)), client)
   // As in Sales Analytics: an order cohort, so ALL of these orders' credit counts, whenever raised.
   const refunds = await loadOrderRefunds(client, orders.map((order) => order.id))
   const refundsByOrder = new Map<string, OrderRefundRow[]>()
@@ -1504,8 +1513,11 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     // A HISTORICAL ORDER (completed before the opening stock count, no cost recorded) is left out of everything gross profit is made of:
     // its ex-VAT revenue, its cost evidence and its credit. Invoiced revenue, order count, net revenue, AR and credit keep it.
     const historical = isHistoricalSalesOrder(order, owedDespatches)
+    const estimate = estimates.get(order.id)
+    // As a historical order, one whose cost cannot be estimated is left out of everything gross profit is made of.
+    const leftOut = historical || estimate?.kind === 'unknown'
     if (historical) current.profitExcludedOrderCount += 1
-    else {
+    if (!leftOut) {
       current.profitOrderIds.add(order.id)
       current.revenueExVat = current.revenueExVat.add(toDecimal(order.totalBase).sub(toDecimal(order.taxBase)))
     }
@@ -1537,8 +1549,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     // `nothing-to-dispatch`, and it is complete on its own evidence. The `?? 0` there is not the
     // one this branch removed: that one could not tell an absent cost from a zero one, while this
     // has just established there is nothing on the order that could post a cost at all.
-    const coverage = orderCostCoverage(order, dispatchedQtyByLine)
-    if (historical) {
+    const coverage = orderCostCoverage(order, dispatchedQtyByLine, estimate)
+    if (leftOut) {
       // No cost is recorded and none is expected: it is not a gap in the evidence, it is not part of the profit at all.
     } else if (inconsistentOrders.has(order.id)) {
       // FIRST, ahead of coverage: a dispatch costed beyond its own quantity contradicts itself, and
@@ -1546,6 +1558,9 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       // must not publish here — an order with no dispatchable line that nonetheless carries an
       // over-costed dispatch movement is contradictory twice over, not "costed at zero".
       current.costEvidence = 'inconsistent'
+    } else if (estimate?.kind === 'estimated' && coverage === 'covered' && !shortCostedOrders.has(order.id)) {
+      // The posted cost of what left in the window, plus the estimate for what has not left at all.
+      current.cogs = [...estimate.lines.values()].reduce((sum, line) => sum.add(line.cost), current.cogs.add(cogsByOrder.get(order.id) ?? new Prisma.Decimal(0)))
     } else if (coverage === 'nothing-to-dispatch') {
       current.cogs = current.cogs.add(cogsByOrder.get(order.id) ?? new Prisma.Decimal(0))
     } else if (coverage === 'covered' && fullyCostedOrders.has(order.id)) {
@@ -1561,7 +1576,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     const orderRefunds = refundsByOrder.get(order.id) ?? []
     for (const refund of orderRefunds) {
       addCredit(current.credits, refund.totalsBasis, refund.totalBase)
-      if (!historical) addCredit(current.profitCredits, refund.totalsBasis, refund.totalBase)
+      if (!leftOut) addCredit(current.profitCredits, refund.totalsBasis, refund.totalBase)
     }
     if (!order.paidAt) {
       current.arExposure = current.arExposure.add(toDecimal(order.totalBase))
@@ -1722,6 +1737,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       ...(inconsistentCustomers.length > 0
         ? [`${inconsistentCustomers.length} of ${groups.size} customers are withheld as INCONSISTENT rather than incomplete: an in-period dispatch carries COGS entries for more units than the movement moved, which the FIFO engine cannot produce. What is proven here is the QUANTITY — the costed quantity exceeds the quantity that moved. Nothing here is proven about the MONEY: this check compares CogsEntry.qty against the movement and never reads CogsEntry.totalCostBase. The monetary correctness of those entries is UNMEASURED — here, and anywhere else this report shows. Duplicate entries are the usual cause of the excess quantity. Read the entries against the dispatch before altering any posted cost. Nothing further will ship to resolve this; it stands until somebody corrects the entries. ${namedInconsistentCustomers(inconsistentCustomers)}`]
         : []),
+      ...[estimatedCostNote(countCostEstimates(estimates, orders).estimated, countCostEstimates(estimates, orders).unknown)].filter((note): note is string => note !== null),
       'Non-inventory lines — services, fees, delivery charges — book no stock movement and post no cost, so they are not asked to show a dispatch and an order made only of them is fully costed at zero. A variable-parent line is not exempt: goods do leave for it and cannot be traced to it, so its cost is unknown and the order is withheld.',
       ...(period_.profitExcludedOrders > 0 ? [`Gross profit, and the ex-VAT revenue it is measured against, exclude ${period_.profitExcludedOrders} historical ${period_.profitExcludedOrders === 1 ? 'order' : 'orders'} completed before the opening stock count (no cost recorded). Invoiced revenue, net revenue, order counts, AR exposure and credit include them.`] : []),
       REFUND_BASIS_NOTICE_CUSTOMER_MIX,
@@ -1992,7 +2008,7 @@ type OrderCostCoverage =
   /** Some line's cost is short or unknowable. No profit may be published for this order. */
   | 'incomplete'
 
-function orderCostCoverage(order: SalesOrderRow, dispatchedQtyByLine: Map<string, Prisma.Decimal>): OrderCostCoverage {
+function orderCostCoverage(order: SalesOrderRow, dispatchedQtyByLine: Map<string, Prisma.Decimal>, estimate?: OrderCostEstimate): OrderCostCoverage {
   let sawDispatchable = false
   let sawNonStock = false
   for (const line of order.lines) {
@@ -2006,7 +2022,9 @@ function orderCostCoverage(order: SalesOrderRow, dispatchedQtyByLine: Map<string
     if (!isStockTrackedProductType(line.product.type)) return 'incomplete'
     sawDispatchable = true
     const dispatched = dispatchedQtyByLine.get(`${line.id}|${line.productId}`) ?? new Prisma.Decimal(0)
-    if (dispatched.lt(ordered)) return 'incomplete'
+    // Units still to ship are estimated, so only those already dispatched have to show a dispatch in the window.
+    const expected = (estimate?.kind === 'estimated' ? estimate.lines.get(line.id)?.shippedUnits : undefined) ?? ordered
+    if (dispatched.lt(expected)) return 'incomplete'
   }
   if (sawDispatchable) return 'covered'
   return sawNonStock ? 'nothing-to-dispatch' : 'incomplete'

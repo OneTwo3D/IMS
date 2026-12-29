@@ -15,6 +15,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { roundDecimalString, sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import type { ProfitabilityFyFigures, ProfitabilityRow, ProfitabilitySummary } from '@/app/actions/product-profitability'
 import { buildGuardedCsv } from '@/lib/csv-escape'
 import {
@@ -352,6 +353,8 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
         bound: sumLinearFigureBounds(parts.map((f) => f.bound)),
         profitBound: sumLinearFigureBounds(parts.map((f) => f.profitBound)),
         profitExcludedOrders: parts.length > 0 ? parts[0].profitExcludedOrders : 0,
+        estimatedCostOrders: parts.length > 0 ? parts[0].estimatedCostOrders : 0,
+        unknownCostOrders: parts.length > 0 ? parts[0].unknownCostOrders : 0,
         refundsGrossBasis: sum((f) => f.refundsGrossBasis),
         refundsUnknownBasis: sum((f) => f.refundsUnknownBasis),
       }
@@ -619,6 +622,11 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
           Revenue and quantity include them.
         </p>
       )}
+
+      {[{ label: summary.fyLabel, fy: summary.currentFy }, { label: summary.prevFyLabel, fy: summary.previousFy }].map(({ label, fy }) => {
+        const note = estimatedCostNote(fy.estimatedCostOrders, fy.unknownCostOrders)
+        return note && <p key={label} className="text-xs text-muted-foreground" data-testid="estimated-cost-note">{label}: {note}</p>
+      })}
 
       {/* Controls bar */}
       <div className="flex flex-wrap items-end gap-4 rounded-md border p-3 bg-muted/30">
