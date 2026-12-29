@@ -169,6 +169,12 @@ export const RETURNS_EXCHANGE_NOTICE =
  */
 export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   {
+    file: 'lib/domain/nightly-check/words.ts',
+    figures: ['revenue_posted_without_payment', 'sales_order_deferred_revenue_stranded', 'sales_order_inventory_allocated_without_revenue_deferral', 'shipment_posted_missing_revenue_amount'],
+    treatment: 'not-refund-sensitive',
+    reason: 'Codes of nightly check findings, each mapped to a plain sentence. No revenue figure is computed or shown.',
+  },
+  {
     file: 'lib/domain/sales/refund-before-cancel.ts',
     figures: ['revenueDeferralBasis', 'revenueDeferralUnwindInvoiceId', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwoundAmount', 'revenueDeferredDate'],
     treatment: 'not-refund-sensitive',
