@@ -6,7 +6,7 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 /**
  * WHAT THE PRODUCT IMPORT READS FROM THE SHOP, as a port with no way to write.
  *
- * A port is built over a transport that answers with the raw objects of the helper plugin's three product master routes (plugin 1.8.0 or later): the signed one is
+ * A port is built over a transport that answers with the raw objects of the helper plugin's three product master routes (plugin 1.8.1 or later): the signed one is
  * lib/connectors/woocommerce/product-master-read.ts, the fixed one here (`fixtureProductMasterTransport`). Every answer is validated strictly. A translation group or a term that does not hold
  * what it should is left out of its page and named in `refused`; a product that does not is a failure that names it. So one bad record does not end a run. No failure repeats a value of the
  * answer, only the names of the fields.
@@ -14,16 +14,16 @@ import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
  * Text is as the shop stores it: descriptions are not sanitised here (copy/sanitise.ts does that on the way in), and product text is data, never an instruction.
  */
 
-export const REQUIRED_HELPER_VERSION = '1.8.0'
+export const REQUIRED_HELPER_VERSION = '1.8.1'
 
 export type ProductMasterFailure = 'not_configured' | 'unreachable' | 'unauthorised' | 'unreadable' | 'helper_too_old' | 'not_found'
-export type PortRead<T> = { ok: true; value: T } | { ok: false; code: ProductMasterFailure; message: string }
+export type PortRead<T> = { ok: true; value: T } | { ok: false; code: ProductMasterFailure; message: string; transient?: boolean }
 export type Refused = { externalId: string; why: string }
 
 export type ProductMasterRoute = { route: 'translation-groups'; page: number } | { route: 'product'; externalId: string } | { route: 'terms'; page: number }
 
 /** One signed read of the shop, or its stand-in: the `ok: true` object of the route. It has no method, body or anything else that could change the shop. */
-export type ProductMasterTransport = (route: ProductMasterRoute) => Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; code: Exclude<ProductMasterFailure, 'not_found'> }>
+export type ProductMasterTransport = (route: ProductMasterRoute) => Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; code: Exclude<ProductMasterFailure, 'not_found'>; transient?: boolean }>
 
 export type WooTranslationGroup = {
   /** The English product of the group, or null where it has none. */
@@ -50,11 +50,14 @@ export type WooAttributeRead = {
 
 export type WooProductRead = {
   externalId: string
-  locale: ShopLocale
+  /** Null only for a variation the shop has filed under no language: it is read as its parent's, and listed. */
+  locale: ShopLocale | null
   /** `simple`, `variable`, `variation` or another product type of the shop. */
   type: string
   parentExternalId: string | null
   status: string
+  /** The shop shows it only to who has the password. The password itself is never read. */
+  passwordProtected: boolean
   visibility: 'visible' | 'catalog' | 'search' | 'hidden'
   menuOrder: number
   sku: string | null
@@ -139,6 +142,7 @@ const termsPage = z.strictObject({
   terms: z.array(z.unknown()).max(1000),
   attributes: z.array(z.strictObject({ taxonomy, label: short, type: short, order_by: short })).max(1000).optional(),
   shortcodes: z.array(z.string().min(1).max(200)).max(5000).optional(),
+  helper_version: z.string().max(20).optional(),
 })
 const term = z.strictObject({
   id: externalId,
@@ -156,10 +160,11 @@ const term = z.strictObject({
 
 const product = z.strictObject({
   id: externalId,
-  locale: z.enum(SHOP_LOCALES),
+  locale: z.enum(SHOP_LOCALES).nullable(),
   type: z.string().min(1).max(40),
   parent_id: externalId.nullable(),
   status: z.string().min(1).max(40),
+  password_protected: z.boolean(),
   visibility: z.enum(['visible', 'catalog', 'search', 'hidden']),
   menu_order: z.number().int(),
   sku: optional,
@@ -201,6 +206,8 @@ const FAILURES: Record<Exclude<ProductMasterFailure, 'not_found'>, string> = {
   helper_too_old: `The onetwoInventory Helper plugin of the shop is older than ${REQUIRED_HELPER_VERSION}, which the product import needs, or is not active.`,
 }
 
+const atLeast = (version: string | undefined, required: string) => version !== undefined && version.localeCompare(required, 'en', { numeric: true }) >= 0
+
 /** The fields an answer got wrong. Never a value. */
 const fields = (error: z.ZodError) => [...new Set(error.issues.map((issue) => (issue.code === 'unrecognized_keys' ? [...issue.path, ...issue.keys] : issue.path).join('.') || 'answer'))].slice(0, 10).join(', ')
 
@@ -232,14 +239,14 @@ function groupOf(members: z.output<typeof group>['members']): WooTranslationGrou
 }
 
 export function productMasterReadPort(transport: ProductMasterTransport): ProductMasterReadPort {
-  const failed = (code: keyof typeof FAILURES, subject: string) => ({ ok: false as const, code, message: `${subject}: ${FAILURES[code]}` })
+  const failed = (code: keyof typeof FAILURES, subject: string, transient?: boolean) => ({ ok: false as const, code, message: `${subject}: ${FAILURES[code]}`, ...(transient && { transient }) })
   const invalid = (subject: string, error: z.ZodError) => ({ ok: false as const, code: 'unreadable' as const, message: `${subject}: the answer of the shop does not hold what it should in ${fields(error)}.` })
 
   return {
     async translationGroups(page) {
       const subject = `Translation groups, page ${page}`
       const read = await transport({ route: 'translation-groups', page })
-      if (!read.ok) return failed(read.code, subject)
+      if (!read.ok) return failed(read.code, subject, read.transient)
       const parsed = groupsPage.safeParse(read.value)
       if (!parsed.success) return invalid(subject, parsed.error)
       if (parsed.data.page !== page) return failed('unreadable', subject)
@@ -260,13 +267,14 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
       const subject = `Product ${id}`
       if (!externalId.safeParse(id).success) return { ok: false, code: 'unreadable', message: 'The product id is not a number.' }
       const read = await transport({ route: 'product', externalId: id })
-      if (!read.ok) return failed(read.code, subject)
+      if (!read.ok) return failed(read.code, subject, read.transient)
       const answer = productAnswer.safeParse(read.value)
       if (!answer.success) return invalid(subject, answer.error)
       if (answer.data.product === null) return { ok: false, code: 'not_found', message: `${subject}: the shop has no such product.` }
       const parsed = product.safeParse(answer.data.product)
       if (!parsed.success) return invalid(subject, parsed.error)
       const p = parsed.data
+      if (p.locale === null && p.type !== 'variation') return { ok: false, code: 'unreadable', message: `${subject}: the answer of the shop does not hold what it should in locale.` }
       // Another product's answer would be taken over as this one's.
       if (p.id !== id) return failed('unreadable', subject)
       return {
@@ -277,6 +285,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           type: p.type,
           parentExternalId: p.parent_id,
           status: p.status,
+          passwordProtected: p.password_protected,
           visibility: p.visibility,
           menuOrder: p.menu_order,
           sku: p.sku,
@@ -306,10 +315,12 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
     async terms(page) {
       const subject = `Product terms, page ${page}`
       const read = await transport({ route: 'terms', page })
-      if (!read.ok) return failed(read.code, subject)
+      if (!read.ok) return failed(read.code, subject, read.transient)
       const parsed = termsPage.safeParse(read.value)
       if (!parsed.success) return invalid(subject, parsed.error)
       const data = parsed.data
+      // Asked on the first page, before any product: an older plugin answers in another shape, and would be refused once for every product.
+      if (page === 1 && !atLeast(data.helper_version, REQUIRED_HELPER_VERSION)) return failed('helper_too_old', subject)
       // Without the attribute list and the shortcode names the import would read every attribute as unknown and every shortcode as text.
       if (data.page !== page || (page === 1 && (!data.attributes || !data.shortcodes))) return failed('unreadable', subject)
       const terms: WooTermRead[] = []
@@ -367,6 +378,6 @@ export function fixtureProductMasterTransport(shop: ProductMasterFixtures): Prod
     const paged = { ok: true, default_language: SOURCE_LOCALE, page: request.page, pages: Math.ceil(rows.length / size), total: rows.length }
     const slice = structuredClone(rows.slice((request.page - 1) * size, request.page * size))
     if (request.route === 'translation-groups') return { ok: true, value: { ...paged, groups: slice } }
-    return { ok: true, value: { ...paged, terms: slice, ...(request.page === 1 ? { attributes: structuredClone(shop.attributes), shortcodes: [...shop.shortcodes] } : {}) } }
+    return { ok: true, value: { ...paged, terms: slice, ...(request.page === 1 ? { helper_version: REQUIRED_HELPER_VERSION, attributes: structuredClone(shop.attributes), shortcodes: [...shop.shortcodes] } : {}) } }
   }
 }

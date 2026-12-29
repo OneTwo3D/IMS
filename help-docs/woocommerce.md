@@ -914,14 +914,14 @@ The IMS can read, without changing anything in the shop, what its cart engine ne
 
 The four helper-plugin routes are signed with the webhook secret over the timestamp, method, path and a single-use nonce, inside a 60 second window; on the roles request the `ids` are signed with the path. **They work only after the owner has installed plugin 1.6.0 on the store**; the IMS release does not install it. Until then the reads answer `helper_too_old`. Like every answer of the helper plugin's routes, theirs are never cached (see plugin 1.5.4 above). The coupon and free-shipping reads use the WooCommerce API key IMS already holds. A coupon code is part of the request address, so it can appear in the shop's own web server log.
 
-### Product master reads (plugin 1.8.0, for the product import)
+### Product master reads (plugin 1.8.1, for the product import)
 
-Three more `GET` routes of the helper plugin, signed like the cart reference reads (the `page` of the paged ones is signed with the path), from which the product import of the IMS will take its data. No program calls them yet. **They work only with plugin 1.8.0 installed on the store**; the IMS refuses an older version by name. They change nothing in the shop (apart from the one-time number of a signed read) and return no customer, order or user data.
+Three more `GET` routes of the helper plugin, signed like the cart reference reads (the `page` of the paged ones is signed with the path), from which the product import of the IMS (`npm run product-master:import`, run by hand) takes its data. **They work only with plugin 1.8.1 installed on the store**; the IMS refuses an older version by name, once, before it asks for any product. They change nothing in the shop (apart from the one-time number of a signed read) and return no customer, order or user data.
 
 | Read | What is returned |
 |---|---|
 | `GET /wp-json/oti/v1/product-master/translation-groups?page=` | The products that are not in the trash, grouped with their translations: the English one and the copies, ids and language codes. 100 groups per page |
-| `GET /wp-json/oti/v1/product-master/product/<id>` | One product or variation: type, parent, status, visibility, SKU, GTIN, texts, pictures, categories, brands, tags, attributes and variation values, swatch settings, search fields, the time of the last change, and, for a translated copy where the translation helper plugin is active, whether it still equals its machine translation and whether that was made from the present English text |
+| `GET /wp-json/oti/v1/product-master/product/<id>` | One product or variation: type, parent, status, whether it has a password (never the password), visibility, SKU, GTIN, texts, pictures, categories, brands, tags, attributes and variation values, swatch settings, search fields, the time of the last change, and, for a translated copy where the translation helper plugin is active, whether it still equals its machine translation and whether that was made from the present English text |
 | `GET /wp-json/oti/v1/product-master/terms?page=` | Categories, brands, tags and attribute values with language, translation group, parent, names, description, order, swatch settings and search fields, 200 per page; the first page also lists the attributes and the names of the registered shortcodes |
 
 ### Recording for the cart replay (schema 2)

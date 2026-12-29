@@ -2,7 +2,7 @@ import { db } from '@/lib/db'
 import { saveAttribute, saveAttributeValue, setProductAttributes, type AttributeAssignmentInput, type AttributeInput, type AttributeValueInput } from '../taxonomy/attributes'
 import { saveBrand, setProductBrand } from '../taxonomy/brands'
 import { saveCategoryCopy, setProductCategories } from '../taxonomy/categories'
-import { normalised, refuse, type TaxonomyResult } from '../taxonomy/common'
+import { log, mastersIn, normalised, refuse, settle, transaction, type TaxonomyResult } from '../taxonomy/common'
 import { saveTag, setProductTags } from '../taxonomy/tags'
 import type { TermInput, TermSeo } from '../taxonomy/terms'
 import type { ShopLocale } from '../copy/types'
@@ -124,11 +124,24 @@ export async function importProductTags(args: { productId: string; tagIds: strin
 }
 
 /** No category at all changes nothing, whatever the product has: its category and its links stay, and `kept` names `categories`. */
-export async function importProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId?: string }): Promise<Imported> {
+export async function importProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId?: string; keepPrimaryPath?: string }): Promise<Imported> {
   return keptOf(await setProductCategories({ ...args, userId: args.userId }, IMPORT_DOOR))
 }
 
 /** The attributes named here get exactly what is given for them (`setProductAttributes`). A variant takes only what its parent holds, so the parent is written first. */
 export async function importProductAttributes(args: { productId: string; assignments: AttributeAssignmentInput[]; userId?: string }): Promise<Imported> {
   return keptOf(await setProductAttributes(args.productId, args.assignments, args.userId, IMPORT_DOOR))
+}
+
+/** A category of the IMS tree by its normalised path: the one that is there, or a new one with its line in the log. Nothing while the IMS masters the taxonomy. */
+export async function importCategory(args: { path: string; name: string; parentId: string | null }): Promise<TaxonomyResult<{ id: string; created: boolean }>> {
+  const result = await settle(() => transaction(async (tx): Promise<TaxonomyResult<{ id: string; created: boolean }>> => {
+    const found = await tx.productCategory.findUnique({ where: { nameNormalized: args.path }, select: { id: true } })
+    if (found) return { ok: true, value: { id: found.id, created: false } }
+    if ((await mastersIn(tx)).taxonomy === 'ims') return refuse('ims_master', 'Not imported: the IMS is the master of what would change.')
+    const made = await tx.productCategory.create({ data: { name: args.name, nameNormalized: args.path, parentId: args.parentId }, select: { id: true } })
+    return { ok: true, value: { id: made.id, created: true } }
+  }))
+  if (result.ok && result.value.created) await log({ entityType: 'SETTING', entityId: result.value.id, action: 'created', description: `Created product category: ${args.name}`, userId: undefined })
+  return result
 }

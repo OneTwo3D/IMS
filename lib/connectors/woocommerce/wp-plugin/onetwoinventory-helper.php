@@ -6,7 +6,7 @@
  *              buttons to WooCommerce, and accepts FX rate pushes from IMS so
  *              the storefront's multi-currency display matches the rates used
  *              in IMS and Xero.
- * Version:     1.8.0
+ * Version:     1.8.1
  * Author:      One Two Enterprises Ltd
  * Requires PHP: 7.4
  * Requires at least: 6.0
@@ -1210,7 +1210,7 @@ if (!function_exists('oti_handle_incumbents')) {
         }
         return new WP_REST_Response([
             'ok'            => true,
-            'plugin_version' => '1.8.0',
+            'plugin_version' => '1.8.1',
             'generated_at'  => time(),
             'bridge'        => [
                 'slug'                   => OTI_BRIDGE_PLUGIN_SLUG,
@@ -1822,7 +1822,7 @@ if (!function_exists('oti_handle_pm_product')) {
     {
         global $wpdb;
         $id = (int) $request->get_param('id');
-        $found = oti_pm_rows($wpdb->prepare("SELECT ID AS id, post_type, post_status, post_parent, post_title, post_name, post_excerpt, post_content, menu_order, post_modified_gmt FROM {$wpdb->posts} WHERE ID = %d AND post_type IN ('product', 'product_variation') AND post_status NOT IN ('trash', 'auto-draft')", $id));
+        $found = oti_pm_rows($wpdb->prepare("SELECT ID AS id, post_type, post_status, post_parent, post_title, post_name, post_excerpt, post_content, post_password, menu_order, post_modified_gmt FROM {$wpdb->posts} WHERE ID = %d AND post_type IN ('product', 'product_variation') AND post_status NOT IN ('trash', 'auto-draft')", $id));
         if ($found === null) {
             return oti_pm_unreadable('product');
         }
@@ -1995,6 +1995,8 @@ if (!function_exists('oti_handle_pm_product')) {
             'type'                => $variation ? 'variation' : (string) ($types[0] ?? 'simple'),
             'parent_id'           => $variation && $parent > 0 ? (string) $parent : null,
             'status'              => (string) $post['post_status'],
+            // Whether there is a password, never the password.
+            'password_protected'  => (string) $post['post_password'] !== '',
             'visibility'          => $no_catalog ? ($no_search ? 'hidden' : 'search') : ($no_search ? 'catalog' : 'visible'),
             'menu_order'          => (int) $post['menu_order'],
             'sku'                 => $text('_sku'),
@@ -2096,6 +2098,7 @@ if (!function_exists('oti_handle_pm_terms')) {
         }
         $out = ['ok' => true, 'default_language' => oti_pm_default_language(), 'page' => $page, 'pages' => (int) ceil(count($all) / OTI_PM_TERMS_PER_PAGE), 'total' => count($all), 'terms' => $terms];
         if ($page === 1) {
+            $out['helper_version'] = '1.8.1';
             $attributes = oti_pm_rows("SELECT attribute_name, attribute_label, attribute_type, attribute_orderby FROM {$wpdb->prefix}woocommerce_attribute_taxonomies ORDER BY attribute_name ASC");
             if ($attributes === null) {
                 return oti_pm_unreadable('terms');

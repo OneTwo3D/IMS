@@ -87,3 +87,21 @@ test('a name with one reading in any order is read, and a second reading in anot
 test('the one rule for a code', () => {
   assert.deepEqual(['PLA+', 'PLA', 'Matte Black'].map(codeOf), ['pla-plus', 'pla', 'matte-black'])
 })
+
+test('three and more options, values that hold the separator, and a value that starts another one', () => {
+  const read = (lists: string[], name: string) => mapped(attributesFromOptions('P', lists.map((values, index) => option(`O${index}`, values, index)), [variant('S', name)]))
+  for (const [lists, name, values, readings] of [
+    [['Red,Blue', 'Small,Large', 'Wood,Steel'], 'P - Steel Large Red', ['red', 'large', 'steel'], 0],
+    [['A,B', 'C,D', 'E,F', 'G,H'], 'P - A / D / E / H', ['a', 'd', 'e', 'h'], 0],
+    [['A/B,A', 'B,C'], 'P - A/B C', ['a-b', 'c'], 0],
+    [['PLA,PLA Matte', 'Matte Black,Black'], 'P — PLA / Matte Black', ['pla', 'matte-black'], 0],
+    [['PLA,PLA Matte', 'Matte Black,Black'], 'P — PLA Matte / Black', ['pla-matte', 'black'], 0],
+    [['PLA,PLA Matte', 'Matte Black,Black'], 'P PLA Matte Black', null, 2],
+    [['Red,Black', 'Red,Black'], 'P — Red / Black', null, 2],
+    [['Red,Blue', 'Small,Large'], 'P — Large / Red', ['red', 'large'], 0],
+  ] as const) {
+    const result = read([...lists], name)
+    assert.deepEqual(result.variants[0]!.values?.map((each) => each.value) ?? null, values, name)
+    assert.equal(result.ambiguous[0]?.readings.length ?? 0, readings, name)
+  }
+})

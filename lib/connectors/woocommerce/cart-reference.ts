@@ -33,10 +33,12 @@ const CATALOGUE_TIMEOUT_MS = 60_000
  * port that a request failed, give `unreachable` or `unreadable` as `reason` (the coupon read with the position of the code, `unreadable:2`).
  */
 export type ReferenceFailure = 'not_configured' | 'unreachable' | 'unauthorised' | 'unreadable' | 'helper_too_old'
-export type ReferenceRead<T> = { ok: true; value: T } | { ok: false; code: ReferenceFailure }
+export type ReferenceRead<T> = { ok: true; value: T } | { ok: false; code: ReferenceFailure; transient?: boolean }
 type RestFailure = Extract<ReferenceFailure, 'unreachable' | 'unreadable'>
 
 export type CartReferenceDeps = {
+  /** Say of a failure that it may pass (a timeout, a broken connection, 429, 5xx). */
+  markTransient?: boolean
   /** Test seam: the fetch seam itself. */
   fetchImpl?: typeof connectorFetch
   /** Test seam: the settings. Absent = the stored settings. */
@@ -82,6 +84,8 @@ export async function helperRead(path: string, query: Readonly<Record<string, st
   // The ids of the roles read, and the page of a paged read, are signed with the path, as the plugin reads them (not URL-encoded).
   const signed = Object.entries(query).map(([name, value]) => `${name}=${value}`).join('&')
   const signedPath = signed === '' ? path : `${path}?${signed}`
+  /** A fault that may pass: said only to a caller that asks, which may then read again. */
+  const passing = (code: RestFailure) => ({ ok: false as const, code, ...(deps.markTransient && { transient: true }) })
   let res: Response
   try {
     res = await (deps.fetchImpl ?? connectorFetch)(endpoint, {
@@ -95,7 +99,7 @@ export async function helperRead(path: string, query: Readonly<Record<string, st
       refuseRedirects: true, hopGate: (hop) => helperReadHopRefusal(base, hop),
     })
   } catch {
-    return { ok: false, code: 'unreachable' }
+    return passing('unreachable')
   }
   // WordPress answers 404 for a route no installed plugin registers.
   if (res.status === 404) return { ok: false, code: 'helper_too_old' }
@@ -103,10 +107,14 @@ export async function helperRead(path: string, query: Readonly<Record<string, st
   if (res.status < 200 || res.status > 299) {
     // The plugin says with its own code that it could not read what was asked for (`oti_cart_..._unreadable`); nothing else of the body is kept.
     const code = record(await res.json().catch(() => null))?.code
-    return typeof code === 'string' && /^oti_(?:cart|pm)_[a-z]+_unreadable$/.test(code) ? unreadable : { ok: false, code: 'unreachable' }
+    const own = typeof code === 'string' && /^oti_(?:cart|pm)_[a-z]+_unreadable$/.test(code) ? 'unreadable' : 'unreachable'
+    return res.status === 429 || res.status >= 500 ? passing(own) : { ok: false, code: own }
   }
+  let text: string
+  // A connection that broke while the answer arrived.
+  try { text = await res.text() } catch { return passing('unreadable') }
   let body: unknown
-  try { body = await res.json() } catch { return unreadable }
+  try { body = JSON.parse(text) } catch { return unreadable }
   const root = record(body)
   return root && root.ok === true ? { ok: true, value: root } : unreadable
 }

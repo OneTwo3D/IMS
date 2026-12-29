@@ -39,7 +39,7 @@ test('every family named in the module maps to a refusal message', async () => {
 
   const { CART_CURRENCY_SURCHARGES_KEY, CART_FREE_SHIPPING_METHODS_KEY, CART_EU_FEE_SETTINGS_KEY } = await import('@/lib/domain/cart/settings')
 
-  const { PRODUCT_MASTER_SETTING } = await import('@/lib/domain/product-master/settings')
+  const { PRODUCT_MASTER_SETTING, PRODUCT_MASTER_ONCE_IMS_SETTING } = await import('@/lib/domain/product-master/settings')
 
   const families: Array<[string, readonly string[]]> = [
     ['integration plugin flags', INTEGRATION_PLUGIN_KEYS_IN_LOCK_ORDER],
@@ -47,7 +47,7 @@ test('every family named in the module maps to a refusal message', async () => {
     ['maintenance fence', [MAINTENANCE_ENABLED_KEY, MAINTENANCE_REASON_KEY, MAINTENANCE_HOLD_KEY, WMS_BOOKED_IN_RECHECK_DUE_KEY]],
     ['leases', [MINTSOFT_AUTH_LOCK_SETTING_KEY]],
     ['cart engine', [CART_CURRENCY_SURCHARGES_KEY, CART_FREE_SHIPPING_METHODS_KEY, CART_EU_FEE_SETTINGS_KEY]],
-    ['product master', [PRODUCT_MASTER_SETTING]],
+    ['product master', [PRODUCT_MASTER_SETTING, PRODUCT_MASTER_ONCE_IMS_SETTING]],
   ]
 
   let checked = 0

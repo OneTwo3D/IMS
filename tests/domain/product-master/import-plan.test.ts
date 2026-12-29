@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test, { mock } from 'node:test'
+
+import { fixtureShop } from '@/tests/support/product-master-import-shop'
+import type { ImportState } from '@/lib/domain/product-master/import/state'
+
+/**
+ * THE PLAN OF THE PRODUCT IMPORT (import/plan.ts) over a shop held in memory and an IMS held in memory: what is counted, and what is listed for a person. No database: the module that reads
+ * it is replaced.
+ */
+process.env.DATABASE_URL ??= 'postgresql://nobody@127.0.0.1:1/none'
+
+const emptyState = (): ImportState => ({
+  masters: { content: 'woo', seo: 'woo', translations: 'woo', media: 'woo', taxonomy: 'woo', identifiers: 'woo' } as ImportState['masters'],
+  onceIms: [], products: [], optionParents: [], copies: new Map(), media: new Map(), assignments: new Map(), categoryLinks: new Map(), tagLinks: new Map(),
+  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [], published: new Set<string>(), shown: [],
+})
+let state = emptyState()
+mock.module('@/lib/domain/product-master/import/state', { namedExports: { readState: async () => state, CONNECTOR: 'woocommerce' } })
+
+type Plan = Awaited<ReturnType<(typeof import('@/lib/domain/product-master/import/plan'))['planProductMasterImport']>>
+const load = () => import('@/lib/domain/product-master/import/plan')
+
+/** A product of the IMS, as the state holds it. */
+function stored(sku: string, over: Record<string, unknown> = {}) {
+  const row = { id: `id-${sku}`, sku, name: sku, type: 'SIMPLE', parentId: null, barcode: null, categoryId: null, catalogueVisible: true, brandId: null, lifecycleStatus: 'ACTIVE', shopHiddenSince: null, ...over }
+  state.products.push(row as unknown as ImportState['products'][number])
+  return row
+}
+function world() {
+  state = emptyState()
+  return fixtureShop()
+}
+const plan = async (shop: ReturnType<typeof fixtureShop>, change?: Parameters<ReturnType<typeof fixtureShop>['port']>[0]): Promise<Plan> =>
+  (await load()).planProductMasterImport(shop.port(change), { shopHosts: ['shop.example'] })
+const lines = (result: Plan, list: keyof Plan['findings']) => result.findings[list].map((line) => `${line.subject}: ${line.detail}`)
+const listed = (result: Plan, list: keyof Plan['findings'], part: string | RegExp) => {
+  const found = lines(result, list)
+  assert.ok(found.some((line) => (typeof part === 'string' ? line.includes(part) : part.test(line))), `${list} has no line with ${part}: ${JSON.stringify(found)}`)
+}
+
+test('four WooCommerce products in one group become one product with four copies', async () => {
+  const shop = world()
+  stored('A')
+  shop.family({ sku: 'A' })
+  const result = await plan(shop)
+  assert.equal(result.complete, true)
+  assert.equal(result.products, 1)
+  assert.deepEqual(result.copies, { en: 1, de: 1, fr: 1, es: 1 })
+  assert.deepEqual([result.orphans, result.missingLocales], [[], []])
+})
+
+test('a German product with no English source is an orphan and is not imported', async () => {
+  const shop = world()
+  stored('A')
+  shop.family({ sku: 'A', name: 'Nur Deutsch' }, ['de'])
+  const result = await plan(shop)
+  assert.deepEqual(result.orphans.map(({ sku, name, why }) => [sku, name, why]), [['A', 'Nur Deutsch de', 'no_english_source']])
+  assert.deepEqual([result.products, result.copies.de], [0, 0])
+})
+
+test('a group whose copies disagree on SKU is an orphan, and so is a SKU the IMS does not have', async () => {
+  const shop = world()
+  stored('A')
+  shop.family({ sku: 'A' }, ['en', 'de'], (locale) => (locale === 'de' ? { sku: 'B' } : {}))
+  shop.family({ sku: 'NOPE' }, ['en'])
+  const result = await plan(shop)
+  assert.deepEqual(result.orphans.map(({ sku, why }) => [sku, why]), [['A', 'sku_differs_between_copies'], ['NOPE', 'sku_unknown_to_ims']])
+  assert.equal(result.products, 0)
+})
+
+test('a product with only English lists de, fr, es as missing', async () => {
+  const shop = world()
+  stored('A')
+  shop.family({ sku: 'A' }, ['en'])
+  const result = await plan(shop)
+  assert.deepEqual(result.missingLocales.map(({ sku, locales }) => [sku, locales]), [['A', ['de', 'fr', 'es']]])
+})
+
+test('the plan counts match a hand-built fixture of 6 groups', async () => {
+  const shop = world()
+  for (const sku of ['A', 'B', 'C', 'D']) stored(sku)
+  stored('D-1', { id: 'id-D-1', type: 'VARIANT', parentId: 'id-D' })
+  stored('D-2', { id: 'id-D-2', type: 'VARIANT', parentId: 'id-D' })
+  shop.attribute('pa_colour', 'Colour')
+  const red = shop.term('pa_colour', { en: 'Red', de: 'Rot' })
+  const blue = shop.term('pa_colour', { en: 'Blue' })
+  const brand = shop.term('pwb-brand', { en: 'Acme' })
+  const tag = shop.term('product_tag', { en: 'New', de: 'Neu' })
+  const category = shop.term('product_cat', { en: 'Filament', de: 'Filament DE' })
+  const image = { id: '7', url: 'https://shop.example/a.jpg', alt: 'A spool' }
+  shop.family({ sku: 'A', images: [image], brand_ids: [brand.en], tag_ids: [tag.en], category_ids: [category.en] })
+  shop.family({ sku: 'B', images: [image] }, ['en', 'de'])
+  shop.family({ sku: 'C' }, ['en', 'fr', 'es'])
+  const d = shop.family({ sku: 'D', attributes: [shop.uses('pa_colour', [red.en!, blue.en!], true)] }, ['en'])
+  shop.variations(d.en!, [
+    { sku: 'D-1', variation_values: [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id: red.en, value: 'red' }] },
+    { sku: 'D-2', variation_values: [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id: blue.en, value: 'blue' }] },
+  ])
+  shop.family({ sku: 'E' }, ['de'])
+  shop.family({ sku: 'F' }, ['en'])
+  const result = await plan(shop)
+  assert.equal(result.complete, true)
+  assert.deepEqual(
+    { products: result.products, variants: result.variants, copies: result.copies, orphans: result.orphans.map((each) => each.why), missing: result.missingLocales.length, media: result.media, brands: result.brands, tags: result.tags, categories: result.categories, attributes: result.attributes, values: result.values },
+    { products: 4, variants: 2, copies: { en: 4, de: 2, fr: 2, es: 2 }, orphans: ['no_english_source', 'sku_unknown_to_ims'], missing: 3, media: 1, brands: 1, tags: 1, categories: 1, attributes: 1, values: 2 },
+  )
+  assert.deepEqual(shop.asked.every((route) => ['translation-groups', 'product', 'terms'].includes(route.route)), true)
+})
+
+test('a page that fails, a page that comes back short and a product that cannot be read make the plan incomplete', async () => {
+  const build = () => {
+    const shop = world()
+    stored('A')
+    shop.family({ sku: 'A' }, ['en'])
+    for (let at = 0; at < 205; at += 1) shop.term('product_tag', { en: `Tag ${at}` })
+    return shop
+  }
+  const failed = await plan(build(), (route, answer) => (route.route === 'terms' && route.page === 2 ? { ok: false, code: 'unreachable' } : answer))
+  assert.equal(failed.complete, false)
+  assert.ok(failed.incomplete.some((why) => why.includes('page 2')), failed.incomplete.join())
+  const short = await plan(build(), (route, answer) => (route.route === 'terms' && route.page === 1 && answer.ok ? { ok: true, value: { ...answer.value, terms: (answer.value.terms as unknown[]).slice(1) } } : answer))
+  assert.equal(short.complete, false)
+  assert.ok(short.incomplete.some((why) => why.includes('204 entries received of the 205')), short.incomplete.join())
+  const unread = await plan(build(), (route, answer) => (route.route === 'product' ? { ok: false, code: 'unreadable' } : answer))
+  assert.equal(unread.complete, false)
+  assert.equal(unread.findings.refused.length, 1)
+})
+
+test('a product the shop lists and then says it does not have makes the plan incomplete', async () => {
+  const shop = world()
+  stored('A')
+  const ids = shop.family({ sku: 'A' }, ['en', 'de'])
+  delete shop.shop.products[ids.de!]
+  const result = await plan(shop)
+  assert.equal(result.complete, false)
+  listed(result, 'refused', `product ${ids.de}`)
+  assert.deepEqual(result.missingLocales[0]!.locales, ['de', 'fr', 'es'])
+})
+
+test('names and codes that belong to two things are listed, and neither is imported', async () => {
+  const shop = world()
+  shop.term('pwb-brand', { en: 'Acme' })
+  shop.term('pwb-brand', { en: 'ACME' })
+  shop.attribute('pa_colour', 'Colour')
+  shop.attribute('pa_filament-colour', 'Colour')
+  shop.attribute('pa_size', 'Size')
+  shop.attribute('pa_stars', '★')
+  shop.term('pa_size', { en: '0.4' })
+  shop.term('pa_size', { en: '0-4' })
+  shop.term('pa_size', { en: 'Large' })
+  shop.term('pa_size', { en: 'large' })
+  shop.term('pa_size', { en: '★★' })
+  const result = await plan(shop)
+  assert.equal(result.brands, 0)
+  listed(result, 'nameTaken', 'another shop term has that name')
+  listed(result, 'attributeSameLabel', 'Colour (pa_colour) and Colour (pa_filament-colour)')
+  listed(result, 'sameCode', '0.4')
+  listed(result, 'equalLabels', 'Large')
+  listed(result, 'noCode', '★')
+  listed(result, 'noCode', '★★')
+  assert.deepEqual([result.attributes, result.values], [1, 0])
+})
+
+test('a name already stored for another shop term, and a stored label a rename would repeat, are listed', async () => {
+  const shop = world()
+  shop.attribute('pa_material', 'Material')
+  const plus = shop.term('pa_material', { en: 'PLA+' })
+  state.brands.push({ id: 'b1', name: 'Acme', nameNormalized: 'acme', copy: {} } as never)
+  const acme = shop.term('pwb-brand', { en: 'Acme' })
+  state.links.push({ connector: 'woocommerce', kind: 'brand', externalTermId: '1', imsId: 'b1', locale: 'en' } as never)
+  shop.shop.terms.push({ id: '1', taxonomy: 'pwb-brand', locale: 'en', group: null, parent_id: null, slug: 'other', name: 'Other', description: '', order: null, swatch: null, seo: { title: null, description: null, focus_keyphrase: null, noindex: false, canonical: null } })
+  state.attributes.push({ id: 'at1', code: 'material', label: { en: 'Material' }, type: 'list', usedForVariations: false, values: [
+    { id: 'v1', code: 'pla', label: { en: 'PLA+' } },
+  ] } as never)
+  const result = await plan(shop)
+  listed(result, 'nameTaken', `brand Acme (shop term ${acme.en})`)
+  listed(result, 'equalLabels', `shop term ${plus.en}`)
+})
+
+test('variants: values come from the shop variation, and every variant without values is listed', async () => {
+  const shop = world()
+  shop.attribute('pa_colour', 'Colour')
+  const red = shop.term('pa_colour', { en: 'Red' })
+  stored('P', { type: 'VARIABLE' })
+  for (const sku of ['P-1', 'P-2', 'P-3', 'P-4', 'P-5']) stored(sku, { type: 'VARIANT', parentId: 'id-P' })
+  const ids = shop.family({ sku: 'P', attributes: [shop.uses('pa_colour', [red.en!], true)] }, ['en'])
+  const value = (term_id: string | null, text: string) => [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id, value: text }]
+  shop.variations(ids.en!, [
+    { sku: 'P-1', name: 'P - Blue', variation_values: value(red.en!, 'red') },
+    { sku: 'P-2', variation_values: value(red.en!, 'red') },
+    { sku: 'P-3', variation_values: value(null, '') },
+    { sku: 'P-4', variation_values: value('999999', 'gone') },
+    { sku: 'P-X', variation_values: [] },
+  ])
+  const result = await plan(shop)
+  listed(result, 'repeatedValues', 'P-1, P-2')
+  listed(result, 'noValues', 'P-3')
+  listed(result, 'noValues', 'P-4')
+  listed(result, 'noValues', /P-5 .*no such variation/)
+  listed(result, 'notInIms', 'P-X')
+  listed(result, 'variationsWithoutLanguage', 'P-1')
+  assert.equal(result.variants, 4)
+})
+
+test('old variant options of products the shop does not have: ambiguous, repeated and unreadable names, and refused products', async () => {
+  const shop = world()
+  const option = (name: string, values: string, sortOrder = 0) => ({ name, values, sortOrder })
+  const parent = (sku: string, options: ReturnType<typeof option>[], names: string[]) => {
+    const variants = names.map((name, index) => stored(`${sku}-${index + 1}`, { name, type: 'VARIANT', parentId: `id-${sku}` }))
+    const row = stored(sku, { name: sku, type: 'VARIABLE' })
+    state.optionParents.push({ ...row, options, variants } as never)
+  }
+  parent('KIT', [option('Primary', 'Red,Black'), option('Accent', 'Red,Black', 1)], ['KIT - Red Black', 'KIT - Red Red', 'KIT - Red Red', 'KIT - Green'])
+  parent('BAD', [option('Material', 'PLA,PLA!')], [])
+  // A shop with no product at all is not believed: old options are read only beside a whole, non-empty list.
+  stored('OTHER')
+  shop.family({ sku: 'OTHER' }, ['en'])
+  const result = await plan(shop)
+  listed(result, 'ambiguousNames', /KIT-1 \(of KIT\): reads, or may read, as /)
+  listed(result, 'repeatedValues', 'KIT-2')
+  listed(result, 'noValues', /KIT-4 .*no combination/)
+  listed(result, 'noValues', /KIT-1 .*more than one reading/)
+  listed(result, 'attributesRefused', 'BAD')
+})
+
+test('what a person must know about pages, barcodes, pictures and text is listed by SKU', async () => {
+  const shop = world()
+  stored('A', { barcode: '4006381333931' })
+  state.barcodes.push({ id: 'id-A', sku: 'A', barcode: '4006381333931' })
+  stored('B')
+  stored('C')
+  const brand = shop.term('pwb-brand', { en: 'Acme' })
+  const other = shop.term('pwb-brand', { en: 'Other' })
+  shop.family({
+    sku: 'A', gtin: '5012345678900', visibility: 'catalog', status: 'draft', brand_ids: [brand.en, other.en],
+    swatches: { kind: 'image' },
+    seo: { title: null, description: null, focus_keyphrase: null, noindex: true, canonical: null },
+    description: '<p>Hello [gallery ids="1"] [nope a="1"]</p><video src="https://youtu.be/abc?secret=1"></video><iframe src="http://bad.example/x"></iframe><marquee>moving</marquee>',
+    images: [{ id: '1', url: null, alt: null }],
+  }, ['en', 'de'], (locale) => (locale === 'de' ? { machine: null, images: [{ id: '2', url: 'https://shop.example/de.jpg', alt: null }] } : { slug: 'A_Slug' }))
+  shop.family({ sku: 'B', gtin: '123', slug: 'same' }, ['en', 'fr'], (locale) => (locale === 'fr' ? { machine: { untouched: false, source_current: false } } : { slug: 'same' }))
+  shop.family({ sku: 'C', gtin: '4006381333931' }, ['en'], () => ({ slug: 'same' }))
+  const result = await plan(shop)
+  listed(result, 'gtinDifferent', 'A (')
+  listed(result, 'gtinRefused', /123 is not a GTIN/)
+  listed(result, 'gtinRefused', 'already the barcode of A')
+  listed(result, 'visibility', 'catalog')
+  listed(result, 'unpublishedInShop', 'draft')
+  listed(result, 'severalBrands', 'Acme, Other')
+  listed(result, 'swatches', 'image')
+  listed(result, 'noindex', 'A (')
+  listed(result, 'shortcodesRemoved', 'gallery')
+  listed(result, 'shortcodesUnknown', 'nope')
+  listed(result, 'videos', 'https://youtu.be/abc')
+  listed(result, 'videosLeftOut', 'http://bad.example/x')
+  listed(result, 'textLost', 'marquee')
+  listed(result, 'slugChanged', 'A_Slug is written a-slug')
+  listed(result, 'slugTaken', 'C (')
+  listed(result, 'picturesWithoutFile', 'shop picture 1')
+  listed(result, 'picturesOnlyInCopy', 'de.jpg')
+  listed(result, 'translationStateUnknown', 'A (')
+  listed(result, 'staleTranslations', 'B (')
+  assert.ok(!JSON.stringify(result).includes('secret=1'), 'the query of an address is not listed')
+})
+
+test('terms: no English page, one slug in two languages, a changed category name, a primary category that changes', async () => {
+  const shop = world()
+  stored('A', { categoryId: 'c-old' })
+  state.categories.push({ id: 'c-old', name: 'Old', nameNormalized: 'old' } as never, { id: 'c-kept', name: 'Kept', nameNormalized: 'kept' } as never)
+  shop.attribute('pa_colour', 'Colour')
+  shop.term('pa_colour', { en: 'Red' }, { slug: 'same' })
+  shop.term('pa_colour', { de: 'Rot' }, { slug: 'same' })
+  const category = shop.term('product_cat', { en: 'Renamed' })
+  state.links.push({ connector: 'woocommerce', kind: 'category', externalTermId: category.en!, imsId: 'c-kept', locale: 'en' } as never)
+  shop.family({ sku: 'A', category_ids: [category.en], primary_category_id: category.en }, ['en'])
+  const result = await plan(shop)
+  listed(result, 'notImported', 'no English term')
+  listed(result, 'slugTwoLanguages', 'pa_colour same')
+  listed(result, 'categoryRenamed', 'kept')
+  listed(result, 'primaryChanges', 'from old to renamed')
+})
+
+test("a product's own attributes: stored differences and the translations that differ between products", async () => {
+  const shop = world()
+  for (const sku of ['A', 'B', 'C']) stored(sku)
+  state.attributes.push({ id: 'at1', code: 'length', label: { en: 'Length' }, type: 'list', usedForVariations: true, values: [] } as never)
+  const german = ['Länge', 'Länge', 'Laenge']
+  for (const [index, sku] of ['A', 'B', 'C'].entries()) {
+    shop.family({ sku, attributes: [shop.uses('Length', ['1 m'])] }, ['en', 'de'], (locale) => (locale === 'de' ? { attributes: [{ ...shop.uses('Length', ['1 m']), name: german[index]! }] } : {}))
+  }
+  const result = await plan(shop)
+  listed(result, 'ownTranslationsDiffer', 'Länge (2), Laenge (1)')
+  listed(result, 'storedDiffers', 'type list, not text')
+})
+
+test('a group the IMS masters or once mastered: the rows that differ are listed, and a once-mastered one asks for a confirmation', async () => {
+  const shop = world()
+  state.masters = { ...state.masters, content: 'ims' }
+  state.onceIms = ['taxonomy']
+  stored('A', { brandId: 'b-old', catalogueVisible: false })
+  state.brands.push({ id: 'b-old', name: 'Old', nameNormalized: 'old', copy: {} } as never)
+  state.copies.set('id-A', [{ locale: 'en', name: 'Entered in the IMS', slug: 'a-en', shortDescription: null, description: null, specs: [], titleOverride: null, seoDescription: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } as never])
+  const brand = shop.term('pwb-brand', { en: 'Acme' })
+  shop.family({ sku: 'A', brand_ids: [brand.en] }, ['en'])
+  const result = await plan(shop)
+  assert.deepEqual(result.imsGroups, ['content'])
+  assert.deepEqual(result.confirmationNeeded, ['taxonomy'])
+  listed(result, 'imsDifferences', /content: name/)
+  listed(result, 'imsDifferences', /content: catalogueVisible/)
+  listed(result, 'imsDifferences', /taxonomy: brand/)
+})
+
+test('every list of the plan and of a run is explained in the documentation', async () => {
+  const { PLAN_LISTS } = await load()
+  const { APPLY_LISTS } = await import('@/lib/domain/product-master/import/apply')
+  const docs = readFileSync(new URL('../../../docs/product-master.md', import.meta.url), 'utf8')
+  for (const list of [...Object.keys(PLAN_LISTS), ...Object.keys(APPLY_LISTS)]) assert.ok(docs.includes(`\`${list}\``), `${list} is not in docs/product-master.md`)
+})

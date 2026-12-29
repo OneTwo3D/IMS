@@ -135,12 +135,17 @@ async function lostFiles(root: string, row: ProductMedia): Promise<FileOfRow[]> 
   return lost
 }
 
+/** The addresses remembered beside the first; the newest stay. A shop that changes its addresses on every read would else grow the list on every run. */
+const MAX_SOURCE_ALIASES = 10
+
 /** A repeat of the same bytes fills in what the row does not have yet and overwrites nothing. Under the product's lock, on the row as it is now. */
 async function fill(tx: Prisma.TransactionClient, existing: ProductMedia, source: MediaSource | undefined): Promise<void> {
   if (!source) return
   const alt = existing.alt as Partial<Record<ShopLocale, string>>
   const data = {
     ...(existing.sourceUrl === null ? { sourceUrl: source.sourceUrl } : {}),
+    // The same bytes under another address: remembered, so that the import does not download them again.
+    ...(existing.sourceUrl !== null && existing.sourceUrl !== source.sourceUrl && !existing.sourceAliases.includes(source.sourceUrl) ? { sourceAliases: [...existing.sourceAliases, source.sourceUrl].slice(-MAX_SOURCE_ALIASES) } : {}),
     ...(existing.externalImageId === null && source.externalImageId !== null ? { externalImageId: source.externalImageId } : {}),
     ...(source.alt && !alt[SOURCE_LOCALE] ? { alt: { ...alt, [SOURCE_LOCALE]: source.alt } } : {}),
   }
@@ -362,6 +367,36 @@ export async function reorderMedia(productId: string, orderedIds: string[], expe
     await logActivity({ entityType: 'PRODUCT', entityId: productId, userId, tag: 'inventory', action: 'media_reordered', description: `Changed the order of the pictures and downloads of product ${sku}` })
   }
   return result
+}
+
+/** A picture's alt text as it may be stored: one line of at most 500 characters. Cut between characters, not between the two halves of one. */
+export function cleanAlt(alt: string | null | undefined): string {
+  const cleaned = alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim() ?? ''
+  return /^[\s\S]{0,500}/u.exec(cleaned)![0]
+}
+
+/**
+ * THE IMPORT'S WAY TO THE ALT TEXTS, and nobody else's. The shop's text of a language replaces the stored one while WooCommerce masters it (English: `media`, the others: `translations`), judged
+ * under the product's lock. A language the shop gives no text for stays. True where the row was written.
+ */
+export async function setImportedAlt(productId: string, mediaId: string, alt: Partial<Record<ShopLocale, string>>): Promise<boolean> {
+  return db.$transaction(async (tx) => {
+    if (!(await lockProductRow(tx, productId))) return false
+    const setting = await tx.setting.findUnique({ where: { key: PRODUCT_MASTER_SETTING }, select: { value: true } })
+    const masters = parseProductMasterMap(setting?.value)
+    const row = await tx.productMedia.findFirst({ where: { id: mediaId, productId }, select: { alt: true } })
+    if (!row) return false
+    const next = { ...(row.alt as Partial<Record<ShopLocale, string>>) }
+    let changed = false
+    for (const locale of SHOP_LOCALES) {
+      const text = cleanAlt(alt[locale])
+      if (!text || next[locale] === text || masters[locale === SOURCE_LOCALE ? 'media' : 'translations'] === 'ims') continue
+      next[locale] = text
+      changed = true
+    }
+    if (changed) await tx.productMedia.update({ where: { id: mediaId }, data: { alt: next } })
+    return changed
+  }, TRANSACTION)
 }
 
 /** The pictures of a product that lack alt text in some language, with those languages. */

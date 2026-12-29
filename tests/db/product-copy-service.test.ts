@@ -281,12 +281,21 @@ test('product copy service', { skip }, async (t) => {
     refused(await imported(id, 'fr', fields({ slug: 'Not A Slug' })), 'invalid')
   })
 
-  await t.test('the import writes only what WooCommerce masters; a new copy is created whole', async () => {
+  await t.test('the import writes only what WooCommerce masters, and creates no copy where the IMS masters the text', async () => {
     const id = await product('import-masters')
     await masters(PRODUCT_MASTER_GROUPS)
     const value = fields({ slug: slug('kept') })
-    assert.deepEqual(ok(await imported(id, 'en', value)).keptFields, [], 'whole, whatever the map says')
+    refused(await imported(id, 'en', value), 'not_master')
+    refused(await imported(id, 'de', value), 'not_master')
+    assert.equal(await db.productCopy.count({ where: { productId: id } }), 0)
+    // Search fields the IMS masters are left out of a new copy; the slug, which a copy cannot be without, is taken.
+    await masters(['seo'])
+    const created = ok(await imported(await product('import-seo'), 'en', fields({ slug: slug('seo-new') }, { description: 'From the shop' })))
+    assert.deepEqual([created.keptFields, created.slug, created.seo.description], [['seo.description'], slug('seo-new'), null])
+    await masters([])
+    ok(await imported(id, 'en', value))
     await approve(id, 'en')
+    await masters(PRODUCT_MASTER_GROUPS)
     const before = await row(id, 'en')
     const shop = fields({ slug: slug('kept-shop'), name: 'Shop name', description: '<p>Shop</p>' }, { description: 'Shop meta' })
 
@@ -309,6 +318,12 @@ test('product copy service', { skip }, async (t) => {
     const kept = ok(await imported(id, 'de', fields({ slug: slug('kept-de-shop'), name: 'Aus dem Shop' }, { noindex: true })))
     assert.deepEqual([kept.keptFields, kept.name, kept.stale], [['name', 'slug', 'seo.noindex'], 'Deutsch', true])
     assert.deepEqual(await row(id, 'de'), german)
+
+    // The same German text, said to be made from the present English: the mark goes only while WooCommerce masters translations.
+    const same = fields({ slug: slug('kept-de'), name: 'Deutsch' })
+    assert.equal(ok(await imported(id, 'de', same)).stale, true)
+    await masters([])
+    assert.equal(ok(await imported(id, 'de', same)).stale, false)
 
     await masters(['seo'])
     const other = ok(await imported(id, 'en', fields({ slug: slug('kept-again'), name: 'Shop name 2' }, { description: 'Shop meta 2' })))
@@ -403,7 +418,9 @@ test('product copy service', { skip }, async (t) => {
     const counts = async () => [await db.productContent.count(), await db.shoppingSyncLog.count(), await db.shoppingProductLink.count(), await db.stockSyncJob.count(), await db.productSyncMark.count()]
     const countsBefore = await counts()
     ok(await save(id, 'en', {}, 0))
+    await masters([])
     ok(await imported(id, 'de', fields({ slug: slug('untouched') })))
+    await masters(PRODUCT_MASTER_GROUPS)
     await approve(id, 'en')
     ok(await publishNow(id))
     assert.deepEqual(await db.product.findUniqueOrThrow({ where: { id } }), before)

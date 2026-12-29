@@ -204,6 +204,12 @@ export const FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY = 918_274_801
 export const CART_COMPARISON_LOCK_KEY = 918_274_901
 
 /**
+ * THE PRODUCT IMPORT's single-runner lock: held (session, TRY form, pinned connection) by `npm run product-master:import` for the whole run, so two runs do not write the same products at
+ * once. Its own domain.
+ */
+export const PRODUCT_IMPORT_LOCK_KEY = 918_275_001
+
+/**
  * Every single-bigint domain above, for the uniqueness test. A new lock MUST be
  * declared here — the test fails on any module that writes its own key literal.
  */
@@ -222,6 +228,7 @@ export const SINGLE_KEY_ADVISORY_LOCKS = {
   INVENTORY_SNAPSHOT_FLOOR_LOCK_KEY,
   FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY,
   CART_COMPARISON_LOCK_KEY,
+  PRODUCT_IMPORT_LOCK_KEY,
 } as const
 
 /**

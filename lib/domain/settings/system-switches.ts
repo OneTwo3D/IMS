@@ -4,6 +4,7 @@ import { reservedSettingKeyRefusal } from '@/lib/domain/settings/reserved-settin
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { CART_TRANSPORT_MODES, isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
+import { HOST_NAME } from './host-name'
 
 /**
  * THE SYSTEM-MANAGED SWITCHES AN OPERATOR MAY SET FROM THE COMMAND LINE (`npm run settings:get` / `settings:set`).
@@ -88,6 +89,10 @@ const valueSetting = (key: string, defaultValue: string, valueRule: string, pars
   key, kind: 'value', allowed: [], defaultValue, valueRule, parse, adminOnly: true, noScreen: true,
 })
 
+const hostNames = (raw: string) => {
+  const hosts = raw.split(',').map((host) => host.trim().toLowerCase()).filter(Boolean)
+  return hosts.every((host) => HOST_NAME.test(host)) ? hosts.join(',') : null
+}
 const roleSlugs = (raw: string) => {
   const roles = raw.split(',').map((role) => role.trim()).filter(Boolean)
   return roles.every((role) => /^[a-z0-9_-]{1,64}$/i.test(role)) ? roles.join(',') : null
@@ -205,6 +210,8 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch('mobile_api_enabled', undefined, true),
   // The product editor inside the IMS (lib/domain/product-master/settings.ts). ADMIN: it opens the way to the IMS being the master of product data.
   booleanSwitch('product_editor_enabled', undefined, true),
+  // Hosts besides the shop's own from which the product import may fetch pictures (lib/domain/product-master/settings.ts). ADMIN: the server then downloads from them.
+  valueSetting('product_import_picture_hosts', '', 'host names separated by commas, or empty for none', hostNames),
   // The cart engine and the comparison of its quotes with shop orders; the readers are in lib/domain/cart/settings.ts. ADMIN: they switch on a second way of pricing a sale.
   booleanSwitch('cart_engine_enabled', undefined, true),
   booleanSwitch('cart_comparison_enabled', [{ key: 'cart_engine_enabled', value: 'true', why: 'the comparison run prices orders with the cart engine' }], true),

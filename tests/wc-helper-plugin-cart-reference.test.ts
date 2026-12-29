@@ -47,9 +47,9 @@ test('the signature of the roles read binds the ids that are read: a changed ids
   assert.equal(verify({ ts, route, ids: '12', signature: sign(ts, 'GET', ROLES) }).first, 'oti_cart_bad_sig', 'signed without the ids')
 })
 
-test('the plugin is 1.8.0, in the header and in what the probe reports, and has no syntax error', () => {
-  assert.match(PHP, /^\s*\*\s*Version:\s+1\.8\.0\s*$/m)
-  assert.match(PHP, /'plugin_version' => '1\.8\.0'/)
+test('the plugin is 1.8.1, in the header and in what the probe reports, and has no syntax error', () => {
+  assert.match(PHP, /^\s*\*\s*Version:\s+1\.8\.1\s*$/m)
+  assert.match(PHP, /'plugin_version' => '1\.8\.1'/)
   const lint = spawnSync('php', ['-l', 'lib/connectors/woocommerce/wp-plugin/onetwoinventory-helper.php'], { encoding: 'utf8' })
   assert.equal(lint.status, 0, lint.stdout + lint.stderr)
 })

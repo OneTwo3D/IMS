@@ -15,12 +15,16 @@ const copySchema = z.strictObject({ categoryId: id, locale: z.enum(SHOP_LOCALES)
 
 export type CategoryCopyView = { locale: ShopLocale; name: string; slug: string; description: string | null; seo: TermSeo }
 
-/** The product's categories become exactly these; the primary, one of them, is written to `Product.categoryId`. */
-export async function setProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId: string | undefined }, door: Door = 'person'): Promise<TaxonomyResult<void | { kept: string[] }>> {
+/**
+ * The product's categories become exactly these; the primary, one of them, is written to `Product.categoryId`. `keepPrimaryPath`: a primary category that has this normalised path stays the
+ * primary (and one of the categories), judged under the product's lock: the WooCommerce sync files a product under the category at the shop's path, which after a rename is another row.
+ */
+export async function setProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId: string | undefined; keepPrimaryPath?: string }, door: Door = 'person'): Promise<TaxonomyResult<void | { kept: string[] }>> {
   const parsed = (isImport(door) ? importSetSchema : setSchema).safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, primaryCategoryId, userId } = parsed.data
-  const categoryIds = [...new Set(parsed.data.categoryIds)].sort()
+  const { productId, userId } = parsed.data
+  let { primaryCategoryId } = parsed.data
+  let categoryIds = [...new Set(parsed.data.categoryIds)].sort()
   if (categoryIds.length === 0 ? primaryCategoryId !== null : primaryCategoryId === null || !categoryIds.includes(primaryCategoryId)) {
     return refuse('invalid', 'The primary category has to be one of the categories of the product, and there is none without categories.')
   }
@@ -33,6 +37,13 @@ export async function setProductCategories(args: { productId: string; categoryId
     if ((await lockRows(tx, 'products', [productId], 'NO KEY UPDATE')).length === 0) return refuse('not_found', 'There is no such product.')
     if (found.length !== categoryIds.length) return refuse('invalid', 'One of the categories does not exist.')
     const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { categoryId: true, categoryLinks: { select: { categoryId: true } } } })
+    primaryCategoryId = parsed.data.primaryCategoryId
+    categoryIds = [...new Set(parsed.data.categoryIds)].sort()
+    if (args.keepPrimaryPath && product.categoryId && primaryCategoryId && product.categoryId !== primaryCategoryId
+      && (await tx.productCategory.count({ where: { id: product.categoryId, nameNormalized: args.keepPrimaryPath } })) > 0) {
+      primaryCategoryId = product.categoryId
+      categoryIds = [...new Set([...categoryIds, primaryCategoryId])].sort()
+    }
     const linksSame = product.categoryLinks.map((link) => link.categoryId).sort().join() === categoryIds.join()
     // The import finding no category takes nothing away, whether or not the product has category links, and says where there was something to keep.
     if (isImport(door) && categoryIds.length === 0) return { ok: true, value: { kept: product.categoryId !== null || product.categoryLinks.length > 0 ? ['categories'] : [] } }

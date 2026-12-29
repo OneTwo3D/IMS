@@ -1,4 +1,4 @@
-import { combinationKey, combinationKeysInAnyOrder, countVariantCombinations, createCombinationReader, MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, parseOptionValues, variantCombinations } from '@/lib/products/variant-combinations'
+import { combinationKey, combinationKeysBySeparator, combinationKeysInAnyOrder, countVariantCombinations, createCombinationReader, MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, parseOptionValues, variantCombinations } from '@/lib/products/variant-combinations'
 
 /**
  * THE OLD VARIANT OPTIONS AS ATTRIBUTES. A variable product holds its options as `ProductOption` rows (a name and comma-separated values) and a variant says which values it is only in its
@@ -63,11 +63,15 @@ export function attributesFromOptions(parentName: string, options: readonly Opti
     return { attribute: attribute.code, value: attribute.values.find((value) => combinationKey([value.label]) === combinationKey([label]))!.code }
   })
   const readings = variants.map((variant) => {
+    // The form the WooCommerce import writes is clear from its separators: the parts are not cut anywhere else, and only their order can be open.
+    const parted = combinationKeysBySeparator(parentName, variant.name, axes)?.filter((key) => byKey.has(key))
     const match = read([variant]).match
     const hits = combinations.filter((combination) => match(combination) !== null)
-    // What the name reads as in the listed order, and in any other: the listed order is not preferred.
-    const keys = new Set([...hits.map(combinationKey), ...combinationKeysInAnyOrder(parentName, variant.name, axes).filter((key) => byKey.has(key))])
-    const only = keys.size === 1 && hits.length === 1 && 'exists' in match(hits[0]!)! ? hits[0]! : null
+    // Else: what the name reads as in the listed order, and in any other (the listed order is not preferred). A name that only looks like a combination is one of the readings listed.
+    const keys = new Set(parted?.length ? parted : [...hits.map(combinationKey), ...combinationKeysInAnyOrder(parentName, variant.name, axes).filter((key) => byKey.has(key))])
+    const only = parted?.length
+      ? (keys.size === 1 ? byKey.get([...keys][0]!)! : null)
+      : keys.size === 1 && hits.length === 1 && 'exists' in match(hits[0]!)! ? hits[0]! : null
     return { sku: variant.sku, exact: only, several: keys.size > 1 ? [...keys].sort().map((key) => valuesOf(byKey.get(key)!)) : null }
   })
   const count = new Map<string, number>()
