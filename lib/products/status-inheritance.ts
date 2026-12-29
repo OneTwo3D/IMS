@@ -44,6 +44,7 @@ type LockedRow = {
   /** IMS's claim on the status in the shop (lib/products/shop-status.ts), read under the same lock. */
   shopHiddenByImsAt?: Date | null
   shopStatusWrittenAt?: Date | null
+  shopWriteUnconfirmedAt?: Date | null
 }
 
 /** Lock rows in id order and read their statuses in the same statement, so what is read is what is locked. */
@@ -51,7 +52,7 @@ async function lockRows(tx: Tx, ids: readonly string[]): Promise<LockedRow[]> {
   if (ids.length === 0) return []
   return tx.$queryRaw<LockedRow[]>(Prisma.sql`
     SELECT id, "lifecycleStatus"::text AS "lifecycleStatus", "ownLifecycleStatus"::text AS "ownLifecycleStatus",
-      "shopHiddenByImsAt", "shopStatusWrittenAt"
+      "shopHiddenByImsAt", "shopStatusWrittenAt", "shopWriteUnconfirmedAt"
     FROM "products" WHERE id IN (${Prisma.join([...ids])}) ORDER BY id FOR NO KEY UPDATE`)
 }
 
@@ -70,7 +71,7 @@ export async function lifecycleFieldsFor(tx: Tx, parentId: string | null, own: P
 /** Lock several rows (in id order) and read their OWN statuses: what a writer that keeps or derives them must start from. */
 export async function lockOwnStatuses(tx: Tx, ids: readonly string[]) {
   const rows = await lockRows(tx, ids)
-  return new Map(rows.map((row) => [row.id, { own: ownStatusOf(row), shown: row.lifecycleStatus, shopHiddenByImsAt: row.shopHiddenByImsAt ?? null, shopStatusWrittenAt: row.shopStatusWrittenAt ?? null }]))
+  return new Map(rows.map((row) => [row.id, { own: ownStatusOf(row), shown: row.lifecycleStatus, shopHiddenByImsAt: row.shopHiddenByImsAt ?? null, shopStatusWrittenAt: row.shopStatusWrittenAt ?? null, shopWriteUnconfirmedAt: row.shopWriteUnconfirmedAt ?? null }]))
 }
 
 /** The variations of a parent as they show now, for {@link changesSince} after a writer that touches them itself. */

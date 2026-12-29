@@ -6,6 +6,11 @@
  *   - EVERY ATTEMPT re-reads IMS, then the shop, then IMS again immediately before the PUT;
  *   - the PUT body is `{ status }` and nothing else. A product is `draft`, a variation `private`, and either is `publish`
  *     again only where IMS itself switched it off (`products.shopHiddenByImsAt`);
+ *   - ONE ATTEMPT PER PRODUCT AT A TIME, from the first shop read to the last IMS re-read: the claim takes a per-product
+ *     advisory lock and refuses while another row of the product is PROCESSING inside its lease. The later row is left
+ *     as it is and claimed later;
+ *   - a write whose answer never came may still arrive (`products.shopWriteUnconfirmedAt`). Until it no longer can, a
+ *     reading that needs no write is not believed: the job waits and reads again;
  *   - `wc_sync_product_enabled` off, or a held write, keeps the row without spending an attempt; with the WooCommerce
  *     integration off nothing is claimed.
  *
@@ -28,6 +33,8 @@ import {
   currentOutboxRowBeforeCutoff,
   refuseClaimedJobBeforeCutoff,
   INTEGRATION_OUTBOX_STATUS,
+  type IntegrationOutboxClient,
+  type IntegrationOutboxRow,
 } from '@/lib/domain/integrations/outbox'
 import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 import {
@@ -35,7 +42,7 @@ import {
   parseIntegrationOutboxPayload,
   type WcProductStatusOutboxPayload,
 } from '@/lib/domain/integrations/outbox-registry'
-import { SHOP_STATUS_SELECT, shopTime, wantedShopStatusOfRow, type ShopStatusAction, type ShopStatusRow } from '@/lib/products/shop-status'
+import { SHOP_STATUS_SELECT, shopTime, shopWriteUnsettledMs, wantedShopStatusOfRow, type ShopStatusAction, type ShopStatusRow } from '@/lib/products/shop-status'
 import { createWriteLedger, runInWriteLedger, type WriteLedger } from '@/lib/security/write-ledger'
 import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { wcFetch, wcPut } from '../api'
@@ -70,8 +77,32 @@ export type WcProductStatusRunSummary = { claimed: number; succeeded: number; re
 type Verdict =
   | { kind: 'done' }
   | { kind: 'retry'; reason: string }
-  | { kind: 'held'; reason: string }
+  | { kind: 'held'; reason: string; retryDelayMs?: number }
   | { kind: 'needs-operator'; reason: string }
+
+const productIdOf = (row: IntegrationOutboxRow): string | null => {
+  const id = (row.payloadJson as { productId?: unknown } | null)?.productId
+  return typeof id === 'string' && id.length > 0 ? id : null
+}
+
+/** Bounded by the lease: the row of a worker that died stops blocking then, whether or not it has been parked. */
+const onePerProduct = {
+  keyOf: (row: IntegrationOutboxRow) => {
+    const productId = productIdOf(row)
+    return productId === null ? null : `woocommerce-product-status:${productId}`
+  },
+  mayClaim: async (tx: IntegrationOutboxClient, row: IntegrationOutboxRow, now: Date) => (await tx.integrationOutbox.findMany({
+    where: {
+      connector: CONNECTOR,
+      operation: OPERATION,
+      status: INTEGRATION_OUTBOX_STATUS.PROCESSING,
+      lockedAt: { gt: new Date(now.getTime() - INTEGRATION_OUTBOX_DRAIN_LEASES_MS.default) },
+      id: { not: row.id },
+      payloadJson: { path: ['productId'], equals: productIdOf(row)! },
+    },
+    take: 1,
+  })).length === 0,
+}
 
 const readProduct = (productId: string) => db.product.findUnique({ where: { id: productId }, select: SHOP_STATUS_SELECT })
 
@@ -144,10 +175,15 @@ async function attempt(productId: string, ledger: WriteLedger): Promise<Verdict>
   if ('error' in found) return { kind: found.permanent ? 'needs-operator' : 'retry', reason: found.error }
 
   const hidden = product.parentId ? 'private' : 'draft'
-  if (action === 'hide' && found.status !== 'publish') return { kind: 'done' }
-  if (action === 'show' && found.status !== hidden) {
+  const nothingToWrite = action === 'hide' ? found.status !== 'publish' : found.status !== hidden
+  const unsettled = shopWriteUnsettledMs(product.shopWriteUnconfirmedAt)
+  if (nothingToWrite && unsettled > 0) {
+    return { kind: 'held', reason: `an earlier status write for ${product.sku} may still arrive in the shop; it is read again when it no longer can`, retryDelayMs: unsettled }
+  }
+  if (action === 'hide' && nothingToWrite) return { kind: 'done' }
+  if (nothingToWrite) {
     // Changed in the shop since IMS switched it off: the shop's choice stands.
-    await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
+    await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null, shopWriteUnconfirmedAt: null } })
     if (found.status !== 'publish') {
       await log(productId, 'wc_product_status_left', 'INFO', `${product.sku} is "${found.status}" in the shop, not as IMS left it, so it was not published`)
     }
@@ -162,9 +198,9 @@ async function write(productId: string, ledger: WriteLedger, product: ShopStatus
   // refused it for good. A mark kept for a write that did not arrive is harmless: the retry writes it, and a return to Active
   // finds the object published and clears it.
   const marked = action === 'hide' && product.shopHiddenByImsAt === null
-  if (marked) await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: new Date() } })
+  await db.product.update({ where: { id: productId }, data: { shopWriteUnconfirmedAt: new Date(), shopHiddenByImsAt: marked ? new Date() : undefined } })
   const unmark = async () => {
-    if (marked) await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
+    await db.product.update({ where: { id: productId }, data: { shopWriteUnconfirmedAt: product.shopWriteUnconfirmedAt, shopHiddenByImsAt: marked ? null : undefined } })
   }
   const writesBefore = ledger.writes
   const nothingLeft = () => ledger.writes === writesBefore
@@ -192,7 +228,7 @@ async function write(productId: string, ledger: WriteLedger, product: ShopStatus
 
   await db.product.update({
     where: { id: productId },
-    data: { shopStatusWrittenAt: shopTime(stored.date_modified_gmt) ?? new Date(), shopHiddenByImsAt: action === 'show' ? null : undefined },
+    data: { shopStatusWrittenAt: shopTime(stored.date_modified_gmt) ?? new Date(), shopHiddenByImsAt: action === 'show' ? null : undefined, shopWriteUnconfirmedAt: null },
   })
   await log(productId, 'wc_product_status_set', 'INFO', `${product.sku} set to "${status}" in the shop (${action === 'hide' ? 'archived in IMS' : 'Active again in IMS'})`)
 
@@ -251,6 +287,7 @@ export async function processWcProductStatusJobs(options: { productIds?: string[
       ...(options.productIds ? { idempotencyKeyPrefixes: options.productIds.map(keyPrefix) } : {}),
       limit: 100,
       claimLimit: 1,
+      claimGate: onePerProduct,
       excludeIds: attempted,
       workerId: WORKER_ID,
       maxAttempts: WC_PRODUCT_STATUS_MAX_ATTEMPTS,
@@ -310,7 +347,7 @@ export async function processWcProductStatusJobs(options: { productIds?: string[
       const row = await markIntegrationOutboxRetryableFailure({
         ...claim,
         error: verdict.reason,
-        ...(verdict.kind === 'held' ? { heldWithoutAttempt: true } : {}),
+        ...(verdict.kind === 'held' ? { heldWithoutAttempt: true, retryDelayMs: verdict.retryDelayMs } : {}),
         noWriteSent: ledger.writes === 0,
         attemptsBeforeFailure: job.attempts,
         maxAttempts: WC_PRODUCT_STATUS_MAX_ATTEMPTS,

@@ -558,6 +558,7 @@ This is the only way IMS changes a status in the shop. The **IMS to WooCommerce*
 - If the shop no longer has the product under its stored ID, IMS finds it by SKU. If it is not there either, nothing is changed and the activity log says so.
 - The language copies of the product are followed by the shop's own translation plugins; IMS writes the original only. A translation that was edited while it was off is not published again automatically: check the languages after bringing a product back.
 - The write is queued and sent just after the change is saved. While the WooCommerce integration or product sync is switched off, or shop writes are held on the installation, it waits and goes out later. A failure is retried; after 8 attempts it is listed on **Sync > Exceptions**, where **Replay** sends it again after re-reading both systems. The product's activity log records each write.
+- One write per product runs at a time. If the answer to a write is lost, the shop may still apply it, so for up to 15 minutes IMS waits and reads the shop again before it concludes that nothing needs doing: a product brought straight back can take that long to be published again.
 - On an installation where the switch-over step that hands this write to IMS is not live yet, the change is recorded as held back and is **not** sent later: change the shop by hand.
 
 

@@ -28,6 +28,9 @@ const shop = {
   /** Answers a read of exactly this path with this error instead. */
   getErrors: new Map<string, string>(),
   gets: [] as string[],
+  /** A write waits here before it is applied: a PUT still on the wire. */
+  putGate: null as null | Promise<void>,
+  putsStarted: 0,
   /** wcPut throws: before anything left, after it left and was applied, or after it left and was lost. */
   putThrows: null as null | 'unsent' | 'applied' | 'lost',
   clock: Date.parse('2026-01-01T00:00:00Z'),
@@ -74,6 +77,8 @@ mock.module('@/lib/connectors/woocommerce/api', {
       // The real transport counts a write immediately before it dispatches it.
       const { noteRemoteWriteDispatched } = await import('@/lib/security/write-ledger')
       noteRemoteWriteDispatched('PUT')
+      shop.putsStarted += 1
+      if (shop.putGate) await shop.putGate
       if (shop.putThrows === 'lost') throw new Error('socket hang up')
       const object = shop.objects.get(path)
       if (!object) return { data: null, error: 'WC API PUT error: 404 not found' }
@@ -370,7 +375,10 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     }
   })
 
-  await t.test('a write that never arrived, followed by Active, just clears the mark', async () => {
+  /** The settle window of an unconfirmed write has passed (the column is written back; nothing else reads a clock). */
+  const settle = (id: string) => db.product.update({ where: { id }, data: { shopWriteUnconfirmedAt: new Date(Date.now() - 60 * 60_000) } })
+
+  await t.test('a write that never arrived, followed by Active, clears the mark once it can no longer arrive', async () => {
     const p = await simple()
     await setStatus(p.id, 'ARCHIVED')
     shop.putThrows = 'lost'
@@ -380,6 +388,9 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
       shop.putThrows = null
     }
     await setStatus(p.id, 'ACTIVE')
+    await drain()
+    assert.ok((await row(p.id)).shopHiddenByImsAt, 'the lost write may still arrive')
+    await settle(p.id)
     await drain()
     assert.deepEqual(putsTo(p), [])
     assert.equal(shopStatus(p), 'publish')
@@ -569,6 +580,137 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
       await drain()
       assert.equal(shopStatus(p), 'draft', error)
     }
+  })
+
+  /** Hold the shop's next writes until released. */
+  function holdWrites() {
+    let release!: () => void
+    shop.putGate = new Promise<void>((resolve) => { release = resolve })
+    shop.putsStarted = 0
+    return () => { shop.putGate = null; release() }
+  }
+  const until = async (condition: () => boolean) => {
+    for (let i = 0; i < 1000 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.ok(condition(), 'timed out waiting')
+  }
+  const jobsOf = async (id: string) => (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === id)
+  const runFor = (id: string) => processWcProductStatusJobs({ productIds: [id], limit: 10 })
+
+  await t.test('CONCURRENT: restored while the archive write is on the wire, the show job waits and the product ends published', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    const release = holdWrites()
+    const hiding = runFor(p.id)
+    try {
+      await until(() => shop.putsStarted === 1)
+      await setStatus(p.id, 'ACTIVE')
+      const meanwhile = await runFor(p.id)
+      assert.equal(meanwhile.claimed, 0, 'one attempt per product at a time')
+      const waiting = (await jobsOf(p.id)).at(-1)!
+      assert.equal(waiting.status, 'PENDING')
+      assert.equal(waiting.attempts, 0)
+      assert.ok((await row(p.id)).shopHiddenByImsAt, 'the mark of the write on the wire is kept')
+    } finally {
+      release()
+      await hiding
+    }
+    await drain()
+    assert.equal(shopStatus(p), 'publish')
+    assert.equal((await row(p.id)).shopHiddenByImsAt, null)
+    assert.deepEqual((await jobsOf(p.id)).map((j) => j.status), ['SUCCEEDED', 'SUCCEEDED'])
+  })
+
+  await t.test('CONCURRENT: two workers claiming two rows of one product at the same instant: one proceeds, the other waits', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    await setStatus(p.id, 'ACTIVE')
+    await setStatus(p.id, 'ARCHIVED')
+    assert.equal((await jobsOf(p.id)).length, 2, 'precondition: two rows')
+    const release = holdWrites()
+    let finished = 0
+    const workers = [runFor(p.id), runFor(p.id)].map((run) => run.then((summary) => { finished++; return summary }))
+    try {
+      await until(() => shop.putsStarted === 2 || (shop.putsStarted === 1 && finished === 1))
+      assert.equal(shop.putsStarted, 1)
+    } finally {
+      release()
+      await Promise.all(workers)
+    }
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+    assert.deepEqual((await jobsOf(p.id)).map((j) => [j.status, j.attempts]), [['SUCCEEDED', 0], ['SUCCEEDED', 0]])
+  })
+
+  await t.test('a worker that died blocks only for its lease, and its write is still undone whether it landed or lands late', async () => {
+    for (const landed of [true, false]) {
+      await drain()
+      const p = await simple()
+      await setStatus(p.id, 'ARCHIVED')
+      // The worker marked, sent and died.
+      const sentAt = new Date(Date.now() - 11 * 60_000)
+      const [dead] = await jobsOf(p.id)
+      await db.integrationOutbox.update({ where: { id: dead!.id }, data: { status: 'PROCESSING', lockedBy: 'dead', lockedAt: new Date() } })
+      await db.product.update({ where: { id: p.id }, data: { shopHiddenByImsAt: sentAt, shopWriteUnconfirmedAt: sentAt } })
+      if (landed) changeByHand(p, 'draft')
+      await setStatus(p.id, 'ACTIVE')
+      assert.equal((await runFor(p.id)).claimed, 0, 'inside the lease')
+      await db.integrationOutbox.update({ where: { id: dead!.id }, data: { lockedAt: sentAt } })
+      await drain()
+      if (!landed) {
+        assert.ok((await row(p.id)).shopHiddenByImsAt, 'it may still land')
+        changeByHand(p, 'draft')
+        await drain()
+      }
+      assert.equal(shopStatus(p), 'publish', `landed=${landed}`)
+      assert.equal((await row(p.id)).shopHiddenByImsAt, null)
+    }
+  })
+
+  await t.test('a timed-out archive write that lands after the restore is undone, and a shop import meanwhile keeps the mark', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    shop.putThrows = 'lost'
+    try {
+      await drain()
+    } finally {
+      shop.putThrows = null
+    }
+    await setStatus(p.id, 'ACTIVE')
+    await drain()
+    const waiting = (await jobsOf(p.id)).at(-1)!
+    assert.equal(waiting.status, 'RETRYABLE_FAILED')
+    assert.equal(waiting.attempts, 0)
+    changeByHand(p, 'publish')
+    await importShop(p)
+    assert.ok((await row(p.id)).shopHiddenByImsAt)
+    changeByHand(p, 'draft')
+    await drain()
+    assert.equal(shopStatus(p), 'publish')
+    assert.equal((await row(p.id)).shopHiddenByImsAt, null)
+    assert.equal((await row(p.id)).lifecycleStatus, 'ACTIVE')
+  })
+
+  await t.test('a timed-out republish that lands after the product is archived again is undone', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    await setStatus(p.id, 'ACTIVE')
+    shop.putThrows = 'lost'
+    try {
+      await drain()
+    } finally {
+      shop.putThrows = null
+    }
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    assert.equal((await jobsOf(p.id)).at(-1)!.status, 'RETRYABLE_FAILED', 'the draft it reads is not final yet')
+    changeByHand(p, 'publish')
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
   })
 
   await t.test('with the producer hold standing, nothing is queued for sending', async () => {

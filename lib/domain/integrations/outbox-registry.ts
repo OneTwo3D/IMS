@@ -456,7 +456,7 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
         keyedBy: 'effect-sequence',
         guardedEffect: 'the storefront status PUT, behind a fresh IMS re-read and a fresh GET on every attempt',
         effectsOutsideTheGuard: [
-          'products.shopHiddenByImsAt / shopStatusWrittenAt',
+          'products.shopHiddenByImsAt / shopStatusWrittenAt / shopWriteUnconfirmedAt',
           'logActivity wc_product_status_set / wc_product_status_left / wc_product_status_retry / wc_product_status_dead_lettered',
         ],
       },

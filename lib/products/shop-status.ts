@@ -36,8 +36,20 @@ export const SHOP_STATUS_SELECT = {
   ownLifecycleStatus: true,
   externalProductId: true,
   shopHiddenByImsAt: true,
+  shopWriteUnconfirmedAt: true,
   parent: { select: { sku: true, lifecycleStatus: true, externalProductId: true } },
 } satisfies Prisma.ProductSelect
+
+/**
+ * How long a status write whose answer never came may still take effect in the shop. Longer than the attempt deadline and
+ * the drain lease, so a write given up on, or left by a worker that died, is not assumed lost while it could be running.
+ */
+export const SHOP_WRITE_SETTLE_MS = 15 * 60_000
+
+/** Milliseconds until an unconfirmed write can no longer arrive; 0 when there is none. */
+export function shopWriteUnsettledMs(unconfirmedAt: Date | null | undefined): number {
+  return unconfirmedAt ? Math.max(0, unconfirmedAt.getTime() + SHOP_WRITE_SETTLE_MS - Date.now()) : 0
+}
 
 export type ShopStatusRow = Prisma.ProductGetPayload<{ select: typeof SHOP_STATUS_SELECT }>
 
@@ -98,13 +110,14 @@ export async function ownStatusFromShop(
   tx: Prisma.TransactionClient,
   productId: string,
   shop: { shopStatus: string; modifiedGmt?: string | null; own: ProductLifecycleStatus; isVariation: boolean },
-  row: { shopHiddenByImsAt: Date | null; shopStatusWrittenAt: Date | null } | undefined,
+  row: { shopHiddenByImsAt: Date | null; shopStatusWrittenAt: Date | null; shopWriteUnconfirmedAt: Date | null } | undefined,
 ): Promise<ProductLifecycleStatus> {
   const modified = shopTime(shop.modifiedGmt)
   if (row?.shopStatusWrittenAt && modified && modified.getTime() <= row.shopStatusWrittenAt.getTime()) return shop.own
   if (row?.shopHiddenByImsAt) {
     if (shop.shopStatus === (shop.isVariation ? 'private' : 'draft')) return shop.own
-    await tx.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
+    // A write that may still arrive keeps the claim, or nothing would undo it.
+    if (shopWriteUnsettledMs(row.shopWriteUnconfirmedAt) === 0) await tx.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
   }
   return deriveLifecycleStatusFromWooStatus(shop.shopStatus, shop.own)
 }
