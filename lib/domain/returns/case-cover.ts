@@ -11,7 +11,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
-import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { REFUND_ROOM_ORDER_SELECT, refundLimitsOfOrder } from '@/lib/domain/sales/refund-limits'
 
 export type CaseCover = { caseLineId: string; salesOrderLineId: string; route: 'CANCEL' | 'RETURN'; qty: string; foreign: string }
 
@@ -32,14 +32,9 @@ export function coverRows(refunds: ReadonlyArray<{ returnCaseCover?: unknown }>)
 }
 
 export const ORDER_ROOM_SELECT = {
-  totalBase: true,
-  taxBase: true,
-  storeCreditForeign: true,
-  storeCreditAssessment: true,
-  fxRateToBase: true,
-  shippingForeign: true,
+  ...REFUND_ROOM_ORDER_SELECT,
   shippingBase: true,
-  lines: { select: { id: true, qty: true, totalForeign: true } },
+  lines: { select: { id: true, qty: true, totalForeign: true, taxForeign: true } },
   refunds: {
     where: { deletedAt: null },
     select: {
@@ -64,7 +59,7 @@ export type OrderRoom = {
 export function orderRoom(order: OrderRoomRow): OrderRoom {
   const rows = order.refunds.flatMap((refund) => refund.lines)
   const itemRows = rows.filter((row) => row.lineKind !== 'shipping' && row.lineKind !== 'discount')
-  const { stillRefundable } = refundLimits(order, order.refunds)
+  const { stillRefundableToCeiling: stillRefundable } = refundLimitsOfOrder(order, order.refunds)
   const orderHasMoney = stillRefundable > 0.005
   const shippingLeftBase = rows.filter((row) => row.lineKind === 'shipping')
     .reduce((left, row) => left.sub(toDecimal(row.totalBase)), toDecimal(order.shippingBase))

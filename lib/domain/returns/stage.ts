@@ -139,7 +139,7 @@ export const RETURN_CASE_FACTS_SELECT = {
   closedAt: true,
   order: {
     select: {
-      taxForeign: true, status: true, noRefundClosedAt: true, paidAt: true, invoiceNumber: true, accountingInvoiceId: true,
+      status: true, noRefundClosedAt: true, paidAt: true, invoiceNumber: true, accountingInvoiceId: true,
       payments: { where: { refundId: null }, take: 1, select: { id: true } },
       ...ORDER_ROOM_SELECT,
     },

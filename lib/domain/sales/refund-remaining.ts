@@ -1,7 +1,8 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
-import { partsRoundingBound } from '@/lib/domain/sales/refund-closing'
+import { partsRoundingBound, type RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split-plan'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
@@ -73,6 +74,14 @@ export type NetShortfallOrder = StoreCreditFacts & {
   shoppingLinks?: ReadonlyArray<ShoppingLinkBasis> | null
   lines: ReadonlyArray<{ totalForeign?: DecimalInput; taxForeign?: DecimalInput }>
 }
+
+/** What `netRoundingShortfall` and `grossRoundingShortfall` read of an order. */
+export const NET_SHORTFALL_ORDER_SELECT = {
+  currency: true, totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, discountTaxSplit: true,
+  taxRatePercent: true, pricesIncludeVat: true, storeCreditForeign: true, storeCreditAssessment: true,
+  shoppingLinks: { select: { connector: true, handLinked: true } },
+  lines: { select: { totalForeign: true, taxForeign: true } },
+} satisfies Prisma.SalesOrderSelect
 
 /** The order's parts, net and VAT, as stored; the discount at its stored split, else at the order's default rate. */
 function orderParts(order: NetShortfallOrder) {
@@ -193,4 +202,57 @@ export function amountsCoverUnshippedGoods(order: AmountCoverOrder, shippedByLin
     return money(line.totalForeign).times(left).div(qty)
   })).times(charged).div(listed)
   return stillToSend.gt(0) && stillToSend.minus(amounts).lte(fullRefundAllowance(orderValue))
+}
+
+type RefundLineFacts = { totalForeign: DecimalInput; reverseCharge: boolean | null; postedTaxRate: DecimalInput | null }
+
+/** A refund's lines as the rounding reads them, or null where a line with money has no rate that can be told. */
+export function refundLineRates(lines: ReadonlyArray<RefundLineFacts>): { net: number; rate: number }[] | null {
+  const out: { net: number; rate: number }[] = []
+  for (const line of lines) {
+    const net = toDecimal(line.totalForeign).toNumber()
+    if (line.reverseCharge !== true && line.postedTaxRate === null && net !== 0) return null
+    out.push({ net, rate: line.reverseCharge === true ? 0 : toDecimal(line.postedTaxRate ?? 0).toNumber() })
+  }
+  return out
+}
+
+/** An earlier live refund of an order, with what it came to with VAT; `gross` null where that cannot be told. */
+export type PriorRefund = { totalForeign: DecimalInput; totalsBasis: string | null; schemeTreatedAt: Date | null; gross: DecimalInput | null; parts: number }
+
+/**
+ * The figure with VAT an earlier refund STATES or was PAID at; null where neither is recorded. On an order with counted store credit the paid
+ * figure is the MONEY alone, so it is not used.
+ */
+export function recordedRefundGross(order: StoreCreditFacts, refund: { statedGrossForeign: DecimalInput | null; paidGrossForeign: DecimalInput | null }): DecimalInput | null {
+  return refund.statedGrossForeign ?? (countedStoreCredit(order).gt(0) ? null : refund.paidGrossForeign)
+}
+
+/**
+ * WHAT `closingGross` NEEDS ABOUT AN ORDER AND ITS EARLIER REFUNDS, for every route. Null where nothing may be absorbed: an earlier refund was
+ * made under the EU one-stop-shop scheme (it states its own figure) or is on an unknown amount basis. `priorGross` is null where one of them
+ * cannot be priced.
+ */
+export function closingFactsOf(order: NetShortfallOrder & { fxRateToBase: DecimalInput }, priors: ReadonlyArray<PriorRefund>): RefundClosingFacts | null {
+  if (priors.some((refund) => refund.schemeTreatedAt != null || refund.totalsBasis !== 'NET')) return null
+  const totals = orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) })
+  let priorNet = toDecimal(0)
+  let priorGross: Decimal | null = toDecimal(0)
+  let priorParts = 0
+  for (const refund of priors) {
+    priorNet = priorNet.plus(toDecimal(refund.totalForeign))
+    priorParts += refund.parts
+    priorGross = refund.gross === null || priorGross === null ? null : priorGross.plus(toDecimal(refund.gross))
+  }
+  // The allowance the order's FULL mark uses is set on the base total: the same one, in the order currency.
+  const fx = toDecimal(order.fxRateToBase).toNumber() || 1
+  return {
+    orderGross: totals.gross.toNumber(),
+    orderNet: totals.net.toNumber(),
+    netAllowance: fullRefundAllowance(totals.net.div(fx)).mul(fx).toDecimalPlaces(4).toNumber(),
+    netShortfall: netRoundingShortfall(order).toNumber(),
+    priorNet: priorNet.toNumber(),
+    priorGross: priorGross === null ? null : priorGross.toNumber(),
+    priorParts,
+  }
 }

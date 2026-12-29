@@ -88,8 +88,12 @@ export type StepInputs = Awaited<ReturnType<typeof readStepInputs>>
  * The proposal cut in two: what the store credit of `credit` (VAT included) pays, and the rest. Both halves have the proposal's rows in its
  * proportion, the order discount included; the credit half keeps every unit.
  */
-async function splitForStoreCredit(tx: Tx, proposal: CaseRefundProposal, gross: Decimal, credit: Decimal, reverseChargeSalesTaxType: string | null | undefined) {
-  const paidNet = netForPaidGross(proposal.totalForeign, gross, credit)
+async function splitForStoreCredit(tx: Tx, proposal: CaseRefundProposal, credit: Decimal, reverseChargeSalesTaxType: string | null | undefined, scheme: { euVatScheme: boolean }) {
+  // Cut by the figure of the lines themselves: a refund that takes the last of the order comes to less, and it is the money half, made last,
+  // that takes that up.
+  const ofLines = await readProposalGross(tx, proposal, reverseChargeSalesTaxType, { ...scheme, takeUpRest: false })
+  if (ofLines === null) refuse('The amount including VAT cannot be worked out for this refund. Nothing was changed.')
+  const paidNet = netForPaidGross(proposal.totalForeign, toDecimal(ofLines), credit)
   const rest = restLines({
     totalForeign: proposal.totalForeign,
     totalBase: proposal.totalBase,
@@ -120,7 +124,7 @@ async function splitForStoreCredit(tx: Tx, proposal: CaseRefundProposal, gross: 
     totalBase: round4(sum(rows.map((row) => row.amountBase)) - sum(discountParts.map((part) => part.base))),
   }
   const digits = currencyMinorUnits(proposal.currency)
-  const comesTo = await readProposalGross(tx, credited, reverseChargeSalesTaxType)
+  const comesTo = await readProposalGross(tx, credited, reverseChargeSalesTaxType, scheme)
   if (comesTo !== credit.toFixed(digits) || rows.some((row) => row.amountForeign < 0 || row.amountBase < 0)) {
     refuse(`Store credit of ${credit.toFixed(digits)} ${proposal.currency} cannot be split exactly from this refund. Give all of it, or none, as store credit.`)
   }
@@ -145,10 +149,11 @@ export async function makeCaseRefundInTx(tx: Tx, input: {
   const { proposal, writer } = input
   const reverseCharge = writer.accountingSettings.reverseChargeSalesTaxType
   const digits = currencyMinorUnits(proposal.currency)
+  const scheme = { euVatScheme: writer.euVatSchemeSnapshot === true }
   let credit: Decimal | null = null
   let gross: string | null = null
   if (input.beforeRefund) {
-    gross = await readProposalGross(tx, proposal, reverseCharge)
+    gross = await readProposalGross(tx, proposal, reverseCharge, scheme)
     if (gross === null) refuse('The amount including VAT cannot be worked out for this refund. Nothing was changed.')
     const storeCredit = await readOrderStoreCredit(tx, input.orderId)
     const split = splitRefund(storeCredit, gross)
@@ -175,7 +180,7 @@ export async function makeCaseRefundInTx(tx: Tx, input: {
     if (!input.issueStoreCredit) throw new ReturnCaseError('invalid_input', 'store credit was named and no step gives it')
     if (await tx.shoppingOrderLink.count({ where: { orderId: input.orderId, connector: SHOP_REFUND_CONNECTOR } }) > 0) refuse(STORE_CREDIT_SHOP_ORDER_REFUSAL)
     if (credit.lt(gross!)) {
-      ({ credited: booked, rest } = await splitForStoreCredit(tx, proposal, toDecimal(gross!), credit, reverseCharge))
+      ({ credited: booked, rest } = await splitForStoreCredit(tx, proposal, credit, reverseCharge, scheme))
       rest.grossForeign = toDecimal(gross!).sub(credit).toFixed(digits)
     }
   }
@@ -275,9 +280,10 @@ export async function requestCaseRefundWithSteps(input: RequestCaseRefundInput, 
     for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
     const rc = writer.accountingSettings.reverseChargeSalesTaxType
-    const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, rc)
+    const scheme = { euVatScheme: writer.euVatSchemeSnapshot === true }
+    const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, rc, scheme)
     if (unfit) refuse(unfit)
-    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, rc) })) refuse(CHANGED_SINCE_SHOWN)
+    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, rc, scheme) })) refuse(CHANGED_SINCE_SHOWN)
     return makeCaseRefundInTx(tx, {
       caseId: input.caseId, caseNumber: located.number, orderId: located.orderId, key: input.idempotencyKey, fingerprint: fingerprintOf(input),
       actorId: input.actorId, proposal, payBeforeGoods: input.payBeforeGoods, now, writer, beforeRefund: input.beforeRefund, issueStoreCredit: input.issueStoreCredit,

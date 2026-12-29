@@ -30,8 +30,9 @@ import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { giftCardDiscountRefusal } from '@/lib/domain/sales/gift-card-refund-rules'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
-import { refundLimits } from '@/lib/domain/sales/refund-limits'
-import { countedStoreCredit, orderRefundTotals, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { euVatSchemeSnapshotOn } from '@/lib/domain/sales/refund-writer-inputs'
+import { refundLimitsOfOrder } from '@/lib/domain/sales/refund-limits'
+import { countedStoreCredit, netRoundingShortfall, orderRefundTotals, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { orderDiscountReversalParts, type RefundRequestLine, type ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
 
@@ -129,7 +130,8 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     select: {
       status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, totalForeign: true, taxForeign: true, totalBase: true, taxBase: true, shippingForeign: true, shippingBase: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
-      lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
+      lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true, taxForeign: true } },
       refunds: { where: { deletedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { returnCaseId: true, totalForeign: true, totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, discountTaxRateId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT, returnCaseLine: { select: { ...PAID_UNITS_SELECT.returnCaseLine.select, agreedNet: true } } } } } },
     },
   })
@@ -321,21 +323,23 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     }
   }
 
-  const limits = refundLimits(order, order.refunds)
+  // The ceiling the refund writer holds the order to: an order a rounding penny below its parts may be refunded up to them.
+  const limits = refundLimitsOfOrder(order, order.refunds)
+  const orderLeft = limits.stillRefundableToCeiling
   const priorShipping = priorLines.filter((row) => row.lineKind === 'shipping')
   // In the order currency: the money left on the order, from the refunds' own figures where the rate makes a conversion inexact.
-  const leftForeign = fx === 1 ? limits.stillRefundable
+  const leftForeign = fx === 1 ? orderLeft
     : limits.allNet
-      ? Math.max(0, round(orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net.toNumber() - sum(order.refunds, (refund) => number(refund.totalForeign)), 4))
-      : round(limits.stillRefundable * fx, minorUnits)
+      ? Math.max(0, round(orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net.plus(netRoundingShortfall(order)).toNumber() - sum(order.refunds, (refund) => number(refund.totalForeign)), 4))
+      : round(orderLeft * fx, minorUnits)
   // What the ITEMS still have: the money left on the order, less the shipping not yet refunded.
-  const itemsBase = Math.max(0, round(limits.stillRefundable - Math.max(0, number(order.shippingBase) - sum(priorShipping, (row) => number(row.totalBase))), 4))
+  const itemsBase = Math.max(0, round(orderLeft - Math.max(0, number(order.shippingBase) - sum(priorShipping, (row) => number(row.totalBase))), 4))
   const itemsForeign = Math.max(0, round(leftForeign - Math.max(0, number(order.shippingForeign) - sum(priorShipping, (row) => number(row.totalForeign))), 4))
   // GOODWILL, FEES AND AGREED AMOUNTS ARE PAID OUT OF WHAT THE ITEMS WERE PAID, never out of the shipping's money (the units give way to
   // them below). Where they do not fit, goodwill nobody typed comes down; what was agreed or typed is refused.
   let goodwillReduced = false
   const stated = rows.filter((row) => !row.discountable && row.kind !== 'shipping')
-  if (limits.stillRefundable >= 0.005 && sum(stated, (row) => row.amountBase) > itemsBase + 0.005) {
+  if (orderLeft >= 0.005 && sum(stated, (row) => row.amountBase) > itemsBase + 0.005) {
     const lowerable = stated.filter((row) => row.kind === 'goodwill' && options.amounts?.[row.key] === undefined)
     const others = stated.filter((row) => !lowerable.includes(row))
     const room = round(itemsForeign - sum(others, (row) => row.amountForeign), 4)
@@ -403,10 +407,10 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const forItems = (left: number, charged: unknown, repaid: number, own: number) =>
     Math.min(left, round(Math.max(0, left - Math.max(0, number(charged) - repaid)) + own, 4))
   const fixed = sum(kept.filter((row) => !row.discountable), (row) => row.amountBase)
-  if (limits.stillRefundable >= 0.005 && fixed <= limits.stillRefundable + 0.005 && kept.some((row) => row.discountable)) {
+  if (orderLeft >= 0.005 && fixed <= orderLeft + 0.005 && kept.some((row) => row.discountable)) {
     const before = totals()
     // Money somebody stated (goodwill, a fee, an agreed amount) is paid as stated: the units give way to it, not the reverse.
-    const capBase = Math.max(fixed, forItems(limits.stillRefundable, order.shippingBase, sum(priorShipping, (row) => number(row.totalBase)), sum(ownShipping, (row) => row.amountBase)))
+    const capBase = Math.max(fixed, forItems(orderLeft, order.shippingBase, sum(priorShipping, (row) => number(row.totalBase)), sum(ownShipping, (row) => row.amountBase)))
     const fixedForeign = sum(kept.filter((row) => !row.discountable), (row) => row.amountForeign)
     const capForeign = Math.max(fixedForeign,
       forItems(leftForeign, order.shippingForeign, sum(priorShipping, (row) => number(row.totalForeign)), sum(ownShipping, (row) => row.amountForeign)))
@@ -505,7 +509,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const { totalForeign, totalBase } = totals()
 
   // An order already refunded in full by amount has no money left: units still come off it, for 0.
-  if (limits.stillRefundable < 0.005 && totalBase > 0) {
+  if (orderLeft < 0.005 && totalBase > 0) {
     const free = kept.filter((row) => row.qty > 0).map((row) => ({ ...row, amountForeign: 0, amountBase: 0, maxForeign: 0 }))
     if (free.length === 0) refuse('This order has already been refunded in full.')
     return {
@@ -513,7 +517,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       ...(free.some((row) => (listPrices.get(row.key) ?? 0) > 0) ? { reduced: true as const } : {}), ...(goodwillReduced ? { goodwillReduced: true as const } : {}),
     }
   }
-  if (totalBase > limits.stillRefundable + 0.005) refuse(`Only ${limits.stillRefundable.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.${uncountedStoreCreditReason(order, order.currency) ? ` ${uncountedStoreCreditReason(order, order.currency)}` : ''}`)
+  if (totalBase > orderLeft + 0.005) refuse(`Only ${orderLeft.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.${uncountedStoreCreditReason(order, order.currency) ? ` ${uncountedStoreCreditReason(order, order.currency)}` : ''}`)
 
   if (totalBase > 0) {
     const refusal = await unbookedSaleRefusal(client, found.orderId, order)
@@ -596,13 +600,14 @@ export async function previewCaseRefund(caseId: string, options: CaseRefundOptio
   if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
   // Read before the transaction: it has its own connection.
   const settings = await getAccountingSettings()
+  const scheme = { euVatScheme: await euVatSchemeSnapshotOn(settings) }
   try {
     return await db.$transaction(async (tx): Promise<never> => {
       await lockSalesOrder(tx, located.orderId)
       await confirmOnRecord(tx, located.orderId, caseId)
       const proposal = await proposeCaseRefund(tx, caseId, options)
-      const warning = proposal.warning ?? await overpaidWithVat(tx, proposal, settings.reverseChargeSalesTaxType)
-      throw new Preview({ ...proposal, ...(warning ? { warning } : {}), grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })
+      const warning = proposal.warning ?? await overpaidWithVat(tx, proposal, settings.reverseChargeSalesTaxType, scheme)
+      throw new Preview({ ...proposal, ...(warning ? { warning } : {}), grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType, scheme) })
     }, TX_OPTIONS)
   } catch (error) {
     if (error instanceof Preview) return error.proposal
@@ -766,6 +771,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
   if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
   // Read before the transaction: it has its own connection.
   const settings = await getAccountingSettings()
+  const scheme = { euVatScheme: await euVatSchemeSnapshotOn(settings) }
   const prepared = await db.$transaction(async (tx) => {
     await lockSalesOrder(tx, located.orderId)
     const repeat = await findRequest(tx, input)
@@ -776,10 +782,10 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true } })
     for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
-    const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, settings.reverseChargeSalesTaxType)
+    const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, settings.reverseChargeSalesTaxType, scheme)
     if (unfit) refuse(unfit)
     // With the VAT on it: a rate changed since it was shown changes the figure the person agreed to.
-    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })) refuse(CHANGED_SINCE_SHOWN)
+    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType, scheme) })) refuse(CHANGED_SINCE_SHOWN)
     return { number: found.number, proposal, shops }
   }, TX_OPTIONS)
   if ('repeat' in prepared) return prepared.repeat!
@@ -801,7 +807,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
       if (await findRequest(tx, input)) underLock = REPEATED
       else {
         const again = await proposeCaseRefund(tx, input.caseId, input)
-        underLock = again.warning ?? await overpaidWithVat(tx, again, settings.reverseChargeSalesTaxType) ?? (approvedPart(again) !== asked ? CHANGED : null)
+        underLock = again.warning ?? await overpaidWithVat(tx, again, settings.reverseChargeSalesTaxType, scheme) ?? (approvedPart(again) !== asked ? CHANGED : null)
         // Booked as worked out here, under the lock, never as worked out before it.
         request.discountParts = movedParts(again)
       }

@@ -2,7 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { postedAwareRateIndex, type PostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { priceSnapshottedTaxIdentity, type TaxTypeRateIndex } from '@/lib/domain/sales/refund-posted-tax-identity'
-import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
+import { closingFactsOf, closingGross, countedStoreCredit, NET_SHORTFALL_ORDER_SELECT, ownRoundingGross, recordedRefundGross, refundLineRates, type NetShortfallOrder, type PriorRefund } from '@/lib/domain/sales/refund-remaining'
 import { readOrderStoreCredit, splitRefund } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, type WmsOperatorTaskPayload } from '@/lib/domain/wms/operator-tasks'
 
@@ -84,7 +84,9 @@ function storedGrossExact(lines: ReadonlyArray<{ totalForeign: Money; postedTaxR
 }
 
 const CASE_GROSS_SELECT = {
-  id: true, orderId: true, returnCaseId: true, createdAt: true, deletedAt: true, order: { select: { currency: true, taxForeign: true } },
+  id: true, orderId: true, returnCaseId: true, createdAt: true, deletedAt: true,
+  totalForeign: true, totalsBasis: true, schemeTreatedAt: true, statedGrossForeign: true, paidGrossForeign: true,
+  order: { select: { ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true } },
   lines: { select: { totalForeign: true, reverseCharge: true, postedTaxRate: true } },
 } satisfies Prisma.SalesOrderRefundSelect
 
@@ -94,6 +96,11 @@ type CaseGrossRow = Prisma.SalesOrderRefundGetPayload<{ select: typeof CASE_GROS
 const caseExact = (refund: CaseGrossRow): Decimal | null => (refund.lines.length === 0 ? null
   : toDecimal(refund.order.taxForeign).isZero() ? refund.lines.reduce((sum, line) => sum.plus(toDecimal(line.totalForeign)), toDecimal(0))
     : storedGrossExact(refund.lines))
+
+/** A case refund's lines with their rates, as `caseExact` prices them. */
+const caseLineRates = (refund: CaseGrossRow) => (toDecimal(refund.order.taxForeign).isZero()
+  ? refund.lines.map((line) => ({ net: toDecimal(line.totalForeign).toNumber(), rate: 0 }))
+  : refundLineRates(refund.lines))
 
 /** What the case refunds standing on an order come to with VAT, unrounded. For what the next one will ask. */
 export async function readCaseRefundsGrossExact(client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, orderId: string): Promise<Decimal> {
@@ -112,38 +119,124 @@ export async function readCaseRefundsPaidAtLeast(
   options: { recordedIsMoneyOnly?: boolean } = {},
 ): Promise<Decimal> {
   const refunds = await client.salesOrderRefund.findMany({
-    where: { orderId, returnCaseId: { not: null }, deletedAt: null }, select: { ...CASE_GROSS_SELECT, paidGrossForeign: true, totalForeign: true },
+    where: { orderId, returnCaseId: { not: null }, deletedAt: null }, select: CASE_GROSS_SELECT,
   })
   return refunds.reduce((sum, refund) => sum.plus(toDecimal((options.recordedIsMoneyOnly ? null : refund.paidGrossForeign) ?? caseExact(refund) ?? refund.totalForeign)), toDecimal(0))
 }
 
 /**
- * What return case refunds come to with VAT, from the rates stored on their lines. Rounded CUMULATIVELY over the case
- * refunds of the order, oldest first, so that two half pennies do not ask for more than the order was: a refund's figure is
- * the rounded total up to it less the rounded total before it. Only refunds still standing when it was made count before it,
- * so a figure never changes afterwards.
+ * THE FIGURE OF A CASE REFUND THAT TAKES THE LAST OF ITS ORDER: what is left of the order's total with VAT after every refund that stood before
+ * it (`closingGross`, the rule of the order page's refunds too). `own.gross` where it does not take the last, carries no money, or nothing may
+ * be absorbed.
  */
-export async function readCaseRefundGross(client: Pick<Prisma.TransactionClient, 'salesOrderRefund'>, refundIds: readonly string[]): Promise<Map<string, Decimal>> {
-  const figures = new Map<string, Decimal>()
-  if (refundIds.length === 0) return figures
-  const wanted = await client.salesOrderRefund.findMany({ where: { id: { in: [...refundIds] } }, select: CASE_GROSS_SELECT })
-  if (wanted.length === 0) return figures
-  const all = await client.salesOrderRefund.findMany({
-    where: { orderId: { in: [...new Set(wanted.map((refund) => refund.orderId))] }, returnCaseId: { not: null } },
-    select: CASE_GROSS_SELECT, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+export function closedCaseGross(
+  order: NetShortfallOrder & { fxRateToBase: Money },
+  priors: ReadonlyArray<PriorRefund>,
+  /**
+   * `gross`: the figure this refund has where nothing is taken up. `lines`: its lines with their rates, whose own rounding (VAT line by line,
+   * as the order page works a refund out) is what may differ from the rest of the order by rounding only; null where a rate cannot be told.
+   */
+  own: { net: Money; gross: Decimal; lines: ReadonlyArray<{ net: number; rate: number }> | null },
+): Decimal {
+  const net = toDecimal(own.net).toNumber()
+  if (!(net > 0) || own.lines === null) return own.gross
+  const facts = closingFactsOf(order, priors)
+  if (!facts) return own.gross
+  const minorUnits = currencyMinorUnits(order.currency)
+  const figure = closingGross({ ...facts, thisNet: net, thisGross: ownRoundingGross(own.lines, minorUnits), thisParts: own.lines.length, minorUnits })
+  return figure.applies ? toDecimal(figure.gross) : own.gross
+}
+
+const standsWhenMade = (other: CaseGrossRow, refund: CaseGrossRow): boolean => other.id !== refund.id
+  && (other.createdAt < refund.createdAt || (other.createdAt.getTime() === refund.createdAt.getTime() && other.id < refund.id))
+  && (other.deletedAt === null || other.deletedAt > refund.createdAt)
+
+/** An earlier refund as the closing rule counts it: at what it states or was paid, else its case figure, else its lines' own rounding. */
+function priorOf(refund: CaseGrossRow, figures: ReadonlyMap<string, Decimal>): PriorRefund {
+  let gross: Money | null = recordedRefundGross(refund.order, refund)
+  if (gross === null && refund.returnCaseId) gross = figures.get(refund.id) ?? null
+  if (gross === null && !refund.returnCaseId) {
+    const rates = refundLineRates(refund.lines)
+    gross = rates === null ? null : ownRoundingGross(rates, currencyMinorUnits(refund.order.currency))
+  }
+  return { totalForeign: refund.totalForeign, totalsBasis: refund.totalsBasis, schemeTreatedAt: refund.schemeTreatedAt, gross, parts: refund.lines.length }
+}
+
+/**
+ * The figure each open or past "Refund in WooCommerce" task of these case refunds asked for, while the refund's money is still what it was
+ * then: what a person was asked to pay is the figure the case shows and a shop refund is matched against, also where the rule that works it
+ * out has changed since.
+ */
+async function readAskedGross(client: Pick<Prisma.TransactionClient, 'wmsOperatorTask'>, refunds: ReadonlyArray<CaseGrossRow>): Promise<Map<string, Decimal>> {
+  const asked = new Map<string, Decimal>()
+  if (refunds.length === 0) return asked
+  const tasks = await client.wmsOperatorTask.findMany({
+    where: { connector: SHOP_REFUND_CONNECTOR, reason: 'SHOP_REFUND_DUE', externalOrderId: { in: refunds.map((refund) => refund.id) } },
+    select: { externalOrderId: true, payload: true },
   })
-  for (const refund of wanted) {
+  const byId = new Map(refunds.map((refund) => [refund.id, refund]))
+  for (const task of tasks ?? []) {
+    const stated = shopRefundOf(task.payload)
+    const refund = byId.get(task.externalOrderId)
+    if (!refund || !stated || stated.grossForeign === null) continue
+    const places = currencyMinorUnits(refund.order.currency)
+    if (stated.netForeign === toDecimal(refund.totalForeign).toFixed(places)) asked.set(refund.id, toDecimal(stated.grossForeign))
+  }
+  return asked
+}
+
+/** Every refund of these orders, deleted ones included, oldest first, and the figure of each case refund among them. */
+async function readCaseFigures(client: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'wmsOperatorTask'>, orderIds: readonly string[]) {
+  const all = await client.salesOrderRefund.findMany({
+    where: { orderId: { in: [...orderIds] } }, select: CASE_GROSS_SELECT, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  const asked = await readAskedGross(client, all.filter((refund) => refund.returnCaseId))
+  const figures = new Map<string, Decimal>()
+  // Oldest first: a refund's figure is worked out from those before it.
+  for (const refund of all) {
+    if (!refund.returnCaseId) continue
+    const held = asked.get(refund.id)
+    if (held) {
+      figures.set(refund.id, held)
+      continue
+    }
     const own = caseExact(refund)
     if (own === null) continue
     const places = currencyMinorUnits(refund.order.currency)
-    const before = (refund.returnCaseId ? all : [])
-      .filter((other) => other.orderId === refund.orderId && other.id !== refund.id
-        && (other.createdAt < refund.createdAt || (other.createdAt.getTime() === refund.createdAt.getTime() && other.id < refund.id))
-        && (other.deletedAt === null || other.deletedAt > refund.createdAt))
-      .reduce((sum, other) => sum.plus(caseExact(other) ?? 0), toDecimal(0))
-    figures.set(refund.id, before.plus(own).toDecimalPlaces(places).minus(before.toDecimalPlaces(places)))
+    const before = all.filter((other) => other.orderId === refund.orderId && standsWhenMade(other, refund))
+    const casesBefore = before.filter((other) => other.returnCaseId).reduce((sum, other) => sum.plus(caseExact(other) ?? 0), toDecimal(0))
+    const rounded = casesBefore.plus(own).toDecimalPlaces(places).minus(casesBefore.toDecimalPlaces(places))
+    // A refund that states its own figure (the EU scheme) is left as it is.
+    figures.set(refund.id, refund.schemeTreatedAt != null || refund.statedGrossForeign !== null ? rounded
+      : closedCaseGross(refund.order, before.map((other) => priorOf(other, figures)), { net: refund.totalForeign, gross: rounded, lines: caseLineRates(refund) }))
   }
-  return figures
+  return { all, figures }
+}
+
+/** The live refunds of an order, as the closing rule counts them when one more is made now. */
+export async function readStandingRefunds(client: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'wmsOperatorTask'>, orderId: string): Promise<PriorRefund[]> {
+  const { all, figures } = await readCaseFigures(client, [orderId])
+  return all.filter((refund) => refund.deletedAt === null).map((refund) => priorOf(refund, figures))
+}
+
+/**
+ * What return case refunds come to with VAT, from the rates stored on their lines. Rounded CUMULATIVELY over the case
+ * refunds of the order, oldest first, so that two half pennies do not ask for more than the order was: a refund's figure is
+ * the rounded total up to it less the rounded total before it. The one that takes the last of the order comes to what is
+ * left of the order's total instead (`closedCaseGross`). Only refunds still standing when it was made count before it,
+ * so a figure does not change because of what is done afterwards.
+ */
+export async function readCaseRefundGross(client: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'wmsOperatorTask'>, refundIds: readonly string[]): Promise<Map<string, Decimal>> {
+  if (refundIds.length === 0) return new Map()
+  const wanted = await client.salesOrderRefund.findMany({ where: { id: { in: [...refundIds] } }, select: { id: true, orderId: true, returnCaseId: true } })
+  if (wanted.length === 0) return new Map()
+  const { figures } = await readCaseFigures(client, [...new Set(wanted.map((refund) => refund.orderId))])
+  const result = new Map<string, Decimal>()
+  for (const { id } of wanted) {
+    const figure = figures.get(id)
+    if (figure) result.set(id, figure)
+  }
+  return result
 }
 
 /** The split of a refund of an order with store credit, as the task keeps it; empty where all of the refund is money. */
@@ -185,7 +278,7 @@ export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: 
  * A return case's refund is priced from the rates stored on its lines; any other refund from the tax table.
  */
 export async function readRefundGrossForeign(
-  tx: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'taxRate'>,
+  tx: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'taxRate' | 'wmsOperatorTask'>,
   refundId: string,
   postedCodes: PostedInvoiceTaxCodes | null,
 ): Promise<Decimal | null> {

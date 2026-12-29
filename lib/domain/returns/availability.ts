@@ -9,7 +9,7 @@ import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { neverShippingLineIds } from '@/lib/domain/returns/stage'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
-import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { REFUND_ROOM_ORDER_SELECT, refundLimitsOfOrder } from '@/lib/domain/sales/refund-limits'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 
@@ -262,12 +262,12 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
 export async function isRefundedInFull(client: Prisma.TransactionClient, orderId: string): Promise<boolean> {
   const order = await client.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
-    select: { totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
+    select: { ...REFUND_ROOM_ORDER_SELECT, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
   })
-  const limits = refundLimits(order, order.refunds)
+  const limits = refundLimitsOfOrder(order, order.refunds)
   // A legacy refund stored with its VAT cannot be taken off the net total: only the gross total covered says that nothing is left.
   if (!limits.allNet) return limits.netOrderTotal > 0 && limits.refunded >= limits.grossOrderTotal - 0.005
-  return limits.netOrderTotal > 0 && limits.stillRefundable < 0.005
+  return limits.netOrderTotal > 0 && limits.stillRefundableToCeiling < 0.005
 }
 
 export type ReturnableLine = {
