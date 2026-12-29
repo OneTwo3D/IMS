@@ -625,9 +625,11 @@ function loadLifecycleConfirmations(run: Run): void {
 /**
  * OWNER RULING 2026-11-21, "Use Woo's status as gospel". The WooCommerce status decides the IMS lifecycle wherever the first load can see one: a Woo private, draft or pending status is DRAFT;
  * publish is ACTIVE, except that a Qoblex EOL (Inactive) stays EOL, because EOL still pushes publish and so nothing would flip. This overrides the Qoblex State, including Archived.
+ * COMPONENT is never taken from a shop status, as in the shop import (lib/products/lifecycle.ts).
  * `qoblex` is the lifecycle derived from the Qoblex row; `woo` is the mapped Woo status (ACTIVE = publish, DRAFT = anything else that is mapped).
  */
 function lifecycleFromWooStatus(qoblex: string, woo: 'ACTIVE' | 'DRAFT'): string {
+  if (qoblex === 'COMPONENT') return 'COMPONENT'
   if (woo === 'DRAFT') return 'DRAFT'
   return qoblex === 'EOL' ? 'EOL' : 'ACTIVE'
 }
@@ -2266,7 +2268,7 @@ function loadPurchaseOrders(run: Run): void {
     if (problem) { reject(problem.code, problem.reason); continue }
     if (res.kind !== 'ok') continue
     trackSku(run, 'purchase-order-lines', sku, res.sku)
-    if (res.lifecycle !== null && !isPurchasableProductStatus(res.lifecycle as ProductLifecycleStatus)) { reject('PRODUCT_NOT_PURCHASABLE', `SKU ${sku.sku} will be created as ${res.lifecycle}; createPurchaseOrder only accepts ACTIVE or DRAFT products`); continue }
+    if (res.lifecycle !== null && !isPurchasableProductStatus(res.lifecycle as ProductLifecycleStatus)) { reject('PRODUCT_NOT_PURCHASABLE', `SKU ${sku.sku} will be created as ${res.lifecycle}; createPurchaseOrder only accepts ACTIVE, DRAFT or COMPONENT products`); continue }
     if (res.type === 'KIT' || res.type === 'VARIABLE') { reject('TYPE_CANNOT_BE_PURCHASED', `SKU ${sku.sku} is ${res.type}; it can never be received into stock`); continue }
 
     // THE ORDER'S CURRENCY IS ITS SUPPLIER'S (owner ruling 2026-10-25). The Qoblex Incoming report has no currency column, and the pinned map carries no

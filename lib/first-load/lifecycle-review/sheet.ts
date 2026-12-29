@@ -150,7 +150,7 @@ export function notesFor(model: ReviewModel, generation: GenerationFile, options
     `Owner lifecycle review, sheet ${generation.sheetId}`,
     '',
     `The Review tab lists ${model.review.length} product(s) and variation(s) that are draft, private or pending in WooCommerce, Archived in Qoblex, or discontinued in ${w}. ${decidable} of them are loaded into IMS and need a decision.`,
-    `Pick a "${DECISION_HEADERS.status}" for EACH of them: ${labels}. Discontinued can be sold but not ordered; Archived can be neither; Do not sell yet can be ordered but not sold; Active is both.`,
+    `Pick a "${DECISION_HEADERS.status}" for EACH of them: ${labels}. Discontinued can be sold but not ordered; Archived can be neither; Do not sell yet can be ordered but not sold; Active is both; Component is a part that can be ordered and used in kits but is never sold on its own.`,
     'Your decision wins over the WooCommerce status and the Qoblex state. A row you leave blank BLOCKS the real first load until it is decided.',
     `Archived is refused for a product that holds stock in ANY one Qoblex warehouse, in WooCommerce or in ${w} (yellow rows, "Stock > 0"), or whose stock was not read, unless you write an "${DECISION_HEADERS.reason}" on that row; the reason is then reported.`,
     `A VARIABLE parent shows the sum of its variations' stock and is yellow when any variation holds stock. Archived for a parent is refused while any of its variations would load with another status (decide every variation Archived first), and its variations' stock counts as its own.`,

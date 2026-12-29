@@ -32,14 +32,15 @@ export const BINDING_TAB = '_binding'
 
 /**
  * THE OWNER'S STATUSES (owner request 2026-11-21) and the IMS lifecycle each loads as. Discontinued can be sold but not ordered (EOL); Archived can be neither
- * (ARCHIVED); Do not sell yet can be ordered but not sold (DRAFT); Active is both. A CLOSED list: any other text in the column is refused.
+ * (ARCHIVED); Do not sell yet can be ordered but not sold (DRAFT); Active is both; Component is a part never sold on its own (COMPONENT). A CLOSED list: any other text in the column is refused.
  */
 export const LIFECYCLE_DECISION_STATUSES = {
   Discontinued: 'EOL',
   Archived: 'ARCHIVED',
   'Do not sell yet': 'DRAFT',
   Active: 'ACTIVE',
-} as const satisfies Record<string, 'EOL' | 'ARCHIVED' | 'DRAFT' | 'ACTIVE'>
+  Component: 'COMPONENT',
+} as const satisfies Record<string, 'EOL' | 'ARCHIVED' | 'DRAFT' | 'ACTIVE' | 'COMPONENT'>
 export type LifecycleDecisionLabel = keyof typeof LIFECYCLE_DECISION_STATUSES
 
 /** The column headers the read-back relies on (the Review tab and its CSV export). */
