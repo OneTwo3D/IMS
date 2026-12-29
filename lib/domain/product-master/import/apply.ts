@@ -79,11 +79,9 @@ const busyError = (error: unknown) => {
   const record = error as { code?: unknown; meta?: { code?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown } } } } | null
   return [record?.code, record?.meta?.code, record?.meta?.driverAdapterError?.cause?.originalCode].some((code) => PASSING.includes(code as string))
 }
-/** Refused for good: too large, a type of picture that is not taken, or gone from the shop. Listed, and the product is published without it (R266). */
-const DOES_NOT_HOLD = new Set(['too_large', 'bad_type', 'gone'])
-/** Running again does not help either, but the picture can be put right: it holds the first publication back (R266). */
-const HOLDS_FOR_GOOD = new Set(['unreadable', 'bad_url', 'redirect_refused'])
-const refusedForGood = (code: string) => DOES_NOT_HOLD.has(code) || HOLDS_FOR_GOOD.has(code)
+/** Refused for good: running again gets the same answer. Listed, and the product is published without the picture (R297). Every other refusal may pass, and holds the first publication back. */
+const REFUSED_FOR_GOOD = new Set(['too_large', 'bad_type', 'gone', 'unreadable', 'bad_url', 'redirect_refused'])
+const refusedForGood = (code: string) => REFUSED_FOR_GOOD.has(code)
 const CACHE_BYTES = 100 * 1024 * 1024
 
 /** Picture bytes by address, the oldest dropped beyond `limit`. */
@@ -650,8 +648,10 @@ async function applyPictures(r: Runner, item: ItemIntent, subject: string, seen:
       /** A refusal for good is `skipped`; what may pass is `failed`, by the step itself at the first try. */
       const refused = (why: string, listed: boolean) => {
         if (refusedForGood(why)) r.note('skipped', subject, `${what}: ${why}`)
-        else if (!listed) r.note('failed', subject, `${what}: ${why}`)
-        if (!DOES_NOT_HOLD.has(why)) r.block(productId, `${what} is not there (${why})`)
+        else {
+          if (!listed) r.note('failed', subject, `${what}: ${why}`)
+          r.block(productId, `${what} is not there (${why})`)
+        }
       }
       if (code === undefined) {
         const taken = await r.step<{ mediaId: string; deduplicated: boolean; restored?: boolean } | { refused: string }>(subject, what, async () => {

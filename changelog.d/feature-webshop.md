@@ -200,3 +200,4 @@
 - A variation's choices for attributes its parent does not use for variations are ignored, as the shop ignores them, and counted per product.
 - Terms of one attribute with the same English label become one value, linked to all of them.
 - A variant gives way to a product that has its slug: its own is written with its SKU behind it.
+- A picture the shop has no file for, or one refused for good, no longer holds back a first publication.

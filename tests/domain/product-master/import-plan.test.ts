@@ -487,3 +487,11 @@ test('a variant copy a person edited keeps its address, and the product is told 
   listed(result, 'slugTaken', 'Z (')
 })
 
+test('a picture the shop has no file for does not hold the first publication back', async () => {
+  const shop = world()
+  stored('A')
+  shop.family({ sku: 'A', images: [{ id: '1', url: null, alt: null }] }, ['en'])
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual(intents.families[0]!.incompleteFor, [])
+  listed(result, 'picturesWithoutFile', 'shop picture 1')
+})

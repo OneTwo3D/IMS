@@ -1045,7 +1045,7 @@ test('the import of product master data', { skip }, async (t) => {
   const slugsOf = async (ids: readonly string[], locale = 'en') => Promise.all(ids.map(async (id) => (await db.productCopy.findUniqueOrThrow({ where: { productId_locale: { productId: id, locale } } })).slug))
   const images = (url: string | null) => [{ id: '5', url, alt: null }]
 
-  await t.test('N1 (R266): a picture that was not fetched or is no picture holds the publication; too large, a type we do not take and gone do not', async () => {
+  await t.test('N1 (R266, R297): a picture at an unnamed host or not fetched for a passing reason holds the publication; one without a file or refused for good does not', async () => {
     const w = await world()
     const id = await w.make('A')
     w.shop.family({ sku: w.sku('A'), images: images(`https://cdn.other.test/wp-content/uploads/${w.RUN}-c.png`) }, ['en'])
@@ -1057,9 +1057,10 @@ test('the import of product master data', { skip }, async (t) => {
     assert.equal((await latest(id) as unknown as { media: unknown[] }).media.length, 1)
 
     const cases: [string, (at: string) => void, boolean][] = [
-      ['nofile', () => {}, false],
-      ['redirect', (at) => { redirects.set(at, 'https://elsewhere.example.test/x.png') }, false],
-      ['corrupt', (at) => { pictures.set(at, Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.from('broken')])) }, false],
+      ['nofile', () => {}, true],
+      ['redirect', (at) => { redirects.set(at, 'https://elsewhere.example.test/x.png') }, true],
+      ['corrupt', (at) => { pictures.set(at, Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.from('broken')])) }, true],
+      ['server', (at) => { statuses.set(at, 503) }, false],
       ['maintenance', (at) => { pictures.set(at, Buffer.from('<!DOCTYPE html><html><body>Briefly unavailable</body></html>')) }, false],
       ['gone', (at) => { pictures.delete(at) }, true],
       ['bmp', (at) => { pictures.set(at, Buffer.concat([Buffer.from('BM'), Buffer.alloc(60)])) }, true],

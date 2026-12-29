@@ -845,12 +845,12 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const picturesOf = (subject: string, productId: string, read: WooProductRead, copies: ReadonlyMap<ShopLocale, WooProductRead>): PictureIntent[] => {
     const pictures: PictureIntent[] = []
     for (const image of read.images) {
-      // A picture the run cannot take for a reason that can be put right holds the first publication back (R266).
+      // The shop shows the product without a picture it has no file for, so it is published without it too (R297). Listed for a person.
       if (!image.url) {
         note('picturesWithoutFile', subject, `shop picture ${image.externalImageId}`)
-        holdBack(productId, `picture ${image.externalImageId} has no file in the shop`)
         continue
       }
+      // A picture the run cannot take for a reason that can be put right holds the first publication back (R266).
       const url = address(image.url)
       const host = hostOf(url)
       if (host !== null && !allowedHosts.has(host)) {
