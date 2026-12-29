@@ -54,7 +54,7 @@ mock.module('@/lib/shopping', {
 })
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
-    wcFetch: async (path: string, params?: { sku?: string }) => {
+    wcFetch: async (path: string, params?: { sku?: string; page?: string }) => {
       if (shop.onGet) await shop.onGet()
       shop.gets.push(params?.sku ? `${path}?sku` : path)
       const failure = shop.getErrors.get(params?.sku ? `${path}?sku` : path)
@@ -68,7 +68,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
           id: Number(key.split('/').pop()), ...object, description: '', regular_price: '', sale_price: '', weight: '',
           dimensions: { length: '', width: '', height: '' }, image: null, attributes: [], meta_data: [],
         }))
-        return { data, totalPages: 1, totalItems: data.length }
+        return { data: (params?.page ?? '1') === '1' ? data : [], totalPages: 1, totalItems: data.length }
       }
       if (params?.sku) {
         const prefix = path === '/products' ? /^\/products\/\d+$/ : new RegExp(`^${path}/\\d+$`)

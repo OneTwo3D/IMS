@@ -48,6 +48,7 @@ test('suggests parts used in a kit or assembly, Draft or under a parent that is 
   const orders = [await order('PROCESSING', parts.sold.id), await order('CANCELLED', parts.soldOnCancelled.id)]
 
   t.after(async () => {
+    await db.salesOrderLine.deleteMany({ where: { orderId: { in: orders.map((o) => o.id) } } })
     await db.salesOrder.deleteMany({ where: { id: { in: orders.map((o) => o.id) } } })
     await db.productComponent.deleteMany({ where: { productId: kit.id } })
     await db.product.deleteMany({ where: { parentId: parent.id } })
