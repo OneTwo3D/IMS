@@ -1,5 +1,6 @@
 'use server'
 
+import { carriedCustomerWording } from '@/lib/domain/sales/line-wording'
 import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
 import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 import { readOrderStoreCredit, readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
@@ -299,6 +300,8 @@ export type SoLineRow = {
   sku: string
   imageUrl: string | null
   description: string
+  /** The customer's own wording, only where it differs from `description` (an order not in English). */
+  customerDescription?: string | null
   productType: ProductType | null
   oversellAllowed: boolean
   qty: number
@@ -416,6 +419,8 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
+  /** The order's language from the shop ("de"); null or "en" reads as English. */
+  language?: string | null
   /** True for an order that came from a storefront: it has a link that was not joined by hand. */
   shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
@@ -918,6 +923,7 @@ function mapLine(l: {
   productId: string | null
   sku: string | null
   description: string
+  customerDescription?: string | null
   qty: unknown
   unitPriceForeign: unknown
   unitPriceBase: unknown
@@ -940,6 +946,7 @@ function mapLine(l: {
     sku: l.sku ?? '',
     imageUrl: l.product?.imageUrl ?? l.product?.parent?.imageUrl ?? null,
     description: l.description,
+    ...(l.customerDescription ? { customerDescription: l.customerDescription } : {}),
     productType: l.product?.type ?? null,
     oversellAllowed: l.product?.oversellAllowed ?? false,
     qty: Number(l.qty),
@@ -1138,13 +1145,14 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       shippingAddress: true,
       iossNumber: true,
       deliveryTerm: true,
+      language: true,
       wclcDutyComponent: true,
       wclcTaxComponent: true,
       wclcHandlingComponent: true,
       lines: {
         select: {
           wcCustomsUnitValue: true,
-          id: true, productId: true, sku: true, description: true,
+          id: true, productId: true, sku: true, description: true, customerDescription: true,
           qty: true, unitPriceForeign: true, unitPriceBase: true, discountStr: true, discountAmount: true,
           taxForeign: true, taxBase: true, totalForeign: true, totalBase: true,
           cogsBase: true,
@@ -1288,6 +1296,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     settlement,
     noRefundClose,
     customerId: so.customerId,
+    language: so.language ?? null,
     updatedAt: so.updatedAt.toISOString(),
     discountTaxSplit: parseDiscountTaxSplit(so.discountTaxSplit),
     billingAddress: so.billingAddress,
@@ -2080,7 +2089,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       }
       // THE LINES ARE EDITED IN PLACE where they continue. A continued line keeps its row, so the WooCommerce line item id (externalLineItemId) a later storefront refund names, its fee kind and its other links survive the edit;
       // only a line the operator removed is deleted and only a line added in IMS is created (it has no storefront id). Deleting and recreating every line (the first version) orphaned every later itemised refund.
-      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true, warrantyReplacement: true }, orderBy: { id: 'asc' } })
+      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, description: true, customerDescription: true, couponDiscountAmount: true, warrantyReplacement: true }, orderBy: { id: 'asc' } })
       // A draft is held by nothing outside its own rows (no storefront id, no allocation, no document), so it is rewritten whole, as it always was.
       // One exception: a line a rejected or withdrawn return case names is continued, so that the case keeps its line.
       const continued = isDraft ? staying : matchContinuedOrderLines(existingLines, input.lines)
@@ -2097,7 +2106,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           const stamp = previous?.warrantyReplacement === true && !stillWarranty ? { warrantyReplacement: false } : {}
           // A continued DRAFT line is left as a freshly written one would be.
           const rewritten = isDraft ? { fulfillmentRequirements: Prisma.DbNull, warrantyReplacement: false, wcCustomsUnitValue: null, externalLineItemId: null } : null
-          await tx.salesOrderLine.update({ where: { id: lineId }, data: rewritten ? { ...rewritten, ...data, couponDiscountAmount: 0 } : { ...(couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount }), ...stamp } })
+          // The customer's own wording (kept beside the English text) stays only while the line's text and product do.
+          const wording = previous?.customerDescription && carriedCustomerWording([previous], data) === null ? { customerDescription: null } : {}
+          await tx.salesOrderLine.update({ where: { id: lineId }, data: rewritten ? { ...rewritten, ...data, ...wording, couponDiscountAmount: 0 } : { ...(couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount }), ...stamp, ...wording } })
         }
       }
       await tx.salesOrder.update({
@@ -2116,7 +2127,12 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           ...(current._count.shoppingLinks > 0 && !isDraft && current.wcLineBaseline === null
             ? { wcLineBaseline: { totalForeign: Number(current.totalForeign), lines: existingLines.filter((l) => l.externalLineItemId !== null).map((l) => ({ externalLineItemId: l.externalLineItemId, qty: Number(l.qty), sku: l.sku })), wcLines: wcLinesAtEdit(current.wcSeenLines, existingLines) } as Prisma.InputJsonValue }
             : {}),
-          lines: { create: lineData.filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 })) },
+          lines: {
+            create: lineData.filter((_, index) => continued[index] === null).map((l) => {
+              const customerDescription = carriedCustomerWording(existingLines, l)
+              return { ...l, ...(customerDescription ? { customerDescription } : {}), couponDiscountAmount: 0 }
+            }),
+          },
         },
       })
 
@@ -5840,6 +5856,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         orderNumber: ref,
         status: 'DRAFT',
         currency: so.currency,
+        language: so.language,
         fxRateToBase: fxRate,
         customerId: so.customerId,
         customerName: so.customerName,
@@ -5871,6 +5888,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
             productId: l.productId,
             sku: l.sku,
             description: l.description,
+            customerDescription: l.customerDescription,
             qty: l.qty,
             unitPriceForeign: l.unitPriceForeign,
             unitPriceBase: divideRoundedNumber(l.unitPriceForeign, fxRate, 6),
