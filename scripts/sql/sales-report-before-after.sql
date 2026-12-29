@@ -10,6 +10,9 @@
 \set ON_ERROR_STOP on
 BEGIN TRANSACTION READ ONLY;
 
+-- A database from before the return cases has no such tables: nothing was received on one there.
+SELECT to_regclass('return_case_receipts') IS NOT NULL AS has_return_cases \gset
+
 WITH win AS (
   SELECT ((:'from'::date)::timestamp AT TIME ZONE 'Europe/London') AT TIME ZONE 'UTC' AS f,
          (((:'to'::date + 1))::timestamp AT TIME ZONE 'Europe/London') AT TIME ZONE 'UTC' AS t
@@ -114,8 +117,12 @@ dispatched AS (
 ),
 shipped_orders AS (SELECT DISTINCT order_id FROM dispatched WHERE order_id IS NOT NULL),
 returned AS (
+\if :has_return_cases
   SELECT coalesce((SELECT sum(rc.qty) FROM return_case_receipts rc JOIN return_case_lines cl ON cl.id = rc."caseLineId" JOIN return_cases k ON k.id = cl."caseId"
                    WHERE rc."reversedAt" IS NULL AND k."orderId" IN (SELECT order_id FROM shipped_orders)), 0)
+\else
+  SELECT 0
+\endif
        + coalesce((SELECT sum(m.qty) FROM stock_movements m WHERE m.type::text = 'RETURN_INBOUND' AND (
                      (m."referenceType" = 'SalesOrderRefund' AND m."referenceId" IN (SELECT id FROM refunds WHERE order_id IN (SELECT order_id FROM shipped_orders)))
                   OR (m."referenceType" = 'WmsReturnsInbox' AND m."referenceId" IN (SELECT id FROM wms_returns_inbox WHERE "orderId" IN (SELECT order_id FROM shipped_orders))))), 0) AS qty
