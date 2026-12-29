@@ -88,11 +88,7 @@ export type StepInputs = Awaited<ReturnType<typeof readStepInputs>>
  * The proposal cut in two: what the store credit of `credit` (VAT included) pays, and the rest. Both halves have the proposal's rows in its
  * proportion, the order discount included; the credit half keeps every unit.
  */
-async function splitForStoreCredit(tx: Tx, proposal: CaseRefundProposal, credit: Decimal, reverseChargeSalesTaxType: string | null | undefined, scheme: { euVatScheme: boolean }) {
-  // Cut by the figure of the lines themselves: a refund that takes the last of the order comes to less, and it is the money half, made last,
-  // that takes that up.
-  const ofLines = await readProposalGross(tx, proposal, reverseChargeSalesTaxType, { ...scheme, takeUpRest: false })
-  if (ofLines === null) refuse('The amount including VAT cannot be worked out for this refund. Nothing was changed.')
+async function splitForStoreCredit(tx: Tx, proposal: CaseRefundProposal, ofLines: string, credit: Decimal, reverseChargeSalesTaxType: string | null | undefined, scheme: { euVatScheme: boolean }) {
   const paidNet = netForPaidGross(proposal.totalForeign, toDecimal(ofLines), credit)
   const rest = restLines({
     totalForeign: proposal.totalForeign,
@@ -152,9 +148,14 @@ export async function makeCaseRefundInTx(tx: Tx, input: {
   const scheme = { euVatScheme: writer.euVatSchemeSnapshot === true }
   let credit: Decimal | null = null
   let gross: string | null = null
+  // The figure of the lines themselves, which is what store credit is cut from: a refund that takes the last of the order comes to less, and it
+  // is the money half, made last, that takes that up. Read before the shop's step, so a change made during it shows as a split that does not fit.
+  let ofLines: string | null = null
   if (input.beforeRefund) {
     gross = await readProposalGross(tx, proposal, reverseCharge, scheme)
     if (gross === null) refuse('The amount including VAT cannot be worked out for this refund. Nothing was changed.')
+    ofLines = await readProposalGross(tx, proposal, reverseCharge, { ...scheme, takeUpRest: false })
+    if (ofLines === null) refuse('The amount including VAT cannot be worked out for this refund. Nothing was changed.')
     const storeCredit = await readOrderStoreCredit(tx, input.orderId)
     const split = splitRefund(storeCredit, gross)
     const answer = await input.beforeRefund(tx, {
@@ -180,7 +181,7 @@ export async function makeCaseRefundInTx(tx: Tx, input: {
     if (!input.issueStoreCredit) throw new ReturnCaseError('invalid_input', 'store credit was named and no step gives it')
     if (await tx.shoppingOrderLink.count({ where: { orderId: input.orderId, connector: SHOP_REFUND_CONNECTOR } }) > 0) refuse(STORE_CREDIT_SHOP_ORDER_REFUSAL)
     if (credit.lt(gross!)) {
-      ({ credited: booked, rest } = await splitForStoreCredit(tx, proposal, credit, reverseCharge, scheme))
+      ({ credited: booked, rest } = await splitForStoreCredit(tx, proposal, ofLines!, credit, reverseCharge, scheme))
       rest.grossForeign = toDecimal(gross!).sub(credit).toFixed(digits)
     }
   }
