@@ -34,7 +34,7 @@ async function files(dir: string): Promise<string[]> {
 }
 
 test('product media store', { skip }, async (t) => {
-  const { db, storeMedia, reorderMedia, listProductMedia, missingAlt, MAX_IMAGE_BYTES, MAX_DOWNLOAD_BYTES, saveCopyDraft, setCopyState, publishProduct, latestPublication } = await setup()
+  const { db, storeMedia, reorderMedia, listProductMedia, missingAlt, MAX_IMAGE_BYTES, MAX_DOWNLOAD_BYTES, saveCopyDraft, setCopyState, publishProduct, latestPublication, deleteProductMedia } = await setup()
   const RUN = `media-${process.pid}-${randomUUID().slice(0, 8)}`.toLowerCase()
   // A reorder is logged under the person who made it, who has to exist.
   const staff = await db.user.create({ data: { email: `staff-${RUN}@example.test`, name: 'Staff', passwordHash: 'x' } })
@@ -512,6 +512,22 @@ test('product media store', { skip }, async (t) => {
     assert.equal((await reorderMedia(id, [b, a, file], 3, staff.id)).ok, true)
     assert.deepEqual(await publishNow(), { version: 4, changed: true })
     assert.deepEqual((await latestPublication(id))!.media.map((each) => each.id), [b, a, file])
+  })
+
+  await t.test('R286: deleting a picture leaves the files a publication names', async () => {
+    const id = await product('keeps')
+    const fields = { name: 'N', slug: `${RUN}-keeps`, shortDescription: null, description: null, specs: [], seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null } }
+    const mine = (await stored(id, await plain(700, 500).png().toBuffer())).mediaId
+    assert.equal((await saveCopyDraft({ productId: id, locale: 'en', fields, expectedVersion: 0, userId: 'staff' })).ok, true)
+    assert.equal((await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: 1, userId: 'staff' })).ok, true)
+    assert.equal((await publishProduct({ productId: id, userId: 'staff', now: new Date() })).ok, true)
+    await db.setting.upsert({ where: { key: SETTING }, create: { key: SETTING, value: '{"media":"ims"}' }, update: { value: '{"media":"ims"}' } })
+    assert.equal((await deleteProductMedia(id, mine, staff.id)).ok, true)
+    const [named] = (await latestPublication(id))!.media
+    assert.equal(named!.id, mine)
+    assert.deepEqual([named!.width, named!.height, named!.mime], [700, 500, 'image/png'])
+    assert.ok((await stat(path.join(root, named!.storageKey))).size > 0)
+    assert.ok((await readdir(path.dirname(path.join(root, named!.storageKey)))).length > 1, 'the smaller copies stay too')
   })
 
   await t.test('the share picture of a copy is a picture of the same product', async () => {

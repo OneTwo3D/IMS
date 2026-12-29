@@ -147,4 +147,55 @@ test('publish and save under concurrency', { skip: !RUN }, async (t) => {
     assert.equal(result.ok ? 'ok' : result.code, 'slug_taken')
     assert.equal(await db.productCopy.count({ where: { productId } }), 0)
   })
+
+  await t.test('the import\'s slug exchange, deleting, reordering and alt texts against publishes: no deadlock, nothing lost', async () => {
+    const { moveSlugs } = await import('@/lib/domain/product-master/import/apply')
+    const { deleteProductMedia, reorderMedia, setMediaTexts } = await import('@/lib/domain/product-master/media/store')
+    // The shop masters the texts and addresses, the IMS the pictures.
+    await db.setting.update({ where: { key: SETTING }, data: { value: '{"media":"ims","taxonomy":"ims"}' } })
+    const user = await db.user.create({ data: { email: `${tag}@example.test`, name: 'Racer', passwordHash: 'x' }, select: { id: true } })
+    try {
+      for (let round = 200; round < 210; round++) {
+        await db.setting.update({ where: { key: SETTING }, data: { value } })
+        const [a, b] = [await approved(round), await approved(round + 100)]
+        await db.setting.update({ where: { key: SETTING }, data: { value: '{"media":"ims","taxonomy":"ims"}' } })
+        const [slugA, slugB] = [`${tag}-${round}`, `${tag}-${round + 100}`]
+        // As the import left them: not typed here, so their slugs may move.
+        await db.productCopy.updateMany({ where: { productId: { in: [a, b] } }, data: { editedHere: false, lockedByPerson: false, updatedById: null, origin: 'imported' } })
+        const picture = async (productId: string, position: number) => (await db.productMedia.create({ data: { productId, kind: 'image', position, storageKey: `p/${productId}/${randomUUID()}/x_01.png`, bytesSha256: randomUUID(), mime: 'image/png', bytes: 1 }, select: { id: true } })).id
+        const [a1, a2, b1, b2] = [await picture(a, 1), await picture(a, 2), await picture(b, 1), await picture(b, 2)]
+        assert.equal((await publishProducts({ productIds: [a, b], userId: 'u', now: new Date() })).ok, true)
+        const move = (productId: string, from: string, to: string) => ({ productId, locale: 'en' as const, from, to, subject: productId })
+        const item = (productId: string, slug: string) => ({ productId, englishSkipped: false, copies: [{ locale: 'en' as const, fields: fields(slug, 'Moved'), origin: 'imported' as const, sourceCurrent: false, approve: true, unknownOrigin: false }] })
+        const items = new Map([[a, item(a, slugB)], [b, item(b, slugA)]]) as unknown as Parameters<typeof moveSlugs>[1]
+        const seen = (await db.product.findUniqueOrThrow({ where: { id: b }, select: { mediaVersion: true } })).mediaVersion
+        await warm()
+        const [moved, joint, single, gone, order, texts] = await Promise.all([
+          moveSlugs([move(a, slugA, slugB), move(b, slugB, slugA)], items),
+          publishProducts({ productIds: [b, a], userId: 'u', now: new Date() }),
+          publishProduct({ productId: a, userId: 'u', now: new Date() }),
+          deleteProductMedia(a, a1, user.id),
+          reorderMedia(b, [b2, b1], seen, user.id),
+          setMediaTexts({ productId: a, mediaId: a2, alt: { en: `Alt ${round}` }, userId: user.id, expectedVersion: (await db.product.findUniqueOrThrow({ where: { id: a }, select: { mediaVersion: true } })).mediaVersion }),
+        ])
+        assert.deepEqual([moved.ok, joint.ok, gone.ok, order.ok], [true, true, true, true], `round ${round}`)
+        assert.ok(single.ok || single.code === 'address_taken', `round ${round}`)
+        // The delete may have come first and raised the version the alt text was to be saved against.
+        assert.ok(texts.ok || texts.code === 'conflict', `round ${round}`)
+        assert.equal((await publishProducts({ productIds: [a, b], userId: 'u', now: new Date() })).ok, true, `round ${round}`)
+        for (const [productId, slug, pictures] of [[a, slugB, [a2]], [b, slugA, [b2, b1]]] as const) {
+          const rows = await db.productPublication.findMany({ where: { productId }, orderBy: { version: 'asc' } })
+          assert.deepEqual(rows.map((row) => row.version), rows.map((_, i) => i + 1), `round ${round}`)
+          const last = rows.at(-1)!.snapshot as { locales: { en: { slug: string } }; media: { id: string; alt: { en?: string } }[] }
+          assert.equal(last.locales.en.slug, slug, `round ${round}`)
+          assert.deepEqual(last.media.map((each) => each.id), pictures, `round ${round}`)
+          if (productId === a && texts.ok) assert.equal(last.media[0]!.alt.en, `Alt ${round}`, `round ${round}`)
+        }
+      }
+    } finally {
+      await db.setting.update({ where: { key: SETTING }, data: { value } })
+      await db.activityLog.deleteMany({ where: { userId: user.id } })
+      await db.user.delete({ where: { id: user.id } })
+    }
+  })
 })

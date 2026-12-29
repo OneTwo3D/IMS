@@ -399,7 +399,7 @@ ERASURE_CLASSIFICATION.PurchaseOrderLineShortNote = {
 // The product editor's working copy and publications: product text written about goods, and staff ids. No customer is linked to either.
 ERASURE_CLASSIFICATION.ProductCopy = {
   erased: [],
-  notPersonal: ['id', 'locale', 'name', 'slug', 'shortDescription', 'description', 'specs', 'seo', 'origin', 'sourceHash', 'sourceParts', 'approvedById', 'updatedById'],
+  notPersonal: ['id', 'locale', 'name', 'slug', 'shortDescription', 'description', 'specs', 'seo', 'origin', 'sourceHash', 'sourceParts', 'editedHere', 'approvedById', 'updatedById'],
   retained: {},
 }
 ERASURE_CLASSIFICATION.ProductPublication = { erased: [], notPersonal: ['id', 'snapshot', 'snapshotHash', 'publishedById'], retained: {} }

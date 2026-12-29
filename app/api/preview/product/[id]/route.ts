@@ -12,8 +12,20 @@ export const runtime = 'nodejs'
 
 const notFound = () => NextResponse.json({ error: 'Not found' }, { status: 404 })
 
-/** No script of any kind, nothing loaded but pictures and the page's own styles, and framed by the IMS only (next.config.ts allows the same for X-Frame-Options). */
-const POLICY = "default-src 'none'; script-src 'none'; img-src 'self' https: http:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+/**
+ * No script of any kind, nothing loaded but pictures of our own addresses (the IMS, the public media folder and the shop: opening a preview tells no one else) and the page's own styles, and
+ * framed by the IMS only (next.config.ts allows the same for X-Frame-Options).
+ */
+async function policy(): Promise<string> {
+  const origins = new Set<string>()
+  const media = URL.parse(process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL ?? '')
+  if (media && /^https?:$/.test(media.protocol)) origins.add(media.origin)
+  const shop = URL.parse((await db.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } }))?.value ?? '')
+  // With and without `www.`: the shop's own pictures are written either way.
+  const bare = shop?.hostname.replace(/^www\./, '')
+  if (bare) for (const host of [bare, `www.${bare}`]) origins.add(`https://${host}`)
+  return `default-src 'none'; script-src 'none'; img-src ${["'self'", ...origins].join(' ')}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin`
+}
 
 /** GET `?locale=de` (English by default): the working copy of one language as a page, for staff with `inventory.edit`. */
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -37,7 +49,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   return new NextResponse(page, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Security-Policy': POLICY,
+      'Content-Security-Policy': await policy(),
       'X-Robots-Tag': 'noindex, nofollow',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',

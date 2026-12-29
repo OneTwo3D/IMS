@@ -1,9 +1,9 @@
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
-import { LOCALE_NAMES, PUBLISHED_GROUPS, publishImportedProduct } from '../copy/publish'
+import { PUBLISHED_GROUPS, notShownApproved, publishImportedProduct } from '../copy/publish'
 import { lockProductRow, saveImportedCopy, TEMPORARY_SLUG_PREFIX } from '../copy/service'
-import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
+import { SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 import { groupOfField, PRODUCT_MASTER_GROUPS } from '../groups'
 import { ingestMediaFromUrl } from '../media/ingest'
 import { setImportedAlt, usableStorageRoot } from '../media/store'
@@ -41,7 +41,7 @@ export const APPLY_LISTS = {
   busy: 'not imported because something else was writing: run again',
   keptByIms: 'kept: the IMS is the master',
   ownDiffers: "kept: a product's own attribute differs from the stored row (listed on every run)",
-  keptByPerson: 'kept: a person has edited it',
+  keptByPerson: 'kept: a person has edited it in the IMS, or set its state',
   keptCategories: 'kept: the shop gives no category',
   notPublished: 'not published yet: a later run that completes the product makes the first publication',
   skipped: 'pictures refused for good: running again does not help, put them right in the shop',
@@ -244,7 +244,7 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
     await options.progress?.()
   }
   // What the run wrote, and what it published, against the publications.
-  plan.findings.publishedBehind = [...analysis.slugBehind, ...(await publishedBehindLines(intents, state.masters, plan.complete, options))]
+  plan.findings.publishedBehind = [...analysis.slugBehind, ...(await publishedBehindLines(intents, state.masters, plan.complete, options, analysis.slugBehind))]
   return report()
 }
 
@@ -268,7 +268,7 @@ class NotMoved extends Error {
  * judged again there: all are written or none. The slugs are unique per language, so each copy is first given a name of its own; that name never leaves the transaction. True where something
  * was written.
  */
-async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, ItemIntent>): Promise<TaxonomyResult<boolean>> {
+export async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, ItemIntent>): Promise<TaxonomyResult<boolean>> {
   const productIds = [...new Set(moves.map((move) => move.productId))]
   try {
     return await transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
@@ -276,10 +276,10 @@ async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, 
       const masters = await mastersIn(tx)
       const held: string[] = []
       for (const move of moves) {
-        const copy = await tx.productCopy.findUnique({ where: { productId_locale: { productId: move.productId, locale: move.locale } }, select: { id: true, slug: true, lockedByPerson: true } })
+        const copy = await tx.productCopy.findUnique({ where: { productId_locale: { productId: move.productId, locale: move.locale } }, select: { id: true, slug: true, editedHere: true } })
         // Already there: another run was first.
         if (copy?.slug === move.to) continue
-        if (copy?.lockedByPerson) return { ok: false, code: 'conflict', message: `a person has edited the ${move.locale} copy of ${move.subject}, so no slug is moved` }
+        if (copy?.editedHere) return { ok: false, code: 'conflict', message: `a person has edited the ${move.locale} copy of ${move.subject} in the IMS, so no slug is moved` }
         if (copy?.slug !== move.from) return { ok: false, code: 'busy', message: `the ${move.locale} slug of ${move.subject} has changed meanwhile` }
         if (masters[groupOfField('slug', move.locale)!] !== 'woo') return { ok: false, code: 'ims_master', message: 'The IMS is the master.' }
         held.push(copy.id)
@@ -540,19 +540,16 @@ async function firstPublication(r: Runner, family: FamilyIntent, { item, subject
   if ((await db.productPublication.count({ where: { productId } })) > 0) return
   const problems = [...new Set([...item.incompleteFor, ...(r.blocked.get(productId) ?? []), ...(item === family ? [] : [...family.incompleteFor, ...(r.blocked.get(family.productId) ?? [])])])]
   if (problems.length === 0 && english !== 'approved') problems.push(english === 'draft_by_person' ? 'the English copy was left as a draft by a person' : 'the English copy is not approved')
-  // Publishing takes every approved copy, so one in a language the shop does not show (draft or deleted there) would go public (R278).
-  const stored = await db.productCopy.findMany({ where: { productId, state: 'APPROVED' }, select: { locale: true } })
-  for (const locale of SHOP_LOCALES) {
-    if (!item.shownIn.includes(locale) && stored.some((copy) => copy.locale === locale)) problems.push(`the ${LOCALE_NAMES[locale]} copy is approved here but the shop does not show that language`)
-  }
   if (problems.length > 0) {
+    // Where something else holds it back already, the languages are named too; the publishing transaction judges them again for itself.
+    problems.push(...notShownApproved(await db.productCopy.findMany({ where: { productId }, select: { locale: true, state: true } }), item.shownIn))
     r.note('notPublished', subject, problems.join('; '))
     return
   }
   let held: string | null = null
   let addressHeld = false
   const done = await r.step(subject, 'first publication', async () => {
-    const result = await publishImportedProduct({ productId, now: (options.now ?? (() => new Date()))() })
+    const result = await publishImportedProduct({ productId, languages: item.shownIn, now: (options.now ?? (() => new Date()))() })
     if (result.ok) return result
     // Judged again in the writing transaction: what the IMS holds may have changed during the run.
     if (result.code !== 'invalid' && result.code !== 'not_master' && result.code !== 'address_taken') return result

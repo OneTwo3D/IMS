@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { z } from 'zod'
 import { chmod, mkdir, mkdtemp, open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -431,17 +432,25 @@ export async function deleteProductMedia(productId: string, mediaId: string, use
   return result
 }
 
+const localeTexts = z.strictObject({ en: z.string().optional(), de: z.string().optional(), fr: z.string().optional(), es: z.string().optional() }).optional()
+const mediaTextsSchema = z.strictObject({ alt: localeTexts, title: localeTexts })
+
 /**
  * THE ALT TEXT OR TITLE OF ONE PICTURE OR DOWNLOAD, by language. Only the languages named are written, and an empty text removes that one. English belongs to `media`, the others to
- * `translations`: a change in a group WooCommerce masters is refused naming it. The same texts again change nothing.
+ * `translations`: a change in a group WooCommerce masters is refused naming it. `expectedVersion` is the version of the pictures and downloads that was read, as in reorderMedia; a change raises
+ * it. The same texts again change nothing, whatever the version. A picture has an alt text and a download a title; anything else is refused.
  */
-export async function setMediaTexts(args: { productId: string; mediaId: string; alt?: LocaleTexts; title?: LocaleTexts; userId: string }): Promise<CopyResult<{ changed: string[] }>> {
-  const { productId, mediaId, userId } = args
+export async function setMediaTexts(args: { productId: string; mediaId: string; alt?: LocaleTexts; title?: LocaleTexts; expectedVersion: number; userId: string }): Promise<CopyResult<{ changed: string[] }>> {
+  const { productId, mediaId, userId, expectedVersion } = args
+  const parsed = mediaTextsSchema.safeParse({ alt: args.alt, title: args.title })
+  if (!parsed.success) return { ok: false, code: 'invalid', message: 'Not saved: a text is given per language of the webshop, and an empty text removes one.' }
+  const texts = parsed.data
   let sku: string | null = null
   const result = await db.$transaction(async (tx): Promise<CopyResult<{ changed: string[] }>> => {
     if (!(await lockProductRow(tx, productId))) return { ok: false, code: 'not_found', message: 'There is no such product.' }
-    const row = await tx.productMedia.findFirst({ where: { id: mediaId, productId }, select: { alt: true, title: true } })
+    const row = await tx.productMedia.findFirst({ where: { id: mediaId, productId }, select: { kind: true, alt: true, title: true } })
     if (!row) return { ok: false, code: 'not_found', message: 'There is no such picture or download of this product.' }
+    if (row.kind === 'image' ? texts.title !== undefined : texts.alt !== undefined) return { ok: false, code: 'invalid', message: row.kind === 'image' ? 'Not saved: a picture has an alt text and no title.' : 'Not saved: a download has a title and no alt text.' }
     const masters = parseProductMasterMap((await tx.setting.findUnique({ where: { key: PRODUCT_MASTER_SETTING }, select: { value: true } }))?.value)
     const changed: string[] = []
     const held = new Set<string>()
@@ -449,9 +458,9 @@ export async function setMediaTexts(args: { productId: string; mediaId: string; 
     for (const field of ['alt', 'title'] as const) {
       const next = { ...(row[field] as LocaleTexts) }
       for (const locale of SHOP_LOCALES) {
-        const given = args[field]?.[locale]
+        const given = texts[field]?.[locale]
         if (given === undefined) continue
-        const text = cleanAlt(String(given))
+        const text = cleanAlt(given)
         if (text === (next[locale] ?? '')) continue
         const group = locale === SOURCE_LOCALE ? 'media' : 'translations'
         if (masters[group] !== 'ims') held.add(group)
@@ -463,7 +472,10 @@ export async function setMediaTexts(args: { productId: string; mediaId: string; 
     }
     if (held.size > 0) return { ok: false, code: 'not_master', message: `Not saved: WooCommerce is still the master of these texts (group ${[...held].join(', ')}).` }
     if (changed.length === 0) return { ok: true, value: { changed } }
+    const { mediaVersion } = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { mediaVersion: true } })
+    if (mediaVersion !== expectedVersion) return { ok: false, code: 'conflict', message: 'The pictures or downloads have changed since they were opened. Nothing was saved.' }
     await tx.productMedia.update({ where: { id: mediaId }, data })
+    await raiseMediaVersion(tx, productId)
     sku = (await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { sku: true } })).sku
     return { ok: true, value: { changed } }
   })

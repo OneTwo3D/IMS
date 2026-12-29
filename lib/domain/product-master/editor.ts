@@ -1,12 +1,13 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { publicationDifferences, publishProducts, whyNotShown, type PublicationDifference, type Published } from './copy/publish'
+import { publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type Published } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
 import { setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
 import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
 import { checkSeo, type SeoFinding } from './seo/checks'
-import { getProductMasterMap } from './settings'
+import { mastersIn } from './taxonomy/common'
 
 /**
  * WHAT THE PRODUCT EDITOR READS AND DOES, for one person (app/actions/product-master.ts, which checks the switch and the permission: nothing here does). The writes are those of copy/ and
@@ -17,7 +18,10 @@ export type CopyLock = null | 'edited_here' | 'edited_in_shop' | 'origin_unknown
 export type EditorCopy = ProductCopyView & {
   /** A slug an earlier import left while swapping two: it is not published like this. */
   temporarySlug: boolean
-  /** Why the import does not replace the text: edited by a person here, edited in the shop's translation, or the shop could not say where the translation comes from. */
+  /**
+   * Where the text comes from, where that keeps machine drafts off it: typed by a person here (the import does not replace that), edited in the shop's translation, or the shop could not say
+   * where the translation comes from. An approval changes none of it.
+   */
   lock: CopyLock
   /** A person in the IMS has saved or approved it, so the import leaves its state alone. */
   touchedHere: boolean
@@ -56,8 +60,13 @@ function readOnlyOf(locale: ShopLocale, masters: ProductMasterMap): ReadOnly {
 }
 
 export async function getProductEditor(productId: string): Promise<CopyResult<ProductEditor>> {
-  const masters = await getProductMasterMap()
-  const found = await db.$transaction(async (tx) => {
+  // One snapshot for everything the screen shows.
+  return db.$transaction(async (tx) => readEditor(tx, productId), { isolationLevel: 'RepeatableRead' })
+}
+
+async function readEditor(tx: Prisma.TransactionClient, productId: string): Promise<CopyResult<ProductEditor>> {
+  const masters = await mastersIn(tx)
+  const found = await (async () => {
     const product = await tx.product.findUnique({
       where: { id: productId },
       select: { id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true },
@@ -69,7 +78,7 @@ export async function getProductEditor(productId: string): Promise<CopyResult<Pr
       media: await tx.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, position: true, alt: true, title: true } }),
       latest: await tx.productPublication.findFirst({ where: { productId }, orderBy: { version: 'desc' }, select: { version: true, publishedAt: true, snapshot: true } }),
     }
-  }, { isolationLevel: 'RepeatableRead' })
+  })()
   if (!found) return NO_PRODUCT
   const { product, copies, media, latest } = found
   const english = copies.find((copy) => copy.locale === SOURCE_LOCALE)
@@ -90,12 +99,12 @@ export async function getProductEditor(productId: string): Promise<CopyResult<Pr
       lockedByPerson: copy.lockedByPerson,
       version: copy.version,
       temporarySlug: isTemporarySlug(copy.slug),
-      lock: !copy.lockedByPerson ? null : copy.originUnknown ? 'origin_unknown' : copy.updatedById === null ? 'edited_in_shop' : 'edited_here',
+      lock: copy.editedHere ? 'edited_here' : !copy.lockedByPerson ? null : copy.originUnknown ? 'origin_unknown' : 'edited_in_shop',
       touchedHere: copy.updatedById !== null,
       changedSourceFields: !copy.stale ? [] : englishFields ? changedSourceFields(copy.sourceParts, englishFields) : null,
     }
   }
-  const differences = await publicationDifferences([productId])
+  const differences = await publicationDifferences([productId], new Map(), tx)
   const snapshot = latest?.snapshot as { locales?: Partial<Record<ShopLocale, unknown>> } | undefined
   return {
     ok: true,
@@ -107,7 +116,7 @@ export async function getProductEditor(productId: string): Promise<CopyResult<Pr
       copies: Object.fromEntries(SHOP_LOCALES.map((locale) => [locale, view(locale)])) as Record<ShopLocale, EditorCopy | null>,
       publication: latest ? { version: latest.version, publishedAt: latest.publishedAt.toISOString(), languages: SHOP_LOCALES.filter((locale) => snapshot?.locales?.[locale]) } : null,
       changesWaiting: differences.get(productId) ?? null,
-      notShown: (await whyNotShown(productId)) ?? [],
+      notShown: (await whyNotShown(productId, tx)) ?? [],
       hidden: product.hiddenByPersonAt ? { since: product.hiddenByPersonAt.toISOString(), byUserId: product.hiddenByPersonId } : null,
       discontinued: { rule: product.discontinuedRule as DiscontinuedRule | null, successorProductId: product.successorProductId },
       media: {
@@ -140,7 +149,8 @@ type StateArgs = { productId: string; locale: ShopLocale; expectedVersion: numbe
 export async function submitProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
   const { productId, locale, expectedVersion, userId } = args
   const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'IN_REVIEW' })
-  if (result.ok) await record(result.value.productId, userId, 'copy_submitted', 'Sent the webshop text to review', { locale, version: result.value.version })
+  // A repeat changes nothing, and writes no second entry.
+  if (result.ok && result.value.version !== expectedVersion) await record(result.value.productId, userId, 'copy_submitted', 'Sent the webshop text to review', { locale, version: result.value.version })
   return result
 }
 
@@ -156,13 +166,19 @@ export async function approveProductCopy(args: StateArgs & { sourceHash?: string
   if (blocking.length > 0) return { ok: false, code: 'invalid', message: `Not approved: ${blocking.map((finding) => `${finding.code}: ${finding.detail}`).join('; ')}.`, findings }
   const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true })
   if (!result.ok) return result
-  await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version })
+  if (result.value.version !== expectedVersion) await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version })
   return { ok: true, value: { ...result.value, warnings: findings } }
 }
 
 export async function unlockProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
   const result = await unlockCopy(args)
   if (result.ok && result.value.changed) await record(args.productId, args.userId, 'copy_unlocked', 'Gave the webshop text back to the import', { locale: args.locale, version: result.value.version })
+  return result
+}
+
+export async function takeLanguageOffPublication(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  const result = await takeLanguageOff(args)
+  if (result.ok && result.value.changed) await record(args.productId, args.userId, 'language_unpublished', 'Took a language off the webshop page', { locale: args.locale, version: result.value.version })
   return result
 }
 

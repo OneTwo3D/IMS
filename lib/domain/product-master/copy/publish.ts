@@ -27,7 +27,7 @@ type Inputs = {
   product: { id: string; sku: string; name: string; catalogueVisible: boolean; discontinuedRule: string | null; successorProductId: string | null; brandId: string | null; categoryId: string | null; lifecycleStatus: string; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null; parent: ParentState | null; categoryLinks: { categoryId: string }[]; tagLinks: { tagId: string }[] }
   copies: ProductCopy[]
   latest: { version: number; snapshot: PublishedProduct; snapshotHash: string } | null
-  media: { id: string; kind: string; alt: Prisma.JsonValue; title: Prisma.JsonValue }[]
+  media: { id: string; kind: string; storageKey: string; mime: string; width: number | null; height: number | null; alt: Prisma.JsonValue; title: Prisma.JsonValue }[]
   attributes: PublishedProduct['attributes']
 }
 type ParentState = { lifecycleStatus: string; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null }
@@ -45,7 +45,7 @@ async function inputsOf(tx: Prisma.TransactionClient, productIds: readonly strin
   })
   const result = new Map<string, Inputs>(products.map((product) => [product.id, { product, copies: [], latest: null, media: [], attributes: [] }]))
   for (const copy of await tx.productCopy.findMany({ where })) result.get(copy.productId)!.copies.push(copy)
-  const media = await tx.productMedia.findMany({ where, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, productId: true, kind: true, alt: true, title: true } })
+  const media = await tx.productMedia.findMany({ where, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, productId: true, kind: true, storageKey: true, mime: true, width: true, height: true, alt: true, title: true } })
   for (const { productId, ...row } of media) result.get(productId)!.media.push(row)
   // In a fixed order (position, then id) so that an unchanged product reads the same every time.
   const rows = await tx.productAttributeAssignment.findMany({
@@ -90,7 +90,10 @@ function contentOf(input: Inputs, without: readonly ShopLocale[] = []): Omit<Pub
     productId: product.id,
     catalogueVisible: product.catalogueVisible,
     locales,
-    media: media.map((row): PublishedMedia => (row.kind === 'image' ? { id: row.id, kind: 'image', alt: textsOf(row.alt) } : { id: row.id, kind: 'download', title: textsOf(row.title) })),
+    media: media.map(({ id, kind, storageKey, mime, width, height, alt, title }): PublishedMedia => {
+      const file = { id, storageKey, mime, width, height }
+      return kind === 'image' ? { ...file, kind: 'image', alt: textsOf(alt) } : { ...file, kind: 'download', title: textsOf(title) }
+    }),
     brandId: product.brandId,
     categoryIds: [...categories].sort(),
     primaryCategoryId: product.categoryId,
@@ -112,6 +115,10 @@ export type PublicationDifference = {
   removed: ShopLocale[]
   /** Pictures and downloads: which there are, their order or their texts. */
   media: boolean
+  /** Of `texts`, the languages in which the address is all that differs. */
+  slugOnly: ShopLocale[]
+  /** Published languages whose working copy is no longer approved: publishing keeps what was published of them. */
+  notApproved: ShopLocale[]
   /** Brand, categories, tags or attributes. */
   taxonomy: boolean
   /** Visibility in the catalogue or the discontinued rule. */
@@ -122,21 +129,25 @@ export type PublicationDifference = {
  * The published products among these that have something waiting: by the hash of what would be published now. `removed`: the published languages each no longer has in the shop. A product
  * without a publication is not named. About seven queries and, per published product, one snapshot read and one hash, whatever the number of products.
  */
-export async function publicationDifferences(productIds: readonly string[], removed: ReadonlyMap<string, readonly ShopLocale[]> = new Map()): Promise<Map<string, PublicationDifference>> {
+export async function publicationDifferences(productIds: readonly string[], removed: ReadonlyMap<string, readonly ShopLocale[]> = new Map(), within?: Prisma.TransactionClient): Promise<Map<string, PublicationDifference>> {
   if (productIds.length === 0) return new Map()
-  const inputs = await db.$transaction((tx) => inputsOf(tx, productIds), { isolationLevel: 'RepeatableRead', timeout: 60_000 })
+  const inputs = within ? await inputsOf(within, productIds) : await db.$transaction((tx) => inputsOf(tx, productIds), { isolationLevel: 'RepeatableRead', timeout: 60_000 })
   const result = new Map<string, PublicationDifference>()
   for (const [productId, input] of inputs) {
     const latest = input.latest
     if (!latest) continue
     const gone = SHOP_LOCALES.filter((locale) => removed.get(productId)?.includes(locale) && latest.snapshot.locales[locale])
     const next = contentOf(input, gone)
-    if (hashOf(next) === latest.snapshotHash) continue
+    const notApproved = SHOP_LOCALES.filter((locale) => !gone.includes(locale) && latest.snapshot.locales[locale] && input.copies.find((copy) => copy.locale === locale)?.state !== 'APPROVED')
+    if (hashOf(next) === latest.snapshotHash && notApproved.length === 0) continue
     const differs = (a: unknown, b: unknown) => canonicalJson(a ?? null) !== canonicalJson(b ?? null)
     const before = latest.snapshot
+    const texts = SHOP_LOCALES.filter((locale) => !gone.includes(locale) && differs(before.locales[locale], next.locales[locale]))
     result.set(productId, {
       version: latest.version,
-      texts: SHOP_LOCALES.filter((locale) => !gone.includes(locale) && differs(before.locales[locale], next.locales[locale])),
+      texts,
+      slugOnly: texts.filter((locale) => !differs({ ...before.locales[locale], slug: '' }, { ...next.locales[locale], slug: '' })),
+      notApproved,
       removed: gone,
       media: differs(before.media, next.media),
       taxonomy: differs([before.brandId, before.categoryIds, before.primaryCategoryId, before.tagIds, before.attributes], [next.brandId, next.categoryIds, next.primaryCategoryId, next.tagIds, next.attributes]),
@@ -225,8 +236,8 @@ export function notShownBecause(product: Shown & { parent: Shown | null }): stri
 }
 
 /** As notShownReasons, of a stored product, with `never_published` first where it has no publication. */
-export async function whyNotShown(productId: string): Promise<NotShown[] | null> {
-  const row = await db.product.findUnique({ where: { id: productId }, select: { ...STATE, parent: { select: STATE }, _count: { select: { publications: true } } } })
+export async function whyNotShown(productId: string, within: Prisma.TransactionClient = db): Promise<NotShown[] | null> {
+  const row = await within.product.findUnique({ where: { id: productId }, select: { ...STATE, parent: { select: STATE }, _count: { select: { publications: true } } } })
   if (!row) return null
   const never: NotShown[] = row._count.publications === 0 ? [{ code: 'never_published', why: 'it has never been published' }] : []
   return [...never, ...notShownReasons({ ...shownState(row), parent: row.parent && shownState(row.parent) })]
@@ -243,7 +254,23 @@ const masteredByWoo: CopyRefusal = { ok: false, code: 'not_master', message: 'No
 export async function publishProducts(args: { productIds: readonly string[]; userId: string; now: Date }): Promise<CopyResult<Published[]>> {
   const masters = await getProductMasterMap()
   if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) return masteredByWoo
-  return publish(args, false)
+  if (new Set(args.productIds).size > MAX_TOGETHER) return { ok: false, code: 'invalid', message: `At most ${MAX_TOGETHER} products are published at once.` }
+  return publish(args)
+}
+
+/** All of them stay locked until the last is written. */
+const MAX_TOGETHER = 50
+
+/**
+ * TAKES A LANGUAGE OFF THE PUBLISHED PAGE (R284): under the product's lock its copy becomes a draft and the product is published without it. Not English, which every page has: a product is
+ * hidden instead. Where the publication does not hold the language, nothing is written; where it cannot be made, the copy is left as it is.
+ */
+export async function takeLanguageOff(args: { productId: string; locale: ShopLocale; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  if (args.locale === SOURCE_LOCALE) return { ok: false, code: 'invalid', message: 'English cannot be taken off a page: hide the product instead.' }
+  if (!SHOP_LOCALES.includes(args.locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
+  const masters = await getProductMasterMap()
+  if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) return masteredByWoo
+  return one(await publish({ productIds: [args.productId], userId: args.userId, now: args.now }, { without: args.locale }))
 }
 
 export async function publishProduct(args: { productId: string; userId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
@@ -257,12 +284,23 @@ const one = (result: CopyResult<Published[]>): CopyResult<{ version: number; cha
  * THE IMPORT'S WAY TO A FIRST PUBLICATION, and nobody else's: no screen or action calls it. It is not refused while WooCommerce masters every group, and it writes only for a product that has no
  * publication at all. What the IMS holds is judged again here: a product (or its parent) that is archived, or a group the IMS has become the master of, gets no publication.
  */
-export async function publishImportedProduct(args: { productId: string; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
-  return one(await publish({ productIds: [args.productId], userId: null, now: args.now }, true))
+export async function publishImportedProduct(args: { productId: string; languages: readonly ShopLocale[]; now: Date }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  return one(await publish({ productIds: [args.productId], userId: null, now: args.now }, { onlyFirstIn: args.languages }))
 }
 
-async function publish(args: { productIds: readonly string[]; userId: string | null; now: Date }, onlyFirst: boolean): Promise<CopyResult<Published[]>> {
+/**
+ * Publishing takes every approved copy, so one in a language the shop does not show the product in (set to draft, deleted, or without a text of its own any more) would go public with a first
+ * publication (R278). One line for each such copy.
+ */
+export function notShownApproved(copies: readonly { locale: string; state: string }[], languages: readonly ShopLocale[]): string[] {
+  return SHOP_LOCALES.filter((locale) => !languages.includes(locale) && copies.some((copy) => copy.locale === locale && copy.state === 'APPROVED'))
+    .map((locale) => `the ${LOCALE_NAMES[locale]} copy is approved here but the shop does not show that language`)
+}
+
+/** `onlyFirstIn`: the import's first publication, with the languages it found public. `without`: the language to take off. */
+async function publish(args: { productIds: readonly string[]; userId: string | null; now: Date }, mode: { onlyFirstIn?: readonly ShopLocale[]; without?: ShopLocale } = {}): Promise<CopyResult<Published[]>> {
   const { userId, now } = args
+  const { onlyFirstIn, without } = mode
   // The one order every writer of several products locks in (lockRows).
   const ids = [...new Set(args.productIds)].sort()
   if (ids.length === 0) return { ok: false, code: 'invalid', message: 'No product was named.' }
@@ -279,13 +317,16 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
       const source = input.copies.find((copy) => copy.locale === SOURCE_LOCALE)
       if (source?.state !== 'APPROVED') return refuse('invalid', source ? `The English copy${named(input)} is not approved.` : `There is no English copy${named(input)}.`)
       const { product, latest } = input
-      if (onlyFirst) {
+      if (without && !latest?.snapshot.locales[without]) return { ok: true, value: [{ productId, version: latest?.version ?? 0, changed: false }] }
+      if (onlyFirstIn) {
         if (product.lifecycleStatus === 'ARCHIVED' || product.parent?.lifecycleStatus === 'ARCHIVED') return refuse('invalid', 'The product is archived.')
         const masters = await mastersIn(tx)
         if (PUBLISHED_GROUPS.some((group) => masters[group] !== 'woo')) return refuse('not_master', 'The IMS is the master of part of what would be published.')
         if (latest) return { ok: true, value: [{ productId, version: latest.version, changed: false }] }
+        const hidden = notShownApproved(input.copies, onlyFirstIn)
+        if (hidden.length > 0) return refuse('invalid', `Not published: ${hidden.join('; ')}.`)
       }
-      const content = contentOf(input)
+      const content = contentOf(input, without ? [without] : [])
       // Also for a language carried over from the previous publication: its picture may have gone since.
       const pictures = new Set(input.media.filter((row) => row.kind === 'image').map((row) => row.id))
       const withoutPicture = SHOP_LOCALES.filter((locale) => {
@@ -306,6 +347,8 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
       if (holder) return addressTaken(tx, productId, holder)
       next.push({ input, content, hash: hashOf(content) })
     }
+    // Only now that nothing refuses the publication: a refusal returns, and what was written before it would stay.
+    if (without) await tx.productCopy.updateMany({ where: { productId: { in: ids }, locale: without, state: { not: 'DRAFT' } }, data: { state: 'DRAFT', approvedById: null, approvedAt: null, updatedById: userId, version: { increment: 1 } } })
     const result: Published[] = []
     for (const { input, content, hash } of next) {
       const { latest } = input

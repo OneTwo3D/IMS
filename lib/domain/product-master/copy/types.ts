@@ -48,7 +48,9 @@ export type CopyRefusal = {
 export type CopyResult<T> = { ok: true; value: T } | CopyRefusal
 
 export type LocaleTexts = Partial<Record<ShopLocale, string>>
-export type PublishedMedia = { id: string; kind: 'image'; alt: LocaleTexts } | { id: string; kind: 'download'; title: LocaleTexts }
+/** The file's own facts are frozen with the texts, so that a page needs no row of the media store (R286); the files of a deleted picture stay. */
+type PublishedFile = { id: string; storageKey: string; mime: string; width: number | null; height: number | null }
+export type PublishedMedia = PublishedFile & ({ kind: 'image'; alt: LocaleTexts } | { kind: 'download'; title: LocaleTexts })
 
 export type PublishedProduct = {
   productId: string

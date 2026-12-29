@@ -34,12 +34,22 @@ export async function setDiscontinued(args: { productId: string; rule: Discontin
   if (rule !== null && !DISCONTINUED_RULES.includes(rule)) return { ok: false, code: 'invalid', message: 'The rule is keep, redirect, gone or nothing.' }
   const successor = rule === null ? null : args.successorProductId
   if (successor === productId) return { ok: false, code: 'invalid', message: 'A product cannot be its own successor.' }
+  if (rule === 'redirect' && successor === null) return { ok: false, code: 'invalid', message: 'A redirect needs a successor.' }
   return db.$transaction(async (tx): Promise<CopyResult<{ changed: boolean }>> => {
-    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    // Both rows, in id order: two products set to redirect to each other at the same moment would else not see one another.
+    let found = false
+    for (const id of [productId, ...(successor === null ? [] : [successor])].sort()) {
+      const locked = await lockProductRow(tx, id)
+      if (id === productId) found = locked
+    }
+    if (!found) return NO_PRODUCT
     const current = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { discontinuedRule: true, successorProductId: true } })
     if (current.discontinuedRule === rule && current.successorProductId === successor) return { ok: true, value: { changed: false } }
     if ((await mastersIn(tx)).content !== 'ims') return { ok: false, code: 'not_master', message: 'Not saved: WooCommerce is still the master of the discontinued rule and the successor (group content).' }
     if (successor !== null && (await tx.product.count({ where: { id: successor } })) === 0) return { ok: false, code: 'invalid', message: 'There is no product with the id of the successor.' }
+    if (rule === 'redirect' && (await tx.product.count({ where: { id: successor!, discontinuedRule: 'redirect', successorProductId: productId } })) > 0) {
+      return { ok: false, code: 'invalid', message: 'The successor redirects to this product: two products cannot redirect to each other.' }
+    }
     await tx.$executeRaw`UPDATE "products" SET "discontinuedRule" = ${rule}, "successorProductId" = ${successor} WHERE "id" = ${productId}`
     return { ok: true, value: { changed: true } }
   })

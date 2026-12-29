@@ -60,7 +60,7 @@ export const PLAN_LISTS = {
   invalidText: 'texts the IMS refuses (that copy is not saved)',
   picturesWithoutFile: 'pictures the shop has no file for',
   picturesOnlyInCopy: 'pictures only a translation has (not imported)',
-  translationStateUnknown: 'translations the shop cannot say anything about (locked as edited by a person, and marked outdated)',
+  translationStateUnknown: 'translations the shop cannot say anything about (locked against machine drafts, and marked outdated)',
   staleTranslations: 'translations made from an older English text (marked outdated)',
   categoryRenamed: 'categories the shop names differently from the IMS tree (the linked IMS category is kept)',
   primaryChanges: 'products whose primary category would change',
@@ -73,7 +73,7 @@ export const PLAN_LISTS = {
   stillMarked: 'products marked as not shown that this run cannot match with one product of the shop: the mark stays',
   skuChanged: 'products whose SKU changed in the shop: the shop product they are linked to says whether they are shown',
   returned: 'products the shop shows again: the mark is taken off',
-  heldByLock: 'copies a person has edited whose slug the shop has differently, with what waits for them: none of that is written',
+  heldByLock: 'copies a person has edited in the IMS whose slug the shop has differently, with what waits for them: none of that is written',
   publishedBehind: 'published products whose publication is not what the shop has or what would be published now: the import does not publish again',
   temporarySlugs: 'copies left with a temporary slug: give them their own slug (they are not published like this)',
 } as const
@@ -99,7 +99,7 @@ export type ImportPlan = {
   /** Groups the IMS masters now (never written), and groups it once mastered that WooCommerce masters again (written only after confirmation, by name). */
   imsGroups: ProductMasterGroup[]
   confirmationNeeded: ProductMasterGroup[]
-  /** Translations that are locked as edited by a person because the shop cannot say where they come from. */
+  /** Translations that are locked against machine drafts because the shop cannot say where they come from. */
   lockedUnknownOrigin: number
   /** How many of the products that are shown now the run would stop showing (R269). While `brake` is true, apply needs that number. */
   withdrawals: { losing: number; shown: number; brake: boolean }
@@ -144,6 +144,8 @@ export type ItemIntent = {
   englishSkipped: boolean
   /** The languages whose page of this product is public in the shop as this run read it (the variant's and its parent's, for a variant). */
   shownIn: ShopLocale[]
+  /** The shop shows the product or variation itself to the public. */
+  shown: boolean
 }
 export type FamilyIntent = ItemIntent & { variants: ItemIntent[]; inShop: boolean }
 /** A slug that one existing copy gives up and another takes (M6). `from` is what the copy holds now. */
@@ -286,7 +288,7 @@ export async function analyseProductMasterImport(port: ProductMasterReadPort, op
   const state = await readState(skus, gtins)
   const analysis = analyse(snapshot, state, options)
   const slugBehind = [...analysis.plan.findings.publishedBehind]
-  analysis.plan.findings.publishedBehind = [...slugBehind, ...(await publishedBehindLines(analysis.intents, state.masters, analysis.plan.complete, options, state.published))]
+  analysis.plan.findings.publishedBehind = [...slugBehind, ...(await publishedBehindLines(analysis.intents, state.masters, analysis.plan.complete, options, slugBehind, state.published))]
   return { snapshot, state, slugBehind, ...analysis }
 }
 
@@ -294,12 +296,12 @@ export async function analyseProductMasterImport(port: ProductMasterReadPort, op
  * The published products of this run whose publication is not what would be published now, by the one function the editor asks too (publicationDifferences): texts, pictures and downloads,
  * brand, categories, tags and attributes, and a language the publication holds that the shop no longer shows. Judged on what the IMS holds at the time of asking.
  */
-export async function publishedBehindLines(intents: ImportIntents, masters: ImportState['masters'], complete: boolean, options: PlanOptions, published?: ReadonlySet<string>): Promise<Finding[]> {
+export async function publishedBehindLines(intents: ImportIntents, masters: ImportState['masters'], complete: boolean, options: PlanOptions, slugBehind: readonly Finding[], published?: ReadonlySet<string>): Promise<Finding[]> {
   // `published`: the products known to have a publication, where the caller has read that; nothing is asked of the others.
   const items = selectedFamilies(intents.families, options).filter((family) => family.inShop).flatMap((family) => [family, ...family.variants])
     .filter((item) => !published || published.has(item.productId))
   // Only from a complete read, only of a product the shop shows at all (one it does not is listed as withdrawn), and only of a language whose text the shop masters.
-  const removed = new Map(items.map((item) => [item.productId, complete && item.shownIn.length > 0
+  const removed = new Map(items.map((item) => [item.productId, complete && item.shown
     ? SHOP_LOCALES.filter((locale) => !item.shownIn.includes(locale) && masters[locale === SOURCE_LOCALE ? 'content' : 'translations'] === 'woo')
     : []]))
   const differences = await publicationDifferences(items.map((item) => item.productId), removed)
@@ -307,8 +309,10 @@ export async function publishedBehindLines(intents: ImportIntents, masters: Impo
   return items.flatMap((item) => {
     const difference = differences.get(item.productId)
     if (!difference) return []
+    // A language whose address alone differs is listed once, by its address line.
+    const texts = difference.texts.filter((locale) => !(difference.slugOnly.includes(locale) && slugBehind.some((line) => line.subject === `${named(item.sku, item.name)} ${locale}`)))
     const parts = [
-      difference.texts.length > 0 && `the texts in ${inWords(difference.texts)}`,
+      texts.length > 0 && `the texts in ${inWords(texts)}`,
       difference.media && 'pictures or downloads',
       difference.taxonomy && 'brand, categories, tags or attributes',
       difference.product && 'visibility or the discontinued rule',
@@ -928,11 +932,14 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       const translated = new Map([...translatedBySku].flatMap(([locale, map]) => { const found = map.get(sku); return found ? [[locale, found] as const] : [] }))
       for (const [locale, each] of translated) if (each.locale === null) note('variationsWithoutLanguage', `${what} ${locale}`, `of ${stored.sku}`)
       let englishSkipped = false
+      /** The languages the shop has a text of the variation's own in. */
+      const own = new Set<ShopLocale>()
       const variantCopies = SHOP_LOCALES.flatMap((locale) => {
         const each = locale === SOURCE_LOCALE ? variation : translated.get(locale)
         if (!each?.descriptionHtml) return []
         const description = clean(`${what} ${locale} description`, each.descriptionHtml)
         if (description === null || description === texts.get(locale)?.description) return []
+        own.add(locale)
         const parentInLanguage = locale === SOURCE_LOCALE ? read : copies.get(locale)
         const approve = open && isPublic(variation) && isPublic(each) && parentInLanguage !== undefined && isPublic(parentInLanguage)
         const intent = copyOfRead(row, locale, each, { short: null, description, seo: false, approve })
@@ -957,8 +964,9 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         shownIn: SHOP_LOCALES.filter((locale) => {
           const each = locale === SOURCE_LOCALE ? variation : translated.get(locale)
           const parent = locale === SOURCE_LOCALE ? read : copies.get(locale)
-          return open && isPublic(variation) && each !== undefined && isPublic(each) && parent !== undefined && isPublic(parent)
+          return open && isPublic(variation) && own.has(locale) && each !== undefined && isPublic(each) && parent !== undefined && isPublic(parent)
         }),
+        shown: open && isPublic(variation),
       })
     }
     for (const same of combinations.values()) {
@@ -986,6 +994,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       publishable: open && !archived,
       incompleteFor: [],
       shownIn,
+      shown: open,
       englishSkipped: !intents.some((intent) => intent.locale === SOURCE_LOCALE),
       variants,
     })
@@ -1012,10 +1021,10 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const items = result.variants.map((variant): ItemIntent => {
       const row = variants.find((each) => each.sku === variant.sku)!
       if (!variant.values) note('noValues', named(row.sku, row.name), result.repeated.includes(row.sku) ? 'another variant reads as the same values' : result.ambiguous.some((each) => each.sku === row.sku) ? 'its name has more than one reading' : 'its name is no combination of the options')
-      return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [], holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
+      return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [], shown: false, holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
     })
     families.push({
-      sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [],
+      sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [], shown: false,
       holds: result.attributes.flatMap((attribute) => holding(attribute.code, attribute.values.map((value) => value.code)) ?? []),
       variants: items,
     })
@@ -1114,7 +1123,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const from = current.get(`${item.productId}\n${copy.locale}`)
     return from !== undefined && from !== copy.fields.slug && writes(item, copy) && state.masters[groupOfField('slug', copy.locale)!] === 'woo'
   })
-  // A copy a person has edited is not moved, and nothing that has to move with it (R272): judged here as apply.ts judges it, so that the plan names the cause.
+  // A copy a person has edited in the IMS is not moved, and nothing that has to move with it (R272): judged here as apply.ts judges it, so that the plan names the cause.
   const held = new Set<string>()
   const renames = new Map(writable.map((item) => [item.productId, renamed(item)]))
   const exchange = joined()
@@ -1136,8 +1145,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         const key = `${productId}\n${copy.locale}`
         const from = current.get(key)!
         waiting.push({ key, told: `${subject} ${copy.locale} ${from} to ${copy.fields.slug}` })
-        if (state.copies.get(productId)?.some((each) => each.locale === copy.locale && each.lockedByPerson)) {
-          causes.push({ key, subject: `${subject} ${copy.locale}`, detail: `a person has edited this copy: its slug is ${from}, the shop's is ${copy.fields.slug}` })
+        if (state.copies.get(productId)?.some((each) => each.locale === copy.locale && each.editedHere)) {
+          causes.push({ key, subject: `${subject} ${copy.locale}`, detail: `a person has edited this copy in the IMS: its slug is ${from}, the shop's is ${copy.fields.slug}` })
         }
       }
       // Where the English text stays, the translations that are there stay with it.
@@ -1162,7 +1171,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const changes = (item: ItemIntent) => renamed(item).filter((copy) => !isHeld(item.productId, copy.locale))
   const movable = (productId: string, locale: ShopLocale) => {
     const held = state.copies.get(productId)?.find((copy) => copy.locale === locale)
-    return held !== undefined && !held.lockedByPerson && state.masters[groupOfField('slug', locale)!] === 'woo'
+    return held !== undefined && !held.editedHere && state.masters[groupOfField('slug', locale)!] === 'woo'
   }
   const rowOf = new Map(state.webshop.map((row) => [row.id, row]))
   /** Who has the slug, and why that one is not shown where it is not (R268). */

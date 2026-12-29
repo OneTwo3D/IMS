@@ -4,16 +4,19 @@ import { IMAGE_WIDTHS, publicMediaUrl } from '../media/naming'
 
 /**
  * THE PLAIN PAGE THE STAFF PREVIEW SHOWS, until the webshop's own template takes its place. BUILT ONLY FROM SANITISED PARTS: every text is escaped here, the two descriptions are sanitised once
- * more (sanitise.ts), and every address is one this file or the media store made. It holds no script and needs none.
+ * more (sanitise.ts). It holds no script and needs none, and its links go nowhere: their addresses are taken out. Which pictures load is the route's policy.
  */
 
 export type PreviewMedia = { id: string; kind: string; storageKey: string; width: number | null; alt: string; title: string }
 
 const escape = (text: string) => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
 
+/** Sanitised again, and without the addresses of its links (the sanitiser escapes `>` inside one). */
+const inert = (html: string) => sanitiseDescriptionHtml(html).replace(/<a\s[^>]*>/g, '<a>')
+
 /** The public address of a file, or the staff one where there is no public address (or the key is not one of the store's): a preview is not broken by either. */
-function address(media: PreviewMedia, picture: boolean): string {
-  const width = picture ? [...IMAGE_WIDTHS].reverse().find((each) => each <= 640 && each <= (media.width ?? 0)) : undefined
+function address(media: PreviewMedia): string {
+  const width = [...IMAGE_WIDTHS].reverse().find((each) => each <= 640 && each <= (media.width ?? 0))
   try {
     return publicMediaUrl(media, width)
   } catch {
@@ -23,8 +26,8 @@ function address(media: PreviewMedia, picture: boolean): string {
 
 export function previewPage(args: { locale: ShopLocale; fields: CopyFields; media: readonly PreviewMedia[] }): string {
   const { locale, fields, media } = args
-  const pictures = media.filter((each) => each.kind === 'image').map((each) => `<img src="${escape(address(each, true))}" alt="${escape(each.alt)}">`)
-  const downloads = media.filter((each) => each.kind === 'download').map((each, index) => `<li><a href="${escape(address(each, false))}">${escape(each.title || `Download ${index + 1}`)}</a></li>`)
+  const pictures = media.filter((each) => each.kind === 'image').map((each) => `<img src="${escape(address(each))}" alt="${escape(each.alt)}">`)
+  const downloads = media.filter((each) => each.kind === 'download').map((each, index) => `<li>${escape(each.title || `Download ${index + 1}`)}</li>`)
   const specs = fields.specs.map((row) => `<tr><th>${escape(row.label)}</th><td>${escape(row.value)}</td></tr>`)
   return [
     '<!doctype html>',
@@ -34,8 +37,8 @@ export function previewPage(args: { locale: ShopLocale; fields: CopyFields; medi
     '</head><body>',
     `<h1>${escape(fields.name)}</h1>`,
     pictures.length > 0 ? `<div class="pictures">${pictures.join('\n')}</div>` : '',
-    fields.shortDescription ? `<div>${sanitiseDescriptionHtml(fields.shortDescription)}</div>` : '',
-    fields.description ? `<div>${sanitiseDescriptionHtml(fields.description)}</div>` : '',
+    fields.shortDescription ? `<div>${inert(fields.shortDescription)}</div>` : '',
+    fields.description ? `<div>${inert(fields.description)}</div>` : '',
     specs.length > 0 ? `<table>${specs.join('\n')}</table>` : '',
     downloads.length > 0 ? `<ul>${downloads.join('\n')}</ul>` : '',
     '</body></html>',

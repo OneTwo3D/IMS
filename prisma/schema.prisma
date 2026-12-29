@@ -1090,6 +1090,8 @@ model ProductCopy {
   sourceParts      Json?     @map("source_parts")
   /// Of an imported translation the shop could not say anything about: it is locked for that reason alone.
   originUnknown    Boolean   @default(false) @map("origin_unknown")
+  /// A person has typed text of this copy in the IMS: the import does not replace it (the lock alone keeps only machine drafts off).
+  editedHere       Boolean   @default(false) @map("edited_here")
   /// Of a translation: the English text has changed since.
   stale            Boolean   @default(false)
   lockedByPerson   Boolean   @default(false)

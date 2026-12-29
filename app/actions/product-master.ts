@@ -14,6 +14,7 @@ import {
   publishByPerson,
   saveProductCopy as saveByPerson,
   submitProductCopy,
+  takeLanguageOffPublication as takeOff,
   unlockProductCopy,
   type ProductEditor,
 } from '@/lib/domain/product-master/editor'
@@ -67,6 +68,11 @@ export async function publishProductAction(productIds: string | string[]): Promi
   return change((userId) => publishByPerson((Array.isArray(productIds) ? productIds : [productIds]).map(String), userId, new Date()))
 }
 
+/** Takes a language (not English) off the published page: its copy becomes a draft and the rest is published. */
+export async function takeLanguageOffPublication(input: { productId: string; locale: ShopLocale }): Promise<CopyResult<{ version: number; changed: boolean }>> {
+  return change((userId) => takeOff({ productId: String(input?.productId), locale: String(input?.locale) as ShopLocale, userId, now: new Date() }))
+}
+
 export async function setProductHidden(productId: string, hidden: boolean): Promise<CopyResult<{ changed: boolean }>> {
   return change((userId) => hideByPerson(String(productId), hidden === true, userId, new Date()))
 }
@@ -79,6 +85,7 @@ export async function deleteProductMedia(productId: string, mediaId: string): Pr
   return change((userId) => removeMedia(String(productId), String(mediaId), userId))
 }
 
-export async function setMediaTexts(input: { productId: string; mediaId: string; alt?: LocaleTexts; title?: LocaleTexts }): Promise<CopyResult<{ changed: string[] }>> {
-  return change((userId) => writeMediaTexts({ productId: String(input?.productId), mediaId: String(input?.mediaId), alt: input?.alt, title: input?.title, userId }))
+/** `expectedVersion`: the version of the pictures and downloads that was read (the editor's `media.version`). */
+export async function setMediaTexts(input: { productId: string; mediaId: string; alt?: LocaleTexts; title?: LocaleTexts; expectedVersion: number }): Promise<CopyResult<{ changed: string[] }>> {
+  return change((userId) => writeMediaTexts({ productId: String(input?.productId), mediaId: String(input?.mediaId), alt: input?.alt, title: input?.title, expectedVersion: version(input?.expectedVersion), userId }))
 }
