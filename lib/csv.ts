@@ -12,8 +12,8 @@ export { csvFormulaGuardApplies } from '@/lib/csv-escape'
  * The CSV body is data rows only by default: standard CSV parsers have no comment
  * syntax and would read trailing `#` rows as records. A caller that asks for
  * `?metadata=1` additionally gets the same metadata as trailing `#` comment rows
- * (see `CSV_METADATA_ROWS_QUERY_PARAM`). Header payloads are capped to avoid
- * proxy/header limits.
+ * (see `CSV_METADATA_ROWS_QUERY_PARAM`), complete however long they are. Only the header payloads are capped (see
+ * `CSV_EXPORT_HEADER_MAX_ENCODED_BYTES`).
  */
 export const CSV_METADATA_ROWS_QUERY_PARAM = 'metadata'
 
@@ -21,7 +21,14 @@ export const CSV_EXPORT_METADATA_HEADER = 'X-IMS-Export-Metadata'
 export const CSV_EXPORT_METADATA_ENCODING_HEADER = 'X-IMS-Export-Metadata-Encoding'
 export const CSV_EXPORT_METADATA_TRUNCATED_HEADER = 'X-IMS-Export-Metadata-Truncated'
 export const CSV_EXPORT_METADATA_ENCODING = 'base64url-json'
-export const CSV_EXPORT_METADATA_MAX_JSON_BYTES = 4096
+/**
+ * The most an encoded report header (metadata or notices) may take. A reverse proxy reads ALL response headers into one
+ * buffer (nginx: 4 KB by default) and refuses the whole download when they do not fit, so even a response carrying both
+ * of these, next to the security headers, the filename and the server's own, has to stay below that.
+ */
+export const CSV_EXPORT_HEADER_MAX_ENCODED_BYTES = 1200
+/** The same budget as JSON bytes: base64url makes 4 characters of every 3 bytes. */
+export const CSV_EXPORT_METADATA_MAX_JSON_BYTES = Math.floor((CSV_EXPORT_HEADER_MAX_ENCODED_BYTES * 3) / 4)
 /**
  * Report notices (what the report left out or could not plan) for an export whose body stays clean data rows. Carried as a
  * base64url JSON array of strings in this header; the same notices are appended to the body as `#` rows only when the caller
@@ -40,7 +47,7 @@ type CsvHeaderMetadata = CsvExportMetadata & {
   originalByteLength?: number
 }
 
-const ESSENTIAL_METADATA_KEYS = ['generatedAt', 'asOf', 'dateFrom', 'dateTo', 'source', 'groupBy', 'valueReplayReliable']
+const ESSENTIAL_METADATA_KEYS = ['reportNotComputed', 'rowLimit', 'generatedAt', 'asOf', 'dateFrom', 'dateTo', 'source', 'groupBy', 'valueReplayReliable']
 
 /** Convert an array of objects to a CSV string */
 export function toCsv(rows: Record<string, unknown>[], headers: string[]): string {
@@ -59,25 +66,25 @@ function safeCsvFilename(filename: string): string {
   return filename.replace(/[\u0000-\u001f\u007f"]/g, '_')
 }
 
-function metadataJsonByteLength(metadata: CsvHeaderMetadata): number {
-  return Buffer.byteLength(JSON.stringify(metadata), 'utf8')
+function jsonByteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
 }
 
+/**
+ * The metadata as the response header carries it. Past the cap it is flagged, keeps the essential keys first and then
+ * whichever other keys still fit (the short figures), and drops the rest.
+ */
 function headerMetadata(metadata: CsvExportMetadata): CsvHeaderMetadata {
-  const byteLength = metadataJsonByteLength(metadata)
+  const byteLength = jsonByteLength(metadata)
   if (byteLength <= CSV_EXPORT_METADATA_MAX_JSON_BYTES) return metadata
 
-  const fallback: CsvHeaderMetadata = {
-    metadataTruncated: true,
-    originalByteLength: byteLength,
+  let kept: CsvHeaderMetadata = { metadataTruncated: true, originalByteLength: byteLength }
+  for (const key of new Set([...ESSENTIAL_METADATA_KEYS, ...Object.keys(metadata)])) {
+    if (metadata[key] === undefined) continue
+    const next = { ...kept, [key]: metadata[key] }
+    if (jsonByteLength(next) <= CSV_EXPORT_METADATA_MAX_JSON_BYTES) kept = next
   }
-  for (const key of ESSENTIAL_METADATA_KEYS) {
-    const value = metadata[key]
-    if (value !== undefined) fallback[key] = value
-  }
-  return metadataJsonByteLength(fallback) <= CSV_EXPORT_METADATA_MAX_JSON_BYTES
-    ? fallback
-    : { metadataTruncated: true, originalByteLength: byteLength }
+  return kept
 }
 
 function encodeMetadataHeader(metadata: CsvHeaderMetadata): string {
@@ -93,7 +100,8 @@ function metadataCommentRows(metadata?: CsvExportMetadata, options?: CsvResponse
   if (!options?.includeMetadataRows) return ''
   if (!metadata || Object.keys(metadata).length === 0) return ''
   const rows = ['# IMS export metadata']
-  for (const [key, value] of Object.entries(headerMetadata(metadata))) {
+  // The body is not a header: it carries every key and every value in full.
+  for (const [key, value] of Object.entries(metadata)) {
     rows.push(csvLine({ key: `# ${key}`, value: valueForMetadataComment(value) }, ['key', 'value']))
   }
   return `\r\n${rows.join('\r\n')}`
@@ -363,10 +371,20 @@ function noticeCommentRows(notices: string[]): string {
   return `\r\n${rows.join('\r\n')}`
 }
 
+/** The longest prefix of one notice that fits the header on its own, never cutting a character in half. */
+function shortenNotice(notice: string): string {
+  let end = Math.min(notice.length, CSV_EXPORT_METADATA_MAX_JSON_BYTES)
+  // A cut after the first half of a surrogate pair would leave half a character.
+  const splitsPair = () => /[\uD800-\uDBFF]/.test(notice.charAt(end - 1))
+  while (end > 0 && (splitsPair() || jsonByteLength([notice.slice(0, end)]) > CSV_EXPORT_METADATA_MAX_JSON_BYTES)) end -= 1
+  return notice.slice(0, end)
+}
+
 /**
  * A CSV download for a report that has notices. The body is the data rows only, unless `includeInBody` is set, in which
  * every notice follows the data as a `# notice` row, uncapped. The notices always travel in the {@link CSV_EXPORT_NOTICES_HEADER}
- * response header, dropping trailing ones (and flagging {@link CSV_EXPORT_NOTICES_TRUNCATED_HEADER}) to stay inside the header cap.
+ * response header, dropping trailing ones (and flagging {@link CSV_EXPORT_NOTICES_TRUNCATED_HEADER}) to stay inside
+ * {@link CSV_EXPORT_HEADER_MAX_ENCODED_BYTES}; a first notice too long on its own is shortened.
  */
 export function csvResponseWithNotices(csv: string, filename: string, notices: string[], options: { includeInBody?: boolean } = {}): Response {
   // The body rows come from the COMPLETE list: only the header payload below is capped.
@@ -375,12 +393,12 @@ export function csvResponseWithNotices(csv: string, filename: string, notices: s
   const out = body ? new Response(`${csv}${body}`, { headers: response.headers }) : response
   if (notices.length === 0) return out
   let kept = notices
-  while (kept.length > 1 && Buffer.byteLength(JSON.stringify(kept), 'utf8') > CSV_EXPORT_METADATA_MAX_JSON_BYTES) {
+  while (kept.length > 1 && jsonByteLength(kept) > CSV_EXPORT_METADATA_MAX_JSON_BYTES) {
     kept = kept.slice(0, -1)
   }
   let truncated = kept.length < notices.length
-  if (Buffer.byteLength(JSON.stringify(kept), 'utf8') > CSV_EXPORT_METADATA_MAX_JSON_BYTES) {
-    kept = [kept[0].slice(0, 1000)]
+  if (jsonByteLength(kept) > CSV_EXPORT_METADATA_MAX_JSON_BYTES) {
+    kept = [shortenNotice(kept[0])]
     truncated = true
   }
   out.headers.set(CSV_EXPORT_NOTICES_HEADER, Buffer.from(JSON.stringify(kept), 'utf8').toString('base64url'))
