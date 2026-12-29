@@ -19,7 +19,7 @@ The main inventory page displays all products in a searchable, filterable table.
 
 Select multiple products using the checkboxes, then choose a bulk action from the bar that appears:
 
-- **Deactivate** -- Marks the selected products as **EOL** (end of life) so they stop being re-ordered and are sold down. See [Lifecycle Status](#lifecycle-status). To set any other status, change it on the product page.
+- **Deactivate** -- Marks the selected products as **EOL** (end of life) so they stop being re-ordered and are sold down. See [Lifecycle Status](#lifecycle-status). A selected variable product takes its variations with it: they show as EOL until the parent is Active again (see [Variations follow their parent](#variations-follow-their-parent)). A selected variation gets EOL as its own status. To set any other status, change it on the product page.
 - **Delete** -- Permanently remove the selected products. Products with order, stock or other activity, with variants, or linked to WooCommerce are skipped, and so is a product that other records still use, such as a kit component, a bill of materials, a production order, a warehouse delivery note or an inventory snapshot (**in use**). A product that is skipped is left exactly as it was; one that fails for another reason is listed as **could not be deleted**. The rest are deleted, each with its own activity log entry, and the bar says how many were skipped and lists their SKUs by reason. A product is linked to WooCommerce if it holds a WooCommerce product id or link, has been synced with the store successfully, has had stock pushed to it, or carries a description, picture or inherited customs detail imported from the store. The same applies to **Delete Variant**: a linked or in-use variant cannot be deleted, so set its status to **End of life** instead.
 - **Clear** -- Clear the selection.
 
@@ -507,6 +507,20 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 ### Automatic transitions
 
 - **EOL → Archived (auto)** — when an EOL product has zero stock across every warehouse AND no incoming supply (no open PO lines with quantity still outstanding, no in-transit transfers, no in-progress manufacturing for it, no WMS ASN evidence), a daily cron job auto-archives it. A purchase order line counts by what has not yet landed, so a fully received line no longer holds the product back. The activity log records the transition with the incoming-stock breakdown at archive time.
+- **Variations under a parent that is not Active** are never archived on their own, even though they show as EOL. A parent set to EOL is archived when neither it nor any variation has stock or incoming supply, and its variations then show as Archived through it, keeping their own status.
+- A variation that is EOL itself, under an Active parent, is archived like any other product.
+
+### Variations follow their parent
+
+While a variable product is **Active**, each of its variations (including Kit and BOM variations) shows its own status. While the parent is **Draft**, **EOL** or **Archived**, every variation shows the parent's status and behaves as that status: in lists, filters, stock sync, sales, purchasing and forecasts.
+
+- A variation's own status is kept. It applies again when the parent is set back to **Active**.
+- The edit form of a variation shows and changes its **own** status, also while the parent overrides it. A note under the field says which status is shown at the moment and why.
+- Moving a variation to another parent, or detaching it, applies the new parent's status (or its own, without a parent) at once.
+- The parent's activity log records how many variations changed. Changing a variation's own status is recorded on the variation.
+- The shop is sent a variation's own status, not the inherited one. WooCommerce hides the variations of a draft product by itself.
+- Changing the parent queues a shop stock sync for its variations (forced on the way into and out of Archived). The warehouse (Mintsoft) products are queued too when a warehouse connector is on and, for a change made by a person, that person holds the sync permission.
+- Orders that already exist are not affected. Saving changes to a sales order in IMS that has a line for a variation now shown as Draft or Archived is refused, as for any product in that status.
 
 ### When to use each state
 
@@ -517,6 +531,12 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 ### Lifecycle status on bulk import
 
 The CSV import template includes a `lifecycleStatus` column. For first-time bulk imports, set to **Draft** if you want to review the catalogue before going live, or **Active** if everything is publish-ready. Do not use EOL/Archived for fresh imports.
+
+For a variation, the `lifecycleStatus` column in an import or export is its **own** status, not the one it currently shows because of its parent. An exported file can therefore be imported again without overwriting own statuses.
+
+### Lifecycle status and WooCommerce
+
+When a product is imported from WooCommerce, **Published** makes it Active and anything else makes it Draft. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS; publishing it in the shop does not revive it. For a variation this applies to its own status.
 
 
 ## Preferred Supplier
