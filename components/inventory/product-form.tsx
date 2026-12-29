@@ -60,6 +60,8 @@ type Props = {
     leadTimeDays?: number | null
     observedLeadTimeDays?: number | null
   }
+  /** Set when the parent is not Active: the field below holds the variation's own status, and the parent's is shown. */
+  statusOverride?: { parentSku: string; parentStatus: 'DRAFT' | 'EOL' | 'ARCHIVED' }
   stockUnitOptions?: string[]
   onClose?: () => void
   title?: string
@@ -75,6 +77,8 @@ const PRODUCT_TYPES = [
   { value: 'NON_INVENTORY', label: 'Non-Inventory (service / fee)' },
 ]
 
+const STATUS_NAMES = { DRAFT: 'Draft', EOL: 'End of life', ARCHIVED: 'Archived' } as const
+
 const CHILD_PRODUCT_TYPES = new Set(['VARIANT', 'KIT', 'BOM'])
 const CATEGORY_DIACRITICS = /\p{Diacritic}/gu
 
@@ -89,7 +93,7 @@ function normalizeCategoryOption(value: string) {
     .toLocaleLowerCase('en-US')
 }
 
-export function ProductForm({ action, variableProducts, productCategories, supplierOptions, defaultValues, stockUnitOptions, onClose, title, inline }: Props) {
+export function ProductForm({ action, variableProducts, productCategories, supplierOptions, defaultValues, stockUnitOptions, onClose, title, inline, statusOverride }: Props) {
   const baseCurrency = useBaseCurrency()
   const [state, formAction, isPending] = useActionState(action, {})
 
@@ -241,6 +245,11 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <option value="EOL">End of life</option>
           <option value="ARCHIVED">Archived</option>
         </Select>
+        {statusOverride && fields.parentId === defaultValues?.parentId && (
+          <p role="note" className="text-xs font-medium">
+            Shown as {STATUS_NAMES[statusOverride.parentStatus]} at the moment, because the parent product {statusOverride.parentSku} is {STATUS_NAMES[statusOverride.parentStatus]}. This status applies again when the parent is Active.
+          </p>
+        )}
         <p className="text-xs text-muted-foreground">
           Active products can be sold and reordered. Draft products can be purchased before publication. EOL products can sell down existing stock but are excluded from reorder forecasts. Archived products are retired.
         </p>

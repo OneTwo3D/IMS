@@ -1,4 +1,6 @@
 import { db } from '@/lib/db'
+import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
+import { ownStatusOf } from '@/lib/products/status-inheritance'
 import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
 import { hasPermission, type Permission } from '@/lib/permissions'
@@ -147,8 +149,9 @@ export async function GET(req: Request) {
       stockUnit: p.stockUnit,
       oversellAllowed: p.oversellAllowed ? 'TRUE' : 'FALSE',
       imageUrl: p.imageUrl ?? '',
-      active: p.active ? 'TRUE' : 'FALSE',
-      lifecycleStatus: p.lifecycleStatus,
+      // A variation is exported with its OWN status, never the one a parent imposes, so importing the file again keeps it.
+      active: deriveLegacyActiveFromLifecycleStatus(ownStatusOf(p)) ? 'TRUE' : 'FALSE',
+      lifecycleStatus: ownStatusOf(p),
       components: componentsStr,
       totalStock: p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0).toFixed(2),
       inventoryValue: (p.costLayers ?? [])
