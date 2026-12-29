@@ -98,13 +98,19 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     return new Map(rows.flatMap((r) => (r.imsRef ? [[Number(r.sourceId), r.imsRef] as const] : [])))
   }
 
+  /** Why a line's quantity cannot be read as pieces, or null. */
+  function unreadUnit(lines: DeltaRecord['lines']): string | null {
+    const problem = lines.find((l) => l.unitProblem)
+    return problem ? `SKU ${problem.sku}: ${problem.unitProblem}` : null
+  }
+
   /**
    * The IMS purchase unit of each pack size the lines use, by Qoblex unit name, or why one cannot be used. The quantities and costs of the lines are already in
    * pieces; a line whose unit could not be told, or has no exact IMS counterpart, refuses the whole record.
    */
   async function purchaseUnits(lines: DeltaRecord['lines']): Promise<{ ids: Map<string, string> } | { error: string }> {
-    const problem = lines.find((l) => l.unitProblem)
-    if (problem) return { error: `SKU ${problem.sku}: ${problem.unitProblem}` }
+    const unread = unreadUnit(lines)
+    if (unread) return { error: unread }
     const packs = lines.flatMap((l) => (l.pack ? [l.pack] : []))
     const ids = new Map<string, string>()
     if (packs.length === 0) return { ids }
@@ -260,7 +266,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       if (!rec.number || !rec.supplier?.name || rec.supplier.id == null || !rec.currency) return refuse('the purchase order has no number, supplier or currency')
       const wh = rec.location ? await warehouseId(rec.location) : null
       // Looked up first: an order that is already there and can no longer be matched needs a person, not another try.
-      const existing = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true, type: true, currency: true, pricesIncludeVat: true, discountAmount: true, directFreightForeign: true, destinationWarehouseId: true, supplier: { select: { name: true } }, lines: { select: { productId: true, qty: true, totalForeign: true, taxForeign: true } } } })
+      const existing = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true, type: true, currency: true, pricesIncludeVat: true, discountAmount: true, directFreightForeign: true, destinationWarehouseId: true, supplier: { select: { name: true } }, lines: { select: { productId: true, qty: true, totalForeign: true, taxForeign: true, purchaseUnitId: true, purchaseUnitQty: true } } } })
       // The first load made it under its prefix: copying it again would order the goods twice.
       if (!existing && (await orderByQoblexNumber(rec.number)) !== 'none') return refuse(`the purchase order ${rec.number} is already in IMS from the first load, so it is not copied again`)
       const differs = (what: string) => fail(`IMS already has the purchase order ${rec.number}, but it differs from the Qoblex purchase order as it reads now (${what}): it was not sent or recorded as synced; a person must reconcile it`)
@@ -411,8 +417,9 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       if ('error' in wh) return cannot(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
       if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
-      const units = await purchaseUnits(rec.lines)
-      if ('error' in units) return cannot(units.error)
+      // The receipt needs only its pieces, so a purchase unit retired in IMS since the order was made does not stop it.
+      const unread = unreadUnit(rec.lines)
+      if (unread) return cannot(unread)
       // The line made from the receipt's Qoblex order line, when the sync kept it and it is still a line of this order with that product. Otherwise the order's only
       // line of the product: a repeated product is ambiguous and is not guessed at.
       const links = await linkedPoLines(rec.lines.map((l) => l.poLineId))

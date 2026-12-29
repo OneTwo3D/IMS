@@ -33,7 +33,7 @@ test('qoblex delta: purchase orders and receipts in pack units', { skip }, async
 
   const run = `QPU-${process.pid}-${randomUUID().slice(0, 8)}`
   const currency = await resolveBaseCurrencyCode({ organisation: db.organisation })
-  await db.warehouse.upsert({ where: { code: 'CBG' }, update: {}, create: { code: 'CBG', name: 'CBG', type: 'STANDARD', availableForSale: false } })
+  const cambridge = await db.warehouse.upsert({ where: { code: 'CBG' }, update: {}, create: { code: 'CBG', name: 'CBG', type: 'STANDARD', availableForSale: false } })
   const supplierName = `${run} supplier`
   const supplier = await db.supplier.create({ data: { name: supplierName, currency } })
   const system = mintSystemImportContext({ runId: run, operator: 'test' })
@@ -95,7 +95,7 @@ test('qoblex delta: purchase orders and receipts in pack units', { skip }, async
   /** An order IMS holds with its lines in pieces and its packs, as the first load made it and a person corrected it. */
   const handMade = (reference: string, productId: string) => db.purchaseOrder.create({
     data: {
-      reference, supplierId: supplier.id, status: 'PO_SENT', currency, fxRateToBase: 1, subtotalForeign: 121.3, subtotalBase: 121.3, totalForeign: 121.3, totalBase: 121.3,
+      reference, supplierId: supplier.id, destinationWarehouseId: cambridge.id, status: 'PO_SENT', currency, fxRateToBase: 1, subtotalForeign: 121.3, subtotalBase: 121.3, totalForeign: 121.3, totalBase: 121.3,
       lines: { create: [{ productId, qty: 100, purchaseUnitId: twenty.id, purchaseUnitQty: 5, unitCostForeign: 1.213, unitCostBase: 1.213, totalForeign: 121.3, totalBase: 121.3, sortOrder: 0 }] },
     },
   })
@@ -176,6 +176,36 @@ test('qoblex delta: purchase orders and receipts in pack units', { skip }, async
     assert.deepEqual(outcomes.map((o) => [o.kind, o.status]), [['purchase-order', 'changed-after-apply'], ['goods-receipt', 'applied']], JSON.stringify(outcomes))
     assert.equal(await db.purchaseOrder.count({ where: { reference: { in: [number, `QBX-${number}`] } } }), 1)
     assert.deepEqual((await figures(number)).map((l) => [l.qty, l.received]), [[100, 100]])
+  })
+
+  await t.test('an order found without its packs, or with other packs, is not taken for the copied one', async () => {
+    const a = await mkProduct()
+    const number = `${run}-NOPACK`
+    const made = await handMade(number, a.id)
+    const po = order([{ sku: a.sku, quantity: 5, price: 24.26, unit: TWENTY }], number)
+    for (const pack of [{ purchaseUnitId: null, purchaseUnitQty: null }, { purchaseUnitId: twelve.id, purchaseUnitQty: 5 }]) {
+      await db.purchaseOrderLine.updateMany({ where: { poId: made.id }, data: pack })
+      const [outcome] = await apply(records(po))
+      assert.notEqual(outcome.status, 'applied')
+      assert.match(outcome.reason ?? '', /purchase units differ/)
+      assert.equal(await db.qoblexDeltaApplied.count({ where: { sourceKind: 'purchase-order', sourceId: String(po.id) } }), 0)
+    }
+    await db.purchaseOrderLine.updateMany({ where: { poId: made.id }, data: { purchaseUnitId: twenty.id, purchaseUnitQty: 5 } })
+    assert.deepEqual((await apply(records(po))).map((o) => o.status), ['applied'])
+  })
+
+  await t.test('a receipt is booked although the purchase unit was retired after the order was made', async () => {
+    const a = await mkProduct()
+    const po = order([{ sku: a.sku, quantity: 5, price: 24.26, unit: TWENTY }])
+    assert.deepEqual((await apply(records(po))).map((o) => o.status), ['applied'])
+    await db.purchaseUnit.update({ where: { id: twenty.id }, data: { active: false } })
+    try {
+      const outcomes = await apply(records(po, [{ id: nextId(), lines: [[0, 5]] }]).filter((r) => r.kind === 'goods-receipt'))
+      assert.deepEqual(outcomes.map((o) => o.status), ['applied'], JSON.stringify(outcomes))
+      assert.deepEqual((await figures(po.number!)).map((l) => l.received), [100])
+    } finally {
+      await db.purchaseUnit.update({ where: { id: twenty.id }, data: { active: true } })
+    }
   })
 
   await t.test('a unit that cannot be matched refuses the order and the receipt, and nothing is booked', async () => {
