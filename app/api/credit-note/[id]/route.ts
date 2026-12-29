@@ -97,6 +97,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       lineAmountsIncludeTax: payload?.lineAmountsIncludeTax === true,
       vatIsOwnLine: payload?.[EU_VAT_TREATMENT_PAYLOAD_KEY] != null,
       rateOf,
+      orderTotal: typeof payload?.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? payload.orderTotal : null,
+      closingTarget: (payload?.closingTarget ?? null) as { previous?: number | null } | null,
+      roundingAccountMapped: accountingSettings ? accountingSettings.roundingDifferenceAccount.trim() !== '' : undefined,
     })
     } catch (e) {
       if (e instanceof CreditNoteDocumentRefusedError) return NextResponse.json({ error: e.message }, { status: 409 })
