@@ -63,6 +63,14 @@ export async function setProductCategories(args: { productId: string; categoryId
   return result
 }
 
+/** The categories the product is in, and which of them is its primary one (`Product.categoryId`, which a product may have without a link). */
+export async function productCategoriesOf(productId: string): Promise<{ selected: string[]; primaryId: string | null }> {
+  const product = await db.product.findUnique({ where: { id: productId }, select: { categoryId: true, categoryLinks: { select: { categoryId: true } } } })
+  const primaryId = product?.categoryId ?? null
+  const selected = new Set([...(primaryId ? [primaryId] : []), ...(product?.categoryLinks.map((link) => link.categoryId) ?? [])])
+  return { selected: [...selected].sort(), primaryId }
+}
+
 /** What is written with a category's text, in its transaction: asked first, so that a refusal leaves the text as it is, and written once the text is as it should be. */
 export type Alongside = (tx: Prisma.TransactionClient) => Promise<TaxonomyResult<() => Promise<unknown>>>
 

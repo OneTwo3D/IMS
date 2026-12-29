@@ -3,8 +3,10 @@ import { notFound } from 'next/navigation'
 import Link from 'next/link'
 
 import { getProductEditor } from '@/app/actions/product-master'
+import { getProductCategories } from '@/app/actions/product-taxonomy'
 import { AccessDenied } from '@/components/auth/access-denied'
 import { EditorShell } from '@/components/inventory/editor/editor-shell'
+import { ProductCategories } from '@/components/inventory/editor/product-categories'
 import { ProductTabs } from '@/components/inventory/editor/product-tabs'
 import { authorizePage } from '@/lib/auth/server'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
@@ -21,6 +23,7 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
   const { id } = await params
   const result = await getProductEditor(id)
   if (!result.ok) notFound()
+  const categories = await getProductCategories(id)
   const { product } = result.value
   return (
     <div className="space-y-4">
@@ -30,6 +33,7 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
       </div>
       <ProductTabs productId={product.id} current="editor" />
       <EditorShell editor={result.value} />
+      {categories.ok ? <ProductCategories productId={product.id} readOnly={result.value.masters.taxonomy !== 'ims'} {...categories.value} /> : null}
     </div>
   )
 }

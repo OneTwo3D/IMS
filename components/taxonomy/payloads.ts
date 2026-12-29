@@ -1,7 +1,8 @@
 /** WHAT THE TAXONOMY SCREENS SEND, built from what is typed. Each save takes exactly its own fields, so a row read for a screen never goes back as it is. */
-import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { AttributeInput, AttributeType, AttributeValueInput, AttributeValueView, AttributeView, SwatchKind } from '@/lib/domain/product-master/taxonomy/attributes'
 import type { BrandView } from '@/lib/domain/product-master/taxonomy/brands'
+import type { TagView } from '@/lib/domain/product-master/taxonomy/tags'
 import type { TermSeo } from '@/lib/domain/product-master/taxonomy/terms'
 
 export const LOCALE_NAMES: Record<ShopLocale, string> = { en: 'English', de: 'German', fr: 'French', es: 'Spanish' }
@@ -97,4 +98,27 @@ export function brandInputOf(draft: BrandDraft): Payload<{ id?: string; name: st
 export function categoryCopyInputOf(categoryId: string, locale: ShopLocale, draft: TermDraft & { name: string }) {
   if (!draft.slug.trim()) return { ok: false as const, message: emptyAddress(locale) }
   return { ok: true as const, value: { categoryId, locale, name: draft.name, ...entryOf(draft) } }
+}
+
+/** A tag is named in the other languages too (its English name is the tag's own). */
+export type TagPageDraft = TermDraft & { name: string }
+export type TagDraft = { id?: string; name: string; copy: Record<ShopLocale, TagPageDraft> }
+
+export const tagDraftOf = (tag?: TagView): TagDraft => ({
+  id: tag?.id,
+  name: tag?.name ?? '',
+  copy: Object.fromEntries(SHOP_LOCALES.map((locale) => [locale, { ...draftOf(tag?.copy[locale]), name: tag?.copy[locale]?.name ?? '' }])) as Record<ShopLocale, TagPageDraft>,
+})
+
+/** Only the languages whose texts were changed are sent: what WooCommerce masters in another language is not named by a save, and so not refused for it. */
+export function tagInputOf(draft: TagDraft, stored: TagDraft): Payload<{ id?: string; name: string; copy: Partial<Record<ShopLocale, (ReturnType<typeof entryOf> & { name?: string }) | null>> }> {
+  const copy: Partial<Record<ShopLocale, (ReturnType<typeof entryOf> & { name?: string }) | null>> = {}
+  for (const locale of SHOP_LOCALES) {
+    const page = draft.copy[locale]
+    if (draft.id && JSON.stringify(page) === JSON.stringify(stored.copy[locale])) continue
+    if (page.slug.trim()) copy[locale] = { ...entryOf(page), ...(locale !== SOURCE_LOCALE && page.name.trim() ? { name: page.name.trim() } : {}) }
+    else if (Object.values(page).some((field) => (typeof field === 'string' ? field.trim() !== '' : field))) return { ok: false, message: `${emptyAddress(locale)} The page of a language is removed when all its fields are empty.` }
+    else copy[locale] = null
+  }
+  return { ok: true, value: { id: draft.id, name: draft.name, copy } }
 }
