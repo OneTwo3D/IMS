@@ -373,15 +373,11 @@ function noticeCommentRows(notices: string[]): string {
 
 /** The longest prefix of one notice that fits the header on its own, never cutting a character in half. */
 function shortenNotice(notice: string): string {
-  const characters = Array.from(notice)
-  let low = 0
-  let high = Math.min(characters.length, CSV_EXPORT_METADATA_MAX_JSON_BYTES)
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2)
-    if (jsonByteLength([characters.slice(0, middle).join('')]) <= CSV_EXPORT_METADATA_MAX_JSON_BYTES) low = middle
-    else high = middle - 1
-  }
-  return characters.slice(0, low).join('')
+  let end = Math.min(notice.length, CSV_EXPORT_METADATA_MAX_JSON_BYTES)
+  // A cut after the first half of a surrogate pair would leave half a character.
+  const splitsPair = () => /[\uD800-\uDBFF]/.test(notice.charAt(end - 1))
+  while (end > 0 && (splitsPair() || jsonByteLength([notice.slice(0, end)]) > CSV_EXPORT_METADATA_MAX_JSON_BYTES)) end -= 1
+  return notice.slice(0, end)
 }
 
 /**
