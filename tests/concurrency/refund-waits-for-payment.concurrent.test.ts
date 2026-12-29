@@ -157,6 +157,22 @@ test('a waiting refund sends the stock entry at once, holds the money, and settl
   })
 })
 
+test('settling for another amount may reach the parts of an order whose total is a little short of them', { skip, timeout: 300_000 }, async () => {
+  await withOrder({}, async (w) => {
+    // Three parts, the two extra ones free of charge: 39.97 on parts that come to 40.00 is rounding, so 40.00 may be refunded.
+    for (const description of ['free 1', 'free 2']) {
+      await w.db.salesOrderLine.create({ data: { orderId: w.s.orderId, description, qty: w.D(1), unitPriceForeign: w.D(0), unitPriceBase: w.D(0), totalForeign: w.D(0), totalBase: w.D(0), taxForeign: w.D(0), taxBase: w.D(0) } })
+    }
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: w.D(39.97), totalBase: w.D(39.97), taxForeign: w.D(0), taxBase: w.D(0) } })
+    await w.batch()
+    const id = await w.request(1)
+    await w.request(3, false)
+    // Asked 10.00, paid 9.99: 39.99 refunded in all, above the stored total.
+    await w.settle(id, 9.99)
+    assert.equal(Number((await w.row(id)).totalForeign), 9.99)
+  })
+})
+
 test('parallel settlements post once', { skip, timeout: 300_000 }, async () => {
   await withOrder({}, async (w) => {
     await w.batch()

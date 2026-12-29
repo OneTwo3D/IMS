@@ -258,9 +258,9 @@ export function buildRefundRequest(
     fxRateToBase: number
     currencyMinorUnits?: number
     priorRefundLines?: ReadonlyArray<PriorRefundLine>
-    /** The order's discount (its own convention) so the preview includes the share the server reverses. */
     /** What the order and its earlier refunds come to (`readRefundClosingFacts`): a refund that takes the last of the order is shown at what is left. */
     closing?: RefundClosingFacts | null
+    /** The order's discount (its own convention) so the preview includes the share the server reverses. */
     discount?: { amount: number; amountsIncludeVat: boolean; /** The discount's tax split by line rate (an order priced with the apportionment on): the reversal is then cut and taxed per rate, as the server does. */ split?: ReadonlyArray<DiscountTaxSplitEntry> | null }
     lines: ReadonlyArray<MoneyViewLine & { id: string; productId: string | null; description: string; totalBase?: number; taxRateId?: string | null }>
   },

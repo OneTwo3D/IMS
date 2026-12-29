@@ -22,6 +22,25 @@ export function discountSplitKey(entry: { taxRateId: string | null; rate: number
   return entry.taxRateId ?? `rate:${entry.rate}`
 }
 
+/** Reads the stored JSON back; null for anything that is not a well-formed split (an order priced the header-rate way, or an unreadable value: the consumers then keep the header-rate treatment, never guess). */
+export function parseDiscountTaxSplit(value: unknown): DiscountTaxSplitEntry[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null
+  const out: DiscountTaxSplitEntry[] = []
+  for (const raw of value) {
+    if (typeof raw !== 'object' || raw === null) return null
+    const r = raw as Record<string, unknown>
+    const nums = ['rate', 'netForeign', 'taxForeign', 'netBase', 'taxBase'].map((k) => Number(r[k]))
+    if (nums.some((n) => !Number.isFinite(n))) return null
+    out.push({
+      taxRateId: typeof r.taxRateId === 'string' ? r.taxRateId : null,
+      accountingTaxType: typeof r.accountingTaxType === 'string' ? r.accountingTaxType : null,
+      reverseCharge: r.reverseCharge === true,
+      rate: nums[0]!, netForeign: nums[1]!, taxForeign: nums[2]!, netBase: nums[3]!, taxBase: nums[4]!,
+    })
+  }
+  return out
+}
+
 /**
  * WHAT A REFUND REVERSES OF AN APPORTIONED ORDER DISCOUNT, PER TAX RATE.
  *

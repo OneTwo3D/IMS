@@ -20,11 +20,11 @@ export function refundLeftToOffer(
     taxForeign: DecimalInput
     shippingForeign: DecimalInput
     fxRateToBase: DecimalInput
-  } & Partial<NetShortfallOrder>,
+  } & NetShortfallOrder,
   refunds: ReadonlyArray<Parameters<typeof refundLimits>[1][number] & { lines: ReadonlyArray<{ lineKind?: string | null; totalForeign: DecimalInput }> }>,
 ): { shipping: number; amountLeft: number } {
   // As the writer: an order a rounding penny below its parts may be refunded up to them.
-  const netShortfallForeign = order.lines ? netRoundingShortfall(order as NetShortfallOrder) : 0
+  const netShortfallForeign = netRoundingShortfall(order)
   const limits = refundLimits({ ...order, netShortfallForeign }, refunds)
   // An earlier refund on an unknown amount basis: the server takes no further one, so there is nothing to offer.
   if (!limits.allNet) return { shipping: 0, amountLeft: 0 }

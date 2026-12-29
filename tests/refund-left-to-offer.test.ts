@@ -8,7 +8,7 @@ import { allUnitsBeingRefunded, amountLeftNotice } from '@/lib/domain/sales/sale
 
 const row = (totalForeign: number, lineKind: string | null = 'sale', totalBase = totalForeign) => ({ totalForeign, totalBase, lineKind })
 /** Goods 6,000.00 and shipping 5.99: net 6,005.99, VAT 1,201.20. */
-const noCredit = { storeCreditForeign: 0, storeCreditAssessment: null }
+const noCredit = { storeCreditForeign: 0, storeCreditAssessment: null, discountAmount: 0, discountTaxSplit: null, taxRatePercent: 0.2, pricesIncludeVat: false, lines: [] }
 const large = { ...noCredit, refundStatus: 'PARTIAL', currency: 'GBP', totalForeign: 7207.19, taxForeign: 1201.2, totalBase: 7207.19, taxBase: 1201.2, shippingForeign: 5.99, fxRateToBase: 1 }
 const refundOf = (...lines: ReturnType<typeof row>[]) => ({ totalBase: lines.reduce((sum, line) => sum + line.totalBase, 0), totalsBasis: 'NET', lines })
 
@@ -39,7 +39,7 @@ test('an order in another currency: the same, in the order currency', () => {
 
 test('an order a penny short of its parts is offered the whole shipping charge; short by more than rounding, only what fits', () => {
   // Goods 50.00 and shipping 6.00, but the order's net is 55.99.
-  const short = { ...large, totalForeign: 67.19, taxForeign: 11.2, totalBase: 67.19, taxBase: 11.2, shippingForeign: 6, discountAmount: 0, taxRatePercent: 0.2, pricesIncludeVat: false, lines: [{ totalForeign: 50 }] }
+  const short = { ...large, totalForeign: 67.19, taxForeign: 11.2, totalBase: 67.19, taxBase: 11.2, shippingForeign: 6, lines: [{ totalForeign: 50 }] }
   assert.deepEqual(refundLeftToOffer(short, [refundOf(row(50))]), { shipping: 6, amountLeft: 0 })
   // 55.96 against 56.00 is more than a penny for each of the two parts.
   assert.deepEqual(refundLeftToOffer({ ...short, totalForeign: 67.16, totalBase: 67.16 }, [refundOf(row(50))]), { shipping: 5.96, amountLeft: 0 })
@@ -89,7 +89,7 @@ test('every unit is being refunded: what the shipping warning asks', () => {
 })
 
 /** An order of 60: goods 40.00 and shipping 10.00 before VAT 10.00, paid 45.00 in money and 15.00 with store credit. */
-const credit = { refundStatus: 'PARTIAL', currency: 'GBP', totalForeign: 45, taxForeign: 10, totalBase: 45, taxBase: 10, shippingForeign: 10, fxRateToBase: 1, storeCreditForeign: 15, storeCreditAssessment: 'ASSESSED' }
+const credit = { ...noCredit, refundStatus: 'PARTIAL', currency: 'GBP', totalForeign: 45, taxForeign: 10, totalBase: 45, taxBase: 10, shippingForeign: 10, fxRateToBase: 1, storeCreditForeign: 15, storeCreditAssessment: 'ASSESSED' }
 
 test('store credit counts in the shipping offered, only where the import assessed it', () => {
   assert.deepEqual(refundLeftToOffer(credit, []), { shipping: 10, amountLeft: 0 })

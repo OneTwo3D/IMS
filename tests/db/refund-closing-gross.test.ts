@@ -163,7 +163,7 @@ test('[db] JPY: two lines of 259 + 26 on an order of 569 are refunded in full (t
   const line: LineSpec = { net: '259', tax: '26', rate: '0.1' }
   const o = await s.order({ lines: [line, line], total: '569', tax: '52', currency: 'JPY', fx: 190 })
   assert.equal((await closingOf(s, o.id, all(o)))?.grossForeign, 569)
-  // Two yen short of the parts is more than the rounding of two parts but one: the cap is 1.00 of the currency.
+  // A total two yen short of the parts is beyond the bound here: it is a minor unit for each part, but never more than 1.00 of the currency.
   const short = await s.order({ lines: [line, line], total: '568', tax: '52', currency: 'JPY', fx: 190 })
   await refused(s, short.id, all(short))
 })
@@ -264,4 +264,107 @@ test('[db] shipping refunded in steps gains no further rounding allowance when t
   const result = await s.refundShipping(o.id, 0.001)
   assert.equal(result.success, false)
   assert.match(result.success === false ? result.error : '', /including VAT, would exceed what the order was paid/)
+})
+
+test('[db] no upward figure while net is left: the last penny of shipping is not paid twice', { skip }, async (t) => {
+  const s = await scenario(t)
+  const line: LineSpec = { net: '20.80', tax: '4.16', rate: '0.2' }
+  const o = await s.order({ lines: lines(line, 6), total: '149.82', tax: '24.97', shipping: '0.05' })
+  assert.equal(await closingOf(s, o.id, all(o)), null, '0.05 net of shipping is still to refund')
+  const shipping = await s.refundShipping(o.id, 0.05)
+  assert.equal(shipping.success, true, shipping.success ? '' : shipping.error)
+  assert.equal(shipping.success ? shipping.closing?.grossForeign : null, 0.06)
+})
+
+test('[db] a hundred lines on an order 1.00 short: the 99th does not take what the 100th will', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await s.order({ lines: lines({ net: '1.00', tax: '0.20', rate: '0.2' }, 100), total: '119.00', tax: '20.00' })
+  const picks = all(o)
+  assert.equal(await closingOf(s, o.id, picks.slice(0, 99)), null)
+  // 118.80 has gone back, so 0.20 is left of 119.00.
+  assert.equal((await closingOf(s, o.id, [picks[99]!]))?.grossForeign, 0.2)
+})
+
+test('[db] JPY: the net that may be left is the base allowance in yen, so an order marked fully refunded also takes what is left', { skip }, async (t) => {
+  const s = await scenario(t)
+  const line: LineSpec = { net: '259', tax: '26', rate: '0.1' }
+  // 1 yen of shipping stays: within 0.01 GBP (1.90 yen), so the order is FULL.
+  const o = await s.order({ lines: [line, line], total: '569', tax: '50', shipping: '1', currency: 'JPY', fx: 190 })
+  assert.equal((await closingOf(s, o.id, all(o)))?.grossForeign, 569)
+  assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: o.id }, select: { refundStatus: true } })).refundStatus, 'FULL')
+})
+
+test('[db] a shop order gets no closing figure: its WooCommerce task asks for the refund\'s own', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await s.order({ lines: lines(L2499, 4), total: '99.96', tax: '16.64' })
+  await s.db.shoppingOrderLink.create({ data: { orderId: o.id, connector: 'woocommerce', externalOrderId: `CG-${randomUUID()}` } })
+  t.after(async () => { await s.db.shoppingOrderLink.deleteMany({ where: { orderId: o.id } }) })
+  assert.equal(await closingOf(s, o.id, all(o)), null)
+})
+
+test('[db] a refund with an exchange gets no closing figure', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await s.order({ lines: lines(L2499, 4), total: '99.96', tax: '16.64' })
+  const result = await s.createSalesOrderRefund(s.db, {
+    orderId: o.id,
+    lines: all(o).map((p) => ({ lineId: p.lineId, productId: null, description: 'Widget', qty: 1, totalForeign: 0, totalBase: 0, lineKind: 'sale' as const })),
+    reason: 'closing', creditNotePrefix: `CNCGX${randomUUID().slice(0, 6)}-`, ...s.refundSafeguards({ isInternal: false }),
+    exchange: { check: async () => null, apply: async () => ({ addedNetBase: 100 }) },
+  })
+  assert.equal(result.success, true, result.success ? '' : result.error)
+  assert.equal(result.success ? result.closing : null, undefined)
+})
+
+test('[db] a refund asked for by a return case gets no closing figure', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await s.order({ lines: lines(L2499, 4), total: '99.96', tax: '16.64' })
+  const result = await s.createSalesOrderRefund(s.db, {
+    orderId: o.id,
+    lines: all(o).map((p) => ({ lineId: p.lineId, productId: null, description: 'Widget', qty: 1, totalForeign: 20.83, totalBase: 20.83, lineKind: 'sale' as const })),
+    reason: 'closing', creditNotePrefix: `CNCGC${randomUUID().slice(0, 6)}-`, ...s.refundSafeguards({ isInternal: false }),
+    returnCaseRequest: { discountable: all(o).map(() => true), check: async () => null, apply: async () => {} },
+  })
+  assert.equal(result.success, true, result.success ? '' : result.error)
+  assert.equal(result.success ? result.closing : null, undefined)
+})
+
+test('[db] no closing figure on a scheme refund, nor after one', { skip }, async (t) => {
+  const s = await scenario(t)
+  const scheme = async (orderId: string) => {
+    await s.db.salesOrder.update({ where: { id: orderId }, data: { euVatRegime: 'IOSS', euVatLineAccount: '200', euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { scheme: { schemePostingTaxType: 'ZERORATEDOUTPUT' } } } })
+  }
+  const refundUnder = async (orderId: string, picks: { lineId: string; qty: number }[], underScheme: boolean) => {
+    const result = await s.createSalesOrderRefund(s.db, {
+      orderId,
+      lines: picks.map((p) => ({ lineId: p.lineId, productId: null, description: 'Widget', qty: p.qty, totalForeign: 0, totalBase: 0, lineKind: 'sale' as const })),
+      reason: 'closing', creditNotePrefix: `CNCGS${randomUUID().slice(0, 6)}-`, ...s.refundSafeguards({ isInternal: false }),
+      ...(underScheme ? { euVatSchemeSnapshot: true } : {}),
+    })
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    return result.success ? result.closing : undefined
+  }
+  const spec: OrderSpec = { lines: lines(L2499, 2), total: '49.98', tax: '8.32' }
+  const once = await s.order(spec)
+  await scheme(once.id)
+  assert.equal(await refundUnder(once.id, all(once), true), undefined)
+  const after = await s.order(spec)
+  await scheme(after.id)
+  const [first, second] = all(after)
+  await refundUnder(after.id, [first!], true)
+  assert.equal(await refundUnder(after.id, [second!], false), undefined)
+})
+
+test('[db] a deleted refund is not counted, even while its lines are still there', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await s.order({ lines: lines(L2499, 2), total: '49.98', tax: '8.32' })
+  const [first, second] = all(o)
+  await s.accept(o.id, [first!])
+  await s.db.salesOrderRefund.updateMany({ where: { orderId: o.id }, data: { deletedAt: new Date() } })
+  assert.equal(await closingOf(s, o.id, [second!]), null, 'half the order is still to refund')
+})
+
+test('[db] the VAT-inclusive ceiling allows an order short of its parts: two zero-rated lines of 20.00 on 39.98', { skip }, async (t) => {
+  const s = await scenario(t)
+  const o = await s.order({ lines: lines({ net: '20.00', tax: '0', rate: '0' }, 2), total: '39.98', tax: '0' })
+  await s.accept(o.id, all(o))
 })

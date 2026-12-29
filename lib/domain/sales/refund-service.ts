@@ -142,7 +142,7 @@ import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
-import { amountsCoverUnshippedGoods, closingGross, countedStoreCredit, netRoundingShortfall, orderRefundTotals, ownRoundingGross, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
+import { amountsCoverUnshippedGoods, closingGross, countedStoreCredit, grossRoundingShortfall, netRoundingShortfall, orderRefundTotals, ownRoundingGross, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
 import { readRefundClosingFacts, refundLineRates } from '@/lib/domain/sales/refund-closing-facts'
 import { readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
@@ -6475,8 +6475,8 @@ export async function createSalesOrderRefund(
       ), 0)
       // The order's total adds up figures rounded part by part, so that rounding is not money the customer never paid. (1e-6: binary float.)
       const allowance = refundRoundingAllowance(partRates.values(), currencyMinorUnits(so.currency))
-      // The same shortfall of the order's total against its parts is in the VAT-inclusive figure.
-      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + netShortfall.toNumber() + 1e-6) {
+      // An order whose total is short of its own parts with VAT, by rounding, may be refunded up to them.
+      if (priorGrossForeign + newGrossForeign > paidForeign + allowance + grossRoundingShortfall(so).toNumber() + 1e-6) {
         return { error: `The credit note, including VAT, would exceed what the order was paid in its own currency.${usedFallbackRate ? ' (An earlier refund\'s VAT rate could not be established, so it was counted at the highest rate on the order.)' : ''}${creditNotCounted}`, quarantine: true as const } as const
       }
     }
@@ -6998,7 +6998,8 @@ export async function createSalesOrderRefund(
     // WHAT THE LAST REFUND OF THE ORDER COMES TO WITH VAT (closingGross): read here, under the order lock, before this refund's own row. Operator
     // refunds only: a shop refund or a chargeback states its own money, a scheme refund its own gross. Derived, stored on no column, and the credit note is unchanged.
     let closing: { grossForeign: number; adjustmentForeign: number } | null = null
-    if (input.deriveSaleLineNetsFromStoredBalance && !input.returnCaseRequest && !schemeTreated) {
+    // Nor with an exchange: its difference is worked out from the credit note's own figure.
+    if (input.deriveSaleLineNetsFromStoredBalance && !input.returnCaseRequest && !input.exchange && !schemeTreated) {
       const facts = await readRefundClosingFacts(tx, input.orderId, so)
       const minorUnits = currencyMinorUnits(so.currency)
       const own = refundLineRates(refundLines.map((refundLine, index) => ({

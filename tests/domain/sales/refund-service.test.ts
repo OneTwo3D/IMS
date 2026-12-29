@@ -701,6 +701,7 @@ function createClient(state: State): RefundServiceClient {
         return { count: 1 }
       },
     },
+    shoppingOrderLink: { count: async () => 0 },
     salesOrderRefund: {
       // The retry's failure write, fenced on the refund still requiring the retry.
       updateMany: async ({ where, data }: { where: { id: string; accountingRetryRequired: boolean }; data: Record<string, unknown> }) => {

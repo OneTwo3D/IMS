@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { closingGross, netRoundingShortfall, ownRoundingGross, partsRoundingBound, type RefundClosingFacts } from '@/lib/domain/sales/refund-remaining'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { refundResultNotice } from '@/lib/domain/sales/refund-result-notice'
+import { closingGross, grossRoundingShortfall, netRoundingShortfall, ownRoundingGross, partsRoundingBound, type RefundClosingFacts } from '@/lib/domain/sales/refund-remaining'
 import { refundAllowancePart } from '@/lib/domain/sales/refund-target-balances'
 import { buildRefundRequest } from '@/lib/domain/sales/sales-order-money-view'
 
 /** Four lines of 20.83 + 4.16, order 99.96, three of them already refunded at 25.00 each. */
-const facts: RefundClosingFacts = { orderGross: 99.96, orderNet: 83.32, netAllowance: 0.05, priorNet: 62.49, priorGross: 75, priorParts: 3 }
+const facts: RefundClosingFacts = { orderGross: 99.96, orderNet: 83.32, netAllowance: 0.05, netShortfall: 0, priorNet: 62.49, priorGross: 75, priorParts: 3 }
 const last = { ...facts, thisNet: 20.83, thisGross: 25, thisParts: 1, minorUnits: 2 }
 
 test('the refund that takes the last net takes what is left of the total', () => {
@@ -19,6 +21,17 @@ test('nothing is absorbed by a refund that leaves net behind, by an unpriceable 
   // Four lines, so four pennies: a fifth is not rounding.
   assert.equal(closingGross({ ...last, priorGross: 75.01 }).applies, false)
   assert.equal(closingGross({ ...last, priorGross: 120 }).applies, false, 'never a negative figure')
+})
+
+test('a figure above the refund\'s own rounding is given only where no net is left', () => {
+  const up = { ...last, orderGross: 100.04 }
+  assert.deepEqual(closingGross(up), { gross: 25.04, adjustment: 0.04, closes: true, applies: true })
+  // A penny of net still to refund, within the FULL allowance: it has its own refund to come.
+  assert.equal(closingGross({ ...up, orderNet: 83.33 }).applies, false)
+  // The same, where it is the order's rounding shortfall that still leaves it refundable.
+  assert.equal(closingGross({ ...up, netShortfall: 0.01 }).applies, false)
+  // Downwards keeps the allowance.
+  assert.equal(closingGross({ ...last, orderNet: 83.33 }).applies, true)
 })
 
 test('the bound is a minor unit a part, at least one, never above 1.00', () => {
@@ -54,7 +67,7 @@ test('the dialog shows the figure the server takes: the whole order at once, and
 
 const header = {
   currency: 'GBP', totalForeign: '49.98', taxForeign: '8.34', storeCreditForeign: 0, storeCreditAssessment: null, shippingForeign: 0,
-  discountAmount: 0, taxRatePercent: '0.2', pricesIncludeVat: false, lines: [{ totalForeign: '20.83' }, { totalForeign: '20.83' }],
+  discountAmount: 0, discountTaxSplit: null, taxRatePercent: '0.2', pricesIncludeVat: false, lines: [{ totalForeign: '20.83', taxForeign: '4.17' }, { totalForeign: '20.83', taxForeign: '4.17' }],
 }
 
 test('the net shortfall of an order against its parts counts only as far as rounding goes', () => {
@@ -70,4 +83,49 @@ test('shipping is one part of the rounding allowance whatever rate it is grossed
   assert.equal(refundAllowancePart(null, 'shipping', 0.2), refundAllowancePart(null, 'shipping', 0.21))
   assert.notEqual(refundAllowancePart(null, 'discount', 0.2), refundAllowancePart(null, 'discount', 0.05))
   assert.equal(refundAllowancePart('line', 'sale', 0.2), refundAllowancePart('line', 'sale', 0.05))
+})
+
+test('an order with store credit that is not counted has no shortfall: its total is short by money', () => {
+  // 0.02 of store credit, never assessed: 49.98 in money, the parts 50.00.
+  const uncounted = { ...header, storeCreditForeign: '0.02', storeCreditAssessment: null }
+  assert.equal(netRoundingShortfall(uncounted).toString(), '0')
+  assert.equal(grossRoundingShortfall(uncounted).toString(), '0')
+  assert.equal(netRoundingShortfall({ ...uncounted, storeCreditAssessment: 'ASSESSED' }).toString(), '0', 'counted: the parts are not short')
+})
+
+test('a stored discount split is the discount: it is not stripped at the order\'s default rate', () => {
+  // 10.50 including VAT on lines at 5%: 10.00 net. Stripped at 20% it would read 8.75 and invent a shortfall beyond the parts.
+  const split = [{ taxRateId: 'low', accountingTaxType: null, reverseCharge: false, rate: 0.05, netForeign: 10, taxForeign: 0.5, netBase: 10, taxBase: 0.5 }]
+  const discounted = { ...header, discountAmount: '10.50', pricesIncludeVat: true, totalForeign: '39.48', taxForeign: '7.84', discountTaxSplit: split }
+  assert.equal(netRoundingShortfall(discounted).toString(), '0.02')
+  assert.equal(netRoundingShortfall({ ...discounted, discountTaxSplit: null }).toString(), '0')
+})
+
+test('the shortfall with VAT is the gross parts\' own: an order short without VAT and exact with it gains no room', () => {
+  const exact = { ...header, totalForeign: '25.00', taxForeign: '4.18', lines: [{ totalForeign: '20.83', taxForeign: '4.17' }] }
+  assert.equal(netRoundingShortfall(exact).toString(), '0.01')
+  assert.equal(grossRoundingShortfall(exact).toString(), '0')
+  assert.equal(grossRoundingShortfall(header).toString(), '0.02')
+  // Shipping is taxed at the order's rate: 25.00 and 6.00 + 1.20 on 32.19.
+  const shipped = { ...exact, totalForeign: '32.19', taxForeign: '5.36', shippingForeign: 6 }
+  assert.equal(grossRoundingShortfall(shipped).toString(), '0.01')
+  // Shipping the order's VAT holds nothing for is not taken as taxed.
+  assert.equal(grossRoundingShortfall({ ...exact, totalForeign: '30.99', taxForeign: '4.17', shippingForeign: 6 }).toString(), '0.01')
+})
+
+test('the shortfall raises the base ceiling converted at the order\'s rate', () => {
+  const base = { totalBase: 40, taxBase: 0, fxRateToBase: 1.25, storeCreditForeign: 0, storeCreditAssessment: null }
+  assert.equal(refundLimits({ ...base, netShortfallForeign: 0.05 }, []).wouldExceed(40.04), false)
+  assert.equal(refundLimits({ ...base, netShortfallForeign: 0.05 }, []).wouldExceed(40.06), true)
+})
+
+test('the dialog says one thing about what the server recorded, or nothing', () => {
+  const money = (amount: number) => amount.toFixed(2)
+  const preview = { previewNet: 20.83, previewGross: 25, previewClosingAdjustment: 0, recordedNet: 20.83 }
+  assert.equal(refundResultNotice(preview, money), '')
+  assert.match(refundResultNotice({ ...preview, recordedNet: 20.8 }, money), /recorded at 20\.80 net, not the 20\.83/)
+  assert.match(refundResultNotice({ ...preview, closingGross: 24.96 }, money), /what is left of its total is 24\.96 incl\. VAT, not the 25\.00/)
+  assert.equal(refundResultNotice({ ...preview, closingGross: 25 }, money), '')
+  // The preview showed a closing figure and the server used none.
+  assert.match(refundResultNotice({ ...preview, previewGross: 24.96, previewClosingAdjustment: -0.04 }, money), /preview showed 24\.96.*without that figure/)
 })

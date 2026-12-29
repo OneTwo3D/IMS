@@ -15,6 +15,9 @@ const roundTo = (value: number, digits: number): number => {
 /** Float noise of the comparisons below. */
 const NOISE = 1e-9
 
+/** Net left to refund that is only the fourth decimal place of stored figures. */
+const NO_NET_LEFT = 0.005 + NOISE
+
 /** The most a closing figure may differ from the refund's own rounding, in the order currency, however many parts there are. */
 export const MAX_CLOSING_ADJUSTMENT = 1
 
@@ -37,6 +40,8 @@ export type RefundClosingFacts = {
   orderNet: number
   /** What may be left without VAT and still count as nothing (`fullRefundAllowance`). */
   netAllowance: number
+  /** `netRoundingShortfall` of the order: net that may still be refunded above `orderNet`. */
+  netShortfall: number
   priorNet: number
   /** Null where an earlier refund's figure with VAT cannot be told: nothing is then absorbed. */
   priorGross: number | null
@@ -45,7 +50,7 @@ export type RefundClosingFacts = {
 }
 
 /**
- * The VAT-inclusive figure of a refund. Where it takes the last of the order's net (within the allowance) and differs from its own rounding by no
+ * The VAT-inclusive figure of a refund. A figure above its own rounding is given only where no net of the order is left. Where it takes the last of the order's net (within the allowance) and differs from its own rounding by no
  * more than `partsRoundingBound` of every refund line of the order, it is what is left of the order's total: `gross` is that, in whole minor units
  * and never above what is left, `adjustment` the difference and `applies` true. Otherwise `gross` is its own figure and nothing changes.
  */
@@ -63,6 +68,8 @@ export function closingGross(input: RefundClosingFacts & {
   // Rounded DOWN: an order total finer than the currency is never paid out above itself.
   const left = Math.floor((input.orderGross - input.priorGross) * unit + 1e-6) / unit
   const adjustment = roundTo(left - input.thisGross, input.minorUnits)
+  // UPWARDS only where no net is left at all: net still to refund would be paid for here and then again with its own refund.
+  if (adjustment > NOISE && input.orderNet + input.netShortfall - input.priorNet - input.thisNet > NO_NET_LEFT) return unchanged
   if (left < 0 || Math.abs(adjustment) > partsRoundingBound(input.priorParts + input.thisParts, input.minorUnits) + NOISE) return unchanged
   return { gross: left, adjustment, closes, applies: true }
 }

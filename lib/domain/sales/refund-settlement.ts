@@ -305,9 +305,9 @@ async function correctWaitingRefundAmount(
     where: { id: refund.orderId },
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refundStatus: true, unearnedRevenueAmount: true,
-      accountingInvoiceId: true, shippingForeign: true, lines: { select: { id: true, totalForeign: true } },
+      accountingInvoiceId: true, shippingForeign: true, lines: { select: { id: true, totalForeign: true, taxForeign: true } },
       // As the writer's ceiling (netRoundingShortfall).
-      currency: true, totalForeign: true, taxForeign: true, discountAmount: true, taxRatePercent: true, pricesIncludeVat: true, shoppingLinks: { select: { connector: true, handLinked: true } },
+      currency: true, totalForeign: true, taxForeign: true, discountAmount: true, discountTaxSplit: true, taxRatePercent: true, pricesIncludeVat: true, shoppingLinks: { select: { connector: true, handLinked: true } },
       ...REFUND_ORDER_STAMP_SELECT,
     },
   })
