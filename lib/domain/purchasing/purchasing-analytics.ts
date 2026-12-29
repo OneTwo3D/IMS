@@ -68,6 +68,8 @@ export type PurchasingAnalyticsClient = {
   purchaseReceipt: FindManyDelegate
   purchaseReturnLine: FindManyDelegate
   supplierProduct: FindManyDelegate
+  /** What the received units cost in stock (po-line-report-costs.ts). */
+  costLayer: FindManyDelegate
 }
 
 export type PurchasingAnalyticsDeps = {

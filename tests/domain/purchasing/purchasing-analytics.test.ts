@@ -25,6 +25,7 @@ function unusedClient(): PurchasingAnalyticsClient {
     purchaseReceipt: unused,
     purchaseReturnLine: unused,
     supplierProduct: unused,
+    costLayer: unused,
   }
 }
 
@@ -51,10 +52,11 @@ test('open purchase order report uses only open statuses and nets what has arriv
     ...unusedClient(),
     purchaseOrder: {
       findMany: async (args?: unknown) => {
-        const where = (args as { where: { status: { in: PurchaseOrderStatus[] } } }).where
+        const where = (args as { where: { status?: { in: PurchaseOrderStatus[] } } }).where
         // Order-insensitive: it is the canonical committed-incoming set (o3d-s8n.8) shared from
         // INCOMING_PO_STATUSES; only the SET matters for a Prisma `in`.
-        assert.deepEqual([...where.status.in].sort(), [
+        // The second read, for the orders' landed costs, asks by id.
+        if (where.status) assert.deepEqual([...where.status.in].sort(), [
           PurchaseOrderStatus.PARTIALLY_RECEIVED,
           PurchaseOrderStatus.PO_SENT,
           PurchaseOrderStatus.SHIPPED,
@@ -68,6 +70,8 @@ test('open purchase order report uses only open statuses and nets what has arriv
           createdAt: new Date('2026-05-01T00:00:00.000Z'),
           supplierId: 'supplier-1',
           supplier,
+          // 10 of freight over 10 units: each lands at 3.
+          freightCostLines: [{ id: 'freight-1', amountBase: decimal('10'), distributionMethod: 'BY_VALUE' }],
           lines: [{ id: 'pol-1', qty: decimal('10'), qtyReceived: decimal('4'), qtyReturned: decimal('1'), unitCostBase: decimal('2'), landedUnitCostBase: decimal('3') }],
         }]
       },
@@ -165,8 +169,13 @@ test('supplier performance uses receipt timestamps for on-time and return-rate m
 })
 
 test('purchase price variance compares against prior received PO line in base currency', async () => {
+  const costOrder = (id: string, qty: string, unit: string) => ({
+    id, status: PurchaseOrderStatus.RECEIVED,
+    lines: [{ id: `line-${id === 'po-0' ? 'prior' : 'current'}`, qty: decimal(qty), qtyReceived: decimal(qty), qtyClosedShort: decimal('0'), unitCostBase: decimal(unit) }],
+  })
   const client: PurchasingAnalyticsClient = {
     ...unusedClient(),
+    purchaseOrder: { findMany: async () => [costOrder('po-0', '10', '8'), costOrder('po-1', '5', '10')] },
     purchaseOrderLine: {
       findMany: async () => [
         {
@@ -176,7 +185,7 @@ test('purchase price variance compares against prior received PO line in base cu
           unitCostBase: decimal('8'),
           landedUnitCostBase: decimal('8'),
           totalBase: decimal('80'),
-          po: { reference: 'PO-0', supplierId: 'supplier-1', poSentAt: null, receivedAt: new Date('2026-05-15T00:00:00.000Z'), createdAt: new Date('2026-05-01T00:00:00.000Z'), status: PurchaseOrderStatus.RECEIVED, supplier },
+          po: { id: 'po-0', reference: 'PO-0', supplierId: 'supplier-1', poSentAt: null, receivedAt: new Date('2026-05-15T00:00:00.000Z'), createdAt: new Date('2026-05-01T00:00:00.000Z'), status: PurchaseOrderStatus.RECEIVED, supplier },
           product,
         },
         {
@@ -186,7 +195,7 @@ test('purchase price variance compares against prior received PO line in base cu
           unitCostBase: decimal('10'),
           landedUnitCostBase: decimal('10'),
           totalBase: decimal('50'),
-          po: { reference: 'PO-1', supplierId: 'supplier-1', poSentAt: null, receivedAt: new Date('2026-06-10T00:00:00.000Z'), createdAt: new Date('2026-06-01T00:00:00.000Z'), status: PurchaseOrderStatus.RECEIVED, supplier },
+          po: { id: 'po-1', reference: 'PO-1', supplierId: 'supplier-1', poSentAt: null, receivedAt: new Date('2026-06-10T00:00:00.000Z'), createdAt: new Date('2026-06-01T00:00:00.000Z'), status: PurchaseOrderStatus.RECEIVED, supplier },
           product,
         },
       ],
@@ -273,7 +282,9 @@ test('open purchase order report windows poSentAt/createdAt on LONDON days (BST 
     ...unusedClient(),
     purchaseOrder: {
       findMany: async (args?: unknown) => {
-        seenWhere = (args as { where: typeof seenWhere }).where
+        const { where } = args as { where: NonNullable<typeof seenWhere> }
+        // The second read, for the orders' landed costs, asks by id.
+        if (where.OR) seenWhere = where
         return [{
           id: 'po-1', reference: 'PO-1', status: PurchaseOrderStatus.PO_SENT,
           // 2026-06-30T23:30Z is London 1 July: inside July.

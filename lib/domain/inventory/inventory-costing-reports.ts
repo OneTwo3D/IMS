@@ -470,6 +470,8 @@ type ReportOptions = {
   paginate?: boolean
   /** false: the figures as before bundles were split, for the before-and-after comparison script only. */
   bundleSplit?: boolean
+  /** false: leave the COGS ledger comparison out (it can ask the accounting system for a balance), for the same script. */
+  glComparison?: boolean
   client?: InventoryTurnoverReportClient
 }
 
@@ -2293,7 +2295,9 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   // The credit footers: every row's credit PLUS the credit that reached no row. That second part is
   // why a credit footer can differ from its column by more than rounding (Codex r5 MEDIUM 1).
   const reportCredits = sumExactCredits([creditSummary.attributed, creditSummary.unattributed, creditSummary.outsideReport])
-  const gl = await cogsGlMovementForPeriod(dateFrom, dateTo, totals.cogsBase, filters)
+  const gl = options.glComparison === false
+    ? { glBalanceBase: null, glVarianceBase: null, notices: [] as string[] }
+    : await cogsGlMovementForPeriod(dateFrom, dateTo, totals.cogsBase, filters)
   const paged = paginate(allRows, filters, options)
   return {
     dateFrom,

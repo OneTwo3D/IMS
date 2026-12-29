@@ -195,6 +195,7 @@ const UNPAIRED_SELECTS: Record<string, { hits: number; why: string }> = {
   'lib/domain/inventory/product-lifecycle-archive.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
   'lib/domain/inventory/return-parcel-ledger.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
   'lib/domain/inventory/transfer-execution.ts': { hits: 3, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/domain/purchasing/arrival-date.ts': { hits: 1, why: 'receipt lines, which have their own qtyReceived' },
   'lib/domain/purchasing/purchase-return.ts': { hits: 1, why: 'physical: what was received and can be sent back, whether or not a replacement is awaited' },
   'lib/domain/purchasing/receipt-replay.ts': { hits: 1, why: 'receipt lines, which have their own qtyReceived' },
   'lib/domain/sales/return-expectation-receipt.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
@@ -205,6 +206,7 @@ const UNPAIRED_SELECTS: Record<string, { hits: number; why: string }> = {
   'lib/mobile/supplier-returns.ts': { hits: 2, why: 'physical: what was received and can be sent back, whether or not a replacement is awaited' },
   'lib/mobile/transfers.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
   'lib/qoblex-delta/apply-ims.ts': { hits: 1, why: 'receipt lines, which have their own qtyReceived' },
+  'scripts/compare-purchase-and-cogs-reports.ts': { hits: 2, why: 'receipt lines, which have their own qtyReceived' },
   'scripts/csv-import-e2e-fixture.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
 }
 const UNPAIRED_SQL: Record<string, { hits: number; why: string }> = {

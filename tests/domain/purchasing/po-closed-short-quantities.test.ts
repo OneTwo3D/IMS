@@ -177,7 +177,7 @@ const reportDeps = (client: Partial<PurchasingAnalyticsClient>) => {
   const unused = { findMany: async () => [] }
   return {
     deps: {
-      client: { purchaseOrder: unused, purchaseOrderLine: unused, wmsAsnLineMap: unused, purchaseReceipt: unused, purchaseReturnLine: unused, supplierProduct: unused, ...client } as PurchasingAnalyticsClient,
+      client: { purchaseOrder: unused, purchaseOrderLine: unused, wmsAsnLineMap: unused, purchaseReceipt: unused, purchaseReturnLine: unused, supplierProduct: unused, costLayer: unused, ...client } as PurchasingAnalyticsClient,
       now: () => new Date('2026-06-30T00:00:00.000Z'),
     },
   }
@@ -209,11 +209,14 @@ test('spend report: the goods value of closed units comes off with its VAT, afte
 test('purchase price variance: quantity is what the line still stands for; a wholly closed line is no purchase and no reference', async () => {
   const line = (id: string, day: string, unit: number, qty: number, qtyClosedShort: number) => ({
     id, productId: 'p1', qty: D(qty), qtyClosedShort: D(qtyClosedShort), unitCostBase: D(unit), landedUnitCostBase: D(unit), totalBase: D(unit * qty),
-    po: { reference: id, supplierId: 's1', poSentAt: null, receivedAt: new Date(`${day}T00:00:00.000Z`), createdAt: new Date('2026-05-01T00:00:00.000Z'), status: PurchaseOrderStatus.RECEIVED, supplier },
+    po: { id, reference: id, supplierId: 's1', poSentAt: null, receivedAt: new Date(`${day}T00:00:00.000Z`), createdAt: new Date('2026-05-01T00:00:00.000Z'), status: PurchaseOrderStatus.RECEIVED, supplier },
     product,
   })
+  const lines = [line('prior', '2026-05-15', 8, 10, 0), line('nothing-came', '2026-06-05', 99, 4, 4), line('current', '2026-06-10', 10, 10, 2)]
   const report = await getPurchasePriceVarianceReport(june, reportDeps({
-    purchaseOrderLine: { findMany: async () => [line('prior', '2026-05-15', 8, 10, 0), line('nothing-came', '2026-06-05', 99, 4, 4), line('current', '2026-06-10', 10, 10, 2)] },
+    purchaseOrderLine: { findMany: async () => lines },
+    // The same orders, as the landed-cost read sees them: each line received as far as it still stands.
+    purchaseOrder: { findMany: async () => lines.map((l) => ({ id: l.po.id, status: 'RECEIVED', lines: [{ ...l, qtyReceived: l.qty.sub(l.qtyClosedShort) }] })) },
   }))
   // 8 expected x (10 - 8); against the wholly closed line it would have been (10 - 99)
   assert.deepEqual(report.rows.map((row) => [row.referenceUnitCostBase, row.varianceTotalBase]), [['8', '16']])
