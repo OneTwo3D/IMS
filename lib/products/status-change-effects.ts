@@ -20,11 +20,20 @@ const LABELS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED:
  */
 export async function runStatusChangeSideEffects(changes: readonly StatusChange[], options: { warehouse: boolean; userId?: string }): Promise<void> {
   if (changes.length === 0) return
-  const attempt = async (work: () => Promise<unknown>) => {
+  const attempt = async (what: string, productId: string | null | undefined, work: () => Promise<unknown>) => {
     try {
       await work()
     } catch (error) {
       console.error(error)
+      await logActivity({
+        entityType: 'PRODUCT',
+        entityId: productId ?? undefined,
+        action: 'variation_status_follow_up_failed',
+        tag: 'sync',
+        level: 'WARNING',
+        description: `The status of the variations is saved, but ${what} failed: ${error instanceof Error ? error.message : String(error)}`,
+        resolveUser: false,
+      }).catch((logError) => console.error(logError))
     }
   }
 
@@ -33,7 +42,7 @@ export async function runStatusChangeSideEffects(changes: readonly StatusChange[
     if (change.parentId) byParent.set(change.parentId, [...(byParent.get(change.parentId) ?? []), change])
   }
   for (const [parentId, family] of byParent) {
-    await attempt(async () => {
+    await attempt('the entry in the parent\'s activity log', parentId, async () => {
       const parent = await db.product.findUnique({ where: { id: parentId }, select: { sku: true, lifecycleStatus: true } })
       if (!parent) return
       const count = `${family.length} variation${family.length === 1 ? '' : 's'}`
@@ -57,12 +66,14 @@ export async function runStatusChangeSideEffects(changes: readonly StatusChange[
   const plain = changes.filter((change) => !forcedSet.has(change.id)).map((change) => change.id)
   for (const [ids, force] of [[plain, false], [forced, true]] as const) {
     for (let start = 0; start < ids.length; start += BATCH) {
-      await attempt(() => enqueueStockSync(ids.slice(start, start + BATCH), 'IMS_CHANGE', { force }))
+      const batch = ids.slice(start, start + BATCH)
+      const parentId = changes.find((change) => change.id === batch[0])?.parentId
+      await attempt(`queueing the shop stock update of ${batch.length} variation${batch.length === 1 ? '' : 's'}`, parentId, () => enqueueStockSync(batch, 'IMS_CHANGE', { force }))
     }
   }
 
   if (!options.warehouse) return
-  await attempt(async () => {
+  await attempt('queueing the warehouse product update', changes[0]!.parentId, async () => {
     if (!await isAnyWmsConnectorEnabled()) return
     await db.$executeRaw(buildSyncMarkSql(changes.map((change) => change.id), true, { storefront: false }))
   })
