@@ -56,7 +56,7 @@ import {
 } from '@/lib/domain/sales/refund-reversal-record'
 import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
-import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { REFUND_ROOM_ORDER_SELECT, refundLimits, refundLimitsOfOrder } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
@@ -5171,9 +5171,9 @@ async function stillRefundableOnOrderTx(tx: Prisma.TransactionClient, orderId: s
   if ((await tx.returnCase.count({ where: { orderId } })) === 0) return 0 // not read: there is no case to compare with
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
-    select: { totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refunds: { where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) }, select: { totalBase: true, totalsBasis: true } } },
+    select: { ...REFUND_ROOM_ORDER_SELECT, refunds: { where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) }, select: { totalBase: true, totalsBasis: true } } },
   })
-  return refundLimits(order, order.refunds).stillRefundable
+  return refundLimitsOfOrder(order, order.refunds).stillRefundableToCeiling
 }
 
 /**

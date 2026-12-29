@@ -105,6 +105,7 @@ export const PRIMITIVES: Readonly<Record<string, Primitive>> = {
   scheduleWcOrderHold: { family: 'outbox' },
   scheduleWcOrderReleaseHold: { family: 'outbox' },
   scheduleWcInvoiceDocument: { family: 'outbox' },
+  scheduleWcProductStatus: { family: 'outbox' },
   // ---- The lib/shopping.ts facade --------------------------------------------------------------------------------
   enqueueStockSync: { family: 'woocommerce-facade' },
   syncShoppingConnectorStock: { family: 'woocommerce-facade' },
@@ -115,6 +116,7 @@ export const PRIMITIVES: Readonly<Record<string, Primitive>> = {
   pushSalesOrderStatus: { family: 'woocommerce-facade' },
   scheduleShoppingOrderCompletion: { family: 'woocommerce-facade' },
   scheduleShoppingOrderStatusPush: { family: 'woocommerce-facade' },
+  scheduleShoppingProductStatusPush: { family: 'woocommerce-facade' },
   pushFxRatesToConnectors: { family: 'woocommerce-facade' },
   // ---- WooCommerce direct writers ----------------------------------------------------------------------------------
   wcPost: { family: 'woocommerce-writer' },

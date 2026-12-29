@@ -1,13 +1,13 @@
 import { db } from '@/lib/db'
 
 /**
- * Whether IMS may write product fields (name, status, prices, barcode) to WooCommerce.
+ * Whether IMS may write product fields (name, prices, barcode) to WooCommerce.
  *
  * Both Sync-page settings must say so: `wc_sync_product_enabled` is `'true'` AND
  * `wc_sync_product_direction` is `'to_wc'` or `'both'`. The direction default is `from_wc`
  * (WooCommerce is the product master), so an installation that never touched the setting never
  * pushes. A missing, blank or unrecognised value reads as "do not push": a push overwrites live
- * storefront names, prices and publish status, so doubt resolves to not writing.
+ * storefront names and prices, so doubt resolves to not writing.
  */
 export type WcProductPushDecision =
   | { allowed: true }

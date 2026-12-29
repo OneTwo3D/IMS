@@ -37,6 +37,22 @@ const RAW_WRITES: Record<string, number> = {
   'lib/products/primary-category-link.ts': 1,
 }
 
+/**
+ * Who owes the shop a status write. A file that writes a status (through the status module) either queues it with
+ * queueShopStatusSync (lib/products/shop-status.ts), with the number of call sites here, or says below why not.
+ */
+const SHOP_QUEUE_CALLS: Record<string, number> = {
+  'app/actions/import.ts': 2, // CSV update and create
+  'app/actions/products.ts': 2, // create and edit (deactivating sets End of life, which sends nothing)
+  'lib/domain/inventory/product-lifecycle-archive.ts': 1, // auto-archive
+  'lib/products/csv-roundtrip/store.ts': 1, // bulk edit by CSV
+}
+const SHOP_QUEUE_EXEMPT: Record<string, string> = {
+  'lib/connectors/woocommerce/sync/product-sync.ts': 'the status comes from the shop',
+  'scripts/rederive-variation-statuses.ts': 'one-off correction of inherited statuses, which send nothing',
+}
+const STATUS_WRITERS = /\b(lifecycleFields|lifecycleFieldsFor|setOwnStatus|rederiveChildren|rederiveProducts)\(/
+
 /** Test fixtures that create rows directly (a new row's own status is NULL, which reads as its shown status). */
 const FIXTURE = /(^scripts\/.*(fixture|driver|repro)[^/]*\.ts$)|^app\/api\/e2e\//
 
@@ -106,4 +122,19 @@ test('the census sees a direct writer', () => {
   const found = inspect('x.ts', "async function f() { await db.product.update({ where: { id }, data: { lifecycleStatus: 'EOL' } }); await tx.product.updateMany({ data }) }")
   assert.equal(found.literal.length, 1)
   assert.equal(found.opaque, 1)
+})
+
+test('every writer of a status also queues the shop write it owes, or says why not', () => {
+  const calls: Record<string, number> = {}
+  const writers: string[] = []
+  for (const path of [...files('app'), ...files('lib'), ...files('scripts')]) {
+    if (path === 'lib/products/status-inheritance.ts' || path === 'lib/products/shop-status.ts' || FIXTURE.test(path)) continue
+    const source = readFileSync(join(ROOT, path), 'utf8')
+    if (!STATUS_WRITERS.test(source)) continue
+    writers.push(path)
+    const count = source.match(/\bqueueShopStatusSync\(/g)?.length ?? 0
+    if (count > 0) calls[path] = count
+  }
+  assert.deepEqual(calls, SHOP_QUEUE_CALLS)
+  assert.deepEqual(writers.filter((path) => !(path in calls)).sort(), Object.keys(SHOP_QUEUE_EXEMPT).sort())
 })

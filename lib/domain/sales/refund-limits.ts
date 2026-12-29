@@ -1,6 +1,6 @@
 import { addMoney, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { refundWouldExceedOrderTotal } from '@/lib/domain/sales/o2c-guards'
-import { countedStoreCredit, orderRefundTotals, type StoreCreditFacts } from '@/lib/domain/sales/refund-remaining'
+import { countedStoreCredit, NET_SHORTFALL_ORDER_SELECT, netRoundingShortfall, orderRefundTotals, type NetShortfallOrder, type StoreCreditFacts } from '@/lib/domain/sales/refund-remaining'
 import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
 
 /**
@@ -26,10 +26,25 @@ export function refundLimits(
     grossOrderTotal: totals.gross.toNumber(),
     refunded,
     stillRefundable: Math.max(0, toDecimal(netOrderTotal).sub(refunded).toNumber()),
+    /** The order's net total, with the rounding shortfall of its parts where one was passed: the ceiling `wouldExceed` holds refunds to. */
+    netCeiling: ceiling,
+    /** What can still be refunded under that ceiling. */
+    stillRefundableToCeiling: Math.max(0, toDecimal(ceiling).sub(refunded).toNumber()),
     allNet: refunds.every((refund) => refund.totalsBasis === 'NET'),
     /** Whether `amountBase` on top of the refunds would go past the order total (cumulative, within the rounding epsilon). */
     wouldExceed: (amountBase: number) => refundWouldExceedOrderTotal(amountBase, refunded, ceiling),
     /** Whether the refunds, with `amountBase` more, cover the order. `addedNetBase` raises the total (an exchange's replacement lines). */
     wouldBeFull: (amountBase = 0, addedNetBase = 0) => isFullRefundAmount(toDecimal(refunded).add(amountBase), toDecimal(netOrderTotal).add(addedNetBase)),
   }
+}
+
+/** What `refundLimitsOfOrder` reads of an order. */
+export const REFUND_ROOM_ORDER_SELECT = { ...NET_SHORTFALL_ORDER_SELECT, totalBase: true, taxBase: true, fxRateToBase: true } as const
+
+/** `refundLimits` with the ceiling the refund writer holds the order to (`netRoundingShortfall`): what return cases size their refunds by. */
+export function refundLimitsOfOrder(
+  order: NetShortfallOrder & { totalBase: DecimalInput; taxBase: DecimalInput | null | undefined; fxRateToBase: unknown },
+  refunds: Parameters<typeof refundLimits>[1],
+) {
+  return refundLimits({ ...order, netShortfallForeign: netRoundingShortfall(order) }, refunds)
 }

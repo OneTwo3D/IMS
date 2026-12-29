@@ -276,6 +276,12 @@ export const WRITER_OWNERSHIP_MAP = [
     obligationTime: 'not-applicable',
     note: 'Owner answer 3: the plugin owns product meta pushes in P1. Owner answer Q10 (2026-11-18): IMS owns them from step M, because the bridge\'s webhook service that pushes them is retired there.',
   }),
+  row('woocommerce', 'product.status', { P1: 'operator-manual', P2: 'IMS' }, {
+    step: 'mintsoft',
+    obligationTime: 'not-applicable',
+    outboxOperations: ['woocommerce/product.status'],
+    note: 'Owner 2026-12-29: a product archived in IMS is switched off in the shop (and on again only where IMS switched it off). Status only, independent of the product sync direction. P1: an operator does it by hand in the shop. An absolute state write, so no obligation time.',
+  }),
   row('woocommerce', 'order.status', { P1: 'woo-mintsoft-plugin', P2: 'IMS' }, {
     step: 'mintsoft',
     obligationTime: 'required',

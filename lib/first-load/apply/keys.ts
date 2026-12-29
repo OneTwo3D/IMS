@@ -111,7 +111,7 @@ export const FINGERPRINT_SPECS: Readonly<Record<ApplyStepId, FingerprintSpec>> =
   'purchase-orders': {
     key: ['orderKey'],
     fingerprinted: ['supplierName', 'currency', 'fxRateToBase', 'destinationWarehouseCode', 'orderTaxRateName', 'orderTaxRateValue', 'pricesIncludeVat', 'supplierRef', 'expectedDelivery', 'orderDiscountForeign', 'notes', 'orderCostForeign', 'orderCostDescription', 'orderCostKind'],
-    lineLevel: ['sku', 'qty', 'unitCostForeign', 'lineDiscountForeign', 'lineDiscountStr', 'taxRateName', 'taxRateValue', 'lineExpectedDelivery'],
+    lineLevel: ['sku', 'qty', 'unitCostForeign', 'lineDiscountForeign', 'lineDiscountStr', 'taxRateName', 'taxRateValue', 'lineExpectedDelivery', 'purchaseUnit', 'purchaseUnitFactor'],
     comparedSeparately: { createdOn: 'input only: the day a system import prices a foreign order at (the end of it). The order is created now and stores no created-on column; what the day decides is the stored fxRateToBase, which is fingerprinted, and the FX rates rail checks that rate against fx_rates at that day' },
     notPersisted: {},
   },
@@ -233,6 +233,9 @@ export function keyStep(step: ApplyStepId, data: StepRows): KeyedStep {
         if (!cost.ok) { problems.push(`${where(row)}: unitCostForeign is not an acceptable number`); continue }
         if (sku === '') { problems.push(`${where(row)}: the SKU is blank`); continue }
         if (!qty.value.gt(new D(0))) { problems.push(`${where(row)}: quantity must be greater than zero`); continue }
+        const unit = get(row, 'purchaseUnit').trim()
+        const factor = get(row, 'purchaseUnitFactor').trim()
+        if ((unit === '') !== (factor === '') || (factor !== '' && !(Number(factor) > 0))) { problems.push(`${where(row)}: purchaseUnit and purchaseUnitFactor go together, and the factor is a number above zero`); continue }
         lines.push(purchaseOrderLine(cellsOf(row), qty.value, cost.value))
       }
       // The numbers as the importer reads them: Number(qty || 1), parseOptionalNumber(unit cost), parseOptionalNumber(discount) ?? 0.
@@ -240,7 +243,8 @@ export function keyStep(step: ApplyStepId, data: StepRows): KeyedStep {
         const row = data.rows[i]
         const qty = Number(get(row, 'qty') || 1)
         const disc = get(row, 'lineDiscountForeign').trim() === '' ? 0 : Number(get(row, 'lineDiscountForeign').trim())
-        return { qty, unitCost: Number(get(row, 'unitCostForeign').trim()), discount: Number.isFinite(disc) ? disc : 0 }
+        const factor = Number(get(row, 'purchaseUnitFactor').trim() || 0)
+        return { qty, unitCost: Number(get(row, 'unitCostForeign').trim()), discount: Number.isFinite(disc) ? disc : 0, ...(factor > 0 && { packs: Number((qty / factor).toFixed(4)) }) }
       })
       units.push({ step, key, collisionKey: key.toUpperCase(), fingerprint: purchaseOrderFingerprint(purchaseOrderHeader(spec.fingerprinted, cellsOf(first)), lines), recipe: null, rowIndexes: indexes, poLines, poCost: Number(get(data.rows[indexes[0]], 'orderCostForeign').trim() || 0) })
     }

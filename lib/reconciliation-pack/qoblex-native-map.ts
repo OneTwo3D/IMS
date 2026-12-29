@@ -385,7 +385,9 @@ export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
         "Ship To",
         "Order Cost",
         "Order Cost Description",
-        "Order Cost Kind"
+        "Order Cost Kind",
+        "Purchase Unit",
+        "Pieces per Unit"
       ],
       "columns": {
         "orderKey": "Purchase Order",
@@ -402,6 +404,8 @@ export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
         "orderCostForeign": "Order Cost",
         "orderCostDescription": "Order Cost Description",
         "orderCostKind": "Order Cost Kind",
+        "purchaseUnit": "Purchase Unit",
+        "purchaseUnitFactor": "Pieces per Unit",
         "destinationWarehouseCode": "Ship To"
       },
       "dateFormats": {

@@ -2378,3 +2378,75 @@ test('[eu vat] regimePolicyOf carries the base currency (an unreadable one is "u
   assert.equal(regimePolicyOf({ ...parts, baseCurrency: 'EUR' }).baseCurrency, 'EUR')
   assert.equal(regimePolicyOf({ ...parts, baseCurrency: null }).baseCurrency, 'unreadable')
 })
+
+// A SECOND RATE ON AN ITEM LINE (the 0% "Taxes & Duties" rate): it is not the line's own rate and `tax_lines` does not record it, but the money check reads it, so the importer must look it up.
+const addSecondRate = (p: ReturnType<typeof payload>, wcRateId: number) => { p.line_items[0]!.taxes.push({ id: wcRateId, total: '0.00', subtotal: '0.00' }); return p }
+
+async function seedDutiesRate(t: test.TestContext, db: Awaited<ReturnType<typeof loadDb>>) {
+  const wcRateId = 800_000 + Math.floor(Math.random() * 90_000)
+  const rate = await db.taxRate.create({ data: { name: `Taxes & Duties ${randomUUID()}`, rate: 0, usedFor: 'SALES', accountingTaxType: 'NONE', taxCategory: 'STANDARD', active: true } })
+  t.after(async () => {
+    await db.shoppingTaxRateMapping.deleteMany({ where: { taxRateId: rate.id } })
+    await db.taxRate.deleteMany({ where: { id: rate.id } })
+  })
+  const map = () => db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: String(wcRateId), externalName: 'Taxes & Duties', externalRatePct: 0, taxRateId: rate.id } })
+  return { wcRateId, map }
+}
+
+test('[second rate] a hold already stamped for a second item rate is released by the next delivery once IMS can look the rate up', { skip }, async (t) => {
+  const db = await loadDb()
+  await mockAccounting()
+  switchOn = true
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { heldSalesInvoiceQueueWhere } = await import('@/lib/connectors/woocommerce/sync/held-sales-invoice')
+  const wcRateId = 900_000 + Math.floor(Math.random() * 90_000)
+  const externalId = Math.floor(Math.random() * 2_000_000_000)
+  const ctx = await seedDomestic(db, wcRateId)
+  t.after(async () => { switchOn = false; await cleanup(db, externalId, ctx) })
+  const duties = await seedDutiesRate(t, db)
+  const extra: Meta = [{ id: 2, key: 'is_vat_exempt', value: 'no' }]
+  const freeShipping = (meta: Meta) => {
+    const p = addSecondRate(domesticPayload(externalId, wcRateId, meta), duties.wcRateId)
+    p.shipping_lines = [{ id: 31, method_title: 'Free', method_id: 'free_shipping', total: '0.00', total_tax: '0.00', taxes: [], meta_data: [] }]
+    p.tax_lines[0]!.shipping_tax_total = '0.00'; p.total = '120.00'; p.total_tax = '20.00'; p.shipping_total = '0.00'; p.shipping_tax = '0.00'
+    return p
+  }
+  // Parked while the second rate could not be resolved (no mapping yet): the same stamp an importer that never looked the rate up wrote.
+  assert.equal((await importWcOrder(freeShipping(extra) as never)).success, true)
+  const orderId = (await db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
+  const held = await db.shoppingSyncLog.findFirstOrThrow({ where: heldSalesInvoiceQueueWhere({ salesOrderId: orderId }) })
+  const parked = (held.payload as unknown as { accountingPayload: Invoice }).accountingPayload
+  assert.match(parked._taxUnreconciled?.reason ?? '', new RegExp(`rate ${duties.wcRateId} \\(on line item "Widget"\\) has no mapping`))
+  // The rate is mapped (as it is in the reported case) and the order delivered again with its number. The hold row is not touched by hand.
+  await duties.map()
+  await importWcOrder(freeShipping([{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...extra]) as never)
+  const after = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  const rows = await db.accountingSyncLog.findMany({ where: { type: 'SALES_INVOICE', referenceId: orderId } })
+  assert.equal(rows.length, 1, after.errorMessage ?? 'released')
+  assert.equal(after.status, 'SYNCED')
+  const sent = rows[0]!.payload as unknown as Invoice & { _paymentAmount?: number }
+  assert.equal(sent._taxUnreconciled, undefined)
+  assert.deepEqual([sent._registerPayment, sent._paymentAmount], [true, 120])
+  assert.deepEqual(sent.lines.map((l) => l.taxType), ['OUTPUT2'], 'the line stays on its own rate')
+})
+
+test('[second rate] an EU IOSS order whose goods line also names the 0% duties rate is treated, not stamped', { skip }, async (t) => {
+  const db = await loadDb()
+  await mockAccounting()
+  switchOn = true
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const wcRateId = 900_000 + Math.floor(Math.random() * 90_000)
+  const externalId = Math.floor(Math.random() * 2_000_000_000)
+  const ctx = await seed(db, wcRateId)
+  t.after(async () => { switchOn = false; await cleanup(db, externalId, ctx) })
+  const duties = await seedDutiesRate(t, db)
+  await duties.map()
+  const result = await importWcOrder(addSecondRate(payload(externalId, wcRateId, [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...PLUGIN('821')]), duties.wcRateId) as never)
+  assert.equal(result.success, true, `import succeeded: ${JSON.stringify(result)}`)
+  const orderId = (await db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
+  const row = await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'SALES_INVOICE', referenceId: orderId } })
+  const invoice = row.payload as unknown as Invoice
+  assert.equal(invoice._taxUnreconciled, undefined, invoice._taxUnreconciled?.reason)
+  assert.equal(invoice._euVatTreatment?.route, 'scheme')
+  assert.equal(total(invoice), 135.66)
+})

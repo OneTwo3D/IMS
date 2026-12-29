@@ -17,7 +17,7 @@ import { owedRests, REST_EVENT_CODES, type RestName } from '@/lib/domain/returns
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
-import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { REFUND_ROOM_ORDER_SELECT, refundLimitsOfOrder } from '@/lib/domain/sales/refund-limits'
 
 type Tx = Prisma.TransactionClient
 
@@ -71,8 +71,8 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
     select: {
-      shippingForeign: true, fxRateToBase: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true,
-      lines: { select: { id: true, qty: true, totalForeign: true } },
+      ...REFUND_ROOM_ORDER_SELECT,
+      lines: { select: { id: true, qty: true, totalForeign: true, taxForeign: true } },
       refunds: {
         where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) },
         select: { returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, totalForeign: true, bookedUnshippedQty: true, ...PAID_UNITS_SELECT } } },
@@ -171,7 +171,7 @@ function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBas
   }
   // The order as a whole: what is left must still cover what the cases owe.
   // Here the refund is net of the order discount (its discount row), so the claims are too.
-  const share = paidShare(claims, refundLimits(claims.order, []).netOrderTotal)
+  const share = paidShare(claims, refundLimitsOfOrder(claims.order, []).netCeiling)
   const claimedAll = claims.cases.reduce((sum, entry) => sum + entry.units.reduce((s, unit) => s + unit.money * (unit.discountable ? share : 1), 0) + entry.owedAmounts.reduce((s, amount) => s + number(amount.agreedNet), 0), 0)
   const total = rows.reduce((sum, row) => sum + row.totalBase, 0)
   if (claimedAll > 0 && total > stillRefundableBase - claimedAll / fx + 0.005) {
@@ -207,9 +207,9 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
     && (entry.createdAt.getTime() - mine.createdAt.getTime() || entry.id.localeCompare(mine.id)) > 0))
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
-    select: { currency: true, totalBase: true, taxBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
+    select: { ...REFUND_ROOM_ORDER_SELECT, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
   })
-  const limits = refundLimits(order, order.refunds)
+  const limits = refundLimitsOfOrder(order, order.refunds)
   const fx = number(claims.order.fxRateToBase) || 1
   const units = (entry: Claims['cases'][number]) => entry.units
   const items = counted.flatMap(units)
@@ -244,12 +244,12 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
   if (myShipping > 0 && shippingClaimed > myShipping && shippingClaimed > shippingLeft + 0.02) refuse(`Only ${shown(shippingLeft - (shippingClaimed - myShipping))} of the shipping is left to claim on this order.`)
   const shipping = Math.min(shippingLeft, shippingClaimed)
   // Stated money is what is paid; a listed price is not.
-  const share = paidShare(claims, limits.netOrderTotal)
+  const share = paidShare(claims, limits.netCeiling)
   const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + shipping + sum(amounts.filter((amount) => amount.kind !== 'SHIPPING').map((amount) => number(amount.agreedNet)))
-  const left = limits.stillRefundable * fx
+  const left = limits.stillRefundableToCeiling * fx
   const listed = sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share
   // What the items of the order still have. Item money can only be paid out of it, beside what is stated of it.
-  const itemsLeft = limits.netOrderTotal * fx - number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
+  const itemsLeft = limits.netCeiling * fx - number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
   const itemsRoom = Math.max(0, itemsLeft - (stated - shipping))
   if (exceeds(stated, Math.min(listed, itemsRoom), left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
   // Goodwill, fees and units are all paid out of what the ITEMS were paid; the shipping's money is not theirs.

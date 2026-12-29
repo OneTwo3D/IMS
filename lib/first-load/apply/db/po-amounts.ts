@@ -80,6 +80,8 @@ export interface FileLineNumbers {
   qty: number
   unitCost: number
   discount: number
+  /** Packs the importer records on a line ordered in a purchase unit; absent for a line in pieces. */
+  packs?: number
 }
 
 /**
@@ -117,6 +119,8 @@ export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileL
     let taxForeign = 0
     let taxBase = 0
     stored.forEach((line, i) => {
+      const packs = file[i]!.packs
+      if (packs === undefined ? line.purchaseUnitId !== null || line.purchaseUnitQty !== null : line.purchaseUnitId === null || line.purchaseUnitQty === null || !exact(line.purchaseUnitQty, packs, 4)) bad.add('line.purchaseUnit')
       const e = expectedLine(file[i]!, line.effectiveRate, po.pricesIncludeVat, fxRaw)
       // The net unit cost to 6 dp, its base twin, the totals and the taxes to the places they are stored: exactly what the importer's arithmetic gives for the file's numbers.
       if (!exact(line.unitCostForeign, e.unitCostForeign, 6)) bad.add('line.unitCostForeign')
@@ -148,7 +152,7 @@ export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileL
     }
   }
   for (const line of stored) {
-    if (line.description !== null || line.purchaseUnitId !== null || line.purchaseUnitQty !== null || num(line.qtyReceived) !== 0 || num(line.qtyReturned) !== 0 || num(line.qtyReopened) !== 0 || num(line.qtyReplaced) !== 0 || num(line.qtyClosedShort) !== 0 || num(line.qtyClosedBilled) !== 0
+    if (line.description !== null || num(line.qtyReceived) !== 0 || num(line.qtyReturned) !== 0 || num(line.qtyReopened) !== 0 || num(line.qtyReplaced) !== 0 || num(line.qtyClosedShort) !== 0 || num(line.qtyClosedBilled) !== 0
       || num(line.landedUnitCostBase) !== 0 || line.reorderEvidence !== null) bad.add('line.defaults')
   }
 

@@ -25,6 +25,7 @@ import { deriveLegacyActiveFromLifecycleStatus, deriveLifecycleStatusFromLegacyA
 import { validateProductStructureChange } from '@/lib/products/type-transforms'
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
+import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import { detectComponentCycle } from '@/lib/products/component-cycle'
 import { normalizeCsvCountryOfOrigin } from '@/lib/products/country-of-origin'
 import {
@@ -85,6 +86,8 @@ import {
   type CsvImportActionResult,
   type CsvImportExecutionResult,
 } from '@/lib/csv-import'
+import { matchPurchaseUnit } from '@/lib/domain/purchasing/purchase-unit-match'
+import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 
 export type ImportResult = CsvImportExecutionResult
 
@@ -392,6 +395,9 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   const createdProductIds = new Set<string>()
   /** Variations whose shown status changed because a row changed their parent's. */
   const followedParent: StatusChange[] = []
+  /** Shop status writes queued by rows; a system-actor import queues none, like its other vendor effects. */
+  const shopQueued: string[] = []
+  const queuesShop = system?.systemImportToken !== SYSTEM_IMPORT
   const updatedProductIds = new Set<string>()
   const categoryIdCache = new Map<string, string>()
   type ProductCategoryResolverClient = Pick<Prisma.TransactionClient, 'productCategory'> | Pick<typeof db, 'productCategory'>
@@ -715,6 +721,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             const statusRequested = updateData.lifecycleStatus as ProductLifecycleStatus | undefined
             let status: ReturnType<typeof lifecycleFields> | null = null
             let shownBefore: ProductLifecycleStatus | null = null
+            let ownBefore: ProductLifecycleStatus | null = null
             if (statusRequested !== undefined || (current.parentId ?? null) !== revalidated.normalizedParentId) {
               const parentStatus = await lockProductStatus(tx, revalidated.normalizedParentId)
               shownBefore = await lockProductStatus(tx, existingProduct.id)
@@ -723,6 +730,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                 select: { lifecycleStatus: true, ownLifecycleStatus: true },
               })
               status = lifecycleFields(statusRequested ?? ownStatusOf(stored), parentStatus)
+              ownBefore = ownStatusOf(stored)
             }
 
             const primaryBefore = categoryName && resolvedCategoryId ? await readPrimaryCategories(tx, [existingProduct.id], [resolvedCategoryId]) : []
@@ -788,6 +796,9 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             // locked defaults can preserve a concurrent type/parent, so the pre-lock values
             // no longer describe the row (Codex review, r3).
             const followed = status && status.lifecycleStatus !== shownBefore ? await rederiveChildren(tx, existingProduct.id) : []
+            if (queuesShop && status && (status.lifecycleStatus !== shownBefore || status.ownLifecycleStatus !== ownBefore)) {
+              shopQueued.push(...await queueShopStatusSync(tx, [existingProduct.id]))
+            }
             return {
               conflict: null,
               status,
@@ -973,7 +984,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               const createCategoryId = await resolveImportedCategoryId(categoryName, tx)
               // The category before the parent row, as in every writer of both.
               await lockTargetCategories(tx, [createCategoryId])
-              return tx.product.create({
+              const row = await tx.product.create({
                 data: {
                   ...createData,
                   categoryId: createCategoryId,
@@ -981,6 +992,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                   ...await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, lifecycleStatus),
                 },
               })
+              if (queuesShop) shopQueued.push(...await queueShopStatusSync(tx, [row.id]))
+              return row
             })
         if (created === 'parent-moved' || created === 'parent-not-variable') {
           result.errors.push(
@@ -1365,6 +1378,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     scheduleProductImportShoppingSync(touchedProducts)
     await runStatusChangeSideEffects(followedParent, { warehouse: warehouseSync })
+    await kickShopStatusSync(shopQueued)
     revalidatePath('/inventory')
   }
   if (result.errors.length > 0 && result.created === 0 && result.updated === 0) {
@@ -2336,6 +2350,9 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const suppliers = await db.supplier.findMany({ select: { id: true, name: true, currency: true } })
   const supplierMap = new Map(suppliers.map((s) => [s.name.toUpperCase(), s]))
   const warehouses = await db.warehouse.findMany({ select: { id: true, code: true, name: true, availableForPurchaseOrders: true } })
+  // Read only for a file that names a pack unit on some row.
+  const namesUnits = rows.some((row) => readCsvValue(row, 'purchaseUnit', 'purchaseunit').trim() !== '')
+  const activeUnits = namesUnits ? await db.purchaseUnit.findMany({ where: { active: true }, select: { id: true, name: true, conversionFactor: true } }) : []
   const warehouseCodeToId = new Map(warehouses.map((w) => [w.code.toUpperCase(), w.id]))
   const warehouseById = new Map(warehouses.map((w) => [w.id, w]))
   const taxRates = (await db.taxRate.findMany({
@@ -2375,7 +2392,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     orderCostDescription?: string
     orderCostKind?: 'SHIPPING'
     invalid: boolean
-    lines: { productId: string; sku: string; productName: string; qty: number; unitCostForeign: number; discountAmount?: number; discountStr?: string; taxRateId?: string; expectedDelivery?: string }[]
+    lines: { productId: string; sku: string; productName: string; qty: number; unitCostForeign: number; discountAmount?: number; discountStr?: string; taxRateId?: string; expectedDelivery?: string; purchaseUnitId?: string; purchaseUnitQty?: number }[]
   }>()
 
   for (let i = 0; i < rows.length; i++) {
@@ -2474,6 +2491,18 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     if ((orderCostForeign === undefined) !== (orderCostDescription === undefined)) { refuseRow(`orderCostForeign and orderCostDescription go together`); continue }
     if (orderCostKind !== '' && (orderCostKind !== 'SHIPPING' || orderCostForeign === undefined)) { refuseRow(`orderCostKind must be SHIPPING or blank (blank without a cost)`); continue }
 
+    // The pack the line was ordered in. `qty` and the unit cost stay per piece; a unit that cannot be matched exactly is refused, never dropped.
+    const unitName = readCsvValue(row, 'purchaseUnit', 'purchaseunit').trim()
+    const unitFactorCell = readCsvValue(row, 'purchaseUnitFactor', 'purchaseunitfactor').trim()
+    let pack: { purchaseUnitId: string; purchaseUnitQty: number } | undefined
+    if (unitName !== '' || unitFactorCell !== '') {
+      const factor = unitFactorCell === '' ? null : Number(unitFactorCell)
+      if (unitName === '' || (factor !== null && !(Number.isFinite(factor) && factor > 0))) { refuseRow(`purchaseUnitFactor must be a number above zero, beside a purchaseUnit`); continue }
+      const match = matchPurchaseUnit(unitName, factor, activeUnits)
+      if ('error' in match) { refuseRow(match.error); continue }
+      pack = { purchaseUnitId: match.id, purchaseUnitQty: roundQuantity(toDecimal(qty).div(match.factor), 4).toNumber() }
+    }
+
     const groupCandidate = {
       importKey: explicitKey || undefined,
       supplierId: supplier.id,
@@ -2530,6 +2559,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       discountStr: readCsvValue(row, 'lineDiscountStr', 'discountStr', 'linediscountstr').trim() || undefined,
       taxRateId: resolvedLineTaxRateId,
       expectedDelivery: lineExpectedDelivery || undefined,
+      ...pack,
     })
   }
 

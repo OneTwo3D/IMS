@@ -2142,7 +2142,8 @@ with what Xero computes from the types sent.
 For **WooCommerce orders** the import also refuses, at import time, an order that moved money on a tax rate IMS cannot post under: a
 WooCommerce rate id with **no mapping** (IMS used to substitute the default rate with a warning), or one mapped to an **inactive** IMS
 rate. "Moved money" means a line (item, shipping or fee) naming the rate has a non-zero net or tax, or the order's `tax_lines` carries
-tax under it. The order is imported, but its invoice is marked and **refused at the poster** (and no payment is registered against it) with
+tax under it. Every rate named that way is checked against its own mapping, including a second rate on an item or fee line (a 0% duties
+rate beside the VAT rate, for example); only the first rate on a line decides the tax type that line posts on. The order is imported, but its invoice is marked and **refused at the poster** (and no payment is registered against it) with
 the rates named in the message and on the activity log (*wc_invoice_tax_does_not_reconcile*). Map the rate to an active IMS rate with a
 real accounting tax type, then re-import the order.
 

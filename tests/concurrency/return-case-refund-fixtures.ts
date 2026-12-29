@@ -259,3 +259,25 @@ export async function assertFinished(w: CaseRefundWorld, expected: { sent: numbe
     label,
   )
 }
+
+/**
+ * One unit per line at these net prices, the VAT of each line (and of shipping) rounded by itself, as the shop rounds it. `lineTax` is
+ * for prices entered with VAT: 24.99 is 20.83 and 4.16.
+ */
+export async function lineRounded(w: CaseRefundWorld, nets: number[], vat: number, digits: number, shippingNet = 0, lineTax?: number) {
+  const round = (value: number) => Number(value.toFixed(digits))
+  for (const [index, net] of nets.entries()) {
+    const tax = lineTax ?? round(net * vat)
+    await w.db.salesOrderLine.update({ where: { id: w.lines[index]! }, data: { unitPriceForeign: net, unitPriceBase: net, totalForeign: net, totalBase: net, taxForeign: tax, taxBase: tax } })
+  }
+  const net = round(nets.reduce((sum, value) => sum + value, 0))
+  const tax = round(nets.reduce((sum, value) => sum + (lineTax ?? round(value * vat)), 0) + round(shippingNet * vat))
+  const total = round(net + shippingNet + tax)
+  await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: {
+    subtotalForeign: net, subtotalBase: net, shippingForeign: shippingNet, shippingBase: shippingNet, taxForeign: tax, taxBase: tax, totalForeign: total, totalBase: total,
+  } })
+  await w.batch()
+  await w.ship(nets.map(() => 1))
+  await w.batch()
+  return total
+}

@@ -57,6 +57,7 @@ function fakeQoblex(pull: QoblexPull, options: { pageSize?: number; afterFirstPa
     const q = parsed.searchParams
     switch (parsed.pathname) {
       case '/v1/account/locations': return json(pull.locations)
+      case '/v1/account/units_of_measure': return json({ enable_unit_measurements: true, units: pull.units ?? [] })
       case '/v1/tax_classes': return json(pull.taxClasses)
       case '/v1/products': return paged(parsed.pathname, [...pull.products].sort((x, y) => x.id - y.id), 'products', new URLSearchParams([...q].filter(([k]) => k !== 'sort_by')))
       case '/v1/products/overview': {
@@ -316,12 +317,12 @@ test('the stock, bundles and contacts maps the snapshot writes are byte for byte
   same(QOBLEX_CONTACTS_MAP, 'qoblex-contacts.map.json')
 })
 
-test('the incoming-stock map the snapshot writes is the hand-export map plus the `Ship To` column (the destination, instead of the MIL1 constant) and the three order cost columns', () => {
+test('the incoming-stock map the snapshot writes is the hand-export map plus the `Ship To` column (the destination, instead of the MIL1 constant), the three order cost columns and the two pack columns', () => {
   type Dataset = { expectedHeaders: string[]; columns: Record<string, string>; constants?: Record<string, string>; valueMaps: Record<string, Record<string, string>> }
   const dataset = (text: string) => (JSON.parse(text) as { datasets: Record<string, Dataset> }).datasets['purchase-order-lines']
   const hand = dataset(QOBLEX_INCOMING_STOCK_MAP)
   const api = dataset(QOBLEX_API_INCOMING_STOCK_MAP)
-  assert.deepEqual(api.expectedHeaders, [...hand.expectedHeaders, 'Ship To', 'Order Cost', 'Order Cost Description', 'Order Cost Kind'])
+  assert.deepEqual(api.expectedHeaders, [...hand.expectedHeaders, 'Ship To', 'Order Cost', 'Order Cost Description', 'Order Cost Kind', 'Purchase Unit', 'Pieces per Unit'])
   assert.equal(api.columns.destinationWarehouseCode, 'Ship To')
   assert.deepEqual(api.valueMaps.destinationWarehouseCode, { '1 MIL1': 'MIL1', '3 Restock': 'RES', '': '' })
   assert.equal(api.constants, undefined)
@@ -329,7 +330,7 @@ test('the incoming-stock map the snapshot writes is the hand-export map plus the
   const apiColumns = { ...api.columns }
   delete apiColumns.destinationWarehouseCode
   assert.deepEqual([apiColumns.orderCostForeign, apiColumns.orderCostDescription, apiColumns.orderCostKind], ['Order Cost', 'Order Cost Description', 'Order Cost Kind'])
-  for (const column of ['orderCostForeign', 'orderCostDescription', 'orderCostKind']) delete apiColumns[column]
+  for (const column of ['orderCostForeign', 'orderCostDescription', 'orderCostKind', 'purchaseUnit', 'purchaseUnitFactor']) delete apiColumns[column]
   assert.deepEqual(apiColumns, hand.columns)
   const apiValueMaps = { ...api.valueMaps }
   delete apiValueMaps.destinationWarehouseCode
@@ -538,7 +539,7 @@ function withCostLines(change: (order: QoblexPull['purchaseOrders'][number]) => 
   return pull
 }
 
-const po900Cells = (pull: QoblexPull) => parseCsvStrict(buildIncomingStock(pull).text.slice(1)).rows.filter((r) => r.cells[5] === 'PO900').map((r) => [r.cells[6], ...r.cells.slice(14)])
+const po900Cells = (pull: QoblexPull) => parseCsvStrict(buildIncomingStock(pull).text.slice(1)).rows.filter((r) => r.cells[5] === 'PO900').map((r) => [r.cells[6], ...r.cells.slice(14, -2)])
 
 test('incoming stock: an open order\'s shipping and discount lines are carried as one net amount with their names, on every line', () => {
   const carried = ['Approved', '25.5', 'Shipping 30.00 less discount 4.50', 'SHIPPING']
@@ -618,7 +619,7 @@ test('the command pulls with GET requests only, writes native files, maps, a pre
   assert.equal(provenance.origin, 'https://api.qoblex.com')
   assert.equal(provenance.requests, result.seen.length)
   assert.deepEqual(provenance.endpoints.map((e: { path: string; records: number }) => [e.path, e.records]), [
-    ['/v1/account/locations', 6], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/products/overview', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
+    ['/v1/account/locations', 6], ['/v1/account/units_of_measure', 0], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/products/overview', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
   ])
   assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'], untrackedVariants: 0, blankCostWithStock: 1, zeroCostSkusApplied: [], zeroCostSkusUnused: [], fullyReceivedVariantNotListed: 0, fullyReceivedCostNotValid: 0, openOrdersWithoutTotal: 0 })
   assert.deepEqual(provenance.rows, { 'stock-on-hand': 10, bundles: 5, 'incoming-stock': 4, contacts: 3 })
@@ -1152,4 +1153,31 @@ test('--zero-cost-skus entries that matched nothing are printed, and the counts 
   assert.equal(result.code, 0, result.stderr)
   assert.match(result.stdout, /WARNING: 1 SKU\(s\) in the --zero-cost-skus list matched no variant with stock and no cost: SYN-NOPE/)
   assert.match(result.stdout, /tracked variants with stock and no cost, written with a BLANK cost[^\n]*: 0; untracked variants written as non-inventory: 1/)
+})
+
+test('a line ordered in packs reaches the prepared purchase-order file in pieces, with its unit', async () => {
+  const prepared = async (inPacks: boolean) => {
+    const pull = loadPull()
+    pull.variants = pull.variants.filter((v) => !['SYN-6001', 'SYN-7001', 'SYN-2000-01'].includes(v.sku!))
+    if (inPacks) {
+      pull.units = [{ name: 'pk2', quantity: 2, base_measurement: 'Each' }]
+      pull.purchaseOrders[0].line_items![0]!.quantity_unit = 'pk2'
+    }
+    const dir = fresh('packs')
+    assert.equal((await snapshotCli(['--out', dir, ...imsArgs(), '--as-of', '2026-10-08', '--zero-cost-skus', zeroCostFile()], pull)).code, 0)
+    const out = fresh('packs-out')
+    const result = await prepare(path.join(dir, MANIFEST_FILE), ['--out', out])
+    const file = readdirSync(out).find((f) => f.includes('purchase-orders'))
+    assert.ok(file, result.stdout + result.stderr)
+    const parsed = parseCsvStrict(readFileSync(path.join(out, file), 'utf8'))
+    return parsed.rows.filter((r) => r.cells[parsed.header.indexOf('orderKey')] === 'QBX-PO900').map((r) => Object.fromEntries(parsed.header.map((h, i) => [h, r.cells[i]])))
+  }
+  const [plain, packs] = [await prepared(false), await prepared(true)]
+  assert.equal(packs.length, plain.length)
+  const sorted = (rows: Array<Record<string, string>>) => [...rows].sort((a, b) => a.sku.localeCompare(b.sku))
+  const [before, after] = [sorted(plain), sorted(packs)]
+  const changed = after.findIndex((r) => r.purchaseUnit !== '')
+  assert.ok(changed >= 0, 'one line is in packs')
+  assert.deepEqual([after[changed].purchaseUnit, after[changed].purchaseUnitFactor, Number(after[changed].qty), Number(after[changed].unitCostForeign)], ['pk2', '2', Number(before[changed].qty) * 2, Number(before[changed].unitCostForeign) / 2])
+  for (const [index, row] of after.entries()) if (index !== changed) assert.deepEqual(row, before[index])
 })

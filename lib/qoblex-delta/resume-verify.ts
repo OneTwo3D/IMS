@@ -33,7 +33,7 @@ export interface ExistingGoodsOrder {
   destinationWarehouseId: string | null
   /** The order's additional costs (shipping, discount) as one figure. */
   directFreightForeign: DecimalInput
-  lines: Array<{ productId: string; qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput }>
+  lines: Array<{ productId: string; qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput; /** The pack the line was ordered in; null for pieces. */ purchaseUnitId: string | null; purchaseUnitQty: DecimalInput | null }>
 }
 
 export interface WantedGoodsOrder {
@@ -45,11 +45,11 @@ export interface WantedGoodsOrder {
   /** The net of the Qoblex order's cost lines, which the sync writes as an additional cost; 0 without one. */
   additionalCostForeign: number
   /** The line inputs the sync hands to `createPurchaseOrder`: the price and discount are in the order's own tax convention. */
-  lines: Array<{ productId: string; qty: number; unitCostForeign: number; discountAmount: number }>
+  lines: Array<{ productId: string; qty: number; unitCostForeign: number; discountAmount: number; purchaseUnitId?: string; purchaseUnitQty?: number }>
 }
 
 /**
- * Supplier, currency, lines, quantities and prices. A price is compared as the line's amount after its discount, in the convention Qoblex gives it (with tax
+ * Supplier, currency, lines, quantities, prices and purchase units. A price is compared as the line's amount after its discount, in the convention Qoblex gives it (with tax
  * when the order's prices include tax, so a tax rate changed in IMS since does not read as a difference), to the precision the line totals are stored at.
  */
 export function goodsOrderMismatch(existing: ExistingGoodsOrder, wanted: WantedGoodsOrder): string | null {
@@ -61,14 +61,16 @@ export function goodsOrderMismatch(existing: ExistingGoodsOrder, wanted: WantedG
   if (!toDecimal(existing.discountAmount).isZero()) return 'it has an order discount'
   if (!(Math.abs(toDecimal(existing.directFreightForeign).toNumber() - wanted.additionalCostForeign) <= 0.0001)) return 'the shipping and discount costs differ'
   if (existing.lines.length !== wanted.lines.length) return `IMS has ${existing.lines.length} line(s), Qoblex has ${wanted.lines.length}`
-  type Row = { productId: string; qty: number; amount: number }
-  const sorted = (rows: Row[]) => rows.sort((a, b) => a.productId.localeCompare(b.productId) || a.qty - b.qty || a.amount - b.amount)
-  const have = sorted(existing.lines.map((l) => ({ productId: l.productId, qty: atScale(l.qty).toNumber(), amount: toDecimal(l.totalForeign).plus(existing.pricesIncludeVat ? toDecimal(l.taxForeign) : 0).toNumber() })))
-  const want = sorted(wanted.lines.map((l) => ({ productId: l.productId, qty: atScale(l.qty).toNumber(), amount: Math.max(0, l.qty * l.unitCostForeign - l.discountAmount) })))
+  type Row = { productId: string; qty: number; amount: number; pack: string }
+  const packOf = (id: string | null | undefined, packs: DecimalInput | null | undefined) => (id == null ? '' : `${id}=${packs == null ? '' : atScale(packs).toNumber()}`)
+  const sorted = (rows: Row[]) => rows.sort((a, b) => a.productId.localeCompare(b.productId) || a.qty - b.qty || a.amount - b.amount || a.pack.localeCompare(b.pack))
+  const have = sorted(existing.lines.map((l) => ({ productId: l.productId, qty: atScale(l.qty).toNumber(), amount: toDecimal(l.totalForeign).plus(existing.pricesIncludeVat ? toDecimal(l.taxForeign) : 0).toNumber(), pack: packOf(l.purchaseUnitId, l.purchaseUnitQty) })))
+  const want = sorted(wanted.lines.map((l) => ({ productId: l.productId, qty: atScale(l.qty).toNumber(), amount: Math.max(0, l.qty * l.unitCostForeign - l.discountAmount), pack: packOf(l.purchaseUnitId, l.purchaseUnitQty) })))
   for (const [index, w] of want.entries()) {
     const h = have[index]
     if (h.productId !== w.productId || h.qty !== w.qty) return 'the products or quantities differ'
     if (!(Math.abs(h.amount - w.amount) <= 0.0001)) return 'the prices differ'
+    if (h.pack !== w.pack) return 'the purchase units differ'
   }
   return null
 }

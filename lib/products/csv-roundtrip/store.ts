@@ -6,6 +6,7 @@ import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
 import { lockStatusFamilies, ownStatusOf, rederiveProducts, type StatusChange } from '@/lib/products/status-inheritance'
+import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import type { ProductCsvColumn } from '@/lib/products/csv-roundtrip/columns'
 import type { FieldChange, PlanLookups, RoundTripProduct } from '@/lib/products/csv-roundtrip/plan'
 
@@ -211,6 +212,7 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
       }
       let refusals: Array<{ id: string; message: string }> = []
       let inherited: StatusChange[] = []
+      let shopQueued: string[] = []
       const moved: Array<[string, Date]> = []
       // Tried once more after a deadlock: the batch is one transaction with nothing outside it.
       const returned = await retryOnceOnDeadlock(() => client.$transaction(async (tx) => {
@@ -263,6 +265,7 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
           // The children's `updatedAt` as they were, so a later batch of this run can still write them.
           const before = await tx.product.findMany({ where: { parentId: { in: statusIds } }, select: { id: true, updatedAt: true } })
           inherited = (await rederiveProducts(tx, statusIds)).inherited
+          shopQueued = await queueShopStatusSync(tx, statusIds)
           const changed = new Set(inherited.map((change) => change.id))
           if (changed.size > 0) {
             const after = await tx.product.findMany({ where: { id: { in: [...changed] } }, select: { id: true, updatedAt: true } })
@@ -280,6 +283,7 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         return rows
       }, { timeout: 60_000, maxWait: 10_000 }))
       for (const [key, updatedAt] of moved) movedByUs.set(key, updatedAt)
+      await kickShopStatusSync(shopQueued)
       if (inherited.length > 0) {
         // Loaded here: the side effects reach the shop facade, which this module's readers do not need.
         const { runStatusChangeSideEffects } = await import('@/lib/products/status-change-effects')

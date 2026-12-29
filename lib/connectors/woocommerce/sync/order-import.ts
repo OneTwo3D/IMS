@@ -11,7 +11,7 @@ import { readWcLineCustomsUnitValue } from './duty-tax-mirror'
 import { mirrorIossFromRegime } from './duty-tax-regime-mirror'
 import { heldOrderInvoiceObligation } from './held-order-invoice-obligation'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, laterCursor, statusListCovers, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
-import { describeWcRateMoneyRefusal, findWcRateMoneyProblems } from '@/lib/domain/accounting/wc-rate-money-refusal'
+import { describeWcRateMoneyRefusal, findWcRateMoneyProblems, wcRatesThatMovedMoney } from '@/lib/domain/accounting/wc-rate-money-refusal'
 import { orderIsErasedInTx, scrubContactInAccountingPayload } from '@/lib/domain/erasure/erase-personal-data'
 import { WC_RECEIPT_NOTE_IMPORTED_PAID, WC_RECEIPT_NOTE_PAID_LATER, WC_RECEIPT_NOTE_PAID_LATER_PARTIAL } from '@/lib/domain/erasure/order-state'
 import { isWcOrderAnonymised, wcPayloadCarriesIdentity } from './anonymisation'
@@ -45,7 +45,7 @@ import { surfaceWcOrderEditDrift } from './order-edit-drift'
 import { drainDeferredWcOrderDivergences, noteDrainOutcome, rerunDeferredWcOrderDivergence, surfaceWcOrderDivergence } from './order-divergence'
 import {
   mapWcAddress, upsertCustomer, mapWcLineItems, logWcUnmatchedLines,
-  mapWcFeeLines, readWclcOrderComponents, mapWcShipping, resolveWcTaxRateById, collectingUnmappedWcRates, getFxRateToBase, isMissingFxRateError,
+  mapWcFeeLines, readWclcOrderComponents, mapWcShipping, resolveWcTaxRateById, findMappedWcTaxRate, collectingUnmappedWcRates, getFxRateToBase, isMissingFxRateError,
   readWcCustomerVat, resolveWcOrderLevelDiscount,
   type MappedLine,
 } from './field-mapping'
@@ -787,6 +787,14 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   for (const id of distinctWcRateIds) {
     wcResolvedById.set(id, await resolveWcTaxRateById(id))
   }
+  // THE RATES THE MONEY CHECK ASKS ABOUT: the map above, plus every other rate that moved money (a second rate on an item or fee line), listed by the check's own function so the two cannot drift apart.
+  // Kept apart because `wcResolvedById` also decides the order default, the shipping type and each line's rate, which an extra rate must not change. An unmapped one is left out, which the check reports.
+  const moneyCheckRates = new Map(wcResolvedById)
+  for (const { wcRateId } of wcRatesThatMovedMoney(wcOrder)) {
+    if (moneyCheckRates.has(wcRateId)) continue
+    const mapped = await findMappedWcTaxRate(wcRateId)
+    if (mapped) moneyCheckRates.set(wcRateId, mapped)
+  }
 
   const orderLevelRates = wcOrder.tax_lines
     .map((line) => wcResolvedById.get(line.rate_id))
@@ -911,7 +919,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   // What the resolver had to choose between, on the lines it priced (a fallback line is in `taxFallbackLines`). Recorded on the order; never a reason to block or hold it.
   const taxChoiceWarnings = [...new Set(lineTaxResolved.flatMap((resolved, idx) =>
     lineSources[idx] === 'category' && 'warning' in resolved && resolved.warning ? [resolved.warning] : []))]
-  return { taxChoiceWarnings, wcResolvedById, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
+  return { taxChoiceWarnings, wcResolvedById, moneyCheckRates, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }
 
 export type WcOrderTaxResolution = Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>
@@ -2306,7 +2314,7 @@ export function reconcileWcDocumentWithOrder(
   ], currency)
   // A rate that moved money and is unmapped or inactive (lib/domain/accounting/wc-rate-money-refusal.ts) stamps the document as surely as a tax
   // mismatch does: same refusal at the poster, and no payment registered against a document that will not post.
-  const rateMoneyRefusal = describeWcRateMoneyRefusal(String(wcOrder.number), findWcRateMoneyProblems(wcOrder, wcResolvedById))
+  const rateMoneyRefusal = describeWcRateMoneyRefusal(String(wcOrder.number), findWcRateMoneyProblems(wcOrder, resolution.moneyCheckRates))
   const taxMismatchReason = !shippingTax.resolved || !documentTaxReconciliation.reconciles
     ? `The tax the accounting document would produce does not match the tax WooCommerce charged on order `
       + `${wcOrder.number}, so the invoice would not total the order's ${wcOrder.total}. `

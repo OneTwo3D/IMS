@@ -26,7 +26,7 @@ const GRANTS = { MINTSOFT_WRITE_ALLOWED: 'https://api.mintsoft.example|89', WC_W
 const XERO_GRANT = { XERO_WRITE_ALLOWED_TENANT: 'tenant-1' }
 const ENFORCE = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }
 const SETTINGS_ON = new Map<string, string>([
-  ['xero_sync_enabled', 'true'], ['xero_daily_batch_enabled', 'true'], ['wc_stock_sync_enabled', 'true'], ['wc_fx_push_enabled', 'true'],
+  ['xero_sync_enabled', 'true'], ['xero_daily_batch_enabled', 'true'], ['wc_stock_sync_enabled', 'true'], ['wc_sync_product_enabled', 'true'], ['wc_fx_push_enabled', 'true'],
   ['trackship_refire_enabled', 'true'], ['mintsoft_parent_sku_delete_enabled', 'true'], ['wc_invoice_document_enabled', 'true'],
   ['wc_invoice_note_enabled', 'true'], ['wc_withdrawal_outcome_enabled', 'true'],
 ])

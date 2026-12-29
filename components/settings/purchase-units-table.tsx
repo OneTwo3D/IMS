@@ -107,10 +107,13 @@ export function PurchaseUnitsTable({ units }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [editing, setEditing] = useState<PurchaseUnitRow | null | undefined>(undefined)
+  const [toggleError, setToggleError] = useState('')
 
   function handleToggle(u: PurchaseUnitRow) {
     startTransition(async () => {
-      await updatePurchaseUnit(u.id, { active: !u.active })
+      setToggleError('')
+      const result = await updatePurchaseUnit(u.id, { active: !u.active })
+      if (!result.success) setToggleError(result.error ?? 'Save failed')
       router.refresh()
     })
   }
@@ -125,6 +128,8 @@ export function PurchaseUnitsTable({ units }: Props) {
           <Plus className="h-3 w-3 mr-1" />Add Unit
         </Button>
       </div>
+
+      {toggleError && <p className="text-destructive text-sm">{toggleError}</p>}
 
       {units.length === 0 ? (
         <p className="text-sm text-muted-foreground py-2">No purchase units defined yet.</p>

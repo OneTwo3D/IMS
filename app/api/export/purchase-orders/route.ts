@@ -32,6 +32,9 @@ const HEADERS = [
   'orderCostForeign',
   'orderCostDescription',
   'orderCostKind',
+  // The pack the line was ordered in (blank for pieces); qty and unitCostForeign are always per piece.
+  'purchaseUnit',
+  'purchaseUnitFactor',
 ]
 const REQUIRED_HEADERS = ['supplierName', 'sku', 'qty', 'unitCostForeign']
 
@@ -60,6 +63,7 @@ export async function GET(req: NextRequest) {
           qty: true,
           ...(canSeeCosts ? { unitCostForeign: true, discountAmount: true, discountStr: true } : {}),
           expectedDelivery: true,
+          purchaseUnit: { select: { name: true, conversionFactor: true, active: true } },
           taxRate: { select: { name: true, rate: true } },
           product: { select: { sku: true } },
         },
@@ -104,6 +108,9 @@ export async function GET(req: NextRequest) {
         notes: po.notes ?? '',
         createdOn: po.createdAt.toISOString().slice(0, 10),
         ...orderCost,
+        // An inactive unit is left out: the importer matches active units only.
+        purchaseUnit: l.purchaseUnit?.active ? l.purchaseUnit.name : '',
+        purchaseUnitFactor: l.purchaseUnit?.active ? Number(l.purchaseUnit.conversionFactor) : '',
       })
     }
   }

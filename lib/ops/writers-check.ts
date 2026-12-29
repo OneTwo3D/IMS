@@ -136,6 +136,7 @@ export const IMS_WRITER_SWITCHES: readonly Switch[] = [
   { key: 'mintsoft.supplier.create', trigger: 'operator', requires: [{ plugin: 'mintsoft' }, { settingTrue: 'mintsoft_supplier_create_enabled', defaultValue: 'false' }] },
   { key: 'woocommerce.stock', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }, { settingTrue: 'wc_stock_sync_enabled', defaultValue: 'false' }] },
   { key: 'woocommerce.product.meta', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }] },
+  { key: 'woocommerce.product.status', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }, { settingTrue: 'wc_sync_product_enabled', defaultValue: 'false' }] },
   { key: 'woocommerce.order.status', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }] },
   { key: 'woocommerce.order.tracking', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }] },
   { key: 'woocommerce.order.partial-shipment', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }] },
