@@ -287,7 +287,7 @@ async function withShipping(s: Awaited<ReturnType<typeof scenario>>, spec: Order
 }
 async function offered(s: Awaited<ReturnType<typeof scenario>>, orderId: string) {
   const { refundLeftToOffer } = await import('../../lib/domain/sales/refund-left-to-offer')
-  const order = await s.db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { refunds: { where: { deletedAt: null }, include: { lines: true } } } })
+  const order = await s.db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true, refunds: { where: { deletedAt: null }, include: { lines: true } } } })
   return refundLeftToOffer(order, order.refunds)
 }
 const shippingRefund = (s: Awaited<ReturnType<typeof scenario>>, orderId: string, net: number, fx = 1) => s.createSalesOrderRefund(s.db, {
