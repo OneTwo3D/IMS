@@ -1058,7 +1058,7 @@ test('the import of product master data', { skip }, async (t) => {
 
     const cases: [string, (at: string) => void, boolean][] = [
       ['nofile', () => {}, true],
-      ['redirect', (at) => { redirects.set(at, 'https://elsewhere.example.test/x.png') }, true],
+      ['redirect', (at) => { redirects.set(at, 'https://elsewhere.example.test/x.png') }, false],
       ['corrupt', (at) => { pictures.set(at, Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.from('broken')])) }, true],
       ['server', (at) => { statuses.set(at, 503) }, false],
       ['maintenance', (at) => { pictures.set(at, Buffer.from('<!DOCTYPE html><html><body>Briefly unavailable</body></html>')) }, false],
@@ -2338,6 +2338,9 @@ test('the import of product master data', { skip }, async (t) => {
     const suffixed = `${own}-${w.sku('V1').toLowerCase()}`
     assert.deepEqual([moved.run.failed, moved.findings.slugTaken], [[], []])
     assert.deepEqual([(await copies(z)).en!.slug, await variantSlugs()], [own, suffixed])
+    // The variant is published at that address already, and the import does not publish again: Z has the slug and waits for the address (R302).
+    assert.equal(await publications(z), 0)
+    assert.equal(listedUnder(moved.run.addressTaken, w.sku('Z')).length, 1)
     let before = await contents()
     assert.equal((await w.run()).written, 0)
     await unchanged(before)
@@ -2362,6 +2365,140 @@ test('the import of product master data', { skip }, async (t) => {
     assert.deepEqual(result.run.failed, [])
     assert.ok(result.findings.sameCode.length > 0 && result.needsPerson > 0)
     assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply', '--product', w.sku('A')] }), 6)
+  })
+
+  await t.test('R299: what only a person can put right is decided by the plan, and no run of it is a failure', async () => {
+    const w = await world()
+    const { shop, sku, RUN } = w
+    const taxonomy = `pa_${RUN}`
+    shop.attribute(taxonomy, `${RUN} Colour`)
+    const red = shop.term(taxonomy, { en: 'Red' })
+    const brand = shop.term('pwb-brand', { en: `${RUN} Acme` })
+    const category = shop.term('product_cat', { en: `${RUN} Spools` })
+    await w.make('A')
+    const a = shop.family({ sku: sku('A'), brand_ids: [brand.en], category_ids: [category.en], attributes: [shop.uses(taxonomy, [red.en!]), shop.uses(`${RUN} Length`, ['1 m'])] }, ['en'])
+    await w.run()
+
+    // Used for variations now, while in use; an attribute stored as text used for variations; a parent category without an English term.
+    const parent = await w.make('V', { type: 'VARIABLE' })
+    await w.make('V1', { type: 'VARIANT', parentId: parent })
+    const v = shop.family({ sku: sku('V'), attributes: [shop.uses(taxonomy, [red.en!], true)] }, ['en'])
+    shop.variations(v.en!, [{ sku: sku('V1'), description: '<p>One</p>', variation_values: [{ key: taxonomy, taxonomy, term_id: red.en, value: 'red' }] }])
+    const long = await w.make('L', { type: 'VARIABLE' })
+    shop.family({ sku: sku('L'), attributes: [shop.uses(`${RUN} Length`, ['1 m'], true)] }, ['en'])
+    const german = shop.term('product_cat', { de: `${RUN} Nur` })
+    const child = shop.term('product_cat', { en: `${RUN} Child` })
+    for (const term of shop.shop.terms as { id: string; parent_id: string | null }[]) if (term.id === child.en) term.parent_id = german.de!
+    const filed = await w.make('F')
+    shop.family({ sku: sku('F'), category_ids: [child.en] }, ['en'])
+    // Deleted in the shop and made again under another name with the same slug: brand and category.
+    const slugOf = (id: string) => (shop.shop.terms as { id: string; slug: string }[]).find((term) => term.id === id)!.slug
+    const [brandSlug, categorySlug] = [slugOf(brand.en!), slugOf(category.en!)]
+    shop.shop.terms = (shop.shop.terms as { id: string }[]).filter((term) => term.id !== brand.en && term.id !== category.en)
+    const newBrand = shop.term('pwb-brand', { en: `${RUN} Other` }, { slug: brandSlug })
+    const newCategory = shop.term('product_cat', { en: `${RUN} Reels` }, { slug: categorySlug })
+    Object.assign(shop.raw(a.en!), { brand_ids: [newBrand.en], category_ids: [newCategory.en] })
+
+    for (const round of [1, 2]) {
+      const result = await w.run()
+      assert.deepEqual([result.run.failed, result.run.busy], [[], []], `round ${round}`)
+      assert.equal(result.findings.storedRefused.length, 2, JSON.stringify(result.findings.storedRefused))
+      assert.equal(result.findings.slugTaken.length, 2, JSON.stringify(result.findings.slugTaken))
+      assert.ok(listedUnder(result.findings.notAssigned, sku('L')).length > 0)
+      assert.ok(listedUnder(result.findings.notAssigned, sku('F')).length > 0)
+      if (round === 2) assert.equal(result.written, 0, JSON.stringify(result.run))
+    }
+    assert.deepEqual([await publications(parent), await publications(long), await publications(filed)], [1, 0, 0])
+    assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply'] }), 6)
+  })
+
+  await t.test('R299, the parent: where one value of its attribute is refused, its variants are not tried with that attribute', async () => {
+    const w = await world()
+    const { shop, sku, RUN } = w
+    const taxonomy = `pa_${RUN}`
+    shop.attribute(taxonomy, `${RUN} Config`)
+    // Two labels with one code, and a third that is fine.
+    const [plus, bare, fine] = [shop.term(taxonomy, { en: 'Mis Cfg' }), shop.term(taxonomy, { en: 'Mis-Cfg' }), shop.term(taxonomy, { en: 'Plain' })]
+    const parent = await w.make('V', { type: 'VARIABLE' })
+    const variants = [await w.make('V1', { type: 'VARIANT', parentId: parent }), await w.make('V2', { type: 'VARIANT', parentId: parent }), await w.make('V3', { type: 'VARIANT', parentId: parent })]
+    const v = shop.family({ sku: sku('V'), attributes: [shop.uses(taxonomy, [plus.en!, bare.en!, fine.en!], true)] }, ['en'])
+    shop.variations(v.en!, [plus, bare, fine].map((term, index) => ({ sku: sku(`V${index + 1}`), description: `<p>${index}</p>`, variation_values: [{ key: taxonomy, taxonomy, term_id: term.en, value: `v${index}` }] })))
+    for (const round of [1, 2]) {
+      const result = await w.run()
+      assert.deepEqual([result.run.failed, result.run.busy], [[], []], `round ${round}`)
+      assert.equal(listedUnder(result.findings.notAssigned, sku('V')).length, 1, JSON.stringify(result.findings.notAssigned))
+      assert.equal(result.findings.notAssigned.length, 1)
+      // The variant whose own value is fine has no line of its own: the parent's says why.
+      assert.equal(listedUnder(result.findings.noValues, sku('V3')).length, 0, JSON.stringify(result.findings.noValues))
+      if (round === 2) assert.equal(result.written, 0, JSON.stringify(result.run))
+    }
+    for (const variant of variants) assert.deepEqual(await assigned(variant), [])
+    assert.deepEqual(await Promise.all([parent, ...variants].map(publications)), [0, 0, 0, 0])
+    assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply'] }), 6)
+  })
+
+  await t.test('R300: a merged term renamed again becomes a value of its own, on the products that name it; where all are renamed nothing is written', async () => {
+    const w = await world()
+    const { shop, sku, RUN } = w
+    const taxonomy = `pa_${RUN}`
+    shop.attribute(taxonomy, `${RUN} Colour`)
+    const first = shop.term(taxonomy, { en: 'Black', de: 'Schwarz' })
+    const second = shop.term(taxonomy, { en: 'black', de: 'Tief' })
+    const [a, b] = [await w.make('A'), await w.make('B')]
+    shop.family({ sku: sku('A'), attributes: [shop.uses(taxonomy, [first.en!])] }, ['en'])
+    shop.family({ sku: sku('B'), attributes: [shop.uses(taxonomy, [second.en!])] }, ['en'])
+    await w.run()
+    const held = async (productId: string) => (await db.productAttributeAssignment.findMany({ where: { productId }, include: { value: true } })).map((row) => (row.value!.label as { en: string }).en)
+    const rename = (ids: typeof first, name: string) => {
+      for (const term of shop.shop.terms as { id: string; name: string }[]) if (term.id === ids.en) term.name = name
+    }
+    rename(second, 'Onyx')
+    const c = await w.make('C')
+    shop.family({ sku: sku('C'), attributes: [shop.uses(taxonomy, [second.en!])] }, ['en'])
+    const split = await w.run()
+    assert.deepEqual([split.run.failed, split.findings.nameTaken, split.findings.notAssigned], [[], [], []])
+    assert.deepEqual([await held(a), await held(b), await held(c)], [['Black'], ['Onyx'], ['Onyx']])
+    assert.equal(await publications(c), 1)
+    assert.equal(split.linksRemoved, 0)
+    let before = await contents()
+    assert.equal((await w.run()).written, 0)
+    await unchanged(before)
+
+
+    // Both terms of a merged value renamed at once: named, and nothing is written.
+    const x = await world()
+    const other = `pa_${x.RUN}`
+    x.shop.attribute(other, `${x.RUN} Colour`)
+    const terms = [x.shop.term(other, { en: 'Black' }), x.shop.term(other, { en: 'black' })]
+    await x.make('A')
+    x.shop.family({ sku: x.sku('A'), attributes: [x.shop.uses(other, [terms[0]!.en!, terms[1]!.en!])] }, ['en'])
+    await x.run()
+    const names = ['Ink', 'Coal']
+    for (const term of x.shop.shop.terms as { id: string; name: string }[]) {
+      const at = terms.findIndex((ids) => ids.en === term.id)
+      if (at !== -1) term.name = names[at]!
+    }
+    before = await contents()
+    const stuck = await x.run()
+    assert.equal(stuck.findings.nameTaken.length, 2, JSON.stringify(stuck.findings.nameTaken))
+    assert.deepEqual(stuck.run.failed, [])
+    await unchanged(before)
+  })
+
+  await t.test('R302: a run of part of the shop leaves a slug to the product that wants it', async () => {
+    const w = await variableShop()
+    const z = await w.make('Z')
+    const wanted = `${w.RUN.toLowerCase()}-shared`
+    for (const raw of raws(w.shop, w.sku('V1'))) raw.slug = wanted
+    w.shop.family({ sku: w.sku('Z') }, ['en'], () => ({ slug: wanted }))
+    await w.run({ onlySkus: [w.sku('V')] })
+    assert.equal((await copies(w.ids.v1)).en!.slug, `${wanted}-${w.sku('V1').toLowerCase()}`)
+    for (const round of [1, 2]) {
+      const result = await w.run()
+      assert.deepEqual(result.run.addressTaken, [], `round ${round}`)
+    }
+    assert.equal((await copies(z)).en!.slug, wanted)
+    assert.deepEqual([await publications(z), await publications(w.ids.v1)], [1, 1])
   })
 
   await t.test('M15: one moved address is listed once', async () => {

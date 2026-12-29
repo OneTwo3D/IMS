@@ -61,6 +61,12 @@ export async function linkTerm(link: TermLink): Promise<TaxonomyResult<{ written
   }
 }
 
+/** Takes these terms off the row they are linked to: a term renamed away from a value it shared with another (R300). */
+export async function unlinkTerms(args: { connector: string; kind: TermLinkKind; externalTermIds: readonly string[]; imsId: string }): Promise<void> {
+  const { connector, kind, imsId } = args
+  await db.shoppingTermLink.deleteMany({ where: { connector, kind, imsId, externalTermId: { in: [...args.externalTermIds] } } })
+}
+
 /**
  * Removes the links of terms the shop no longer has, so that a term deleted and made again is not refused for ever. `externalTermIds` is the COMPLETE list of the shop's terms of these
  * kinds and `total` the number the shop says there are: where the two differ (a page missing, a term refused), or the list is empty, nothing is removed. Called by nothing yet.

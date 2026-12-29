@@ -32,7 +32,7 @@ export const PLAN_LISTS = {
   sameCode: 'different labels of one attribute, or of two attributes, that give one code',
   noCode: 'labels that give no code',
   equalLabels: 'equal English labels inside one attribute that are not made one value',
-  mergedValues: 'terms of one attribute with the same English label, made one value (with what differs between them)',
+  mergedValues: 'terms of one attribute with the same English label, made one value (with what differs between them), and terms taken out of one again',
   attributeSameLabel: 'two shop attributes with one English label: rename one in the shop',
   attributesRefused: 'products whose old variant options cannot be read as attributes',
   ambiguousNames: 'variant names that read, or may read, as more than one combination: no values from the name',
@@ -41,6 +41,7 @@ export const PLAN_LISTS = {
   leftoverChoices: 'choices of variations for attributes their parent does not use for variations (ignored, as the shop ignores them)',
   notAssigned: 'what a product holds that is not written, because not all of it can be matched',
   storedDiffers: 'stored attributes that differ from what the shop says (type, use for variations, translations)',
+  storedRefused: 'stored attributes whose type or use for variations cannot be changed as the shop says',
   ownTranslationsDiffer: "translations of a product's own attributes that differ between products (the most frequent is taken)",
   notImported: 'terms without what the import needs',
   slugTwoLanguages: 'attribute terms with one slug in two languages',
@@ -58,7 +59,7 @@ export const PLAN_LISTS = {
   videos: 'videos and frames replaced by their address',
   videosLeftOut: 'videos and frames left out (not https, or neither the shop, YouTube nor Vimeo)',
   slugChanged: 'slugs that are written differently',
-  slugTaken: 'slugs another product already uses in that language (that copy is not saved)',
+  slugTaken: 'slugs another product, brand, tag or category already uses in that language (that copy or page is not saved)',
   invalidText: 'texts the IMS refuses (that copy is not saved)',
   picturesWithoutFile: 'pictures the shop has no file for',
   picturesOnlyInCopy: 'pictures only a translation has (not imported)',
@@ -81,7 +82,7 @@ export const PLAN_LISTS = {
 } as const
 export type PlanList = keyof typeof PLAN_LISTS
 /** The lists whose entries were left out and stay out until a person has put something right (in the shop or in the IMS). With the orphans and the pictures refused for good. */
-export const NEEDS_PERSON: readonly PlanList[] = ['refused', 'notInIms', 'nameTaken', 'sameCode', 'noCode', 'equalLabels', 'attributeSameLabel', 'attributesRefused', 'ambiguousNames', 'repeatedValues', 'noValues', 'notAssigned', 'notImported', 'slugTaken', 'invalidText', 'gtinRefused', 'picturesWithoutFile', 'pictureHosts', 'temporarySlugs', 'stillMarked', 'skuChanged', 'heldByLock']
+export const NEEDS_PERSON: readonly PlanList[] = ['refused', 'notInIms', 'nameTaken', 'sameCode', 'noCode', 'equalLabels', 'attributeSameLabel', 'attributesRefused', 'ambiguousNames', 'repeatedValues', 'noValues', 'notAssigned', 'storedRefused', 'notImported', 'slugTaken', 'invalidText', 'gtinRefused', 'picturesWithoutFile', 'pictureHosts', 'temporarySlugs', 'stillMarked', 'skuChanged', 'heldByLock']
 
 export type OrphanReason = 'no_english_source' | 'sku_unknown_to_ims' | 'sku_differs_between_copies'
 export type ImportPlan = {
@@ -115,7 +116,8 @@ export type CategoryIntent = {
   key: string; path: string; name: string; parentKey: string | null; storedId: string | null
   texts: { locale: ShopLocale; externalTermId: string; name: string; slug: string; description: string | null; seo: TermSeo }[]
 }
-export type ValueIntent = { key: string; label: Labels; terms: ExternalTerm[]; swatchHex: string | null; position: number; skip: string | null; storedId: string | null }
+/** `unlink`: shop terms to take off the stored value `unlinkFrom` first, because this value is theirs alone now. */
+export type ValueIntent = { key: string; label: Labels; terms: ExternalTerm[]; swatchHex: string | null; position: number; skip: string | null; storedId: string | null; unlink: string[]; unlinkFrom: string | null }
 export type AttributeIntent = {
   key: string; taxonomy: string | null; label: Labels; type: 'list' | 'text'; usedForVariations: boolean; swatchKind: 'none' | 'colour'; position: number
   skip: string | null; storedId: string | null; values: Map<string, ValueIntent>
@@ -297,6 +299,50 @@ function clashes<T>(items: readonly T[], keyOf: (item: T) => string, settled: (i
   return skipped
 }
 
+/**
+ * The categories the run can import: a new one needs its parent, and a page needs a slug no other category has and a term that is not linked elsewhere. What the save would refuse every time is
+ * taken out here and listed for a person (R299). `categories`: parents first; changed in place.
+ */
+function importableCategories(
+  categories: CategoryIntent[], state: ImportState, fromShop: (locale: ShopLocale) => boolean,
+  linked: (kind: string, terms: readonly ExternalTerm[]) => string | null, note: (list: PlanList, subject: string, detail: string) => void,
+) {
+  if (state.masters.taxonomy === 'woo') {
+    const byKey = new Map(categories.map((category) => [category.key, category]))
+    const reachable = (category: CategoryIntent, seen = new Set<string>()): boolean => {
+      if (category.storedId !== null || category.parentKey === null) return true
+      const parent = byKey.get(category.parentKey)
+      if (!parent || seen.has(parent.key)) return false
+      return reachable(parent, seen.add(category.key))
+    }
+    const unreachable = categories.filter((category) => !reachable(category))
+    for (const category of unreachable) {
+      note('notImported', `category ${category.name}`, 'its parent category is not imported')
+      categories.splice(categories.indexOf(category), 1)
+    }
+  }
+  const slugs = new Map(state.categoryCopies.map((copy) => [`${copy.locale}\n${copy.slug}`, copy.categoryId]))
+  for (const category of categories) {
+    const id = category.storedId ?? `new:${category.key}`
+    category.texts = category.texts.filter((text) => {
+      if (!fromShop(text.locale)) return true
+      const elsewhere = linked('category', [text])
+      if (elsewhere !== null && elsewhere !== category.storedId) {
+        note('nameTaken', `category ${category.name} ${text.locale} (shop term ${text.externalTermId})`, 'its term is linked to another category: that page is not saved')
+        return false
+      }
+      const key = `${text.locale}\n${text.slug}`
+      if ((slugs.get(key) ?? id) !== id) {
+        note('slugTaken', `category ${category.name} ${text.locale}`, `${text.slug}: another category has it, so that page is not saved`)
+        return false
+      }
+      for (const [each, owner] of slugs) if (owner === id && each.startsWith(`${text.locale}\n`)) slugs.delete(each)
+      slugs.set(key, id)
+      return true
+    })
+  }
+}
+
 export async function analyseProductMasterImport(port: ProductMasterReadPort, options: PlanOptions = {}): Promise<ImportAnalysis> {
   const snapshot = await readShop(port, options.pause)
   const all = [...snapshot.products.values()]
@@ -399,7 +445,9 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   // --- brands and tags ---
   const terms = (taxonomy: string) => snapshot.terms.filter((term) => term.taxonomy === taxonomy)
   const nameKey = (name: string) => normalised(name)
-  const termIntents = (taxonomy: 'pwb-brand' | 'product_tag', kind: 'brand' | 'tag', rows: { id: string; nameNormalized: string }[]): TermIntent[] => {
+  /** The language's text is taken from the shop: the IMS does not master it. */
+  const fromShop = (locale: ShopLocale) => state.masters[locale === SOURCE_LOCALE ? 'taxonomy' : 'translations'] === 'woo'
+  const termIntents = (taxonomy: 'pwb-brand' | 'product_tag', kind: 'brand' | 'tag', rows: { id: string; nameNormalized: string; copy: unknown }[]): TermIntent[] => {
     const intents = termGroups(terms(taxonomy), note).map((group): TermIntent => {
       const copy: TermIntent['copy'] = {}
       for (const locale of SHOP_LOCALES) {
@@ -416,7 +464,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       const byName = rows.find((row) => row.nameNormalized === nameKey(group.en.name))
       const byLink = linked(kind, group.terms)
       let skip: string | null = null
-      if (!nameKey(group.en.name)) skip = 'it has no name'
+      if (new Set(group.terms.flatMap((term) => linked(kind, [term]) ?? [])).size > 1) skip = `its terms are linked to different ${kind}s`
+      else if (!nameKey(group.en.name)) skip = 'it has no name'
       else if (byLink && byName && byName.id !== byLink) skip = `renamed in the shop to the name of another ${kind}`
       else if (!byLink && byName && heldByOther(kind, byName.id, group.terms)) skip = `another shop term already has that name`
       if (skip) note('nameTaken', `${kind} ${group.en.name} (shop term ${group.en.externalId})`, skip)
@@ -428,6 +477,18 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         note('nameTaken', `${kind} ${intent.name} (shop term ${intent.key})`, intent.skip)
       }
     })
+    // A slug another one keeps, judged in the order the run saves in: the save would be refused every time.
+    const slugs = new Map(rows.map((row) => [row.id, Object.fromEntries(Object.entries((row.copy ?? {}) as TermCopy).map(([locale, text]) => [locale, text?.slug])) as Partial<Record<ShopLocale, string>>]))
+    for (const intent of intents.filter((each) => !each.skip)) {
+      const id = intent.storedId ?? `new:${intent.key}`
+      const now = slugs.get(id) ?? {}
+      const next = { ...now }
+      for (const locale of SHOP_LOCALES) if (intent.copy[locale] && fromShop(locale)) next[locale] = intent.copy[locale].slug
+      const taken = SHOP_LOCALES.find((locale) => next[locale] && next[locale] !== now[locale] && [...slugs].some(([other, held]) => other !== id && held[locale] === next[locale]))
+      if (!taken) { slugs.set(id, next); continue }
+      intent.skip = `another ${kind} has its ${taken} slug`
+      note('slugTaken', `${kind} ${intent.name} (shop term ${intent.key}) ${taken}`, `${next[taken]}: another ${kind} has it`)
+    }
     return intents
   }
   const brands = termIntents('pwb-brand', 'brand', state.brands)
@@ -460,6 +521,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     })
     return [{ key: group.en.externalId, name, path, parentKey: group.en.parentExternalId, storedId: byLink ?? byPath?.id ?? null, texts, depth: segments.length }]
   }).sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path))
+  importableCategories(categories, state, fromShop, linked, note)
 
   // --- which shop product is which IMS product ---
   const orphans: ImportPlan['orphans'] = []
@@ -531,7 +593,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       if (colours.length > 1) differ.push(`colour ${colours.join(', ')}`)
       const key = main.group.en.externalId
       const members = bundle.flatMap(({ group }) => group.terms)
-      attribute.values.set(key, { key, label, terms: members, swatchHex: colours[0] ?? null, position: Math.max(0, main.group.en.order ?? main.index), skip: null, storedId: null })
+      attribute.values.set(key, { key, label, terms: members, swatchHex: colours[0] ?? null, position: Math.max(0, main.group.en.order ?? main.index), skip: null, storedId: null, unlink: [], unlinkFrom: null })
       for (const term of members) valueOfTerm.set(term.externalTermId, { attribute: attribute.key, value: key })
       if (bundle.length > 1) note('mergedValues', `${attribute.label.en}: ${label.en} (shop terms ${english.map((term) => term.externalId).join(' and ')})`, `one value${differ.length > 0 ? `; the first of each is taken: ${differ.join('; ')}` : ''}`)
     }
@@ -591,7 +653,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         const found = new Map<string, Set<string>>()
         const say = (from: string, to: string) => found.set(codeOf(from), (found.get(codeOf(from)) ?? new Set()).add(to))
         // Only an attribute used for variations is chosen by them: a left-over choice pairs nothing.
-        for (const variation of pair.english.variation ? variationsOf(read) : []) {
+        for (const variation of pair.english.variation && pair.translated.variation ? variationsOf(read) : []) {
           const other = variation.sku?.trim() ? bySku.get(variation.sku.trim()) : undefined
           const [from, to] = [chosen(variation, pair.english), other && chosen(other, pair.translated)]
           if (from && to) say(from, to)
@@ -721,7 +783,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         const held = storedValues.find((value) => value.code === code)
         const text = labels.get(lower((held?.label as Labels | undefined)?.en)) ?? (texts.length === 1 ? texts[0]! : null)
         if (texts.length > 1) note('sameCode', `${intent.label.en}: ${texts.join(' and ')}`, text ? `${text} is stored; the others are not imported` : 'none of them is imported')
-        const value: ValueIntent = { key: code, label: { en: text ?? texts[0]! }, terms: [], swatchHex: null, position: index, skip: text ? null : 'two labels give one code', storedId: held?.id ?? null }
+        const value: ValueIntent = { key: code, label: { en: text ?? texts[0]! }, terms: [], swatchHex: null, position: index, skip: text ? null : 'two labels give one code', storedId: held?.id ?? null, unlink: [], unlinkFrom: null }
         for (const locale of SHOP_LOCALES) {
           const translated = locale === SOURCE_LOCALE ? undefined : mostFrequent(`${entry.code}\n${code}\n${locale}`, `value ${value.label.en} of ${intent.label.en} ${locale}`)
           if (translated) value.label[locale] = translated
@@ -740,6 +802,26 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     for (const value of values) {
       const code = codeOf(value.label.en!)
       if (!code) { value.skip = 'its label gives no code'; note('noCode', value.label.en!, `a value of ${attribute.label.en}`) }
+    }
+    // Terms that were one value and no longer share a label: where exactly one still has the stored label, the others leave the value and become their own (R300). Judged before the codes,
+    // so that a respelling with the same code does not take the value from the term that kept it.
+    for (const row of state.masters.taxonomy === 'woo' && !attribute.skip ? stored : []) {
+      const linkedHere = (value: ValueIntent) => value.terms.filter((term) => linked('value', [term]) === row.id)
+      const claimants = values.filter((value) => linkedHere(value).length > 0)
+      const held = (row.label as Labels).en
+      const kept = claimants.filter((value) => lower(value.label.en) === lower(held))
+      if (claimants.length < 2 || kept.length !== 1) continue
+      for (const value of claimants.filter((each) => each !== kept[0])) {
+        value.unlink = linkedHere(value).map((term) => term.externalTermId)
+        value.unlinkFrom = row.id
+        for (const id of value.unlink) links.splice(links.findIndex((link) => link.kind === 'value' && link.externalTermId === id), 1)
+        note('mergedValues', `${attribute.label.en}: ${value.label.en} (shop term ${value.key})`, `no longer has the label of the stored value ${held}: it becomes a value of its own`)
+      }
+    }
+    for (const value of values.filter((each) => !each.skip)) {
+      if (new Set(value.terms.flatMap((term) => linked('value', [term]) ?? [])).size < 2) continue
+      value.skip = 'its terms are linked to different values'
+      note('nameTaken', `value ${value.label.en} of ${attribute.label.en} (shop term ${value.key})`, value.skip)
     }
     clashes(values.filter((value) => !value.skip), (value) => codeOf(value.label.en!), (value) => linked('value', value.terms) !== null, (bucket, refused) => {
       const same = new Set(bucket.map((value) => lower(value.label.en))).size === 1
@@ -784,6 +866,23 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       ...SHOP_LOCALES.filter((locale) => attribute.label[locale] && (stored.label as Labels)[locale] && (stored.label as Labels)[locale] !== attribute.label[locale]).map((locale) => `label ${locale} ${(stored.label as Labels)[locale]}`),
     ]
     if (differs.length > 0) note('storedDiffers', attribute.label.en!, `stored: ${differs.join('; ')}`)
+    // What the save would refuse every time is decided here, for a person (R299).
+    if (state.masters.taxonomy !== 'woo') continue
+    const own = attribute.taxonomy === null
+    const inUse = state.usedAttributes.has(stored.id)
+    if (stored.type !== attribute.type) {
+      // A product's own attribute never changes the stored row; the shop's attribute of the same code does, before it, where it can.
+      const refused = own ? !shopAttributes.some((shop) => !shop.skip && shop.storedId === stored.id) : inUse || stored.values.length > 0
+      if (refused) {
+        attribute.skip = `it is stored with the type ${stored.type}, which cannot be changed`
+        note('storedRefused', attribute.label.en!, `stored with the type ${stored.type}, and the shop's is ${attribute.type}: neither it nor what products hold of it is written`)
+        continue
+      }
+    }
+    if (!own && inUse && stored.usedForVariations !== attribute.usedForVariations) {
+      note('storedRefused', attribute.label.en!, `the shop ${attribute.usedForVariations ? 'uses' : 'does not use'} it for variations; it is in use, so it stays ${stored.usedForVariations ? '' : 'not '}used for variations`)
+      attribute.usedForVariations = stored.usedForVariations
+    }
   }
 
   // --- what each product and variant becomes ---
@@ -876,7 +975,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
 
   const attributeOfKey = new Map(attributes.map((attribute) => [attribute.key, attribute]))
   /** The holdings of a parent or a simple product; an attribute that cannot be matched whole is not written. */
-  const holdingsOf = (subject: string, member: Member): Holding[] => {
+  const holdingsOf = (subject: string, member: Member, refused: Set<string>): Holding[] => {
     const translations = paired(member)
     const values = new Map<string, Set<string> | null>()
     const texts = new Map<string, Labels>()
@@ -887,6 +986,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         const what = `attribute ${attribute.taxonomy ? (intent?.label.en ?? attribute.taxonomy) : attribute.name}`
         note('notAssigned', subject, `${what}: ${why}`)
         holdBack(member.stored.id, `${what} is not written`)
+        refused.add(key)
         values.set(key, null)
         texts.delete(key)
       }
@@ -934,6 +1034,23 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const tagOfTerm = new Map(tags.flatMap((tag) => tag.terms.map((term) => [term.externalTermId, tag] as const)))
   const categoryByKey = new Map(categories.map((category) => [category.key, category]))
   const depthOf = (key: string) => categoryByKey.get(key)?.depth ?? 0
+
+  /**
+   * A variant holds only what its parent has. Where the parent's attribute is refused, a variant that names a value the parent does not already hold is not tried (the save would refuse it each
+   * time): the parent's line says why, and the variant gets no values, since it never gets some of them.
+   */
+  const leaveWithParent = (parentId: string, refused: ReadonlySet<string>, variants: readonly ItemIntent[]) => {
+    const stored = state.assignments.get(parentId) ?? []
+    const onParent = (hold: Holding) => {
+      const intent = attributeOfKey.get(hold.attribute)
+      return 'values' in hold && hold.values.every((value) => stored.some((row) => row.attributeId === intent?.storedId && row.valueId === intent.values.get(value)?.storedId))
+    }
+    for (const variant of variants) {
+      if (!variant.holds.some((hold) => refused.has(hold.attribute) && !onParent(hold))) continue
+      variant.holds = []
+      holdBack(variant.productId, 'an attribute of its parent is not written')
+    }
+  }
 
   const families: FamilyIntent[] = []
   for (const member of members) {
@@ -1050,6 +1167,10 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       note('noValues', named(row.sku, row.name), 'the shop has no such variation')
     }
 
+    const refused = new Set<string>()
+    const holds = holdingsOf(subject, member, refused)
+    leaveWithParent(stored.id, refused, variants)
+
     families.push({
       sku: stored.sku, name: read.name, productId: stored.id, inShop: true, copies: intents,
       catalogueVisible: read.visibility !== 'hidden',
@@ -1059,7 +1180,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       ...(brand === null ? { brand: null } : brand && !brand.skip ? { brand: brand.key } : {}),
       ...(productTags.every((tag) => tag && !tag.skip) ? { tags: productTags.map((tag) => tag!.key) } : {}),
       ...(wholeCategories ? { categories: { keys: categoryKeys, primary } } : {}),
-      holds: holdingsOf(subject, member),
+      holds,
       publishable: open && !archived,
       incompleteFor: [],
       shownIn,
@@ -1079,6 +1200,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       const keys = values.map((code) => codeOf(option.values.find((value) => value.code === code)!.label))
       if (!intent || intent.skip || keys.some((key) => !intent.values.get(key) || intent.values.get(key)!.skip)) {
         note('notAssigned', subject, `attribute ${option.label}: not every value of it can be imported`)
+        refused.add(`own:${codeOf(option.label)}`)
         return null
       }
       return { attribute: intent.key, values: keys }
@@ -1087,14 +1209,17 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       note('ambiguousNames', `${sku} (of ${parent.sku})`, `reads, or may read, as ${readings.map((reading) => reading.map(({ attribute, value }) => `${codes.get(attribute)!.label} ${value}`).join(' + ')).join(' or ')}`)
     }
     for (const sku of result.repeated) note('repeatedValues', subject, sku)
+    const refused = new Set<string>()
     const items = result.variants.map((variant): ItemIntent => {
       const row = variants.find((each) => each.sku === variant.sku)!
       if (!variant.values) note('noValues', named(row.sku, row.name), result.repeated.includes(row.sku) ? 'another variant reads as the same values' : result.ambiguous.some((each) => each.sku === row.sku) ? 'its name has more than one reading' : 'its name is no combination of the options')
       return { sku: row.sku, name: row.name, productId: row.id, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [], shown: false, holds: (variant.values ?? []).flatMap(({ attribute, value }) => holding(attribute, [value]) ?? []) }
     })
+    const holds = result.attributes.flatMap((attribute) => holding(attribute.code, attribute.values.map((value) => value.code)) ?? [])
+    leaveWithParent(parent.id, refused, items)
     families.push({
       sku: parent.sku, name: parent.name, productId: parent.id, inShop: false, copies: [], catalogueVisible: null, barcode: null, pictures: [], lists: [], publishable: false, incompleteFor: [], englishSkipped: false, shownIn: [], shown: false,
-      holds: result.attributes.flatMap((attribute) => holding(attribute.code, attribute.values.map((value) => value.code)) ?? []),
+      holds,
       variants: items,
     })
   }
@@ -1195,10 +1320,18 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const variantIds = new Set(families.flatMap((family) => family.variants.map((variant) => variant.productId)))
   const productsFirst = [...writable.filter((item) => !variantIds.has(item.productId)), ...writable.filter((item) => variantIds.has(item.productId))]
   const wantedSlugs = new Set<string>()
+  // The slugs of every product of the shop count, also of those a run of a part does not write (R302).
+  for (const item of items.filter((each) => !variantIds.has(each.productId))) for (const copy of item.copies) wantedSlugs.add(slugKey(copy.locale, copy.fields.slug))
   const keptByAnother = (productId: string, locale: ShopLocale, slug: string) => {
     const by = holder.get(slugKey(locale, slug))
     if (by === undefined || by === productId) return false
     const other = byProduct.get(by)
+    // Where a person's copy holds one of its moves, it moves in no language.
+    const stays = other?.copies.some((copy) => {
+      const now = current.get(`${by}\n${copy.locale}`)
+      return now !== undefined && now !== copy.fields.slug && writes(other, copy) && state.masters[groupOfField('slug', copy.locale)!] === 'woo' && state.copies.get(by)?.some((held) => held.locale === copy.locale && held.editedHere)
+    })
+    if (stays) return true
     const next = other?.copies.find((each) => each.locale === locale)
     return !(next && writes(other!, next) && next.fields.slug !== current.get(`${by}\n${locale}`) && movable(by, locale))
   }

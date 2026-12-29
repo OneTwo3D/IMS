@@ -13,7 +13,7 @@ import { analyseProductMasterImport, NEEDS_PERSON, pictureHostsOf, publishedBehi
 import type { ProductMasterReadPort } from './read'
 import { CONNECTOR } from './state'
 import { importAttribute, importAttributeValue, importBrand, importCategory, importCategoryText, importProductAttributes, importProductBrand, importProductCategories, importProductTags, importTag } from './taxonomy'
-import { removeLinksOfGoneTerms } from './term-links'
+import { removeLinksOfGoneTerms, unlinkTerms } from './term-links'
 
 /**
  * CARRIES OUT THE INTENTS OF plan.ts, one thing after another and one product after another. Every write is a whole step of its own, and a repeat of one writes nothing, so a run that was
@@ -82,6 +82,8 @@ const busyError = (error: unknown) => {
 /** Refused for good: running again gets the same answer. Listed, and the product is published without the picture (R297). Every other refusal may pass, and holds the first publication back. */
 const REFUSED_FOR_GOOD = new Set(['too_large', 'bad_type', 'gone', 'unreadable', 'bad_url', 'redirect_refused'])
 const refusedForGood = (code: string) => REFUSED_FOR_GOOD.has(code)
+/** Refused for good as it is, yet a setting puts it right: a redirect to a host that is not named (R301). It holds the publication back. */
+const HOLDS_ALL_THE_SAME = 'redirect_refused'
 const CACHE_BYTES = 100 * 1024 * 1024
 
 /** Picture bytes by address, the oldest dropped beyond `limit`. */
@@ -431,9 +433,13 @@ async function applyAttribute(r: Runner, ids: Ids, attribute: AttributeIntent, l
   for (const value of attribute.values.values()) {
     const what = `value ${value.label.en} of ${attribute.label.en}`
     if (value.skip) continue
-    const link = value.terms.some((term) => !linked.has(`value\n${term.externalTermId}`))
+    const link = value.unlink.length > 0 || value.terms.some((term) => !linked.has(`value\n${term.externalTermId}`))
     before = taxonomyWrites()
-    const entered = await r.step(what, 'the value', () => importAttributeValue({ connector: CONNECTOR, terms: value.terms, value: { attributeId, label: value.label, swatchHex: value.swatchHex, position: value.position } }), { own: value.terms.length === 0, again: true, wrote: () => link || taxonomyWrites() > before })
+    const entered = await r.step(what, 'the value', async () => {
+      // First off the value it shared, or the save would rename that one.
+      if (value.unlinkFrom) await unlinkTerms({ connector: CONNECTOR, kind: 'value', externalTermIds: value.unlink, imsId: value.unlinkFrom })
+      return importAttributeValue({ connector: CONNECTOR, terms: value.terms, value: { attributeId, label: value.label, swatchHex: value.swatchHex, position: value.position } })
+    }, { own: value.terms.length === 0, again: true, wrote: () => link || taxonomyWrites() > before })
     if (!entered.ok) {
       if (value.storedId) ids.value.set(valueKey(attribute.key, value.key), value.storedId)
       continue
@@ -650,10 +656,8 @@ async function applyPictures(r: Runner, item: ItemIntent, subject: string, seen:
       /** A refusal for good is `skipped`; what may pass is `failed`, by the step itself at the first try. */
       const refused = (why: string, listed: boolean) => {
         if (refusedForGood(why)) r.note('skipped', subject, `${what}: ${why}`)
-        else {
-          if (!listed) r.note('failed', subject, `${what}: ${why}`)
-          r.block(productId, `${what} is not there (${why})`)
-        }
+        else if (!listed) r.note('failed', subject, `${what}: ${why}`)
+        if (!refusedForGood(why) || why === HOLDS_ALL_THE_SAME) r.block(productId, `${what} is not there (${why})`)
       }
       if (code === undefined) {
         const taken = await r.step<{ mediaId: string; deduplicated: boolean; restored?: boolean } | { refused: string }>(subject, what, async () => {

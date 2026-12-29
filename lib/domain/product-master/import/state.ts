@@ -78,6 +78,8 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     publishedSlugs: new Map(publications.map((row) => [row.productId, row.locales ?? {}])),
     shopIds,
     shown,
+    // The attributes products hold something of: their type and use for variations cannot change.
+    usedAttributes: new Set((await db.productAttributeAssignment.findMany({ distinct: ['attributeId'], select: { attributeId: true } })).map((row) => row.attributeId)),
     temporarySlugs,
   }
 }

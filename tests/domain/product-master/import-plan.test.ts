@@ -14,7 +14,7 @@ process.env.DATABASE_URL ??= 'postgresql://nobody@127.0.0.1:1/none'
 const emptyState = (): ImportState => ({
   masters: { content: 'woo', seo: 'woo', translations: 'woo', media: 'woo', taxonomy: 'woo', identifiers: 'woo' } as ImportState['masters'],
   onceIms: [], products: [], optionParents: [], copies: new Map(), media: new Map(), assignments: new Map(), categoryLinks: new Map(), tagLinks: new Map(),
-  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [], published: new Set<string>(), publishedSlugs: new Map(), shopIds: [], shown: [],
+  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [], published: new Set<string>(), publishedSlugs: new Map(), shopIds: [], shown: [], usedAttributes: new Set<string>(),
 })
 let state = emptyState()
 mock.module('@/lib/domain/product-master/import/state', { namedExports: { readState: async () => state, CONNECTOR: 'woocommerce' } })
@@ -407,18 +407,127 @@ test('equal labels whose terms are linked to two stored values are not merged', 
   assert.deepEqual(lines(result, 'mergedValues'), [])
 })
 
-test('a term renamed away from the value it is linked to with another leaves that value to the one that kept the label', async () => {
+/** Two terms linked to one stored value `Black`, as a merge left them. */
+function renamedApart(shop: ReturnType<typeof fixtureShop>, one: string, other: string) {
+  shop.attribute('pa_colour', 'Colour')
+  const first = shop.term('pa_colour', { en: one, de: `${one} de` })
+  const second = shop.term('pa_colour', { en: other })
+  state.attributes.push({ id: 'at1', code: 'colour', label: { en: 'Colour' }, type: 'list', usedForVariations: false, values: [{ id: 'v1', code: 'black', label: { en: 'Black' } }] } as never)
+  for (const externalTermId of [first.en!, first.de!, second.en!]) state.links.push({ connector: 'woocommerce', kind: 'value', externalTermId, imsId: 'v1', locale: externalTermId === first.de ? 'de' : 'en' } as never)
+  return { first, second }
+}
+const valuesOf = (intents: Awaited<ReturnType<typeof analyse>>['intents']) => intents.attributes.find((attribute) => attribute.key === 'pa_colour')!.values
+
+test('a term renamed away from a value it shares becomes a value of its own, and loses its link', async () => {
+  const shop = world()
+  const { first, second } = renamedApart(shop, 'Onyx', 'Black')
+  const { plan: result, intents } = await analyse(shop)
+  const [kept, renamed] = [valuesOf(intents).get(second.en!)!, valuesOf(intents).get(first.en!)!]
+  assert.deepEqual([kept.skip, kept.storedId, kept.unlink], [null, 'v1', []])
+  assert.deepEqual([renamed.skip, renamed.storedId, renamed.unlink.sort()], [null, null, [first.en!, first.de!].sort()])
+  assert.deepEqual(lines(result, 'nameTaken'), [])
+  listed(result, 'mergedValues', /Onyx.*value of its own/)
+})
+
+test('where no term keeps the label of the shared value, nothing is unlinked and each is named', async () => {
+  const shop = world()
+  const { first, second } = renamedApart(shop, 'Onyx', 'Jet')
+  const { plan: result, intents } = await analyse(shop)
+  for (const id of [first.en!, second.en!]) assert.deepEqual([!!valuesOf(intents).get(id)!.skip, valuesOf(intents).get(id)!.unlink], [true, []])
+  listed(result, 'nameTaken', 'Onyx')
+  listed(result, 'nameTaken', 'Jet')
+})
+
+test('a respelling with the same code leaves the value to the term that kept its label', async () => {
+  const shop = world()
+  const { first, second } = renamedApart(shop, 'Black!', 'Black')
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual([valuesOf(intents).get(second.en!)!.skip, !!valuesOf(intents).get(first.en!)!.skip], [null, true])
+  listed(result, 'sameCode', 'Black!')
+})
+
+test('a use for variations that cannot change any more is kept as stored, and named for a person', async () => {
   const shop = world()
   shop.attribute('pa_colour', 'Colour')
-  const kept = shop.term('pa_colour', { en: 'Black' })
-  const renamed = shop.term('pa_colour', { en: 'Onyx' })
-  state.attributes.push({ id: 'at1', code: 'colour', label: { en: 'Colour' }, type: 'list', usedForVariations: false, values: [{ id: 'v1', code: 'black', label: { en: 'Black' } }] } as never)
-  for (const externalTermId of [kept.en!, renamed.en!]) state.links.push({ connector: 'woocommerce', kind: 'value', externalTermId, imsId: 'v1', locale: 'en' } as never)
+  const red = shop.term('pa_colour', { en: 'Red' })
+  state.attributes.push({ id: 'at1', code: 'colour', label: { en: 'Colour' }, type: 'list', usedForVariations: false, values: [] } as never)
+  state.usedAttributes.add('at1')
+  stored('A')
+  shop.family({ sku: 'A', attributes: [shop.uses('pa_colour', [red.en!], true)] }, ['en'])
   const { plan: result, intents } = await analyse(shop)
-  const values = intents.attributes.find((attribute) => attribute.key === 'pa_colour')!.values
-  assert.deepEqual([values.get(kept.en!)!.skip, values.get(kept.en!)!.storedId], [null, 'v1'])
-  assert.ok(values.get(renamed.en!)!.skip)
-  listed(result, 'nameTaken', 'Onyx')
+  const colour = intents.attributes.find((attribute) => attribute.key === 'pa_colour')!
+  assert.deepEqual([colour.skip, colour.usedForVariations], [null, false])
+  listed(result, 'storedRefused', /Colour: .*used for variations/)
+  assert.deepEqual(intents.families[0]!.holds.length, 1)
+  const { NEEDS_PERSON } = await load()
+  assert.ok(NEEDS_PERSON.includes('storedRefused'))
+})
+
+test('an attribute stored with a type that cannot take the values is refused by the plan, with what products hold of it', async () => {
+  const shop = world()
+  state.attributes.push({ id: 'at1', code: 'length', label: { en: 'Length' }, type: 'text', usedForVariations: false, values: [] } as never)
+  stored('A')
+  shop.family({ sku: 'A', attributes: [shop.uses('Length', ['1 m'], true)] }, ['en'])
+  const { plan: result, intents } = await analyse(shop)
+  assert.ok(intents.attributes.find((attribute) => attribute.key === 'own:length')!.skip)
+  listed(result, 'storedRefused', /Length: .*type text/)
+  listed(result, 'notAssigned', 'Length')
+})
+
+test('a category whose parent is not imported is not imported either, and its products are told', async () => {
+  const shop = world()
+  const orphaned = shop.term('product_cat', { de: 'Nur Deutsch' })
+  const child = shop.term('product_cat', { en: 'Child' })
+  const grandchild = shop.term('product_cat', { en: 'Grandchild' })
+  for (const term of shop.shop.terms as { id: string; parent_id: string | null }[]) {
+    if (term.id === child.en) term.parent_id = orphaned.de!
+    if (term.id === grandchild.en) term.parent_id = child.en!
+  }
+  stored('A')
+  shop.family({ sku: 'A', category_ids: [grandchild.en] }, ['en'])
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual(intents.categories, [])
+  listed(result, 'notImported', /category Child: its parent category is not imported/)
+  listed(result, 'notImported', /category Grandchild: its parent category is not imported/)
+  listed(result, 'notAssigned', 'categories')
+})
+
+test('a slug that another brand or category keeps is decided by the plan', async () => {
+  const shop = world()
+  state.brands.push({ id: 'b-old', name: 'Gone', nameNormalized: 'gone', copy: { en: { slug: 'acme', description: null, seo: {} } } } as never)
+  state.categories.push({ id: 'c-old', name: 'Gone', nameNormalized: 'gone' } as never)
+  state.categoryCopies.push({ categoryId: 'c-old', locale: 'en', name: 'Gone', slug: 'spools', description: null, seo: {} } as never)
+  const brand = shop.term('pwb-brand', { en: 'Acme' })
+  shop.term('product_cat', { en: 'Spools' })
+  stored('A')
+  shop.family({ sku: 'A', brand_ids: [brand.en] }, ['en'])
+  const { plan: result, intents } = await analyse(shop)
+  assert.ok(intents.brands[0]!.skip)
+  assert.deepEqual(intents.categories.map((category) => [category.name, category.texts.length]), [['Spools', 0]])
+  listed(result, 'slugTaken', /brand Acme.*acme/)
+  listed(result, 'slugTaken', /category Spools.*spools/)
+  listed(result, 'notAssigned', 'brand')
+})
+
+test('a brand whose terms are linked to two brands is refused by the plan', async () => {
+  const shop = world()
+  const brand = shop.term('pwb-brand', { en: 'Acme', de: 'Acme' })
+  for (const [externalTermId, imsId, locale] of [[brand.en!, 'b1', 'en'], [brand.de!, 'b2', 'de']]) state.links.push({ connector: 'woocommerce', kind: 'brand', externalTermId, imsId, locale } as never)
+  const { plan: result, intents } = await analyse(shop)
+  assert.ok(intents.brands[0]!.skip)
+  listed(result, 'nameTaken', 'linked to different brands')
+})
+
+test('a left-over choice of a translated variation pairs no translation', async () => {
+  const shop = world()
+  stored('P', { type: 'VARIABLE' })
+  stored('P-1', { type: 'VARIANT', parentId: 'id-P' })
+  const ids = shop.family({ sku: 'P', attributes: [shop.uses('Length', ['1 m'], true)] }, ['en', 'de'], (locale) => (locale === 'de' ? { attributes: [shop.uses('Length', ['ein Meter'])] } : {}))
+  for (const locale of ['en', 'de'] as const) {
+    shop.variations(ids[locale]!, [{ sku: 'P-1', variation_values: [{ key: 'length', taxonomy: null, term_id: null, value: locale === 'en' ? '1 m' : 'falsch' }] }])
+  }
+  const { intents } = await analyse(shop)
+  assert.equal(intents.attributes.find((attribute) => attribute.key === 'own:length')!.values.get('1-m')!.label.de, undefined)
 })
 
 /** A simple product Z and a variant of A-V that the shop gives one slug. */
@@ -494,4 +603,35 @@ test('a picture the shop has no file for does not hold the first publication bac
   const { plan: result, intents } = await analyse(shop)
   assert.deepEqual(intents.families[0]!.incompleteFor, [])
   listed(result, 'picturesWithoutFile', 'shop picture 1')
+})
+
+test('a product of the shop that this run does not write still has first right to its slug', async () => {
+  const shop = world()
+  slugClash(shop)
+  const { intents } = await (await load()).analyseProductMasterImport(shop.port(), { shopHosts: ['shop.example'], onlySkus: ['A-V'] })
+  assert.equal(slugsIn(intents.families)['A-V 1'], 'same-a-v-1')
+})
+
+test('a holder whose move a person\'s copy holds keeps its slug, and the variant takes the form with its SKU', async () => {
+  const shop = world()
+  slugClash(shop)
+  for (const raw of Object.values(shop.shop.products) as { sku: string | null; slug: string }[]) if (raw.sku === 'Z') raw.slug = 'moved'
+  copy('id-Z', 'same')
+  state.copies.get('id-Z')!.push({ productId: 'id-Z', locale: 'de', name: 'x', slug: 'eigen', shortDescription: null, description: null, specs: [], seo: {}, editedHere: true } as never)
+  state.slugs.push({ productId: 'id-Z', locale: 'de', slug: 'eigen' } as never)
+  shop.shop.groups.pop()
+  shop.family({ sku: 'Z' }, ['en', 'de'], (locale) => ({ slug: locale === 'en' ? 'moved' : 'andere' }))
+  const { plan: result, intents } = await analyse(shop)
+  assert.equal(slugsIn(intents.families)['A-V 1'], 'same-a-v-1')
+  assert.deepEqual(lines(result, 'slugTaken'), [])
+})
+
+test('a category term linked to another category is left out by the plan', async () => {
+  const shop = world()
+  state.categories.push({ id: 'c1', name: 'Spools', nameNormalized: 'spools' } as never, { id: 'c2', name: 'Other', nameNormalized: 'other' } as never)
+  const category = shop.term('product_cat', { en: 'Spools', de: 'Spulen' })
+  for (const [externalTermId, imsId, locale] of [[category.en!, 'c1', 'en'], [category.de!, 'c2', 'de']]) state.links.push({ connector: 'woocommerce', kind: 'category', externalTermId, imsId, locale } as never)
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual(intents.categories[0]!.texts.map((text) => text.locale), ['en'])
+  listed(result, 'nameTaken', /category Spools.*linked to another category/)
 })

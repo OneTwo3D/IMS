@@ -203,3 +203,8 @@
 - A picture the shop has no file for, or one refused for good, no longer holds back a first publication.
 - Terms and values that are refused every time end the run with exit code 6 instead of 5.
 - A video saved as a player around one link keeps the address of the link.
+- Every refusal only a person can put right is in the plan and ends the run with exit code 6: an attribute that is in use and changed its type or use for variations, a category without its parent, a slug another brand, tag or category has.
+- Where an attribute of a parent is refused, its variants are no longer tried with it and reported as failures.
+- A term renamed away from a value it shared with another becomes a value of its own.
+- A refused picture redirect holds back a first publication.
+- Also in a run of a part of the shop, a variant gives way to every product's slug.
