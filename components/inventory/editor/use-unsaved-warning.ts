@@ -20,7 +20,12 @@ export function useUnsavedWarning(unsaved: boolean) {
       history: window.history,
       url: () => window.location.pathname + window.location.search,
       unsaved: () => current.current,
-      ask: () => window.confirm(UNSAVED_MESSAGE),
+      ask: () => {
+        const leave = window.confirm(UNSAVED_MESSAGE)
+        // Asked once: where Back leads to another document the browser must not ask again.
+        if (leave) current.current = false
+        return leave
+      },
     })
     back.current = guard
     const pop = (event: PopStateEvent) => guard.pop(event)
@@ -33,7 +38,7 @@ export function useUnsavedWarning(unsaved: boolean) {
     if (!unsaved) return
     back.current?.arm()
     const unregister = registerLeaveGuard(() => window.confirm(UNSAVED_MESSAGE))
-    const beforeUnload = (event: BeforeUnloadEvent) => event.preventDefault()
+    const beforeUnload = (event: BeforeUnloadEvent) => { if (current.current) event.preventDefault() }
     const click = (event: MouseEvent) => {
       const link = (event.target as Element | null)?.closest?.('a[href]')
       if (!link || link.closest('[contenteditable="true"]') || link.hasAttribute('download') || link.getAttribute('target') === '_blank') return

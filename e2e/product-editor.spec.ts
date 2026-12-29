@@ -182,7 +182,11 @@ test('arriving by a navigation inside the application, the preview still shows',
   await save(page)
   // From another page, without loading a new document: its policy does not allow a frame.
   await page.goto('/inventory')
-  await page.evaluate((path) => (window as unknown as { next: { router: { push: (to: string) => void } } }).next.router.push(path), editorPath)
+  // The router takes a push only once the page has started: tried until it has.
+  await expect(async () => {
+    await page.evaluate((path) => (window as unknown as { next: { router: { push: (to: string) => void } } }).next.router.push(path), editorPath)
+    await expect(page.getByRole('heading', { level: 1, name: /^Webshop page of / })).toBeVisible({ timeout: 10_000 })
+  }).toPass({ timeout: 90_000 })
   await expect(page.frameLocator('iframe[title="Preview of the English page"]').getByText('Shown in the preview.')).toBeVisible()
 })
 

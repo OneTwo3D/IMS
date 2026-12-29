@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 
 import {
@@ -8,7 +8,7 @@ import {
   setProductHidden, submitCopyForReview, takeLanguageOffPublication, unlockProductCopyForImport,
 } from '@/app/actions/product-master'
 import { reorderProductMedia } from '@/app/actions/product-media'
-import type { PublicationPlan } from '@/lib/domain/product-master/copy/publish'
+import type { PublicationPlan, Published } from '@/lib/domain/product-master/copy/publish'
 import { SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ProductCopyView, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 
@@ -36,6 +36,12 @@ const ALSO = { texts: 'texts', media: 'pictures and downloads', taxonomy: 'brand
  */
 export function EditorShell({ editor }: { editor: ProductEditor }) {
   const router = useRouter()
+  // A page's policy is the one of the document it arrived in, and only the editor's own lets it frame the preview: reached by a navigation inside the application, it is loaded anew. At
+  // the start of the page, when nothing has been typed.
+  useEffect(() => {
+    const loaded = window.performance.getEntriesByType('navigation')[0]
+    if (loaded && new URL(loaded.name).pathname !== window.location.pathname) window.location.reload()
+  }, [])
   const productId = editor.product.id
   const [locale, setLocale] = useState<ShopLocale>(SOURCE_LOCALE)
   const [drafts, setDrafts] = useState<Partial<Record<ShopLocale, ShellDraft>>>({})
@@ -199,17 +205,18 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
   const confirmPublish = () => {
     if (!publishing) return
     const { ids, plans } = publishing
+    type Answer = { published: Published[] | null; fresh: PublicationPlan[]; why: string }
     run(
-      async () => {
+      async (): Promise<CopyResult<Answer>> => {
         const published = await publishProductAction(ids, Object.fromEntries(plans.map((plan) => [plan.productId, plan.token])))
-        if (published.ok) return { ok: true as const, value: { published: published.value, fresh: null, why: '' } }
+        if (published.ok) return { ok: true, value: { published: published.value, fresh: [], why: '' } }
         if (published.code !== 'conflict') return published
         // A product changed since the list was read: it is read again and shown again.
         const fresh = await getPublicationPlan(ids)
-        return fresh.ok ? { ok: true as const, value: { published: null, fresh: fresh.value, why: published.message } } : fresh
+        return fresh.ok ? { ok: true, value: { published: null, fresh: fresh.value, why: published.message } } : fresh
       },
       ({ published, fresh, why }) => {
-        if (!published) return setPublishing({ ids, plans: fresh!, again: why })
+        if (!published) return setPublishing({ ids, plans: fresh, again: why })
         setPublishing(null)
         setTogether([])
         setMessage(publishedText(published, plans, productId))

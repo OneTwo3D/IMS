@@ -118,7 +118,7 @@ Saves, approvals, publications and the other changes are written to the activity
 - Where the stored copy changed while somebody was typing, both texts are shown and the person chooses; nothing typed is discarded unasked.
 - Sending to review, approving, publishing, hiding, going back to draft, marking as checked and taking a language off are refused by the screen while something on it is not saved. Before a language is taken off, what would be published at the same time is listed.
 - A refused address names the product that holds it and offers to publish the products together.
-- A page reached by a navigation inside the application keeps the earlier page's policy, which lets no frame load.
+- A page reached by a navigation inside the application would keep the earlier page's policy, which lets no frame load: the editor loads itself anew then.
 - The preview is framed with `sandbox="allow-same-origin"` and no other token; downloads are offered beside it.
 - The discontinued rule and the successor, and the webshop categories of the product (saved at once), are read only while WooCommerce masters `content` and `taxonomy`.
 - **Inventory > Tags** is read only while WooCommerce masters `taxonomy`; the languages other than English also while it masters `translations`.
