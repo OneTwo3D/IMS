@@ -3,6 +3,8 @@
  * needs are typed; everything else in a Qoblex response is ignored.
  */
 
+import type { QxUnit } from '../first-load/qoblex-api/units'
+
 export interface QxLocationRef { id?: number | null; name?: string | null }
 export interface QxVariantRef { id?: number | null; sku?: string | null; name?: string | null }
 
@@ -57,6 +59,8 @@ export interface QxPoLine {
   received_quantity?: number | null
   price?: number | null
   discount?: number | null
+  /** The unit `quantity`, `received_quantity` and `price` are per: "Each" (or blank) for pieces, else a pack such as "20pcs". */
+  quantity_unit?: string | null
 }
 export interface QxGoodsReceiptSummary { id: number; number?: string | null; status?: string | null; location_id?: number | null; received_at?: string | null }
 export interface QxRelatedOrder { id?: number | null; number?: string | null; type?: string | null; status?: string | null; link_type?: string | null; direction?: string | null }
@@ -96,7 +100,8 @@ export interface QxGoodsReceiptDetail {
   comments?: string | null
   created_at?: string | null
   authorized_at?: string | null
-  line_items?: Array<{ product_variant?: QxVariantRef | null; quantity?: number | null; order_item?: { id?: number | null } | null }> | null
+  /** `quantity` is in packs of the order line's unit, which is on `order_item` (read with `expand=order_items`). */
+  line_items?: Array<{ product_variant?: QxVariantRef | null; quantity?: number | null; order_item?: { id?: number | null; quantity_unit?: string | null } | null }> | null
 }
 
 export interface QxUser { id: number; name?: string | null; is_virtual?: boolean | null; is_deleted?: boolean | null }
@@ -104,7 +109,19 @@ export interface QxUser { id: number; name?: string | null; is_virtual?: boolean
 export type DeltaClass = 'apply-adjustment' | 'apply-receipt' | 'apply-new-po' | 'apply-freight-po' | 'apply-transfer' | 'report-only' | 'ignore-sale-or-integration'
 export type DeltaKind = 'adjustment' | 'goods-receipt' | 'purchase-order' | 'freight-po' | 'transfer' | 'supplier-return'
 
-export interface DeltaLine { sku: string | null; quantity: number | null; variance?: number | null; previous?: number | null; cost?: number | null; discountPct?: number | null; poLineId?: number | null }
+/** A purchase order or receipt line's `quantity` and `cost` are in PIECES; `pack` keeps what Qoblex stated when its unit is a pack. */
+export interface DeltaLine {
+  sku: string | null
+  quantity: number | null
+  variance?: number | null
+  previous?: number | null
+  cost?: number | null
+  discountPct?: number | null
+  poLineId?: number | null
+  pack?: { unit: string; factor: number; packs: number; packPrice?: number | null }
+  /** Why the line's unit cannot be turned into pieces. The record is then refused: `quantity` and `cost` are still Qoblex's own figures. */
+  unitProblem?: string
+}
 
 /** Where a goods PO stood at the cut-off, judged from its goods receipts (Qoblex data only). */
 export type GoodsPoCutoffState = 'after-cutoff' | 'received-before-cutoff' | 'partly-received-at-cutoff' | 'unknown'
@@ -158,6 +175,8 @@ export interface DeltaSnapshot {
   cutoff: Date
   locations: Array<{ id: number; name: string; type: string }>
   adjustmentReasons: string[]
+  /** GET /v1/account/units_of_measure: the size of each pack unit. */
+  units?: QxUnit[]
   adjustments: Array<{ row: QxAdjustmentListRow; detail: QxAdjustmentDetail | null; items: QxAdjustmentItem[] }>
   transfers: Array<{ row: QxTransferListRow; detail: QxTransferDetail | null }>
   purchaseOrders: QxPurchaseOrder[]

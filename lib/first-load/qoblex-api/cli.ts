@@ -17,6 +17,7 @@ import { parseSku } from '../validate'
 import { QOBLEX_NATIVE_MAP_FILES } from './native-maps'
 import { lineStillOpen, renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
 import { orderTotalForeign } from './custom-lines'
+import type { QxUnit, QxUnitsResponse } from './units'
 import { QOBLEX_REFERENCE_PREFIX } from './reference-prefix'
 import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from './client'
 
@@ -159,6 +160,11 @@ export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPu
     return { records: body as T[], pages: 1 }
   })
   const locations = await list<ApiLocation>('/v1/account/locations', '/v1/account/locations')
+  const units = await measure<QxUnit>('/v1/account/units_of_measure', async () => {
+    const body = await client.get<QxUnitsResponse>('/v1/account/units_of_measure')
+    if (!Array.isArray(body?.units)) throw new QoblexApiError('GET /v1/account/units_of_measure: the response has no list of units', 200, '/v1/account/units_of_measure')
+    return { records: body.units, pages: 1 }
+  })
   const taxClasses = await list<ApiTaxClass>('/v1/tax_classes', '/v1/tax_classes')
   const products = await measure<ApiProduct>('/v1/products', () => client.getPaged<ApiProduct>('/v1/products', 'products', {}, { sortBy: null }))
   // The unfiltered variant count includes soft-deleted variants no page returns (the real account: 2215 against 2175, and `is_deleted==true` counts exactly those 40, listing none), so the
@@ -181,7 +187,7 @@ export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPu
   }
   endpoints.push({ path: '/v1/suppliers/{id}', records: suppliers.filter((s) => s.is_deleted !== true).length, pages: 0, requests: client.requestCount() - before })
   assertOpenOrdersHaveLines(purchaseOrders)
-  return { pull: { locations, taxClasses, products, variants, suppliers, purchaseOrders }, endpoints, deletedVariantsNotListed }
+  return { pull: { locations, taxClasses, products, variants, suppliers, purchaseOrders, units }, endpoints, deletedVariantsNotListed }
 }
 
 /** An open order that is not fully received but lists no line cannot be told from a list that lost them: refused, never loaded as an order with nothing to receive. */

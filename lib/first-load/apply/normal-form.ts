@@ -284,16 +284,24 @@ function enteredLineAmount(qty: Dec, unitCost: Dec, discount: Dec): Dec {
 }
 
 /** The line fields that do not depend on the tax token, as the prefix of the line string. */
-function linePrefix(parts: { sku: string; qty: Dec; amount: Dec; discount: Dec; discountStr: string; eta: string }): string {
+function linePrefix(parts: { sku: string; qty: Dec; amount: Dec; discount: Dec; discountStr: string; eta: string; /** The pack the line was ordered in; absent for a line in pieces. */ pack?: { unit: string; packs: Dec } }): string {
   // `eta` is the line's own delivery day (YYYY-MM-DD) or '' when the line follows the order's date.
-  return [parts.sku.toUpperCase(), fmtFixed(parts.qty, 4), fmtFixed(parts.amount, 4), fmtFixed(parts.discount, 4), parts.discountStr.trim(), parts.eta].join('|')
+  const pack = parts.pack ? [`${fmtFixed(parts.pack.packs, 4)}x${parts.pack.unit.trim().toLowerCase()}`] : []
+  return [parts.sku.toUpperCase(), fmtFixed(parts.qty, 4), fmtFixed(parts.amount, 4), fmtFixed(parts.discount, 4), parts.discountStr.trim(), parts.eta, ...pack].join('|')
+}
+
+/** The importer records `qty / pieces per pack` packs of the named unit. */
+function filePack(cells: CellRecord, qty: Dec): { pack?: { unit: string; packs: Dec } } {
+  const unit = cell(cells, 'purchaseUnit').trim()
+  const factor = parseDecimal(cell(cells, 'purchaseUnitFactor'), 'factor', { maxIntDigits: 8, maxDp: 4 })
+  return unit !== '' && factor.ok && factor.value.gt(new D(0)) ? { pack: { unit, packs: qty.div(factor.value).toDecimalPlaces(4, D.ROUND_HALF_UP) } } : {}
 }
 
 /** One FILE line as a string (the caller has already parsed and range-checked qty and unit cost). */
 export function purchaseOrderLine(cells: CellRecord, qty: Dec, unitCost: Dec): string {
   const discountParsed = parseDecimal(cell(cells, 'lineDiscountForeign'), 'discount', { maxIntDigits: 18, maxDp: 8 }, { allowNegative: true })
   const discount = discountParsed.ok && discountParsed.value.gt(new D(0)) ? discountParsed.value : new D(0)
-  const prefix = linePrefix({ sku: cell(cells, 'sku'), qty, amount: enteredLineAmount(qty, unitCost, discount), discount, discountStr: cell(cells, 'lineDiscountStr'), eta: cell(cells, 'lineExpectedDelivery').trim() })
+  const prefix = linePrefix({ sku: cell(cells, 'sku'), qty, amount: enteredLineAmount(qty, unitCost, discount), discount, discountStr: cell(cells, 'lineDiscountStr'), eta: cell(cells, 'lineExpectedDelivery').trim(), ...filePack(cells, qty) })
   return `${prefix}|${fileLineTaxToken(cells)}`
 }
 
@@ -330,6 +338,8 @@ export interface DbPurchaseOrder {
     /** The line's own delivery date; null when it follows the order's. */
     expectedDelivery?: Date | null
     taxRate: { name: string; rate: DecimalLike; /** Digest of the rate's accounting profile as it is now. */ profileDigest?: string } | null
+    purchaseUnit?: { name: string } | null
+    purchaseUnitQty?: DecimalLike | null
   }>
 }
 
@@ -373,7 +383,7 @@ export function purchaseOrderFingerprintFromDb(columns: readonly string[], po: D
   const stored = po.lines.map((line) => {
     const total = new D(line.totalForeign.toFixed())
     const amount = po.pricesIncludeVat ? total.plus(new D(line.taxForeign.toFixed())) : total
-    const prefix = linePrefix({ sku: line.product.sku, qty: new D(line.qty.toFixed()), amount, discount: new D(line.discountAmount.toFixed()), discountStr: line.discountStr ?? '', eta: line.expectedDelivery ? line.expectedDelivery.toISOString().slice(0, 10) : '' })
+    const prefix = linePrefix({ sku: line.product.sku, qty: new D(line.qty.toFixed()), amount, discount: new D(line.discountAmount.toFixed()), discountStr: line.discountStr ?? '', eta: line.expectedDelivery ? line.expectedDelivery.toISOString().slice(0, 10) : '', ...(line.purchaseUnit && line.purchaseUnitQty != null && { pack: { unit: line.purchaseUnit.name, packs: new D(line.purchaseUnitQty.toFixed()) } }) })
     const name = line.taxRate ? line.taxRate.name.trim().toLowerCase() : null
     const digest = line.taxRate?.profileDigest ?? null
     const rate4 = line.taxRate ? fmtFixed(new D(line.taxRate.rate.toFixed()), 4) : null

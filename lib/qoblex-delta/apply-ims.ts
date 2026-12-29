@@ -18,6 +18,7 @@ import { imsReferencesOf, type ImsOrderCost } from './cost-check'
 import type { DeltaRecord } from './types'
 import { freightCostLineInputs, freightOrderMismatch } from './freight-verify'
 import { goodsOrderMismatch, transferMismatch } from './resume-verify'
+import { matchPurchaseUnit } from '@/lib/domain/purchasing/purchase-unit-match'
 
 /**
  * The IMS side of the Qoblex delta sync: every write goes through the application's own domain services under a SYSTEM actor (the same capability the first-load
@@ -95,6 +96,25 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     const wanted = ids.filter((id): id is number => id != null)
     const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: PO_LINE, sourceId: { in: wanted.map(String) }, lineKey: '' }, select: { sourceId: true, imsRef: true } })
     return new Map(rows.flatMap((r) => (r.imsRef ? [[Number(r.sourceId), r.imsRef] as const] : [])))
+  }
+
+  /**
+   * The IMS purchase unit of each pack size the lines use, by Qoblex unit name, or why one cannot be used. The quantities and costs of the lines are already in
+   * pieces; a line whose unit could not be told, or has no exact IMS counterpart, refuses the whole record.
+   */
+  async function purchaseUnits(lines: DeltaRecord['lines']): Promise<{ ids: Map<string, string> } | { error: string }> {
+    const problem = lines.find((l) => l.unitProblem)
+    if (problem) return { error: `SKU ${problem.sku}: ${problem.unitProblem}` }
+    const packs = lines.flatMap((l) => (l.pack ? [l.pack] : []))
+    const ids = new Map<string, string>()
+    if (packs.length === 0) return { ids }
+    const active = await db.purchaseUnit.findMany({ where: { active: true }, select: { id: true, name: true, conversionFactor: true } })
+    for (const pack of packs) {
+      const match = matchPurchaseUnit(pack.unit, pack.factor, active)
+      if ('error' in match) return { error: match.error }
+      ids.set(pack.unit, match.id)
+    }
+    return { ids }
   }
 
   async function warehouseId(location: string | null | undefined): Promise<{ id: string } | { error: string }> {
@@ -249,10 +269,13 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       const products = await productsBySku(rec.lines.map((l) => l.sku))
       if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
       if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return cannot('a PO line has no numeric price: never copied with a zero cost')
+      const units = await purchaseUnits(rec.lines)
+      if ('error' in units) return cannot(units.error)
       const pricesIncludeVat = rec.evidence.pricesIncludeVat === true
       // The one definition of the lines the sync writes: used to create the order and to check an existing one.
       const lineInputs = rec.lines.map((l, index) => {
-        const gross = (l.quantity as number) * (l.cost as number)
+        // A pack line's amount is Qoblex's own packs x price, not pieces x a divided price.
+        const gross = l.pack ? l.pack.packs * (l.pack.packPrice as number) : (l.quantity as number) * (l.cost as number)
         const pct = typeof l.discountPct === 'number' ? l.discountPct : 0
         return {
           productId: products.ids.get(l.sku as string) as string,
@@ -262,6 +285,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
           sortOrder: index,
           discountStr: pct > 0 ? `${pct}%` : null,
           discountAmount: pct > 0 ? Math.round(gross * pct) / 100 : 0,
+          ...(l.pack && { purchaseUnitId: units.ids.get(l.pack.unit) as string, purchaseUnitQty: l.pack.packs }),
         }
       })
 
@@ -387,6 +411,8 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       if ('error' in wh) return cannot(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
       if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      const units = await purchaseUnits(rec.lines)
+      if ('error' in units) return cannot(units.error)
       // The line made from the receipt's Qoblex order line, when the sync kept it and it is still a line of this order with that product. Otherwise the order's only
       // line of the product: a repeated product is ambiguous and is not guessed at.
       const links = await linkedPoLines(rec.lines.map((l) => l.poLineId))

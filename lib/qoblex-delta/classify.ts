@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { orderCost, orderTotalCheck, orderTotalForeign } from '../first-load/qoblex-api/custom-lines'
+import { lineUnit, piecePriceOf, piecesOf, type LineUnit, type QxUnit } from '../first-load/qoblex-api/units'
 import { reasonRule } from './reasons'
 import type { DeltaLine, DeltaRecord, DeltaSnapshot, FreightPlan, GoodsPoCutoffState, QxAdjustmentItem, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail } from './types'
 
@@ -122,11 +123,40 @@ export function classifyTransfers(snapshot: DeltaSnapshot): DeltaRecord[] {
   return out
 }
 
-function poLines(po: QxPurchaseOrder): DeltaLine[] {
-  return (po.line_items ?? []).map((l) => ({ sku: skuOf(l.product_variant), quantity: l.quantity ?? null, cost: l.price ?? null, discountPct: l.discount ?? null, poLineId: l.id ?? null }))
+/** A line's figures in pieces. A line whose unit cannot be told keeps Qoblex's figures and says why. */
+function inPieces(line: DeltaLine, unit: LineUnit): DeltaLine {
+  if (unit.kind === 'pieces') return line
+  if (unit.kind === 'refused') return { ...line, unitProblem: unit.reason }
+  if (typeof line.quantity !== 'number') return { ...line, unitProblem: `a line in ${unit.name} has no quantity` }
+  const price = line.cost
+  return {
+    ...line,
+    quantity: piecesOf(line.quantity, unit.factor),
+    ...(typeof price === 'number' && Number.isFinite(price) ? { cost: piecePriceOf(price, unit.factor) } : {}),
+    pack: { unit: unit.name, factor: unit.factor, packs: line.quantity, ...(price !== undefined ? { packPrice: price } : {}) },
+  }
 }
-function receiptLines(d: QxGoodsReceiptDetail): DeltaLine[] {
-  return (d.line_items ?? []).map((l) => ({ sku: skuOf(l.product_variant), quantity: l.quantity ?? null, poLineId: l.order_item?.id ?? null }))
+
+function poLines(po: QxPurchaseOrder, units: readonly QxUnit[]): DeltaLine[] {
+  return (po.line_items ?? []).map((l) => inPieces({ sku: skuOf(l.product_variant), quantity: l.quantity ?? null, cost: l.price ?? null, discountPct: l.discount ?? null, poLineId: l.id ?? null }, lineUnit(l.quantity_unit, units)))
+}
+
+/** A receipt line's quantity is in packs of its order line's unit, which only `order_item` carries. */
+function receiptLines(d: QxGoodsReceiptDetail, po: QxPurchaseOrder, units: readonly QxUnit[]): DeltaLine[] {
+  const orderLines = po.line_items ?? []
+  const hasPackLine = orderLines.some((l) => lineUnit(l.quantity_unit, units).kind !== 'pieces')
+  return (d.line_items ?? []).map((l) => {
+    const line: DeltaLine = { sku: skuOf(l.product_variant), quantity: l.quantity ?? null, poLineId: l.order_item?.id ?? null }
+    if (!l.order_item) return hasPackLine ? { ...line, unitProblem: 'a receipt line names no order line, so its unit is unknown, and the order has lines in packs' } : line
+    const unit = lineUnit(l.order_item.quantity_unit, units)
+    const ordered = l.order_item.id == null ? undefined : orderLines.find((o) => o.id === l.order_item?.id)
+    if (ordered) {
+      const orderUnit = lineUnit(ordered.quantity_unit, units)
+      const size = (u: LineUnit) => (u.kind === 'pack' ? u.factor : u.kind === 'pieces' ? 1 : null)
+      if (size(unit) !== null && size(orderUnit) !== null && size(unit) !== size(orderUnit)) return { ...line, unitProblem: `a receipt line is in ${JSON.stringify(l.order_item.quantity_unit ?? 'Each')} and its order line in ${JSON.stringify(ordered.quantity_unit ?? 'Each')}` }
+    }
+    return inPieces(line, unit)
+  })
 }
 
 /**
@@ -212,6 +242,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
   const receiptsByPo = new Map<number, DeltaSnapshot['receipts']>()
   for (const r of snapshot.receipts) receiptsByPo.set(r.poId, [...(receiptsByPo.get(r.poId) ?? []), r])
 
+  const units = snapshot.units ?? []
   for (const po of snapshot.purchaseOrders) {
     const created = after(po.created_at, snapshot.cutoff)
     const updated = after(po.last_updated_at, snapshot.cutoff)
@@ -219,7 +250,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
     const supplier = { id: po.supplier?.id ?? null, name: s(po.supplier?.name) }
     const integration = s(po.sync_summary?.integration_name)
     const fingerprint = createHash('sha256').update(JSON.stringify([po.status, po.currency, po.supplier?.id ?? null, (po.line_items ?? []).map((l) => [l.product_variant?.sku ?? null, l.quantity ?? null, l.price ?? null, l.discount ?? null])])).digest('hex').slice(0, 16)
-    const base = { kind: 'purchase-order' as const, fingerprint, sourceId: String(po.id), number: s(po.number), revision: s(po.last_updated_at) ?? s(po.created_at), supplier, poNumber: s(po.number), currency: s(po.currency), location: po.shipping_location_id != null ? locName.get(po.shipping_location_id) ?? `unknown location ${po.shipping_location_id}` : null, lines: poLines(po) }
+    const base = { kind: 'purchase-order' as const, fingerprint, sourceId: String(po.id), number: s(po.number), revision: s(po.last_updated_at) ?? s(po.created_at), supplier, poNumber: s(po.number), currency: s(po.currency), location: po.shipping_location_id != null ? locName.get(po.shipping_location_id) ?? `unknown location ${po.shipping_location_id}` : null, lines: poLines(po, units) }
     const evidence: Record<string, unknown> = { type: po.type ?? null, status: po.status ?? null, receivingStatus: po.receiving_status ?? null, createdAt: po.created_at ?? null, lastUpdatedAt: po.last_updated_at ?? null, integration, hasDropShip: po.drop_ship_order != null, pricesIncludeVat: po.is_tax_inclusive === true, lineCount: (po.line_items ?? []).length, customLineCount: (po.custom_lines ?? []).length }
 
     // The PO-level verdict is computed FIRST and governs its receipts: a receipt on an excluded or report-only PO is never applied, whatever the loop order.
@@ -253,7 +284,9 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
         if (cost.kind === 'refused') verdict = { class: 'report-only', ...(cost.code === 'CustomLineTypeUnknown' ? { unrecognised: true } : {}), reason: `${cost.reason}; the PO is not copied, so enter it in IMS by hand` }
         else {
           const warning = totals.kind === 'differs' ? `. CHECK: Qoblex totals ${totals.total} but its lines and cost lines add to ${totals.read}: something on the order is not copied` : ''
-          verdict = { class: 'apply-new-po', reason: `PO created after the cut-off (supplier created too if IMS has none of that name)${warning}` }
+          const unitProblem = base.lines.find((l) => l.unitProblem)?.unitProblem
+          const refusal = unitProblem ? `. It will be refused: ${unitProblem}` : ''
+          verdict = { class: 'apply-new-po', reason: `PO created after the cut-off (supplier created too if IMS has none of that name)${warning}${refusal}` }
           goodsExtra = { evidence: checked, ...(cost.kind === 'cost' ? { costLine: { amount: Number(cost.amount), description: cost.description, shipping: cost.shipping } } : {}) }
         }
       }
@@ -265,23 +298,25 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       const dtl = r.detail
       const authorizedAt = s(dtl?.authorized_at) ?? s(r.summary.received_at)
       if (r.summary.status === 'Draft') {
-        out.push({ class: 'report-only', kind: 'goods-receipt', sourceId: String(r.summary.id), number: s(r.summary.number), revision: s(dtl?.created_at), reason: 'draft goods receipt on a PO changed after the cut-off; copied once authorised', evidence: { poNumber: po.number ?? null, status: r.summary.status ?? null }, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? null : null, poNumber: s(po.number), lines: dtl ? receiptLines(dtl) : [] })
+        out.push({ class: 'report-only', kind: 'goods-receipt', sourceId: String(r.summary.id), number: s(r.summary.number), revision: s(dtl?.created_at), reason: 'draft goods receipt on a PO changed after the cut-off; copied once authorised', evidence: { poNumber: po.number ?? null, status: r.summary.status ?? null }, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? null : null, poNumber: s(po.number), lines: dtl ? receiptLines(dtl, po, units) : [] })
         continue
       }
       if (t(authorizedAt) === null) {
-        out.push({ class: 'report-only', kind: 'goods-receipt', sourceId: String(r.summary.id), number: s(r.summary.number), revision: null, reason: 'goods receipt has no readable authorisation time, so it cannot be dated against the cut-off; not applied', evidence: { poNumber: po.number ?? null, status: r.summary.status ?? null }, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? null : null, poNumber: s(po.number), lines: dtl ? receiptLines(dtl) : [] })
+        out.push({ class: 'report-only', kind: 'goods-receipt', sourceId: String(r.summary.id), number: s(r.summary.number), revision: null, reason: 'goods receipt has no readable authorisation time, so it cannot be dated against the cut-off; not applied', evidence: { poNumber: po.number ?? null, status: r.summary.status ?? null }, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? null : null, poNumber: s(po.number), lines: dtl ? receiptLines(dtl, po, units) : [] })
         continue
       }
       if (!after(authorizedAt, snapshot.cutoff)) continue
       latestReceiptAt = Math.max(latestReceiptAt, t(authorizedAt) ?? 0)
       const rEvidence = { poNumber: po.number ?? null, poId: po.id, status: dtl?.status ?? r.summary.status ?? null, authorizedAt, locationId: r.summary.location_id ?? null, comments: null }
-      const rBase = { kind: 'goods-receipt' as const, sourceId: String(r.summary.id), number: s(r.summary.number), revision: authorizedAt, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? `unknown location ${r.summary.location_id}` : null, poNumber: s(po.number), supplier, currency: s(po.currency), lines: dtl ? receiptLines(dtl) : [] }
+      const rBase = { kind: 'goods-receipt' as const, sourceId: String(r.summary.id), number: s(r.summary.number), revision: authorizedAt, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? `unknown location ${r.summary.location_id}` : null, poNumber: s(po.number), supplier, currency: s(po.currency), lines: dtl ? receiptLines(dtl, po, units) : [] }
       if (verdict?.class === 'ignore-sale-or-integration') { out.push({ ...rBase, class: 'ignore-sale-or-integration', reason: 'goods receipt on a PO synced from a sales integration', evidence: { ...rEvidence, integration } }); continue }
       if (verdict && verdict.class !== 'apply-new-po' && verdict.class !== 'apply-freight-po') { out.push({ ...rBase, class: 'report-only', ...(verdict.unrecognised ? { unrecognised: true } : {}), reason: `goods receipt on a PO that is report-only (${verdict.reason}); not applied`, evidence: { ...rEvidence, poVerdict: verdict.reason } }); continue }
       if (!dtl) { out.push({ ...rBase, class: 'report-only', reason: 'goods receipt detail was not read', evidence: rEvidence }); continue }
       if (dtl.status !== 'Authorized') { out.push({ ...rBase, class: 'report-only', unrecognised: true, reason: `unrecognised goods receipt status ${JSON.stringify(dtl.status ?? null)}`, evidence: rEvidence }); continue }
       if (rBase.lines.length === 0 || rBase.lines.some((l) => l.sku === null || l.quantity === null)) { out.push({ ...rBase, class: 'report-only', reason: 'goods receipt has no lines or a line has no SKU/quantity', evidence: rEvidence }); continue }
-      out.push({ ...rBase, class: 'apply-receipt', reason: created ? 'goods receipt authorised after the cut-off on a PO created after the cut-off' : 'goods receipt authorised after the cut-off on a PO that existed at the cut-off', evidence: rEvidence })
+      const unitProblem = rBase.lines.find((l) => l.unitProblem)?.unitProblem
+      const reason = created ? 'goods receipt authorised after the cut-off on a PO created after the cut-off' : 'goods receipt authorised after the cut-off on a PO that existed at the cut-off'
+      out.push({ ...rBase, class: 'apply-receipt', reason: unitProblem ? `${reason}. It will be refused: ${unitProblem}` : reason, evidence: rEvidence })
     }
 
     for (const sr of po.supplier_returns ?? []) {

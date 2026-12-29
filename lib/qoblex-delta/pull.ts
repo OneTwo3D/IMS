@@ -1,4 +1,5 @@
 import { QoblexApiError, type QoblexClient } from '../first-load/qoblex-api/client'
+import type { QxUnitsResponse } from '../first-load/qoblex-api/units'
 import type { DeltaSnapshot, QxUser, QxAdjustmentDetail, QxAdjustmentItem, QxAdjustmentListRow, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail, QxTransferListRow } from './types'
 
 /**
@@ -28,7 +29,10 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
   const log = options.log ?? (() => {})
   const locations = await client.get<Array<{ id: number; name: string; type: string }>>('/v1/account/locations')
   const adjustmentReasons = await client.get<string[]>('/v1/account/adjustment_reasons')
-  log(`locations=${locations.length} adjustment_reasons=${adjustmentReasons.length}`)
+  const unitList = await client.get<QxUnitsResponse>('/v1/account/units_of_measure')
+  // Without a list no pack line can be turned into pieces, so each is refused; lines in "Each" are unaffected.
+  const units = Array.isArray(unitList?.units) ? unitList.units : []
+  log(`locations=${locations.length} adjustment_reasons=${adjustmentReasons.length} units=${units.length}`)
 
   const adjList = await client.getPaged<QxAdjustmentListRow>('/v1/adjustments', 'lines')
   const adjustments: DeltaSnapshot['adjustments'] = []
@@ -111,5 +115,5 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
     }
   }
   log(`purchase_orders listed=${poList.count} kept=${purchaseOrders.length} receipts=${receipts.length}`)
-  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, allPurchaseOrders: poList.records, linkedGoodsPos, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
+  return { cutoff, locations, adjustmentReasons, units, adjustments, transfers, purchaseOrders, allPurchaseOrders: poList.records, linkedGoodsPos, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
 }
