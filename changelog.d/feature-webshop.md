@@ -198,3 +198,4 @@
 ### Product import: what a trial with the shop's data showed (run by hand)
 
 - A variation's choices for attributes its parent does not use for variations are ignored, as the shop ignores them, and counted per product.
+- Terms of one attribute with the same English label become one value, linked to all of them.

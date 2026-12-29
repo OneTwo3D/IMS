@@ -2276,6 +2276,54 @@ test('the import of product master data', { skip }, async (t) => {
     assert.equal((await publishImportedProduct({ productId: w.ids[0]!, languages: ['en', 'de'], now: new Date() })).ok, true)
   })
 
+  await t.test('R291, R292: left-over choices are ignored and terms with one English label become one value, in four languages, also on a product that held one of them', async () => {
+    const w = await world()
+    const { shop, sku, RUN } = w
+    const taxonomy = `pa_${RUN}`
+    const material = `pa_${RUN}m`
+    shop.attribute(taxonomy, `${RUN} Colour`)
+    shop.attribute(material, `${RUN} Material`)
+    const pla = shop.term(material, { en: 'PLA' })
+    const first = shop.term(taxonomy, { en: 'Black', de: 'Schwarz', fr: 'Noir', es: 'Negro' })
+    const one = await w.make('A')
+    const two = await w.make('B')
+    const parent = await w.make('V', { type: 'VARIABLE' })
+    const variant = await w.make('V1', { type: 'VARIANT', parentId: parent })
+    const a = shop.family({ sku: sku('A'), attributes: [shop.uses(taxonomy, [first.en!])] }, ['en'])
+    const v = shop.family({ sku: sku('V'), attributes: [shop.uses(taxonomy, [first.en!], true)] }, ['en'])
+    shop.variations(v.en!, [{ sku: sku('V1'), variation_values: [{ key: taxonomy, taxonomy, term_id: first.en, value: 'black' }] }])
+    await w.run()
+    const values = () => db.productAttributeValue.findMany({ where: { attribute: { code: `${RUN}-colour` } } })
+    const [stored] = await values()
+
+    // The shop makes the same value a second time, and uses it more.
+    const second = shop.term(taxonomy, { en: 'black', de: 'Tiefschwarz', fr: 'Noir', es: 'Negro' })
+    ;(shop.raw(a.en!).attributes as { term_ids: string[] }[])[0]!.term_ids.push(second.en!)
+    shop.family({ sku: sku('B'), attributes: [shop.uses(taxonomy, [second.en!])] }, ['en'])
+    await w.make('C')
+    shop.family({ sku: sku('C'), attributes: [shop.uses(taxonomy, [second.en!])] }, ['en'])
+    shop.raw(v.en!).attributes = [shop.uses(taxonomy, [first.en!, second.en!], true), shop.uses(material, [pla.en!])]
+    const [only] = shop.raw(v.en!).variation_ids as string[]
+    ;(shop.raw(only!).variation_values as unknown[]).push({ key: material, taxonomy: material, term_id: null, value: '' })
+    const merged = await w.run()
+    assert.deepEqual([merged.run.failed, merged.run.busy, merged.findings.noValues, merged.findings.equalLabels, merged.findings.notAssigned], [[], [], [], [], []])
+    const after = await values()
+    assert.deepEqual(after.map((row) => row.id), [stored!.id])
+    assert.deepEqual(after[0]!.label, { en: 'black', de: 'Schwarz', fr: 'Noir', es: 'Negro' })
+    const links = await db.shoppingTermLink.findMany({ where: { kind: 'value', imsId: stored!.id } })
+    assert.deepEqual(links.map((link) => link.externalTermId).sort(), [...Object.values(first), ...Object.values(second)].sort())
+    for (const id of [one, two, variant]) assert.deepEqual((await db.productAttributeAssignment.findMany({ where: { productId: id } })).map((row) => row.valueId), [stored!.id])
+    assert.equal(await publications(variant), 0, 'a variant without a text of its own has no publication')
+    assert.equal(await publications(parent), 1)
+    assert.equal(merged.findings.leftoverChoices.length, 1)
+    assert.equal(merged.findings.mergedValues.length, 1)
+
+    const before = await contents()
+    const again = await w.run()
+    assert.deepEqual([again.written, again.linksRemoved, again.published], [0, 0, 0])
+    await unchanged(before)
+  })
+
   await t.test('M15: one moved address is listed once', async () => {
     const w = await world()
     await w.make('A')

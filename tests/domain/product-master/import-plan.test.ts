@@ -157,10 +157,10 @@ test('names and codes that belong to two things are listed, and neither is impor
   listed(result, 'nameTaken', 'another shop term has that name')
   listed(result, 'attributeSameLabel', 'Colour (pa_colour) and Colour (pa_filament-colour)')
   listed(result, 'sameCode', '0.4')
-  listed(result, 'equalLabels', 'Large')
+  listed(result, 'mergedValues', 'Size: Large')
   listed(result, 'noCode', '★')
   listed(result, 'noCode', '★★')
-  assert.deepEqual([result.attributes, result.values], [1, 0])
+  assert.deepEqual([result.attributes, result.values], [1, 1])
 })
 
 test('a name already stored for another shop term, and a stored label a rename would repeat, are listed', async () => {
@@ -358,5 +358,66 @@ test('a choice for an attribute the parent does not use for variations is ignore
   assert.equal(length.values.get('1-m')!.label.de, undefined)
   const { NEEDS_PERSON } = await load()
   assert.ok(!NEEDS_PERSON.includes('leftoverChoices'))
+})
+
+/** A shop with one attribute whose terms carry equal English labels. */
+function twins(shop: ReturnType<typeof fixtureShop>) {
+  shop.attribute('pa_colour', 'Colour')
+  const first = shop.term('pa_colour', { en: 'Black', de: 'Schwarz' }, { swatch: { colour: '#000000' } })
+  const second = shop.term('pa_colour', { en: 'black', de: 'Tiefschwarz' }, { swatch: { colour: '#111111' } })
+  return { first, second }
+}
+
+test('terms of one attribute with the same English label become one value of the term with the most uses', async () => {
+  const shop = world()
+  const { first, second } = twins(shop)
+  stored('A')
+  stored('B')
+  stored('P', { type: 'VARIABLE' })
+  stored('P-1', { type: 'VARIANT', parentId: 'id-P' })
+  shop.family({ sku: 'A', attributes: [shop.uses('pa_colour', [second.en!])] }, ['en'])
+  shop.family({ sku: 'B', attributes: [shop.uses('pa_colour', [second.en!])] }, ['en'])
+  const ids = shop.family({ sku: 'P', attributes: [shop.uses('pa_colour', [first.en!, second.en!], true)] }, ['en'])
+  shop.variations(ids.en!, [{ sku: 'P-1', variation_values: [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id: first.en, value: 'x' }] }])
+  const { plan: result, intents } = await analyse(shop)
+  const colour = intents.attributes.find((attribute) => attribute.key === 'pa_colour')!
+  assert.equal(result.values, 1)
+  const [value] = [...colour.values.values()]
+  assert.deepEqual([value!.key, value!.label.en, value!.swatchHex, value!.skip], [second.en, 'black', '#111111', null])
+  assert.deepEqual(value!.terms.map((term) => term.externalTermId).sort(), [first.en, first.de, second.en, second.de].sort())
+  // Every German term is used by nothing: the lowest id.
+  assert.equal(value!.label.de, 'Schwarz')
+  const holds = intents.families.flatMap((family) => [family, ...family.variants]).map((item) => [item.sku, item.holds])
+  assert.deepEqual(holds, ['A', 'B', 'P', 'P-1'].map((sku) => [sku, [{ attribute: 'pa_colour', values: [second.en] }]]))
+  assert.deepEqual([lines(result, 'equalLabels'), lines(result, 'noValues'), lines(result, 'notAssigned')], [[], [], []])
+  listed(result, 'mergedValues', /Colour: black .*de Schwarz, Tiefschwarz.*#111111, #000000/)
+  const { NEEDS_PERSON } = await load()
+  assert.ok(!NEEDS_PERSON.includes('mergedValues'))
+})
+
+test('equal labels whose terms are linked to two stored values are not merged', async () => {
+  const shop = world()
+  const { first, second } = twins(shop)
+  state.attributes.push({ id: 'at1', code: 'colour', label: { en: 'Colour' }, type: 'list', usedForVariations: false, values: [{ id: 'v1', code: 'black', label: { en: 'Black' } }, { id: 'v2', code: 'noir', label: { en: 'Noir' } }] } as never)
+  for (const [externalTermId, imsId] of [[first.en!, 'v1'], [second.en!, 'v2']]) state.links.push({ connector: 'woocommerce', kind: 'value', externalTermId, imsId, locale: 'en' } as never)
+  const { plan: result, intents } = await analyse(shop)
+  const values = [...intents.attributes.find((attribute) => attribute.key === 'pa_colour')!.values.values()]
+  assert.deepEqual([values.length, values.filter((value) => !value.skip).length, result.values], [2, 0, 0])
+  listed(result, 'equalLabels', /linked to two stored values/)
+  assert.deepEqual(lines(result, 'mergedValues'), [])
+})
+
+test('a term renamed away from the value it is linked to with another leaves that value to the one that kept the label', async () => {
+  const shop = world()
+  shop.attribute('pa_colour', 'Colour')
+  const kept = shop.term('pa_colour', { en: 'Black' })
+  const renamed = shop.term('pa_colour', { en: 'Onyx' })
+  state.attributes.push({ id: 'at1', code: 'colour', label: { en: 'Colour' }, type: 'list', usedForVariations: false, values: [{ id: 'v1', code: 'black', label: { en: 'Black' } }] } as never)
+  for (const externalTermId of [kept.en!, renamed.en!]) state.links.push({ connector: 'woocommerce', kind: 'value', externalTermId, imsId: 'v1', locale: 'en' } as never)
+  const { plan: result, intents } = await analyse(shop)
+  const values = intents.attributes.find((attribute) => attribute.key === 'pa_colour')!.values
+  assert.deepEqual([values.get(kept.en!)!.skip, values.get(kept.en!)!.storedId], [null, 'v1'])
+  assert.ok(values.get(renamed.en!)!.skip)
+  listed(result, 'nameTaken', 'Onyx')
 })
 

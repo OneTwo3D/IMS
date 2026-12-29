@@ -31,7 +31,8 @@ export const PLAN_LISTS = {
   nameTaken: 'shop terms that are not imported: their name or code belongs to another one (name_taken)',
   sameCode: 'different labels of one attribute, or of two attributes, that give one code',
   noCode: 'labels that give no code',
-  equalLabels: 'equal English labels inside one attribute',
+  equalLabels: 'equal English labels inside one attribute that are not made one value',
+  mergedValues: 'terms of one attribute with the same English label, made one value (with what differs between them)',
   attributeSameLabel: 'two shop attributes with one English label: rename one in the shop',
   attributesRefused: 'products whose old variant options cannot be read as attributes',
   ambiguousNames: 'variant names that read, or may read, as more than one combination: no values from the name',
@@ -197,6 +198,19 @@ function joined() {
 const lower = (text: string | undefined) => (text ?? '').trim().toLowerCase()
 /** The choices of a variation that count: those for an attribute its parent uses for variations. The shop ignores the others, which are left over from an earlier set-up. */
 const choicesFor = (parent: WooProductRead, variation: WooProductRead) => variation.variationValues.filter((choice) => parent.attributes.some((each) => each.variation && each.key === choice.key))
+/** Shop term id to the number of times products and variations name it. */
+function termUses(products: ReadonlyMap<string, WooProductRead>): Map<string, number> {
+  const uses = new Map<string, number>()
+  const use = (id: string | null) => { if (id !== null) uses.set(id, (uses.get(id) ?? 0) + 1) }
+  for (const read of products.values()) {
+    for (const attribute of read.attributes) attribute.termExternalIds.forEach(use)
+    for (const id of read.variationExternalIds) {
+      const variation = products.get(id)
+      if (variation) for (const choice of choicesFor(read, variation)) use(choice.termExternalId)
+    }
+  }
+  return uses
+}
 const file = (url: string) => url.split(/[?#]/)[0]!.split('/').pop() || 'picture'
 const hex = /^#[0-9a-fA-F]{6}$/
 
@@ -483,14 +497,43 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const byTaxonomy = new Map(shopAttributes.map((attribute) => [attribute.key, attribute]))
   /** Shop term id to the value it is. */
   const valueOfTerm = new Map<string, { attribute: string; value: string }>()
+  const uses = termUses(snapshot.products)
+  /** Keys (attribute, value) of values that have equal labels and stay apart, because their terms are linked to two stored values. */
+  const linkedApart = new Set<string>()
+  type Group = ReturnType<typeof termGroups>[number]
+  const mostUsedFirst = (terms: WooTermRead[]) => terms.sort((a, b) => (uses.get(b.externalId) ?? 0) - (uses.get(a.externalId) ?? 0) || Number(a.externalId) - Number(b.externalId) || a.externalId.localeCompare(b.externalId))
+  const colourOf = (term: WooTermRead) => (Object.entries(term.swatch ?? {}).find(([key, value]) => /colou?r/i.test(key) && typeof value === 'string' && hex.test(value))?.[1] as string | undefined)?.toLowerCase()
   for (const attribute of shopAttributes) {
+    // Terms with one English label become one value: nobody can tell them apart. Not where they are linked to two stored values already: which to keep is a person's decision.
+    const sameLabel = new Map<string, { group: Group; index: number }[]>()
     for (const [index, group] of termGroups(terms(attribute.key), note).entries()) {
+      const key = lower(group.en.name) || `\n${group.en.externalId}`
+      sameLabel.set(key, [...(sameLabel.get(key) ?? []), { group, index }])
+    }
+    const bundles = [...sameLabel.values()].flatMap((same) => {
+      const stored = new Set(same.flatMap(({ group }) => group.terms.flatMap((term) => linked('value', [term]) ?? [])))
+      if (same.length < 2 || stored.size < 2) return [same]
+      for (const { group } of same) linkedApart.add(`${attribute.key}\n${group.en.externalId}`)
+      return same.map((each) => [each])
+    }).sort((a, b) => a[0]!.index - b[0]!.index)
+    for (const bundle of bundles) {
+      const english = mostUsedFirst(bundle.map(({ group }) => group.en))
+      const main = bundle.find(({ group }) => group.en === english[0])!
       const label: Labels = {}
-      for (const locale of SHOP_LOCALES) if (group.locales[locale]?.name.trim()) label[locale] = group.locales[locale]!.name
-      const colour = Object.entries(group.en.swatch ?? {}).find(([key, value]) => /colou?r/i.test(key) && typeof value === 'string' && hex.test(value))?.[1] as string | undefined
-      if (colour) attribute.swatchKind = 'colour'
-      attribute.values.set(group.en.externalId, { key: group.en.externalId, label, terms: group.terms, swatchHex: colour?.toLowerCase() ?? null, position: Math.max(0, group.en.order ?? index), skip: null, storedId: null })
-      for (const term of group.terms) valueOfTerm.set(term.externalTermId, { attribute: attribute.key, value: group.en.externalId })
+      const differ: string[] = []
+      for (const locale of SHOP_LOCALES) {
+        const names = [...new Set(mostUsedFirst(bundle.flatMap(({ group }) => (group.locales[locale]?.name.trim() ? [group.locales[locale]!] : []))).map((term) => term.name))]
+        if (names.length > 0) label[locale] = names[0]!
+        if (names.length > 1) differ.push(`${locale} ${names.join(', ')}`)
+      }
+      const colours = [...new Set(english.flatMap((term) => colourOf(term) ?? []))]
+      if (colours.length > 0) attribute.swatchKind = 'colour'
+      if (colours.length > 1) differ.push(`colour ${colours.join(', ')}`)
+      const key = main.group.en.externalId
+      const members = bundle.flatMap(({ group }) => group.terms)
+      attribute.values.set(key, { key, label, terms: members, swatchHex: colours[0] ?? null, position: Math.max(0, main.group.en.order ?? main.index), skip: null, storedId: null })
+      for (const term of members) valueOfTerm.set(term.externalTermId, { attribute: attribute.key, value: key })
+      if (bundle.length > 1) note('mergedValues', `${attribute.label.en}: ${label.en} (shop terms ${english.map((term) => term.externalId).join(' and ')})`, `one value${differ.length > 0 ? `; the first of each is taken: ${differ.join('; ')}` : ''}`)
     }
   }
   for (const term of snapshot.terms.filter((each) => each.swatch)) note('swatches', `${term.taxonomy} term ${term.name}`, JSON.stringify(term.swatch).slice(0, 300))
@@ -701,7 +744,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     clashes(values.filter((value) => !value.skip), (value) => codeOf(value.label.en!), (value) => linked('value', value.terms) !== null, (bucket, refused) => {
       const same = new Set(bucket.map((value) => lower(value.label.en))).size === 1
       for (const value of refused) value.skip = 'another value of the attribute gives the same code'
-      note(same ? 'equalLabels' : 'sameCode', `${attribute.label.en}: ${bucket.map((value) => `${value.label.en} (shop term ${value.key})`).join(' and ')}`, `not imported: ${refused.map((value) => value.key).join(', ')}`)
+      const apart = same && bucket.some((value) => linkedApart.has(`${attribute.key}\n${value.key}`)) ? '; their terms are linked to two stored values, so they are not made one' : ''
+      note(same ? 'equalLabels' : 'sameCode', `${attribute.label.en}: ${bucket.map((value) => `${value.label.en} (shop term ${value.key})`).join(' and ')}`, `not imported: ${refused.map((value) => value.key).join(', ')}${apart}`)
     })
     for (const value of values.filter((each) => !each.skip)) {
       const code = codeOf(value.label.en!)
@@ -717,6 +761,18 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       // A label another stored value of the attribute has, under another code: after a rename in the shop one value would show twice.
       const twin = stored.find((row) => row.id !== value.storedId && lower((row.label as Labels).en) === lower(value.label.en))
       if (twin) note('equalLabels', `${attribute.label.en}: ${value.label.en} (shop term ${value.key})`, `a stored value with the code ${twin.code} already has that label`)
+    }
+    // Terms that were one value and no longer share a label still have their links to it: only the one with its label may write it, or it would be renamed back and forth.
+    for (const row of stored) {
+      const claimants = values.filter((value) => !value.skip && value.storedId === row.id)
+      if (claimants.length < 2) continue
+      const held = (row.label as Labels).en
+      const kept = claimants.filter((value) => lower(value.label.en) === lower(held))
+      for (const value of claimants) {
+        if (kept.length === 1 && value === kept[0]) continue
+        value.skip = `its term is linked to the stored value ${held}, as is a term with another label`
+        note('nameTaken', `value ${value.label.en} of ${attribute.label.en} (shop term ${value.key})`, value.skip)
+      }
     }
   }
   for (const attribute of attributes) {
