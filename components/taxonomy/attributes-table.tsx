@@ -13,7 +13,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { ToneBadge } from '@/components/ui/status-badge'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import type { ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { AttributeType, AttributeView, SwatchKind } from '@/lib/domain/product-master/taxonomy/attributes'
 
 import { LocaleTabs } from './locale-tabs'
@@ -29,8 +29,11 @@ const NEW_VALUE: ValueDraft = { code: '', label: {}, swatchHex: '', position: '0
 
 function LabelTabs({ idPrefix, label, onChange }: { idPrefix: string; label: Labels; onChange: (label: Labels) => void }) {
   const [locale, setLocale] = useState<ShopLocale>('en')
+  // As the dialog was opened: what differs from it is not saved.
+  const [stored] = useState(label)
+  const marks = Object.fromEntries(SHOP_LOCALES.map((entry) => [entry, { missing: !label[entry], unsaved: (label[entry] ?? '') !== (stored[entry] ?? '') }]))
   return (
-    <LocaleTabs locale={locale} onChange={setLocale}>
+    <LocaleTabs locale={locale} onChange={setLocale} marks={marks}>
       {(entry) => (
         <div className="space-y-1">
           <Label htmlFor={`${idPrefix}-label-${entry}`}>Label</Label>

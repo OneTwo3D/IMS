@@ -122,3 +122,9 @@ export function tagInputOf(draft: TagDraft, stored: TagDraft): Payload<{ id?: st
   }
   return { ok: true, value: { id: draft.id, name: draft.name, copy } }
 }
+
+/** Of a term's texts in a dialog: the languages with nothing written, and those with something typed that is not saved. English is the one that is always there. */
+export function localeMarks<T>(typed: Record<ShopLocale, T>, stored: Record<ShopLocale, T>): Partial<Record<ShopLocale, { missing: boolean; unsaved: boolean }>> {
+  const empty = (draft: T) => Object.values(draft as object).every((value) => value === '' || value === false)
+  return Object.fromEntries(SHOP_LOCALES.map((locale) => [locale, { missing: empty(typed[locale]), unsaved: JSON.stringify(typed[locale]) !== JSON.stringify(stored[locale]) }]))
+}

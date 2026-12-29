@@ -11,11 +11,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import { SOURCE_LOCALE, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { TagView } from '@/lib/domain/product-master/taxonomy/tags'
 
+import { LanguagePages } from './language-pages'
 import { LocaleTabs } from './locale-tabs'
-import { LOCALE_NAMES, tagDraftOf, tagInputOf, type TagDraft } from './payloads'
+import { LOCALE_NAMES, localeMarks, tagDraftOf, tagInputOf, type TagDraft } from './payloads'
 import { TermFields } from './term-fields'
 
 const NO_ANSWER = 'The action did not get an answer. Where you have been signed out, signing in again in another tab and repeating it here works.'
@@ -99,7 +100,7 @@ export function TagsTable({ tags, taxonomyReadOnly, translationsReadOnly }: { ta
             {tags.map((tag) => (
               <TableRow key={tag.id}>
                 <TableCell>{tag.name}</TableCell>
-                <TableCell>{SHOP_LOCALES.filter((entry) => tag.copy[entry]).map((entry) => LOCALE_NAMES[entry]).join(', ') || 'none'}</TableCell>
+                <TableCell><LanguagePages copy={tag.copy} /></TableCell>
                 <TableCell className="text-right tabular-nums">{tag.productCount}</TableCell>
                 <TableCell className="text-right">
                   <Button size="icon" variant="ghost" aria-label={`${taxonomyReadOnly ? 'View' : 'Edit'} ${tag.name}`} onClick={() => open(tag)}>
@@ -127,7 +128,7 @@ export function TagsTable({ tags, taxonomyReadOnly, translationsReadOnly }: { ta
                 <Label htmlFor="tag-name">Name (English)</Label>
                 <Input id="tag-name" value={editing.draft.name} disabled={taxonomyReadOnly} onChange={(event) => change({ ...editing.draft, name: event.target.value })} />
               </div>
-              <LocaleTabs locale={locale} onChange={setLocale}>
+              <LocaleTabs locale={locale} onChange={setLocale} marks={localeMarks(editing.draft.copy, editing.stored.copy)}>
                 {(entry) => {
                   const readOnly = taxonomyReadOnly || (entry !== SOURCE_LOCALE && translationsReadOnly)
                   const page = editing.draft.copy[entry]

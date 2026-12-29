@@ -12,7 +12,7 @@ import { Label } from '@/components/ui/label'
 import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 
 import { LocaleTabs } from './locale-tabs'
-import { categoryCopyInputOf, draftOf, EMPTY_DRAFT, LOCALE_NAMES, type TermDraft } from './payloads'
+import { categoryCopyInputOf, draftOf, EMPTY_DRAFT, LOCALE_NAMES, localeMarks, type TermDraft } from './payloads'
 import { TermFields } from './term-fields'
 
 type Draft = TermDraft & { name: string }
@@ -35,6 +35,7 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
 
   function load() {
     setOpen(true)
+    setLocale('en')
     setMessage(null)
     setDrafts(null)
     startTransition(async () => {
@@ -103,7 +104,11 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
             <DialogDescription>Each language is saved on its own.</DialogDescription>
           </DialogHeader>
           {drafts ? (
-            <LocaleTabs locale={locale} onChange={(next) => { setLocale(next); setMessage(null) }}>
+            <LocaleTabs
+              locale={locale}
+              onChange={(next) => { setLocale(next); setMessage(null) }}
+              marks={Object.fromEntries(SHOP_LOCALES.map((entry) => [entry, { missing: !saved.includes(entry), unsaved: stored ? localeMarks(drafts, stored)[entry]!.unsaved : false }]))}
+            >
               {(entry) => {
                 const set = (draft: Draft) => setDrafts({ ...drafts, [entry]: draft })
                 return (

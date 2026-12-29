@@ -11,11 +11,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { SHOP_LOCALES, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import type { ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { BrandView } from '@/lib/domain/product-master/taxonomy/brands'
 
+import { LanguagePages } from './language-pages'
 import { LocaleTabs } from './locale-tabs'
-import { brandDraftOf, brandInputOf, LOCALE_NAMES, type BrandDraft } from './payloads'
+import { brandDraftOf, brandInputOf, localeMarks, type BrandDraft } from './payloads'
 import { TermFields } from './term-fields'
 
 export function BrandsTable({ brands }: { brands: BrandView[] }) {
@@ -72,7 +73,7 @@ export function BrandsTable({ brands }: { brands: BrandView[] }) {
             {brands.map((brand) => (
               <TableRow key={brand.id}>
                 <TableCell>{brand.name}</TableCell>
-                <TableCell>{SHOP_LOCALES.filter((entry) => brand.copy[entry]).map((entry) => LOCALE_NAMES[entry]).join(', ') || 'none'}</TableCell>
+                <TableCell><LanguagePages copy={brand.copy} /></TableCell>
                 <TableCell className="text-right tabular-nums">{brand.productCount}</TableCell>
                 <TableCell className="text-right">
                   <Button size="icon" variant="ghost" aria-label={`Edit ${brand.name}`} onClick={() => open(brand)}><Pencil className="h-3.5 w-3.5" /></Button>
@@ -96,7 +97,7 @@ export function BrandsTable({ brands }: { brands: BrandView[] }) {
                 <Label htmlFor="brand-name">Name</Label>
                 <Input id="brand-name" value={editing.name} onChange={(event) => setEditing({ ...editing, name: event.target.value })} />
               </div>
-              <LocaleTabs locale={locale} onChange={setLocale}>
+              <LocaleTabs locale={locale} onChange={setLocale} marks={localeMarks(editing.copy, brandDraftOf(brands.find((brand) => brand.id === editing.id)).copy)}>
                 {(entry) => <TermFields idPrefix={`brand-${entry}`} draft={editing.copy[entry]} onChange={(draft) => setEditing({ ...editing, copy: { ...editing.copy, [entry]: draft } })} />}
               </LocaleTabs>
             </>
