@@ -567,9 +567,9 @@ to re-run the same dates.
 
 ### Product status
 
-A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
+A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL**, **Archived** or **Component** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
 
-The product push never sends a status, so **Draft** and **Active** changed in IMS do not reach the shop in any direction. The one status IMS writes is that of an archived product (below).
+The product push never sends a status, so **Draft** and **Active** changed in IMS do not reach the shop in any direction. The only statuses IMS writes are for archived and Component products (below).
 
 ### Products the pull must never create
 
@@ -590,9 +590,9 @@ By default IMS pushes the barcode to WooCommerce's GTIN field whenever it is all
 
 The product import also copies two sets of tariff codes that WooCommerce holds, into their own read-only fields on the product: the **US HS code** (the `pa_us_hs_code` attribute) and the **per-destination codes** the duty plug-in captured (`_dutify_hs_codes`, one code per destination country). They are kept **separately** from the product's own **HS code**, which stays the store's approved code (copied from the `hs_code` attribute as described above) and which IMS never overwrites from these. They follow WooCommerce on every import: a changed code updates, and a code removed in WooCommerce is cleared. IMS does not calculate or correct any of them, and nothing in IMS edits them.
 
-### Archived products
+### Archived and Component products
 
-Archiving a product in IMS writes its status (and nothing else) to the shop, whatever the product sync direction is. See [Archiving switches the product off in the shop](inventory.md#archiving-switches-the-product-off-in-the-shop).
+Archiving a product in IMS, or setting it to **Component**, writes its status (and nothing else) to the shop, whatever the product sync direction is. A Component stays a draft in the shop (a variation: private): if the shop later shows it as published, IMS switches it off again and notes this in the activity log. A product the shop does not have is not created. See [Archiving and Component switch the product off in the shop](inventory.md#archiving-and-component-switch-the-product-off-in-the-shop).
 
 ### What the connector will NOT change
 
