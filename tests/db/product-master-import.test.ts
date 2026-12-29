@@ -1843,6 +1843,163 @@ test('the import of product master data', { skip }, async (t) => {
     assert.equal(result.needsPerson, 0)
   })
 
+  /** A published by the import or not, with a picture at a host only `named` allows: without it the copies are saved and nothing is published. */
+  const unpublished = async (suffixes: readonly string[]) => {
+    const w = await world()
+    const ids: string[] = []
+    const posts: Partial<Record<Lang, string>>[] = []
+    for (const [index, suffix] of suffixes.entries()) {
+      const at = `/wp-content/uploads/${w.RUN}-${suffix}.png`
+      pictures.set(at, await plain(40, 30, { r: 60 + index * 50, g: 9, b: 9 }).png().toBuffer())
+      ids.push(await w.make(suffix))
+      posts.push(w.shop.family({ sku: w.sku(suffix), images: images(`https://cdn.other.test${at}`) }, ['en', 'de']))
+    }
+    await w.run()
+    for (const id of ids) assert.equal(await publications(id), 0)
+    return { ...w, ids, posts, named: { pictureHosts: ['cdn.other.test'] } }
+  }
+  const publishedSlugs = async (productId: string) => Object.fromEntries(Object.entries((await latest(productId))!.locales).map(([locale, copy]) => [locale, (copy as { slug: string }).slug]))
+  const unlock = (productId: string) => db.productCopy.updateMany({ where: { productId }, data: { lockedByPerson: false } })
+
+  await t.test('H1 (R274): a rename held by a locked translation makes no first publication; after the lock is gone the new address and text are published', async () => {
+    const w = await unpublished(['A'])
+    const [id, post] = [w.ids[0]!, w.posts[0]!]
+    await db.productCopy.updateMany({ where: { productId: id, locale: 'de' }, data: { lockedByPerson: true } })
+    both(post, w.shop).set(`${w.RUN}-new`, `${w.RUN}-neu`)
+    w.shop.raw(post.en!).name = 'Renamed'
+    const second = await w.run(w.named)
+    assert.equal(await publications(id), 0)
+    assert.ok(listedUnder(second.run.notPublished, w.sku('A')).some((line) => /held by a person's edit/.test(line.detail)), JSON.stringify(second.run.notPublished))
+    await unlock(id)
+    await w.run(w.named)
+    assert.deepEqual(await publishedSlugs(id), { en: `${w.RUN}-new`, de: `${w.RUN}-neu` })
+    assert.equal(((await latest(id))!.locales.en as { name: string }).name, 'Renamed')
+  })
+
+  await t.test('H1 (R274): a swap held by a locked copy publishes neither product; after the lock is gone both get their new address', async () => {
+    const w = await unpublished(['A', 'B'])
+    const [a, b] = w.posts as [Partial<Record<Lang, string>>, Partial<Record<Lang, string>>]
+    await db.productCopy.updateMany({ where: { productId: w.ids[1], locale: 'en' }, data: { lockedByPerson: true } })
+    const before = await slugsOf(w.ids)
+    for (const locale of ['en', 'de'] as const) {
+      const [x, y] = [w.shop.raw(a[locale]!).slug, w.shop.raw(b[locale]!).slug]
+      w.shop.raw(a[locale]!).slug = y
+      w.shop.raw(b[locale]!).slug = x
+    }
+    await w.run(w.named)
+    for (const id of w.ids) assert.equal(await publications(id), 0)
+    await unlock(w.ids[1]!)
+    await w.run(w.named)
+    assert.deepEqual([(await publishedSlugs(w.ids[0]!)).en, (await publishedSlugs(w.ids[1]!)).en], [before[1], before[0]])
+  })
+
+  await t.test('H1, H5: a lock taken after the plan holds the first publication back too, and the run needs a person', async () => {
+    const w = await unpublished(['A'])
+    const [id, post] = [w.ids[0]!, w.posts[0]!]
+    both(post, w.shop).set(`${w.RUN}-new`, `${w.RUN}-neu`)
+    const result = await lockAfterPlan(w, `"productId" = '${id}' AND locale = 'de'`, () => w.run(w.named))
+    assert.equal(await publications(id), 0)
+    assert.equal(result.needsPerson, 1)
+  })
+
+  await t.test('H1: a published product whose publication keeps an older address is listed until it is published again', async () => {
+    const w = await world()
+    const id = await w.make('A')
+    const post = w.shop.family({ sku: w.sku('A') }, ['en', 'de'])
+    const first = await w.run()
+    assert.deepEqual(first.findings.publishedBehind, [])
+    await db.productCopy.updateMany({ where: { productId: id, locale: 'de' }, data: { lockedByPerson: true } })
+    both(post, w.shop).set(`${w.RUN}-new`, `${w.RUN}-neu`)
+    assert.equal(listedUnder((await w.run()).findings.publishedBehind, w.sku('A')).length, 2)
+    await unlock(id)
+    for (const round of [1, 2]) {
+      const later = await w.run()
+      assert.deepEqual(later.findings.heldByLock, [], `round ${round}`)
+      assert.ok(listedUnder(later.findings.publishedBehind, w.sku('A')).some((line) => line.detail.includes(`${w.RUN}-neu`)), JSON.stringify(later.findings.publishedBehind))
+    }
+  })
+
+  /** A published product linked to its shop post, which then gets the SKU `-OLD` with the status given. */
+  const renamedSku = async (status: Partial<Record<Lang, string>> = {}, linked: Lang = 'en', languages: readonly Lang[] = ['en']) => {
+    const w = await world()
+    const id = await w.make('A')
+    const post = w.shop.family({ sku: w.sku('A') }, languages)
+    await w.run()
+    await linkShop(id, post[linked]!)
+    const change = (next: Partial<Record<Lang, string>>, sku = `${w.sku('A')}-OLD`) => {
+      for (const locale of languages) Object.assign(w.shop.raw(post[locale]!), { sku, status: next[locale] ?? 'publish' })
+    }
+    change(status)
+    return { ...w, id, post, change }
+  }
+
+  await t.test('H2 (R275): public again under the new SKU, the mark is taken off; a run of part of the shop says that it does not', async () => {
+    const w = await renamedSku({ en: 'draft' })
+    await w.make('Z')
+    w.shop.family({ sku: w.sku('Z') }, ['en'])
+    const part = await w.run({ onlySkus: [w.sku('Z')] })
+    assert.equal(await shown(w.id), true)
+    assert.ok(listedUnder(part.findings.skuChanged, w.sku('A')).some((line) => /is draft/.test(line.detail) && /does not change the mark/.test(line.detail)), JSON.stringify(part.findings.skuChanged))
+    await w.run()
+    assert.equal(await shown(w.id), false)
+    w.change({})
+    const back = await w.run()
+    assert.deepEqual([await shown(w.id), await hiddenSince(w.id)], [true, null])
+    assert.equal(listedUnder(back.findings.returned, w.sku('A')).length, 1)
+    assert.equal(listedUnder(back.findings.skuChanged, w.sku('A')).length, 1)
+    assert.deepEqual(back.findings.stillMarked, [])
+  })
+
+  await t.test('H4 (R275): where another IMS product has the new SKU nothing is changed, and it is named', async () => {
+    for (const status of ['publish', 'draft']) {
+      const w = await renamedSku({ en: status })
+      await w.run()
+      await w.make('OTHER')
+      w.change({}, w.sku('OTHER'))
+      const result = await w.run()
+      assert.equal(await shown(w.id), status === 'publish', status)
+      const [line] = listedUnder(result.findings.skuChanged, w.sku('A'))
+      assert.ok(line!.detail.includes(`${w.sku('OTHER')} (`), line!.detail)
+      assert.ok(status === 'publish' ? /not marked/.test(line!.detail) : /stays marked/.test(line!.detail), line!.detail)
+    }
+  })
+
+  await t.test('H3 (R276): a link to a translation is judged by the English post of its group, and counted', async () => {
+    const kept = await renamedSku({ de: 'draft' }, 'de', ['en', 'de'])
+    const plan = await planProductMasterImport(kept.shop.port())
+    assert.equal(plan.linksToTranslations, 1)
+    await kept.run()
+    assert.equal(await shown(kept.id), true)
+
+    const gone = await renamedSku({ en: 'draft' }, 'de', ['en', 'de'])
+    await gone.run()
+    assert.equal(await shown(gone.id), false)
+
+    const english = await renamedSku({}, 'en', ['en', 'de'])
+    assert.equal((await planProductMasterImport(english.shop.port())).linksToTranslations, 0)
+
+    // No English post in the group: the linked one is judged, and the line says so.
+    const alone = await renamedSku({ de: 'draft' }, 'de', ['en', 'de'])
+    alone.shop.shop.groups = (alone.shop.shop.groups as { members: { id: string }[] }[]).map((group) => ({ members: group.members.filter((member) => member.id !== alone.post.en) }))
+    delete alone.shop.shop.products[alone.post.en!]
+    const result = await alone.run()
+    assert.equal(await shown(alone.id), false)
+    assert.ok(listedUnder(result.findings.skuChanged, alone.sku('A')).some((line) => /no English/.test(line.detail)), JSON.stringify(result.findings.skuChanged))
+  })
+
+  await t.test('H3 (R276): a link to a variation of a translated product is judged by the English variation', async () => {
+    const w = await variableShop()
+    await w.run()
+    const variations = raws(w.shop, w.sku('V1')) as unknown as { id: string; sku: string }[]
+    const german = raws(w.shop, w.sku('V'), 'de')[0] as unknown as { variation_ids: string[]; status: string }
+    await linkShop(w.ids.v1, variations.find((raw) => german.variation_ids.includes(raw.id))!.id)
+    for (const raw of variations) raw.sku = `${w.sku('V1')}-OLD`
+    german.status = 'private'
+    const result = await w.run()
+    assert.equal(await shown(w.ids.v1), true)
+    assert.equal(result.linksToTranslations, 1)
+  })
+
   await t.test('F12: a copy the import left as a draft, with the IMS the master since, is not said to be a person\'s', async () => {
     const w = await world()
     await w.make('A')

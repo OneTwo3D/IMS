@@ -104,6 +104,7 @@ function printPlan(stdout: Pick<Console, 'log'>, plan: ImportPlan) {
   for (const missing of plan.missingLocales.slice(0, SHOWN)) stdout.log(`  ${missing.sku} (${missing.name}): ${missing.locales.join(', ')}`)
   if (plan.imsGroups.length > 0) stdout.log(`The IMS is the master of (never written): ${plan.imsGroups.join(', ')}`)
   if (plan.lockedUnknownOrigin > 0) stdout.log(`Translations locked as edited by a person because the shop does not say where they come from: ${plan.lockedUnknownOrigin}`)
+  if (plan.linksToTranslations > 0) stdout.log(`IMS products linked to a translation in the shop, not to the English post: ${plan.linksToTranslations}`)
   if (plan.confirmationNeeded.length > 0) stdout.log(`Once mastered by the IMS, written only with --confirm-overwrite <group>: ${plan.confirmationNeeded.join(', ')}`)
   printLists(stdout, PLAN_LISTS, plan.findings)
 }

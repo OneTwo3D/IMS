@@ -71,9 +71,10 @@ export const PLAN_LISTS = {
   withdrawn: 'published products the shop no longer shows: marked, so that the webshop does not show them (the publication stays as it is)',
   neverPublic: 'products that are not public and were never published: marked like the others',
   stillMarked: 'products marked as not shown that this run cannot match with one product of the shop: the mark stays',
-  skuChanged: 'products whose SKU changed in the shop (one that is not public there is withdrawn like any other)',
+  skuChanged: 'products whose SKU changed in the shop: the shop product they are linked to says whether they are shown',
   returned: 'products the shop shows again: the mark is taken off',
   heldByLock: 'copies a person has edited whose slug the shop has differently, with what waits for them: none of that is written',
+  publishedBehind: 'published products whose published address is not the one the shop has: the import does not publish again',
   temporarySlugs: 'copies left with a temporary slug: give them their own slug (they are not published like this)',
 } as const
 export type PlanList = keyof typeof PLAN_LISTS
@@ -102,6 +103,8 @@ export type ImportPlan = {
   lockedUnknownOrigin: number
   /** How many of the products that are shown now the run would stop showing (R269). While `brake` is true, apply needs that number. */
   withdrawals: { losing: number; shown: number; brake: boolean }
+  /** IMS products whose stored shop id is a translation, or a variation of one, not the English post (R276). */
+  linksToTranslations: number
   findings: Record<PlanList, Finding[]>
 }
 
@@ -1005,6 +1008,16 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       if (parent && !isPublic(parent)) underHidden.set(sku, stateOf(parent))
       else shownSkus.add(sku)
     }
+    /** What is judged for a linked post (R276): the English post of its translation group, and of a variation the English variation; where there is none, the post itself. */
+    const judged = (linked: WooProductRead) => {
+      const postId = linked.parentExternalId ?? linked.externalId
+      const source = snapshot.groups.find((group) => group.source?.externalId === postId || group.copies.some((copy) => copy.externalId === postId))?.source
+      const post = source ? snapshot.products.get(source.externalId) : undefined
+      if (post && linked.parentExternalId === null) return { read: post, parent: undefined, english: true }
+      const variation = post && (post.externalId === postId ? linked : variationsOf(post).find((each) => each.sku?.trim() && each.sku.trim() === linked.sku?.trim()))
+      if (variation) return { read: variation, parent: post, english: true }
+      return { read: linked, parent: linked.parentExternalId ? snapshot.products.get(linked.parentExternalId) : undefined, english: false }
+    }
     const whole = !options.onlySkus && options.limit === undefined
     for (const row of state.webshop) {
       if (decided.has(row.id)) continue
@@ -1013,11 +1026,18 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         const linked = row.externalProductId === null ? undefined : snapshot.products.get(String(row.externalProductId))
         if (linked) {
           // The link says which product it is, so it is judged like any other (R271).
-          const parent = linked.parentExternalId ? snapshot.products.get(linked.parentExternalId) : undefined
-          const why = parent && !isPublic(parent) ? `its parent is ${stateOf(parent)}` : isPublic(linked) ? null : stateOf(linked)
-          const told = why === null ? 'is public: not withdrawn' : why.startsWith('its parent') ? why : `is ${why}`
-          note('skuChanged', named(row.sku, row.name), `the shop product ${linked.externalId} now has the SKU ${linked.sku?.trim() || '(none)'}, and ${told}`)
-          if (why !== null) decide(row.id, why)
+          const { read, parent, english } = judged(linked)
+          const why = parent && !isPublic(parent) ? `its parent is ${stateOf(parent)}` : isPublic(read) ? null : stateOf(read)
+          const newSku = read.sku?.trim()
+          // Public again, under the SKU of another IMS product: which of the two the shop shows is not known, so nothing is changed (R275).
+          const other = why === null && newSku ? storedBySku.get(newSku) : undefined
+          const post = `the shop product ${linked.externalId}${!english ? ' (it has no English source in the shop, so it is judged itself)' : read.externalId === linked.externalId ? '' : ` (a translation: its English source ${read.externalId} is judged)`}`
+          const isMarked = row.shopHiddenSince !== null
+          const outcome = other
+            ? `, but the IMS product ${named(other.sku, other.name)} has that SKU: nothing is changed, and this one ${isMarked ? 'stays marked as not shown' : 'is not marked as not shown'}`
+            : `${why === null ? ', so it is not to be marked as not shown' : ''}${!whole && (why !== null) !== isMarked ? '; a run of part of the shop does not change the mark' : ''}`
+          note('skuChanged', named(row.sku, row.name), `${post} now has the SKU ${newSku || '(none)'}, and ${why === null ? 'is public' : why.startsWith('its parent') ? why : `is ${why}`}${outcome}`)
+          if (!other) decide(row.id, why)
         } else if (whole) decide(row.id, 'the shop does not have it')
       } else if (!shownSkus.has(sku)) decide(row.id, underHidden.has(sku) ? `its parent is ${underHidden.get(sku)}` : 'nothing of this SKU is public in the shop')
       if (!decided.has(row.id) && row.shopHiddenSince !== null && (whole || shopSkus.has(sku))) note('stillMarked', named(row.sku, row.name), `not shown since ${row.shopHiddenSince.toISOString()}`)
@@ -1081,7 +1101,13 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       for (const copy of item.copies.filter((each) => !moves.includes(each) && current.has(`${productId}\n${each.locale}`))) waiting.push({ key: `${productId}\n${copy.locale}`, told: `${subject} ${copy.locale} (its text)` })
     }
     if (causes.length === 0) continue
-    for (const productId of group) for (const copy of renames.get(productId)!) held.add(`${productId}\n${copy.locale}`)
+    // Nor is such a product published for the first time: the address would be one the shop no longer uses (R274).
+    for (const productId of group) {
+      for (const copy of renames.get(productId)!) {
+        held.add(`${productId}\n${copy.locale}`)
+        holdBack(productId, `the ${copy.locale} copy is held by a person's edit`)
+      }
+    }
     for (const cause of causes) {
       const others = waiting.filter((each) => each.key !== cause.key).map((each) => each.told)
       note('heldByLock', cause.subject, `${cause.detail}${others.length > 0 ? `; waiting for it: ${others.join(', ')}` : ''}`)
@@ -1161,6 +1187,15 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
 
   for (const item of items) item.incompleteFor = [...(incompleteFor.get(item.productId) ?? [])]
 
+  // A publication is made once: what the shop has moved since, also after a person's copy held it, is listed until it is published again.
+  for (const item of writable) {
+    const published = state.publishedSlugs.get(item.productId)
+    for (const copy of item.copies) {
+      const slug = published?.[copy.locale]?.slug
+      if (slug && slug !== copy.fields.slug && state.masters[groupOfField('slug', copy.locale)!] === 'woo') note('publishedBehind', `${named(item.sku, item.name)} ${copy.locale}`, `published at ${slug}, the shop has ${copy.fields.slug}`)
+    }
+  }
+
   // What the IMS holds and the shop no longer has stays (M5, M21).
   for (const family of families.filter((each) => each.inShop)) {
     for (const item of [family, ...family.variants]) {
@@ -1189,6 +1224,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   differences(intents, state, new Set([...imsGroups, ...state.onceIms]), note)
 
   const inShop = families.filter((family) => family.inShop)
+  const translationPosts = new Set(snapshot.groups.flatMap((group) => group.copies.flatMap((copy) => [copy.externalId, ...(snapshot.products.get(copy.externalId)?.variationExternalIds ?? [])])))
   const plan: ImportPlan = {
     complete: snapshot.incomplete.length === 0,
     incomplete: snapshot.incomplete,
@@ -1210,6 +1246,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     confirmationNeeded,
     lockedUnknownOrigin: items.flatMap((item) => item.copies).filter((copy) => copy.unknownOrigin).length,
     withdrawals,
+    linksToTranslations: state.shopIds.filter((id) => translationPosts.has(id)).length,
     findings,
   }
   return { plan, intents }

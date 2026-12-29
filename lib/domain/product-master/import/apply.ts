@@ -203,10 +203,11 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
 
   const r = runner(options)
   let endedEarly = false
+  let lockedSincePlan = 0
   const report = (): ImportReport => ({
     ...plan,
     ...r.counts,
-    needsPerson: NEEDS_PERSON.reduce((count, list) => count + plan.findings[list].length, plan.orphans.length + r.run.skipped.length + r.run.addressTaken.length),
+    needsPerson: NEEDS_PERSON.reduce((count, list) => count + plan.findings[list].length, plan.orphans.length + r.run.skipped.length + r.run.addressTaken.length + lockedSincePlan),
     endedEarly,
     run: r.run,
   })
@@ -222,9 +223,11 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
   for (const moves of intents.slugMoves) {
     const done = await r.step([...new Set(moves.map((move) => move.subject))].join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves, items), { person: true, wrote: (changed) => changed })
     if (done.ok) continue
+    // A lock taken after the plan was made: the plan did not list it.
+    if (done.code === 'conflict') lockedSincePlan += 1
     for (const move of moves) {
       seen.notMoved.add(`${move.productId}\n${move.locale}`)
-      if (done.code !== 'conflict' && done.code !== 'ims_master') r.block(move.productId, 'its slugs are not moved')
+      if (done.code !== 'ims_master') r.block(move.productId, 'its slugs are not moved')
     }
   }
   for (const family of families) {

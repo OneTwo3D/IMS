@@ -43,6 +43,11 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     orderBy: { sku: 'asc' },
   })
   const published = new Set((await db.productPublication.groupBy({ by: ['productId'] })).map((row) => row.productId))
+  // By language, what the newest publication of each product says.
+  const publications = await db.$queryRaw<{ productId: string; locales: Partial<Record<string, { slug?: string }>> | null }[]>`
+    SELECT DISTINCT ON ("productId") "productId", "snapshot" -> 'locales' AS locales FROM "product_publications" ORDER BY "productId", "version" DESC`
+  // The shop's ids the IMS holds, of every product: some may be a translation's.
+  const shopIds = (await db.product.findMany({ where: { externalProductId: { not: null } }, select: { externalProductId: true } })).map((row) => String(row.externalProductId))
   const shown = await db.product.findMany({ where: SHOWN_TO_PUBLIC, select: { id: true, parentId: true } })
   const temporarySlugs = (await db.productCopy.findMany({ where: { slug: { startsWith: TEMPORARY_SLUG_PREFIX } }, select: { slug: true, locale: true, product: { select: { sku: true, name: true } } }, orderBy: { slug: 'asc' } })).filter((row) => isTemporarySlug(row.slug))
   const byProduct = <T extends { productId: string }>(rows: T[]) => {
@@ -70,6 +75,8 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     slugs,
     webshop,
     published,
+    publishedSlugs: new Map(publications.map((row) => [row.productId, row.locales ?? {}])),
+    shopIds,
     shown,
     temporarySlugs,
   }
