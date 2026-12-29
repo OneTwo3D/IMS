@@ -116,7 +116,7 @@ export function waitingChanges(waiting: PublicationDifference | null, except?: S
   return { publishable: lines.length > 0, lines, notes }
 }
 
-const textGroup = (locale: ShopLocale) => (locale === SOURCE_LOCALE ? 'content' : 'translations') as const
+const textGroup = (locale: ShopLocale): 'content' | 'translations' => (locale === SOURCE_LOCALE ? 'content' : 'translations')
 
 /** Said beside the approve button (R1): an approval that the next import can take back. */
 export function approveWarning(editor: ProductEditor, locale: ShopLocale): string | null {
