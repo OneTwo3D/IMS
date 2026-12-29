@@ -34,6 +34,11 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     db.shoppingTermLink.findMany({ where: { connector: CONNECTOR } }),
     db.product.findMany({ where: { barcode: { in: [...gtins] } }, select: { id: true, sku: true, barcode: true } }),
   ])
+  // What the variants of these products hold, also of those the shop no longer has: their parent cannot drop it (R305).
+  const childAssignments = await db.productAttributeAssignment.findMany({
+    where: { product: { parentId: { in: ids } }, valueId: { not: null } },
+    select: { productId: true, attributeId: true, valueId: true, product: { select: { sku: true, parentId: true } } },
+  })
   // The slugs of other products' copies, which a copy of the same language may not take.
   const slugs = await db.productCopy.findMany({ select: { productId: true, locale: true, slug: true } })
   // Every product the webshop could show: one the shop no longer has is withdrawn.
@@ -79,6 +84,7 @@ export async function readState(skus: readonly string[], gtins: readonly string[
     shopIds,
     shown,
     // The attributes products hold something of: their type and use for variations cannot change.
+    childAssignments,
     usedAttributes: new Set((await db.productAttributeAssignment.findMany({ distinct: ['attributeId'], select: { attributeId: true } })).map((row) => row.attributeId)),
     temporarySlugs,
   }

@@ -2437,6 +2437,78 @@ test('the import of product master data', { skip }, async (t) => {
     assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply'] }), 6)
   })
 
+  /** A variable product with Red and Blue, one variation each, already imported. */
+  async function twoColours(extra: (w: Awaited<ReturnType<typeof world>>) => unknown[] = () => []) {
+    const w = await world()
+    const { shop, sku, RUN } = w
+    const taxonomy = `pa_${RUN}`
+    shop.attribute(taxonomy, `${RUN} Colour`)
+    const [red, blue, green] = ['Red', 'Blue', 'Green'].map((name) => shop.term(taxonomy, { en: name }))
+    const parent = await w.make('V', { type: 'VARIABLE' })
+    const [v1, v2] = [await w.make('V1', { type: 'VARIANT', parentId: parent }), await w.make('V2', { type: 'VARIANT', parentId: parent })]
+    const v = shop.family({ sku: sku('V'), attributes: [shop.uses(taxonomy, [red!.en!, blue!.en!], true), ...(extra(w) as ReturnType<typeof shop.uses>[])] }, ['en'])
+    const variation = (id: string, term: string | null, value: string) => ({ sku: sku(id), description: `<p>${id}</p>`, variation_values: [{ key: taxonomy, taxonomy, term_id: term, value }] })
+    shop.variations(v.en!, [variation('V1', red!.en!, 'red'), variation('V2', blue!.en!, 'blue')])
+    await w.run()
+    const offers = (...ids: string[]) => Object.assign(shop.raw(v.en!), { attributes: [shop.uses(taxonomy, ids, true), ...(extra(w) as ReturnType<typeof shop.uses>[])] })
+    return { ...w, taxonomy, red: red!, blue: blue!, green: green!, parent, v1, v2, id: v.en!, variation, offers }
+  }
+  const coloursOf = async (productId: string) => (await assigned(productId)).map((line) => line.split('=')[1]!)
+  /** Two runs that fail nothing: the parent keeps what a variant still holds, one line says so, and the second writes nothing. */
+  async function keeps(w: Awaited<ReturnType<typeof twoColours>>, colours: string[]) {
+    for (const round of [1, 2]) {
+      const result = await w.run()
+      assert.deepEqual([result.run.failed, result.run.busy], [[], []], `round ${round}`)
+      assert.equal(result.findings.keptForVariants.length, 1, JSON.stringify(result.findings.keptForVariants))
+      assert.equal(listedUnder(result.findings.keptForVariants, w.sku('V')).length, 1)
+      if (round === 2) assert.equal(result.written, 0, JSON.stringify(result.run))
+    }
+    assert.deepEqual(await coloursOf(w.parent), colours)
+    assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply'] }), 6)
+  }
+
+  await t.test('R305: a value a variation that is gone still holds stays on the parent', async () => {
+    const w = await twoColours()
+    w.shop.variations(w.id, [w.variation('V1', w.red.en!, 'red')])
+    w.offers(w.red.en!)
+    await keeps(w, ['Blue', 'Red'])
+    assert.deepEqual(await coloursOf(w.v2), ['Blue'])
+  })
+
+  await t.test('R305: a value a variation changed to "any" still holds stays on the parent', async () => {
+    const w = await twoColours()
+    w.shop.variations(w.id, [w.variation('V1', w.red.en!, 'red'), w.variation('V2', null, '')])
+    w.offers(w.red.en!)
+    await keeps(w, ['Blue', 'Red'])
+  })
+
+  await t.test('R305: a variant left with its parent keeps the value it has, and the parent keeps it for it', async () => {
+    let extra: unknown[] = []
+    const w = await twoColours(() => extra)
+    const { shop, RUN } = w
+    const config = `pa_${RUN}x`
+    shop.attribute(config, `${RUN} Config`)
+    const [plus, bare] = [shop.term(config, { en: 'Mis Cfg' }), shop.term(config, { en: 'Mis-Cfg' })]
+    extra = [shop.uses(config, [plus.en!, bare.en!], true)]
+    w.offers(w.green.en!, w.blue.en!)
+    const changed = w.variation('V1', w.green.en!, 'green')
+    changed.variation_values.push({ key: config, taxonomy: config, term_id: plus.en!, value: 'mis' })
+    shop.variations(w.id, [changed, w.variation('V2', w.blue.en!, 'blue')])
+    await keeps(w, ['Blue', 'Green', 'Red'])
+    assert.deepEqual(await coloursOf(w.v1), ['Red'])
+  })
+
+  await t.test('R299: a name longer than the IMS takes is for a person, not a failure', async () => {
+    const w = await world()
+    const { shop, sku, RUN } = w
+    const long = shop.term('product_cat', { en: `${RUN} ${'long '.repeat(70)}` })
+    await w.make('A')
+    shop.family({ sku: sku('A'), category_ids: [long.en] }, ['en'])
+    const result = await w.run()
+    assert.deepEqual([result.run.failed, result.run.busy], [[], []])
+    assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply'] }), 6)
+  })
+
   await t.test('R300: a merged term renamed again becomes a value of its own, on the products that name it; where all are renamed nothing is written', async () => {
     const w = await world()
     const { shop, sku, RUN } = w

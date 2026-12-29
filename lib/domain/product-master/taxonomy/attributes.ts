@@ -20,7 +20,7 @@ type Labels = Partial<Record<ShopLocale, string>>
 /** A code is the key other systems know it by: lower case, no spaces. The import makes it from the English label (import/options.ts), not from the shop's slug. */
 const code = z.string().regex(/^[a-z0-9_%-]{1,200}$/, 'lower case a-z, 0-9, hyphens and underscores, 1 to 200 characters')
 const position = z.number().int().min(0).max(100_000)
-const attributeSchema = z.strictObject({
+export const attributeSchema = z.strictObject({
   id: id.optional(),
   code,
   label: labels,
@@ -36,7 +36,7 @@ const attributeSchema = z.strictObject({
   if (value.usedForVariations) context.addIssue({ code: 'custom', path: ['usedForVariations'], message: 'only a list of values can be used for variations' })
   if (value.swatchKind !== 'none') context.addIssue({ code: 'custom', path: ['swatchKind'], message: 'only a list of values has swatches' })
 })
-const valueSchema = z.strictObject({
+export const valueSchema = z.strictObject({
   id: id.optional(),
   attributeId: id,
   code,

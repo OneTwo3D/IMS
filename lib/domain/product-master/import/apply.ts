@@ -47,6 +47,7 @@ export const APPLY_LISTS = {
   notPublished: 'not published yet: a later run that completes the product makes the first publication',
   skipped: 'pictures refused for good: running again does not help, put them right in the shop',
   addressTaken: 'not published: the published page of another product has the address',
+  refusedByIms: 'not imported: the IMS does not take what the shop gives, put it right in the shop',
 } as const
 export type ApplyList = keyof typeof APPLY_LISTS
 
@@ -110,7 +111,7 @@ export class PictureCache extends Map<string, Buffer> {
 /** Never the message of a thrown error: it can carry an address or connection details. */
 const errorName = (error: unknown) => [(error as Error | null)?.name ?? 'Error', (error as { code?: unknown } | null)?.code].filter((part) => typeof part === 'string').join(' ')
 
-function runner(options: ApplyOptions) {
+export function runner(options: ApplyOptions) {
   const run = Object.fromEntries(Object.keys(APPLY_LISTS).map((list) => [list, []])) as unknown as Record<ApplyList, Finding[]>
   const counts = { applied: 0, written: 0, unchanged: 0, published: 0, linksRemoved: 0 }
   const listed = new Set<string>()
@@ -163,7 +164,8 @@ function runner(options: ApplyOptions) {
       if (result.code === 'ims_master' || result.code === 'not_master') note('keptByIms', subject, what)
       else if (result.code === 'conflict' && extra.person) note('keptByPerson', subject, what)
       else {
-        note(result.code === 'busy' ? 'busy' : 'failed', subject, result.code === 'busy' ? detail : `${detail} (${result.code})`)
+        // `invalid` is refused every time: a person's case (exit 6), not a failure.
+        note(result.code === 'busy' ? 'busy' : result.code === 'invalid' ? 'refusedByIms' : 'failed', subject, result.code === 'busy' ? detail : `${detail} (${result.code})`)
         block(extra.item, what)
       }
       return { ok: false, code: result.code }
@@ -208,7 +210,7 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
   const report = (): ImportReport => ({
     ...plan,
     ...r.counts,
-    needsPerson: NEEDS_PERSON.reduce((count, list) => count + plan.findings[list].length, plan.orphans.length + r.run.skipped.length + r.run.addressTaken.length + lockedSincePlan),
+    needsPerson: NEEDS_PERSON.reduce((count, list) => count + plan.findings[list].length, plan.orphans.length + r.run.skipped.length + r.run.addressTaken.length + r.run.refusedByIms.length + lockedSincePlan),
     endedEarly,
     run: r.run,
   })
@@ -539,10 +541,14 @@ async function applyFamily(r: Runner, analysis: ImportAnalysis, ids: Ids, family
   const listed = new Set(family.lists)
   const gone = intents.attributes.flatMap((attribute) => {
     const attributeId = attribute.taxonomy && family.inShop && !listed.has(attribute.key) ? ids.attribute.get(attribute.key) : undefined
-    return attributeId && !wanted.has(attributeId) && stored.some((row) => row.attributeId === attributeId) ? [{ attributeId }] : []
+    if (!attributeId || wanted.has(attributeId) || !stored.some((row) => row.attributeId === attributeId)) return []
+    const kept = family.keeps.filter((each) => each.attributeId === attributeId)
+    return kept.length > 0 ? kept : [{ attributeId }]
   })
-  const exact = [...[...wanted.values()].flat(), ...gone]
-  if (exact.length > 0 && (gone.length > 0 || union.length !== [...wanted.values()].flat().length)) {
+  // What a variant that gets no new value still has stays with it (R305).
+  const kept = family.keeps.filter((each) => wanted.get(each.attributeId)?.every((entry) => entry.valueId !== each.valueId))
+  const exact = [...[...wanted.values()].flat(), ...kept, ...gone]
+  if (exact.length > 0 && (gone.length > 0 || union.length !== exact.length)) {
     await r.step(subject, 'attributes the product no longer has', () => importProductAttributes({ productId, assignments: exact }), { item: productId })
   }
 
@@ -591,12 +597,13 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
   let english: English = englishSkipped ? 'not' : 'none'
   let source: Source = null
   let englishFailed = false
+  let englishRefused = false
   for (const copy of item.copies) {
     const isSource = copy.locale === SOURCE_LOCALE
     if (isSource) english = 'not'
     // Listed by the plan, or where the move was tried.
     if (stayed(copy.locale)) continue
-    if (!isSource && englishFailed) { r.note('failed', subject, `${copy.locale} copy: not saved because the English copy was not`); continue }
+    if (!isSource && englishFailed) { r.note(englishRefused ? 'refusedByIms' : 'failed', subject, `${copy.locale} copy: not saved because the English copy was not`); continue }
     // Made from an English text the IMS did not take: a translation that is there stays as it is.
     if (!isSource && englishSkipped && state.copies.get(productId)?.some((held) => held.locale === copy.locale)) continue
     const args = copyArgs(productId, englishSkipped, copy, source)
@@ -604,6 +611,7 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
     if (!saved.ok) {
       // Kept by a person or by the IMS, there is an English copy or none is to be made; anything else leaves the translations out.
       if (isSource && !['conflict', 'not_master', 'ims_master'].includes(saved.code)) englishFailed = true
+      if (isSource && saved.code === 'invalid') englishRefused = true
       // A conflict here is a person's lock on a copy whose text is not the shop's: what would be published is not what the shop shows (R278). It waits until a person publishes it here.
       if (saved.code === 'conflict') r.block(productId, `the ${copy.locale} copy is held by a person's edit and is not as the shop has it`)
       continue

@@ -14,7 +14,7 @@ process.env.DATABASE_URL ??= 'postgresql://nobody@127.0.0.1:1/none'
 const emptyState = (): ImportState => ({
   masters: { content: 'woo', seo: 'woo', translations: 'woo', media: 'woo', taxonomy: 'woo', identifiers: 'woo' } as ImportState['masters'],
   onceIms: [], products: [], optionParents: [], copies: new Map(), media: new Map(), assignments: new Map(), categoryLinks: new Map(), tagLinks: new Map(),
-  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [], published: new Set<string>(), publishedSlugs: new Map(), shopIds: [], shown: [], usedAttributes: new Set<string>(),
+  brands: [], tags: [], attributes: [], categories: [], categoryCopies: [], links: [], barcodes: [], slugs: [], webshop: [], temporarySlugs: [], published: new Set<string>(), publishedSlugs: new Map(), shopIds: [], shown: [], usedAttributes: new Set<string>(), childAssignments: [],
 })
 let state = emptyState()
 mock.module('@/lib/domain/product-master/import/state', { namedExports: { readState: async () => state, CONNECTOR: 'woocommerce' } })
@@ -634,4 +634,69 @@ test('a category term linked to another category is left out by the plan', async
   const { plan: result, intents } = await analyse(shop)
   assert.deepEqual(intents.categories[0]!.texts.map((text) => text.locale), ['en'])
   listed(result, 'nameTaken', /category Spools.*linked to another category/)
+})
+
+test('a product of the shop that the IMS does not have still has first right to its slug', async () => {
+  const shop = world()
+  stored('A-V', { type: 'VARIABLE' })
+  stored('A-V 1', { id: 'id-V1', type: 'VARIANT', parentId: 'id-A-V' })
+  const ids = shop.family({ sku: 'A-V' }, ['en'])
+  shop.variations(ids.en!, [{ sku: 'A-V 1', slug: 'same', description: '<p>Own</p>', variation_values: [] }])
+  shop.family({ sku: 'UNKNOWN' }, ['en'], () => ({ slug: 'same' }))
+  const { intents } = await analyse(shop)
+  assert.equal(slugsIn(intents.families)['A-V 1'], 'same-a-v-1')
+})
+
+test('a holder whose move waits for another product that a person\'s copy holds keeps its slug', async () => {
+  const shop = world()
+  slugClash(shop)
+  stored('Y')
+  for (const raw of Object.values(shop.shop.products) as { sku: string | null; slug: string }[]) if (raw.sku === 'Z') raw.slug = 'taken-by-y'
+  shop.family({ sku: 'Y' }, ['en'], () => ({ slug: 'elsewhere' }))
+  copy('id-Z', 'same')
+  copy('id-Y', 'taken-by-y', true)
+  const { plan: result, intents } = await analyse(shop)
+  assert.equal(slugsIn(intents.families)['A-V 1'], 'same-a-v-1')
+  assert.deepEqual(lines(result, 'slugTaken'), [])
+})
+
+test('what the IMS refuses in a term is decided by the plan', async () => {
+  const shop = world()
+  stored('A')
+  shop.attribute('pa_colour', 'Colour')
+  const value = shop.term('pa_colour', { en: 'Red\u202e' })
+  const brand = shop.term('pwb-brand', { en: 'B'.repeat(600) })
+  const long = shop.term('product_cat', { en: 'C'.repeat(101) })
+  const child = shop.term('product_cat', { en: 'Child' })
+  for (const term of shop.shop.terms as { id: string; parent_id: string | null }[]) if (term.id === child.en) term.parent_id = long.en!
+  shop.family({ sku: 'A', brand_ids: [brand.en], category_ids: [long.en], attributes: [shop.uses('pa_colour', [value.en!]), shop.uses('Note', ['x\u202e'])] }, ['en'])
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual(intents.categories, [])
+  assert.ok(intents.brands[0]!.skip)
+  listed(result, 'invalidText', /category C+.*longer than 100/)
+  listed(result, 'invalidText', 'brand B')
+  listed(result, 'invalidText', 'value Red')
+  listed(result, 'invalidText', 'category Child')
+  listed(result, 'notAssigned', 'attribute Colour')
+  listed(result, 'notAssigned', 'attribute Note')
+  assert.deepEqual(intents.families[0]!.holds, [])
+})
+
+test('a term taken off a shared value that is then refused is not said to become a value of its own', async () => {
+  const shop = world()
+  renamedApart(shop, 'Red', 'Black')
+  const other = shop.term('pa_colour', { en: 'Red' })
+  state.attributes[0]!.values.push({ id: 'v2', code: 'red', label: { en: 'Red' } } as never)
+  state.links.push({ connector: 'woocommerce', kind: 'value', externalTermId: other.en!, imsId: 'v2', locale: 'en' } as never)
+  const { plan: result } = await analyse(shop)
+  listed(result, 'equalLabels', 'Red')
+  listed(result, 'mergedValues', 'no longer has the label')
+  assert.deepEqual(lines(result, 'mergedValues').filter((line) => line.includes('becomes a value of its own')), [])
+})
+
+test('a setter that refuses what it is given leaves a line for a person, not a failure', async () => {
+  const { runner } = await import('@/lib/domain/product-master/import/apply')
+  const r = runner({})
+  await r.step('A (a)', 'attributes', async () => ({ ok: false as const, code: 'invalid', message: 'too long' }), { item: 'id-A' })
+  assert.deepEqual([r.run.failed, r.run.refusedByIms.length, [...r.blocked.keys()]], [[], 1, ['id-A']])
 })
