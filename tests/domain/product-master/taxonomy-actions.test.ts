@@ -37,13 +37,16 @@ for (const [file, names] of Object.entries(services)) {
   })
 }
 
+/** The two that refuse, before any service, a call that does not say what the screen showed. */
+const loadedArgs: Record<string, unknown[]> = { setProductTags: ['p', [], []], setProductCategories: ['p', [], null, { categoryIds: [], primaryCategoryId: null }] }
+
 test('the taxonomy actions', async () => {
   const actions = (await import('@/app/actions/product-taxonomy')) as unknown as Record<string, (...args: unknown[]) => Promise<{ ok: boolean; code?: string }>>
   const all = Object.values(services).flat()
   const named = Object.keys(actions).filter((name) => typeof actions[name] === 'function')
   assert.equal(named.length, all.length, named.join(', '))
   for (const name of named) {
-    const args = [{}, {}]
+    const args = loadedArgs[name] ?? [{}, {}]
     asked.length = 0
     reached.length = 0
     allowed = false
@@ -58,5 +61,10 @@ test('the taxonomy actions', async () => {
     assert.equal((await actions[name](...args)).ok, true, name)
     assert.equal(reached.length, 1, name)
     assert.deepEqual([...new Set(asked)], ['inventory.edit'], name)
+    if (loadedArgs[name]) {
+      reached.length = 0
+      assert.equal((await actions[name](...loadedArgs[name].slice(0, -1))).code, 'invalid', name)
+      assert.deepEqual(reached, [], name)
+    }
   }
 })
