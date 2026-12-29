@@ -8,7 +8,7 @@ import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { getFxRateToBase, isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
 import { manualReceiptKey } from '@/lib/domain/purchasing/receipt-replay'
-import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
+import { roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { receiptEventInstant } from './apply'
 import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
@@ -121,6 +121,23 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       ids.set(pack.unit, match.id)
     }
     return { ids }
+  }
+
+  /**
+   * Why a receipt line's pack does not hold the pieces it held when the IMS line was ordered (a pack resized in Qoblex would book the wrong pieces), or null.
+   * An IMS line without packs says nothing about its size, so there the active IMS purchase unit of that name must hold the same number.
+   */
+  async function packSizeProblem(line: { qty: DecimalInput; purchaseUnitQty: DecimalInput | null }, received: DeltaRecord['lines'][number]): Promise<string | null> {
+    if (!received.pack) return null
+    const { unit, factor } = received.pack
+    const packs = line.purchaseUnitQty == null ? 0 : toDecimal(line.purchaseUnitQty).toNumber()
+    if (!(packs > 0)) {
+      const units = await purchaseUnits([received])
+      return 'error' in units ? units.error : null
+    }
+    const pieces = toDecimal(line.qty).toNumber()
+    // The number of packs is stored to 4 decimals, so its pieces can be off by that much per piece of the pack.
+    return Math.abs(pieces - packs * factor) <= factor * 0.0001 ? null : `SKU ${received.sku}: Qoblex counts ${factor} pieces in "${unit}", but the IMS order line has ${pieces} pieces in ${packs} packs`
   }
 
   async function warehouseId(location: string | null | undefined): Promise<{ id: string } | { error: string }> {
@@ -400,7 +417,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       const named = await orderByQoblexNumber(rec.poNumber)
       if (named === 'none') return cannot(`purchase order ${rec.poNumber} is not in IMS yet`)
       if (named === 'both') return cannot(`IMS holds purchase order ${rec.poNumber} twice (${imsReferencesOf(rec.poNumber).join(' and ')}), so the receipt cannot be matched to one`)
-      const po = await db.purchaseOrder.findUniqueOrThrow({ where: { id: named.id }, select: { id: true, reference: true, status: true, currency: true, lines: { select: { id: true, productId: true } } } })
+      const po = await db.purchaseOrder.findUniqueOrThrow({ where: { id: named.id }, select: { id: true, reference: true, status: true, currency: true, lines: { select: { id: true, productId: true, qty: true, purchaseUnitQty: true } } } })
       // FX per accounting event: the goods are valued at the spot rate of the RECEIPT EVENT, not of the run. No rate for that instant: refused, nothing received, retried next run.
       const receiptAt = receiptEventInstant(rec)
       if (!receiptAt) return refuse('the Qoblex receipt has no authorised or received time, so its exchange rate date is unknown')
@@ -417,7 +434,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       if ('error' in wh) return cannot(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
       if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
-      // The receipt needs only its pieces, so a purchase unit retired in IMS since the order was made does not stop it.
+      // The receipt needs only its pieces, so a purchase unit retired in IMS since the order was made does not stop it. The size of its pack is checked per line below.
       const unread = unreadUnit(rec.lines)
       if (unread) return cannot(unread)
       // The line made from the receipt's Qoblex order line, when the sync kept it and it is still a line of this order with that product. Otherwise the order's only
@@ -433,6 +450,10 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         const matches = linked ? [linked] : ofProduct
         if (matches.length === 0) return cannot(`SKU ${l.sku} is not on IMS purchase order ${rec.poNumber}`)
         if (matches.length > 1) return cannot(`SKU ${l.sku} is on more than one line of IMS purchase order ${rec.poNumber}: the receipt cannot be matched to a line`)
+        if (l.pack) {
+          const wrong = await packSizeProblem(matches[0], l)
+          if (wrong) return cannot(wrong)
+        }
         quantities.set(matches[0].id, (quantities.get(matches[0].id) ?? 0) + (l.quantity as number))
       }
       // Looked up BEFORE the status is judged: the committed receipt may itself have completed the order.

@@ -208,6 +208,27 @@ test('qoblex delta: purchase orders and receipts in pack units', { skip }, async
     }
   })
 
+  await t.test('a pack resized in Qoblex after the order was made refuses the receipt', async () => {
+    const resized = units.map((u) => (u.name === TWENTY ? { ...u, quantity: 25 } : u))
+    const receive = async (po: PurchaseOrder, list: typeof units) => (await apply(records(po, [{ id: nextId(), lines: [[0, 2]] }], list).filter((r) => r.kind === 'goods-receipt')))[0]
+    const a = await mkProduct()
+    const po = order([{ sku: a.sku, quantity: 5, price: 24.26, unit: TWENTY }])
+    assert.deepEqual((await apply(records(po))).map((o) => o.status), ['applied'])
+    // An order line without packs is checked against the IMS purchase unit instead.
+    const b = await mkProduct()
+    const plain = order([{ sku: b.sku, quantity: 5, price: 24.26, unit: TWENTY }], `${run}-PLAIN`)
+    const made = await handMade(plain.number!, b.id)
+    await db.purchaseOrderLine.updateMany({ where: { poId: made.id }, data: { purchaseUnitId: null, purchaseUnitQty: null } })
+    for (const [subject, message] of [[po, /counts 25 pieces in .* 100 pieces in 5 packs/], [plain, /holds 20 and it should hold 25/]] as const) {
+      const refused = await receive(subject, resized)
+      assert.equal(refused.status, 'skipped', JSON.stringify(refused))
+      assert.match(refused.reason ?? '', message)
+      assert.deepEqual((await figures(subject.number!)).map((l) => l.received), [0])
+      assert.equal((await receive(subject, units)).status, 'applied')
+      assert.deepEqual((await figures(subject.number!)).map((l) => l.received), [40])
+    }
+  })
+
   await t.test('a unit that cannot be matched refuses the order and the receipt, and nothing is booked', async () => {
     const a = await mkProduct()
     const po = order([{ sku: a.sku, quantity: 5, price: 24.26, unit: TWENTY }])
