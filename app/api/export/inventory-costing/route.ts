@@ -21,7 +21,7 @@ import { sourceLimitCsvResponse } from '@/lib/csv-source-limit'
 import { SourceScanTooLargeError, isSourceScanTooLargeError } from '@/lib/security/source-scan-error'
 
 const EXPORT_COLUMNS: Record<string, string[]> = {
-  'cogs': ['groupLabel', 'sku', 'mpn', 'categoryName', 'warehouseCode', 'customerName', 'channel', 'qty', 'cogsBase', 'revenueBase', 'revenueBaseBound', 'grossMarginBase', 'grossMarginBaseBound', 'grossMarginPct', 'grossMarginPctBound', 'refundsNetBasis', 'refundsGrossBasis', 'refundsUnknownBasis', 'movementCount', 'revenueCaptured'],
+  'cogs': ['groupLabel', 'sku', 'mpn', 'categoryName', 'warehouseCode', 'customerName', 'channel', 'bundleSku', 'bundleName', 'qty', 'cogsBase', 'revenueBase', 'revenueBaseBound', 'grossMarginBase', 'grossMarginBaseBound', 'grossMarginPct', 'grossMarginPctBound', 'refundsNetBasis', 'refundsGrossBasis', 'refundsUnknownBasis', 'movementCount', 'revenueCaptured'],
   'inventory-turnover': ['groupLabel', 'sku', 'mpn', 'categoryName', 'warehouseCode', 'supplierName', 'cogsBase', 'averageInventoryValueBase', 'turnoverRatio', 'daysInventoryOutstanding', 'cogsEntryCount', 'snapshotDayCount'],
 }
 
@@ -126,6 +126,8 @@ export async function getInventoryCostingExportResponse(
         warehouseCode: row.warehouseCode ?? '',
         customerName: row.customerName ?? '',
         channel: row.channel ?? '',
+        bundleSku: row.bundleSku ?? '',
+        bundleName: row.bundleName ?? '',
         qty: exportFigure(row.qty, CSV_QTY_PLACES, 'exact'),
         cogsBase: exportFigure(row.cogsBase, CSV_MONEY_PLACES, 'exact'),
         revenueBase: row.revenueBase ? exportFigure(row.revenueBase, CSV_MONEY_PLACES, row.revenueBaseBound ?? 'exact') : '',

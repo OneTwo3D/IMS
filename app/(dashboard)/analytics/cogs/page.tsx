@@ -112,7 +112,12 @@ export default async function CogsPage({ searchParams }: { searchParams: Promise
       key: 'group',
       label: 'Group',
       render: (row) => row.productId && row.sku
-        ? <ProductLink productId={row.productId} sku={row.sku} name={row.productName ?? row.groupLabel} />
+        ? (
+          <>
+            <ProductLink productId={row.productId} sku={row.sku} name={row.productName ?? row.groupLabel} />
+            {row.bundleSku != null && <span className="block text-xs text-muted-foreground">In bundle: {row.bundleSku} {row.bundleName}</span>}
+          </>
+        )
         : <span className="font-medium">{row.groupLabel}</span>,
       footer: 'Totals',
     },
