@@ -126,6 +126,11 @@ test('the dialog says one thing about what the server recorded, or nothing', () 
   const preview = { previewNet: 20.83, previewGross: 25, previewClosingAdjustment: 0, recordedNet: 20.83 }
   assert.equal(refundResultNotice(preview, money), '')
   assert.match(refundResultNotice({ ...preview, recordedNet: 20.8 }, money), /recorded at 20\.80 net, not the 20\.83/)
+  assert.match(refundResultNotice({ ...preview, recordedNet: 20.8 }, money), /credit note shows the recorded figures/)
+  // Both figures moved: the amount to pay back is named too.
+  const both = refundResultNotice({ ...preview, recordedNet: 20.8, closingGross: 24.92 }, money)
+  assert.match(both, /recorded at 20\.80 net, not the 20\.83.*what is left of its total is 24\.92 incl\. VAT\. Pay back no more/)
+  assert.doesNotMatch(both, /credit note/)
   assert.match(refundResultNotice({ ...preview, closingGross: 24.96 }, money), /what is left of its total is 24\.96 incl\. VAT, not the 25\.00/)
   assert.equal(refundResultNotice({ ...preview, closingGross: 25 }, money), '')
   // The preview showed a closing figure and the server used none.

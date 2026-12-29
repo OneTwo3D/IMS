@@ -16,7 +16,11 @@ export function refundResultNotice(
 ): string {
   const differs = (a: number, b: number) => Math.abs(a - b) > 0.005
   if (input.recordedNet != null && differs(input.recordedNet, input.previewNet)) {
-    return `The refund was recorded at ${money(input.recordedNet)} net, not the ${money(input.previewNet)} previewed (an earlier refund landed first). The credit note shows the recorded figures.`
+    const recorded = `The refund was recorded at ${money(input.recordedNet)} net, not the ${money(input.previewNet)} previewed (an earlier refund landed first).`
+    // The credit note can still show the lines' own figure where the closing one applies.
+    return input.closingGross != null
+      ? `${recorded} It takes the last of the order, and what is left of its total is ${money(input.closingGross)} incl. VAT. Pay back no more than that.`
+      : `${recorded} The credit note shows the recorded figures.`
   }
   if (input.closingGross != null) {
     return differs(input.closingGross, input.previewGross)
