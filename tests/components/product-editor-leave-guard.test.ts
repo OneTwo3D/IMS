@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createBackGuard, mayLeave, registerLeaveGuard } from '@/lib/navigation/leave-guard'
+import { createBackGuard, mayLeave, onPop, popped, registerLeaveGuard } from '@/lib/navigation/leave-guard'
 
 test('I4: a client navigation is asked of every guard, and a page without one is left freely', () => {
   assert.equal(mayLeave(), true)
@@ -9,6 +9,17 @@ test('I4: a client navigation is asked of every guard, and a page without one is
   assert.equal(mayLeave(), false)
   off()
   assert.equal(mayLeave(), true)
+})
+
+test('P1: the one popstate listener calls the guards that are registered, and none after they are taken off', () => {
+  const seen: unknown[] = []
+  const event = { state: 1 } as PopStateEvent
+  popped(event)
+  const off = onPop((each) => seen.push(each))
+  popped(event)
+  off()
+  popped(event)
+  assert.deepEqual(seen, [event])
 })
 
 type Entry = { url: string; state: unknown }
@@ -102,6 +113,16 @@ test('N1: after Leave that did go, nothing is pushed over the other page', () =>
   const length = page.length()
   page.wait()
   assert.equal(page.length(), length)
+})
+
+test('P4: a step to a place on the page is not taken for Back, and its entry is not marked', () => {
+  const page = rig([{ url: '/before', state: {} }, { url: '/editor', state: { n: 1 } }])
+  page.guard.arm()
+  // What a link to `#main-content` does: an entry without state at the same address, and a popstate.
+  page.entries.push({ url: '/editor', state: null })
+  page.go(1)
+  page.guard.keep()
+  assert.deepEqual([page.asked(), page.url(), page.length(), page.entries[3]!.state], [0, '/editor', 4, null])
 })
 
 test('N9: the mark the router takes off the entry is put back, on the page\'s own entries only', () => {

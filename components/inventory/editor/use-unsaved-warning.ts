@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from 'react'
 
-import { createBackGuard, registerLeaveGuard } from '@/lib/navigation/leave-guard'
+import { createBackGuard, onPop, registerLeaveGuard } from '@/lib/navigation/leave-guard'
 
 export const UNSAVED_MESSAGE = 'Changes on this page are not saved and will be lost. Leave the page?'
 
@@ -12,7 +12,7 @@ const STILL_HERE_MS = 1000
 /**
  * Asks before the page is left while something is not saved: closing or reloading it, following any link on it (the pattern of leave-edit-link.tsx, for every link), leaving it by the search
  * or the menus in the top bar (lib/navigation/leave-guard.ts) and by the browser's Back. A link inside a text being edited is not followed by a click, and one that opens a new window or
- * downloads a file leaves nothing behind.
+ * downloads a file, or goes to a place on the same page, leaves nothing behind.
  */
 export function useUnsavedWarning(unsaved: boolean) {
   const current = useRef(unsaved)
@@ -41,11 +41,9 @@ export function useUnsavedWarning(unsaved: boolean) {
       },
     })
     back.current = guard
-    const pop = (event: PopStateEvent) => guard.pop(event)
-    // Capturing, so that it runs before the router's listener.
-    window.addEventListener('popstate', pop, true)
+    const off = onPop((event) => guard.pop(event))
     return () => {
-      window.removeEventListener('popstate', pop, true)
+      off()
       for (const timer of timers) window.clearTimeout(timer)
     }
   }, [])
@@ -62,7 +60,7 @@ export function useUnsavedWarning(unsaved: boolean) {
     }
     const click = (event: MouseEvent) => {
       const link = (event.target as Element | null)?.closest?.('a[href]')
-      if (!link || link.closest('[contenteditable="true"]') || link.hasAttribute('download') || link.getAttribute('target') === '_blank') return
+      if (!link || link.closest('[contenteditable="true"]') || link.hasAttribute('download') || link.getAttribute('target') === '_blank' || link.getAttribute('href')!.startsWith('#')) return
       if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return
       if (window.confirm(UNSAVED_MESSAGE)) {
         // Asked once: the browser must not ask again while the page goes. Where it does not go, it asks again.

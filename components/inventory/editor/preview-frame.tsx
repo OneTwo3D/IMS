@@ -14,7 +14,9 @@ export function PreviewFrame({ productId, locale, version, downloads }: { produc
       {version === null ? <p className="text-sm text-muted-foreground">There is no saved text in {LANGUAGE_NAMES[locale]} to preview.</p> : (
         <>
           <p className="text-sm text-muted-foreground">The saved text. What is typed and not saved is not in it.</p>
+          {/* A frame of its own for every address: a new address in the same frame adds an entry to the tab's history, and Back would step through old previews. */}
           <iframe
+            key={`${locale}-${version}`}
             title={`Preview of the ${LANGUAGE_NAMES[locale]} page`}
             src={`/api/preview/product/${encodeURIComponent(productId)}?locale=${locale}&v=${version}`}
             sandbox="allow-same-origin"

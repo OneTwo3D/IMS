@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import { headers } from 'next/headers'
 import { Inter } from 'next/font/google'
+import { HistoryListener } from '@/components/layout/history-listener'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { AuthSessionProvider } from '@/components/providers/session-provider'
 import { ThemeProvider } from '@/components/providers/theme-provider'
@@ -43,6 +44,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         />
       </head>
       <body className="min-h-screen bg-background font-sans antialiased">
+        <HistoryListener />
         <ThemeProvider>
           <AuthSessionProvider>
             <TooltipProvider delay={300}>{children}</TooltipProvider>

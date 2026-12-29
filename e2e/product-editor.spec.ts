@@ -238,6 +238,93 @@ test('after a reload, Back still leaves in one press', async ({ page }) => {
   await expect.poll(() => new URL(page.url()).pathname).not.toBe(editorPath)
 })
 
+/** The editor of a saved English text, left by the menu and come back to by Back: mounted again in the same document. */
+async function cameBack(page: Page) {
+  await openEditor(page)
+  const editorPath = new URL(page.url()).pathname
+  await startCopy(page, 'Come back')
+  await save(page)
+  await page.evaluate(() => { (window as unknown as { sameDocument?: boolean }).sameDocument = true })
+  await page.getByRole('link', { name: 'Products', exact: true }).first().click()
+  await expect.poll(() => new URL(page.url()).pathname).toBe('/inventory')
+  await page.evaluate(() => history.back())
+  await expect(field(page, 'Name')).toHaveValue('Come back')
+  expect(await page.evaluate(() => (window as unknown as { sameDocument?: boolean }).sameDocument)).toBe(true)
+  return editorPath
+}
+
+test('on an editor come back to, Forward asks before typed text is left', async ({ page }) => {
+  test.setTimeout(150_000)
+  const editorPath = await cameBack(page)
+  const asked: string[] = []
+  page.on('dialog', (dialog) => { asked.push(dialog.message()); void dialog.dismiss() })
+  await field(page, 'Name').fill('Typed, then Forward')
+  await page.evaluate(() => history.forward())
+  await expect.poll(() => asked).toEqual([ASKED])
+  await page.waitForTimeout(1500)
+  expect(new URL(page.url()).pathname).toBe(editorPath)
+  await expect(field(page, 'Name')).toHaveValue('Typed, then Forward')
+})
+
+test('on an editor come back to, Back asks again after a refused Leave', async ({ page }) => {
+  test.setTimeout(150_000)
+  const editorPath = await cameBack(page)
+  const asked: string[] = []
+  page.on('dialog', (dialog) => { asked.push(dialog.message()); void dialog.dismiss() })
+  await field(page, 'Name').fill('Typed, then Back')
+  await page.evaluate(() => history.back())
+  await expect.poll(() => asked).toEqual([ASKED])
+  await page.waitForTimeout(1500)
+  await page.evaluate(() => history.back())
+  await expect.poll(() => asked).toEqual([ASKED, ASKED])
+  await page.waitForTimeout(1500)
+  expect(new URL(page.url()).pathname).toBe(editorPath)
+  await expect(field(page, 'Name')).toHaveValue('Typed, then Back')
+})
+
+test('one press of Back leaves after several saves and changes of language', async ({ page }) => {
+  test.setTimeout(150_000)
+  await openEditor(page)
+  const editorPath = new URL(page.url()).pathname
+  const preview = (language: string) => expect(page.frameLocator(`iframe[title="Preview of the ${language} page"]`).locator('body')).toContainText(/\S/)
+  await startCopy(page, 'Once')
+  await save(page)
+  await preview('English')
+  await field(page, 'Name').fill('Twice')
+  await save(page)
+  await preview('English')
+  await page.getByRole('tab', { name: /^German/ }).click()
+  await startCopy(page, 'Einmal')
+  await save(page, 'German')
+  await preview('German')
+  await page.getByRole('tab', { name: /^English/ }).click()
+  await preview('English')
+  await page.evaluate(() => history.back())
+  await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).not.toBe(editorPath)
+})
+
+test('the link past the navigation is not taken for Back, and asks nothing', async ({ page }) => {
+  test.setTimeout(150_000)
+  await openEditor(page)
+  const editorPath = new URL(page.url()).pathname
+  await startCopy(page, 'Skip')
+  await save(page)
+  const asked: string[] = []
+  page.on('dialog', (dialog) => { asked.push(dialog.message()); void dialog.accept() })
+  const skip = page.getByRole('link', { name: 'Skip to content' })
+  await skip.focus()
+  await skip.press('Enter')
+  await page.waitForTimeout(1500)
+  expect(new URL(page.url()).hash).toBe('#main-content')
+  await field(page, 'Name').fill('Typed, then past the navigation')
+  await skip.focus()
+  await skip.press('Enter')
+  await page.waitForTimeout(1500)
+  expect(asked).toEqual([])
+  expect(new URL(page.url()).pathname).toBe(editorPath)
+  await expect(field(page, 'Name')).toHaveValue('Typed, then past the navigation')
+})
+
 test('what is typed or chosen while an action runs is kept, and a tick without an answer is said as that', async ({ page }) => {
   test.setTimeout(180_000)
   await openEditor(page)
