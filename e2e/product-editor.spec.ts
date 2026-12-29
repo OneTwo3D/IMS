@@ -616,14 +616,16 @@ test('pictures are added, moved by keys and by dragging, given an alt text, made
   await addPicture(page, 'Add a picture', 'blue.png', '#0000c0')
   await addPicture(page, 'Add a picture', 'yellow.png', '#c0c000')
   // The files are numbered in the order they were added.
-  const order = () => psql(`select string_agg(substring("storageKey" from '_([0-9]+)[.][a-z]+$'), '' order by position) from product_media where "productId" = '${id(page)}' and kind = 'image';`)
-  const thumb = (file: number) => page.locator('#box-gallery-content').getByRole('button', { name: new RegExp(`^Picture \\d of 4, .*_${file}[.]`) })
+  const order = () => psql(`select string_agg(substring("storageKey" from '_([0-9]+)[.][a-z]+$')::int::text, '' order by position) from product_media where "productId" = '${id(page)}' and kind = 'image';`)
+  const thumb = (file: number) => page.locator('#box-gallery-content').getByRole('button', { name: new RegExp(`^Picture \\d of 4, .*_0*${file}[.]`) })
   await expect.poll(order).toBe('1234')
 
   await thumb(3).focus()
   await page.keyboard.press('Alt+ArrowLeft')
   await expect.poll(order).toBe('1324')
   await expect(thumb(3)).toBeFocused()
+  // Nothing else is moved while the last move is being saved.
+  await expect(page.getByLabel('Add a picture', { exact: true })).toBeEnabled()
   await thumb(4).dragTo(thumb(3))
   await expect.poll(order).toBe('1432')
 
@@ -631,7 +633,7 @@ test('pictures are added, moved by keys and by dragging, given an alt text, made
   const dialog = page.getByRole('dialog', { name: 'Picture 3 of 4' })
   await dialog.getByLabel('Alt text (English)').fill('A blue square')
   await dialog.getByRole('button', { name: 'Save alt text' }).click()
-  await expect.poll(() => psql(`select alt->>'en' from product_media where "productId" = '${id(page)}' and "storageKey" ~ '_3[.]';`)).toBe('A blue square')
+  await expect.poll(() => psql(`select alt->>'en' from product_media where "productId" = '${id(page)}' and "storageKey" ~ '_0*3[.]';`)).toBe('A blue square')
   await dialog.getByRole('button', { name: 'Make main picture' }).click()
   await expect.poll(order).toBe('3142')
   await page.keyboard.press('Escape')
@@ -679,6 +681,7 @@ test('tags, brand and an attribute are saved from the tab, and a product kept ou
     await page.goto(`/inventory?search=${encodeURIComponent(product.sku)}`)
     await expect(page.getByRole('row', { name: new RegExp(product.sku) }).getByText('Published, not in lists')).toBeVisible()
   } finally {
+    psql(`delete from product_attribute_assignments where "attributeId" = '${attribute}'; delete from product_tag_links where "tagId" = '${tag}'; update products set "brandId" = null where "brandId" = '${brand}';`)
     psql(`delete from product_attributes where id = '${attribute}';`)
     psql(`delete from product_tags where id = '${tag}';`)
     psql(`delete from brands where id = '${brand}';`)
