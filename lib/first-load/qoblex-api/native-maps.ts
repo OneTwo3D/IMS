@@ -370,9 +370,8 @@ export const QOBLEX_INCOMING_STOCK_MAP = `{
 /**
  * The map for the incoming-stock file RENDERED FROM THE API. It differs from the hand-export map above in two ways. The API knows each order's cost lines (shipping, discount), so the file carries
  * their net amount in three trailing `Order Cost` columns, which a hand-downloaded export cannot. And the API knows each order's receiving location, so the file carries a
- * `Purchase Unit` and `Pieces per Unit` (blank for a line in pieces), and a
- * `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RES) instead of the constant MIL1. A hand-downloaded export has no such
- * column and keeps the constant map; the reconciliation pack's copy is that one.
+ * `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RES) instead of the constant MIL1. Lines are in pieces, with `Purchase Unit` and `Pieces per Unit`
+ * columns (blank for a line in pieces). A hand-downloaded export has none of these columns and keeps the constant map; the reconciliation pack's copy is that one.
  */
 export const QOBLEX_API_INCOMING_STOCK_MAP = `{
   "formatVersion": 1,

@@ -1154,3 +1154,30 @@ test('--zero-cost-skus entries that matched nothing are printed, and the counts 
   assert.match(result.stdout, /WARNING: 1 SKU\(s\) in the --zero-cost-skus list matched no variant with stock and no cost: SYN-NOPE/)
   assert.match(result.stdout, /tracked variants with stock and no cost, written with a BLANK cost[^\n]*: 0; untracked variants written as non-inventory: 1/)
 })
+
+test('a line ordered in packs reaches the prepared purchase-order file in pieces, with its unit', async () => {
+  const prepared = async (inPacks: boolean) => {
+    const pull = loadPull()
+    pull.variants = pull.variants.filter((v) => !['SYN-6001', 'SYN-7001', 'SYN-2000-01'].includes(v.sku!))
+    if (inPacks) {
+      pull.units = [{ name: 'pk2', quantity: 2, base_measurement: 'Each' }]
+      pull.purchaseOrders[0].line_items![0]!.quantity_unit = 'pk2'
+    }
+    const dir = fresh('packs')
+    assert.equal((await snapshotCli(['--out', dir, ...imsArgs(), '--as-of', '2026-10-08', '--zero-cost-skus', zeroCostFile()], pull)).code, 0)
+    const out = fresh('packs-out')
+    const result = await prepare(path.join(dir, MANIFEST_FILE), ['--out', out])
+    const file = readdirSync(out).find((f) => f.includes('purchase-orders'))
+    assert.ok(file, result.stdout + result.stderr)
+    const parsed = parseCsvStrict(readFileSync(path.join(out, file), 'utf8'))
+    return parsed.rows.filter((r) => r.cells[parsed.header.indexOf('orderKey')] === 'QBX-PO900').map((r) => Object.fromEntries(parsed.header.map((h, i) => [h, r.cells[i]])))
+  }
+  const [plain, packs] = [await prepared(false), await prepared(true)]
+  assert.equal(packs.length, plain.length)
+  const sorted = (rows: Array<Record<string, string>>) => [...rows].sort((a, b) => a.sku.localeCompare(b.sku))
+  const [before, after] = [sorted(plain), sorted(packs)]
+  const changed = after.findIndex((r) => r.purchaseUnit !== '')
+  assert.ok(changed >= 0, 'one line is in packs')
+  assert.deepEqual([after[changed].purchaseUnit, after[changed].purchaseUnitFactor, Number(after[changed].qty), Number(after[changed].unitCostForeign)], ['pk2', '2', Number(before[changed].qty) * 2, Number(before[changed].unitCostForeign) / 2])
+  for (const [index, row] of after.entries()) if (index !== changed) assert.deepEqual(row, before[index])
+})
