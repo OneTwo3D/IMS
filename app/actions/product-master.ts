@@ -3,15 +3,18 @@
 import { revalidatePath } from 'next/cache'
 
 import { requirePermission } from '@/lib/auth/server'
-import type { Published } from '@/lib/domain/product-master/copy/publish'
+import type { PublicationPlan, Published } from '@/lib/domain/product-master/copy/publish'
 import type { CopyFields, CopyResult, LocaleTexts, ProductCopyView, ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { DiscontinuedRule } from '@/lib/domain/product-master/copy/visibility'
 import {
   approveProductCopy,
   changeDiscontinued,
+  confirmTranslationChecked as markChecked,
   getProductEditor as readEditor,
   hideByPerson,
   publishByPerson,
+  readPublicationPlan,
+  returnCopyToDraft as returnToDraft,
   saveProductCopy as saveByPerson,
   submitProductCopy,
   takeLanguageOffPublication as takeOff,
@@ -60,17 +63,36 @@ export async function approveCopy(input: CopyRef & { sourceHash?: string | null 
   return change((userId) => approveProductCopy({ ...ref(input), sourceHash: input?.sourceHash, userId }))
 }
 
+export async function returnCopyToDraft(input: CopyRef): Promise<CopyResult<ProductCopyView>> {
+  return change((userId) => returnToDraft({ ...ref(input), userId }))
+}
+
+/** A person ticked "checked against the English text": `sourceHash` is the English text that was on their screen. */
+export async function confirmTranslationChecked(input: CopyRef & { sourceHash: string | null }): Promise<CopyResult<ProductCopyView>> {
+  return change((userId) => markChecked({ ...ref(input), sourceHash: input?.sourceHash ?? null, userId }))
+}
+
 export async function unlockProductCopyForImport(input: CopyRef): Promise<CopyResult<ProductCopyView>> {
   return change((userId) => unlockProductCopy({ ...ref(input), userId }))
 }
 
-/** One product, or several that have to be published together (products whose addresses were exchanged). */
-export async function publishProductAction(productIds: string | string[]): Promise<CopyResult<Published[]>> {
-  return change((userId) => publishByPerson((Array.isArray(productIds) ? productIds : [productIds]).map(String), userId, new Date()))
+const idsOf = (productIds: string | string[]) => (Array.isArray(productIds) ? productIds : [productIds]).map(String)
+
+/** What publishing these would put out now. Writes nothing. */
+export async function getPublicationPlan(productIds: string | string[]): Promise<CopyResult<PublicationPlan[]>> {
+  return guarded(() => readPublicationPlan(idsOf(productIds)))
 }
 
-/** Takes a language (not English) off the published page: its copy becomes a draft and the rest is published. */
-/** `also`: what else the new publication changed, to be shown before the click as well (the editor's `changesWaiting`). */
+/** One product, or several that have to be published together (products whose addresses were exchanged). `expected`: each product's token from the plan that was shown; without it nothing is published. */
+export async function publishProductAction(productIds: string | string[], expected: Record<string, string>): Promise<CopyResult<Published[]>> {
+  const shown = Object.fromEntries(Object.entries(expected ?? {}).map(([id, token]) => [id, String(token)]))
+  return change((userId) => publishByPerson(idsOf(productIds), userId, new Date(), shown))
+}
+
+/**
+ * Takes a language (not English) off the published page: its copy becomes a draft and the rest is published. `also`: what else the new publication changed, to be shown before the click as well
+ * (the editor's `changesWaiting`).
+ */
 export async function takeLanguageOffPublication(input: { productId: string; locale: ShopLocale }): Promise<CopyResult<TakenOff>> {
   return change((userId) => takeOff({ productId: String(input?.productId), locale: String(input?.locale) as ShopLocale, userId, now: new Date() }))
 }

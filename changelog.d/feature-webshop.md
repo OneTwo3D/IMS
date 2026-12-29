@@ -185,3 +185,10 @@
 
 - The product import now lists, by SKU and language, an approval a person gave that it sets back to draft because the shop does not show that language.
 - The staff preview loads pictures from the shop only under `/wp-content/`.
+
+### Webshop page: publishing only what was shown
+
+- Publishing takes what a plan showed; where a product changed since, nothing is published.
+- A copy can be set back to draft, and a translation can be marked as checked against the English text.
+- Webshop categories set by somebody else are not written over.
+- The visibility filter lists under each label only what the label says.

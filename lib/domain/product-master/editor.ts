@@ -1,8 +1,8 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type Published, type TakenOff } from './copy/publish'
-import { changedSourceFields, fieldsOf, isTemporarySlug, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
+import { planPublication, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff } from './copy/publish'
+import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
 import { setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
 import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
@@ -161,6 +161,21 @@ export async function submitProductCopy(args: StateArgs): Promise<CopyResult<Pro
   return result
 }
 
+/** Takes a copy out of review or out of the next publication. What is published of it stays on the page. */
+export async function returnCopyToDraft(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
+  const { productId, locale, expectedVersion, userId } = args
+  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'DRAFT' })
+  if (result.ok && result.value.version !== expectedVersion) await record(result.value.productId, userId, 'copy_returned_to_draft', 'Set the webshop text back to draft', { locale, version: result.value.version })
+  return result
+}
+
+export async function confirmTranslationChecked(args: StateArgs & { sourceHash: string | null }): Promise<CopyResult<ProductCopyView>> {
+  const { productId, locale, expectedVersion, userId, sourceHash } = args
+  const result = await markTranslationChecked({ productId, locale, expectedVersion, userId, sourceHash })
+  if (result.ok && result.value.version !== expectedVersion) await record(result.value.productId, userId, 'copy_checked', 'Checked a translation against the English text', { locale, version: result.value.version })
+  return result
+}
+
 /**
  * Approves a copy unless the checks block it (seo/checks.ts). `sourceHash`, for a translation: the English text the approver had in front of them (the `currentSourceHash` of the copy that was
  * read); refused where the English text has changed since, and recorded as what the translation was made from. The version named holds the copy itself still between the checks and the write.
@@ -189,9 +204,14 @@ export async function takeLanguageOffPublication(args: { productId: string; loca
   return result
 }
 
-/** One product or a set, all of them or none. */
-export async function publishByPerson(productIds: readonly string[], userId: string, now: Date): Promise<CopyResult<Published[]>> {
-  const result = await publishProducts({ productIds, userId, now })
+/** What publishing would put out now, for the person to see before it goes (R295). */
+export async function readPublicationPlan(productIds: readonly string[]): Promise<CopyResult<PublicationPlan[]>> {
+  return planPublication(productIds)
+}
+
+/** One product or a set, all of them or none. `expected`: the token of each product as its plan gave it. */
+export async function publishByPerson(productIds: readonly string[], userId: string, now: Date, expected: Readonly<Record<string, string>>): Promise<CopyResult<Published[]>> {
+  const result = await publishProducts({ productIds, userId, now, expected })
   if (result.ok) {
     for (const each of result.value.filter((published) => published.changed)) await record(each.productId, userId, 'published', 'Published the webshop page', { version: each.version })
   }

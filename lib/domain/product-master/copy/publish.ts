@@ -5,6 +5,7 @@ import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '../groups'
 import { getProductMasterMap } from '../settings'
 import { mastersIn } from '../taxonomy/common'
 import { sanitiseDescriptionHtml } from './sanitise'
+import { SHOWN_TO_PUBLIC } from './shown'
 import { fieldsOf, isTemporarySlug, lockProductRow } from './service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyRefusal, type CopyResult, type LocaleTexts, type NotShown, type PublishedMedia, type PublishedProduct, type ShopLocale } from './types'
 
@@ -118,6 +119,77 @@ function differencesOf(before: Omit<PublishedProduct, 'version'>, next: Omit<Pub
   }
 }
 
+/**
+ * What one publication would be: the version it follows and what it would hold. The screen shows what goes out and gives this back with the click (R295): where it no longer matches, nothing
+ * is published.
+ */
+const tokenOf = (input: Inputs, content: Omit<PublishedProduct, 'version'>) => sha256Hex(canonicalJson([input.latest?.version ?? 0, hashOf(content)]))
+
+/** `new`: not on the page yet. `address`: only the address moves. `kept`: its copy is not approved, and the page keeps what it holds. */
+export type PlannedLanguage = { locale: ShopLocale; what: 'new' | 'changed' | 'address' | 'same' | 'kept' }
+export type LanguageLeftOut = { locale: ShopLocale; why: 'not_approved' | 'no_text' }
+/** What publishing one product would put out now. `changed` false: it holds what the page already holds, so no new version is written. */
+export type PublicationPlan = {
+  productId: string
+  sku: string
+  name: string
+  first: boolean
+  changed: boolean
+  token: string
+  languages: PlannedLanguage[]
+  stayOut: LanguageLeftOut[]
+  media: boolean
+  taxonomy: boolean
+  product: boolean
+}
+
+function planOf(input: Inputs): PublicationPlan {
+  const { product, latest, copies } = input
+  const content = contentOf(input)
+  const differences = latest && differencesOf(latest.snapshot, content, [])
+  const languages = SHOP_LOCALES.flatMap((locale): PlannedLanguage[] => {
+    const next = content.locales[locale]
+    if (!next) return []
+    const before = latest?.snapshot.locales[locale]
+    if (!before) return [{ locale, what: 'new' }]
+    if (canonicalJson(before) !== canonicalJson(next)) return [{ locale, what: canonicalJson({ ...before, slug: '' }) === canonicalJson({ ...next, slug: '' }) ? 'address' : 'changed' }]
+    return [{ locale, what: copies.find((copy) => copy.locale === locale)?.state === 'APPROVED' ? 'same' : 'kept' }]
+  })
+  return {
+    productId: product.id,
+    sku: product.sku,
+    name: product.name,
+    first: !latest,
+    changed: latest?.snapshotHash !== hashOf(content),
+    token: tokenOf(input, content),
+    languages,
+    stayOut: SHOP_LOCALES.filter((locale) => !content.locales[locale]).map((locale) => ({ locale, why: copies.some((copy) => copy.locale === locale) ? 'not_approved' : 'no_text' })),
+    media: differences?.media ?? false,
+    taxonomy: differences?.taxonomy ?? false,
+    product: differences?.product ?? false,
+  }
+}
+
+/** What publishing these products would put out, read in one snapshot. Writes nothing. Addresses are judged by the publication itself. */
+export async function planPublication(productIds: readonly string[]): Promise<CopyResult<PublicationPlan[]>> {
+  const masters = await getProductMasterMap()
+  if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) return masteredByWoo
+  const ids = [...new Set(productIds)].sort()
+  if (ids.length === 0) return { ok: false, code: 'invalid', message: 'No product was named.' }
+  if (ids.length > MAX_TOGETHER) return { ok: false, code: 'invalid', message: `At most ${MAX_TOGETHER} products are published at once.` }
+  const inputs = await db.$transaction((tx) => inputsOf(tx, ids), { isolationLevel: 'RepeatableRead', timeout: 60_000 })
+  const plans: PublicationPlan[] = []
+  for (const productId of ids) {
+    const input = inputs.get(productId)
+    if (!input) return { ok: false, code: 'not_found', productId, message: 'There is no such product.' }
+    const source = input.copies.find((copy) => copy.locale === SOURCE_LOCALE)
+    const named = ids.length > 1 ? ` (${input.product.sku})` : ''
+    if (source?.state !== 'APPROVED') return { ok: false, code: 'invalid', productId, message: source ? `The English copy${named} is not approved.` : `There is no English copy${named}.` }
+    plans.push(planOf(input))
+  }
+  return { ok: true, value: plans }
+}
+
 /** How what would be published now differs from the newest publication. */
 export type PublicationDifference = {
   version: number
@@ -211,18 +283,11 @@ async function addressTaken(tx: Prisma.TransactionClient, productId: string, hol
  * WHETHER A PRODUCT MAY BE SHOWN TO THE PUBLIC, the one answer for every page that shows one: it has a publication, neither the shop (R265) nor a person (R282) has stopped showing it, and
  * it is not archived; and the same of its parent, which needs no publication.
  */
+export { SHOWN_TO_PUBLIC }
+
 export async function isShownToPublic(productId: string): Promise<boolean> {
   return (await db.product.count({ where: { id: productId, ...SHOWN_TO_PUBLIC } })) > 0
 }
-
-/** The products that are shown to the public, as isShownToPublic judges one. */
-export const SHOWN_TO_PUBLIC = {
-  publications: { some: {} },
-  shopHiddenSince: null,
-  hiddenByPersonAt: null,
-  lifecycleStatus: { not: 'ARCHIVED' },
-  OR: [{ parentId: null }, { parent: { is: { lifecycleStatus: { not: 'ARCHIVED' }, shopHiddenSince: null, hiddenByPersonAt: null } } }],
-} satisfies Prisma.ProductWhereInput
 
 const STATE = { lifecycleStatus: true, shopHiddenSince: true, hiddenByPersonAt: true } as const
 type Shown = { lifecycleStatus: string; shopHidden: boolean; hiddenByPerson: boolean }
@@ -272,11 +337,11 @@ const masteredByWoo: CopyRefusal = { ok: false, code: 'not_master', message: 'No
  * Publishes a set of products in one transaction: all of them or none (R283). For products whose addresses were exchanged: each address is judged against the publications outside the set and
  * against what the others of the set are about to hold. A product named twice is one. Products with nothing new get no new version.
  */
-export async function publishProducts(args: { productIds: readonly string[]; userId: string; now: Date }): Promise<CopyResult<Published[]>> {
+export async function publishProducts(args: { productIds: readonly string[]; userId: string; now: Date; expected?: Readonly<Record<string, string>> }): Promise<CopyResult<Published[]>> {
   const masters = await getProductMasterMap()
   if (PRODUCT_MASTER_GROUPS.every((group) => masters[group] === 'woo')) return masteredByWoo
   if (new Set(args.productIds).size > MAX_TOGETHER) return { ok: false, code: 'invalid', message: `At most ${MAX_TOGETHER} products are published at once.` }
-  return publish(args)
+  return publish(args, { expected: args.expected })
 }
 
 /** All of them stay locked until the last is written. */
@@ -323,9 +388,9 @@ export function notShownApproved(copies: readonly { locale: string; state: strin
 }
 
 /** `onlyFirstIn`: the import's first publication, with the languages it found public. `without`: the language to take off. */
-async function publish(args: { productIds: readonly string[]; userId: string | null; now: Date }, mode: { onlyFirstIn?: readonly ShopLocale[]; without?: ShopLocale } = {}): Promise<CopyResult<Published[]>> {
+async function publish(args: { productIds: readonly string[]; userId: string | null; now: Date }, mode: { onlyFirstIn?: readonly ShopLocale[]; without?: ShopLocale; expected?: Readonly<Record<string, string>> } = {}): Promise<CopyResult<Published[]>> {
   const { userId, now } = args
-  const { onlyFirstIn, without } = mode
+  const { onlyFirstIn, without, expected } = mode
   // The one order every writer of several products locks in (lockRows).
   const ids = [...new Set(args.productIds)].sort()
   if (ids.length === 0) return { ok: false, code: 'invalid', message: 'No product was named.' }
@@ -352,6 +417,9 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
         if (hidden.length > 0) return refuse('invalid', `Not published: ${hidden.join('; ')}.`)
       }
       const content = contentOf(input, without ? [without] : [])
+      if (expected && expected[productId] !== tokenOf(input, content)) {
+        return refuse('conflict', `The product ${product.sku} has changed since what would be published was shown. Nothing was published.`)
+      }
       // Also for a language carried over from the previous publication: its picture may have gone since.
       const pictures = new Set(input.media.filter((row) => row.kind === 'image').map((row) => row.id))
       const withoutPicture = SHOP_LOCALES.filter((locale) => {

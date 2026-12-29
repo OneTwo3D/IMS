@@ -55,8 +55,10 @@ export async function setProductTags(productId: string, tagIds: string[]) {
   return change((userId) => setProductTagsService({ productId, tagIds, userId }))
 }
 
-export async function setProductCategories(productId: string, categoryIds: string[], primaryCategoryId: string | null) {
-  return change((userId) => setProductCategoriesService({ productId, categoryIds, primaryCategoryId, userId }))
+/** `loaded`: the categories the screen showed. Where the stored ones are others by now, nothing is written. */
+export async function setProductCategories(productId: string, categoryIds: string[], primaryCategoryId: string | null, loaded: { categoryIds: string[]; primaryCategoryId: string | null }) {
+  const expected = { categoryIds: (loaded?.categoryIds ?? []).map(String), primaryCategoryId: loaded?.primaryCategoryId ? String(loaded.primaryCategoryId) : null }
+  return change((userId) => setProductCategoriesService({ productId, categoryIds, primaryCategoryId, userId, expected }))
 }
 /** The product's categories and every category there is, with its path: what the product editor shows. */
 export async function getProductCategories(productId: string) {

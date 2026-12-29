@@ -497,3 +497,25 @@ export async function setCopyState(args: {
     return { ok: true, value: viewOf(saved, english) }
   })
 }
+
+/**
+ * A PERSON SAYS A TRANSLATION IS RIGHT FOR THE ENGLISH TEXT AS IT IS NOW (R296): the one way the out-of-date mark goes without a changed text or an approval. `sourceHash`: the English text
+ * they had in front of them; refused where it has changed since. A translation that is not marked is left as it is. State, origin and text stay.
+ */
+export async function markTranslationChecked(args: { productId: string; locale: ShopLocale; expectedVersion: number; userId: string; sourceHash: string | null }): Promise<CopyResult<ProductCopyView>> {
+  const parsed = z.object({ ...versioned, sourceHash: hash.nullable() }).safeParse(args)
+  if (!parsed.success) return invalid(parsed.error)
+  const { productId, locale, expectedVersion, sourceHash } = parsed.data
+  if (locale === SOURCE_LOCALE) return refuse('invalid', 'The English copy is not a translation.')
+  return db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
+    if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
+    const current = await copyOf(tx, productId, locale)
+    if (!current) return refuse('not_found', 'There is no copy in this language yet.')
+    if (current.version !== expectedVersion) return MOVED_ON
+    const english = await englishHash(tx, productId)
+    if (english === null || sourceHash !== english) return refuse('conflict', 'The English text has changed since it was shown. Nothing was saved.')
+    if (!current.stale) return { ok: true, value: viewOf(current, english) }
+    const saved = await tx.productCopy.update({ where: { id: current.id }, data: { sourceHash: english, sourceParts: Prisma.DbNull, stale: false, version: { increment: 1 } } })
+    return { ok: true, value: viewOf(saved, english) }
+  })
+}

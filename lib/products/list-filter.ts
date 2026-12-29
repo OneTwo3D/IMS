@@ -1,4 +1,5 @@
 import type { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
+import { SHOWN_TO_PUBLIC } from '@/lib/domain/product-master/copy/shown'
 import { COMPONENT_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
 
 /**
@@ -17,16 +18,20 @@ export type ProductListFilter = {
   shopVisibility?: ShopVisibility
 }
 
-/** `listed`: nothing keeps it out of the shop's listings. The others name one thing that does; a product can be under several. */
+/**
+ * `listed`: published, shown to the public and not left out of listings. `hidden` and `withdrawn` count a hidden parent, which keeps its variants from being shown; a product can be under
+ * several.
+ */
 export const SHOP_VISIBILITIES = ['listed', 'unlisted', 'hidden', 'withdrawn'] as const
 export type ShopVisibility = (typeof SHOP_VISIBILITIES)[number]
 export const SHOP_VISIBILITY_LABELS: Record<ShopVisibility, string> = { listed: 'In shop listings', unlisted: 'Left out of listings', hidden: 'Hidden by a person', withdrawn: 'Not shown by the shop' }
 
 const VISIBILITY_WHERE: Record<ShopVisibility, Prisma.ProductWhereInput> = {
-  listed: { catalogueVisible: true, hiddenByPersonAt: null, shopHiddenSince: null },
+  // Each under AND: a search has an OR of its own.
+  listed: { AND: [{ catalogueVisible: true }, SHOWN_TO_PUBLIC] },
   unlisted: { catalogueVisible: false },
-  hidden: { hiddenByPersonAt: { not: null } },
-  withdrawn: { shopHiddenSince: { not: null } },
+  hidden: { AND: [{ OR: [{ hiddenByPersonAt: { not: null } }, { parent: { is: { hiddenByPersonAt: { not: null } } } }] }] },
+  withdrawn: { AND: [{ OR: [{ shopHiddenSince: { not: null } }, { parent: { is: { shopHiddenSince: { not: null } } } }] }] },
 }
 
 export function buildProductListWhere(params: ProductListFilter): Prisma.ProductWhereInput {

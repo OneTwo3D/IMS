@@ -19,7 +19,7 @@ export type CategoryCopyView = { locale: ShopLocale; name: string; slug: string;
  * The product's categories become exactly these; the primary, one of them, is written to `Product.categoryId`. `keepPrimaryPath`: a primary category that has this normalised path stays the
  * primary (and one of the categories), judged under the product's lock: the WooCommerce sync files a product under the category at the shop's path, which after a rename is another row.
  */
-export async function setProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId: string | undefined; keepPrimaryPath?: string }, door: Door = 'person'): Promise<TaxonomyResult<void | { kept: string[] }>> {
+export async function setProductCategories(args: { productId: string; categoryIds: string[]; primaryCategoryId: string | null; userId: string | undefined; keepPrimaryPath?: string; expected?: { categoryIds: readonly string[]; primaryCategoryId: string | null } }, door: Door = 'person'): Promise<TaxonomyResult<void | { kept: string[] }>> {
   const parsed = (isImport(door) ? importSetSchema : setSchema).safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, userId } = parsed.data
@@ -48,6 +48,13 @@ export async function setProductCategories(args: { productId: string; categoryId
     // The import finding no category takes nothing away, whether or not the product has category links, and says where there was something to keep.
     if (isImport(door) && categoryIds.length === 0) return { ok: true, value: { kept: product.categoryId !== null || product.categoryLinks.length > 0 ? ['categories'] : [] } }
     if (linksSame && product.categoryId === primaryCategoryId) return done
+    // A screen says what it showed: what another person has set since is not written over.
+    if (args.expected) {
+      const set = (ids: readonly string[], primary: string | null) => JSON.stringify([[...new Set([...ids, ...(primary ? [primary] : [])])].sort(), primary])
+      if (set(product.categoryLinks.map((link) => link.categoryId), product.categoryId) !== set(args.expected.categoryIds, args.expected.primaryCategoryId)) {
+        return refuse('conflict', 'The categories have changed since they were read. Nothing was saved.')
+      }
+    }
     const barred = await gate.onChange(tx)
     if (barred) return barred
     if (!linksSame) {
