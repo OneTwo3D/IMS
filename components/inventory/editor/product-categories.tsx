@@ -1,5 +1,7 @@
 'use client'
 
+import { Star } from 'lucide-react'
+
 import { setProductCategories } from '@/app/actions/product-taxonomy'
 import { Button } from '@/components/ui/button'
 
@@ -51,14 +53,14 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
           </>
         ) : (
           <>
-            <p className="text-sm text-muted-foreground">A tick is saved at once. The main category is also the category of the IMS reports.</p>
+            <p className="text-sm text-muted-foreground">A tick is saved at once. The star makes a ticked category the main one, which is also the category of the IMS reports.</p>
             <TickList
               label="Search categories"
               items={items}
               selected={selected}
               onToggle={toggle}
               extra={({ id }) => (id === primaryId ? <span className="rounded-md bg-muted px-2 text-xs">main</span> : selected.includes(id) ? (
-                <Button type="button" size="sm" variant="ghost" aria-label={`Make ${name(id)} the main category`} focusableWhenDisabled disabled={pending} onClick={() => store({ ids: selected, primaryId: id }, `${name(id)} is now the main category.`, '')}>Make main</Button>
+                <Button type="button" size="icon-sm" variant="ghost" aria-label={`Make ${name(id)} the main category`} title="Make main" focusableWhenDisabled disabled={pending} onClick={() => store({ ids: selected, primaryId: id }, `${name(id)} is now the main category.`, '')}><Star aria-hidden="true" /></Button>
               ) : null)}
             />
           </>

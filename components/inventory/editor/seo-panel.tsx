@@ -65,7 +65,7 @@ export function SeoPanel({ fields, onChange, readOnly, disabled = false, shopHos
         {(described) => <Input id="copy-title" aria-describedby={described} placeholder={fields.name} value={fields.seo.titleOverride ?? ''} disabled={off('seo.titleOverride')} onChange={(event) => seo({ titleOverride: event.target.value || null })} />}
       </Field>
       <Field id="copy-search-description" label="Description in search results" findings={at('copy-search-description')} hint={fields.seo.description ? undefined : 'Empty: the search engine takes its own words from the page. Above: the start of the text.'}>
-        {(described) => <Textarea id="copy-search-description" aria-describedby={described} value={fields.seo.description ?? ''} disabled={off('seo.description')} onChange={(event) => seo({ description: event.target.value || null })} />}
+        {(described) => <Textarea id="copy-search-description" rows={4} aria-describedby={described} value={fields.seo.description ?? ''} disabled={off('seo.description')} onChange={(event) => seo({ description: event.target.value || null })} />}
       </Field>
       <Field id="copy-keyphrase" label="Focus keyphrase" findings={at('copy-keyphrase')}>
         {(described) => <Input id="copy-keyphrase" aria-describedby={described} value={fields.seo.focusKeyphrase ?? ''} disabled={off('seo.focusKeyphrase')} onChange={(event) => seo({ focusKeyphrase: event.target.value || null })} />}
