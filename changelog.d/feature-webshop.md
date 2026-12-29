@@ -222,3 +222,5 @@
 ### Saving a product while its category is deleted
 
 - The product form, the CSV import and the shop import lock the category before the parent product, so that deleting a category at the same moment waits instead of ending one of the two with a deadlock.
+- Deactivating a product, a CSV status change or a shop sync of it at the moment its category is deleted no longer fails with a database deadlock.
+

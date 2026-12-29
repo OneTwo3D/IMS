@@ -5,7 +5,7 @@ import { CATEGORY_DELETED, lockTargetCategories, movePrimaryCategories, readPrim
 import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
-import { lockStatusFamilies, ownStatusOf, rederiveProducts, type StatusChange } from '@/lib/products/status-inheritance'
+import { lockStatusFamilies, ownStatusOf, rederiveProducts, statusFamilyCategoryIds, type StatusChange } from '@/lib/products/status-inheritance'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import type { ProductCsvColumn } from '@/lib/products/csv-roundtrip/columns'
 import type { FieldChange, PlanLookups, RoundTripProduct } from '@/lib/products/csv-roundtrip/plan'
@@ -237,13 +237,14 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         }
         const categorised = columns.some((column) => column.field === 'categoryId')
         const targets = updates.flatMap((update) => update.changes.filter((change) => change.column === 'category').map((change) => change.value))
-        // A category deleted since the plan read it refuses its own rows, not the batch.
-        const gone = new Set<unknown>(categorised ? await lockTargetCategories(tx, targets) : [])
+        const statusWanted = updates.filter((update) => update.changes.some((change) => change.column === 'lifecycleStatus')).map((update) => update.id)
+        // With the targets, in one statement, the categories a status change can take a lock on (status-inheritance). A target deleted since the plan read it refuses its own rows, not the batch.
+        const held = statusWanted.length > 0 ? await statusFamilyCategoryIds(tx, statusWanted) : []
+        const gone = new Set<unknown>(categorised || held.length > 0 ? await lockTargetCategories(tx, [...targets, ...held]) : [])
         for (const update of updates) {
           if (update.changes.some((change) => change.column === 'category' && gone.has(change.value))) refusals.push({ id: update.id, message: CATEGORY_DELETED })
         }
         // Parents before their variations (status-inheritance), after the categories and before the primary-category read locks the rows of the batch by id.
-        const statusWanted = updates.filter((update) => update.changes.some((change) => change.column === 'lifecycleStatus')).map((update) => update.id)
         if (statusWanted.length > 0) await lockStatusFamilies(tx, statusWanted)
         const primaryBefore = categorised ? await readPrimaryCategories(tx, updates.map((update) => update.id), targets.filter((target) => !gone.has(target))) : []
         for (const row of primaryBefore) {

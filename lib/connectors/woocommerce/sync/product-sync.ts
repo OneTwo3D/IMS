@@ -1078,8 +1078,9 @@ export async function syncWcProductToIms(
         // conflict fails BEFORE any write, and re-checked atomically inside the update itself.
         const parentClaimants = new Set([BigInt(wcProduct.id)])
         if (existing) assertWcRowNotClaimedByAnotherWcObject(existing, parentClaimants)
-        // The category before any product row, the order a save and the deletion of a category lock in (lib/products/primary-category-link.ts). The variations take the same one.
-        if (imsCategoryId) await lockTargetCategories(tx, [imsCategoryId])
+        // The categories before any product row, the order a save and the deletion of a category lock in (lib/products/primary-category-link.ts): the new one and the one the row has now. The variations take
+        // the new one and mostly had the old; a second update of a row (the end of a shop-status claim, then the sync's own write) locks its category again.
+        await lockTargetCategories(tx, [imsCategoryId, existing?.categoryId])
         // The shop decides the OWN status (from the own one, never an inherited one). The parent row is locked first.
         const ownParentStatus = await lockProductStatus(tx, existing?.parentId ?? null)
         const stored = existing ? (await lockOwnStatuses(tx, [existing.id])).get(existing.id) : undefined
