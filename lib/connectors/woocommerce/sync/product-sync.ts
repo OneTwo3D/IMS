@@ -59,6 +59,7 @@ import {
   type StatusChange,
 } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
+import { ownStatusFromShop } from '@/lib/products/shop-status'
 import {
   connectorVariationAdoptionChangesStructure,
   decideConnectorParentWrite,
@@ -1081,7 +1082,11 @@ export async function syncWcProductToIms(
         const ownParentStatus = await lockProductStatus(tx, existing?.parentId ?? null)
         const stored = existing ? (await lockOwnStatuses(tx, [existing.id])).get(existing.id) : undefined
         const status = lifecycleFields(
-          deriveLifecycleStatusFromWooStatus(wcProduct.status, stored?.own ?? (existing ? ownStatusOf(existing) : null)),
+          existing
+            ? await ownStatusFromShop(tx, existing.id, {
+                shopStatus: wcProduct.status, modifiedGmt: wcProduct.date_modified_gmt, own: stored?.own ?? ownStatusOf(existing), isVariation: false,
+              })
+            : deriveLifecycleStatusFromWooStatus(wcProduct.status),
           ownParentStatus,
         )
         const childrenBefore = existing && imsRowHasChildren(existing) && status.lifecycleStatus !== (stored?.shown ?? existing.lifecycleStatus)
@@ -2215,7 +2220,9 @@ async function applyVariations(
         heightCm: heightCm ?? existing.heightCm,
         ...lifecycleFields(
           // A row an earlier sibling with the same SKU wrote carries its new status; otherwise the locked one.
-          deriveLifecycleStatusFromWooStatus(v.status, storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing)),
+          await ownStatusFromShop(tx, existing.id, {
+            shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true,
+          }),
           parentStatus,
         ),
         ...(preserveType ? {} : { type: 'VARIANT' }),

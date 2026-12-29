@@ -1,0 +1,117 @@
+/**
+ * A product archived in IMS is switched off in the shop, and switched on again when it comes back ONLY if IMS had switched
+ * it off. Status only: never name, price, barcode or content, and independent of the product sync direction.
+ *
+ * A product without a parent is judged by the status it shows; a variation by its OWN status and only under an Active parent
+ * (under any other parent the shop product is already handled through the parent, and the variation's own status in the shop
+ * is left alone). End of life and Draft send nothing.
+ *
+ * Every writer of a status calls {@link queueShopStatusSync} on its transaction, and {@link kickShopStatusSync} after the
+ * commit. The connector's job (WooCommerce: sync/product-status-jobs.ts) re-reads all of this before it sends.
+ */
+import type { Prisma, ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { deriveLifecycleStatusFromWooStatus } from '@/lib/products/lifecycle'
+import { ownStatusOf } from '@/lib/products/status-inheritance'
+
+export type ShopStatusAction = 'hide' | 'show'
+
+export function wantedShopStatus(product: {
+  isVariation: boolean
+  own: ProductLifecycleStatus
+  shown: ProductLifecycleStatus
+  parentShown: ProductLifecycleStatus | null
+  hiddenByIms: boolean
+}): ShopStatusAction | null {
+  if (product.isVariation && product.parentShown !== 'ACTIVE') return null
+  const status = product.isVariation ? product.own : product.shown
+  if (status === 'ARCHIVED') return 'hide'
+  return status === 'ACTIVE' && product.hiddenByIms ? 'show' : null
+}
+
+export const SHOP_STATUS_SELECT = {
+  id: true,
+  sku: true,
+  parentId: true,
+  lifecycleStatus: true,
+  ownLifecycleStatus: true,
+  externalProductId: true,
+  shopHiddenByImsAt: true,
+  parent: { select: { sku: true, lifecycleStatus: true, externalProductId: true } },
+} satisfies Prisma.ProductSelect
+
+export type ShopStatusRow = Prisma.ProductGetPayload<{ select: typeof SHOP_STATUS_SELECT }>
+
+export function wantedShopStatusOfRow(row: ShopStatusRow): ShopStatusAction | null {
+  return wantedShopStatus({
+    isVariation: row.parentId !== null,
+    own: ownStatusOf(row),
+    shown: row.lifecycleStatus,
+    parentShown: row.parent?.lifecycleStatus ?? null,
+    hiddenByIms: row.shopHiddenByImsAt !== null,
+  })
+}
+
+/**
+ * Queue the shop write owed by the named products, whose status has just been written on `tx`, and by their variations.
+ * Returns the ids queued, for {@link kickShopStatusSync}. Call only for a product whose own or shown status changed: an
+ * unrelated edit must not override a status somebody has since set in the shop.
+ */
+export async function queueShopStatusSync(tx: Prisma.TransactionClient, productIds: readonly string[]): Promise<string[]> {
+  if (productIds.length === 0) return []
+  const rows = await tx.product.findMany({
+    where: { OR: [{ id: { in: [...productIds] } }, { parentId: { in: [...productIds] } }] },
+    select: SHOP_STATUS_SELECT,
+  })
+  const wanted = rows.filter((row) => wantedShopStatusOfRow(row) !== null)
+  if (wanted.length === 0) return []
+  // No shop address: there is no shop to switch anything off in.
+  const shop = await tx.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } })
+  if (!shop?.value) return []
+  // Loaded here: the shop facade is not needed by the readers of this module.
+  const { scheduleShoppingProductStatusPush } = await import('@/lib/shopping')
+  const queued: string[] = []
+  for (const row of wanted) {
+    if (await scheduleShoppingProductStatusPush(tx, row.id)) queued.push(row.id)
+  }
+  return queued
+}
+
+/** One attempt straight after the commit, not awaited. A failure here is nothing lost: the job is queued and the cron takes it. */
+export async function kickShopStatusSync(queuedIds: readonly string[]): Promise<void> {
+  if (queuedIds.length === 0) return
+  try {
+    const { processShoppingProductStatusPushes } = await import('@/lib/shopping')
+    void processShoppingProductStatusPushes({ productIds: [...queuedIds], limit: 10 }).catch((error) => console.error(error))
+  } catch (error) {
+    console.error(error)
+  }
+}
+
+/**
+ * The OWN status of an existing product after a shop import, and the end of IMS's claim on a shop status that was changed in
+ * the shop. Call with the product's row locked.
+ *
+ *  - A delivery not newer than IMS's last status write says nothing about the status (it may be the state before the write).
+ *  - A shop product still switched off because IMS switched it off is not a "Draft" set in the shop.
+ */
+export async function ownStatusFromShop(
+  tx: Prisma.TransactionClient,
+  productId: string,
+  shop: { shopStatus: string; modifiedGmt?: string | null; own: ProductLifecycleStatus; isVariation: boolean },
+): Promise<ProductLifecycleStatus> {
+  const row = await tx.product.findUnique({ where: { id: productId }, select: { shopHiddenByImsAt: true, shopStatusWrittenAt: true } })
+  const modified = shopTime(shop.modifiedGmt)
+  if (row?.shopStatusWrittenAt && modified && modified.getTime() <= row.shopStatusWrittenAt.getTime()) return shop.own
+  if (row?.shopHiddenByImsAt) {
+    if (shop.shopStatus === (shop.isVariation ? 'private' : 'draft')) return shop.own
+    await tx.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
+  }
+  return deriveLifecycleStatusFromWooStatus(shop.shopStatus, shop.own)
+}
+
+/** A shop `date_modified_gmt` (UTC without a zone) as a date, or null. */
+export function shopTime(value: string | null | undefined): Date | null {
+  if (!value) return null
+  const date = new Date(/(Z|[+-]\d\d:\d\d)$/.test(value) ? value : `${value}Z`)
+  return Number.isNaN(date.getTime()) ? null : date
+}

@@ -95,6 +95,23 @@ async function drainOrderStatusPushes(): Promise<DrainResult> {
 }
 
 /**
+ * Drain the queued storefront product statuses (a product archived in IMS, or back from it), and surface any whose worker
+ * died. Same plugin gate as the other drains. Never throws.
+ */
+async function drainProductStatusPushes(): Promise<DrainResult> {
+  try {
+    if (!(await isIntegrationPluginEnabled('woocommerce'))) {
+      return { skipped: true, reason: 'woocommerce_plugin_disabled' }
+    }
+    const { processShoppingProductStatusPushes } = await import('@/lib/shopping')
+    return { ...(await processShoppingProductStatusPushes()) }
+  } catch (error) {
+    console.warn('[shopping-webhook-inbox] product-status drain failed', { error: normalizeCronError(error) })
+    return { skipped: false, error: normalizeCronError(error) }
+  }
+}
+
+/**
  * Re-push tracking a crash after a shipment's commit lost (o3d-ekujm). OFF unless `wc_tracking_reconcile_enabled` is `true`; every
  * write passes the outbound hold. Same plugin gate as the other drains. Never throws.
  */

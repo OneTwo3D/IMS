@@ -32,6 +32,12 @@ export const WcOrderStatusOutboxPayloadSchema = z.object({
   orderId: nonEmptyString,
 })
 
+// The durable "set this product's storefront status" job. Carries only the product id: every attempt re-reads IMS and the storefront, so the
+// payload can never describe a stale intent.
+export const WcProductStatusOutboxPayloadSchema = z.object({
+  productId: nonEmptyString,
+})
+
 // The durable "tell the storefront this order has a customer invoice to download" job. Carries the order id and the id of the stored
 // document it was queued for (part of the idempotency key); every attempt re-reads IMS for the document that is current NOW.
 export const WcInvoiceDocumentOutboxPayloadSchema = z.object({
@@ -439,6 +445,23 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
       },
       replay: 'unsafe-to-replay',
     },
+    // A product's storefront status ({status} and nothing else) after it was archived in IMS or came back. UNSAFE for the same reason as the order
+    // status pushes: the activity log sits outside the re-read guard. A row whose worker died is parked for an operator
+    // (`parkStaleWcProductStatusClaims`); Replay is safe because the next attempt re-reads IMS and the storefront first.
+    'product.status': {
+      name: 'productStatus',
+      destination: 'woocommerce',
+      schema: WcProductStatusOutboxPayloadSchema,
+      effects: {
+        keyedBy: 'effect-sequence',
+        guardedEffect: 'the storefront status PUT, behind a fresh IMS re-read and a fresh GET on every attempt',
+        effectsOutsideTheGuard: [
+          'products.shopHiddenByImsAt / shopStatusWrittenAt',
+          'logActivity wc_product_status_set / wc_product_status_left / wc_product_status_retry / wc_product_status_dead_lettered',
+        ],
+      },
+      replay: 'unsafe-to-replay',
+    },
     // The TrackShip re-fire (owner decision D10): a signed POST to the companion plugin's /order/{id}/trackship-refire route, which
     // fires TrackShip's own `send_order_to_trackship` action for an order whose TrackShip shipment is missing. UNSAFE for the reason the other
     // storefront writes are: the effect is a remote action nothing local can prove landed or not (it may lead TrackShip to send the customer a
@@ -767,6 +790,7 @@ export type SalesRefundReservationReleaseOutboxPayload = z.infer<typeof SalesRef
 export type WcStockSyncOutboxPayload = z.infer<typeof WcStockSyncOutboxPayloadSchema>
 export type WcOrderCompletionOutboxPayload = z.infer<typeof WcOrderCompletionOutboxPayloadSchema>
 export type WcOrderStatusOutboxPayload = z.infer<typeof WcOrderStatusOutboxPayloadSchema>
+export type WcProductStatusOutboxPayload = z.infer<typeof WcProductStatusOutboxPayloadSchema>
 export type WcInvoiceDocumentOutboxPayload = z.infer<typeof WcInvoiceDocumentOutboxPayloadSchema>
 export type WcTrackshipRefireOutboxPayload = z.infer<typeof WcTrackshipRefireOutboxPayloadSchema>
 export type XeroAccountingOutboxPayload = z.infer<typeof XeroAccountingOutboxPayloadSchema>

@@ -882,6 +882,10 @@ model Product {
   lifecycleStatus ProductLifecycleStatus @default(ACTIVE)
   /// The product's OWN status, shown and edited on its edit form. NULL reads as lifecycleStatus.
   ownLifecycleStatus ProductLifecycleStatus?
+  /// Set while the shop product is switched off because IMS switched it off (lib/products/shop-status.ts). Only then does IMS switch it on again.
+  shopHiddenByImsAt   DateTime?
+  /// The shop's own modification time after the last status IMS wrote: a shop delivery not newer than this says nothing about the status.
+  shopStatusWrittenAt DateTime?
   categoryId      String?
   parentId        String?     // set for VARIANT products
   barcode         String?     @unique

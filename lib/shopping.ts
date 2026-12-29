@@ -503,6 +503,24 @@ export async function scheduleShoppingOrderStatusPush(
   }
 }
 
+/**
+ * Queue a product's storefront status (archived in IMS, or back from it) on the transaction of the change. Connector-neutral:
+ * each connector that pushes it owns its own job. False when the producer-side hold shadowed it.
+ */
+export async function scheduleShoppingProductStatusPush(
+  tx: Parameters<typeof import('@/lib/connectors/woocommerce/sync/product-status-jobs').scheduleWcProductStatus>[0],
+  productId: string,
+): Promise<boolean> {
+  const { scheduleWcProductStatus } = await import('@/lib/connectors/woocommerce/sync/product-status-jobs')
+  return scheduleWcProductStatus(tx, productId)
+}
+
+/** Drain/attempt the queued storefront product statuses (post-commit immediate attempt and the cron). */
+export async function processShoppingProductStatusPushes(options?: { productIds?: string[]; limit?: number; now?: Date }) {
+  const { processWcProductStatusJobs } = await import('@/lib/connectors/woocommerce/sync/product-status-jobs')
+  return processWcProductStatusJobs(options)
+}
+
 /** Drain/attempt the scheduled storefront cancel/hold pushes (post-commit immediate attempt and the cron). */
 export async function processShoppingOrderStatusPushes(options?: { idempotencyKeys?: string[]; limit?: number; now?: Date }) {
   const { processWcOrderStatusJobs } = await import('@/lib/connectors/woocommerce/sync/order-status-jobs')

@@ -1,0 +1,309 @@
+/**
+ * THE DURABLE "SET THIS PRODUCT'S SHOP STATUS" JOBS (lib/products/shop-status.ts says when one is owed).
+ *
+ *   - the intent is an `integration_outbox` row written inside the transaction that changes the status;
+ *   - one un-awaited attempt runs after the commit; the `shopping-webhook-inbox` cron retries and parks;
+ *   - EVERY ATTEMPT re-reads IMS, then the shop, then IMS again immediately before the PUT;
+ *   - the PUT body is `{ status }` and nothing else. A product is `draft`, a variation `private`, and either is `publish`
+ *     again only where IMS itself switched it off (`products.shopHiddenByImsAt`);
+ *   - `wc_sync_product_enabled` off, or a held write, keeps the row without spending an attempt.
+ *
+ * The shop's other language copies are not written here: the shop's own plugins follow a status change made through its API.
+ *
+ * Retry bound: 8 attempts on the outbox's back-off, then PERMANENT_FAILED on Sync > Exceptions, where Replay is safe.
+ */
+import { randomUUID } from 'node:crypto'
+import type { Prisma } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
+import { logActivity } from '@/lib/activity-log'
+import {
+  buildOutboxIdempotencyKey,
+  claimIntegrationOutboxWork,
+  enqueueIntegrationOutbox,
+  isOutboxEnqueueShadowed,
+  markIntegrationOutboxPermanentFailure,
+  markIntegrationOutboxRetryableFailure,
+  markIntegrationOutboxSuccess,
+  currentOutboxRowBeforeCutoff,
+  refuseClaimedJobBeforeCutoff,
+  INTEGRATION_OUTBOX_STATUS,
+} from '@/lib/domain/integrations/outbox'
+import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
+import {
+  INTEGRATION_OUTBOX_OPERATIONS,
+  parseIntegrationOutboxPayload,
+  type WcProductStatusOutboxPayload,
+} from '@/lib/domain/integrations/outbox-registry'
+import { SHOP_STATUS_SELECT, shopTime, wantedShopStatusOfRow, type ShopStatusAction, type ShopStatusRow } from '@/lib/products/shop-status'
+import { createWriteLedger, runInWriteLedger } from '@/lib/security/write-ledger'
+import { wcFetch, wcPut } from '../api'
+import { assertWcAttemptMayWrite, runWithWcAttemptFence, WC_ORDER_COMPLETION_ATTEMPT_DEADLINE_MS } from '../attempt-fence'
+import { wooDrainHold } from '../producer-egress'
+import { isPermanentWcPutRejection } from './product-sync'
+
+const CONNECTOR = 'woocommerce'
+const OPERATION = INTEGRATION_OUTBOX_OPERATIONS.woocommerce.productStatus
+const WORKER_ID = 'woocommerce-product-status'
+export const WC_PRODUCT_STATUS_MAX_ATTEMPTS = 8
+
+const keyPrefix = (productId: string) => `${buildOutboxIdempotencyKey(CONNECTOR, OPERATION, productId)}:`
+
+/**
+ * Queue on the TRANSACTION CLIENT of the status change. One row per change; every row sends what IMS wants at the time it
+ * runs, so two are harmless. False when the producer-side hold shadowed it (a shadow record is written instead).
+ */
+export async function scheduleWcProductStatus(tx: Prisma.TransactionClient, productId: string): Promise<boolean> {
+  const enqueued = await enqueueIntegrationOutbox({
+    connector: CONNECTOR,
+    operation: OPERATION,
+    idempotencyKey: `${keyPrefix(productId)}${randomUUID()}`,
+    payloadJson: { productId } satisfies WcProductStatusOutboxPayload,
+    producer: { subjectType: 'Product', subjectId: productId },
+  }, { client: tx })
+  return !isOutboxEnqueueShadowed(enqueued)
+}
+
+export type WcProductStatusRunSummary = { claimed: number; succeeded: number; retried: number; held: number; deadLettered: number; errors: string[] }
+
+type Verdict =
+  | { kind: 'done' }
+  | { kind: 'retry'; reason: string }
+  | { kind: 'held'; reason: string }
+  | { kind: 'needs-operator'; reason: string }
+
+const readProduct = (productId: string) => db.product.findUnique({ where: { id: productId }, select: SHOP_STATUS_SELECT })
+
+async function productSyncEnabled(): Promise<boolean> {
+  return (await db.setting.findUnique({ where: { key: 'wc_sync_product_enabled' } }))?.value === 'true'
+}
+
+async function log(productId: string, action: string, level: 'INFO' | 'WARNING' | 'ERROR', description: string) {
+  await logActivity({ entityType: 'PRODUCT', entityId: productId, action, tag: 'sync', level, description, resolveUser: false }).catch(() => {})
+}
+
+type Located = { path: string; status: string } | 'missing' | { error: string; permanent?: boolean }
+type ShopObject = { id: number; sku: string; status: string }
+
+/** One object of the shop, by the stored id or else by SKU. A stored id that now names another SKU is never written to. */
+async function locateIn(collection: string, storedId: bigint | null, sku: string): Promise<Located> {
+  if (storedId !== null) {
+    const { data, error } = await wcFetch(`${collection}/${storedId}`)
+    if (error) return { error }
+    const object = data as ShopObject
+    if (object.sku !== sku) return { error: `the shop object ${storedId} no longer has SKU ${sku}`, permanent: true }
+    return { path: `${collection}/${storedId}`, status: object.status }
+  }
+  const { data, error } = await wcFetch(collection, { sku, per_page: '100' })
+  if (error) return { error }
+  const matches = (data as ShopObject[]).filter((object) => object.sku === sku)
+  if (matches.length > 1) return { error: `the shop has ${matches.length} objects with SKU ${sku}`, permanent: true }
+  return matches.length === 0 ? 'missing' : { path: `${collection}/${matches[0]!.id}`, status: matches[0]!.status }
+}
+
+async function locate(product: ShopStatusRow): Promise<Located> {
+  if (!product.parentId) return locateIn('/products', product.externalProductId, product.sku)
+  const parent = product.parent!
+  let parentId = parent.externalProductId
+  if (parentId === null) {
+    const found = await locateIn('/products', null, parent.sku)
+    if (found === 'missing' || 'error' in found) return found
+    parentId = BigInt(found.path.split('/').pop()!)
+  }
+  return locateIn(`/products/${parentId}/variations`, product.externalProductId, product.sku)
+}
+
+async function attempt(productId: string): Promise<Verdict> {
+  const product = await readProduct(productId)
+  const action = product && wantedShopStatusOfRow(product)
+  // Superseded (set back meanwhile, or gone) is a success that touches the shop not at all.
+  if (!product || !action) return { kind: 'done' }
+  if (!(await productSyncEnabled())) return { kind: 'held', reason: 'WooCommerce product sync is switched off (wc_sync_product_enabled); the shop status waits' }
+
+  const found = await locate(product)
+  if (found === 'missing') {
+    await log(productId, 'wc_product_status_left', 'WARNING', `${product.sku} was not found in the shop, so its status there was not changed`)
+    return { kind: 'done' }
+  }
+  if ('error' in found) return { kind: found.permanent ? 'needs-operator' : 'retry', reason: found.error }
+
+  const hidden = product.parentId ? 'private' : 'draft'
+  if (action === 'hide' && found.status !== 'publish') return { kind: 'done' }
+  if (action === 'show' && found.status !== hidden) {
+    // Changed in the shop since IMS switched it off: the shop's choice stands.
+    await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
+    if (found.status !== 'publish') {
+      await log(productId, 'wc_product_status_left', 'INFO', `${product.sku} is "${found.status}" in the shop, not as IMS left it, so it was not published`)
+    }
+    return { kind: 'done' }
+  }
+  return write(productId, product, action, found.path, action === 'hide' ? hidden : 'publish')
+}
+
+async function write(productId: string, product: ShopStatusRow, action: ShopStatusAction, path: string, status: string): Promise<Verdict> {
+  // The mark is written BEFORE the request: a write whose answer is lost is still known to be ours. It is withdrawn only when
+  // the request certainly changed nothing.
+  const marked = action === 'hide' && product.shopHiddenByImsAt === null
+  if (marked) await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: new Date() } })
+  const unmark = async () => {
+    if (marked) await db.product.update({ where: { id: productId }, data: { shopHiddenByImsAt: null } })
+  }
+
+  let answer: Awaited<ReturnType<typeof wcPut>>
+  try {
+    // Re-reads IMS (stillWanted) and the row's ownership immediately before the request.
+    await assertWcAttemptMayWrite()
+    answer = await wcPut(path, { status })
+  } catch (error) {
+    await unmark()
+    throw error
+  }
+  if (answer.held) {
+    await unmark()
+    return { kind: 'held', reason: answer.error ?? 'the write to WooCommerce is held' }
+  }
+  if (answer.error) {
+    if (!isPermanentWcPutRejection(answer.error)) return { kind: 'retry', reason: answer.error }
+    await unmark()
+    return { kind: 'needs-operator', reason: answer.error }
+  }
+  const stored = answer.data as { status?: string; date_modified_gmt?: string } | null
+  if (stored?.status !== status) return { kind: 'needs-operator', reason: `the shop accepted the request but the status of ${product.sku} is "${stored?.status}", not "${status}"` }
+
+  await db.product.update({
+    where: { id: productId },
+    data: { shopStatusWrittenAt: shopTime(stored.date_modified_gmt) ?? new Date(), shopHiddenByImsAt: action === 'show' ? null : undefined },
+  })
+  await log(productId, 'wc_product_status_set', 'INFO', `${product.sku} set to "${status}" in the shop (${action === 'hide' ? 'archived in IMS' : 'Active again in IMS'})`)
+
+  // A change made while the request was on the wire.
+  const now = await readProduct(productId)
+  const next = now && wantedShopStatusOfRow(now)
+  return next && next !== action ? { kind: 'retry', reason: `${product.sku} changed in IMS while its shop status was being written` } : { kind: 'done' }
+}
+
+/**
+ * Rows claimed by a worker that never recorded a result (a killed process): PERMANENT_FAILED, visible, never re-claimed
+ * automatically. Compare-and-set on the dead worker's own lock. Returns how many were parked.
+ */
+async function parkStaleWcProductStatusClaims(now: Date): Promise<number> {
+  const cutoff = new Date(now.getTime() - INTEGRATION_OUTBOX_DRAIN_LEASES_MS.default)
+  const rows = await db.integrationOutbox.findMany({
+    where: { connector: CONNECTOR, operation: OPERATION, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lockedAt: { lt: cutoff } },
+    select: { id: true, lockedBy: true, lockedAt: true, payloadJson: true },
+    take: 100,
+  })
+  let parked = 0
+  for (const row of rows) {
+    const result = await db.integrationOutbox.updateMany({
+      where: { id: row.id, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lockedBy: row.lockedBy, lockedAt: row.lockedAt },
+      data: {
+        status: INTEGRATION_OUTBOX_STATUS.PERMANENT_FAILED,
+        lastError: 'the worker never recorded a result, so it is not known whether the shop was changed; Replay re-reads both systems first',
+        nextAttemptAt: null, lockedAt: null, lockedBy: null, attempts: { increment: 1 },
+      },
+    })
+    if (result.count === 0) continue
+    parked++
+    const productId = (row.payloadJson as { productId?: string } | null)?.productId ?? 'unknown'
+    await log(productId, 'wc_product_status_dead_lettered', 'ERROR', `It is not known whether the shop status of product ${productId} was changed. Replay it from Sync exceptions.`)
+  }
+  return parked
+}
+
+/** Claim and run the queued jobs, one at a time. Never throws for a job's own failure. */
+export async function processWcProductStatusJobs(options: { productIds?: string[]; limit?: number; now?: Date } = {}): Promise<WcProductStatusRunSummary> {
+  const summary: WcProductStatusRunSummary = { claimed: 0, succeeded: 0, retried: 0, held: 0, deadLettered: 0, errors: [] }
+  if (options.productIds?.length === 0) return summary
+  // The claim boundary of the producer-side hold: while held, claim nothing and spend no attempt.
+  if (wooDrainHold(undefined, 'product.status').held) return summary
+  if (!options.productIds) summary.deadLettered += await parkStaleWcProductStatusClaims(options.now ?? new Date())
+  const attempted: string[] = []
+  const startedAt = Date.now()
+
+  while (attempted.length < (options.limit ?? 25) && Date.now() - startedAt < 60_000) {
+    const [job] = await claimIntegrationOutboxWork({
+      connector: CONNECTOR,
+      operation: OPERATION,
+      ...(options.productIds ? { idempotencyKeyPrefixes: options.productIds.map(keyPrefix) } : {}),
+      limit: 100,
+      claimLimit: 1,
+      excludeIds: attempted,
+      workerId: WORKER_ID,
+      maxAttempts: WC_PRODUCT_STATUS_MAX_ATTEMPTS,
+      now: options.now ?? new Date(),
+    })
+    if (!job?.lockedAt) break
+    attempted.push(job.id)
+    summary.claimed++
+    const claim = { id: job.id, workerId: WORKER_ID, lockedAt: job.lockedAt }
+    let productId: string
+    try {
+      productId = parseIntegrationOutboxPayload<WcProductStatusOutboxPayload>({ connector: CONNECTOR, operation: OPERATION, payloadJson: job.payloadJson, rowId: job.id }).productId
+    } catch (error) {
+      await markIntegrationOutboxPermanentFailure({ ...claim, error: error instanceof Error ? error.message : String(error) })
+      summary.deadLettered++
+      continue
+    }
+    const parkedBeforeCutoff = await refuseClaimedJobBeforeCutoff(job, WORKER_ID, options.now ? { now: options.now } : {})
+    if (parkedBeforeCutoff !== null) {
+      summary.deadLettered++
+      summary.errors.push(parkedBeforeCutoff)
+      continue
+    }
+
+    const ledger = createWriteLedger()
+    let verdict: Verdict
+    try {
+      const wanted = async () => {
+        const product = await readProduct(productId)
+        return product ? wantedShopStatusOfRow(product) : null
+      }
+      const actionAtStart = await wanted()
+      const fence = {
+        signal: AbortSignal.timeout(WC_ORDER_COMPLETION_ATTEMPT_DEADLINE_MS),
+        stillOwned: async () => (await db.integrationOutbox.count({ where: { id: job.id, status: 'PROCESSING', lockedBy: WORKER_ID, lockedAt: job.lockedAt } })) === 1,
+        mayStillSend: async () => (await currentOutboxRowBeforeCutoff(job)) === null,
+        stillWanted: async () => (await wanted()) === actionAtStart && await productSyncEnabled(),
+      }
+      verdict = await runInWriteLedger(ledger, () => runWithWcAttemptFence(fence, () => attempt(productId)))
+    } catch (error) {
+      verdict = { kind: 'retry', reason: error instanceof Error ? error.message : String(error) }
+    }
+
+    try {
+      if (verdict.kind === 'done') {
+        await markIntegrationOutboxSuccess(claim)
+        summary.succeeded++
+        continue
+      }
+      summary.errors.push(verdict.reason)
+      if (verdict.kind === 'needs-operator') {
+        await markIntegrationOutboxPermanentFailure({ ...claim, error: verdict.reason })
+        summary.deadLettered++
+        await log(productId, 'wc_product_status_dead_lettered', 'ERROR', `The shop status of product ${productId} needs an operator: ${verdict.reason}`)
+        continue
+      }
+      const row = await markIntegrationOutboxRetryableFailure({
+        ...claim,
+        error: verdict.reason,
+        ...(verdict.kind === 'held' ? { heldWithoutAttempt: true } : {}),
+        noWriteSent: ledger.writes === 0,
+        attemptsBeforeFailure: job.attempts,
+        maxAttempts: WC_PRODUCT_STATUS_MAX_ATTEMPTS,
+        now: options.now,
+      })
+      if (verdict.kind === 'held') {
+        summary.held++
+      } else if (row.status === INTEGRATION_OUTBOX_STATUS.PERMANENT_FAILED) {
+        summary.deadLettered++
+        await log(productId, 'wc_product_status_dead_lettered', 'ERROR', `Setting the shop status of product ${productId} gave up after ${WC_PRODUCT_STATUS_MAX_ATTEMPTS} attempts (${verdict.reason}). Fix the cause, then Replay it from Sync exceptions.`)
+      } else {
+        summary.retried++
+        await log(productId, 'wc_product_status_retry', 'WARNING', `Setting the shop status of product ${productId} will be retried: ${verdict.reason}`)
+      }
+    } catch (error) {
+      summary.errors.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+  return summary
+}
