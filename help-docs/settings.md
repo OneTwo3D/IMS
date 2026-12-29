@@ -242,7 +242,17 @@ The organisation base currency is not changed here. It is defined in **Settings 
 
 ### Tax-rate drift (rates edited directly in Xero)
 
-An hourly check compares the active IMS tax rates with the live Xero rates. A rate with tax components is matched to the Xero rate of the same name and compared component by component. A rate without components is matched by its **accounting tax type code** and reported when Xero has no type with that code, the type is not active, or its percentage differs from the IMS **Rate**; its name may differ from Xero's. Rates without components that have no code, and reverse-charge rates, are not compared, and inactive rates never are. A rate that no longer matches shows a **Xero drift** chip in the rates table on **Settings > Accounting > Tax** ("No matching rate in Xero" or "Differs from the live Xero rate", with the differing values on hover), and the **Integrations** page shows an amber banner ("N tax rates differ from the live Xero definition") with a **Review VAT rates** button. Until you reconcile, **the next invoice posts with the IMS-side numbers**, so fix the rate (in IMS or in Xero, whichever is wrong) before it goes out. The check only alerts; it never edits either side.
+An hourly check compares the active IMS tax rates with the live Xero rates. A rate with tax components is matched to the Xero rate of the same name and compared component by component. A rate without components is matched by its **accounting tax type code** and reported when Xero has no type with that code, the type is not active, or its percentage differs from the IMS **Rate**; its name may differ from Xero's. Rates without components that have no code, and reverse-charge rates, are not compared, and inactive rates never are. A rate that no longer matches shows a **Xero drift** chip in the rates table on **Settings > Accounting > Tax** ("No matching rate in Xero" or "Differs from the live Xero rate", with the differing values on hover), and the **Integrations** page shows an amber banner. The banner names each tax rate and shows what differs, with the IMS value beside the Xero value, and has a **Review VAT rates** button.
+
+Xero works out the VAT on an invoice from its own percentage. Where the banner says an invoice on a rate would carry Xero's percentage, fix the rate (in IMS or in Xero, whichever is wrong) before the next invoice on it goes out. The banner says this only for a percentage difference on a rate that sales invoices use.
+
+The banner also reports three things about the EU IOSS/VOEC tax set-up:
+
+- **Rates that do not match the set-up**: a table of what each rate has now and what it should have.
+- **The set-up is not switched on yet**: one line. Rates are not checked against it until it is.
+- **Shop tax rates not linked correctly**: no VAT percentage differs. Match each shop tax rate to the right IMS tax rate (**Sync > WooCommerce > Tax Rates**), then an administrator confirms the matches (see step 6 of the tax-rate set-up in [WooCommerce](woocommerce.md)).
+
+The check only alerts; it never edits either side.
 
 ### VAT rate profiles
 

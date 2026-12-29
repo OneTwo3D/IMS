@@ -11,9 +11,10 @@
  * wires it to the real fetch/db/activity-log/setting deps for the cron.
  */
 
-import { computeSingleRateDrift, computeTaxRateDrift, formatDriftLines, type ImsSingleTaxRate, type ImsTaxRateProfile, type TaxRateDriftResult } from './tax-rate-drift'
+import { computeSingleRateDrift, computeTaxRateDrift, driftDifferences, formatDriftLines, type ImsSingleTaxRate, type ImsTaxRateProfile, type TaxRateDriftResult } from './tax-rate-drift'
 import type { XeroTaxRate } from './tax-rates'
 import { parseXeroTaxRateList, type NormalisedXeroTaxRate } from './tax-rate-list'
+import { addTaxRateDifferences, type TaxRateDifference } from '@/lib/domain/accounting/tax-rate-difference'
 
 export type DriftSweepItem = {
   taxRateId: string
@@ -21,6 +22,8 @@ export type DriftSweepItem = {
   result: TaxRateDriftResult
   /** Human-readable change lines (empty when status is `equal`). */
   lines: string[]
+  /** What the banner shows: each difference as a value here against a value there. */
+  differences?: TaxRateDifference[]
 }
 
 export type TaxRateDriftSweepResult = {
@@ -43,7 +46,7 @@ export type TaxRateDriftSweepDeps = {
    * The by-CODE check of the scheme posting types (scheme-posting-drift.ts). Runs on every sweep, before the early return for nothing to compare, because a scheme posting type is a different
    * Xero rate from the one the IMS rate is named and coded for. Its items are recorded like any other drift.
    */
-  checkSchemePosting?: () => Promise<Array<{ taxRateId: string; name: string; lines: string[] }>>
+  checkSchemePosting?: () => Promise<Array<{ taxRateId: string; name: string; lines: string[]; differences?: TaxRateDifference[] }>>
   /** Stamp the last-checked time so the UI can show "checked N ago". */
   recordCheckedAt?: (at: Date) => Promise<void>
   now?: () => Date
@@ -67,7 +70,7 @@ export async function sweepTaxRateDrift(deps: TaxRateDriftSweepDeps): Promise<Ta
   const schemeItems: DriftSweepItem[] = []
   for (const found of (await deps.checkSchemePosting?.()) ?? []) {
     const result: TaxRateDriftResult = { status: 'mismatch', changes: [] }
-    const item: DriftSweepItem = { taxRateId: found.taxRateId, name: found.name, result, lines: found.lines }
+    const item: DriftSweepItem = { taxRateId: found.taxRateId, name: found.name, result, lines: found.lines, ...(found.differences?.length ? { differences: found.differences } : {}) }
     schemeItems.push(item)
     await deps.recordDrift(item)
   }
@@ -91,7 +94,8 @@ export async function sweepTaxRateDrift(deps: TaxRateDriftSweepDeps): Promise<Ta
   for (const { taxRateId, profile } of imsProfiles) {
     const xeroRate = xeroByName.get(nameKey(profile.name)) ?? null
     const result = computeTaxRateDrift(profile, xeroRate)
-    const item: DriftSweepItem = { taxRateId, name: profile.name, result, lines: formatDriftLines(result) }
+    const differences = driftDifferences(result)
+    const item: DriftSweepItem = { taxRateId, name: profile.name, result, lines: formatDriftLines(result), ...(differences.length ? { differences } : {}) }
     items.push(item)
     if (result.status !== 'equal') {
       drifted++
@@ -103,8 +107,8 @@ export async function sweepTaxRateDrift(deps: TaxRateDriftSweepDeps): Promise<Ta
     if (!deps.fetchXeroTaxTypes) throw new Error('Single-rate tax rates cannot be compared without the Xero tax type list')
     const taxTypes = await deps.fetchXeroTaxTypes()
     for (const { taxRateId, rate } of singleRates) {
-      const { result, lines } = computeSingleRateDrift(rate, taxTypes)
-      const item: DriftSweepItem = { taxRateId, name: rate.name, result, lines }
+      const { result, lines, differences } = computeSingleRateDrift(rate, taxTypes)
+      const item: DriftSweepItem = { taxRateId, name: rate.name, result, lines, ...(differences.length ? { differences } : {}) }
       items.push(item)
       if (result.status !== 'equal') {
         drifted++
@@ -129,6 +133,7 @@ export type TaxRateDriftSnapshotEntry = {
   name: string
   status: 'mismatch' | 'missing-on-xero'
   lines: string[]
+  differences?: TaxRateDifference[]
 }
 
 /** Build the drift snapshot (the non-equal items) from a sweep result. */
@@ -138,8 +143,10 @@ export function buildDriftSnapshot(result: TaxRateDriftSweepResult): TaxRateDrif
     if (item.result.status === 'mismatch' || item.result.status === 'missing-on-xero') {
       // One entry per rate: a rate can drift by name (the comparison above) and by its scheme posting code (scheme-posting-drift.ts); the reader keeps the first entry of a rate.
       const same = entries.find((entry) => entry.taxRateId === item.taxRateId)
-      if (same) same.lines.push(...item.lines)
-      else entries.push({ taxRateId: item.taxRateId, name: item.name, status: item.result.status, lines: [...item.lines] })
+      if (same) {
+        same.lines.push(...item.lines)
+        if (item.differences) addTaxRateDifferences((same.differences ??= []), item.differences)
+      } else entries.push({ taxRateId: item.taxRateId, name: item.name, status: item.result.status, lines: [...item.lines], ...(item.differences ? { differences: [...item.differences] } : {}) })
     }
   }
   return entries
@@ -274,11 +281,13 @@ export async function runXeroTaxRateDriftSweep(): Promise<TaxRateDriftSweepResul
       // column is the notional percentage, which Xero's reverse-charge types do not charge.
       const rows = await db.taxRate.findMany({
         where: { active: true, reverseCharge: false, accountingTaxType: { not: null }, components: { none: { active: true } } },
-        select: { id: true, name: true, rate: true, accountingTaxType: true },
+        select: { id: true, name: true, rate: true, accountingTaxType: true, usedFor: true, schemePostingTaxType: true },
       })
       return rows.flatMap((row) => {
         const taxType = row.accountingTaxType?.trim()
-        return taxType ? [{ taxRateId: row.id, rate: { name: row.name, taxType, rate: row.rate.toFixed() } }] : []
+        // A scheme rate's lines post on its scheme code, not on this one, and a purchase rate is on no sales invoice.
+        const onSalesInvoices = (row.usedFor === 'SALES' || row.usedFor === 'BOTH') && row.schemePostingTaxType === null
+        return taxType ? [{ taxRateId: row.id, rate: { name: row.name, taxType, rate: row.rate.toFixed(), onSalesInvoices } }] : []
       })
     },
     fetchXeroTaxTypes: async () => fetchedRows,

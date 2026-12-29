@@ -15,6 +15,7 @@ import {
   TAX_RATE_DRIFT_SNAPSHOT_SETTING,
   type TaxRateDriftSnapshotEntry,
 } from '@/lib/connectors/xero/tax-rate-drift-sweeper'
+import { parseTaxRateDifferences, type TaxRateDifference } from './tax-rate-difference'
 
 /** Drop the snapshot once the last completed sweep is older than this (broken/stopped cron). */
 export const DRIFT_MAX_STALENESS_MS = 26 * 60 * 60 * 1000
@@ -24,6 +25,8 @@ export type TaxRateDriftStatus = {
   name: string
   status: 'missing-on-xero' | 'mismatch'
   lines: string[]
+  /** Absent on a snapshot written before differences were recorded. */
+  differences?: TaxRateDifference[]
   detectedAt: string
 }
 
@@ -66,6 +69,7 @@ export function parseDriftSnapshot(json: string | null | undefined, detectedAt: 
       name: typeof entry.name === 'string' ? entry.name : '',
       status,
       lines: Array.isArray(entry.lines) ? entry.lines.filter((l): l is string => typeof l === 'string') : [],
+      ...((differences) => (differences.length > 0 ? { differences } : {}))(parseTaxRateDifferences((raw as { differences?: unknown }).differences)),
       detectedAt,
     }
   }
