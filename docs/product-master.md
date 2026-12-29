@@ -108,11 +108,17 @@ Saves, approvals, publications and the other changes are written to the activity
 
 `/inventory/[id]/editor`, the **Webshop page** tab of a product (`components/inventory/editor/`), for people with `inventory.edit`; not found while the switch is off, and the product page then has no tabs. Its policy, unlike every other page's, lets it frame a page of the IMS (`frame-src 'self'`), so links to it load the whole page.
 
-- A tab for each language over four sections: description, specifications, downloads, pictures. What is typed is kept per language while the tabs are changed; leaving the page with something unsaved asks first.
+- A tab for each language over four sections: description, specifications, downloads, pictures. What is typed is kept per language while the tabs are changed, also while an action runs. Leaving the page with something unsaved asks first: closing or reloading, a link, the search and the top bar menus (`lib/navigation/leave-guard.ts`) and the browser's Back. Nothing typed is stored in the browser.
+- Before every publication a dialog lists, per product, what goes out in each language, which languages stay out and why, and whether pictures, webshop facts or visibility change. It is read when the button is pressed; where a product has changed by the time of the click, nothing is published and the list is read and shown again. The result names every product published.
+- A translation that is out of date stays so when it is saved. The person ticks **Checked against the English text** (off each time the language is opened), and saves or presses **Mark as checked**; approving an out-of-date copy asks for the same tick.
+- A submitted or approved copy has **Back to draft**.
+- Formatting and elements that saving drops (underline, strikethrough, unknown elements, removed shortcodes) are named under the field.
 - The formatted texts are edited in a small field of our own: paragraph, headings, bold, italic, lists, links, undo and the source text. Tables, pictures, quotes and kept shortcodes are blocks that can only be changed in the source text. What is stored is decided by the sanitiser.
+- Webshop categories that somebody else has set since the page was read are not written over: the list is read again.
 - Where the stored copy changed while somebody was typing, both texts are shown and the person chooses; nothing typed is discarded unasked.
-- Sending to review, approving, publishing, hiding and taking a language off are refused by the screen while something on it is not saved. Before a language is taken off, what would be published at the same time is listed.
+- Sending to review, approving, publishing, hiding, going back to draft, marking as checked and taking a language off are refused by the screen while something on it is not saved. Before a language is taken off, what would be published at the same time is listed.
 - A refused address names the product that holds it and offers to publish the products together.
+- A page reached by a navigation inside the application keeps the earlier page's policy, which lets no frame load.
 - The preview is framed with `sandbox="allow-same-origin"` and no other token; downloads are offered beside it.
 - The discontinued rule and the successor, and the webshop categories of the product (saved at once), are read only while WooCommerce masters `content` and `taxonomy`.
 - **Inventory > Tags** is read only while WooCommerce masters `taxonomy`; the languages other than English also while it masters `translations`.

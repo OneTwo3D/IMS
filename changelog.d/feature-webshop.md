@@ -192,3 +192,5 @@
 - A copy can be set back to draft, and a translation can be marked as checked against the English text.
 - Webshop categories set by somebody else are not written over.
 - The visibility filter lists under each label only what the label says.
+- A dialog before every publication lists what goes out. Leaving the Webshop page with something unsaved asks also from the search, the top bar menus and the browser's Back.
+- Toolbar buttons work on the text that is selected; lists keep the cursor; formatting that saving drops is named. A run of non-breaking spaces no longer freezes the field.

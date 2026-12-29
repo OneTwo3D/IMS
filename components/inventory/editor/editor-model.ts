@@ -1,5 +1,6 @@
-import type { PublicationDifference } from '@/lib/domain/product-master/copy/publish'
+import type { PlannedLanguage, PublicationDifference, PublicationPlan } from '@/lib/domain/product-master/copy/publish'
 import { COPY_FIELD_KEYS, SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import type { DiscontinuedRule } from '@/lib/domain/product-master/copy/visibility'
 import type { EditorCopy, ProductEditor } from '@/lib/domain/product-master/editor'
 
 /**
@@ -38,15 +39,96 @@ export type Draft = { fields: CopyFields; baseVersion: number; sourceHash: strin
 
 /** The draft after a change; undefined where what is typed is what is stored, so that nothing is waiting. */
 export function draftAfter(draft: Draft | undefined, copy: EditorCopy | null, english: EditorCopy | null, fields: CopyFields): Draft | undefined {
-  const next = { fields, baseVersion: draft?.baseVersion ?? copy?.version ?? 0, sourceHash: draft ? draft.sourceHash : (english?.currentSourceHash ?? null) }
+  // The English text a translation was made from (R296): the stored one keeps its own; only a new one takes the English that is on the screen.
+  const sourceHash = draft ? draft.sourceHash : copy ? copy.sourceHash : (english?.currentSourceHash ?? null)
+  const next = { fields, baseVersion: draft?.baseVersion ?? copy?.version ?? 0, sourceHash }
   return next.baseVersion === (copy?.version ?? 0) && sameFields(fields, fieldsOfCopy(copy)) ? undefined : next
 }
 
-/** The stored copy has changed since the edit began: both texts are shown and the person chooses. */
-export const conflicting = (draft: Draft | undefined, copy: EditorCopy | null): boolean => draft !== undefined && draft.baseVersion !== (copy?.version ?? 0)
+/** The stored copy has moved on since the edit began: both texts are shown and the person chooses. An edit over a newer version than the page shows is ahead of the page, not behind it. */
+export const conflicting = (draft: Draft | undefined, copy: EditorCopy | null): boolean => draft !== undefined && draft.baseVersion < (copy?.version ?? 0)
 
 /** The draft, kept as typed, now over the stored copy as it is. */
-export const rebased = (draft: Draft, copy: EditorCopy | null, english: EditorCopy | null): Draft => ({ fields: draft.fields, baseVersion: copy?.version ?? 0, sourceHash: english?.currentSourceHash ?? null })
+export const rebased = (draft: Draft, copy: EditorCopy | null): Draft => ({ fields: draft.fields, baseVersion: copy?.version ?? 0, sourceHash: draft.sourceHash })
+
+/** A draft that was saved stays on screen until the page holds the version the save made. */
+export type ShellDraft = Draft & { savedAs?: number }
+
+/** The draft after its save came back. What was typed while it ran stays, over the version the save made. */
+export function afterSave(current: ShellDraft | undefined, sent: CopyFields, saved: CopyFields & { version: number; sourceHash: string | null }): ShellDraft {
+  const over = { baseVersion: saved.version, sourceHash: saved.sourceHash }
+  if (current && !sameFields(current.fields, sent)) return { fields: current.fields, ...over }
+  return { fields: fieldsOfCopy(saved), ...over, savedAs: saved.version }
+}
+
+/** Of a change of one's own that leaves the text alone (review, approval, the tick): an edit begun over the version before it goes on over the one after. */
+export const carried = (draft: ShellDraft | undefined, from: number, to: number): ShellDraft | undefined => (draft && draft.baseVersion === from ? { ...draft, baseVersion: to } : draft)
+
+export type RulePick = { rule: DiscontinuedRule | 'none'; successor: ProductEditor['successor'] }
+
+export function discontinuedChanged(pick: RulePick | null, stored: ProductEditor['discontinued']): boolean {
+  if (!pick) return false
+  return pick.rule !== (stored.rule ?? 'none') || (pick.rule === 'none' ? null : (pick.successor?.id ?? null)) !== stored.successorProductId
+}
+
+/** What on the page is not saved: the languages whose text waits, and whether anything at all does. */
+export function unsavedOf(state: {
+  drafts: Partial<Record<ShopLocale, ShellDraft>>
+  copies: ProductEditor['copies']
+  mediaDrafts: Record<string, unknown>
+  /** Texts typed for a picture or download that is gone by now are not waiting for anything. */
+  items: readonly { id: string }[]
+  discontinued: boolean
+}): { languages: Set<ShopLocale>; page: boolean } {
+  const languages = new Set(SHOP_LOCALES.filter((locale) => state.drafts[locale] && state.drafts[locale]!.savedAs === undefined))
+  const media = Object.keys(state.mediaDrafts).some((key) => state.items.some((item) => key.startsWith(`${item.id}:`)))
+  return { languages, page: languages.size > 0 || media || state.discontinued }
+}
+
+const GROUP_NAMES: Record<string, string> = {
+  content: 'the name and descriptions', seo: 'the address and search fields', translations: 'the translations', media: 'the pictures and downloads', taxonomy: 'brand, categories, tags and attributes',
+}
+export const readOnlyNames = (groups: readonly string[]): string => groups.map((group) => GROUP_NAMES[group] ?? group).join(', ')
+
+/** A refusal of the server as the screen says it: fields by the names over their boxes, and the checker's phrases in plain words. */
+export function plainRefusal(message: string): string {
+  return message
+    .replace(/fields\.specs\.(\d+)\.(label|value): /g, (_, row: string, part: string) => `Specifications, row ${Number(row) + 1}, ${part}: `)
+    .replace(/fields\.([A-Za-z]+(?:\.[A-Za-z]+)?): /g, (all, field: string) => (FIELD_LABELS[field] ? `${FIELD_LABELS[field]}: ` : all))
+    .replace(/Too big: expected \w+ to have <=(\d+) characters/g, 'at most $1 characters')
+    .replace(/Too big: expected \w+ to have <=(\d+) items/g, 'at most $1 rows')
+    .replace(/Too small: expected string to have >=1 characters/g, 'must not be empty')
+}
+
+const PLANNED: Record<PlannedLanguage['what'], string> = {
+  new: 'new on the page', changed: 'the text changes', address: 'only the address changes', same: 'unchanged', kept: 'stays as published, the working copy is not approved',
+}
+
+/** What one product's publication puts out, a line each. */
+export function planLines(plan: PublicationPlan): string[] {
+  return [
+    ...plan.languages.map(({ locale, what }) => `${LANGUAGE_NAMES[locale]}: ${PLANNED[what]}`),
+    ...plan.stayOut.map(({ locale, why }) => `${LANGUAGE_NAMES[locale]}: stays out, ${why === 'no_text' ? 'there is no text' : 'not approved'}`),
+    plan.media ? 'Pictures and downloads change' : null,
+    plan.taxonomy ? 'Brand, categories, tags or attributes change' : null,
+    plan.product ? 'Visibility in the catalogue or the discontinued rule changes' : null,
+    plan.changed ? null : 'Nothing new: no new version.',
+  ].filter((line): line is string => line !== null)
+}
+
+/** The result of a publication, naming every product where there are several. */
+export function publishedText(published: readonly { productId: string; version: number; changed: boolean }[], plans: readonly PublicationPlan[], productId: string): string {
+  if (published.length === 1 && published[0]!.productId === productId) {
+    return published[0]!.changed ? `Published, version ${published[0]!.version}.` : 'Nothing had changed since the last publication.'
+  }
+  const sku = (id: string) => plans.find((plan) => plan.productId === id)?.sku ?? id
+  const changed = published.filter((each) => each.changed)
+  const same = published.filter((each) => !each.changed)
+  return [
+    changed.length > 0 ? `Published: ${changed.map((each) => `${sku(each.productId)} version ${each.version}`).join(', ')}.` : null,
+    same.length > 0 ? `Nothing new for ${same.map((each) => sku(each.productId)).join(', ')}.` : null,
+  ].filter(Boolean).join(' ')
+}
 
 export const FIELD_LABELS: Record<string, string> = {
   name: 'Name', slug: 'Address (slug)', shortDescription: 'Short description', description: 'Description', specs: 'Specifications', seo: 'Search and sharing',
@@ -111,7 +193,6 @@ export function waitingChanges(waiting: PublicationDifference | null, except?: S
   const notApproved = waiting.notApproved.filter((locale) => locale !== except)
   const notes = [
     notApproved.length > 0 ? `${listed(notApproved)}: published, but the working copy is no longer approved. The page keeps what was published until it is approved again.` : null,
-    waiting.removed.length > 0 ? `${listed(waiting.removed)}: on the published page, but the shop no longer shows it.` : null,
   ].filter((line): line is string => line !== null)
   return { publishable: lines.length > 0, lines, notes }
 }
@@ -138,9 +219,4 @@ export function discontinuedProblem(discontinued: ProductEditor['discontinued'])
   return discontinued.rule === 'redirect' && discontinued.successorProductId === null
     ? 'To put right: this product redirects, but it has no successor (it may have been deleted). Choose one, or another rule.'
     : null
-}
-
-/** What a set of unsaved edits is called in the warning. */
-export function unsavedLanguages(drafts: Partial<Record<ShopLocale, Draft>>): string {
-  return listed(SHOP_LOCALES.filter((locale) => drafts[locale]))
 }

@@ -17,6 +17,8 @@ import { TermFields } from './term-fields'
 
 type Draft = TermDraft & { name: string }
 
+const NO_ANSWER = 'The action did not get an answer. Where you have been signed out, signing in again in another tab and repeating it here works.'
+
 /** A category's webshop page, one language at a time. Shown on the category tree only while the product editor is switched on. */
 export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: string; categoryName: string }) {
   const [drafts, setDrafts] = useState<Record<ShopLocale, Draft> | null>(null)
@@ -32,13 +34,17 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
     setMessage(null)
     setDrafts(null)
     startTransition(async () => {
-      const result = await getCategoryCopies(categoryId)
-      if (!result.ok) return setMessage({ ok: false, text: result.message })
-      setSaved(result.value.map((row) => row.locale))
-      setDrafts(Object.fromEntries(SHOP_LOCALES.map((entry) => {
-        const copy = result.value.find((row) => row.locale === entry)
-        return [entry, { ...draftOf(copy), name: copy?.name ?? (entry === 'en' ? categoryName : '') }]
-      })) as Record<ShopLocale, Draft>)
+      try {
+        const result = await getCategoryCopies(categoryId)
+        if (!result.ok) return setMessage({ ok: false, text: result.message })
+        setSaved(result.value.map((row) => row.locale))
+        setDrafts(Object.fromEntries(SHOP_LOCALES.map((entry) => {
+          const copy = result.value.find((row) => row.locale === entry)
+          return [entry, { ...draftOf(copy), name: copy?.name ?? (entry === 'en' ? categoryName : '') }]
+        })) as Record<ShopLocale, Draft>)
+      } catch {
+        setMessage({ ok: false, text: NO_ANSWER })
+      }
     })
   }
 
@@ -47,20 +53,29 @@ export function CategoryCopyButton({ categoryId, categoryName }: { categoryId: s
     if (!input.ok) return setMessage({ ok: false, text: input.message })
     setMessage(null)
     startTransition(async () => {
-      const result = await saveCategoryCopy(input.value)
-      if (result.ok) setSaved((before) => [...before.filter((entry) => entry !== locale), locale])
-      setMessage(result.ok ? { ok: true, text: `${LOCALE_NAMES[locale]} saved.` } : { ok: false, text: result.message })
+      try {
+        const result = await saveCategoryCopy(input.value)
+        if (result.ok) setSaved((before) => [...before.filter((entry) => entry !== locale), locale])
+        setMessage(result.ok ? { ok: true, text: `${LOCALE_NAMES[locale]} saved.` } : { ok: false, text: result.message })
+      } catch {
+        setMessage({ ok: false, text: NO_ANSWER })
+      }
     })
   }
 
   function remove() {
     startTransition(async () => {
-      const result = await removeCategoryCopy(categoryId, locale)
-      setRemoving(false)
-      if (!result.ok) return setMessage({ ok: false, text: result.message })
-      setSaved((before) => before.filter((entry) => entry !== locale))
-      setDrafts((before) => before && { ...before, [locale]: { ...EMPTY_DRAFT, name: locale === 'en' ? categoryName : '' } })
-      setMessage({ ok: true, text: `${LOCALE_NAMES[locale]} removed.` })
+      try {
+        const result = await removeCategoryCopy(categoryId, locale)
+        setRemoving(false)
+        if (!result.ok) return setMessage({ ok: false, text: result.message })
+        setSaved((before) => before.filter((entry) => entry !== locale))
+        setDrafts((before) => before && { ...before, [locale]: { ...EMPTY_DRAFT, name: locale === 'en' ? categoryName : '' } })
+        setMessage({ ok: true, text: `${LOCALE_NAMES[locale]} removed.` })
+      } catch {
+        setRemoving(false)
+        setMessage({ ok: false, text: NO_ANSWER })
+      }
     })
   }
 

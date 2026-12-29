@@ -2,22 +2,25 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  approveWarning, canTakeOff, canUnlock, conflicting, copyNotes, copyState, differences, discontinuedProblem, draftAfter, fieldsOfCopy, rebased, waitingChanges,
+  afterSave, approveWarning, canTakeOff, canUnlock, carried, conflicting, copyNotes, copyState, differences, discontinuedChanged, discontinuedProblem, draftAfter, fieldsOfCopy, planLines,
+  plainRefusal, publishedText, readOnlyNames, rebased, unsavedOf, waitingChanges,
 } from '@/components/inventory/editor/editor-model'
 import { copy, editor } from '@/tests/support/product-editor-fixtures'
 
 // The rules the product editor's screen decides (the data's own rules are tested with the actions, tests/db/product-master-actions.test.ts).
 
 test('an edit waits only while it differs from what is stored, and remembers what it was typed over', () => {
-  const stored = copy('de', { version: 3, currentSourceHash: 'a'.repeat(64) })
+  const stored = copy('de', { version: 3, sourceHash: 'a'.repeat(64), currentSourceHash: 'e'.repeat(64) })
   const english = copy('en', { currentSourceHash: 'e'.repeat(64) })
   const typed = { ...fieldsOfCopy(stored), name: 'Neu' }
   const draft = draftAfter(undefined, stored, english, typed)!
-  assert.deepEqual([draft.baseVersion, draft.sourceHash], [3, 'e'.repeat(64)])
+  // I7: an edit of a stored translation keeps the English text it was made from; a new one takes the one on the screen.
+  assert.deepEqual([draft.baseVersion, draft.sourceHash], [3, 'a'.repeat(64)])
+  assert.equal(draftAfter(undefined, null, english, typed)!.sourceHash, 'e'.repeat(64))
   assert.equal(draftAfter(draft, stored, english, fieldsOfCopy(stored)), undefined, 'typed back')
   assert.equal(draftAfter(undefined, stored, english, { ...fieldsOfCopy(stored), shortDescription: '' }), undefined, 'an empty box is nothing')
   // The English text moves while the translation is being typed: the edit still names the one it was made from.
-  assert.equal(draftAfter(draft, stored, copy('en', { currentSourceHash: 'f'.repeat(64) }), typed)!.sourceHash, 'e'.repeat(64))
+  assert.equal(draftAfter(draft, stored, copy('en', { currentSourceHash: 'f'.repeat(64) }), typed)!.sourceHash, 'a'.repeat(64))
   assert.equal(draftAfter(undefined, null, null, { ...fieldsOfCopy(null), name: 'x' })!.baseVersion, 0)
 })
 
@@ -30,7 +33,8 @@ test('a stored copy that moved under an edit is a conflict that loses neither te
   assert.deepEqual(differences(draft.fields, fieldsOfCopy(theirs)).map((row) => [row.label, row.mine, row.stored]), [['Name', 'Mine', 'Theirs'], ['Specifications', 'a: 1', '']])
   // The other save said what mine says: still shown as a conflict, not silently dropped.
   assert.equal(draftAfter(draft, copy('en', { version: 4, name: 'Mine' }), stored, draft.fields)!.baseVersion, 3)
-  const kept = rebased(draft, theirs, theirs)
+  const kept = rebased({ ...draft, sourceHash: 'a'.repeat(64) }, theirs)
+  assert.equal(kept.sourceHash, 'a'.repeat(64), 'I7: keeping mine does not say it was checked')
   assert.deepEqual([kept.fields.name, kept.baseVersion, conflicting(kept, theirs)], ['Mine', 4, false])
 })
 
@@ -77,4 +81,67 @@ test('a redirect without a successor is something to put right', () => {
   assert.match(discontinuedProblem({ rule: 'redirect', successorProductId: null })!, /To put right/)
   assert.equal(discontinuedProblem({ rule: 'redirect', successorProductId: 'x' }), null)
   assert.equal(discontinuedProblem({ rule: 'gone', successorProductId: null }), null)
+})
+
+test('I7, M14: what is typed while a save runs stays, over the version the save made', () => {
+  const sent = { ...fieldsOfCopy(copy('en', { version: 2 })), name: 'Sent' }
+  const saved = copy('en', { version: 3, name: 'Sent' })
+  const same = afterSave({ fields: sent, baseVersion: 2, sourceHash: null }, sent, saved)
+  assert.deepEqual([same.savedAs, same.baseVersion, same.fields.name], [3, 3, 'Sent'])
+  const more = afterSave({ fields: { ...sent, name: 'Sent and more' }, baseVersion: 2, sourceHash: null }, sent, saved)
+  assert.deepEqual([more.savedAs, more.baseVersion, more.fields.name], [undefined, 3, 'Sent and more'])
+  // Not a conflict while the page still shows the older version.
+  assert.equal(conflicting(more, copy('en', { version: 2 })), false)
+  // A state change of one's own carries an edit begun meanwhile; an edit over another version stays where it is.
+  assert.equal(carried({ fields: sent, baseVersion: 2, sourceHash: null }, 2, 3)!.baseVersion, 3)
+  assert.equal(carried({ fields: sent, baseVersion: 1, sourceHash: null }, 2, 3)!.baseVersion, 1)
+  assert.equal(carried(undefined, 2, 3), undefined)
+})
+
+test('M2, I3: what counts as not saved', () => {
+  const copies = { en: copy('en', { version: 3 }), de: null, fr: null, es: null }
+  const draft = { fields: fieldsOfCopy(null), baseVersion: 3, sourceHash: null }
+  const items = [{ id: 'm1' }]
+  const nothing = unsavedOf({ drafts: {}, copies, mediaDrafts: {}, items, discontinued: false })
+  assert.deepEqual([nothing.page, [...nothing.languages]], [false, []])
+  assert.deepEqual([...unsavedOf({ drafts: { en: draft, de: draft }, copies, mediaDrafts: {}, items, discontinued: false }).languages], ['en', 'de'])
+  assert.equal(unsavedOf({ drafts: { en: { ...draft, savedAs: 4 } }, copies, mediaDrafts: {}, items, discontinued: false }).page, false)
+  assert.equal(unsavedOf({ drafts: {}, copies, mediaDrafts: { 'gone:en': { base: '', value: 'x' } }, items, discontinued: false }).page, false, 'the item was removed by somebody')
+  assert.equal(unsavedOf({ drafts: {}, copies, mediaDrafts: { 'm1:en': { base: '', value: 'x' } }, items, discontinued: false }).page, true)
+  assert.equal(unsavedOf({ drafts: {}, copies, mediaDrafts: {}, items, discontinued: true }).page, true)
+  const stored = { rule: null, successorProductId: null }
+  assert.equal(discontinuedChanged(null, stored), false)
+  assert.equal(discontinuedChanged({ rule: 'none', successor: null }, stored), false)
+  assert.equal(discontinuedChanged({ rule: 'gone', successor: null }, stored), true)
+})
+
+test('M4, M5: refusals and read-only groups are said by the names on the screen', () => {
+  assert.equal(readOnlyNames(['content', 'seo']), 'the name and descriptions, the address and search fields')
+  assert.equal(plainRefusal('fields.name: Too small: expected string to have >=1 characters'), 'Name: must not be empty')
+  assert.equal(plainRefusal('fields.seo.titleOverride: Too big: expected string to have <=500 characters; fields.specs.1.label: Too small: expected string to have >=1 characters'),
+    'Search title: at most 500 characters; Specifications, row 2, label: must not be empty')
+  assert.equal(plainRefusal('fields.slug: lower case a-z, 0-9 and hyphens, 1 to 200 characters'), 'Address (slug): lower case a-z, 0-9 and hyphens, 1 to 200 characters')
+  assert.equal(plainRefusal('Not published: the English copy is not approved.'), 'Not published: the English copy is not approved.')
+})
+
+test('I6: what goes out is said a line each, and the result names every product', () => {
+  const plan = {
+    productId: 'p1', sku: 'A-1', name: 'A', first: false, changed: true, token: 't',
+    languages: [{ locale: 'en' as const, what: 'address' as const }, { locale: 'de' as const, what: 'kept' as const }, { locale: 'fr' as const, what: 'new' as const }],
+    stayOut: [{ locale: 'es' as const, why: 'not_approved' as const }], media: true, taxonomy: false, product: false,
+  }
+  assert.deepEqual(planLines(plan), [
+    'English: only the address changes', 'German: stays as published, the working copy is not approved', 'French: new on the page',
+    'Spanish: stays out, not approved', 'Pictures and downloads change',
+  ])
+  assert.deepEqual(planLines({ ...plan, changed: false, media: false }).at(-1), 'Nothing new: no new version.')
+  assert.equal(publishedText([{ productId: 'p1', version: 2, changed: true }], [plan], 'p1'), 'Published, version 2.')
+  assert.equal(publishedText([{ productId: 'p1', version: 2, changed: false }], [plan], 'p1'), 'Nothing had changed since the last publication.')
+  assert.equal(publishedText([{ productId: 'p1', version: 2, changed: true }, { productId: 'p2', version: 5, changed: false }], [plan, { ...plan, productId: 'p2', sku: 'B-2' }], 'p1'),
+    'Published: A-1 version 2. Nothing new for B-2.')
+})
+
+test('M6: no claim is made about languages the shop no longer shows', () => {
+  const waiting = { version: 2, texts: [], removed: ['de' as const], media: false, slugOnly: [], notApproved: [], taxonomy: false, product: false }
+  assert.deepEqual(waitingChanges(waiting).notes, [])
 })

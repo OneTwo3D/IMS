@@ -18,6 +18,8 @@ import { LocaleTabs } from './locale-tabs'
 import { LOCALE_NAMES, tagDraftOf, tagInputOf, type TagDraft } from './payloads'
 import { TermFields } from './term-fields'
 
+const NO_ANSWER = 'The action did not get an answer. Where you have been signed out, signing in again in another tab and repeating it here works.'
+
 /**
  * The webshop's tags. `taxonomyReadOnly`: WooCommerce masters brands, categories, tags and attributes, so nothing is added, changed or removed here. `translationsReadOnly`: the same of the
  * other languages.
@@ -26,6 +28,7 @@ export function TagsTable({ tags, taxonomyReadOnly, translationsReadOnly }: { ta
   const router = useRouter()
   const [editing, setEditing] = useState<{ draft: TagDraft; stored: TagDraft } | null>(null)
   const [deleting, setDeleting] = useState<TagView | null>(null)
+  const [discarding, setDiscarding] = useState(false)
   const [locale, setLocale] = useState<ShopLocale>(SOURCE_LOCALE)
   const [error, setError] = useState<string | null>(null)
   const [pending, startTransition] = useTransition()
@@ -36,26 +39,40 @@ export function TagsTable({ tags, taxonomyReadOnly, translationsReadOnly }: { ta
     const draft = tagDraftOf(tag)
     setEditing({ draft, stored: draft })
   }
+  /** Escape, a click outside and Close all come here: typed text is not dropped without asking. */
+  function close() {
+    if (editing && JSON.stringify(editing.draft) !== JSON.stringify(editing.stored)) return setDiscarding(true)
+    setEditing(null)
+  }
   const change = (draft: TagDraft) => setEditing((current) => (current ? { ...current, draft } : current))
 
   function save() {
     const input = tagInputOf(editing!.draft, editing!.stored)
     if (!input.ok) return setError(input.message)
     setError(null)
+    // Caught inside the transition: thrown out of it, the error would replace the page and what is typed.
     startTransition(async () => {
-      const result = await saveTag(input.value)
-      if (!result.ok) return setError(result.message)
-      setEditing(null)
-      router.refresh()
+      try {
+        const result = await saveTag(input.value)
+        if (!result.ok) return setError(result.message)
+        setEditing(null)
+        router.refresh()
+      } catch {
+        setError(NO_ANSWER)
+      }
     })
   }
 
   function remove() {
     startTransition(async () => {
-      const result = await deleteTag(deleting!.id)
-      if (!result.ok) return setError(result.message)
-      setDeleting(null)
-      router.refresh()
+      try {
+        const result = await deleteTag(deleting!.id)
+        if (!result.ok) return setError(result.message)
+        setDeleting(null)
+        router.refresh()
+      } catch {
+        setError(NO_ANSWER)
+      }
     })
   }
 
@@ -98,7 +115,7 @@ export function TagsTable({ tags, taxonomyReadOnly, translationsReadOnly }: { ta
         </Table>
       )}
 
-      <Dialog open={editing !== null} onOpenChange={(next) => { if (!next) setEditing(null) }}>
+      <Dialog open={editing !== null} onOpenChange={(next) => { if (!next) close() }}>
         <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{taxonomyReadOnly ? 'Tag' : editing?.draft.id ? 'Edit tag' : 'New tag'}</DialogTitle>
@@ -133,11 +150,20 @@ export function TagsTable({ tags, taxonomyReadOnly, translationsReadOnly }: { ta
           ) : null}
           {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
           <DialogFooter showCloseButton>
-            {taxonomyReadOnly ? null : <Button disabled={pending} onClick={save}>Save</Button>}
+            {taxonomyReadOnly ? null : <Button focusableWhenDisabled className="aria-disabled:pointer-events-none aria-disabled:opacity-50" disabled={pending} onClick={save}>Save</Button>}
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
+      <ConfirmDialog
+        open={discarding}
+        onOpenChange={setDiscarding}
+        title="Discard what was typed?"
+        description={<p>The tag is not saved.</p>}
+        confirmLabel="Discard"
+        destructive
+        onConfirm={() => { setDiscarding(false); setEditing(null) }}
+      />
       <ConfirmDialog
         open={deleting !== null}
         onOpenChange={(next) => { if (!next) setDeleting(null) }}

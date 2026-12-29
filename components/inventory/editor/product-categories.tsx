@@ -24,6 +24,8 @@ export function withCategory(selected: readonly string[], primaryId: string | nu
   return { ids, primaryId: primaryId && ids.includes(primaryId) ? primaryId : (ids[0] ?? null) }
 }
 
+const NO_ANSWER = 'The action did not get an answer. Where you have been signed out, signing in again in another tab and repeating it here works.'
+
 /** The product's categories in the webshop. A change is saved at once; the published page follows at the next publication. */
 export function ProductCategories({ productId, categories, selected, primaryId, readOnly }: ProductCategoriesProps) {
   const router = useRouter()
@@ -38,10 +40,20 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
     setError(null)
     setMessage('')
     startTransition(async () => {
-      const result = await setProductCategories(productId, next.ids, next.primaryId)
-      if (!result.ok) return setError(result.message)
-      setMessage(done)
-      router.refresh()
+      try {
+        const result = await setProductCategories(productId, next.ids, next.primaryId, { categoryIds: selected, primaryCategoryId: primaryId })
+        if (!result.ok) {
+          setError(result.message)
+          // Somebody else set them: the list is read again.
+          if (result.code === 'conflict') router.refresh()
+          return
+        }
+        setMessage(done)
+        router.refresh()
+      } catch {
+        // Inside the transition: an error thrown out of it would replace the whole page, and the editor with what is typed in it.
+        setError(NO_ANSWER)
+      }
     })
   }
 
@@ -59,8 +71,8 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
               {id === primaryId ? <span className="text-muted-foreground">(primary)</span> : null}
               {readOnly ? null : (
                 <>
-                  {id === primaryId ? null : <Button type="button" size="sm" variant="ghost" disabled={pending} onClick={() => save({ ids: selected, primaryId: id }, `${name(id)} is now the primary category.`)}>Make primary</Button>}
-                  <Button type="button" size="icon" variant="ghost" aria-label={`Remove the category ${name(id)}`} disabled={pending} onClick={() => save(withCategory(selected, primaryId, id, false), `${name(id)} removed.`)}><X className="h-4 w-4" /></Button>
+                  {id === primaryId ? null : <Button type="button" size="sm" variant="ghost" focusableWhenDisabled disabled={pending} onClick={() => save({ ids: selected, primaryId: id }, `${name(id)} is now the primary category.`)}>Make primary</Button>}
+                  <Button type="button" size="icon" variant="ghost" aria-label={`Remove the category ${name(id)}`} focusableWhenDisabled disabled={pending} onClick={() => save(withCategory(selected, primaryId, id, false), `${name(id)} removed.`)}><X className="h-4 w-4" /></Button>
                 </>
               )}
             </li>
@@ -70,7 +82,7 @@ export function ProductCategories({ productId, categories, selected, primaryId, 
       {readOnly ? null : (
         <div className="space-y-1">
           <Label htmlFor="add-category">Add a category</Label>
-          <select id="add-category" className="block h-9 max-w-full rounded-md border bg-background px-2 text-sm" value="" disabled={pending || others.length === 0} onChange={(event) => { if (event.target.value) save(withCategory(selected, primaryId, event.target.value, true), `${name(event.target.value)} added.`) }}>
+          <select id="add-category" className="block h-9 max-w-full rounded-md border bg-background px-2 text-sm" value="" disabled={others.length === 0} onChange={(event) => { if (!pending && event.target.value) save(withCategory(selected, primaryId, event.target.value, true), `${name(event.target.value)} added.`) }}>
             <option value="">Choose a category</option>
             {others.map((category) => <option key={category.id} value={category.id}>{category.path}</option>)}
           </select>

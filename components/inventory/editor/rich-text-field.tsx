@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { safePublicAddress } from '@/lib/domain/product-master/copy/sanitise'
 
-import { editedHtml, joinSegments, lockedBlock, pastedHtml, splitRichText, type Segment } from './rich-text-model'
+import { editedHtml, joinSegments, lockedBlock, notKept, pastedHtml, splitRichText, type Segment } from './rich-text-model'
 
 /** The buttons over the field, in their order. The one without a command opens the link form. */
 const COMMANDS: { name: string; command?: string; argument?: string }[] = [
@@ -37,6 +37,8 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
   const [linking, setLinking] = useState(false)
   const [address, setAddress] = useState('')
   const [notice, setNotice] = useState<string | null>(null)
+  /** Formatting and elements typed or pasted that saving drops. */
+  const [dropped, setDropped] = useState<string[]>([])
   /** The area last typed in, and where its cursor was: a command from a button works there. */
   const area = useRef<HTMLElement | null>(null)
   const range = useRef<Range | null>(null)
@@ -50,6 +52,7 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
   }
 
   function input(index: number, element: HTMLElement) {
+    setDropped(notKept(element.innerHTML))
     const html = editedHtml(element.innerHTML)
     emit(state.segments.map((segment, at) => (at === index ? { ...segment, html } : segment)))
   }
@@ -61,9 +64,11 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
 
   function restore(): boolean {
     if (!area.current?.isConnected) return false
-    area.current.focus()
     const selection = window.getSelection()
-    if (selection && range.current && area.current.contains(range.current.startContainer)) {
+    // A button of the toolbar keeps the focus where it was: the selection in the text is the one the person sees. The remembered one is for coming back from elsewhere (the link form).
+    const live = Boolean(selection && selection.rangeCount > 0 && area.current.contains(selection.anchorNode))
+    area.current.focus()
+    if (selection && !live && range.current && area.current.contains(range.current.startContainer)) {
       selection.removeAllRanges()
       selection.addRange(range.current)
     }
@@ -73,7 +78,10 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
   function command(name: string, argument?: string) {
     if (!restore()) return setNotice('Put the cursor in the text first.')
     setNotice(null)
+    // Making a list takes the cursor to the start of its item: it is put back where it was.
+    const keep = name === 'insertUnorderedList' || name === 'insertOrderedList' ? keepCursor(area.current!) : null
     document.execCommand(name, false, argument)
+    keep?.()
     remember()
   }
 
@@ -129,6 +137,7 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
         </div>
       ) : null}
       {notice ? <p role="status" className="text-sm text-muted-foreground">{notice}</p> : null}
+      <p role="status" className="text-sm text-muted-foreground">{dropped.length > 0 ? `Not kept when saved: ${dropped.join(', ')}. The text itself stays.` : ''}</p>
       {source ? (
         <textarea
           aria-label={`${label}, source text`}
@@ -137,6 +146,7 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
           value={state.value}
           onChange={(event) => {
             const next = event.target.value
+            setDropped(notKept(next))
             setState({ value: next, generation: state.generation + 1, segments: splitRichText(next) })
             onChange(next)
           }}
@@ -168,6 +178,38 @@ export function RichTextField({ label, value, onChange, disabled = false }: { la
       )}
     </div>
   )
+}
+
+/** Where a point of the text is, counted in characters from the start of the area. */
+function charactersBefore(root: HTMLElement, node: Node, offset: number): number {
+  const before = document.createRange()
+  before.selectNodeContents(root)
+  before.setEnd(node, offset)
+  return before.toString().length
+}
+
+/** Where the cursor or selection is, and the way to put it back after a command has rebuilt the elements around it. */
+function keepCursor(root: HTMLElement): (() => void) | null {
+  const selection = window.getSelection()
+  if (!selection?.anchorNode || !selection.focusNode || !root.contains(selection.anchorNode)) return null
+  const points = [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]] as const
+  const counted = points.map(([node, offset]) => ({ node, offset, at: charactersBefore(root, node, offset), first: offset === 0 }))
+  return () => {
+    const found = counted.map(({ node, offset, at, first }): [Node, number] | null => {
+      // The browser usually moves the very text node into the new element.
+      if (node.nodeType === Node.TEXT_NODE && root.contains(node)) return [node, Math.min(offset, node.textContent!.length)]
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      let left = at
+      for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+        const length = text.textContent!.length
+        if (left < length || (left === length && !first)) return [text, left]
+        left -= length
+      }
+      return null
+    })
+    // Nothing to count by (an empty item): the browser's own cursor stays.
+    if (found[0] && found[1]) window.getSelection()?.setBaseAndExtent(found[0][0], found[0][1], found[1][0], found[1][1])
+  }
 }
 
 /** One editable area. Its content is set once: the browser owns it from then on, so that React never moves the cursor. */

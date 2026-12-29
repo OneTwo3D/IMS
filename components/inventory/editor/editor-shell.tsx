@@ -4,26 +4,29 @@ import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 
 import {
-  approveCopy, deleteProductMedia, getProductEditor, publishProductAction, saveProductCopy, setDiscontinuedRule, setMediaTexts, setProductHidden, submitCopyForReview,
-  takeLanguageOffPublication, unlockProductCopyForImport,
+  approveCopy, confirmTranslationChecked, deleteProductMedia, getProductEditor, getPublicationPlan, publishProductAction, returnCopyToDraft, saveProductCopy, setDiscontinuedRule, setMediaTexts,
+  setProductHidden, submitCopyForReview, takeLanguageOffPublication, unlockProductCopyForImport,
 } from '@/app/actions/product-master'
 import { reorderProductMedia } from '@/app/actions/product-media'
-import { SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ShopLocale } from '@/lib/domain/product-master/copy/types'
+import type { PublicationPlan } from '@/lib/domain/product-master/copy/publish'
+import { SOURCE_LOCALE, type AddressTaken, type CopyFields, type CopyRefusal, type CopyResult, type ProductCopyView, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 
 import { ConflictPanel } from './conflict-panel'
 import { DiscontinuedRuleForm } from './discontinued-rule'
-import { conflicting, differences, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, rebased, type Draft } from './editor-model'
+import {
+  afterSave, carried, conflicting, differences, discontinuedChanged, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, plainRefusal, publishedText, rebased, unsavedOf, type RulePick, type ShellDraft,
+} from './editor-model'
 import { LanguageTabs } from './language-tabs'
 import { PreviewFrame } from './preview-frame'
 import { PublishBar, type Finding, type TakeOff } from './publish-bar'
+import { PublishDialog } from './publish-dialog'
 import { SectionDescription } from './section-description'
 import { mediaKey, SectionMedia, storedMediaText, type MediaDraft, type MediaItem } from './section-media'
 import { SectionSpecs } from './section-specs'
 import { useUnsavedWarning } from './use-unsaved-warning'
 
-/** A draft that was saved stays on screen until the page holds the version the save made. */
-type ShellDraft = Draft & { savedAs?: number }
+const NO_ANSWER = 'The action did not get an answer, and what is typed here is still here. Where you have been signed out, signing in again in another tab and repeating it here works.'
 
 const ALSO = { texts: 'texts', media: 'pictures and downloads', taxonomy: 'brand, categories, tags or attributes', product: 'visibility or the discontinued rule' } as const
 
@@ -40,10 +43,15 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
   const [pending, startTransition] = useTransition()
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [mediaError, setMediaError] = useState<string | null>(null)
+  const [mediaError, setMediaError] = useState<{ kind: MediaItem['kind']; message: string } | null>(null)
   const [findings, setFindings] = useState<readonly Finding[]>([])
   const [together, setTogether] = useState<AddressTaken[]>([])
   const [takeOff, setTakeOff] = useState<TakeOff | null>(null)
+  /** What the dialog before a publication shows (R295). */
+  const [publishing, setPublishing] = useState<{ ids: string[]; plans: PublicationPlan[]; again: string | null } | null>(null)
+  const [rulePick, setRulePick] = useState<RulePick | null>(null)
+  /** The tick "checked against the English text" of the language on screen (R296): off whenever it is opened. */
+  const [checked, setChecked] = useState(false)
 
   const english = editor.copies[SOURCE_LOCALE]
   const draftOf = (each: ShopLocale): ShellDraft | undefined => {
@@ -55,9 +63,10 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
   const waitingForSave = draft?.savedAs !== undefined
   const inConflict = !waitingForSave && conflicting(draft, copy)
   const fields = draft?.fields ?? fieldsOfCopy(copy)
-  const unsaved = new Set((Object.keys(drafts) as ShopLocale[]).filter((each) => draftOf(each) && draftOf(each)!.savedAs === undefined))
-  const anythingUnsaved = unsaved.size > 0 || Object.keys(mediaDrafts).length > 0
-  useUnsavedWarning(anythingUnsaved)
+  const unsaved = unsavedOf({ drafts, copies: editor.copies, mediaDrafts, items: editor.media.items, discontinued: discontinuedChanged(rulePick, editor.discontinued) })
+  // A saved draft that the page has caught up with is not waiting.
+  for (const each of unsaved.languages) if (!draftOf(each)) unsaved.languages.delete(each)
+  useUnsavedWarning(unsaved.page)
 
   const readOnly = new Set(editor.readOnly[locale].fields)
 
@@ -66,24 +75,31 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
     setMessage(null)
     setError(null)
     setFindings([])
+    setChecked(false)
   }
 
-  function setDraft(each: ShopLocale, next: ShellDraft | undefined) {
+  /** Of the draft as it is when the answer of an action comes back. */
+  function update(each: ShopLocale, next: (current: ShellDraft | undefined) => ShellDraft | undefined) {
     setDrafts((current) => {
       const rest = { ...current }
-      if (next) rest[each] = next
+      const draft = next(current[each])
+      if (draft) rest[each] = draft
       else delete rest[each]
       return rest
     })
   }
 
+  const setDraft = (each: ShopLocale, next: ShellDraft | undefined) => update(each, () => next)
+
   const edit = (next: CopyFields) => {
     setMessage(null)
-    setDraft(locale, draftAfter(waitingForSave ? undefined : draft, copy, english, next))
+    // While an action runs a draft is kept also where it reads as the stored text does: what that action stores may be another.
+    const typed = draftAfter(draft, copy, english, next) ?? (pending ? { fields: next, baseVersion: draft?.baseVersion ?? copy?.version ?? 0, sourceHash: draft ? draft.sourceHash : (copy?.sourceHash ?? null) } : undefined)
+    setDraft(locale, typed)
   }
 
   function refused(result: CopyRefusal) {
-    setError(result.message)
+    setError(result.code === 'invalid' ? plainRefusal(result.message) : result.message)
     setFindings(result.findings ?? [])
     const held = result.address
     if (held) setTogether((current) => [...current.filter((each) => each.holderId !== held.holderId), held])
@@ -103,52 +119,104 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
         if (result.ok) done(result.value)
         else failed(result)
       } catch {
-        setError('The action did not get an answer. Nothing typed is lost: reload the page to see what is stored.')
+        setTakeOff(null)
+        setPublishing(null)
+        setError(NO_ANSWER)
       }
     })
   }
 
   const save = () => {
     if (!draft || inConflict) return
+    const at = locale
+    const sent = draft.fields
     const expectedVersion = draft.baseVersion
+    const shown = checked && copy?.stale ? copy.currentSourceHash : null
+    setTogether([])
     run(
-      () => saveProductCopy({ productId, locale, expectedVersion, fields: draft.fields, sourceHash: locale === SOURCE_LOCALE ? undefined : draft.sourceHash }),
+      async (): Promise<CopyResult<ProductCopyView & { note?: string }>> => {
+        const saved = await saveProductCopy({ productId, locale: at, expectedVersion, fields: sent, sourceHash: at === SOURCE_LOCALE ? undefined : draft.sourceHash })
+        if (!saved.ok || shown === null || !saved.value.stale) return saved
+        const marked = await confirmTranslationChecked({ productId, locale: at, expectedVersion: saved.value.version, sourceHash: shown })
+        // The save stands whatever the tick's answer.
+        return marked.ok ? { ok: true, value: { ...marked.value, note: 'Saved and marked as checked.' } } : { ok: true, value: { ...saved.value, note: `Saved as a draft. ${marked.message}` } }
+      },
       (saved) => {
         if (saved.version === expectedVersion) {
-          setDraft(locale, undefined)
+          update(at, (current) => (current && current.fields === sent ? undefined : current))
           setMessage('Nothing had changed.')
           return
         }
-        setDraft(locale, { fields: fieldsOfCopy(saved), baseVersion: expectedVersion, sourceHash: saved.sourceHash, savedAs: saved.version })
-        setMessage('Saved as a draft.')
+        update(at, (current) => afterSave(current, sent, saved))
+        setChecked(false)
+        setMessage(saved.note ?? 'Saved as a draft.')
       },
     )
   }
 
-  const submit = () => {
+  /** An action on the stored copy that leaves its text alone. */
+  const restate = (action: (at: ShopLocale, expectedVersion: number) => Promise<CopyResult<ProductCopyView>>, done: (value: ProductCopyView) => void) => {
     if (!copy) return
-    run(() => submitCopyForReview({ productId, locale, expectedVersion: copy.version }), () => setMessage('Sent to review.'))
-  }
-
-  const approve = () => {
-    if (!copy) return
+    const at = locale
+    const expectedVersion = copy.version
     run(
-      () => approveCopy({ productId, locale, expectedVersion: copy.version, sourceHash: locale === SOURCE_LOCALE ? undefined : copy.currentSourceHash }),
-      (approved) => {
-        setFindings(approved.warnings)
-        setMessage('Approved.')
+      () => action(at, expectedVersion),
+      (value) => {
+        update(at, (current) => carried(current, expectedVersion, value.version))
+        done(value)
       },
     )
   }
 
+  const submit = () => restate((at, expectedVersion) => submitCopyForReview({ productId, locale: at, expectedVersion }), () => setMessage('Sent to review.'))
+
+  const returnToDraft = () => restate((at, expectedVersion) => returnCopyToDraft({ productId, locale: at, expectedVersion }), () => setMessage('Set back to draft.'))
+
+  const markChecked = () => restate(
+    (at, expectedVersion) => confirmTranslationChecked({ productId, locale: at, expectedVersion, sourceHash: copy!.currentSourceHash }),
+    () => {
+      setChecked(false)
+      setMessage('Marked as checked.')
+    },
+  )
+
+  const approve = () => restate(
+    async (at, expectedVersion) => {
+      const approved = await approveCopy({ productId, locale: at, expectedVersion, sourceHash: at === SOURCE_LOCALE ? undefined : copy!.currentSourceHash })
+      if (approved.ok) setFindings(approved.value.warnings)
+      return approved
+    },
+    () => setMessage('Approved.'),
+  )
+
+  /** Nothing is published here: what would go out is read and shown first. */
   const publish = (withOthers: boolean) => {
-    const ids = withOthers ? [productId, ...together.map((held) => held.holderId)] : productId
+    const ids = withOthers ? [productId, ...together.map((held) => held.holderId)] : [productId]
+    if (!withOthers) setTogether([])
+    run(() => getPublicationPlan(ids), (plans) => setPublishing({ ids, plans, again: null }))
+  }
+
+  const confirmPublish = () => {
+    if (!publishing) return
+    const { ids, plans } = publishing
     run(
-      () => publishProductAction(ids),
-      (published) => {
-        const own = published.find((each) => each.productId === productId)
+      async () => {
+        const published = await publishProductAction(ids, Object.fromEntries(plans.map((plan) => [plan.productId, plan.token])))
+        if (published.ok) return { ok: true as const, value: { published: published.value, fresh: null, why: '' } }
+        if (published.code !== 'conflict') return published
+        // A product changed since the list was read: it is read again and shown again.
+        const fresh = await getPublicationPlan(ids)
+        return fresh.ok ? { ok: true as const, value: { published: null, fresh: fresh.value, why: published.message } } : fresh
+      },
+      ({ published, fresh, why }) => {
+        if (!published) return setPublishing({ ids, plans: fresh!, again: why })
+        setPublishing(null)
         setTogether([])
-        setMessage(own?.changed ? `Published, version ${own.version}.` : 'Nothing had changed since the last publication.')
+        setMessage(publishedText(published, plans, productId))
+      },
+      (result) => {
+        setPublishing(null)
+        refused(result)
       },
     )
   }
@@ -184,8 +252,8 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
     run(() => unlockProductCopyForImport({ productId, locale, expectedVersion: copy.version }), () => setMessage('Given back to the import: the next run brings the shop\'s text.'))
   }
 
-  const refusedMedia = (result: CopyRefusal) => {
-    setMediaError(result.message)
+  const refusedMedia = (kind: MediaItem['kind']) => (result: CopyRefusal) => {
+    setMediaError({ kind, message: result.message })
     if (result.code === 'conflict') router.refresh()
   }
   const forget = (key: string) => setMediaDrafts((current) => {
@@ -196,7 +264,7 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
   const typeMediaText = (item: MediaItem, value: string) => {
     const key = mediaKey(item.id, locale)
     const stored = storedMediaText(item, locale)
-    if (value === stored) forget(key)
+    if (value === stored && !pending) forget(key)
     else setMediaDrafts((current) => ({ ...current, [key]: { base: current[key]?.base ?? stored, value } }))
   }
   const saveMediaText = (item: MediaItem) => {
@@ -207,17 +275,23 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
     run(
       () => setMediaTexts({ productId, mediaId: item.id, ...(item.kind === 'image' ? { alt: texts } : { title: texts }), expectedVersion: editor.media.version }),
       () => {
-        forget(key)
+        // What was typed while it ran stays, over the text that is stored now.
+        setMediaDrafts((current) => {
+          const rest = { ...current }
+          if (rest[key]?.value === typed.value) delete rest[key]
+          else if (rest[key]) rest[key] = { base: typed.value, value: rest[key].value }
+          return rest
+        })
         setMessage('Saved.')
       },
-      refusedMedia,
+      refusedMedia(item.kind),
     )
   }
-  const order = (ids: string[]) => run(() => reorderProductMedia(productId, ids, editor.media.version), () => router.refresh(), refusedMedia)
+  const order = (kind: MediaItem['kind']) => (ids: string[]) => run(() => reorderProductMedia(productId, ids, editor.media.version), () => router.refresh(), refusedMedia(kind))
   const remove = (item: MediaItem) => run(
     () => deleteProductMedia(productId, item.id),
     () => setMediaDrafts((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(`${item.id}:`)))),
-    refusedMedia,
+    refusedMedia(item.kind),
   )
   const upload = (kind: MediaItem['kind'], file: File) => run(
     async (): Promise<CopyResult<null>> => {
@@ -234,33 +308,34 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
       router.refresh()
       setMessage('Added.')
     },
-    refusedMedia,
+    refusedMedia(kind),
   )
 
-  const section = { fields, onChange: edit, readOnly, disabled: pending || inConflict }
+  const section = { fields, onChange: edit, readOnly, disabled: inConflict }
   const media = {
     items: editor.media.items,
     locale,
     drafts: mediaDrafts,
     filesReadOnly: editor.masters.media !== 'ims',
-    disabled: pending,
-    error: mediaError,
+    pending,
     onText: typeMediaText,
     onSaveText: saveMediaText,
-    onOrder: order,
     onDelete: remove,
   }
+  const mediaSection = (kind: MediaItem['kind']) => (
+    <SectionMedia {...media} kind={kind} error={mediaError?.kind === kind ? mediaError.message : null} onOrder={order(kind)} textsReadOnly={readOnly.has(kind === 'image' ? 'media.alt' : 'media.title')} onUpload={(file) => upload(kind, file)} />
+  )
 
   return (
     <div className="space-y-4">
-      <LanguageTabs locale={locale} onChange={choose} copies={editor.copies} unsaved={unsaved}>
+      <LanguageTabs locale={locale} onChange={choose} copies={editor.copies} unsaved={unsaved.languages}>
         <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,28rem)]">
           {/* Keyed by language: a text field keeps its undo history, which must not cross into another language. */}
           <div key={locale} className="space-y-6">
             <PublishBar
               editor={editor}
               locale={locale}
-              unsaved={anythingUnsaved}
+              unsaved={unsaved.page}
               canSave={Boolean(draft) && !waitingForSave && !inConflict}
               pending={pending}
               // Said once the page holds what was done and the fields take typing again.
@@ -272,6 +347,10 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
               onSave={save}
               onSubmit={submit}
               onApprove={approve}
+              onReturnToDraft={returnToDraft}
+              checked={checked}
+              onChecked={setChecked}
+              onMarkChecked={markChecked}
               onPublish={publish}
               onAskTakeOff={askTakeOff}
               onTakeOff={confirmTakeOff}
@@ -280,22 +359,24 @@ export function EditorShell({ editor }: { editor: ProductEditor }) {
               onUnlock={unlock}
             />
             {inConflict && draft ? (
-              <ConflictPanel rows={differences(draft.fields, fieldsOfCopy(copy))} onKeep={() => { setDraft(locale, rebased(draft, copy, english)); setError(null) }} onTakeStored={() => { setDraft(locale, undefined); setError(null) }} />
+              <ConflictPanel rows={differences(draft.fields, fieldsOfCopy(copy))} onKeep={() => { setDraft(locale, rebased(draft, copy)); setError(null) }} onTakeStored={() => { setDraft(locale, undefined); setError(null) }} />
             ) : null}
             <SectionDescription {...section} pictures={editor.media.items.filter((item) => item.kind === 'image').map((item) => ({ id: item.id, label: item.alt[locale] || item.name }))} />
             <SectionSpecs {...section} />
-            <SectionMedia {...media} kind="download" textsReadOnly={readOnly.has('media.title')} onUpload={(file) => upload('download', file)} />
-            <SectionMedia {...media} kind="image" textsReadOnly={readOnly.has('media.alt')} onUpload={(file) => upload('image', file)} />
+            {mediaSection('download')}
+            {mediaSection('image')}
             <DiscontinuedRuleForm
-              key={`${editor.discontinued.rule} ${editor.discontinued.successorProductId}`}
               editor={editor}
-              disabled={pending}
-              onSave={(rule, successorProductId) => run(() => setDiscontinuedRule({ productId, rule, successorProductId }), () => setMessage('Saved.'))}
+              pick={rulePick}
+              onPick={setRulePick}
+              pending={pending}
+              onSave={(rule, successorProductId) => run(() => setDiscontinuedRule({ productId, rule, successorProductId }), () => { setRulePick(null); setMessage('Saved.') })}
             />
           </div>
           <PreviewFrame productId={productId} locale={locale} version={copy?.version ?? null} downloads={editor.media.items.filter((item) => item.kind === 'download')} />
         </div>
       </LanguageTabs>
+      <PublishDialog plans={publishing?.plans ?? null} again={publishing?.again ?? null} pending={pending} onPublish={confirmPublish} onCancel={() => setPublishing(null)} />
     </div>
   )
 }

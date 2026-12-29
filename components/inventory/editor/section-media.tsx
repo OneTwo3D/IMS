@@ -28,7 +28,8 @@ export type MediaSectionProps = {
   filesReadOnly: boolean
   /** WooCommerce masters the texts of this language. */
   textsReadOnly: boolean
-  disabled: boolean
+  /** An action is running: nothing else is started; what is typed goes on. */
+  pending: boolean
   error: string | null
   onText: (item: MediaItem, value: string) => void
   onSaveText: (item: MediaItem) => void
@@ -46,7 +47,7 @@ const thumbnail = (item: MediaItem) => `/api/product-media/${encodeURIComponent(
  * removed at once; a text is saved with its own button.
  */
 export function SectionMedia(props: MediaSectionProps) {
-  const { kind, items, locale, drafts, filesReadOnly, textsReadOnly, disabled } = props
+  const { kind, items, locale, drafts, filesReadOnly, textsReadOnly, pending: disabled } = props
   const image = kind === 'image'
   const title = image ? 'Pictures' : 'Downloads'
   const noun = image ? 'picture' : 'download'
@@ -92,15 +93,15 @@ export function SectionMedia(props: MediaSectionProps) {
                   <div className="space-y-1">
                     <Label htmlFor={id}>{textName} of {item.name}</Label>
                     <div className="flex flex-wrap gap-2">
-                      <Input id={id} className="min-w-0 flex-1" value={draft?.value ?? stored} disabled={disabled || textsReadOnly} onChange={(event) => props.onText(item, event.target.value)} />
-                      <Button type="button" size="sm" variant="outline" disabled={disabled || textsReadOnly || !draft} onClick={() => props.onSaveText(item)}>Save {textName.toLowerCase()}</Button>
+                      <Input id={id} className="min-w-0 flex-1" value={draft?.value ?? stored} disabled={textsReadOnly} onChange={(event) => props.onText(item, event.target.value)} />
+                      <Button type="button" size="sm" variant="outline" focusableWhenDisabled className="aria-disabled:pointer-events-none aria-disabled:opacity-50" disabled={disabled || textsReadOnly || !draft} onClick={() => props.onSaveText(item)}>Save {textName.toLowerCase()}</Button>
                     </div>
                     {draft && draft.base !== stored ? <p role="alert" className="text-sm text-destructive">Changed by somebody else meanwhile. Stored now: {stored || '(empty)'}. Saving replaces it with yours.</p> : null}
                   </div>
                 </div>
                 <div className="flex gap-1">
-                  <Button type="button" size="icon" variant="ghost" aria-label={`Move ${item.name} up`} disabled={disabled || filesReadOnly || index === 0} onClick={() => move(index, index - 1)}><ArrowUp className="h-4 w-4" /></Button>
-                  <Button type="button" size="icon" variant="ghost" aria-label={`Move ${item.name} down`} disabled={disabled || filesReadOnly || index === own.length - 1} onClick={() => move(index, index + 1)}><ArrowDown className="h-4 w-4" /></Button>
+                  <Button type="button" size="icon" variant="ghost" aria-label={`Move ${item.name} up`} focusableWhenDisabled disabled={disabled || filesReadOnly || index === 0} onClick={() => move(index, index - 1)}><ArrowUp className="h-4 w-4" /></Button>
+                  <Button type="button" size="icon" variant="ghost" aria-label={`Move ${item.name} down`} focusableWhenDisabled disabled={disabled || filesReadOnly || index === own.length - 1} onClick={() => move(index, index + 1)}><ArrowDown className="h-4 w-4" /></Button>
                   <Button type="button" size="icon" variant="ghost" aria-label={`Remove ${item.name}`} disabled={disabled || filesReadOnly} onClick={() => setDeleting(item)}><Trash2 className="h-4 w-4" /></Button>
                 </div>
               </li>

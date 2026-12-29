@@ -23,7 +23,8 @@ const button = (markup: string, label: string): string | null => {
 const enabled = (markup: string, label: string) => {
   const found = button(markup, label)
   assert.ok(found, `no button "${label}"`)
-  return !/\sdisabled=""/.test(found)
+  // A button that keeps the focus says it with aria-disabled.
+  return !/\sdisabled=""|\saria-disabled="true"/.test(found)
 }
 const nothing = () => {}
 
@@ -31,7 +32,7 @@ async function bar(over: Record<string, unknown> = {}) {
   const { PublishBar } = await import('@/components/inventory/editor/publish-bar')
   return html(React.createElement(PublishBar, {
     editor: editor({ copies: { en: copy('en') } }), locale: 'en', unsaved: false, canSave: false, pending: false, message: null, error: null, findings: [], together: [], takeOff: null,
-    onSave: nothing, onSubmit: nothing, onApprove: nothing, onPublish: nothing, onAskTakeOff: nothing, onTakeOff: nothing, onCancelTakeOff: nothing, onHidden: nothing, onUnlock: nothing,
+    onSave: nothing, onSubmit: nothing, onApprove: nothing, onReturnToDraft: nothing, checked: false, onChecked: nothing, onMarkChecked: nothing, onPublish: nothing, onAskTakeOff: nothing, onTakeOff: nothing, onCancelTakeOff: nothing, onHidden: nothing, onUnlock: nothing,
     ...over,
   }))
 }
@@ -147,4 +148,29 @@ test('a tag save sends only the languages that were changed, and refuses texts w
   assert.equal(removed.ok && removed.value.copy.de, null)
   const noAddress = tagInputOf({ ...stored, copy: { ...stored.copy, fr: { ...stored.copy.fr, name: 'Laiton' } } }, stored)
   assert.equal(noAddress.ok, false)
+})
+
+test('I5, I7: back to draft is offered for a copy that is not one; the tick is offered for an out-of-date translation, unticked', async () => {
+  assert.equal(button(await bar(), 'Back to draft'), null)
+  for (const state of ['IN_REVIEW', 'APPROVED'] as const) assert.equal(enabled(await bar({ editor: editor({ copies: { en: copy('en', { state }) } }) }), 'Back to draft'), true)
+  const stale = editor({ copies: { en: copy('en'), de: copy('de', { stale: true }) } })
+  const markup = await bar({ editor: stale, locale: 'de' })
+  assert.match(markup, /<input type="checkbox"[^>]*>Checked against the English text/)
+  assert.doesNotMatch(markup, /checked=""/)
+  assert.equal(enabled(markup, 'Mark as checked'), false)
+  assert.equal(enabled(await bar({ editor: stale, locale: 'de', checked: true }), 'Mark as checked'), true)
+  assert.doesNotMatch(await bar({ editor: stale, locale: 'en' }), /Checked against/)
+})
+
+test('M4: read-only fields name their groups in words, and only those of this language', async () => {
+  const none = { fields: [], groups: [], note: null }
+  const markup = await bar({ editor: editor({ masters: ['content'], copies: { en: copy('en') }, readOnly: { en: { fields: ['slug'], groups: ['seo'], note: null }, de: none, fr: none, es: none } }) })
+  assert.match(markup, /master of them: the address and search fields\./)
+})
+
+test('I6: the list before a publication names each product and what goes out of it', async () => {
+  const { PlanList } = await import('@/components/inventory/editor/publish-dialog')
+  const plan = { productId: 'p2', sku: 'B-2', name: 'Other', first: true, changed: true, token: 't', languages: [{ locale: 'en' as const, what: 'new' as const }], stayOut: [{ locale: 'de' as const, why: 'no_text' as const }], media: false, taxonomy: false, product: false }
+  const markup = html(React.createElement(PlanList, { plans: [{ ...plan, productId: 'p1', sku: 'A-1' }, plan] }))
+  assert.match(markup, /A-1, Other \(first publication\)[\s\S]*B-2[\s\S]*English: new on the page[\s\S]*German: stays out, there is no text/)
 })

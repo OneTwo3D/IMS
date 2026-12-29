@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Search, X } from 'lucide-react'
+import { mayLeave } from '@/lib/navigation/leave-guard'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import type { SearchGroup } from '@/lib/shell/global-search'
@@ -117,6 +118,8 @@ export function GlobalSearch() {
   }, [])
 
   function go(href: string) {
+    // A page with something unsaved asks first; staying leaves the search as it is.
+    if (!mayLeave()) return
     setOpen(false)
     setExpanded(false)
     setQuery('')

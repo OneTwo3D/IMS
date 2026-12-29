@@ -9,7 +9,7 @@ import type { PublicationDifference } from '@/lib/domain/product-master/copy/pub
 import type { AddressTaken, ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 
-import { allWoo, approveWarning, canTakeOff, canUnlock, copyNotes, copyState, LANGUAGE_NAMES, waitingChanges } from './editor-model'
+import { allWoo, approveWarning, canTakeOff, canUnlock, copyNotes, copyState, FIELD_LABELS, LANGUAGE_NAMES, readOnlyNames, waitingChanges } from './editor-model'
 
 export type Finding = { code: string; severity: 'block' | 'warn'; detail: string }
 export type TakeOff = { locale: ShopLocale; waiting: PublicationDifference | null }
@@ -32,6 +32,11 @@ export type PublishBarProps = {
   onSave: () => void
   onSubmit: () => void
   onApprove: () => void
+  onReturnToDraft: () => void
+  /** A person's tick that the translation on screen was checked against the English text. Never ticked when the page is opened. */
+  checked: boolean
+  onChecked: (checked: boolean) => void
+  onMarkChecked: () => void
   onPublish: (withOthers: boolean) => void
   onAskTakeOff: () => void
   onTakeOff: () => void
@@ -43,6 +48,9 @@ export type PublishBarProps = {
 /** At most this many products are published at once (copy/publish.ts). */
 const MAX_TOGETHER = 50
 
+/** A button keeps the focus while the action it started runs, and where it has nothing to do afterwards. */
+const KEEP = { focusableWhenDisabled: true, className: 'aria-disabled:pointer-events-none aria-disabled:opacity-50' } as const
+
 /** Where the product stands, and what can be done with the language on screen. */
 export function PublishBar(props: PublishBarProps) {
   const { editor, locale, unsaved, pending } = props
@@ -53,7 +61,8 @@ export function PublishBar(props: PublishBarProps) {
   const publication = editor.publication
   const warning = approveWarning(editor, locale)
   const readOnly = editor.readOnly[locale]
-  const [confirm, setConfirm] = useState<'hide' | 'unlock' | null>(null)
+  const [confirm, setConfirm] = useState<'hide' | 'unlock' | 'approve' | null>(null)
+  const changedEnglish = copy?.changedSourceFields?.map((field) => FIELD_LABELS[field] ?? field).join(', ')
   const idle = !pending && !unsaved
   const off = props.takeOff
   const offWaiting = off ? waitingChanges(off.waiting, off.locale) : null
@@ -85,21 +94,31 @@ export function PublishBar(props: PublishBarProps) {
           <ul className="list-disc pl-5">{editor.notShown.map((reason) => <li key={`${reason.code} ${reason.why}`}>{reason.why}</li>)}</ul>
         </div>
       ) : null}
-      {readOnly.fields.length > 0 && editor.notMastered.length > 0 ? (
-        <p className="text-sm text-muted-foreground">Read only here, because WooCommerce is the master of them: {editor.notMastered.join(', ')}.{readOnly.note ? ` ${readOnly.note}` : ''}</p>
+      {readOnly.fields.length > 0 && readOnly.groups.length > 0 ? (
+        <p className="text-sm text-muted-foreground">Read only here, because WooCommerce is the master of them: {readOnlyNames(readOnly.groups)}.{readOnly.note ? ` ${readOnly.note}` : ''}</p>
       ) : null}
 
+      {copy?.stale ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" className="h-4 w-4" checked={props.checked} onChange={(event) => props.onChecked(event.target.checked)} />
+            Checked against the English text
+          </label>
+          <Button type="button" size="sm" variant="outline" {...KEEP} disabled={!idle || !props.checked} onClick={props.onMarkChecked}>Mark as checked</Button>
+        </div>
+      ) : null}
       {warning ? <p id="approve-warning" className="text-sm">{warning}</p> : null}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" disabled={pending || !props.canSave} onClick={props.onSave}>Save {language}</Button>
-        <Button type="button" variant="outline" disabled={!idle || !copy || copy.state !== 'DRAFT'} onClick={props.onSubmit}>Send to review</Button>
-        <Button type="button" variant="outline" aria-describedby={warning ? 'approve-warning' : undefined} disabled={!idle || !copy || (copy.state === 'APPROVED' && !copy.stale)} onClick={props.onApprove}>Approve</Button>
-        <Button type="button" disabled={!idle || allWoo(editor)} onClick={() => props.onPublish(false)}>Publish</Button>
-        {canTakeOff(editor, locale) ? <Button type="button" variant="outline" disabled={!idle || allWoo(editor)} onClick={props.onAskTakeOff}>Take {language} off the page</Button> : null}
+        <Button type="button" {...KEEP} disabled={pending || !props.canSave} onClick={props.onSave}>Save {language}</Button>
+        <Button type="button" variant="outline" {...KEEP} disabled={!idle || !copy || copy.state !== 'DRAFT'} onClick={props.onSubmit}>Send to review</Button>
+        <Button type="button" variant="outline" {...KEEP} aria-describedby={warning ? 'approve-warning' : undefined} disabled={!idle || !copy || (copy.state === 'APPROVED' && !copy.stale)} onClick={() => (copy?.stale ? setConfirm('approve') : props.onApprove())}>Approve</Button>
+        {copy && copy.state !== 'DRAFT' ? <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={props.onReturnToDraft}>Back to draft</Button> : null}
+        <Button type="button" {...KEEP} disabled={!idle || allWoo(editor)} onClick={() => props.onPublish(false)}>Publish</Button>
+        {canTakeOff(editor, locale) ? <Button type="button" variant="outline" {...KEEP} disabled={!idle || allWoo(editor)} onClick={props.onAskTakeOff}>Take {language} off the page</Button> : null}
         {editor.hidden
-          ? <Button type="button" variant="outline" disabled={!idle} onClick={() => props.onHidden(false)}>Show in the webshop again</Button>
-          : <Button type="button" variant="outline" disabled={!idle} onClick={() => setConfirm('hide')}>Hide from the webshop</Button>}
-        {canUnlock(editor, locale) ? <Button type="button" variant="outline" disabled={!idle} onClick={() => setConfirm('unlock')}>Give {language} back to the import</Button> : null}
+          ? <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={() => props.onHidden(false)}>Show in the webshop again</Button>
+          : <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={() => setConfirm('hide')}>Hide from the webshop</Button>}
+        {canUnlock(editor, locale) ? <Button type="button" variant="outline" {...KEEP} disabled={!idle} onClick={() => setConfirm('unlock')}>Give {language} back to the import</Button> : null}
       </div>
       {unsaved ? <p className="text-sm text-muted-foreground">Save what you typed before sending to review, approving or publishing.</p> : null}
       {allWoo(editor) ? <p className="text-sm text-muted-foreground">Nothing can be published from here while WooCommerce is the master of every group of product fields.</p> : null}
@@ -125,7 +144,7 @@ export function PublishBar(props: PublishBarProps) {
           ))}
           <p>Where the products have exchanged their addresses, publish them together.</p>
           {props.together.length < MAX_TOGETHER
-            ? <Button type="button" size="sm" disabled={!idle} onClick={() => props.onPublish(true)}>Publish together with {props.together.map((held) => held.sku).join(', ')}</Button>
+            ? <Button type="button" size="sm" {...KEEP} disabled={!idle} onClick={() => props.onPublish(true)}>Publish together with {props.together.map((held) => held.sku).join(', ')}</Button>
             : <p>More than {MAX_TOGETHER} products cannot be published at once.</p>}
         </div>
       ) : null}
@@ -149,6 +168,15 @@ export function PublishBar(props: PublishBarProps) {
         destructive
         pending={pending}
         onConfirm={props.onTakeOff}
+      />
+      <ConfirmDialog
+        open={confirm === 'approve'}
+        onOpenChange={(open) => { if (!open) setConfirm(null) }}
+        title={`Approve the out-of-date ${language} copy?`}
+        description={<p>The English text has changed since this translation was made. {changedEnglish ? `Changed in English: ${changedEnglish}.` : ''} Approving takes the mark off.</p>}
+        acknowledgement="Checked against the English text"
+        confirmLabel="Approve"
+        onConfirm={() => { setConfirm(null); props.onApprove() }}
       />
       <ConfirmDialog
         open={confirm === 'hide'}
