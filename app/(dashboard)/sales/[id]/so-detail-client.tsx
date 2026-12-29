@@ -64,6 +64,7 @@ import { repackControlsFor } from '@/lib/domain/sales/repack-recovery-affordance
 import type { ReturnReason } from '@/app/actions/return-reasons'
 import { previewRefundSplit, refundSplitText } from '@/lib/domain/sales/refund-split-text'
 import { buildRefundRequest, creditAmounts, creditNoteAmounts, allUnitsBeingRefunded, amountLeftNotice, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
+import { refundResultNotice } from '@/lib/domain/sales/refund-result-notice'
 import { ProductLink } from '@/components/inventory/product-link'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -234,7 +235,9 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const amountLeft = order.refundAmountLeft ?? 0
   const [refundShipping, setRefundShipping] = useState(false)
   const selections = refundLines.map((l) => ({ lineId: l.id, qty: l.qtyRefund }))
-  const request = buildRefundRequest(moneyOrder, selections, refundShipping ? shippingLeft : 0)
+  const [exchangeOn, setExchangeOn] = useState(false)
+  // With an exchange the difference is worked out from the credit note's own figure, so no closing figure is shown (as the server).
+  const request = buildRefundRequest({ ...moneyOrder, closing: exchangeOn ? null : order.refundClosing }, selections, refundShipping ? shippingLeft : 0)
   const totalRefund = request.total
   const shippingUnticked = shippingLeft > 0 && !refundShipping && allUnitsBeingRefunded(order.lines, moneyOrder.priorRefundLines, selections)
   const leftNotice = amountLeft > 0 ? amountLeftNotice({ lines: order.lines, priorRefundLines: moneyOrder.priorRefundLines, amountLeft, shippingLeft }) : ''
@@ -244,7 +247,6 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const moneySplit = order.refundMoney && order.refundMoney.creditForeign > 0 ? previewRefundSplit(totalRefund.gross, order.refundMoney.moneyLeftForeign) : null
   // EXCHANGE: replacement items recorded with the return (only when the order page offered it).
   const exchangeOffered = exchangeOffer?.offered === true
-  const [exchangeOn, setExchangeOn] = useState(false)
   const [exchangeLines, setExchangeLines] = useState<Array<{ productId: string; sku: string; name: string; qty: number; unitPrice: number }>>([])
   const [exchangeSearch, setExchangeSearch] = useState('')
   const [exchangePreview, setExchangePreview] = useState<ReturnExchangePreview | null>(null)
@@ -299,13 +301,18 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
       if (result.success) {
         router.refresh()
         // The server cuts the refund again under the order lock; if what it recorded differs from this preview, show the server's figure.
-        const drift = result.recordedNetForeign != null && Math.abs(result.recordedNetForeign - request.total.net) > 0.005
-        const driftNote = drift ? `The refund was recorded at ${formatMoney(result.recordedNetForeign!, sym)} net, not the ${formatMoney(request.total.net, sym)} previewed (an earlier refund landed first). The credit note shows the recorded figures.` : ''
+        const driftNote = refundResultNotice({
+          previewNet: request.total.net,
+          previewGross: request.total.gross,
+          previewClosingAdjustment: request.closingAdjustment,
+          recordedNet: result.recordedNetForeign,
+          closingGross: result.closingGrossForeign,
+        }, (amount) => formatMoney(amount, sym))
         // The exchange result keeps the dialog open with the difference stated: IMS charges and refunds nothing, so the operator is told what is left to settle.
         const exchangeNote = result.exchange
           ? `Exchange recorded: ${result.exchange.lineCount} replacement line(s) added to this order. ${exchangeDifferenceLabel(exchangeDifference({ replacementGross: result.exchange.replacementGrossForeign, creditNoteGross: totalRefund.gross }), (amount) => formatMoney(amount, sym))}`
           : ''
-        if (result.warning || drift || exchangeNote) {
+        if (result.warning || driftNote || exchangeNote) {
           setWarning([exchangeNote, driftNote, result.warning].filter(Boolean).join(' '))
         } else {
           onClose()
@@ -401,8 +408,11 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
           {request.discountReversal.net !== 0 && (
             <span className="text-xs text-muted-foreground">Order discount reversed: {formatMoney(request.discountReversal.gross, sym)} incl. VAT (net {formatMoney(request.discountReversal.net, sym)}), added by the server</span>
           )}
-          <span className="text-xs text-muted-foreground">Net {formatMoney(totalRefund.net, sym)} + VAT {formatMoney(totalRefund.vat, sym)}</span>
-          <span className="font-medium">Credit note total (incl. VAT): {formatMoney(totalRefund.gross, sym)}</span>
+          <span className="text-xs text-muted-foreground">Net {formatMoney(totalRefund.net, sym)} + VAT {formatMoney(totalRefund.vat, sym)}{request.closingAdjustment !== 0 ? ` + rounding ${formatMoney(request.closingAdjustment, sym)}` : ''}</span>
+          <span className="font-medium">{request.closingAdjustment !== 0 ? 'Refund total' : 'Credit note total'} (incl. VAT): {formatMoney(totalRefund.gross, sym)}</span>
+          {request.closingAdjustment !== 0 && (
+            <span className="text-xs text-muted-foreground" data-testid="refund-closing-adjustment">This takes the last of the order, so it is what is left of the order&apos;s total ({formatMoney(request.closingAdjustment, sym)} rounding). The credit note may still show the figure before this adjustment.</span>
+          )}
           {moneySplit && (
             <span className="font-medium" data-testid="refund-money-split">Give back: {refundSplitText(formatMoney(moneySplit.money, sym), formatMoney(moneySplit.storeCredit, sym))}</span>
           )}

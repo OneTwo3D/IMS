@@ -5,6 +5,11 @@
  */
 import { getAccountingSettings, isAccountingSyncTypeEnabledFor } from '@/lib/accounting'
 
+/** Whether refunds are written under the EU scheme: also read by the order page, whose refund preview must decide as the writer will. */
+export async function euVatSchemeSnapshotOn(accountingSettings: { connector: string | null } | null): Promise<boolean> {
+  return accountingSettings?.connector === 'xero' && await isAccountingSyncTypeEnabledFor('xero', 'SALES_INVOICE')
+}
+
 export async function readRefundWriterInputs(internalBypassToken?: symbol) {
   const { getNumberingFormats } = await import('@/app/actions/company')
   const [numbering, accountingSettings] = await Promise.all([
@@ -33,6 +38,6 @@ export async function readRefundWriterInputs(internalBypassToken?: symbol) {
     // disarmed the posted-VAT fence on exactly the runs where least is known.
     : true
   // IOSS credit notes: asked of the chart's connector once, here. Off (the default) the writer snapshots nothing and the refund is written exactly as before.
-  const euVatSchemeSnapshot = accountingSettings?.connector === 'xero' && await isAccountingSyncTypeEnabledFor('xero', 'SALES_INVOICE')
+  const euVatSchemeSnapshot = await euVatSchemeSnapshotOn(accountingSettings)
   return { creditNotePrefix: numbering.cn_prefix, accountingSettings, creditNotePostingEnabled, euVatSchemeSnapshot }
 }

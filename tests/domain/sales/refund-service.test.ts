@@ -701,6 +701,7 @@ function createClient(state: State): RefundServiceClient {
         return { count: 1 }
       },
     },
+    shoppingOrderLink: { count: async () => 0 },
     salesOrderRefund: {
       // The retry's failure write, fenced on the refund still requiring the retry.
       updateMany: async ({ where, data }: { where: { id: string; accountingRetryRequired: boolean }; data: Record<string, unknown> }) => {
@@ -762,6 +763,8 @@ function createClient(state: State): RefundServiceClient {
             totalBase: refund.totalBase,
             accountingRetryRequired: refund.accountingRetryRequired ?? false,
             totalsBasis: refund.totalsBasis ?? null,
+            // The closing figure's read (refund-closing-facts.ts) joins the lines.
+            ...(select.lines ? { totalForeign: state.refundLines.filter((line) => line.refundId === refund.id).reduce((sum, line) => sum + Number(line.totalForeign ?? 0), 0), lines: state.refundLines.filter((line) => line.refundId === refund.id) } : {}),
           }))
       },
       create: async ({ data }: { data: Omit<Refund, 'id'> }) => {

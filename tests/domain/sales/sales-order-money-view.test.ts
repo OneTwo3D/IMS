@@ -336,7 +336,10 @@ test('the order page marks recorded credit-note VAT and totals as estimates, sho
   assert.ok(src.includes("const ESTIMATE_NOTE = 'VAT estimated at the current tax rate; the accounting system holds the posted figure'"))
   assert.ok(src.includes('title={ESTIMATE_NOTE}>≈ -{money(creditNoteAmounts(moneyOrder, r).total.gross)}</span>'))
   assert.ok(src.includes("{rl.vatRateEstimated ? '≈ ' : ''}{money(creditNoteAmounts(moneyOrder, r).perLine[rlIdx].gross)}"))
-  assert.ok(src.includes('const drift = result.recordedNetForeign != null && Math.abs(result.recordedNetForeign - request.total.net) > 0.005'))
+  // The server's figure on drift: the notice is worked out by refundResultNotice (tested in refund-closing.test.ts) and shown when it says anything.
+  assert.ok(src.includes('recordedNet: result.recordedNetForeign,'))
+  assert.ok(src.includes('closingGross: result.closingGrossForeign,'))
+  assert.ok(src.includes('if (result.warning || driftNote || exchangeNote) {'))
   assert.ok(src.includes('{request.discountReversal.net !== 0 && ('))
 })
 
