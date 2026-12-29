@@ -199,6 +199,21 @@ test('supplier, landed cost and COGS reports', { skip }, async (t) => {
       },
       include: { lines: true },
     })
+    // These dispatches are seeded without allocations or shipment snapshots: removed again, so nothing that checks the whole database sees them.
+    t.after(async () => {
+      const products = [x.id, y.id, z.id]
+      await db.$transaction(async (tx) => {
+        await tx.cogsEntry.deleteMany({ where: { costLayer: { productId: { in: products } } } })
+        await tx.stockMovement.deleteMany({ where: { productId: { in: products } } })
+      })
+      await db.costLayer.deleteMany({ where: { productId: { in: products } } })
+      await db.shipmentLine.deleteMany({ where: { shipment: { orderId: order.id } } })
+      await db.shipment.deleteMany({ where: { orderId: order.id } })
+      await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: order.id } } })
+      await db.salesOrderRefund.deleteMany({ where: { orderId: order.id } })
+      await db.salesOrderLine.deleteMany({ where: { orderId: order.id } })
+      await db.salesOrder.delete({ where: { id: order.id } })
+    })
     const kitLine = order.lines.find((line) => line.productId === kit.id)!
     const ownLine = order.lines.find((line) => line.productId === x.id)!
     const shipment = await db.shipment.create({ data: { orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: at('2019-05-03T10:00:00Z') } })
