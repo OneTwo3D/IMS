@@ -1391,6 +1391,8 @@ type DispatchCostEvidence = {
   fullyCosted: Set<string>
   /** Orders carrying a dispatch costed BEYOND its own quantity. Withheld, and separately named. */
   inconsistent: Set<string>
+  /** Orders carrying a dispatch costed for less than it moved. */
+  short: Set<string>
 }
 
 function dispatchCostEvidenceByOrder(
