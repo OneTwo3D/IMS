@@ -114,7 +114,6 @@ export function PublishBar(props: PublishBarProps) {
             </dd>
           </div>
           {editor.masters.content === 'ims' ? null : <p className="text-muted-foreground">Read only: WooCommerce is the master of whether shop lists show the product (group content).</p>}
-          <p role="status" className="text-warning-ink empty:sr-only">{ignored}</p>
           <div className={row}>
             <dt>Checks</dt>
             <dd>
@@ -124,6 +123,7 @@ export function PublishBar(props: PublishBarProps) {
             </dd>
           </div>
         </dl>
+        <p role="status" className="text-sm text-warning-ink empty:sr-only">{ignored}</p>
         <div className="flex flex-wrap gap-2 empty:hidden">
           {waiting.publishable ? <ToneBadge tone="warning">Changes waiting</ToneBadge> : null}
           {editor.hidden ? <ToneBadge tone="warning">Hidden by a person</ToneBadge> : null}

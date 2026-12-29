@@ -225,7 +225,9 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
     <div ref={root} className="space-y-2" data-rich-text={label} id={id} tabIndex={id ? -1 : undefined}>
       <div role="group" aria-label={`Formatting of ${label}`} className="flex flex-wrap items-center gap-1 border-b pb-2">
         {/* A menu, not a select: a closed select that changes with every arrow key would format the text at each step. */}
+        {/* The command waits until the menu has gone: while it is there it takes the focus back from the text. */}
         <DropdownMenu
+          onOpenChange={(open) => { if (open) { remember(); chosenStyle.current = null } }}
           onOpenChangeComplete={(open) => {
             const tag = chosenStyle.current
             if (open || !tag) return
@@ -339,7 +341,6 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
               <li key={picture.id}>
                 <button
                   type="button"
-                  aria-label={`Insert ${picture.name}`}
                   disabled={!picture.src}
                   className="flex w-full flex-col items-center gap-1 rounded border p-1 text-xs disabled:opacity-50"
                   onClick={() => {
@@ -351,6 +352,8 @@ export function RichTextField({ label, value, onChange, disabled = false, id, ta
                 >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={picture.thumb} alt="" width={80} height={80} className="h-20 w-20 object-contain" />
+                  {/* The name of the button holds what is read on it, after what it does. */}
+                  <span className="sr-only">Insert {picture.name}: </span>
                   <span className="break-all text-muted-foreground">{picture.alt || `No alt text in ${language}`}</span>
                 </button>
               </li>

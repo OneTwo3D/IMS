@@ -357,6 +357,8 @@ jobs:
       E2E_RETRIES: "1"
       # The spec adds pictures; the folder is made by the step before the run.
       PRODUCT_MEDIA_STORAGE_DIR: /tmp/ims-product-media
+      # A description can name a picture only by a public https address; nothing is served there.
+      PRODUCT_MEDIA_PUBLIC_BASE_URL: https://media.e2e.invalid
     services:
       postgres:
         image: postgres:14.13

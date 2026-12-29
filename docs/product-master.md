@@ -240,7 +240,7 @@ Whoever starts the import reads them before `--apply`. "Shop" means the fix is m
 
 Code: `lib/domain/product-master/media/`. Table: `product_media`, one row per file. A picture or download belongs to one product.
 
-**Two settings of the installation**, both environment variables. `PRODUCT_MEDIA_STORAGE_DIR` is an absolute folder that exists and that IMS can write; without it nothing is stored (`not_configured`), and there is no default. `PRODUCT_MEDIA_PUBLIC_BASE_URL` is the address under which that folder is served to the public. IMS only writes the folder: it uploads nowhere and does not serve the public copy. Without the public address `publicMediaUrl` throws `ProductMediaNotConfigured` (code `public_address_not_set`).
+**Two settings of the installation**, both environment variables. `PRODUCT_MEDIA_STORAGE_DIR` is an absolute folder that exists and that IMS can write; without it nothing is stored (`not_configured`), and there is no default. `PRODUCT_MEDIA_PUBLIC_BASE_URL` is the address under which that folder is served to the public. IMS only writes the folder: it uploads nowhere and does not serve the public copy. Without the public address `publicMediaUrl` throws `ProductMediaNotConfigured` (code `public_address_not_set`). The product editor's **Insert picture** writes this address into a description (the largest stored copy up to 960 pixels, https only: the cleaning of texts drops any other, so without one the button is off). Deleting that picture later does not rewrite the text.
 
 **What is accepted.** The type is decided from the bytes, never from the file name or the declared type.
 
