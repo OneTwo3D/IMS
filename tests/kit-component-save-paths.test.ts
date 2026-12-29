@@ -27,10 +27,22 @@ const tx: Record<string, unknown> = {
 }
 const db: Record<string, unknown> = {
   ...tx,
-  product: { findUnique: async () => ({ sku: 'KIT-1', type: storedType }), findMany: async () => [] },
+  product: {
+    findUnique: async () => ({ sku: 'KIT-1', type: storedType }),
+    // The recipe graph of the panel kit, as the bundle figure reads it: the node with its parts, then its version again.
+    findMany: async (args?: { where?: { id?: { in?: string[] }; lifecycleStatus?: string } }) => {
+      if (args?.where?.lifecycleStatus || !args?.where?.id?.in?.includes('kit-panel')) return []
+      return [{
+        id: 'kit-panel',
+        type: 'KIT',
+        fulfillmentGraphVersion: 0,
+        productComponents: panelComponents.map((c) => ({ componentId: c.componentId, qty: c.qty, component: { sku: c.component.sku, type: c.component.type, oversellAllowed: false } })),
+      }]
+    },
+  },
   productionOrder: { findMany: async () => [] },
   productComponent: { findMany: async (args: { where: { productId: string } }) => (args.where.productId === 'kit-panel' ? panelComponents : []) },
-  warehouse: { findMany: async () => [{ id: 'A', code: 'A', name: 'A' }] },
+  warehouse: { findMany: async () => [{ id: 'A', code: 'A', name: 'A', type: 'STANDARD', availableForSale: true }] },
   stockLevel: { findMany: async () => panelStock },
   $transaction: async (fn: (t: unknown) => unknown) => fn(tx),
 }
