@@ -4,6 +4,7 @@ import { db } from '@/lib/db'
 import { planPublication, planTakeOff, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff, type TakeOffPlan } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
+import { IMAGE_WIDTHS, publicMediaUrl } from './media/naming'
 import { setCatalogueVisible, setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
 import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
 import { checkSeo, type SeoFinding } from './seo/checks'
@@ -48,7 +49,8 @@ export type ProductData = {
   customsDescription: string | null
   oversellAllowed: boolean
   webshopPreorder: boolean
-  variants: { id: string; sku: string; name: string; status: ProductData['status']; salesPrice: string | null; salePrice: string | null; barcode: string | null }[]
+  /** `taxInclusive`: each variant has its own VAT basis. */
+  variants: { id: string; sku: string; name: string; status: ProductData['status']; salesPrice: string | null; salePrice: string | null; taxInclusive: boolean; barcode: string | null }[]
   components: { id: string; sku: string; name: string; qty: string }[]
 }
 export type ProductEditor = {
@@ -71,7 +73,8 @@ export type ProductEditor = {
   /** The successor, so that the screen can name it; null where there is none. */
   successor: { id: string; sku: string; name: string } | null
   /** `name`: the stored file's name. `width`, of a picture: which smaller copies there are. */
-  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; name: string; bytes: number; width: number | null; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[] }[] }
+  /** `publicUrl`, of a picture: the https address a description may name, or null where the installation has none. */
+  media: { version: number; items: { id: string; kind: 'image' | 'download'; position: number; name: string; bytes: number; width: number | null; alt: LocaleTexts; title: LocaleTexts; shareIn: ShopLocale[]; publicUrl: string | null }[] }
 }
 
 const NO_PRODUCT = { ok: false, code: 'not_found', message: 'There is no such product.' } as const
@@ -100,7 +103,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
         id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true,
         lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, barcode: true, mpn: true, weight: true, widthCm: true, heightCm: true, depthCm: true,
         hsCode: true, countryOfOrigin: true, customsDescription: true, oversellAllowed: true, webshopPreorder: true,
-        variants: { orderBy: { sku: 'asc' }, select: { id: true, sku: true, name: true, lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, barcode: true } },
+        variants: { orderBy: { sku: 'asc' }, select: { id: true, sku: true, name: true, lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
         productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true } } } },
       },
     })
@@ -162,10 +165,25 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
         items: media.map((row) => ({
           id: row.id, kind: row.kind as 'image' | 'download', position: row.position, name: row.storageKey.slice(row.storageKey.lastIndexOf('/') + 1), bytes: row.bytes, width: row.width,
           alt: row.alt as LocaleTexts, title: row.title as LocaleTexts,
+          publicUrl: row.kind === 'image' ? textPictureAddress(row) : null,
           shareIn: SHOP_LOCALES.filter((locale) => (copies.find((copy) => copy.locale === locale)?.seo as { shareImageMediaId?: string } | undefined)?.shareImageMediaId === row.id),
         })),
       },
     },
+  }
+}
+
+/**
+ * The address a picture is named by inside a description: the largest stored copy up to 960 pixels, under the public address. Only https: the cleaning of texts drops any other, and a path
+ * of the IMS would not load for the public.
+ */
+function textPictureAddress(media: { storageKey: string; width: number | null }): string | null {
+  const width = [...IMAGE_WIDTHS].reverse().find((each) => each <= 960 && each <= (media.width ?? 0))
+  try {
+    const url = publicMediaUrl(media, width)
+    return url.startsWith('https://') ? url : null
+  } catch {
+    return null
   }
 }
 
@@ -175,7 +193,7 @@ const text = (value: Decimalish) => (value === null ? null : value.toString())
 function dataOf(product: {
   lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; taxCategory: ProductData['taxCategory']; barcode: string | null; mpn: string | null
   weight: Decimalish; widthCm: Decimalish; heightCm: Decimalish; depthCm: Decimalish; hsCode: string | null; countryOfOrigin: string | null; customsDescription: string | null; oversellAllowed: boolean; webshopPreorder: boolean
-  variants: { id: string; sku: string; name: string; lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; barcode: string | null }[]
+  variants: { id: string; sku: string; name: string; lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; barcode: string | null }[]
   productComponents: { qty: { toString(): string }; component: { id: string; sku: string; name: string } }[]
 }): ProductData {
   return {
@@ -196,7 +214,7 @@ function dataOf(product: {
     oversellAllowed: product.oversellAllowed,
     webshopPreorder: product.webshopPreorder,
     variants: product.variants.map((variant) => ({
-      id: variant.id, sku: variant.sku, name: variant.name, status: variant.lifecycleStatus, salesPrice: text(variant.salesPriceBase), salePrice: text(variant.salePriceBase), barcode: variant.barcode,
+      id: variant.id, sku: variant.sku, name: variant.name, status: variant.lifecycleStatus, salesPrice: text(variant.salesPriceBase), salePrice: text(variant.salePriceBase), taxInclusive: variant.salesPriceTaxInclusive, barcode: variant.barcode,
     })),
     components: product.productComponents.map((row) => ({ ...row.component, qty: row.qty.toString() })),
   }

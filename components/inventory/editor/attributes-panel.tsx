@@ -153,6 +153,7 @@ export function AttributesPanel({ taxonomy, locale, drafts, onDraft, pending, re
                 <Button type="button" size="sm" variant="ghost" aria-label={`Remove ${attribute.label}`} focusableWhenDisabled disabled={pending} onClick={() => (held.length > 0 ? setRemoving(attribute) : onDraft(id, undefined))}>Remove</Button>
               )}
               {changed ? <span className="text-xs text-warning-ink">Not saved</span> : null}
+              {changed && entries.length === 0 ? <span className="text-xs text-muted-foreground">{variation ? 'A value is needed: choose one of the parent’s.' : 'To empty it, use Remove.'}</span> : null}
             </div>
           </fieldset>
         )

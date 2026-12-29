@@ -16,7 +16,14 @@ import { mediaKey, size, storedMediaText, thumbnail, type MediaItem, type MediaS
  * THE PICTURES: the first is the product picture, the rest the gallery. The same files in every language, each with an alt text per language. Files are added, moved and removed at once;
  * a text is saved with its own button.
  */
-export type PictureProps = Omit<MediaSectionProps, 'kind'>
+export type PictureProps = Omit<MediaSectionProps, 'kind'> & {
+  /** What the last action answered. While a dialog is open nothing behind it can be seen or heard, so the dialogs say it. */
+  message: string | null
+  /** An action that got no answer: said in the dialogs, the Publish box says it outside them. */
+  failure?: string | null
+  /** A dialog is opened: what was said before is not about it. */
+  onOpen: () => void
+}
 
 const picturesOf = (items: readonly MediaItem[]) => items.filter((item) => item.kind === 'image')
 
@@ -53,6 +60,16 @@ function Upload({ label, pending, onUpload, className, children }: { label: stri
   )
 }
 
+/** The answers of the actions, inside a dialog. */
+function Answers({ message, error, failure }: Pick<PictureProps, 'message' | 'error' | 'failure'>) {
+  return (
+    <>
+      <p role="status" className="text-sm">{message}</p>
+      {[error, failure].map((each) => (each ? <p key={each} role="alert" className="text-sm text-destructive">{each}</p> : null))}
+    </>
+  )
+}
+
 function ReadOnlyNote({ filesReadOnly, textsReadOnly, locale }: Pick<PictureProps, 'filesReadOnly' | 'textsReadOnly' | 'locale'>) {
   return (
     <>
@@ -71,7 +88,7 @@ export function PictureDetails(props: PictureProps & { item: MediaItem }) {
   const draft = drafts[mediaKey(item.id, locale)]
   const stored = storedMediaText(item, locale)
   const id = `media-${item.id}`
-  const move = (to: number) => props.onOrder(movedOrder(items, item.id, to))
+  const move = (to: number) => props.onOrder(movedOrder(items, item.id, to), item.id)
   const keep = { focusableWhenDisabled: true, className: 'aria-disabled:pointer-events-none aria-disabled:opacity-50' } as const
   return (
     <div className="grid gap-3 sm:grid-cols-[10rem_minmax(0,1fr)]">
@@ -83,7 +100,7 @@ export function PictureDetails(props: PictureProps & { item: MediaItem }) {
           <span className="text-muted-foreground"> ({size(item.bytes)}){item.shareIn.length > 0 ? `, share picture in ${item.shareIn.map((each) => LANGUAGE_NAMES[each]).join(', ')}` : ''}</span>
         </p>
         <ReadOnlyNote filesReadOnly={filesReadOnly} textsReadOnly={textsReadOnly} locale={locale} />
-        {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p> : null}
+        <Answers message={props.message} error={props.error} failure={props.failure} />
         <div className="space-y-1">
           <Label htmlFor={id}>Alt text ({LANGUAGE_NAMES[locale]})</Label>
           <Input id={id} value={draft?.value ?? stored} disabled={textsReadOnly} onChange={(event) => props.onText(item, event.target.value)} />
@@ -136,26 +153,47 @@ function PictureDialog({ openId, onClose, ...props }: PictureProps & { openId: s
   )
 }
 
+/** The body of "Change the product picture": another picture of the gallery, or a new one. */
+export function ChoosePicture(props: PictureProps & { onChosen: () => void }) {
+  const pictures = picturesOf(props.items)
+  return (
+    <>
+      {pictures.length > 1 ? <p className="text-sm">A picture of the gallery becomes the product picture.</p> : <p className="text-sm">A new picture is added to the gallery first, and chosen here.</p>}
+      <Answers message={props.message} error={props.error} failure={props.failure} />
+      <div className="flex flex-wrap gap-2">
+        {pictures.slice(1).map((item) => (
+          <button key={item.id} type="button" className="rounded border p-0.5" aria-label={`Make ${item.name} the product picture`} disabled={props.pending} onClick={() => { props.onChosen(); props.onOrder(movedOrder(props.items, item.id, 0), item.id) }}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={thumbnail(item)} alt="" width={80} height={80} className="h-20 w-20 object-contain" />
+          </button>
+        ))}
+        <Upload label="Add a new picture" pending={props.pending} onUpload={props.onUpload} className="flex h-20 w-20 items-center justify-center rounded border border-dashed"><Plus aria-hidden="true" /></Upload>
+      </div>
+    </>
+  )
+}
+
 /** The first picture, large. */
 export function ProductPicture(props: PictureProps) {
   const pictures = picturesOf(props.items)
   const main = pictures[0]
   const [open, setOpen] = useState<string | null>(null)
   const [choosing, setChoosing] = useState(false)
+  const show = (id: string) => { props.onOpen(); setOpen(id) }
   return (
     <div className="space-y-2">
       <ReadOnlyNote filesReadOnly={props.filesReadOnly} textsReadOnly={props.textsReadOnly} locale={props.locale} />
       {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p> : null}
       {main ? (
         <>
-          <button type="button" className="block w-full rounded-md" aria-label={`Picture 1 of ${pictures.length}, ${main.name}`} onClick={() => setOpen(main.id)}>
+          <button type="button" className="block w-full rounded-md" aria-label={`Picture 1 of ${pictures.length}, ${main.name}`} onClick={() => show(main.id)}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={thumbnail(main)} alt={altOf(main, props)} width={256} height={256} className="mx-auto max-h-64 w-full object-contain" />
           </button>
           {typedFor(main, props.drafts) ? <p className="text-xs text-warning-ink">{NOT_SAVED}</p> : null}
           <p className="flex flex-wrap gap-3 text-sm">
-            {props.filesReadOnly ? null : <button type="button" className="underline" onClick={() => setChoosing(true)}>Change picture</button>}
-            <button type="button" className="underline" onClick={() => setOpen(main.id)}>Alt text</button>
+            {props.filesReadOnly ? null : <button type="button" className="underline" onClick={() => { props.onOpen(); setChoosing(true) }}>Change picture</button>}
+            <button type="button" className="underline" onClick={() => show(main.id)}>Alt text</button>
           </p>
         </>
       ) : (
@@ -170,16 +208,7 @@ export function ProductPicture(props: PictureProps) {
           <DialogHeader>
             <DialogTitle>Change the product picture</DialogTitle>
           </DialogHeader>
-          {pictures.length > 1 ? <p className="text-sm">A picture of the gallery becomes the product picture.</p> : <p className="text-sm">A new picture is added to the gallery first, and chosen here.</p>}
-          <div className="flex flex-wrap gap-2">
-            {pictures.slice(1).map((item) => (
-              <button key={item.id} type="button" className="rounded border p-0.5" aria-label={`Make ${item.name} the product picture`} disabled={props.pending} onClick={() => { setChoosing(false); props.onOrder(movedOrder(props.items, item.id, 0)) }}>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={thumbnail(item)} alt="" width={80} height={80} className="h-20 w-20 object-contain" />
-              </button>
-            ))}
-            <Upload label="Add a new picture" pending={props.pending} onUpload={props.onUpload} className="flex h-20 w-20 items-center justify-center rounded border border-dashed"><Plus aria-hidden="true" /></Upload>
-          </div>
+          <ChoosePicture {...props} onChosen={() => setChoosing(false)} />
         </DialogContent>
       </Dialog>
     </div>
@@ -191,7 +220,8 @@ export function Gallery(props: PictureProps) {
   const pictures = picturesOf(props.items)
   const others = pictures.slice(1)
   const [open, setOpen] = useState<string | null>(null)
-  const [announcement, setAnnouncement] = useState('')
+  /** A move asked for while another is being saved is said, not dropped without a word. */
+  const [ignored, setIgnored] = useState('')
   const dragged = useRef<string | null>(null)
   /** A thumbnail moved by the keyboard keeps the focus when the new order arrives. */
   const focus = useRef<string | null>(null)
@@ -206,17 +236,22 @@ export function Gallery(props: PictureProps) {
   function move(item: MediaItem, to: number) {
     // Position 0 is the product picture: a picture of the gallery is moved among the gallery.
     const place = Math.max(1, Math.min(to, pictures.length - 1))
-    if (props.pending || pictures[place]?.id === item.id) return
-    props.onOrder(movedOrder(props.items, item.id, place))
-    setAnnouncement(`${item.name} moved to position ${place + 1} of ${pictures.length}.`)
+    if (pictures[place]?.id === item.id) return false
+    if (props.pending) {
+      setIgnored(`${item.name} was not moved, because the last change was still being saved. It can be moved again.`)
+      return false
+    }
+    setIgnored('')
+    props.onOrder(movedOrder(props.items, item.id, place), item.id)
+    return true
   }
   function keys(event: KeyboardEvent, item: MediaItem, index: number) {
     const step = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0
     if (!event.altKey || step === 0 || props.filesReadOnly) return
     // Alt and an arrow is the browser's Back elsewhere: not here.
     event.preventDefault()
-    focus.current = item.id
-    move(item, index + step)
+    // Only a move that starts moves the focus: a mark left behind would pull it here after the next action.
+    if (move(item, index + step)) focus.current = item.id
   }
   function drop(event: DragEvent, index: number) {
     event.preventDefault()
@@ -227,7 +262,6 @@ export function Gallery(props: PictureProps) {
 
   return (
     <div className="space-y-2">
-      <ReadOnlyNote filesReadOnly={props.filesReadOnly} textsReadOnly={props.textsReadOnly} locale={props.locale} />
       {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p> : null}
       <ul ref={list} className="grid grid-cols-4 gap-2">
         {others.map((item, at) => {
@@ -242,9 +276,10 @@ export function Gallery(props: PictureProps) {
                 aria-keyshortcuts={props.filesReadOnly ? undefined : 'Alt+ArrowLeft Alt+ArrowRight'}
                 title={item.name}
                 className="relative block w-full rounded border p-0.5"
-                onClick={() => setOpen(item.id)}
+                onClick={() => { props.onOpen(); setOpen(item.id) }}
                 onKeyDown={(event) => keys(event, item, index)}
                 onDragStart={(event) => { dragged.current = item.id; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', item.id) }}
+                onDragEnd={() => { dragged.current = null }}
                 onDragOver={(event) => { if (dragged.current) event.preventDefault() }}
                 onDrop={(event) => drop(event, index)}
               >
@@ -261,7 +296,7 @@ export function Gallery(props: PictureProps) {
           </li>
         )}
       </ul>
-      <p aria-live="polite" className="sr-only">{announcement}</p>
+      <p role="status" className="text-xs text-warning-ink empty:sr-only">{ignored}</p>
       <p className="text-xs text-muted-foreground">
         {props.filesReadOnly ? 'Click a picture for its alt text.' : 'Drag to reorder, or Alt with an arrow key. Click a picture for its alt text. At most 10 MB each.'}
       </p>

@@ -335,6 +335,9 @@ function toRow(entry: AttributeAssignmentInput, attribute: { code: string; type:
 export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[], userId: string | undefined, door: Door = 'person', expected?: readonly AttributeAssignmentInput[]): Promise<TaxonomyResult<void>> {
   const parsed = assignmentSchema.safeParse(assignments)
   if (!parsed.success) return invalid(parsed.error)
+  // What the screen showed is read like what is to be stored: it comes from the browser too.
+  const seen = expected === undefined ? null : assignmentSchema.safeParse(expected)
+  if (seen && !seen.success) return invalid(seen.error)
   const named = [...new Set(parsed.data.map((entry) => entry.attributeId))].sort()
   const gate = await taxonomyGate(door)
   if (gate.now) return gate.now
@@ -378,8 +381,8 @@ export async function setProductAttributes(productId: string, assignments: Attri
       number: row.number?.toFixed() ?? null, yesNo: row.yesNo, linkedProductId: row.linkedProductId,
     }))
     const unchanged = canonicalRows(current) === canonicalRows([...wanted.values()])
-    if (expected && !unchanged) {
-      const shown = expected.map((entry) => {
+    if (seen && !unchanged) {
+      const shown = seen.data.map((entry) => {
         const attribute = attributes.get(entry.attributeId)
         return attribute ? toRow(entry, attribute, productId) : 'gone'
       }).filter((row) => row !== 'empty')

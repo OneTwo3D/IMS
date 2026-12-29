@@ -32,7 +32,8 @@ export type MediaSectionProps = {
   error: string | null
   onText: (item: MediaItem, value: string) => void
   onSaveText: (item: MediaItem) => void
-  onOrder: (orderedIds: string[]) => void
+  /** `movedId`: the one that was moved, said once the server has taken the order. */
+  onOrder: (orderedIds: string[], movedId: string) => void
   onDelete: (item: MediaItem) => void
   onUpload: (file: File) => void
 }
@@ -49,14 +50,12 @@ export function SectionMedia(props: MediaSectionProps) {
   const { items, locale, drafts, filesReadOnly, textsReadOnly, pending: disabled } = props
   const own = items.filter((item) => item.kind === 'download')
   const [deleting, setDeleting] = useState<MediaItem | null>(null)
-  const [announcement, setAnnouncement] = useState('')
   const file = useRef<HTMLInputElement>(null)
 
   function move(index: number, to: number) {
     const ids = own.map((item) => item.id)
     ids.splice(to, 0, ...ids.splice(index, 1))
-    props.onOrder([...items.filter((item) => item.kind !== 'download').map((item) => item.id), ...ids])
-    setAnnouncement(`${own[index].name} moved to position ${to + 1} of ${ids.length}.`)
+    props.onOrder([...items.filter((item) => item.kind !== 'download').map((item) => item.id), ...ids], own[index]!.id)
   }
 
   return (
@@ -97,7 +96,6 @@ export function SectionMedia(props: MediaSectionProps) {
           })}
         </ol>
       )}
-      <p aria-live="polite" className="sr-only">{announcement}</p>
       {filesReadOnly ? null : (
         <div className="space-y-1">
           <Label htmlFor="upload-download">Add a download</Label>

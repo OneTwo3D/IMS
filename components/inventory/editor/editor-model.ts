@@ -135,8 +135,8 @@ export function publishedText(published: readonly { productId: string; version: 
 }
 
 export const FIELD_LABELS: Record<string, string> = {
-  name: 'Name', slug: 'Address (slug)', shortDescription: 'Short description', description: 'Description', specs: 'Specifications', seo: 'Search and sharing',
-  'seo.titleOverride': 'Search title', 'seo.description': 'Search description', 'seo.shareImageMediaId': 'Share picture', 'seo.noindex': 'Hidden from search engines',
+  name: 'Name', slug: 'Address (slug)', shortDescription: 'Product short description', description: 'Product description', specs: 'Specifications', seo: 'Search engines (SEO)',
+  'seo.titleOverride': 'Title in search results', 'seo.description': 'Description in search results', 'seo.shareImageMediaId': 'Picture when shared', 'seo.noindex': 'Show in search engines',
   'seo.canonicalOverride': 'Canonical address', 'seo.focusKeyphrase': 'Focus keyphrase',
 }
 
@@ -146,7 +146,8 @@ const specLines = (specs: CopyFields['specs']) => specs.map((row) => `${row.labe
 export function differences(mine: CopyFields, stored: CopyFields): { field: string; label: string; mine: string; stored: string }[] {
   const flat = (fields: CopyFields): Record<string, string> => ({
     name: fields.name, slug: fields.slug, shortDescription: fields.shortDescription ?? '', description: fields.description ?? '', specs: specLines(fields.specs),
-    ...Object.fromEntries(Object.entries(fields.seo).map(([key, value]) => [`seo.${key}`, typeof value === 'boolean' ? (value ? 'yes' : 'no') : (value ?? '')])),
+    ...Object.fromEntries(Object.entries(fields.seo).map(([key, value]) => // `noindex` is said as the screen asks it, the other way round.
+      [`seo.${key}`, typeof value === 'boolean' ? (value === (key === 'noindex') ? 'no' : 'yes') : (value ?? '')])),
   })
   const [a, b] = [flat(mine), flat(stored)]
   return Object.keys(a).filter((field) => a[field] !== b[field]).map((field) => ({ field, label: FIELD_LABELS[field] ?? field, mine: a[field], stored: b[field] }))
@@ -227,12 +228,17 @@ export function discontinuedProblem(discontinued: ProductEditor['discontinued'])
 
 export type Finding = { code: string; severity: 'block' | 'warn'; detail: string }
 
-/** The id of the field a finding of the SEO check is about. */
-export function findingField(code: string): string {
+type Pictures = { items: readonly { id: string; kind: string; alt: Partial<Record<ShopLocale, string>> }[]; locale: ShopLocale }
+
+/** The id of the field a finding of the SEO check is about. A missing alt text is the product picture's where that one has none, else the gallery's. */
+export function findingField(code: string, pictures?: Pictures): string {
   if (code.startsWith('title_')) return 'copy-title'
   if (code.startsWith('description_')) return 'copy-search-description'
   if (code.startsWith('canonical_')) return 'copy-canonical'
-  if (code === 'alt_missing') return 'box-gallery-title'
+  if (code === 'alt_missing') {
+    const main = pictures?.items.find((item) => item.kind === 'image')
+    return main && !main.alt[pictures!.locale] ? 'box-picture-title' : 'box-gallery-title'
+  }
   if (code === 'no_internal_link') return 'field-description'
   return 'copy-title'
 }
@@ -257,4 +263,21 @@ export function boxNotes(names: readonly string[], state: { fields: CopyFields; 
   const refused = names.some((name) => state.refused.has(name))
   const blocked = state.findings.some((finding) => finding.severity === 'block' && names.some((name) => FIELDS_OF[name]?.includes(findingField(finding.code))))
   return [changed ? 'not saved' : null, refused ? 'refused' : null, blocked ? 'blocked by a check' : null].filter((note): note is string => note !== null)
+}
+
+/** What the "Product picture" or the "Gallery" box says while it is closed, each of its own pictures. `refused`: an action started there was refused. */
+export function pictureNotes(box: 'picture' | 'gallery', state: Pictures & { drafts: Record<string, unknown>; refused: boolean; findings: readonly Finding[] }): string[] {
+  const images = state.items.filter((item) => item.kind === 'image')
+  const own = box === 'picture' ? images.slice(0, 1) : images.slice(1)
+  const typed = own.some((item) => Object.keys(state.drafts).some((key) => key.startsWith(`${item.id}:`)))
+  const blocked = state.findings.some((finding) => finding.severity === 'block' && finding.code === 'alt_missing') && findingField('alt_missing', state) === `box-${box}-title`
+  return [typed ? 'not saved' : null, state.refused ? 'refused' : null, blocked ? 'blocked by a check' : null].filter((note): note is string => note !== null)
+}
+
+/** What is said once the server has taken a new order. */
+export function movedText(items: readonly { id: string; kind: string; name: string }[], orderedIds: readonly string[], movedId: string): string {
+  const moved = items.find((item) => item.id === movedId)
+  if (!moved) return 'Moved.'
+  const own = orderedIds.filter((id) => items.find((item) => item.id === id)?.kind === moved.kind)
+  return `${moved.name} moved to position ${own.indexOf(movedId) + 1} of ${own.length}.`
 }

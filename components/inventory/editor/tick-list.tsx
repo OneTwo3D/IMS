@@ -24,7 +24,7 @@ export function TickList({ label, items, selected, onToggle, extra }: {
       {shown.length === 0 ? <p className="text-sm text-muted-foreground">Nothing found.</p> : (
         <ul className="max-h-64 overflow-y-auto">
           {shown.map((item) => (
-            <li key={item.id} className="flex min-h-8 flex-wrap items-center gap-x-2 text-sm">
+            <li key={item.id} className="flex min-h-8 items-center gap-x-2 text-sm">
               <label className="flex min-w-0 items-center gap-2 py-1">
                 <input type="checkbox" className="h-4 w-4 shrink-0" checked={selected.includes(item.id)} onChange={(event) => onToggle(item.id, event.target.checked)} />
                 <span className="min-w-0 break-words">{item.name}</span>

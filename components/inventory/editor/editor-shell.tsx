@@ -15,13 +15,13 @@ import type { ProductEditor } from '@/lib/domain/product-master/editor'
 import type { AttributeAssignmentInput } from '@/lib/domain/product-master/taxonomy/attributes'
 import type { ProductTaxonomy } from '@/lib/domain/product-master/taxonomy/of-product'
 
-import { attributeDraftChanged, type AttributeDraft } from './attribute-drafts'
+import { unsavedAttributes, type AttributeDraft } from './attribute-drafts'
 import { AttributesPanel } from './attributes-panel'
 import { Box } from './box'
 import { ConflictPanel } from './conflict-panel'
 import { DiscontinuedRuleForm } from './discontinued-rule'
 import {
-  afterSave, boxNotes, carried, conflicting, differences, discontinuedChanged, discontinuedProblem, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, pickAfterSave, plainRefusal, publishedText, rebased, refusedFields, unsavedOf, type Finding, type RulePick, type ShellDraft,
+  afterSave, boxNotes, carried, conflicting, differences, discontinuedChanged, discontinuedProblem, draftAfter, fieldsOfCopy, LANGUAGE_NAMES, movedText, pickAfterSave, pictureNotes, plainRefusal, publishedText, rebased, refusedFields, unsavedOf, type Finding, type RulePick, type ShellDraft,
 } from './editor-model'
 import { FromProductPanel } from './from-product-panel'
 import { Gallery, ProductPicture } from './gallery'
@@ -41,17 +41,23 @@ import { useUnsavedWarning } from './use-unsaved-warning'
 
 const NO_ANSWER = 'The action did not get an answer, and what is typed here is still here. Where you have been signed out, signing in again in another tab and repeating it here works.'
 
+/** Where an action on a file was started, which is where its refusal is said. */
+type MediaBox = 'picture' | 'gallery' | 'download'
+
 const ALSO = { texts: 'texts', media: 'pictures and downloads', taxonomy: 'brand, categories, tags or attributes', product: 'visibility or the discontinued rule' } as const
 
 /**
  * The product editor. What is typed is kept here, one draft per language, so that changing language loses nothing; everything else is what the server read (the actions revalidate the
  * page, and a refusal that says the data moved reads it again).
  */
-export function EditorShell({ editor, currency, categories, taxonomy }: {
+export function EditorShell({ editor, currency, categories, taxonomy, categoriesRefused, taxonomyRefused }: {
   editor: ProductEditor
   currency: string
   categories: Omit<ProductCategoriesProps, 'productId' | 'readOnly'> | null
   taxonomy: ProductTaxonomy | null
+  /** Why there is nothing to show of them, where the read was refused. */
+  categoriesRefused?: string
+  taxonomyRefused?: string
 }) {
   const router = useRouter()
   // A page's policy is the one of the document it arrived in, and only the editor's own lets it frame the preview: reached by a navigation inside the application, it is loaded anew. At
@@ -69,7 +75,9 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
   const [error, setError] = useState<string | null>(null)
   /** The fields the last refusal named: their boxes say so while closed. */
   const [refusedIn, setRefusedIn] = useState<ReadonlySet<string>>(new Set())
-  const [mediaError, setMediaError] = useState<{ kind: MediaItem['kind']; message: string } | null>(null)
+  const [mediaError, setMediaError] = useState<{ from: MediaBox; message: string } | null>(null)
+  /** A new order the server has taken, said to whoever cannot see it. */
+  const [moved, setMoved] = useState<string | null>(null)
   const [findings, setFindings] = useState<readonly Finding[]>([])
   const [together, setTogether] = useState<AddressTaken[]>([])
   const [takeOff, setTakeOff] = useState<TakeOff | null>(null)
@@ -92,7 +100,7 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
   const inConflict = !waitingForSave && conflicting(draft, copy)
   const fields = draft?.fields ?? fieldsOfCopy(copy)
   const unsaved = unsavedOf({ drafts, copies: editor.copies, mediaDrafts, items: editor.media.items, discontinued: discontinuedChanged(rulePick, editor.discontinued) })
-  const attributesTyped = Object.values(attributeDrafts).some(attributeDraftChanged)
+  const attributesTyped = unsavedAttributes(attributeDrafts, taxonomy, editor.masters.taxonomy === 'ims')
   unsaved.page ||= attributesTyped
   // A saved draft that the page has caught up with is not waiting.
   for (const each of unsaved.languages) if (!draftOf(each)) unsaved.languages.delete(each)
@@ -145,6 +153,7 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
     setError(null)
     setRefusedIn(new Set())
     setMediaError(null)
+    setMoved(null)
     setFindings([])
     startTransition(async () => {
       try {
@@ -299,8 +308,9 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
     () => setMessage('Given back to the import: the next run brings the shop\'s text.'),
   )
 
-  const refusedMedia = (kind: MediaItem['kind']) => (result: CopyRefusal) => {
-    setMediaError({ kind, message: result.message })
+  const boxOf = (item: MediaItem): MediaBox => (item.kind !== 'image' ? 'download' : item.id === images[0]?.id ? 'picture' : 'gallery')
+  const refusedMedia = (from: MediaBox) => (result: CopyRefusal) => {
+    setMediaError({ from, message: result.message })
     if (result.code === 'conflict') router.refresh()
   }
   const forget = (key: string) => setMediaDrafts((current) => {
@@ -331,20 +341,27 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
         })
         setMessage('Saved.')
       },
-      refusedMedia(item.kind),
+      refusedMedia(boxOf(item)),
     )
   }
-  const order = (kind: MediaItem['kind']) => (ids: string[]) => run(() => reorderProductMedia(productId, ids, editor.media.version), () => router.refresh(), refusedMedia(kind))
-  const remove = (item: MediaItem) => run(
+  const order = (from: MediaBox) => (ids: string[], movedId: string) => run(
+    () => reorderProductMedia(productId, ids, editor.media.version),
+    () => {
+      router.refresh()
+      setMoved(movedText(editor.media.items, ids, movedId))
+    },
+    refusedMedia(from),
+  )
+  const remove = (from: MediaBox) => (item: MediaItem) => run(
     () => deleteProductMedia(productId, item.id),
     () => setMediaDrafts((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(`${item.id}:`)))),
-    refusedMedia(item.kind),
+    refusedMedia(from),
   )
-  const upload = (kind: MediaItem['kind'], file: File) => run(
+  const upload = (from: MediaBox, file: File) => run(
     async (): Promise<CopyResult<null>> => {
       const form = new FormData()
       form.set('productId', productId)
-      form.set('kind', kind)
+      form.set('kind', from === 'download' ? 'download' : 'image')
       form.set('file', file)
       const response = await fetch('/api/product-media', { method: 'POST', body: form })
       if (response.ok) return { ok: true, value: null }
@@ -355,7 +372,7 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
       router.refresh()
       setMessage('Added.')
     },
-    refusedMedia(kind),
+    refusedMedia(from),
   )
 
   const draftAttribute = (attributeId: string, next: AttributeDraft | undefined) => setAttributeDrafts((current) => {
@@ -400,20 +417,33 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
     pending,
     onText: typeMediaText,
     onSaveText: saveMediaText,
-    onDelete: remove,
+    message: pending ? null : (moved ?? message),
+    failure: error,
+    onOpen: () => {
+      setMessage(null)
+      setError(null)
+      setMediaError(null)
+      setMoved(null)
+    },
   }
-  const mediaOf = (kind: MediaItem['kind']) => ({
+  const mediaOf = (from: MediaBox) => ({
     ...media,
-    error: mediaError?.kind === kind ? mediaError.message : null,
-    onOrder: order(kind),
-    textsReadOnly: readOnly.has(kind === 'image' ? 'media.alt' : 'media.title'),
-    onUpload: (file: File) => upload(kind, file),
+    error: mediaError?.from === from ? mediaError.message : null,
+    onOrder: order(from),
+    onDelete: remove(from),
+    textsReadOnly: readOnly.has(from === 'download' ? 'media.title' : 'media.alt'),
+    onUpload: (file: File) => upload(from, file),
   })
 
   const notes = (names: readonly string[]) => boxNotes(names, { fields, stored: fieldsOfCopy(copy), typed: Boolean(draft) && !waitingForSave, refused: refusedIn, findings })
   const images = editor.media.items.filter((item) => item.kind === 'image')
-  const textsTyped = (kind: MediaItem['kind']) => editor.media.items.some((item) => item.kind === kind && Object.keys(mediaDrafts).some((key) => key.startsWith(`${item.id}:`)))
-  const mediaNotes = (kind: MediaItem['kind']) => [textsTyped(kind) ? 'not saved' : null, mediaError?.kind === kind ? 'refused' : null].filter((note): note is string => note !== null)
+  const boxed = (box: 'picture' | 'gallery') => pictureNotes(box, { items: editor.media.items, locale, drafts: mediaDrafts, refused: mediaError?.from === box, findings })
+  const downloadNotes = [
+    editor.media.items.some((item) => item.kind === 'download' && Object.keys(mediaDrafts).some((key) => key.startsWith(`${item.id}:`))) ? 'not saved' : null,
+    mediaError?.from === 'download' ? 'refused' : null,
+  ].filter((note): note is string => note !== null)
+  const textPictures = images.map((item) => ({ id: item.id, name: item.name, alt: item.alt[locale] ?? '', thumb: thumbnail(item), src: item.publicUrl }))
+  const refusedBox = (id: string, title: string, reason: string | undefined) => <Box id={id} title={title}><p className="text-sm text-muted-foreground">{reason}</p></Box>
   const ruleNotes = [discontinuedChanged(rulePick, editor.discontinued) ? 'not saved' : null, discontinuedProblem(editor.discontinued) ? 'to put right' : null].filter((note): note is string => note !== null)
 
   return (
@@ -459,7 +489,7 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
             ) : null}
             <NameAndAddress {...section} shopHost={editor.shopHost} />
             <Box id="description" title="Product description" notes={notes(['description'])}>
-              <RichTextField id="field-description" label="Long description" value={fields.description ?? ''} disabled={inConflict || readOnly.has('description')} onChange={(description) => edit({ ...fields, description: description || null })} />
+              <RichTextField id="field-description" label="Product description" tables pictures={textPictures} language={LANGUAGE_NAMES[locale]} value={fields.description ?? ''} disabled={inConflict || readOnly.has('description')} onChange={(description) => edit({ ...fields, description: description || null })} />
             </Box>
             <ProductData
               tabs={[
@@ -469,11 +499,13 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
                   content: <SeoPanel {...section} shopHost={editor.shopHost} findings={findings} pictures={images.map((item) => ({ id: item.id, label: item.alt[locale] || item.name, src: thumbnail(item) }))} />,
                 },
                 { id: 'specs', label: 'Specifications', notes: notes(['specs']), content: <SectionSpecs {...section} /> },
-                ...(taxonomy ? [{
+                {
                   id: 'attributes', label: 'Attributes', notes: [attributesTyped ? 'not saved' : null, attributeError ? 'refused' : null].filter((note): note is string => note !== null),
-                  content: <AttributesPanel taxonomy={taxonomy} locale={locale} drafts={attributeDrafts} onDraft={draftAttribute} pending={pending} readOnly={editor.masters.taxonomy !== 'ims'} error={attributeError} onSave={saveAttribute} />,
-                }] : []),
-                { id: 'downloads', label: 'Downloads', notes: mediaNotes('download'), content: <SectionMedia {...mediaOf('download')} /> },
+                  content: taxonomy
+                    ? <AttributesPanel taxonomy={taxonomy} locale={locale} drafts={attributeDrafts} onDraft={draftAttribute} pending={pending} readOnly={editor.masters.taxonomy !== 'ims'} error={attributeError} onSave={saveAttribute} />
+                    : <p className="text-sm text-muted-foreground">{taxonomyRefused}</p>,
+                },
+                { id: 'downloads', label: 'Downloads', notes: downloadNotes, content: <SectionMedia {...mediaOf('download')} /> },
                 {
                   id: 'discontinued', label: 'When discontinued', notes: ruleNotes,
                   content: (
@@ -496,19 +528,20 @@ export function EditorShell({ editor, currency, categories, taxonomy }: {
               ]}
             />
             <Box id="short" title="Product short description" notes={notes(['shortDescription'])}>
-              <RichTextField id="field-short-description" label="Short description" value={fields.shortDescription ?? ''} disabled={inConflict || readOnly.has('shortDescription')} onChange={(shortDescription) => edit({ ...fields, shortDescription: shortDescription || null })} />
+              <RichTextField id="field-short-description" label="Product short description" value={fields.shortDescription ?? ''} disabled={inConflict || readOnly.has('shortDescription')} onChange={(shortDescription) => edit({ ...fields, shortDescription: shortDescription || null })} />
             </Box>
           </div>
         </LanguagePanel>
 
         <div className="space-y-4 lg:col-start-2 lg:row-start-2">
-          <Box id="picture" title="Product picture" notes={mediaNotes('image')}><ProductPicture {...mediaOf('image')} /></Box>
-          <Box id="gallery" title="Gallery" count={Math.max(0, images.length - 1)} notes={mediaNotes('image')}><Gallery {...mediaOf('image')} /></Box>
-          {categories ? <ProductCategories productId={productId} readOnly={editor.masters.taxonomy !== 'ims'} {...categories} /> : null}
-          {taxonomy ? <ProductTags productId={productId} tags={taxonomy.tags} selected={taxonomy.tagIds} readOnly={editor.masters.taxonomy !== 'ims'} /> : null}
-          {taxonomy ? <ProductBrand productId={productId} brands={taxonomy.brands} brandId={taxonomy.brandId} readOnly={editor.masters.taxonomy !== 'ims'} /> : null}
+          <Box id="picture" title="Product picture" notes={boxed('picture')}><ProductPicture {...mediaOf('picture')} /></Box>
+          <Box id="gallery" title="Gallery" count={Math.max(0, images.length - 1)} notes={boxed('gallery')}><Gallery {...mediaOf('gallery')} /></Box>
+          {categories ? <ProductCategories productId={productId} readOnly={editor.masters.taxonomy !== 'ims'} {...categories} /> : refusedBox('categories', 'Categories', categoriesRefused)}
+          {taxonomy ? <ProductTags productId={productId} tags={taxonomy.tags} selected={taxonomy.tagIds} readOnly={editor.masters.taxonomy !== 'ims'} /> : refusedBox('tags', 'Tags', taxonomyRefused)}
+          {taxonomy ? <ProductBrand productId={productId} brands={taxonomy.brands} brandId={taxonomy.brandId} readOnly={editor.masters.taxonomy !== 'ims'} /> : refusedBox('brand', 'Brand', taxonomyRefused)}
         </div>
       </div>
+      <p role="status" className="sr-only">{moved}</p>
       <PublishDialog plans={publishing?.plans ?? null} again={publishing?.again ?? null} pending={pending} onPublish={confirmPublish} onCancel={() => setPublishing(null)} />
     </LanguageRoot>
   )

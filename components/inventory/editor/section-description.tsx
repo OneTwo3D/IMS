@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -19,6 +19,12 @@ export function NameAndAddress({ fields, onChange, readOnly, disabled = false, s
   const off = (field: string) => disabled || readOnly.has(field)
   // Open where there is no address yet, decided once: typing the address must not close what is being typed in.
   const [editing, setEditing] = useState(!fields.slug)
+  // "Edit" goes when it is pressed: the focus goes on to the field it opened.
+  const asked = useRef(false)
+  const slug = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (editing && asked.current) slug.current?.focus()
+  }, [editing])
   return (
     <div className="space-y-2">
       <Label htmlFor="copy-name" className="sr-only">Name</Label>
@@ -26,13 +32,13 @@ export function NameAndAddress({ fields, onChange, readOnly, disabled = false, s
       {editing ? (
         <div className="space-y-1">
           <Label htmlFor="copy-slug">Address (slug)</Label>
-          <Input id="copy-slug" value={fields.slug} disabled={off('slug')} aria-describedby="copy-slug-help" onChange={(event) => onChange({ ...fields, slug: event.target.value })} />
+          <Input id="copy-slug" ref={slug} value={fields.slug} disabled={off('slug')} aria-describedby="copy-slug-help" onChange={(event) => onChange({ ...fields, slug: event.target.value })} />
           <p id="copy-slug-help" className="text-xs text-muted-foreground">Lower case letters, digits and hyphens. A copy cannot be saved without one.</p>
         </div>
       ) : (
         <p className="text-sm text-muted-foreground">
           Address: {shopHost ?? 'the webshop'}/…/<strong className="break-all text-foreground">{fields.slug}</strong>{' '}
-          <button type="button" id="copy-slug-edit" className="underline" aria-label="Edit the address" disabled={off('slug')} onClick={() => setEditing(true)}>Edit</button>
+          <button type="button" id="copy-slug-edit" className="underline" aria-label="Edit the address" disabled={off('slug')} onClick={() => { asked.current = true; setEditing(true) }}>Edit</button>
         </p>
       )}
     </div>

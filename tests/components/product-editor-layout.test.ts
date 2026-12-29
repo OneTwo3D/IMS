@@ -80,7 +80,7 @@ test('the product tab’s facts are shown read only with the VAT basis, without 
   const data = productData({ salesPrice: '19.96', salePrice: null, taxInclusive: false, barcode: '1040000055', hsCode: '85312040', countryOfOrigin: 'CN', weight: '0.03', widthCm: '5', heightCm: '3', depthCm: '5', oversellAllowed: true })
   const markup = html(React.createElement(FromProductPanel, { product: editor().product, data, currency: 'GBP' }))
   const seen = text(markup)
-  for (const part of ['Regular price (GBP, ex VAT) 19.96', 'Sale price None', 'Barcode / EAN 1040000055', 'Weight 0.03 kg', 'Size (W × H × D) 5 × 3 × 5 cm', 'HS code 85312040', 'Country of origin CN', 'When out of stock Orders allowed', 'Status Active', 'Type Simple', 'SKU SKU-1']) {
+  for (const part of ['Regular price (GBP, ex VAT) 19.96', 'Sale price (GBP, ex VAT) None', 'Barcode / EAN 1040000055', 'Weight 0.03 kg', 'Size (W × H × D) 5 × 3 × 5 cm', 'HS code 85312040', 'Country of origin CN', 'When out of stock Orders allowed', 'Status Active', 'Type Simple', 'SKU SKU-1']) {
     assert.ok(seen.includes(part), `missing: ${part} in ${seen}`)
   }
   assert.doesNotMatch(seen, /cost/i)
@@ -90,7 +90,7 @@ test('the product tab’s facts are shown read only with the VAT basis, without 
 
 test('variants and kit components are listed likewise', async () => {
   const { FromProductPanel } = await import('@/components/inventory/editor/from-product-panel')
-  const data = productData({ variants: [{ id: 'v1', sku: 'V-1', name: 'Red', status: 'ACTIVE', salesPrice: '2', salePrice: null, barcode: null }], components: [{ id: 'c1', sku: 'C-1', name: 'Screw', qty: '4' }] })
+  const data = productData({ variants: [{ id: 'v1', sku: 'V-1', name: 'Red', status: 'ACTIVE', salesPrice: '2', salePrice: null, taxInclusive: false, barcode: null }], components: [{ id: 'c1', sku: 'C-1', name: 'Screw', qty: '4' }] })
   const markup = html(React.createElement(FromProductPanel, { product: { ...editor().product, type: 'VARIABLE' }, data, currency: 'GBP' }))
   assert.match(text(markup), /Variants.*V-1.*Red/)
   assert.match(text(markup), /Components.*C-1.*Screw.*4/)

@@ -18,6 +18,17 @@ export const markWords = ({ missing, stale, unsaved }: LanguageMarks): string[] 
 export const LanguageRoot = Tabs.Root
 export const LanguagePanel = Tabs.Panel
 
+/** What the closed box says: which language is being edited, and which have something typed and not saved or out of date. */
+export function languageNotes(locale: ShopLocale, copies: ProductEditor['copies'], unsaved: ReadonlySet<ShopLocale>): string[] {
+  return [
+    ...(locale === SOURCE_LOCALE ? [] : [`editing ${LANGUAGE_NAMES[locale]}`]),
+    ...SHOP_LOCALES.flatMap((entry) => {
+      const words = markWords({ missing: false, stale: Boolean(copies[entry]?.stale), unsaved: unsaved.has(entry) })
+      return words.length > 0 ? [`${LANGUAGE_NAMES[entry]}: ${words.join(', ')}`] : []
+    }),
+  ]
+}
+
 /** The languages as flags. A tab list of the surrounding `LanguageRoot`. */
 export function LanguageBox({ locale, onChange, copies, unsaved }: {
   locale: ShopLocale
@@ -33,7 +44,7 @@ export function LanguageBox({ locale, onChange, copies, unsaved }: {
   })
   const marked = entries.filter((each) => each.words.length > 0)
   return (
-    <Box id="languages" title="Languages" notes={locale === SOURCE_LOCALE ? [] : [`editing ${LANGUAGE_NAMES[locale]}`]}>
+    <Box id="languages" title="Languages" notes={languageNotes(locale, copies, unsaved)}>
       <Tabs.List aria-label="Language" className="grid grid-cols-4 gap-1">
         {entries.map(({ entry, words, label }) => (
           <Tabs.Tab key={entry} value={entry} aria-label={label} title={label} className="relative flex min-h-14 flex-col items-center justify-center gap-1 rounded-md border border-transparent px-1 py-1 text-xs aria-selected:border-primary aria-selected:bg-info-soft aria-selected:font-semibold">

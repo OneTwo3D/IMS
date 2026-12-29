@@ -10,12 +10,12 @@ import type { MediaItem } from '@/components/inventory/editor/section-media'
 const html = (element: React.ReactElement) => renderToStaticMarkup(element)
 const text = (markup: string) => markup.replace(/<!-- -->/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')
 const nothing = () => {}
-const picture = (id: string, over: Partial<MediaItem> = {}): MediaItem => ({ id, kind: 'image', position: 0, name: `${id}.webp`, bytes: 2048, width: 800, alt: {}, title: {}, shareIn: [], ...over })
+const picture = (id: string, over: Partial<MediaItem> = {}): MediaItem => ({ id, kind: 'image', position: 0, name: `${id}.webp`, bytes: 2048, width: 800, alt: {}, title: {}, shareIn: [], publicUrl: null, ...over })
 const file: MediaItem = { ...picture('manual'), kind: 'download', name: 'manual.pdf' }
 const items = [picture('one', { alt: { en: 'Front' } }), picture('two'), picture('three'), file]
 const base = {
   items, locale: 'en' as const, drafts: {}, filesReadOnly: false, textsReadOnly: false, pending: false, error: null,
-  onText: nothing, onSaveText: nothing, onOrder: nothing, onDelete: nothing, onUpload: nothing,
+  message: null, onOpen: nothing, onText: nothing, onSaveText: nothing, onOrder: nothing, onDelete: nothing, onUpload: nothing,
 }
 
 test('the first picture is the product picture, the others are the gallery, each a button that names it', async () => {
@@ -38,7 +38,9 @@ test('pictures the shop masters are not added, dragged or removed', async () => 
   const off = { ...base, filesReadOnly: true }
   const gallery = html(React.createElement(Gallery, off))
   assert.doesNotMatch(gallery, /Add a picture|draggable="true"/)
-  assert.match(text(gallery), /WooCommerce is the master of the pictures/)
+  // Said once, above, in the product picture's box.
+  assert.doesNotMatch(text(gallery), /WooCommerce is the master/)
+  assert.match(text(html(React.createElement(ProductPicture, off))), /WooCommerce is the master of the pictures/)
   assert.doesNotMatch(html(React.createElement(ProductPicture, off)), />Change picture</)
   const details = html(React.createElement(PictureDetails, { ...off, item: items[1]! }))
   assert.doesNotMatch(details, /Make main picture|Move earlier|Delete picture/)

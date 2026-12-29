@@ -61,11 +61,11 @@ test('tags and brand: a tick list and a choice that save at once; read only with
   assert.match(text(readOnly), /Read only: WooCommerce is the master.*Screen/)
   assert.doesNotMatch(inside(readOnly), /<input|<button|Klipper/)
   const brand = html(React.createElement(ProductBrand, { productId: 'p1', brands, brandId, readOnly: false }))
-  assert.match(brand, /<option value="b1" selected="">Bigtree<\/option>/)
+  assert.match(brand, /aria-pressed="true"[^>]*>Bigtree</)
   assert.match(text(brand), /saved at once/)
   const off = html(React.createElement(ProductBrand, { productId: 'p1', brands, brandId, readOnly: true }))
   assert.match(text(off), /Read only: WooCommerce is the master.*Bigtree/)
-  assert.doesNotMatch(inside(off), /<select/)
+  assert.doesNotMatch(inside(off), /<input|<button/)
 })
 
 test('attributes: each type has its own input, in English; saving is off until something is changed', async () => {

@@ -35,7 +35,8 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
         <p className="text-sm text-muted-foreground">SKU {product.sku}</p>
       </div>
       <ProductTabs productId={product.id} current="editor" />
-      <EditorShell editor={result.value} currency={currency} categories={categories.ok ? categories.value : null} taxonomy={taxonomy.ok ? taxonomy.value : null} />
+      <EditorShell editor={result.value} currency={currency} categories={categories.ok ? categories.value : null} taxonomy={taxonomy.ok ? taxonomy.value : null}
+        categoriesRefused={categories.ok ? undefined : categories.message} taxonomyRefused={taxonomy.ok ? undefined : taxonomy.message} />
     </div>
   )
 }

@@ -108,7 +108,7 @@ test('a refused address names the product that holds it and offers publishing bo
 
 test('the preview frame has the one sandbox token the staff pictures need and never scripts, and offers downloads outside it', async () => {
   const { PreviewFrame } = await import('@/components/inventory/editor/preview-frame')
-  const downloads = [{ id: 'm1', kind: 'download' as const, position: 0, name: 'manual.pdf', bytes: 10, width: null, alt: {}, title: { en: 'Manual' }, shareIn: [] }]
+  const downloads = [{ id: 'm1', kind: 'download' as const, position: 0, name: 'manual.pdf', bytes: 10, width: null, alt: {}, title: { en: 'Manual' }, shareIn: [], publicUrl: null }]
   const markup = html(React.createElement(PreviewFrame, { productId: 'p1', locale: 'en', version: 3, downloads }))
   assert.match(markup, /sandbox="allow-same-origin"/)
   assert.doesNotMatch(markup, /allow-scripts/)

@@ -71,6 +71,8 @@ export function PublishBar(props: PublishBarProps) {
   const readOnly = editor.readOnly[locale]
   const [confirm, setConfirm] = useState<'hide' | 'unlock' | 'approve' | null>(null)
   const [previewing, setPreviewing] = useState(false)
+  /** The switch was pressed while another change was being saved. */
+  const [ignored, setIgnored] = useState('')
   const previewTitle = useRef<HTMLHeadingElement>(null)
   const formatDateTime = useFormatDateTime()
   const changedEnglish = copy?.changedSourceFields?.map((field) => FIELD_LABELS[field] ?? field).join(', ')
@@ -104,11 +106,15 @@ export function PublishBar(props: PublishBarProps) {
             <dt>Shown in shop lists</dt>
             <dd>
               {editor.masters.content === 'ims'
-                ? <Switch aria-label="Shown in shop lists" checked={editor.product.catalogueVisible} onCheckedChange={(shown) => { if (!pending) props.onShown(shown) }} />
+                ? <Switch aria-label="Shown in shop lists" checked={editor.product.catalogueVisible} onCheckedChange={(shown) => {
+                    setIgnored(pending ? 'Shop lists not changed, because the last change was still being saved. It can be changed again.' : '')
+                    if (!pending) props.onShown(shown)
+                  }} />
                 : <span className="font-semibold">{editor.product.catalogueVisible ? 'Yes' : 'No'}</span>}
             </dd>
           </div>
           {editor.masters.content === 'ims' ? null : <p className="text-muted-foreground">Read only: WooCommerce is the master of whether shop lists show the product (group content).</p>}
+          <p role="status" className="text-warning-ink empty:sr-only">{ignored}</p>
           <div className={row}>
             <dt>Checks</dt>
             <dd>
@@ -170,7 +176,7 @@ export function PublishBar(props: PublishBarProps) {
             {props.findings.map((finding) => (
               <li key={`${finding.code} ${finding.detail}`}>
                 <ToneBadge tone={finding.severity === 'block' ? 'danger' : 'warning'}>{finding.severity === 'block' ? 'Blocks approval' : 'Warning'}</ToneBadge> {finding.detail}{' '}
-                <button type="button" className="underline" aria-label={`Go to the field: ${finding.detail}`} onClick={() => reveal(findingField(finding.code))}>Go to the field</button>
+                <button type="button" className="underline" aria-label={`Go to the field: ${finding.detail}`} onClick={() => reveal(findingField(finding.code, { items: editor.media.items, locale }))}>Go to the field</button>
               </li>
             ))}
           </ul>

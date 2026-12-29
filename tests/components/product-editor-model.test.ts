@@ -41,7 +41,7 @@ test('a stored copy that moved under an edit is a conflict that loses neither te
 test('states and notes are said in plain words', () => {
   assert.deepEqual([null, copy('en'), copy('en', { state: 'IN_REVIEW' }), copy('en', { state: 'APPROVED' })].map((each) => copyState(each).text), ['Not started', 'Draft', 'In review', 'Approved'])
   const notes = (over: Parameters<typeof copy>[1]) => copyNotes(copy('de', over)).map((note) => note.text).join(' ')
-  assert.match(notes({ stale: true, changedSourceFields: ['name', 'seo.description'] }), /out of date.*Changed in English: Name, Search description\./)
+  assert.match(notes({ stale: true, changedSourceFields: ['name', 'seo.description'] }), /out of date.*Changed in English: Name, Description in search results\./)
   assert.match(notes({ stale: true, changedSourceFields: null }), /not recorded/)
   assert.match(notes({ lock: 'edited_here' }), /Typed here/)
   assert.match(notes({ lock: 'edited_in_shop' }), /Edited in the shop.*import still brings/)
@@ -126,7 +126,7 @@ test('M4, M5: refusals and read-only groups are said by the names on the screen'
   assert.equal(readOnlyNames(['content', 'seo']), 'the name and descriptions, the address and search fields')
   assert.equal(plainRefusal('fields.name: Too small: expected string to have >=1 characters'), 'Name: must not be empty')
   assert.equal(plainRefusal('fields.seo.titleOverride: Too big: expected string to have <=500 characters; fields.specs.1.label: Too small: expected string to have >=1 characters'),
-    'Search title: at most 500 characters; Specifications, row 2, label: must not be empty')
+    'Title in search results: at most 500 characters; Specifications, row 2, label: must not be empty')
   assert.equal(plainRefusal('fields.slug: lower case a-z, 0-9 and hyphens, 1 to 200 characters'), 'Address (slug): lower case a-z, 0-9 and hyphens, 1 to 200 characters')
   assert.equal(plainRefusal('Not published: the English copy is not approved.'), 'Not published: the English copy is not approved.')
 })

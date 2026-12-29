@@ -22,6 +22,10 @@ async function guarded<T>(run: (userId: string) => Promise<TaxonomyResult<T>>): 
   return run(session.user.id)
 }
 
+/** What the screen says it showed arrives from the browser: anything but a list of ids is refused, not thrown on. */
+const isIds = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === 'string')
+const NOT_A_LOADED_STATE = { ok: false, code: 'invalid', message: 'Not saved: what the screen showed was not sent in a form that can be read. Load the page again.' } as const
+
 async function change<T>(run: (userId: string) => Promise<TaxonomyResult<T>>): Promise<TaxonomyResult<T>> {
   const result = await guarded(run)
   if (result.ok) revalidatePath('/inventory', 'layout')
@@ -55,13 +59,16 @@ export async function deleteTag(tagId: string) {
 }
 /** `loaded`: the tags the screen showed, as for the brand. */
 export async function setProductTags(productId: string, tagIds: string[], loaded: string[]) {
-  return change((userId) => setProductTagsService({ productId, tagIds, userId, expected: (loaded ?? []).map(String) }))
+  return change(async (userId) => (isIds(loaded) ? setProductTagsService({ productId, tagIds, userId, expected: loaded }) : NOT_A_LOADED_STATE))
 }
 
 /** `loaded`: the categories the screen showed. Where the stored ones are others by now, nothing is written. */
 export async function setProductCategories(productId: string, categoryIds: string[], primaryCategoryId: string | null, loaded: { categoryIds: string[]; primaryCategoryId: string | null }) {
-  const expected = { categoryIds: (loaded?.categoryIds ?? []).map(String), primaryCategoryId: loaded?.primaryCategoryId ? String(loaded.primaryCategoryId) : null }
-  return change((userId) => setProductCategoriesService({ productId, categoryIds, primaryCategoryId, userId, expected }))
+  return change(async (userId) => {
+    if (!isIds(loaded?.categoryIds)) return NOT_A_LOADED_STATE
+    const expected = { categoryIds: loaded.categoryIds, primaryCategoryId: loaded.primaryCategoryId ? String(loaded.primaryCategoryId) : null }
+    return setProductCategoriesService({ productId, categoryIds, primaryCategoryId, userId, expected })
+  })
 }
 /** The product's categories and every category there is, with its path: what the product editor shows. */
 export async function getProductCategories(productId: string) {
@@ -95,7 +102,7 @@ export async function deleteAttributeValue(valueId: string) {
 }
 /** `loaded`: what the screen showed of the attributes named, as for the brand. */
 export async function setProductAttributes(productId: string, assignments: AttributeAssignmentInput[], loaded: AttributeAssignmentInput[]) {
-  return change((userId) => setProductAttributesService(String(productId), assignments, userId, 'person', loaded ?? []))
+  return change((userId) => setProductAttributesService(String(productId), assignments, userId, 'person', loaded ?? (null as never)))
 }
 /** The product's brand, tags and attributes, and what there is to choose from: what the webshop tab shows. */
 export async function getProductTaxonomy(productId: string) {

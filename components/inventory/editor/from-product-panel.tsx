@@ -20,15 +20,18 @@ function Table({ caption, head, rows }: { caption: string; head: string[]; rows:
 
 /** What the Product tab holds, to look at. No cost price: this tab is about what customers see. */
 export function FromProductPanel({ product, data, currency }: { product: ProductEditor['product']; data: ProductData; currency: string }) {
-  const vat = data.taxInclusive ? 'inc VAT' : 'ex VAT'
+  const basis = (taxInclusive: boolean) => (taxInclusive ? 'inc VAT' : 'ex VAT')
+  const vat = basis(data.taxInclusive)
   const none = 'None'
+  /** Each variant has its own VAT basis, said beside each price. */
+  const price = (value: string | null, taxInclusive: boolean) => (value === null ? none : `${value} ${basis(taxInclusive)}`)
   const size = [data.widthCm, data.heightCm, data.depthCm]
   const facts: [string, string][] = [
     ['Status', STATUS[data.status]],
     ['Type', TYPE[product.type] ?? product.type],
     ['SKU', product.sku],
     [`Regular price (${currency}, ${vat})`, data.salesPrice ?? none],
-    ['Sale price', data.salePrice ?? none],
+    [`Sale price (${currency}, ${vat})`, data.salePrice ?? none],
     ['Tax category', TAX[data.taxCategory]],
     ['Barcode / EAN', data.barcode ?? none],
     ['MPN', data.mpn ?? none],
@@ -51,8 +54,8 @@ export function FromProductPanel({ product, data, currency }: { product: Product
         ))}
       </dl>
       {data.variants.length > 0 ? (
-        <Table caption="Variants" head={['SKU', 'Name', 'Status', `Price (${currency}, ${vat})`, 'Sale price', 'Barcode']}
-          rows={data.variants.map((variant) => [<a key="sku" className="underline" href={`/inventory/${variant.id}/editor`}>{variant.sku}</a>, variant.name, STATUS[variant.status], variant.salesPrice ?? none, variant.salePrice ?? none, variant.barcode ?? none])} />
+        <Table caption="Variants" head={['SKU', 'Name', 'Status', `Price (${currency})`, `Sale price (${currency})`, 'Barcode']}
+          rows={data.variants.map((variant) => [<a key="sku" className="underline" href={`/inventory/${variant.id}/editor`}>{variant.sku}</a>, variant.name, STATUS[variant.status], price(variant.salesPrice, variant.taxInclusive), price(variant.salePrice, variant.taxInclusive), variant.barcode ?? none])} />
       ) : null}
       {data.components.length > 0 ? (
         <Table caption="Components" head={['SKU', 'Name', 'Quantity']} rows={data.components.map((component) => [<a key="sku" className="underline" href={`/inventory/${component.id}`}>{component.sku}</a>, component.name, component.qty])} />

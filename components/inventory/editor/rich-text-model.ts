@@ -197,3 +197,94 @@ export function lockedBlock(html: string): { label: string; excerpt: string } {
   const excerpt = text || picture || ''
   return { label, excerpt: excerpt.length > 120 ? `${excerpt.slice(0, 117)}...` : excerpt }
 }
+
+/** A table as "Insert table" writes it: two columns, a row of headings and a row of cells. */
+export const NEW_TABLE = '<table><tbody><tr><th></th><th></th></tr><tr><td></td><td></td></tr></tbody></table>'
+
+export type TableCell = { tag: 'td' | 'th'; html: string; colSpan: number; rowSpan: number; editable: boolean; start: number; from: number; to: number; end: number }
+export type TableRow = { start: number; end: number; cells: TableCell[] }
+/** `regular`: every row has the same cells and none are joined, so that a row or a column can be added and taken away. */
+export type Table = { rows: TableRow[]; regular: boolean }
+
+/**
+ * Where the rows and cells of a kept table are in its own text, or null where the block is not one table. Every change below splices that text, so what is not touched stays byte for byte.
+ * A table inside a cell is that cell's content.
+ */
+export function parseTable(html: string): Table | null {
+  if (!/^<table>[\s\S]*<\/table>\s*$/.test(html)) return null
+  const rows: TableRow[] = []
+  let depth = 0
+  let row: TableRow | null = null
+  let cell: Omit<TableCell, 'to' | 'end' | 'html' | 'editable'> | null = null
+  for (const match of html.matchAll(TAG)) {
+    const [whole, closing, tag] = match
+    const at = match.index
+    if (tag === 'table') depth += closing ? -1 : 1
+    if (depth !== 1) continue
+    if (tag === 'tr') {
+      if (!closing) row = { start: at, end: at, cells: [] }
+      else if (row) {
+        rows.push({ ...row, end: at + whole.length })
+        row = null
+      }
+    } else if ((tag === 'td' || tag === 'th') && row) {
+      const span = (name: string) => Number(new RegExp(`\\s${name}="(\\d+)"`).exec(whole)?.[1] ?? 1)
+      if (!closing) cell = { tag, start: at, from: at + whole.length, colSpan: span('colspan'), rowSpan: span('rowspan') }
+      else if (cell) {
+        const inner = html.slice(cell.from, at)
+        row.cells.push({ ...cell, to: at, end: at + whole.length, html: inner, editable: !holdsLocked(inner) && !holdsShortcode(inner) })
+        cell = null
+      }
+    }
+  }
+  if (rows.length === 0) return null
+  const regular = rows.every((each) => each.cells.length === rows[0]!.cells.length && each.cells.every((one) => one.colSpan === 1 && one.rowSpan === 1))
+  return { rows, regular }
+}
+
+const splice = (html: string, from: number, to: number, put: string) => html.slice(0, from) + put + html.slice(to)
+const empty = (tag: TableCell['tag']) => `<${tag}></${tag}>`
+
+export function withCell(html: string, row: number, column: number, inner: string): string {
+  const cell = parseTable(html)!.rows[row]!.cells[column]!
+  return splice(html, cell.from, cell.to, inner)
+}
+
+/** A row of empty cells under row `row`. */
+export function withRow(html: string, row: number): string {
+  const at = parseTable(html)!.rows[row]!
+  return splice(html, at.end, at.end, `<tr>${at.cells.map(() => empty('td')).join('')}</tr>`) // wms-connector-boundary-ok: 2026-12-29: joins empty table cells, spells no connector id.
+}
+
+/** Without row `row`; nothing where it was the last. */
+export function withoutRow(html: string, row: number): string {
+  const { rows } = parseTable(html)!
+  if (rows.length === 1) return ''
+  return splice(html, rows[row]!.start, rows[row]!.end, '').replace(/<(thead|tbody)>\s*<\/\1>/g, '')
+}
+
+/** An empty cell right of column `column` in every row, a heading where its neighbour is one. */
+export function withColumn(html: string, column: number): string {
+  return parseTable(html)!.rows.reduceRight((next, row) => splice(next, row.cells[column]!.end, row.cells[column]!.end, empty(row.cells[column]!.tag)), html)
+}
+
+export function withoutColumn(html: string, column: number): string {
+  const { rows } = parseTable(html)!
+  if (rows[0]!.cells.length === 1) return ''
+  return rows.reduceRight((next, row) => splice(next, row.cells[column]!.start, row.cells[column]!.end, ''), html)
+}
+
+/** A picture as a paragraph of its own, written as the server's cleaning writes it. */
+export function pictureHtml({ src, alt }: { src: string; alt: string }): string {
+  const value = (text: string) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return sanitiseDescriptionHtml(`<p><img src="${value(src)}" alt="${value(alt)}"></p>`).trim()
+}
+
+/** Where the cursor stood: the segment, and what of it is before and after the block the cursor was in. */
+export type InsertPoint = { segment: number; before: string; after: string }
+
+/** The text with a block put in at `point`, or at its end where there is none. */
+export function insertBlock(segments: readonly Segment[], point: InsertPoint | null, block: string): string {
+  if (!point) return joinSegments(segments) + block
+  return joinSegments(segments.map((segment, at) => (at === point.segment ? { ...segment, html: point.before + block + point.after } : segment)))
+}

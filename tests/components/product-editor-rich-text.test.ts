@@ -74,8 +74,7 @@ test('the field: named commands, a source switch, editable areas with a name, an
   const html = renderToStaticMarkup(React.createElement(RichTextField, { label: 'Description', value: RICH, onChange: (value: string) => calls.push(value) }))
   assert.deepEqual(calls, [], 'opening a text does not change it')
   // The paragraph styles are a box; the rest are icons, each with its name.
-  for (const name of ['Paragraph', 'Heading 2', 'Heading 3', 'Heading 4']) assert.match(html, new RegExp(`<option[^>]*>${name}</option>`))
-  assert.match(html, /<select aria-label="Paragraph style"/)
+  assert.match(html, /<button[^>]*aria-label="Paragraph style: Paragraph"/)
   for (const name of ['Bold', 'Italic', 'Bulleted list', 'Numbered list', 'Link', 'Remove link', 'Undo']) assert.match(html, new RegExp(`<button[^>]*aria-label="${name}"[^>]*><svg`))
   assert.match(html, /<button[^>]*aria-label="Source"[^>]*aria-pressed="false"/)
   assert.match(html, /role="textbox" aria-multiline="true" aria-label="Description, part 1"/)

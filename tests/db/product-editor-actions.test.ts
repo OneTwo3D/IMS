@@ -186,4 +186,41 @@ test('brand, tags and attributes of one product from the webshop tab', { skip },
     await publish()
     assert.deepEqual(await shopStatuses([product]), { [product]: 'published_unlisted' })
   })
+
+  await t.test('a "loaded" state of the wrong shape is a refusal, not an exception', async () => {
+    for (const bad of ['x', [null], [{}], 5, { a: 1 }]) {
+      refused(await actions.setProductTags(product, [red], bad as never), 'invalid')
+      refused(await actions.setProductAttributes(product, value(first!.id), bad as never), 'invalid')
+    }
+    for (const bad of ['x', { categoryIds: 'x' }, { categoryIds: {} }]) refused(await actions.setProductCategories(product, [], null, bad as never), 'invalid')
+    assert.deepEqual(await stored(), NOTHING)
+  })
+
+  await t.test('the editor reads each variant with its own VAT basis, and each picture with its public address where there is one', async () => {
+    const child = (await db.product.create({ data: { sku: `${RUN}-v`, name: 'Variant', type: 'VARIANT', parentId: product, salesPriceTaxInclusive: true }, select: { id: true } })).id
+    await db.product.update({ where: { id: product }, data: { salesPriceTaxInclusive: false } })
+    const media = (await db.productMedia.create({ data: { productId: product, kind: 'image', position: 0, storageKey: `p/${product}/abc/a-name_01.webp`, mime: 'image/webp', bytes: 10, width: 700, height: 700, bytesSha256: 'a'.repeat(64), alt: {}, title: {} }, select: { id: true } })).id
+    const before = process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL
+    const read = async () => {
+      const result = await master.getProductEditor(product)
+      assert.equal(result.ok, true)
+      return (result as Extract<typeof result, { ok: true }>).value
+    }
+    try {
+      process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = 'https://media.example/files'
+      const value = await read()
+      assert.deepEqual(value.data.variants.map((variant) => variant.taxInclusive), [true])
+      assert.equal(value.media.items[0]!.publicUrl, `https://media.example/files/p/${product}/abc/a-name_01-640.webp`)
+      // A text may only name an https picture: an address the cleaning would drop is none.
+      for (const base of ['http://media.example', '']) {
+        process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = base
+        assert.equal((await read()).media.items[0]!.publicUrl, null)
+      }
+    } finally {
+      if (before === undefined) delete process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL
+      else process.env.PRODUCT_MEDIA_PUBLIC_BASE_URL = before
+      await db.productMedia.deleteMany({ where: { id: media } })
+      await db.product.deleteMany({ where: { id: child } })
+    }
+  })
 })
