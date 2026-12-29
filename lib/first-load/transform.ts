@@ -12,6 +12,7 @@
  * ANY rejected record or ERROR finding blocks the whole run: no import file is produced. A half-load that someone uploads
  * because "the report said 3 rows were bad" is exactly the failure this tool exists to prevent.
  */
+import { cleanShopName } from '@/lib/products/shop-name'
 import { createHash } from 'node:crypto'
 import { endOfBusinessDateUtc, isMissingFxRateError, selectFxRateFromRows, type FxRateRow } from '@/lib/currencies/fx-select'
 import { Buffer } from 'node:buffer'
@@ -1128,7 +1129,7 @@ function validateProductRow(row: CanonRow): { ok: true; entry: CatEntry } | { ok
   }
   // The importer's own derivation: a valid lifecycleStatus wins, otherwise active FALSE means EOL, otherwise ACTIVE.
   const lifecycle = cells.lifecycleStatus ?? (cells.active === 'FALSE' ? 'EOL' : 'ACTIVE')
-  return { ok: true, entry: { sku: sku.sku, key: sku.key, name: v.name, type: type as ProductType, parentSku, cells, lifecycle, ...(row.variantRecipe === true && (type === 'BOM' || type === 'KIT') ? { variantRecipe: true } : {}) } }
+  return { ok: true, entry: { sku: sku.sku, key: sku.key, name: cleanShopName(v.name), type: type as ProductType, parentSku, cells, lifecycle, ...(row.variantRecipe === true && (type === 'BOM' || type === 'KIT') ? { variantRecipe: true } : {}) } }
 }
 
 function loadCatalogue(run: Run): void {

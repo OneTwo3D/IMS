@@ -661,6 +661,12 @@ Turning "Push stock levels to WooCommerce" on is refused until an administrator 
 
 The manual push runs against the **saved** setting: ticking "Push stock levels to WooCommerce" takes effect only after **Save Settings**. Until then the Push Stock Now button is blocked with a hint. If a push is refused server-side anyway (sync disabled, missing credentials, or no Sync-to-Store warehouses), it reports a red error — e.g. "Stock sync is disabled in settings — nothing was pushed" — rather than completing quietly.
 
+### Text from the shop
+
+Product names, variation options, descriptions and order line text are stored as plain text: HTML codes (`&nbsp;`, `&ndash;`, accented letters) are decoded and tags removed. A name is one line; a description keeps its paragraphs, line breaks and lists. When IMS pushes a product to the shop, a name that differs from the shop's only by this cleaning is left out, so the shop keeps its own formatting; descriptions are never pushed.
+
+Products imported earlier can be cleaned once with `tsx scripts/refresh-shop-text.ts` (lists what would change; `--apply` writes in IMS only). A name or description edited in IMS, or changed in the shop since it was imported, is listed and left alone.
+
 ## Tax Rates
 
 The **Tax Rates** tab maps WooCommerce tax rates to One Two Inventory tax rates. This ensures imported orders have the correct tax treatment.
