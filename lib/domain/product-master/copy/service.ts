@@ -233,6 +233,8 @@ async function writeCopy(args: {
   judge: (current: ProductCopy | null, english: string | null, masters: ProductMasterMap) => Refusal | 'unchanged' | Adjust | Write
   /** Told when a row was written. */
   written?: () => void
+  /** Told when the write took back an approval a person had given (R289). */
+  released?: () => void
   /** Written as part of this transaction, which the caller commits or rolls back. A violation of the unique slug is then thrown to the caller. */
   tx?: Prisma.TransactionClient
 }): Promise<CopyResult<ProductCopyView>> {
@@ -262,6 +264,7 @@ async function writeCopy(args: {
         },
       })
       args.written?.()
+      if (release && current!.state === 'APPROVED' && restate !== 'APPROVED') args.released?.()
       return { ok: true, value: viewOf(adjusted, before) }
     }
     const { fields } = verdict
@@ -304,6 +307,8 @@ async function writeCopy(args: {
       await markTranslations(tx, productId, english!)
     }
     args.written?.()
+    // Of an import: the approval that goes with the text was a person's (their mark was on the copy).
+    if (args.approve !== undefined && current?.state === 'APPROVED' && state !== 'APPROVED' && current.updatedById !== null) args.released?.()
     return { ok: true, value: viewOf(saved, english) }
   }
   if (args.tx) return work(args.tx)
@@ -382,12 +387,13 @@ export function storedForm(fields: CopyFields): CopyFields | null {
  */
 export async function saveImportedCopy(args: {
   productId: string; locale: ShopLocale; fields: CopyFields; userId?: string; sourceHash?: string | null; origin?: 'imported' | 'machine' | 'person'; approve?: boolean; originUnknown?: boolean
-}, within?: Prisma.TransactionClient): Promise<CopyResult<ProductCopyView & { keptFields: string[]; written: boolean }>> {
+}, within?: Prisma.TransactionClient): Promise<CopyResult<ProductCopyView & { keptFields: string[]; written: boolean; approvalSetBack: boolean }>> {
   const parsed = importSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, fields, userId, sourceHash, origin, approve, originUnknown } = parsed.data
   let keptFields: string[] = []
   let written = false
+  let approvalSetBack = false
   const result = await writeCopy({
     productId,
     locale,
@@ -398,6 +404,7 @@ export async function saveImportedCopy(args: {
     approve,
     originUnknown,
     written: () => { written = true },
+    released: () => { approvalSetBack = true },
     tx: within,
     judge: (current, english, masters) => {
       written = false
@@ -426,7 +433,7 @@ export async function saveImportedCopy(args: {
       return { fields: next }
     },
   })
-  return result.ok ? { ok: true, value: { ...result.value, keptFields, written } } : result
+  return result.ok ? { ok: true, value: { ...result.value, keptFields, written, approvalSetBack } } : result
 }
 
 /**

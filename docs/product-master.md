@@ -96,7 +96,7 @@ Saves, approvals, publications and the other changes are written to the activity
 
 **Checks before approval** (`seo/checks.ts`) find nothing yet; a finding that blocks will refuse the approval.
 
-**Preview.** `GET /api/preview/product/[id]?locale=de` shows the working copy of one language as a plain page of its own, for staff with `inventory.edit`, while the switch is on. It runs no script, is not indexed and can be framed by the IMS only. It loads pictures from the IMS, the public media address and the shop only, and its links go nowhere. A description picture given as a path (`/wp-content/...`) is loaded from the shop (`wc_url`), and left out where that is not known; the page sends no referrer. The webshop's own page will have to put the shop's address in front of such a path as well, for as long as the pictures lie there.
+**Preview.** `GET /api/preview/product/[id]?locale=de` shows the working copy of one language as a plain page of its own, for staff with `inventory.edit`, while the switch is on. It runs no script, is not indexed and can be framed by the IMS only. It loads pictures from the IMS, the public media address and the shop's `/wp-content/` folder only, and its links go nowhere. A description picture given as a path (`/wp-content/...`) is loaded from the shop (`wc_url`), and left out where that is not known; a picture anywhere else on the shop does not load; the page sends no referrer. The webshop's own page will have to put the shop's address in front of such a path as well, for as long as the pictures lie there.
 
 ## Brands, tags, categories and attributes
 
@@ -194,6 +194,7 @@ Whoever starts the import reads them before `--apply`. "Shop" means the fix is m
 | `keptByIms` | The IMS is the master. Not a failure |
 | `ownDiffers` | A product's own attribute differs from the stored one, which stays. Shown on every run |
 | `keptByPerson` | A person has typed that copy in the IMS, or set its state. Not a failure |
+| `approvalSetBack` | An approval a person gave in the IMS (of a text nobody typed there) was set back to draft, because the shop does not show that language or its English text was not taken; by SKU and language. A published page keeps the language. Approve again once the shop shows it. Not a failure |
 | `keptCategories` | The shop gives no category, so the stored ones stay |
 
 ## Pictures and downloads

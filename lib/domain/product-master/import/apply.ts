@@ -43,6 +43,7 @@ export const APPLY_LISTS = {
   ownDiffers: "kept: a product's own attribute differs from the stored row (listed on every run)",
   keptByPerson: 'kept: a person has edited it in the IMS, or set its state',
   keptCategories: 'kept: the shop gives no category',
+  approvalSetBack: 'set back to draft: an approval a person gave here (approve again once the shop shows the language)',
   notPublished: 'not published yet: a later run that completes the product makes the first publication',
   skipped: 'pictures refused for good: running again does not help, put them right in the shop',
   addressTaken: 'not published: the published page of another product has the address',
@@ -221,7 +222,7 @@ export async function applyProductMasterImport(port: ProductMasterReadPort, opti
   const seen: Seen = { cache: new PictureCache(), failed: new Map(), hosts: pictureHostsOf(options), notMoved: new Set(intents.held) }
   const items = new Map(intents.families.flatMap((family) => [family, ...family.variants]).map((item) => [item.productId, item]))
   for (const moves of intents.slugMoves) {
-    const done = await r.step([...new Set(moves.map((move) => move.subject))].join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves, items), { person: true, wrote: (changed) => changed })
+    const done = await r.step([...new Set(moves.map((move) => move.subject))].join(' and '), `slug ${moves.map((move) => `${move.from} to ${move.to}`).join(', ')}`, () => moveSlugs(moves, items, (subject, line) => r.note('approvalSetBack', subject, line)), { person: true, wrote: (changed) => changed })
     if (done.ok) continue
     // A lock taken after the plan was made: the plan did not list it.
     if (done.code === 'conflict') lockedSincePlan += 1
@@ -257,6 +258,12 @@ function copyArgs(productId: string, englishSkipped: boolean, copy: CopyIntent, 
   return { productId, locale: copy.locale, fields: copy.fields, origin: copy.origin, approve: copy.approve && !englishSkipped, sourceHash, originUnknown: copy.unknownOrigin }
 }
 
+/** R289: an approval a person gave here went with the shop's status. By SKU (the subject) and language. */
+function setBackLine(copy: CopyIntent): string {
+  const why = copy.approve ? 'the English text was not taken from the shop' : 'the shop does not show this language'
+  return `${copy.locale} copy: the approval given here was set back, ${why}`
+}
+
 class NotMoved extends Error {
   constructor(readonly code: string, message: string) {
     super(message)
@@ -268,10 +275,13 @@ class NotMoved extends Error {
  * judged again there: all are written or none. The slugs are unique per language, so each copy is first given a name of its own; that name never leaves the transaction. True where something
  * was written.
  */
-export async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, ItemIntent>): Promise<TaxonomyResult<boolean>> {
+export async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<string, ItemIntent>, setBack: (subject: string, line: string) => void = () => {}): Promise<TaxonomyResult<boolean>> {
   const productIds = [...new Set(moves.map((move) => move.productId))]
+  /** Told after the commit only: what is rolled back took nothing away. */
+  const released: [string, string][] = []
   try {
-    return await transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
+    const result = await transaction(async (tx): Promise<TaxonomyResult<boolean>> => {
+      released.length = 0
       await lockRows(tx, 'products', productIds, 'NO KEY UPDATE')
       const masters = await mastersIn(tx)
       const held: string[] = []
@@ -297,12 +307,15 @@ export async function moveSlugs(moves: readonly SlugMove[], items: ReadonlyMap<s
           if (!saved.ok && moved.has(copy.locale)) throw new NotMoved(saved.code, saved.message)
           // Only the English copy of a product whose own English slug does not move comes this far unsaved. Nothing is listed here: applyItem saves it again and lists why.
           if (!saved.ok) continue
+          if (saved.value.approvalSetBack) released.push([moves.find((move) => move.productId === productId)!.subject, setBackLine(copy)])
           if (moved.has(copy.locale) && saved.value.keptFields.includes('slug')) throw new NotMoved('ims_master', 'The IMS is the master.')
           if (copy.locale === SOURCE_LOCALE) source = { hash: saved.value.currentSourceHash, whole: saved.value.keptFields.length === 0 }
         }
       }
       return { ok: true, value: true }
     })
+    if (result.ok) for (const [subject, line] of released) setBack(subject, line)
+    return result
   } catch (error) {
     if (error instanceof NotMoved) return { ok: false, code: error.code as 'conflict', message: error.message }
     if (!isUniqueConstraintViolation(error)) throw error
@@ -590,6 +603,7 @@ async function applyItem(r: Runner, { state }: ImportAnalysis, item: ItemIntent,
       continue
     }
     if (saved.value.keptFields.length > 0) r.note('keptByIms', subject, `${copy.locale} copy: ${saved.value.keptFields.join(', ')}`)
+    if (saved.value.approvalSetBack) r.note('approvalSetBack', subject, setBackLine(copy))
     if (args.approve && saved.value.state !== 'APPROVED') {
       const held = await db.productCopy.findUnique({ where: { productId_locale: { productId, locale: copy.locale } }, select: { updatedById: true } })
       if (held?.updatedById) r.note('keptByPerson', subject, `${copy.locale} copy stays draft: a person set it`)
