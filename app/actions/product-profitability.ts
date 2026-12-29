@@ -8,6 +8,8 @@ import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/clie
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
+import { countCostEstimates, estimatedLineCost, hasUnknownCost } from '@/lib/analytics/unshipped-cost'
+import { loadUnshippedCostEstimates } from '@/lib/analytics/unshipped-cost-server'
 import { refundLineBucket } from '@/lib/domain/sales/refund-basis-analytics'
 import { sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
 import {
@@ -84,6 +86,10 @@ export type ProfitabilityFyFigures = {
   profitBound: LinearFigureBoundInterval
   /** Orders in the FY that `profit` and `cogs` leave out (historical, no cost recorded). Revenue and `qtySold` include them. */
   profitExcludedOrders: number
+  /** Orders in the FY whose `profit` and `cogs` include an estimated cost for units not shipped yet. */
+  estimatedCostOrders: number
+  /** Orders in the FY that `profit` and `cogs` leave out because a unit still to ship has no cost on record. */
+  unknownCostOrders: number
   /**
    * Refund value bucketed on the GROSS basis and left unsubtracted — DISCLOSURE ONLY, and a SIGNED
    * total: +£120 and −£120 of gross-basis credit appear here as £0.00. No relation may be derived
@@ -207,9 +213,9 @@ export async function getProductProfitability(): Promise<{
       where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: currentFyStart, lt: currentFyEnd } },
       select: {
         fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        id: true, ...HISTORICAL_ORDER_MARKER_SELECT,
+        id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
         shoppingLinks: { select: { connector: true, handLinked: true } },
-        lines: { select: { productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
+        lines: { select: { id: true, productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
         refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
       },
     }),
@@ -217,9 +223,9 @@ export async function getProductProfitability(): Promise<{
       where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: previousFyStart, lt: previousFyEnd } },
       select: {
         fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        id: true, ...HISTORICAL_ORDER_MARKER_SELECT,
+        id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
         shoppingLinks: { select: { connector: true, handLinked: true } },
-        lines: { select: { productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
+        lines: { select: { id: true, productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
         refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
       },
     }),
@@ -255,7 +261,8 @@ export async function getProductProfitability(): Promise<{
         if (!line.productId) continue
         const agg = map.get(line.productId) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
         agg.revenue += Number(line.totalBase)
-        agg.cogs += Number(line.cogsBase ?? 0)
+        const estimate = estimatedLineCost(estimates, order.id, line.id)
+        agg.cogs += Number(line.cogsBase ?? 0) + estimate
         agg.qtySold += Number(line.qty)
         // Add back line discount (already subtracted from totalBase)
         const discountAddBack = normalizeLineDiscountBase(order, line.discountAmount, line.taxRate?.rate)
@@ -264,7 +271,7 @@ export async function getProductProfitability(): Promise<{
         // The exact twin (o3d-0868): the stored decimals are added as decimals; only the two per-line discount
         // helpers hand back a number, and that is a single line's figure, not a running total.
         agg.revenueExact = agg.revenueExact.add(new Prisma.Decimal(line.totalBase)).add(new Prisma.Decimal(discountAddBack)).sub(new Prisma.Decimal(orderDiscountAllocations[lineIndex] ?? 0))
-        agg.cogsExact = agg.cogsExact.add(new Prisma.Decimal(line.cogsBase ?? 0))
+        agg.cogsExact = agg.cogsExact.add(new Prisma.Decimal(line.cogsBase ?? 0)).add(estimate)
         map.set(line.productId, agg)
       }
       // Subtract refunds.
@@ -296,16 +303,25 @@ export async function getProductProfitability(): Promise<{
     return map
   }
 
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const currentFyWithCost = ordersWithCostOnRecord(currentFyOrders, owedDespatches)
+  const previousFyWithCost = ordersWithCostOnRecord(previousFyOrders, owedDespatches)
+  // Units not shipped yet are costed at today's unit cost (lib/analytics/unshipped-cost.ts).
+  const estimates = await loadUnshippedCostEstimates([...currentFyWithCost, ...previousFyWithCost])
+
   const currentFyMap = aggregateOrders(currentFyOrders)
   const previousFyMap = aggregateOrders(previousFyOrders)
   // Profit and COGS are taken over the orders whose cost is on record (historical orders have none); revenue and quantity keep every order.
-  const owedDespatches = await loadOwedDespatchOrderIds()
-  const currentFyCostedOrders = ordersWithCostOnRecord(currentFyOrders, owedDespatches)
-  const previousFyCostedOrders = ordersWithCostOnRecord(previousFyOrders, owedDespatches)
+  const currentFyCostedOrders = currentFyWithCost.filter((order) => !hasUnknownCost(estimates, order.id))
+  const previousFyCostedOrders = previousFyWithCost.filter((order) => !hasUnknownCost(estimates, order.id))
   const currentFyCostedMap = aggregateOrders(currentFyCostedOrders)
   const previousFyCostedMap = aggregateOrders(previousFyCostedOrders)
-  const currentFyExcluded = currentFyOrders.length - currentFyCostedOrders.length
-  const previousFyExcluded = previousFyOrders.length - previousFyCostedOrders.length
+  const orderCounts = (all: typeof currentFyOrders, withCost: typeof currentFyOrders) => {
+    const counts = countCostEstimates(estimates, withCost)
+    return { profitExcludedOrders: all.length - withCost.length, estimatedCostOrders: counts.estimated, unknownCostOrders: counts.unknown }
+  }
+  const currentFyCounts = orderCounts(currentFyOrders, currentFyWithCost)
+  const previousFyCounts = orderCounts(previousFyOrders, previousFyWithCost)
 
   // 6. Build rows
 
@@ -318,7 +334,7 @@ export async function getProductProfitability(): Promise<{
    * computed, because the page sums an arbitrary filtered subset of them and a sum of rounded rows
    * can breach the very relation the bound publishes.
    */
-  function fyFigures(agg: FyAgg | undefined, costed: FyAgg | undefined, excludedOrders: number): ProfitabilityFyFigures {
+  function fyFigures(agg: FyAgg | undefined, costed: FyAgg | undefined, counts: ReturnType<typeof orderCounts>): ProfitabilityFyFigures {
     const revenue = agg?.revenue ?? 0
     const revenueExact = agg?.revenueExact ?? new Prisma.Decimal(0)
     // COGS and profit over the orders whose cost is on record.
@@ -340,7 +356,7 @@ export async function getProductProfitability(): Promise<{
         { total: costed?.refundsGrossBasis ?? 0, positive: costed?.refundsGrossBasisPositive ?? 0 },
         { total: costed?.refundsUnknownBasis ?? 0, positive: costed?.refundsUnknownBasisPositive ?? 0 },
       ]),
-      profitExcludedOrders: excludedOrders,
+      ...counts,
       refundsGrossBasis: agg?.refundsGrossBasis ?? 0,
       refundsUnknownBasis: agg?.refundsUnknownBasis ?? 0,
     }
@@ -360,6 +376,8 @@ export async function getProductProfitability(): Promise<{
       bound: sumLinearFigureBounds(parts.map((f) => f.bound)),
       profitBound: sumLinearFigureBounds(parts.map((f) => f.profitBound)),
       profitExcludedOrders: parts.length > 0 ? parts[0].profitExcludedOrders : 0,
+      estimatedCostOrders: parts.length > 0 ? parts[0].estimatedCostOrders : 0,
+      unknownCostOrders: parts.length > 0 ? parts[0].unknownCostOrders : 0,
       refundsGrossBasis: sum((f) => f.refundsGrossBasis),
       refundsUnknownBasis: sum((f) => f.refundsUnknownBasis),
     }
@@ -394,8 +412,8 @@ export async function getProductProfitability(): Promise<{
       latestCogs: latestCogs != null ? Math.round(latestCogs * 100) / 100 : null,
       unitMargin: unitMargin != null ? Math.round(unitMargin * 100) / 100 : null,
       unitMarginPct: unitMarginPct != null ? Math.round(unitMarginPct * 10) / 10 : null,
-      currentFy: fyFigures(currentFyMap.get(p.id), currentFyCostedMap.get(p.id), currentFyExcluded),
-      previousFy: fyFigures(previousFyMap.get(p.id), previousFyCostedMap.get(p.id), previousFyExcluded),
+      currentFy: fyFigures(currentFyMap.get(p.id), currentFyCostedMap.get(p.id), currentFyCounts),
+      previousFy: fyFigures(previousFyMap.get(p.id), previousFyCostedMap.get(p.id), previousFyCounts),
     })
   }
 

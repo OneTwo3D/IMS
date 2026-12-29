@@ -19,6 +19,7 @@ import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
 import { boundSuffix, boundDisclosureSentence, receivableBoundPrefix, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { estimatedCostNote } from '@/lib/analytics/unshipped-cost'
 
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
 type FilterRule = { id: string; field: string; operator: string; value: string }
@@ -757,6 +758,12 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       {summary.profitExcludedOrders > 0 && (
         <p className="text-xs text-muted-foreground" data-testid="profit-excludes-historical-note">
           {historicalOrdersNote(summary.profitExcludedOrders)} Revenue, orders and quantities include them.
+        </p>
+      )}
+
+      {estimatedCostNote(summary.estimatedCostOrders, summary.unknownCostOrders) && (
+        <p className="text-xs text-muted-foreground" data-testid="estimated-cost-note">
+          {estimatedCostNote(summary.estimatedCostOrders, summary.unknownCostOrders)}
         </p>
       )}
 

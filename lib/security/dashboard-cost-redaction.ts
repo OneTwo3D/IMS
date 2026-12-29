@@ -21,6 +21,8 @@ type KpiCostFields = {
   marginComparison: number
   marginBoundComparison: string
   inventoryValue: number
+  estimatedCostOrdersCurrent?: number
+  unknownCostOrdersCurrent?: number
 }
 type ChartCostFields = {
   cogs: number
@@ -29,6 +31,8 @@ type ChartCostFields = {
   compCogs: number
   compMarginPct: number
   compMarginPctBound: string
+  estimated?: boolean
+  compEstimated?: boolean
 }
 
 /**
@@ -64,9 +68,11 @@ export function redactDashboardCostFigures<
       marginComparison: 0,
       marginBoundComparison: 'exact',
       inventoryValue: 0,
+      ...('estimatedCostOrdersCurrent' in input.kpi ? { estimatedCostOrdersCurrent: 0, unknownCostOrdersCurrent: 0 } : {}),
     } as K,
     chartData: input.chartData.map((p) => ({
       ...p, cogs: 0, marginPct: 0, marginPctBound: 'exact', compCogs: 0, compMarginPct: 0, compMarginPctBound: 'exact',
+      ...('estimated' in p ? { estimated: false, compEstimated: false } : {}),
     }) as C),
     topProducts: input.topProducts.map((p) => ({ ...projectTopProduct(p), marginPct: 0, marginPctBound: 'exact' }) as unknown as T),
   }

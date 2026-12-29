@@ -1,0 +1,93 @@
+import { componentsStillToShip, estimateOrderCost, type OrderCostEstimate, type UnshippedCostLine } from '@/lib/analytics/unshipped-cost'
+import { loadCurrentUnitCosts } from '@/lib/domain/inventory/reorder-forecast-money-loader'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
+import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+
+const IN_BATCH = 5000
+
+export type EstimateOrder = {
+  id: string
+  refundStatus?: string | null
+  lines: ReadonlyArray<{ id?: string; productId: string | null; qty: unknown }>
+}
+
+type Line = { id: string; orderId: string; productId: string; qty: unknown }
+
+type Client = {
+  shipmentLine?: { findMany: (args: unknown) => Promise<Array<{ lineId: string; productId: string; qty: unknown }>> }
+  salesOrderLine?: { findMany: (args: unknown) => Promise<Array<{ id: string; fulfillmentRequirements: unknown }>> }
+}
+
+function chunks<T>(values: T[]): T[][] {
+  return Array.from({ length: Math.ceil(values.length / IN_BATCH) }, (_, i) => values.slice(i * IN_BATCH, (i + 1) * IN_BATCH))
+}
+
+/**
+ * The estimated cost of what the given orders still have to ship (see lib/analytics/unshipped-cost.ts). Orders with nothing left
+ * to send are absent from the result. Pass only orders whose figures are shown, historical ones excluded. Read-only, and read in
+ * batches: one read of what shipped, then, for unshipped lines only, refunds, recipes and cost layers. No query per order or
+ * product. A client that cannot read shipments (a report fixture) means no estimates.
+ */
+export async function loadUnshippedCostEstimates(orders: ReadonlyArray<EstimateOrder>, client?: unknown): Promise<Map<string, OrderCostEstimate>> {
+  const estimates = new Map<string, OrderCostEstimate>()
+  // Imported lazily: see loadOwedDespatchOrderIds.
+  const reader = (client ?? (await import('@/lib/db')).db) as Client
+  if (!reader.shipmentLine || !reader.salesOrderLine) return estimates
+  // A fully refunded order has no demand left (as allocation has it).
+  const open = orders.filter((order) => order.refundStatus !== 'FULL')
+  const lines: Line[] = open.flatMap((order) => order.lines.flatMap((line) => (line.id && line.productId
+    ? [{ id: line.id, orderId: order.id, productId: line.productId, qty: line.qty }]
+    : [])))
+  if (lines.length === 0) return estimates
+
+  const shipped = new Map<string, Map<string, Decimal>>()
+  for (const orderIds of chunks([...new Set(lines.map((line) => line.orderId))])) {
+    for (const row of await reader.shipmentLine.findMany({
+      where: { shipment: { status: 'SHIPPED', orderId: { in: orderIds } } },
+      select: { lineId: true, productId: true, qty: true },
+    })) {
+      const byProduct = shipped.get(row.lineId) ?? new Map<string, Decimal>()
+      byProduct.set(row.productId, (byProduct.get(row.productId) ?? toDecimal(0)).add(toDecimal(row.qty as never)))
+      shipped.set(row.lineId, byProduct)
+    }
+  }
+  // Dispatched in full as its own product: nothing to work out.
+  const unshipped = lines.filter((line) => !shipped.get(line.id)?.get(line.productId)?.gte(toDecimal(line.qty as never)))
+  if (unshipped.length === 0) return estimates
+
+  const refunded = await loadRefundedUnitsByOrderLine(reader, unshipped)
+  // Nothing owed on any of them: no recipes or costs to read.
+  if (unshipped.every((line) => toDecimal(line.qty as never).lte(refunded.get(line.id) ?? 0))) return estimates
+
+  const snapshots = new Map<string, unknown>()
+  for (const ids of chunks(unshipped.map((line) => line.id))) {
+    for (const row of await reader.salesOrderLine.findMany({ where: { id: { in: ids } }, select: { id: true, fulfillmentRequirements: true } })) {
+      snapshots.set(row.id, row.fulfillmentRequirements)
+    }
+  }
+  const graph = await loadFulfillmentProductGraph(reader as never, unshipped.map((line) => line.productId))
+  const byOrder = new Map<string, UnshippedCostLine[]>()
+  for (const line of unshipped) {
+    // Holds no stock: no cost, as after despatch.
+    if (graph.get(line.productId)?.type === 'NON_INVENTORY') continue
+    let requirements: UnshippedCostLine['requirements'] = null
+    try {
+      requirements = lineFulfillmentRequirements({ id: line.id, productId: line.productId, fulfillmentRequirements: snapshots.get(line.id) }, graph)
+    } catch (error) {
+      console.error(`[unshipped-cost] could not read what order line ${line.id} needs`, error)
+    }
+    const entry = byOrder.get(line.orderId) ?? []
+    entry.push({ id: line.id, qty: line.qty as never, refundedUnits: refunded.get(line.id) ?? 0, requirements, shipped: shipped.get(line.id) ?? new Map() })
+    byOrder.set(line.orderId, entry)
+  }
+
+  const productIds = [...new Set([...byOrder.values()].flat().flatMap((line) => [...componentsStillToShip(line).keys()]))]
+  const unitCosts = await loadCurrentUnitCosts(productIds, reader)
+  for (const [orderId, orderLines] of byOrder) {
+    const estimate = estimateOrderCost(orderLines, unitCosts)
+    if (estimate) estimates.set(orderId, estimate)
+  }
+  return estimates
+}

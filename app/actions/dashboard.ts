@@ -10,6 +10,8 @@ import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigu
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
+import { countCostEstimates, estimatedLineCost, hasUnknownCost, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
+import { loadUnshippedCostEstimates } from '@/lib/analytics/unshipped-cost-server'
 import { mergeDateWindows, type DateWindow } from '@/lib/domain/dashboard/order-windows'
 import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
@@ -118,7 +120,11 @@ export type KpiSummary = {
    * opening stock count, which carry no cost (lib/analytics/historical-orders.ts). Revenue, order counts and units keep them.
    */
   profitExcludedOrdersCurrent: number
-  /** Net sales of those orders: the step that carries the Cash Bridge from Net Sales to the profit, which is taken without them. */
+  /** Orders in the period whose COGS, profit and margin include an estimated cost for units not shipped yet (lib/analytics/unshipped-cost.ts). */
+  estimatedCostOrdersCurrent: number
+  /** Orders in the period left out of COGS, profit and margin because a unit still to ship has no cost on record. */
+  unknownCostOrdersCurrent: number
+  /** Net sales of all the orders left out (historical and unknown cost): the step that carries the Cash Bridge from Net Sales to the profit, which is taken without them. */
   profitExcludedNetSalesCurrent: number
   /** As netSalesBoundCurrent, for profitExcludedNetSalesCurrent: from the excluded orders' own unsubtracted credit. */
   profitExcludedNetSalesBoundCurrent: DerivedFigureBound
@@ -173,6 +179,9 @@ export type ChartPoint = {
    * margin is indeterminate, and the chart tooltip reads the bucket.
    */
   marginPctBound: DerivedFigureBound
+  /** This bucket's COGS holds an estimated cost for orders not shipped yet. */
+  estimated: boolean
+  compEstimated: boolean
   compNetSales: number
   compCogs: number
   compMarginPct: number
@@ -362,9 +371,10 @@ export async function getDashboardData(
       select: {
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true,
         ...HISTORICAL_ORDER_MARKER_SELECT,
+        refundStatus: true,
         totalBase: true, subtotalBase: true, shippingBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
-        lines: { select: { cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, taxRate: { select: { rate: true } } } },
+        lines: { select: { id: true, cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, taxRate: { select: { rate: true } } } },
         // o3d-iigc round 5: the refund LINES are what Best Sellers needs — the header total says
         // nothing about which product was credited. `totalsBasis` lives on the header and governs
         // its lines (verified in round 2: the basis audit requires header/line reconciliation).
@@ -467,7 +477,7 @@ export async function getDashboardData(
         else { refundsUnknownBasis += amount; refundsUnknownBasisPositive += positive }
         if (!placement.placeableOnNetBasis) refundBasisComplete = false
       }
-      cogs += o.lines.reduce((s, l) => s + Number(l.cogsBase ?? 0), 0)
+      cogs += o.lines.reduce((s, l) => s + Number(l.cogsBase ?? 0) + estimatedLineCost(estimates, o.id, l.id), 0)
       shipping += Number(o.shippingBase ?? 0)
     }
     const net = gross - discounts - refunds
@@ -480,17 +490,25 @@ export async function getDashboardData(
     { total: agg.refundsUnknownBasis, positive: agg.refundsUnknownBasisPositive },
   ])
 
+  // Units not shipped yet are costed at today's unit cost; read for the orders of the windows shown only.
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const shownWindows: DateWindow[] = [[periodFrom, periodTo], [compFrom, compTo], ...buckets.flatMap((bucket) => [bucket.current, bucket.comparison])]
+  const estimates: ReadonlyMap<string, OrderCostEstimate> = await loadUnshippedCostEstimates(orders.filter((o) =>
+    !isHistoricalOrder(o, owedDespatches) && shownWindows.some(([from, to]) => o.createdAt >= from && o.createdAt <= to)))
+
   const currentOrders = ordersInRange(periodFrom, periodTo)
   const compOrders = ordersInRange(compFrom, compTo)
   const cur = aggregate(currentOrders)
   const comp = aggregate(compOrders)
   // PROFIT, MARGIN AND COGS are taken over the orders whose cost is on record: historical orders (completed before the opening stock count, no
-  // cost booked) would otherwise count as revenue at zero cost. Revenue, counts and units above keep them.
-  const owedDespatches = await loadOwedDespatchOrderIds()
-  const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches))
+  // cost booked) would otherwise count as revenue at zero cost, and so would an order with a unit still to ship that has no cost on record.
+  // Revenue, counts and units above keep them.
+  const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches) && !hasUnknownCost(estimates, o.id))
   const curCosted = aggregate(costedOf(currentOrders))
   const compCosted = aggregate(costedOf(compOrders))
-  const curExcluded = aggregate(currentOrders.filter((o) => isHistoricalOrder(o, owedDespatches)))
+  const curCostedOrders = new Set(costedOf(currentOrders))
+  const curExcluded = aggregate(currentOrders.filter((o) => !curCostedOrders.has(o)))
+  const curEstimates = countCostEstimates(estimates, currentOrders)
 
   const r2 = (v: number) => Math.round(v * 100) / 100
   // A figure published with a bound mark is rounded toward it (`≤` up, `≥` down); unmarked, as r2 / one decimal.
@@ -527,7 +545,9 @@ export async function getDashboardData(
     profitBoundCurrent,
     marginCurrent: marginPctOf(curCosted.net, curCosted.cogs, marginBoundCurrent),
     marginBoundCurrent,
-    profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
+    profitExcludedOrdersCurrent: currentOrders.filter((o) => isHistoricalOrder(o, owedDespatches)).length,
+    estimatedCostOrdersCurrent: curEstimates.estimated,
+    unknownCostOrdersCurrent: curEstimates.unknown,
     profitExcludedNetSalesCurrent: money(cur.net - curCosted.net, profitExcludedNetSalesBoundCurrent),
     profitExcludedNetSalesBoundCurrent,
     shippingCurrent: r2(cur.shipping),
@@ -539,7 +559,7 @@ export async function getDashboardData(
     cogsComparison: r2(compCosted.cogs),
     marginComparison: marginPctOf(compCosted.net, compCosted.cogs, marginBoundComparison),
     marginBoundComparison,
-    profitExcludedOrdersComparison: compOrders.length - costedOf(compOrders).length,
+    profitExcludedOrdersComparison: compOrders.filter((o) => isHistoricalOrder(o, owedDespatches)).length,
     totalProducts: products.length,
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
     inventoryValue: r2(inventoryValue),
@@ -589,6 +609,8 @@ export async function getDashboardData(
       marginPct: marginPctOf(cc.net, cc.cogs, marginPctBound),
       netSalesBound,
       marginPctBound,
+      estimated: countCostEstimates(estimates, curOrders).estimated > 0,
+      compEstimated: countCostEstimates(estimates, compOrders).estimated > 0,
       compNetSales: money(p.net, compNetSalesBound), compCogs: r2(pc.cogs),
       compMarginPct: marginPctOf(pc.net, pc.cogs, compMarginPctBound),
       compNetSalesBound,
@@ -647,7 +669,7 @@ export async function getDashboardData(
       const row = topProductRow(l.productId, l.sku ?? '', l.description)
       row.netRevenue += Number(l.totalBase)
       row.qtySold += Number(l.qty)
-      row.totalCogs += Number(l.cogsBase ?? 0)
+      row.totalCogs += Number(l.cogsBase ?? 0) + estimatedLineCost(estimates, o.id, l.id)
     }
     // o3d-iigc round 5. `netRevenue` above is a sum of ex-VAT line totals, so only a NET-basis
     // credit is the same unit. A GROSS one carries its whole VAT; an unstamped one cannot be placed
