@@ -2351,6 +2351,19 @@ test('the import of product master data', { skip }, async (t) => {
     await unchanged(before)
   })
 
+  await t.test('values that are refused every time are not failures: exit code 6', async () => {
+    const w = await world()
+    const taxonomy = `pa_${w.RUN}`
+    w.shop.attribute(taxonomy, `${w.RUN} Size`)
+    const terms = ['0.4', '0-4'].map((name) => w.shop.term(taxonomy, { en: name }))
+    await w.make('A')
+    w.shop.family({ sku: w.sku('A'), attributes: [w.shop.uses(taxonomy, [terms[0]!.en!])] }, ['en'])
+    const result = await w.run()
+    assert.deepEqual(result.run.failed, [])
+    assert.ok(result.findings.sameCode.length > 0 && result.needsPerson > 0)
+    assert.equal(await runImportCli({ ...cliBase(w, []), argv: ['--apply', '--product', w.sku('A')] }), 6)
+  })
+
   await t.test('M15: one moved address is listed once', async () => {
     const w = await world()
     await w.make('A')

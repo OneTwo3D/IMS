@@ -383,7 +383,8 @@ async function applyTaxonomy(r: Runner, { snapshot, state, intents }: ImportAnal
   for (const [kind, list, enter] of [['brand', intents.brands, importBrand], ['tag', intents.tags, importTag]] as const) {
     for (const term of list) {
       const subject = `${kind} ${term.name}`
-      if (term.skip) { r.note('failed', subject, term.skip); continue }
+      // Refused by the plan, and listed there for a person: not a failure of the run, which would say the same every time.
+      if (term.skip) continue
       const newLink = term.terms.some((each) => !linked.has(`${kind}\n${each.externalTermId}`))
       const before = taxonomyWrites()
       const saved = await r.step(subject, kind, () => enter({ connector: CONNECTOR, terms: term.terms, name: term.name, copy: term.copy }), { again: true, wrote: () => newLink || taxonomyWrites() > before })
@@ -408,7 +409,8 @@ async function guarded(r: Runner, subject: string, work: () => Promise<void>) {
 
 async function applyAttribute(r: Runner, ids: Ids, attribute: AttributeIntent, linked: ReadonlySet<string>) {
   const subject = `attribute ${attribute.label.en}`
-  if (attribute.skip) { r.note('failed', subject, attribute.skip); return }
+  // As a term: the plan has listed why, and so for a value below.
+  if (attribute.skip) return
   const own = attribute.taxonomy === null
   const newLink = !own && !linked.has(`attribute\n${attribute.taxonomy}`)
   let before = taxonomyWrites()
@@ -428,7 +430,7 @@ async function applyAttribute(r: Runner, ids: Ids, attribute: AttributeIntent, l
   ids.attribute.set(attribute.key, attributeId)
   for (const value of attribute.values.values()) {
     const what = `value ${value.label.en} of ${attribute.label.en}`
-    if (value.skip) { r.note('failed', what, value.skip); continue }
+    if (value.skip) continue
     const link = value.terms.some((term) => !linked.has(`value\n${term.externalTermId}`))
     before = taxonomyWrites()
     const entered = await r.step(what, 'the value', () => importAttributeValue({ connector: CONNECTOR, terms: value.terms, value: { attributeId, label: value.label, swatchHex: value.swatchHex, position: value.position } }), { own: value.terms.length === 0, again: true, wrote: () => link || taxonomyWrites() > before })

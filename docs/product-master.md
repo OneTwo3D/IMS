@@ -217,7 +217,7 @@ Whoever starts the import reads them before `--apply`. "Shop" means the fix is m
 
 | List | What it means |
 |---|---|
-| `failed` | Not imported; put it right and run again (exit code 5) |
+| `failed` | Not imported; put it right and run again (exit code 5). A term, attribute or value that the plan refuses (`nameTaken`, `sameCode`, `noCode`, `equalLabels`, `attributeSameLabel`) is listed there only: it is refused every time, so the run ends with 6 for it |
 | `busy` | Something else was writing, or the database ended the save; run again (exit code 4) |
 | `addressTaken` | No first publication: another product's publication has the address; the line says whether that one is shown, and why not (exit code 6) |
 | `notPublished` | No first publication yet, with what holds it back |
