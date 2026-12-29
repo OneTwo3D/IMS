@@ -175,6 +175,12 @@
 - A translation edited in the shop follows the shop; the import keeps only texts typed in the IMS. An approval alone holds nothing, and a save that changes nothing changes nothing.
 - A language can be taken off a published page. A publication holds each picture's file, type, byte size and dimensions, so deleting a picture changes nothing that is published.
 
+### Product editor, screens (switched off)
+
+- A product has a second tab, Webshop page: the text in four languages with a formatted-text field, specifications, downloads, pictures, a preview, review, approval and publication.
+- Inventory > Tags, and the webshop categories of a product.
+- The product list has a Shop column and a visibility filter.
+
 ### Product editor: two corrections before the screens (switched off)
 
 - The product import now lists, by SKU and language, an approval a person gave that it sets back to draft because the shop does not show that language.

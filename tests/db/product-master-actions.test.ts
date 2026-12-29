@@ -652,4 +652,52 @@ test('product editor actions', { skip }, async (t) => {
     assert.deepEqual((await entries(id, 'language_unpublished'))[0]!.metadata, { locale: 'de', version: 2, also: ['texts', 'media'] })
   })
 
+  await t.test('the editor names the successor, and says of each file its name, size and width', async () => {
+    const successor = await product('next')
+    const id = await product('succ')
+    ok(await actions.setDiscontinuedRule({ productId: id, rule: 'redirect', successorProductId: successor }))
+    await picture(id)
+    const screen = await read(id)
+    assert.deepEqual(screen.successor, { id: successor, sku: `${RUN}-next`, name: 'Stock name next' })
+    assert.deepEqual(screen.media.items.map(({ name, bytes, width }) => ({ name, bytes, width })), [{ name: 'x_01.png', bytes: 1, width: 800 }])
+    // The successor is deleted: the redirect is left without one, which the screen shows as something to put right.
+    await db.product.delete({ where: { id: successor } })
+    const after = await read(id)
+    assert.deepEqual([after.discontinued, after.successor], [{ rule: 'redirect', successorProductId: null }, null])
+  })
+
+  await t.test('the product list: not published, published or changes waiting, and the visibility filter', async () => {
+    const { shopStatuses } = await import('@/lib/domain/product-master/list-status')
+    const { buildProductListWhere } = await import('@/lib/products/list-filter')
+    const none = await approved('shop-none')
+    const published = await approved('shop-published')
+    const waiting = await approved('shop-waiting')
+    ok(await actions.publishProductAction([published, waiting]))
+    ok(await save(waiting, 'en', { slug: slug('shop-waiting'), name: 'A better nozzle' }))
+    ok(await approve(waiting))
+    assert.deepEqual(await shopStatuses([none, published, waiting]), { [none]: 'not_published', [published]: 'published', [waiting]: 'changes_waiting' })
+    assert.deepEqual(await shopStatuses([]), {})
+
+    await db.product.update({ where: { id: none }, data: { catalogueVisible: false } })
+    ok(await actions.setProductHidden(published, true))
+    await db.product.update({ where: { id: waiting }, data: { shopHiddenSince: new Date() } })
+    const listed = await approved('shop-listed')
+    const found = async (shopVisibility: 'listed' | 'unlisted' | 'hidden' | 'withdrawn') =>
+      (await db.product.findMany({ where: { AND: [buildProductListWhere({ shopVisibility }), { id: { in: [none, published, waiting, listed] } }] }, select: { id: true } })).map((row) => row.id)
+    assert.deepEqual([await found('listed'), await found('unlisted'), await found('hidden'), await found('withdrawn')], [[listed], [none], [published], [waiting]])
+  })
+
+  await t.test('the categories of a product with their paths, the primary among them; not found while switched off', async () => {
+    const taxonomy = await import('@/app/actions/product-taxonomy')
+    const parent = await db.productCategory.create({ data: { name: `Parts ${RUN}`, nameNormalized: `parts ${RUN}` } })
+    const child = await db.productCategory.create({ data: { name: 'Nozzles', nameNormalized: `parts ${RUN}>nozzles`, parentId: parent.id } })
+    t.after(() => db.productCategory.deleteMany({ where: { id: { in: [child.id, parent.id] } } }))
+    const id = await product('cats')
+    ok(await taxonomy.setProductCategories(id, [child.id, parent.id], child.id) as CopyResult<unknown>)
+    const given = ok(await taxonomy.getProductCategories(id) as CopyResult<{ categories: { id: string; path: string }[]; selected: string[]; primaryId: string | null }>)
+    assert.equal(given.categories.find((category) => category.id === child.id)?.path, `Parts ${RUN} > Nozzles`)
+    assert.deepEqual([given.selected, given.primaryId], [[child.id, parent.id].sort(), child.id])
+    await set('product_editor_enabled', 'false')
+    assert.equal((await taxonomy.getProductCategories(id)).ok, false)
+  })
 })

@@ -1,5 +1,7 @@
 'use client'
 
+import { useState } from 'react'
+
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
@@ -19,6 +21,8 @@ export type SectionProps = {
 /** Name and the two formatted texts, with the address and search fields folded away. */
 export function SectionDescription({ fields, onChange, readOnly, disabled = false, pictures }: SectionProps & { pictures: { id: string; label: string }[] }) {
   const off = (field: string) => disabled || readOnly.has(field)
+  // Open where there is no address yet, decided once: typing the address must not close what is being typed in.
+  const [openAtFirst] = useState(!fields.slug)
   const seo = (change: Partial<CopyFields['seo']>) => onChange({ ...fields, seo: { ...fields.seo, ...change } })
   return (
     <section aria-labelledby="editor-description" className="space-y-3">
@@ -29,7 +33,7 @@ export function SectionDescription({ fields, onChange, readOnly, disabled = fals
       </div>
       <RichTextField label="Short description" value={fields.shortDescription ?? ''} disabled={off('shortDescription')} onChange={(shortDescription) => onChange({ ...fields, shortDescription: shortDescription || null })} />
       <RichTextField label="Long description" value={fields.description ?? ''} disabled={off('description')} onChange={(description) => onChange({ ...fields, description: description || null })} />
-      <details open={!fields.slug} className="rounded-md border p-3">
+      <details open={openAtFirst} className="rounded-md border p-3">
         <summary className="cursor-pointer text-sm font-medium">Address and search fields</summary>
         <div className="mt-3 space-y-3">
           <div className="space-y-1">

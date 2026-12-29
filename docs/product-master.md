@@ -4,7 +4,7 @@ The IMS is being made the place where product data is edited. It takes over from
 
 ## The switch
 
-`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens answer not found, and its jobs are to do nothing, while it is off. The screens built so far are **Inventory > Brands** and **Inventory > Attributes**; the product editor has no screen yet; no job exists yet.
+`product_editor_enabled`, off by default, on only for the exact value `true`. An administrator sets it on the server with `npm run settings:set ... --yes --confirm-admin`. The product editor's screens answer not found, and its jobs are to do nothing, while it is off. The screens are **Inventory > Brands**, **Inventory > Attributes**, **Inventory > Tags**, the **Webshop page** tab of a product and the **Shop** column and visibility filter of the product list; no job exists yet.
 
 ## Master groups
 
@@ -76,7 +76,7 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 
 ## The product editor (server side)
 
-Code: `lib/domain/product-master/editor.ts`, actions in `app/actions/product-master.ts`. **No screen calls them yet**, so a person cannot use any of this now. Every action needs `inventory.edit` and answers `not_found` while the switch is off.
+Code: `lib/domain/product-master/editor.ts`, actions in `app/actions/product-master.ts`. The screen is the **Webshop page** tab of a product (below). Every action needs `inventory.edit` and answers `not_found` while the switch is off.
 
 While WooCommerce masters every group, which is the case today: no text can be changed and nothing can be published (`not_master`). Hiding a product from the webshop, approving or sending to review a copy that exists, and giving a copy back to the import do not depend on a group of fields and would work.
 
@@ -98,6 +98,20 @@ Saves, approvals, publications and the other changes are written to the activity
 
 **Preview.** `GET /api/preview/product/[id]?locale=de` shows the working copy of one language as a plain page of its own, for staff with `inventory.edit`, while the switch is on. It runs no script, is not indexed and can be framed by the IMS only. It loads pictures from the IMS, the public media address and the shop's `/wp-content/` folder only, and its links go nowhere. A description picture given as a path (`/wp-content/...`) is loaded from the shop (`wc_url`), and left out where that is not known; a picture anywhere else on the shop does not load; the page sends no referrer. The webshop's own page will have to put the shop's address in front of such a path as well, for as long as the pictures lie there.
 
+### The screen
+
+`/inventory/[id]/editor`, the **Webshop page** tab of a product (`components/inventory/editor/`), for people with `inventory.edit`; not found while the switch is off, and the product page then has no tabs. Its policy, unlike every other page's, lets it frame a page of the IMS (`frame-src 'self'`), so links to it load the whole page.
+
+- A tab for each language over four sections: description, specifications, downloads, pictures. What is typed is kept per language while the tabs are changed; leaving the page with something unsaved asks first.
+- The formatted texts are edited in a small field of our own: paragraph, headings, bold, italic, lists, links, undo and the source text. Tables, pictures, quotes and kept shortcodes are blocks that can only be changed in the source text. What is stored is decided by the sanitiser.
+- Where the stored copy changed while somebody was typing, both texts are shown and the person chooses; nothing typed is discarded unasked.
+- Sending to review, approving, publishing, hiding and taking a language off are refused by the screen while something on it is not saved. Before a language is taken off, what would be published at the same time is listed.
+- A refused address names the product that holds it and offers to publish the products together.
+- The preview is framed with `sandbox="allow-same-origin"` and no other token; downloads are offered beside it.
+- The discontinued rule and the successor, and the webshop categories of the product (saved at once), are read only while WooCommerce masters `content` and `taxonomy`.
+- **Inventory > Tags** is read only while WooCommerce masters `taxonomy`; the languages other than English also while it masters `translations`.
+- The product list's **Shop** column says not published, published or changes waiting, in a fixed number of queries for the products of one page; its visibility filter is in the catalogue, not in the catalogue, hidden by a person, or withdrawn as the shop does not show it, and the product CSV download follows it.
+
 ## Brands, tags, categories and attributes
 
 Code: `lib/domain/product-master/taxonomy/`, actions in `app/actions/product-taxonomy.ts`. Every action needs `inventory.edit` and answers `not_found` while the switch is off. Refusals carry a code: those of the working copy, and `name_taken`, `in_use`, `variation_guard`, `ims_master` (the import only) and `busy`. `busy` means: repeat it (a deadlock, a serialisation failure, a lock not to be had, a row changed or a product moved in the meantime). `conflict` means: a person must look (a term of the shop linked to another row, an incomplete list of terms).
@@ -118,7 +132,7 @@ Code: `lib/domain/product-master/taxonomy/`, actions in `app/actions/product-tax
 - **Who entered a row is not recorded.** What a person enters is protected by group alone: while the IMS masters a group the import does not write it. A group that goes back from `ims` to `woo` loses that protection. It is made safe outside the setters, and none of this is built yet: whatever writes `product_master_groups` records that a group was once `ims`, and the import overwrites existing rows of such a group only after an explicit confirmation (`--confirm-overwrite`), its plan listing those rows and the differences. The writer of `product_master_groups` also has to allow for a map that was never stored: a save in flight holds the stored row against a change, and there is no row to hold before the first one. A primary category set by hand while WooCommerce masters `taxonomy` is replaced by the shop's, as the WooCommerce import does today; the plan of the import lists those products.
 - **Term links** (`shopping_term_links`): which WooCommerce term is which brand, tag, category, attribute or value, one link per connector, kind and term id, with the term's language; several terms (one per language) name one row. An attribute is linked by its taxonomy name (`pa_...`); an attribute a product names in its own words has no term and no link. A term that is linked does not move to another row (`conflict`), so a term renamed in the shop is still found. Deleting a brand, tag, category, attribute or value, a value with its attribute included, deletes its links (database triggers). Links of terms the shop no longer has are removed by `removeLinksOfGoneTerms`, only against the complete list of terms and only for brands, tags, categories and values; no program calls it yet.
 - **Old variant options.** `attributesFromOptions` (`import/options.ts`) reads a variable product's `product_options` and its variants' names into list attributes used for variations. A variant whose name is not exactly one combination, in whatever order of the options it is read, gets no values (those with several readings are listed with them), neither do variants whose names read as the same combination (they are listed), and options that cannot have one code each are refused. A `+` that a code would lose is written `plus` (`PLA+` is `pla-plus`). It writes nothing.
-- **Not built.** Picture logos and picture swatches cannot be uploaded (the media store holds product pictures only), so a picture swatch shows as missing. Tags have no screen; it comes with the product editor screens. The earlier product options stay as they are; the import reads them into attributes and leaves them in place.
+- **Not built.** Picture logos and picture swatches cannot be uploaded (the media store holds product pictures only), so a picture swatch shows as missing. The earlier product options stay as they are; the import reads them into attributes and leaves them in place.
 
 ## The import from WooCommerce
 

@@ -72,6 +72,17 @@ Brands, tags, categories and attributes of the product editor are built but swit
 - A product that is in webshop categories has one of them as its category. Changing its category replaces that one; the other webshop categories stay.
 - The category of such a product is not cleared on the product form or with Edit by CSV while it is also in other webshop categories. The message says so, and one of them has to be chosen. The shop import never clears the category of a product that is in webshop categories. When a category is deleted and has no parent, the next of the product's webshop categories takes its place.
 
+## Webshop page (switched off)
+
+The product editor is built but switched off. While it is off, a product has no **Webshop page** tab, the product list has no **Shop** column and **Inventory > Tags** is not found. With it on, each of these needs the permission to edit products.
+
+- **Webshop page** holds the product's text in English, German, French and Spanish: name, short and long description, address and search fields, and specifications. Downloads and pictures are the same files in every language; a picture has an alt text and a download a title in each language.
+- A text goes from draft to review to approved. **Publish** puts what is approved on the webshop page. English has to be approved first. A translation is marked as out of date when the English text changes, with the fields that changed.
+- What WooCommerce is still the master of is read only, and the page says why. While it is the master of a text, an approval of a text that was not typed here lasts only while the shop shows that language.
+- **Hide from the webshop** hides the page in every language until somebody shows it again. **Take off the page** removes one translation from the published page; the confirmation lists what else is published at the same time.
+- A downloaded file is kept as it was uploaded, with the data the file itself carries, such as its author and dates.
+- In the product list, **Shop** says whether a product is not published, published, or has changes waiting, and the visibility filter narrows the list.
+
 ## What happens after Apply
 
 Apply saves the changes and records, for each product, that its shop and warehouse sync is owed. It does not contact the shop or the warehouse itself. A background job, **Product Sync After Bulk Edit** (Settings > Scheduled tasks, on by default, every 5 minutes), then hands **25 products per run** to the same follow-up the product editor performs on save: the storefront metadata push, a storefront stock sync (forced for archived products), the warehouse (Mintsoft) product and bundle sync when a warehouse connector is on and you held the sync permission when you applied, and dropping a stale HS-code suggestion. So a large edit reaches the shop and the warehouse over the next sync runs, not instantly: 25 products per run is about 300 an hour, so 1,000 products take around three and a half hours and 20,000 about two and a half days. The result dialog says so. If the job is switched off the products stay waiting until it is switched on. A product that fails five runs in a row is left in the waiting list with its last error for an administrator to look at (the `product_sync_marks` table), and saving it again in the product editor or by CSV resets it.
