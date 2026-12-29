@@ -157,7 +157,7 @@ async function cancelInTx(tx: Tx, input: CancelWithRefundInput, key: string, wri
   // Never charged, part of an order: the units come off it for 0.
   const zero = unpaid ? Object.fromEntries(found.lines.map((line) => [`line:${line.id}`, 0])) : undefined
   const proposal = await proposeCaseRefund(tx, caseId, zero ? { amounts: zero } : {})
-  const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, writer.accountingSettings.reverseChargeSalesTaxType)
+  const unfit = proposal.warning ?? await overpaidWithVat(tx, proposal, writer.accountingSettings.reverseChargeSalesTaxType, { euVatScheme: writer.euVatSchemeSnapshot === true })
   if (unfit) refuse(unfit)
   const { result } = await makeCaseRefundInTx(tx, {
     caseId, caseNumber: opened.number, orderId: input.orderId, key, fingerprint: fingerprintOf(input), actorId: input.actorId,

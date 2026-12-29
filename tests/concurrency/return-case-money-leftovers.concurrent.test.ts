@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
-import { mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
+import { lineRounded, mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
 
 mockRequestEnvironment()
 const skip = !RUN
@@ -225,28 +225,6 @@ test('the check with VAT lets an order be refunded unit by unit in full, half pe
   })
 })
 
-/**
- * One unit per line at these net prices, the VAT of each line (and of shipping) rounded by itself, as the shop rounds it. `lineTax` is
- * for prices entered with VAT: 24.99 is 20.83 and 4.16.
- */
-async function lineRounded(w: CaseRefundWorld, nets: number[], vat: number, digits: number, shippingNet = 0, lineTax?: number) {
-  const round = (value: number) => Number(value.toFixed(digits))
-  for (const [index, net] of nets.entries()) {
-    const tax = lineTax ?? round(net * vat)
-    await w.db.salesOrderLine.update({ where: { id: w.lines[index]! }, data: { unitPriceForeign: net, unitPriceBase: net, totalForeign: net, totalBase: net, taxForeign: tax, taxBase: tax } })
-  }
-  const net = round(nets.reduce((sum, value) => sum + value, 0))
-  const tax = round(nets.reduce((sum, value) => sum + (lineTax ?? round(value * vat)), 0) + round(shippingNet * vat))
-  const total = round(net + shippingNet + tax)
-  await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: {
-    subtotalForeign: net, subtotalBase: net, shippingForeign: shippingNet, shippingBase: shippingNet, taxForeign: tax, taxBase: tax, totalForeign: total, totalBase: total,
-  } })
-  await w.batch()
-  await w.ship(nets.map(() => 1))
-  await w.batch()
-  return total
-}
-
 for (const [label, nets, vat, shippingNet, currency, paidTotal, lineTax] of [
   ['four lines at 24.99 with VAT', [20.83, 20.83, 20.83, 20.83], 0.2, 0, 'GBP', 99.96, 4.16],
   ['five lines at 10.02 net', [10.02, 10.02, 10.02, 10.02, 10.02], 0.2, 0, 'GBP', 60.1, undefined],
@@ -269,8 +247,13 @@ test('the last of four units is refunded although the VAT was rounded line by li
     const one = (index: number) => [0, 1, 2, 3].map((line) => (line === index ? 1 : 0))
     for (let index = 0; index < 3; index += 1) assert.ok(await paid(w, await caseOf(w, one(index))) > 0)
     const last = await caseOf(w, one(3))
+    // The last one takes what is left of the order's total, so pennies of rounding never make it pay more than was paid.
     await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 99.95 } })
-    assert.match((await preview(w, last)).warning ?? '', /pay back 0\.03 more/)
+    const short = await preview(w, last)
+    assert.deepEqual([short.warning, short.grossForeign], [undefined, '24.96'])
+    // A difference larger than the rounding of its parts can make is not rounding: the figure stays, and it is refused.
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 99.80 } })
+    assert.match((await preview(w, last)).warning ?? '', /pay back 0\.18 more/)
     await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 99.96 } })
     assert.equal(await paid(w, last), 20.83)
   })
