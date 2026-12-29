@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { singleFullReversalOrderTotal, invoicePostedOrderTotal, type InvoiceSyncRowReader } from '@/lib/domain/accounting/invoice-order-total'
+import { fullReversalOrderTotal, invoicePostedOrderTotal, type InvoiceSyncRowReader } from '@/lib/domain/accounting/invoice-order-total'
 
 /**
  * o3d-hqvrp.389 (round-2 review, medium): the order total on a full-refund / chargeback credit note follows how the INVOICE was posted, not the value of
@@ -20,20 +20,20 @@ const readerWith = (payloads: Array<Record<string, unknown> | null>): InvoiceSyn
 const FULL = { refundStatus: 'FULL', refunds: [{ id: 'r1', chargeback: false }] }
 
 test('invoice posted WITH the rounding line (setting on then) keeps the order total on its credit note, even though the setting is off now', async () => {
-  assert.deepEqual(await singleFullReversalOrderTotal(readerWith([{ orderTotal: 100 }]), 'o1', FULL, 'r1'), { orderTotal: 100 })
+  assert.deepEqual(await fullReversalOrderTotal(readerWith([{ orderTotal: 100 }]), 'o1', FULL, 'r1'), { orderTotal: 100 })
 })
 
 test('invoice posted WITHOUT the rounding line (setting off then) gets no order total on its credit note, even though the setting is on now', async () => {
-  assert.deepEqual(await singleFullReversalOrderTotal(readerWith([{ lines: [] }]), 'o1', FULL, 'r1'), {})
-  assert.deepEqual(await singleFullReversalOrderTotal(readerWith([]), 'o1', FULL, 'r1'), {})
+  assert.deepEqual(await fullReversalOrderTotal(readerWith([{ lines: [] }]), 'o1', FULL, 'r1'), {})
+  assert.deepEqual(await fullReversalOrderTotal(readerWith([]), 'o1', FULL, 'r1'), {})
 })
 
-test('today\'s starting figure: a chargeback or a single full refund carries the invoice\'s order total; a partial or a second refund does not here (closing-credit-note-total.ts gives the last one what is left)', async () => {
+test('a chargeback is a full reversal; a partial refund or a second refund never carries the order total', async () => {
   const r = readerWith([{ orderTotal: 100 }])
-  assert.deepEqual(await singleFullReversalOrderTotal(r, 'o1', { refundStatus: 'PARTIAL', refunds: [{ id: 'r1', chargeback: true }] }, 'r1'), { orderTotal: 100 })
-  assert.deepEqual(await singleFullReversalOrderTotal(r, 'o1', { refundStatus: 'PARTIAL', refunds: [{ id: 'r1', chargeback: false }] }, 'r1'), {})
-  assert.deepEqual(await singleFullReversalOrderTotal(r, 'o1', { refundStatus: 'FULL', refunds: [{ id: 'r0', chargeback: false }, { id: 'r1', chargeback: false }] }, 'r1'), {})
-  assert.deepEqual(await singleFullReversalOrderTotal(r, 'o1', null, 'r1'), {})
+  assert.deepEqual(await fullReversalOrderTotal(r, 'o1', { refundStatus: 'PARTIAL', refunds: [{ id: 'r1', chargeback: true }] }, 'r1'), { orderTotal: 100 })
+  assert.deepEqual(await fullReversalOrderTotal(r, 'o1', { refundStatus: 'PARTIAL', refunds: [{ id: 'r1', chargeback: false }] }, 'r1'), {})
+  assert.deepEqual(await fullReversalOrderTotal(r, 'o1', { refundStatus: 'FULL', refunds: [{ id: 'r0', chargeback: false }, { id: 'r1', chargeback: false }] }, 'r1'), {})
+  assert.deepEqual(await fullReversalOrderTotal(r, 'o1', null, 'r1'), {})
 })
 
 test('a malformed order total on the invoice row is ignored', async () => {
@@ -56,7 +56,7 @@ const OLD_POSTED = { createdAt: new Date('2026-11-01'), payload: { lines: [] } }
 test('a later invoice update that is still PENDING does not lend its order total to the credit note (the newest version is not known to be in Xero)', async () => {
   const r = rowsReader([OLD_POSTED, { createdAt: new Date('2026-11-05'), status: 'PENDING', externalTransactionId: null, payload: { orderTotal: 0.06 } }])
   assert.equal(await invoicePostedOrderTotal(r, 'o1'), null)
-  assert.deepEqual(await singleFullReversalOrderTotal(r, 'o1', FULL, 'r1'), {})
+  assert.deepEqual(await fullReversalOrderTotal(r, 'o1', FULL, 'r1'), {})
 })
 
 test('a later invoice update that FAILED with an unknown outcome is not skipped to read an older row', async () => {

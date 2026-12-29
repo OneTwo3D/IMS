@@ -31,7 +31,7 @@ import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-back
 import { getSettingValue } from '@/lib/settings-store'
 import { liveRemovalCreditNotes, orderHasRemovalPendingChargeback, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
-import { singleFullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
+import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
 import type { ClosingCreditNoteReader } from '@/lib/domain/accounting/closing-credit-note-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
@@ -3809,8 +3809,7 @@ async function queueRefundAccountingActions(input: {
       reference: input.externalOrderNumber ?? undefined,
       // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order now fully refunded) carries
       // the order total the invoice was POSTED with (read from the invoice's own sync row, not the setting's value now), so the connector posts the same Rounding line and the credit note matches the invoice it clears. A partial refund never does.
-      // The last of several refunds is told what is left of the invoice instead, further down (closingCreditNoteTotal).
-      ...(await singleFullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId)),
+      ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId)),
       lines: input.lines.map((line) => ({
         // Never sent: ties this posted line to its refund line so the credit-note PDF can read that line's frozen VAT rate (a description cannot: it may be blank or repeated).
         refundLineId: line.id,

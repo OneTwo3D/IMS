@@ -34,8 +34,8 @@ export async function invoicePostedOrderTotal(client: InvoiceSyncRowReader, orde
   return typeof total === 'number' && Number.isFinite(total) && total > 0 ? total : null
 }
 
-/** Today's rule, kept as the figure every credit note starts from: the invoice's own `orderTotal`, and only for the order's single FULL refund or a chargeback. */
-export async function singleFullReversalOrderTotal(
+/** The `orderTotal` a credit note carries: the invoice's own, and only when this refund is the order's single FULL refund or a chargeback. A partial refund never carries one. */
+export async function fullReversalOrderTotal(
   client: InvoiceSyncRowReader,
   orderId: string,
   order: { refundStatus: string; refunds: Array<{ id: string; chargeback: boolean }> } | null,

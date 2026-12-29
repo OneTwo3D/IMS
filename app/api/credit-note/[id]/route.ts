@@ -97,7 +97,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       lineAmountsIncludeTax: payload?.lineAmountsIncludeTax === true,
       vatIsOwnLine: payload?.[EU_VAT_TREATMENT_PAYLOAD_KEY] != null,
       rateOf,
-      orderTotal: typeof payload?.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? payload.orderTotal : null,
+      orderTotal: payload?.orderTotal,
       closingTarget: (payload?.closingTarget ?? null) as { previous?: number | null } | null,
       // Known only while Xero is the active connector; otherwise print the target the payload carries.
       roundingAccountMapped: accountingSettings?.connector === 'xero' ? accountingSettings.roundingDifferenceAccount.trim() !== '' : undefined,
