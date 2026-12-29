@@ -82,8 +82,10 @@ test('chart: weekly history buckets, flat-average forecast, lines and week count
   assert.equal(chart.safetyStockQty, 3)
   assert.equal(chart.warehouseName, null) // no warehouse filter: all locations
   // one product only, planning-location scoped (warehouse-less historical rows are kept by the loader)
-  const call = calls.stockMovement.at(-1) as { where: { productId?: string } }
-  assert.equal(call.where.productId, 'product-1')
+  // The loader's two reads: sales booked on the product itself, then sales booked on bundles (split into their parts).
+  const [own, bundles] = calls.stockMovement.slice(-2) as Array<{ where: { productId?: string; product: { type?: unknown } } }>
+  assert.equal(own?.where.productId, 'product-1')
+  assert.equal(bundles?.where.product.type, 'KIT')
 })
 
 test('chart: week-history window honours the historyWeeks override', async () => {
