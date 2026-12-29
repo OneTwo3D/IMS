@@ -82,6 +82,10 @@ test('a shop with four languages', { skip }, async (t) => {
     const german = await syncWcProductToIms(product(`${RUN}-DE`, { lang: 'de', categories: [{ id: 103 }] }))
     assert.deepEqual(german, { success: true, otherLanguage: true })
     assert.equal(await db.product.count({ where: { sku: `${RUN}-DE` } }), 0)
+    // A variable one is skipped before its variations are read: a failing read must not hold up the pull.
+    shop.requests.length = 0
+    assert.deepEqual(await syncWcProductToIms(product(`${RUN}-DEV`, { lang: 'de', type: 'variable', variations: [9], categories: [] })), { success: true, otherLanguage: true })
+    assert.deepEqual(shop.requests.filter((path) => path.endsWith('/variations')), [])
     for (const [suffix, extra] of [['EN', { lang: 'en' }], ['NONE', {}]] as const) {
       assert.equal((await syncWcProductToIms(product(`${RUN}-${suffix}`, { ...extra, categories: [{ id: 101 }, { id: 103 }] }))).success, true)
       const row = await db.product.findFirstOrThrow({ where: { sku: `${RUN}-${suffix}` } })
@@ -161,7 +165,18 @@ test('a shop with four languages', { skip }, async (t) => {
     const seide = mine.find((r) => short(r) === 'filament>pla>seide')!
     assert.deepEqual([seide.languages, seide.sourceNames], [['de'], ['Silk']])
 
-    const applied = await cleanupTranslatedWcCategories({ apply: true })
+    // Only the list a person has read can be deleted: no code, or a list that has grown since, deletes nothing.
+    const unread = await db.productCategory.create({ data: { name: 'Seda', parentId: (await byPath('filament>pla'))!.id, nameNormalized: `${RUN} filament>pla>seda` } })
+    shop.terms = [...translatedShop(RUN), { id: 900, name: 'Seda', slug: 'x', parent: 2, lang: 'es', translations: {} }]
+    for (const confirm of [undefined, dry.digest]) {
+      const refused = await cleanupTranslatedWcCategories({ apply: true, confirm })
+      assert.match(refused.ok ? '' : refused.error, /not the ones of the confirmed dry run/)
+      assert.equal((await categories()).length, before.categories.length + 1, 'nothing was deleted')
+    }
+    shop.terms = translatedShop(RUN)
+    await db.productCategory.delete({ where: { id: unread.id } })
+
+    const applied = await cleanupTranslatedWcCategories({ apply: true, confirm: dry.digest })
     assert.ok(applied.ok && applied.applied)
     const left = new Set((await categories()).map((c) => c.id))
     assert.deepEqual(before.categories.filter((c) => !left.has(c.id)).map((c) => c.nameNormalized.slice(RUN.length + 1)).sort(), gone)
@@ -169,7 +184,9 @@ test('a shop with four languages', { skip }, async (t) => {
     assert.equal(await db.activityLog.count({ where: { entityId: { in: deletedIds }, action: 'deleted' } }), gone.length)
     await db.activityLog.deleteMany({ where: { entityId: { in: deletedIds } } })
 
-    const again = await cleanupTranslatedWcCategories({ apply: true })
+    const redo = await cleanupTranslatedWcCategories({ apply: false })
+    assert.ok(redo.ok)
+    const again = await cleanupTranslatedWcCategories({ apply: true, confirm: redo.digest })
     assert.ok(again.ok)
     assert.deepEqual(again.rows.filter((r) => ours.has(r.id) && r.keptBecause.length === 0), [])
     assert.equal((await categories()).length, left.size)

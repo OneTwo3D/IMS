@@ -4,6 +4,7 @@
  * with GET only. Run through scripts/cleanup-translated-wc-categories.ts.
  */
 
+import { createHash } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
@@ -38,7 +39,13 @@ export type TranslatedCategoryRow = {
 
 export type TranslatedCategoryCleanupResult =
   | { ok: false; error: string }
-  | { ok: true; applied: boolean; sourceLanguage: string; rows: TranslatedCategoryRow[] }
+  | { ok: true; applied: boolean; sourceLanguage: string; rows: TranslatedCategoryRow[]; /** Names exactly this list of categories to delete: `confirm` of the run that deletes them. */ digest: string }
+
+class ListChangedError extends Error {}
+
+/** The product form and the CSV imports create a category without logging it, so no check can tell such a row from the mirror's: a person reads the list. */
+const digestOf = (rows: readonly TranslatedCategoryRow[]): string => createHash('sha256')
+  .update(rows.filter((r) => r.keptBecause.length === 0).map((r) => `${r.id} ${r.path}`).sort().join('\n')).digest('hex').slice(0, 16)
 
 type ShopTranslations = Map<string, { languages: Set<string>; sourceNames: Set<string> }>
 
@@ -131,6 +138,8 @@ async function reasonsToKeep(
 
 export async function cleanupTranslatedWcCategories(options: {
   apply: boolean
+  /** The digest of the dry run whose list a person has read. Deleting anything but that list is refused. */
+  confirm?: string
   creds?: ConnectorCredentials | null
 }): Promise<TranslatedCategoryCleanupResult> {
   const fetched = await fetchWcCategoryTree(options.creds)
@@ -190,11 +199,20 @@ export async function cleanupTranslatedWcCategories(options: {
         userId: null,
       })
     }
+    // Thrown inside the transaction, so nothing stays deleted.
+    if (options.apply && digestOf(rows) !== options.confirm) {
+      throw new ListChangedError('The categories to delete are not the ones of the confirmed dry run. Run the dry run again and read its list.')
+    }
     return rows
   }
 
-  const rows = options.apply
-    ? await db.$transaction(run, { timeout: 5 * 60_000, maxWait: 15_000 })
-    : await run(db)
-  return { ok: true, applied: options.apply, sourceLanguage, rows }
+  try {
+    const rows = options.apply
+      ? await db.$transaction(run, { timeout: 5 * 60_000, maxWait: 15_000 })
+      : await run(db)
+    return { ok: true, applied: options.apply, sourceLanguage, rows, digest: digestOf(rows) }
+  } catch (error) {
+    if (error instanceof ListChangedError) return { ok: false, error: error.message }
+    throw error
+  }
 }

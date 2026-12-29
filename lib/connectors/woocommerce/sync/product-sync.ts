@@ -1012,6 +1012,10 @@ export async function syncWcProductToIms(
     // --- Remote reads: ALL of them, before anything is written (o3d-uh2) ---
     // A variations page that fails throws from here, leaving the catalog untouched.
     const isVariable = wcProduct.type === 'variable' && wcProduct.variations?.length > 0
+    // A translation that is not in IMS is not created, so its variations are not read either: a failed read would hold up the pull for nothing.
+    if (isVariable && otherLanguage && !isWcProductPullExcluded(pullExclusions, sku) && !(await db.product.findFirst({ where: { sku }, select: { id: true } }))) {
+      return { success: true, otherLanguage: true }
+    }
     const variations = isVariable ? await fetchAllWcVariations(wcProduct.id, pinnedCreds) : []
 
     const variationAttrs = Array.isArray(wcProduct.attributes)
