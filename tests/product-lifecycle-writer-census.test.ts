@@ -30,7 +30,7 @@ const RAW_WRITES: Record<string, number> = {
   // The CSV round trip writes ownLifecycleStatus only, then derives the shown status through the module.
   'lib/products/csv-roundtrip/store.ts': 1,
   // Product editor and categories: each writes its own columns (shop-hidden mark, visibility, brand, media version, primary category), no status.
-  'lib/domain/product-master/copy/visibility.ts': 3,
+  'lib/domain/product-master/copy/visibility.ts': 4,
   'lib/domain/product-master/import/apply.ts': 3,
   'lib/domain/product-master/media/store.ts': 1,
   'lib/domain/product-master/taxonomy/brands.ts': 1,

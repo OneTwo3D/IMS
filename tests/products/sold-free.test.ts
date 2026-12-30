@@ -47,6 +47,8 @@ const PREORDER_READERS = [
   'app/(dashboard)/inventory/[id]/page.tsx', 'app/api/export/products/route.ts', 'components/inventory/product-form.tsx',
   'lib/domain/cart/checkout/holds.ts', 'lib/products/csv-roundtrip/columns.ts', 'lib/products/csv-roundtrip/plan.ts',
   'lib/products/csv-roundtrip/selection.ts', 'lib/products/product-schema.ts',
+  // The product editor shows the mark, read only.
+  'components/inventory/editor/from-product-panel.tsx', 'lib/domain/product-master/editor.ts',
 ]
 
 test('no file anywhere in the repository names the pre-order mark but those listed here', () => {
