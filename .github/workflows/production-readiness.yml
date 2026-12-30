@@ -396,7 +396,8 @@ jobs:
       - name: Run the product editor spec
         env:
           NODE_OPTIONS: --import tsx
-        run: npx playwright test auth.setup product-editor --project=setup --project=wc-isolated --no-deps
+        # No trace: recording one on the retry hung every test for 30 s after it had ended, and left the trace files cut off.
+        run: npx playwright test auth.setup product-editor --project=setup --project=wc-isolated --no-deps --trace off
       - name: Upload Playwright report
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
