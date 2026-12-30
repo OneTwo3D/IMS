@@ -231,3 +231,4 @@
 - The language screens of brands, tags, categories and attributes show flags, open in English and say what is missing.
 - The description has **Insert table** (rows and columns added and removed, by keyboard too) and **Insert picture** from the product's own pictures. The brand is searched and chosen; variants show their own VAT basis; what a picture dialog's action answers is said in the dialog.
 - **Remove row** and **Remove column** ask first where a cell that would go holds something. **Delete picture** names the languages whose description shows the picture. A block put into text goes after the whole line it is in, and a row added under a table's headings goes into its body.
+- The product editor takes typing only once it has started. Text typed into the page as it first appeared, or while it was being loaded anew after a link inside the application, was lost.

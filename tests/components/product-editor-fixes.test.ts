@@ -181,3 +181,12 @@ test('the question before a picture is deleted names the languages whose descrip
   assert.equal(deleteWarning([]), null)
   assert.equal(deleteWarning(['en', 'de']), 'A description of this product shows the picture (English, German). Deleting it here does not change the text: take it out there too.')
 })
+
+test('the editor as the server sends it takes nothing: what was typed before the page had started would be thrown away', async () => {
+  const { EditorShell } = await import('@/components/inventory/editor/editor-shell')
+  const markup = html(React.createElement(EditorShell, { editor: editor({ copies: { en: copy('en', {}) } }), currency: 'GBP', categories: null, taxonomy: null }))
+  // Everything the editor draws is inside the one element that takes nothing.
+  assert.match(markup, /^<div id="product-editor"[^>]* inert=""/)
+  assert.match(markup, /^<div id="product-editor"[^>]* aria-busy="true"/)
+  assert.ok(markup.endsWith('</div>'))
+})

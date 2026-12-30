@@ -25,6 +25,7 @@ async function openEditor(page: Page) {
   await page.getByRole('link', { name: 'Webshop', exact: true }).click()
   await expect(page.getByRole('tablist', { name: 'Language' })).toBeVisible()
   await expect(page.getByRole('heading', { level: 1, name: product.name })).toBeVisible()
+  await started(page)
   return product
 }
 const id = (page: Page) => new URL(page.url()).pathname.split('/')[2]!
@@ -38,12 +39,19 @@ const slowActions = (page: Page) => page.route('**/*', async (route) => {
   if (isAction(route.request())) await new Promise((done) => setTimeout(done, 3000))
   await route.continue()
 })
+/** The editor takes nothing until it has started (and, reached from inside the application, has loaded anew). */
+const started = (page: Page) => expect(page.locator('#product-editor')).not.toHaveAttribute('inert')
 /** A navigation inside the application, as a link of the router makes it. Tried until the page has started. */
 async function routerPush(page: Page, path: string) {
   await expect(async () => {
     await page.evaluate((to) => (window as unknown as { next: { router: { push: (to: string) => void } } }).next.router.push(to), path)
     await expect(page.getByRole('tablist', { name: 'Language' })).toBeVisible({ timeout: 10_000 })
   }).toPass({ timeout: 90_000 })
+}
+/** The router's navigation, and the page loaded anew that the editor asks for on it. */
+async function arrive(page: Page, path: string) {
+  await routerPush(page, path)
+  await started(page)
 }
 const field = (page: Page, name: string) => page.getByRole('textbox', { name, exact: true })
 const toolbar = (page: Page, label: string) => page.getByRole('group', { name: `Formatting of ${label}` })
@@ -89,6 +97,63 @@ async function startCopy(page: Page, name: string) {
   await field(page, 'Name').fill(name)
   await field(page, 'Address (slug)').fill(`e2e-${uniqueSuffix()}`)
 }
+
+/** Holds back every request of a kind until the returned function is called. */
+async function hold(page: Page, held: (request: Request) => boolean) {
+  let release = () => {}
+  const released = new Promise<void>((done) => { release = done })
+  await page.route('**/*', async (route) => {
+    if (held(route.request())) await released
+    await route.continue()
+  })
+  return release
+}
+/** Typed the way a person does it, wherever the click lands; what the field then shows. */
+async function typeInto(page: Page, label: string, text: string) {
+  await field(page, label).click({ force: true })
+  await page.keyboard.type(text)
+  return field(page, label).inputValue()
+}
+
+test('nothing is taken into a field before the page has started, so nothing typed is thrown away', async ({ page }) => {
+  test.setTimeout(180_000)
+  const product = await createInventoryProduct(page, { type: 'SIMPLE' })
+  await openInventoryProduct(page, product.sku)
+  const editorPath = `${new URL(page.url()).pathname}/editor`
+  // The page as the server sends it, on a slow connection: seen, and its scripts not yet there.
+  const release = await hold(page, (request) => request.resourceType() === 'script')
+  await page.goto(editorPath, { waitUntil: 'commit' })
+  const shown = await typeInto(page, 'Name', 'Typed early')
+  release()
+  await started(page)
+  await field(page, 'Address (slug)').fill('typed-after')
+  // What the field showed is what it still shows once another field is typed in.
+  await expect(field(page, 'Name')).toHaveValue(shown)
+  expect(shown).toBe('')
+  await field(page, 'Name').fill('Typed once started')
+  await expect(field(page, 'Name')).toHaveValue('Typed once started')
+})
+
+test('reached by a navigation inside the application, nothing is taken into a field of the page that is about to be loaded anew', async ({ page }) => {
+  test.setTimeout(180_000)
+  const product = await createInventoryProduct(page, { type: 'SIMPLE' })
+  await openInventoryProduct(page, product.sku)
+  const editorPath = `${new URL(page.url()).pathname}/editor`
+  await page.waitForLoadState('load')
+  // The editor is drawn in the old document before the new one arrives, and a person can type there (the browser under test cannot be acted on meanwhile): looked at as it is drawn.
+  await page.evaluate(`new MutationObserver((changes, observer) => {
+    const name = document.querySelector('[role=tabpanel] input')
+    if (!name) return
+    observer.disconnect()
+    sessionStorage.setItem('editor-as-drawn', name.closest('[inert]') ? 'takes nothing' : 'takes typing')
+  }).observe(document.body, { childList: true, subtree: true })`)
+  const loaded = page.waitForEvent('load')
+  await routerPush(page, editorPath)
+  await loaded
+  await started(page)
+  expect(await page.evaluate(() => sessionStorage.getItem('editor-as-drawn'))).toBe('takes nothing')
+  expect(await page.evaluate(() => (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).type)).toBe('reload')
+})
 
 test('write, save, approve and publish; then a translation goes out of date when the English text changes', async ({ page }) => {
   test.setTimeout(180_000)
@@ -205,6 +270,7 @@ test('the search and the browser Back ask before unsaved text is left, and Back 
   expect(asked).toHaveLength(2)
 
   await page.goto(editorPath)
+  await started(page)
   await field(page, 'Name').fill('Unsaved again')
   answer = true
   await page.evaluate(() => history.back())
@@ -218,9 +284,7 @@ test('Back asks also on a page the router brought, and goes on asking where the 
   const editorPath = new URL(page.url()).pathname
   const asked: string[] = []
   await page.goto('/inventory')
-  await routerPush(page, editorPath)
-  // The editor loads itself anew on such an arrival: typing waits for that.
-  await page.waitForTimeout(3000)
+  await arrive(page, editorPath)
   page.on('dialog', (dialog) => { asked.push(dialog.message()); void dialog.dismiss() })
   await field(page, 'Name').fill('Arrived and typed')
   await page.evaluate(() => history.back())
@@ -231,6 +295,7 @@ test('Back asks also on a page the router brought, and goes on asking where the 
   // Opened in a tab of its own, as from a link: there is nothing to go back to, so an accepted Leave goes nowhere.
   const [tab] = await Promise.all([context.waitForEvent('page'), page.evaluate((to) => { window.open(to, '_blank', 'noopener') }, editorPath)])
   await expect(field(tab, 'Name')).toBeVisible()
+  await started(tab)
   expect(await tab.evaluate(() => history.length)).toBe(1)
   const questions: string[] = []
   let answer = true
@@ -256,6 +321,7 @@ test('after a reload, Back still leaves in one press', async ({ page }) => {
   await startCopy(page, 'Reload')
   await save(page)
   await page.reload()
+  await started(page)
   await expect(field(page, 'Name')).toHaveValue('Reload')
   await page.waitForTimeout(2000)
   await page.evaluate(() => history.back())
@@ -502,6 +568,7 @@ test('arriving by a navigation inside the application, the preview still shows',
   const reloaded = page.waitForEvent('load', { timeout: 90_000 })
   await routerPush(page, editorPath)
   await reloaded
+  await started(page)
   await expect(page.getByRole('tablist', { name: 'Language' })).toBeVisible()
   await preview(page, 'English', 'Shown in the preview.')
 })
@@ -525,6 +592,7 @@ test('tables and shortcodes are shown as blocks and come back unchanged from a s
 
   // Opening and saving something else leaves the text exactly as it was.
   await page.reload()
+  await started(page)
   await field(page, 'Name').fill('Blocks, renamed')
   await page.getByRole('button', { name: 'Save draft (English)' }).click()
   await expect(page.getByText('Saved as a draft.')).toBeVisible()
@@ -587,6 +655,7 @@ test('boxes close and stay closed, say what they hold, and the tabs of the produ
   await save(page)
   await expect(heading).not.toContainText('not saved')
   await page.reload()
+  await started(page)
   await expect(field(page, 'Name')).toHaveValue('Boxes')
   await expect(heading).toHaveAttribute('aria-expanded', 'false')
   await heading.click()
@@ -760,6 +829,7 @@ test('a table and a picture put in from the toolbar are the same saved, reloaded
   const written = stored(id(page), 'en', 'description')
   expect(written).toMatch(/^<p>Intro<\/p><p><img src="https:\/\/[^"]+-?\.(webp|png)" alt="A &quot;red&quot; square &amp; more"><\/p><table><tbody><tr><th>Temp<\/th><th>Value<\/th><\/tr><tr><td>Bed<\/td><td>60<\/td><\/tr><\/tbody><\/table>$/)
   await page.reload()
+  await started(page)
   await expect(cell(2, 2)).toHaveText('60')
   await field(page, 'Name').fill('Table and picture, renamed')
   await save(page)

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useTransition } from 'react'
+import { useEffect, useState, useTransition, useSyncExternalStore } from 'react'
 import { useRouter } from 'next/navigation'
 
 import {
@@ -46,6 +46,13 @@ type MediaBox = 'picture' | 'gallery' | 'download'
 
 const ALSO = { texts: 'texts', media: 'pictures and downloads', taxonomy: 'brand, categories, tags or attributes', product: 'visibility or the discontinued rule' } as const
 
+const neverChanges = () => () => {}
+/** Reached by a navigation inside the application: the document was loaded for another page. */
+function arrivedElsewhere(productId: string): boolean {
+  const loaded = window.performance.getEntriesByType('navigation')[0]
+  return Boolean(loaded) && !new URL(loaded.name).pathname.endsWith(`/inventory/${productId}/editor`)
+}
+
 /**
  * The product editor. What is typed is kept here, one draft per language, so that changing language loses nothing; everything else is what the server read (the actions revalidate the
  * page, and a refusal that says the data moved reads it again).
@@ -60,13 +67,14 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
   taxonomyRefused?: string
 }) {
   const router = useRouter()
-  // A page's policy is the one of the document it arrived in, and only the editor's own lets it frame the preview: reached by a navigation inside the application, it is loaded anew. At
-  // the start of the page, when nothing has been typed.
-  useEffect(() => {
-    const loaded = window.performance.getEntriesByType('navigation')[0]
-    if (loaded && new URL(loaded.name).pathname !== window.location.pathname) window.location.reload()
-  }, [])
   const productId = editor.product.id
+  // NOTHING IS TAKEN UNTIL WHAT IS TYPED CAN BE KEPT. A field of the page as the server sends it is not yet one of this component: what is typed there is thrown away at the first change
+  // after the page has started. And a page that is about to be loaded anew (below) goes with everything typed in it. So the editor is inert until both are behind.
+  const started = useSyncExternalStore(neverChanges, () => !arrivedElsewhere(productId), () => false)
+  // A page's policy is the one of the document it arrived in, and only the editor's own lets it frame the preview: reached by a navigation inside the application, it is loaded anew.
+  useEffect(() => {
+    if (arrivedElsewhere(productId)) window.location.reload()
+  }, [productId])
   const [locale, setLocale] = useState<ShopLocale>(SOURCE_LOCALE)
   const [drafts, setDrafts] = useState<Partial<Record<ShopLocale, ShellDraft>>>({})
   const [mediaDrafts, setMediaDrafts] = useState<Record<string, MediaDraft>>({})
@@ -453,102 +461,104 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
   const ruleNotes = [discontinuedChanged(rulePick, editor.discontinued) ? 'not saved' : null, discontinuedProblem(editor.discontinued) ? 'to put right' : null].filter((note): note is string => note !== null)
 
   return (
-    <LanguageRoot value={locale} onValueChange={(value) => choose(value as ShopLocale)}>
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem] lg:grid-rows-[auto_1fr]">
-        <div className="space-y-4 lg:col-start-2 lg:row-start-1">
-          <LanguageBox locale={locale} onChange={choose} copies={editor.copies} unsaved={unsaved.languages} />
-          <PublishBar
-            key={locale}
-            editor={editor}
-            locale={locale}
-            unsaved={unsaved.page}
-            canSave={Boolean(draft) && !waitingForSave && !inConflict}
-            pending={pending}
-            // Said once the page holds what was done and the fields take typing again.
-            message={pending ? null : message}
-            error={error}
-            findings={findings}
-            together={together}
-            takeOff={takeOff}
-            onSave={save}
-            onSubmit={submit}
-            onApprove={approve}
-            onReturnToDraft={returnToDraft}
-            checked={checked}
-            onChecked={setChecked}
-            onMarkChecked={markChecked}
-            onPublish={publish}
-            onAskTakeOff={askTakeOff}
-            onTakeOff={confirmTakeOff}
-            onCancelTakeOff={() => setTakeOff(null)}
-            onHidden={hide}
-            onShown={showInLists}
-            onUnlock={unlock}
-          />
-        </div>
-
-        <LanguagePanel value={locale} className="min-w-0 lg:col-start-1 lg:row-span-2 lg:row-start-1">
-          {/* Keyed by language: a text field keeps its undo history, which must not cross into another language. */}
-          <div key={locale} className="space-y-4">
-            {inConflict && draft ? (
-              <ConflictPanel rows={differences(draft.fields, fieldsOfCopy(copy))} onKeep={() => { setDraft(locale, rebased(draft, copy)); setError(null) }} onTakeStored={() => { setDraft(locale, undefined); setError(null) }} />
-            ) : null}
-            <NameAndAddress {...section} shopHost={editor.shopHost} />
-            <Box id="description" title="Product description" notes={notes(['description'])}>
-              <RichTextField id="field-description" label="Product description" tables pictures={textPictures} language={LANGUAGE_NAMES[locale]} value={fields.description ?? ''} disabled={inConflict || readOnly.has('description')} onChange={(description) => edit({ ...fields, description: description || null })} />
-            </Box>
-            <ProductData
-              tabs={[
-                { id: 'product', label: 'From the product tab', content: <FromProductPanel product={editor.product} data={editor.data} currency={currency} /> },
-                {
-                  id: 'seo', label: 'Search engines (SEO)', notes: notes(['seo']),
-                  content: <SeoPanel {...section} shopHost={editor.shopHost} findings={findings} pictures={images.map((item) => ({ id: item.id, label: item.alt[locale] || item.name, src: thumbnail(item) }))} />,
-                },
-                { id: 'specs', label: 'Specifications', notes: notes(['specs']), content: <SectionSpecs {...section} /> },
-                {
-                  id: 'attributes', label: 'Attributes', notes: [attributesTyped ? 'not saved' : null, attributeError ? 'refused' : null].filter((note): note is string => note !== null),
-                  content: taxonomy
-                    ? <AttributesPanel taxonomy={taxonomy} locale={locale} drafts={attributeDrafts} onDraft={draftAttribute} pending={pending} readOnly={editor.masters.taxonomy !== 'ims'} error={attributeError} onSave={saveAttribute} />
-                    : <p className="text-sm text-muted-foreground">{taxonomyRefused}</p>,
-                },
-                { id: 'downloads', label: 'Downloads', notes: downloadNotes, content: <SectionMedia {...mediaOf('download')} /> },
-                {
-                  id: 'discontinued', label: 'When discontinued', notes: ruleNotes,
-                  content: (
-                    <DiscontinuedRuleForm
-                      editor={editor}
-                      pick={rulePick}
-                      onPick={setRulePick}
-                      pending={pending}
-                      onSave={(rule, successorProductId) => {
-                        const sent = rulePick
-                        run(() => setDiscontinuedRule({ productId, rule, successorProductId }), () => {
-                          // What was chosen while it ran stays.
-                          setRulePick((current) => pickAfterSave(current, sent))
-                          setMessage('Saved.')
-                        })
-                      }}
-                    />
-                  ),
-                },
-              ]}
+    <div id="product-editor" inert={!started} aria-busy={!started || undefined} className={started ? undefined : 'cursor-progress opacity-60'}>
+      <LanguageRoot value={locale} onValueChange={(value) => choose(value as ShopLocale)}>
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem] lg:grid-rows-[auto_1fr]">
+          <div className="space-y-4 lg:col-start-2 lg:row-start-1">
+            <LanguageBox locale={locale} onChange={choose} copies={editor.copies} unsaved={unsaved.languages} />
+            <PublishBar
+              key={locale}
+              editor={editor}
+              locale={locale}
+              unsaved={unsaved.page}
+              canSave={Boolean(draft) && !waitingForSave && !inConflict}
+              pending={pending}
+              // Said once the page holds what was done and the fields take typing again.
+              message={pending ? null : message}
+              error={error}
+              findings={findings}
+              together={together}
+              takeOff={takeOff}
+              onSave={save}
+              onSubmit={submit}
+              onApprove={approve}
+              onReturnToDraft={returnToDraft}
+              checked={checked}
+              onChecked={setChecked}
+              onMarkChecked={markChecked}
+              onPublish={publish}
+              onAskTakeOff={askTakeOff}
+              onTakeOff={confirmTakeOff}
+              onCancelTakeOff={() => setTakeOff(null)}
+              onHidden={hide}
+              onShown={showInLists}
+              onUnlock={unlock}
             />
-            <Box id="short" title="Product short description" notes={notes(['shortDescription'])}>
-              <RichTextField id="field-short-description" label="Product short description" value={fields.shortDescription ?? ''} disabled={inConflict || readOnly.has('shortDescription')} onChange={(shortDescription) => edit({ ...fields, shortDescription: shortDescription || null })} />
-            </Box>
           </div>
-        </LanguagePanel>
 
-        <div className="space-y-4 lg:col-start-2 lg:row-start-2">
-          <Box id="picture" title="Product picture" notes={boxed('picture')}><ProductPicture {...mediaOf('picture')} /></Box>
-          <Box id="gallery" title="Gallery" count={Math.max(0, images.length - 1)} notes={boxed('gallery')}><Gallery {...mediaOf('gallery')} /></Box>
-          {categories ? <ProductCategories productId={productId} readOnly={editor.masters.taxonomy !== 'ims'} {...categories} /> : refusedBox('categories', 'Categories', categoriesRefused)}
-          {taxonomy ? <ProductTags productId={productId} tags={taxonomy.tags} selected={taxonomy.tagIds} readOnly={editor.masters.taxonomy !== 'ims'} /> : refusedBox('tags', 'Tags', taxonomyRefused)}
-          {taxonomy ? <ProductBrand productId={productId} brands={taxonomy.brands} brandId={taxonomy.brandId} readOnly={editor.masters.taxonomy !== 'ims'} /> : refusedBox('brand', 'Brand', taxonomyRefused)}
+          <LanguagePanel value={locale} className="min-w-0 lg:col-start-1 lg:row-span-2 lg:row-start-1">
+            {/* Keyed by language: a text field keeps its undo history, which must not cross into another language. */}
+            <div key={locale} className="space-y-4">
+              {inConflict && draft ? (
+                <ConflictPanel rows={differences(draft.fields, fieldsOfCopy(copy))} onKeep={() => { setDraft(locale, rebased(draft, copy)); setError(null) }} onTakeStored={() => { setDraft(locale, undefined); setError(null) }} />
+              ) : null}
+              <NameAndAddress {...section} shopHost={editor.shopHost} />
+              <Box id="description" title="Product description" notes={notes(['description'])}>
+                <RichTextField id="field-description" label="Product description" tables pictures={textPictures} language={LANGUAGE_NAMES[locale]} value={fields.description ?? ''} disabled={inConflict || readOnly.has('description')} onChange={(description) => edit({ ...fields, description: description || null })} />
+              </Box>
+              <ProductData
+                tabs={[
+                  { id: 'product', label: 'From the product tab', content: <FromProductPanel product={editor.product} data={editor.data} currency={currency} /> },
+                  {
+                    id: 'seo', label: 'Search engines (SEO)', notes: notes(['seo']),
+                    content: <SeoPanel {...section} shopHost={editor.shopHost} findings={findings} pictures={images.map((item) => ({ id: item.id, label: item.alt[locale] || item.name, src: thumbnail(item) }))} />,
+                  },
+                  { id: 'specs', label: 'Specifications', notes: notes(['specs']), content: <SectionSpecs {...section} /> },
+                  {
+                    id: 'attributes', label: 'Attributes', notes: [attributesTyped ? 'not saved' : null, attributeError ? 'refused' : null].filter((note): note is string => note !== null),
+                    content: taxonomy
+                      ? <AttributesPanel taxonomy={taxonomy} locale={locale} drafts={attributeDrafts} onDraft={draftAttribute} pending={pending} readOnly={editor.masters.taxonomy !== 'ims'} error={attributeError} onSave={saveAttribute} />
+                      : <p className="text-sm text-muted-foreground">{taxonomyRefused}</p>,
+                  },
+                  { id: 'downloads', label: 'Downloads', notes: downloadNotes, content: <SectionMedia {...mediaOf('download')} /> },
+                  {
+                    id: 'discontinued', label: 'When discontinued', notes: ruleNotes,
+                    content: (
+                      <DiscontinuedRuleForm
+                        editor={editor}
+                        pick={rulePick}
+                        onPick={setRulePick}
+                        pending={pending}
+                        onSave={(rule, successorProductId) => {
+                          const sent = rulePick
+                          run(() => setDiscontinuedRule({ productId, rule, successorProductId }), () => {
+                            // What was chosen while it ran stays.
+                            setRulePick((current) => pickAfterSave(current, sent))
+                            setMessage('Saved.')
+                          })
+                        }}
+                      />
+                    ),
+                  },
+                ]}
+              />
+              <Box id="short" title="Product short description" notes={notes(['shortDescription'])}>
+                <RichTextField id="field-short-description" label="Product short description" value={fields.shortDescription ?? ''} disabled={inConflict || readOnly.has('shortDescription')} onChange={(shortDescription) => edit({ ...fields, shortDescription: shortDescription || null })} />
+              </Box>
+            </div>
+          </LanguagePanel>
+
+          <div className="space-y-4 lg:col-start-2 lg:row-start-2">
+            <Box id="picture" title="Product picture" notes={boxed('picture')}><ProductPicture {...mediaOf('picture')} /></Box>
+            <Box id="gallery" title="Gallery" count={Math.max(0, images.length - 1)} notes={boxed('gallery')}><Gallery {...mediaOf('gallery')} /></Box>
+            {categories ? <ProductCategories productId={productId} readOnly={editor.masters.taxonomy !== 'ims'} {...categories} /> : refusedBox('categories', 'Categories', categoriesRefused)}
+            {taxonomy ? <ProductTags productId={productId} tags={taxonomy.tags} selected={taxonomy.tagIds} readOnly={editor.masters.taxonomy !== 'ims'} /> : refusedBox('tags', 'Tags', taxonomyRefused)}
+            {taxonomy ? <ProductBrand productId={productId} brands={taxonomy.brands} brandId={taxonomy.brandId} readOnly={editor.masters.taxonomy !== 'ims'} /> : refusedBox('brand', 'Brand', taxonomyRefused)}
+          </div>
         </div>
-      </div>
-      <p role="status" className="sr-only">{moved}</p>
-      <PublishDialog plans={publishing?.plans ?? null} again={publishing?.again ?? null} pending={pending} onPublish={confirmPublish} onCancel={() => setPublishing(null)} />
-    </LanguageRoot>
+        <p role="status" className="sr-only">{moved}</p>
+        <PublishDialog plans={publishing?.plans ?? null} again={publishing?.again ?? null} pending={pending} onPublish={confirmPublish} onCancel={() => setPublishing(null)} />
+      </LanguageRoot>
+    </div>
   )
 }
