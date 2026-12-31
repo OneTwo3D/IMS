@@ -11,7 +11,7 @@ import { REFUND_TURNOVER_SELECT, type TurnoverBound } from '@/lib/domain/sales/c
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause, refundDate, refundDateClause, type DateRange } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -166,7 +166,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
       // o3d-iigc: the basis was not even fetched before, so the report could not have respected it.
-      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, totalBase: true, totalForeign: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
   })
 
@@ -261,17 +261,19 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // rather than a number wrong in an undisclosed direction. Quantity is basis-independent, so
     // qtyRefunded keeps netting off EVERY refund line.
     for (const refund of order.refunds) {
-      for (const rl of refund.lines) {
+      // The whole refund is converted first, then attributed line by line.
+      const allocation = allocateRefund(refund, orderFacts)
+      for (const [refundLineIndex, rl] of refund.lines.entries()) {
         const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
         if (!key || isGiftCardRefundLine(rl, orderFacts)) continue
         const row = productMap.get(key)
         if (!row) continue
         row.qtyRefunded += Number(rl.qty)
-        const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
+        const share = allocation.lines[refundLineIndex]!
         // Shipping, duty or a fee is not this product's revenue.
-        if (net.goods.isZero() && net.unconverted.isZero()) continue
-        const converted = net.unconverted.isZero()
-        const value = converted ? net.goods : net.unconverted
+        if (share.part !== 'goods' || (share.amount.isZero() && share.unconverted.isZero())) continue
+        const converted = share.unconverted.isZero()
+        const value = converted ? share.amount : share.unconverted
         const amount = Number(value)
         const placement = refundLineBucket(converted ? 'NET' : refund.totalsBasis, value)
         const positive = Math.max(amount, 0)

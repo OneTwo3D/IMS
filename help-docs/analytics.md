@@ -290,7 +290,7 @@ All of this is stated in each report's own notices and repeated in the CSV expor
 - **Returned** is goods that have physically come back: booked back into a warehouse, or received on a return case (a reversed receipt does not count).
 - **Return rate** is the units returned from the orders shipped in the period, divided by the units shipped in the period. A return booked after the period still counts against the orders shipped in it. When nothing was shipped the rate shows a dash, not 0 %.
 - A product that came back without a refund in the period has its own row ("No refund in this period").
-- Product rows hold goods only. **Shipping, duty and fees refunded** and **Refunded with no line** are separate amounts, and **All refunds of the period, as recorded** is the total they reconcile to.
+- Product rows hold goods only. **Shipping, duty and fees refunded** and **Refunded with no line** are separate amounts, and **All refunds of the period, as recorded** is the total they reconcile to. Amounts recorded excluding VAT and amounts recorded including VAT are never added together: where a total holds both, it reads **Mixed basis**, and for all refunds of the period the two bases (and any refund with no recorded basis) are shown apart.
 
 **Filling the shop's refund dates on old refunds.** Refunds imported before this was stored are placed on the day IMS imported them. A technical administrator can run `npm run refunds:shop-date:backfill` to see what would be filled in (it writes nothing), then add `-- --apply` to write. It changes only the stored shop date.
 

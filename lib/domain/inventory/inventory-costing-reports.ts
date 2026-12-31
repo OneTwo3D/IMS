@@ -18,6 +18,7 @@ import { calculateInventoryTurnover, normalizeVelocityWindow } from '@/lib/domai
 import { currencyMinorUnit, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { bundleLineRevenue, bundleUnitKey, loadBundleLines, type BundleLine } from '@/lib/domain/inventory/cogs-bundle-loader'
 import { splitByCost, type BundleSplitUnit } from '@/lib/domain/inventory/cogs-bundle-split'
+import { allocateRefundRows, GIFT_CARD_NOTICE, isGiftCardLine, orderSplit, type FigureOrder } from '@/lib/domain/sales/order-figures'
 import { loadPoLineReportCosts } from '@/lib/domain/purchasing/po-line-report-costs'
 import { dateOnly as utcDateOnly, parseDateOnly as parseUtcDateOnly, subtractUtcDays } from '@/lib/domain/math/date-window'
 import { londonPeriod } from '@/lib/domain/math/london-period'
@@ -362,15 +363,15 @@ type CogsEntryRow = {
     product: ProductMeta
     fromWarehouse: WarehouseMeta | null
     toWarehouse: WarehouseMeta | null
-    shipmentLine?: { lineId: string; line: { id: string; productId: string | null; totalBase: DecimalInput; qty?: DecimalInput } } | null
+    shipmentLine?: { lineId: string; line: { id: string; productId: string | null; giftCard?: boolean | null; qty?: DecimalInput } } | null
   }
 }
 
-type SalesOrderRevenueRow = {
+type SalesOrderRevenueRow = Omit<FigureOrder, 'lines'> & {
   id: string
   customerName: string | null
   shoppingLinks: Array<{ connector: string }>
-  lines: Array<{ id?: string; productId: string | null; totalBase: DecimalInput; qty?: DecimalInput | null }>
+  lines: Array<FigureOrder['lines'][number] & { id: string; qty?: DecimalInput | null }>
 }
 
 type LandedCostLineRow = {
@@ -1724,6 +1725,8 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
   orderMetaById: Map<string, { customerName: string | null; channel: string | null }>
   /** Units refunded per sales line. */
   refundedByLine: Map<string, Decimal>
+  /** Each sales line's goods value: ex VAT, after every discount (order-figures.ts). */
+  goodsByLineId: Map<string, Decimal>
 }> {
   const rows: SalesOrderRevenueRow[] = orderIds.length === 0
     ? []
@@ -1733,7 +1736,13 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
           id: true,
           customerName: true,
           shoppingLinks: { select: { connector: true } },
-          lines: { select: { id: true, productId: true, totalBase: true, qty: true } },
+          totalBase: true,
+          taxBase: true,
+          shippingBase: true,
+          storeCreditForeign: true,
+          storeCreditAssessment: true,
+          fxRateToBase: true,
+          lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, qty: true } },
         },
       })
   // The revenue cohort. A dispatch of any other order keeps its COST in this report but gets no
@@ -1774,6 +1783,7 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
   const revenueByOrderProduct = new Map<string, Decimal>()
   const exactQtyByOrderProduct = new Map<string, ExactFigure>()
   const orderMetaById = new Map<string, { customerName: string | null; channel: string | null }>()
+  const goodsByLineId = new Map<string, Decimal>()
   for (const order of rows) {
     const channel = [...new Set(order.shoppingLinks.map((link) => link.connector))]
       .sort((a, b) => a.localeCompare(b))
@@ -1783,10 +1793,13 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
       channel: channel || 'manual',
     })
     if (!invoicedOrderIds.has(order.id)) continue
-    for (const line of order.lines) {
-      if (!line.productId) continue
+    const split = orderSplit(order)
+    for (const [lineIndex, line] of order.lines.entries()) {
+      const goods = split.lineGoods[lineIndex]!
+      goodsByLineId.set(line.id, goods)
+      if (!line.productId || isGiftCardLine(line)) continue
       const key = revenueKey({ orderId: order.id, productId: line.productId })
-      exactRevenueByOrderProduct.set(key, (exactRevenueByOrderProduct.get(key) ?? ExactFigure.zero()).add(ExactFigure.of(line.totalBase)))
+      exactRevenueByOrderProduct.set(key, (exactRevenueByOrderProduct.get(key) ?? ExactFigure.zero()).add(ExactFigure.of(goods)))
       if (line.qty != null) {
         const denominator = cogsRevenueDenominatorQty({ ordered: line.qty, refunded: line.id ? refundedByLine.get(line.id) : null, shipped: line.id ? shippedByLine.get(line.id) : null })
         if (line.id) qtyByLineExact.set(line.id, denominator)
@@ -1799,7 +1812,7 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
   for (const [key, sum] of exactQtyByOrderProduct) qtyByOrderProduct.set(key, toDecimal(sum.exactString()))
   const qtyByLineId = new Map<string, Decimal>()
   for (const [id, qty] of qtyByLineExact) qtyByLineId.set(id, toDecimal(qty.exactString()))
-  return { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById, refundedByLine }
+  return { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById, refundedByLine, goodsByLineId }
 }
 
 /**
@@ -1965,13 +1978,6 @@ export function resolveCogsRefundCreditKeys(
   return result
 }
 
-type CogsRefundLineRow = {
-  totalBase: Prisma.Decimal
-  productId: string | null
-  salesOrderLine: { id: string; orderId: string; productId: string | null } | null
-  refund: { orderId: string; totalsBasis: string | null }
-}
-
 /**
  * The period's credit, on the SAME window boundary the report's COGS entries use.
  *
@@ -1989,24 +1995,42 @@ type CogsRefundLineRow = {
  * filtered-out sibling product rides on an INCLUDED order; the product filter is applied separately,
  * by `cogsRefundLineInProductScope`, where it can actually see the product.
  */
-async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<CogsRefundLineRow[]> {
+async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<CogsRefundLineInput[]> {
   const owedDespatches = await loadOwedDespatchOrderIds()
   const rows = await db.salesOrderRefundLine.findMany({
     where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } } }] },
     select: {
+      refundId: true,
       totalBase: true,
+      totalForeign: true,
       productId: true,
-      salesOrderLine: { select: { id: true, orderId: true, productId: true } },
+      lineKind: true,
+      salesOrderLineId: true,
+      chargedTaxForeign: true,
+      postedTaxRate: true,
+      salesOrderLine: { select: { id: true, orderId: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
       // The parent refund's basis marker governs what `totalBase` MEANS (o3d-w00/o3d-n8p). It is read
       // off the persisted column and never inferred from a note or a date.
-      refund: { select: { orderId: true, totalsBasis: true } },
+      refund: {
+        select: {
+          orderId: true, totalsBasis: true, totalBase: true, totalForeign: true,
+          order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } },
+        },
+      },
     },
     take: COGS_REFUND_SOURCE_ROW_LIMIT + 1,
   })
   // Refuse rather than silently truncate: a dropped credit line is a revenue figure that is too high
   // and a bound marker that says it is exact.
   assertSourceLimit(rows.length, COGS_REFUND_SOURCE_ROW_LIMIT, 'COGS report refund source rows')
-  return rows
+  // The same split as Gross Margin (order-figures.ts): only refunds of goods, excluding VAT where the stored figures allow. Shipping, duty, fees
+  // and gift cards are not sales. What cannot be converted keeps its recorded basis, and bounds the figures.
+  return allocateRefundRows(rows).flatMap(({ row, share }) => {
+    const converted = share.unconverted.isZero()
+    const amount = converted ? share.amount : share.unconverted
+    if (share.part !== 'goods' || amount.isZero()) return []
+    return [{ totalBase: amount, productId: row.productId, salesOrderLine: row.salesOrderLine, refund: { orderId: row.refund.orderId, totalsBasis: converted ? 'NET' : row.refund.totalsBasis } }]
+  })
 }
 
 /**
@@ -2158,7 +2182,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       product: productWhere(filters),
     },
   }
-  const rows: CogsEntryRow[] = []
+  const allRows: CogsEntryRow[] = []
   let cursor: { id: string } | undefined
   while (true) {
     const chunk: CogsEntryRow[] = await db.cogsEntry.findMany({
@@ -2190,7 +2214,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
             // Line-granularity revenue link (4pz6.1): when present, attribute each
             // sales line's actual revenue instead of the blended order:product
             // figure (scjz.67).
-            shipmentLine: { select: { lineId: true, line: { select: { id: true, productId: true, totalBase: true, qty: true } } } },
+            shipmentLine: { select: { lineId: true, line: { select: { id: true, productId: true, giftCard: true, qty: true } } } },
           },
         },
       },
@@ -2198,14 +2222,18 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       take: SOURCE_SCAN_PAGE_SIZE,
       ...(cursor ? { cursor, skip: 1 } : {}),
     })
-    rows.push(...chunk)
+    allRows.push(...chunk)
     if (chunk.length < SOURCE_SCAN_PAGE_SIZE) break
     cursor = { id: chunk[chunk.length - 1]!.id }
   }
+  // Selling a gift card is not a sale (order-figures.ts): its dispatch is in no figure here, as in Gross Margin.
+  const isGiftCardDispatch = (row: CogsEntryRow) => row.movement.shipmentLine?.line.giftCard === true
+  const rows = allRows.filter((row) => !isGiftCardDispatch(row))
+  const giftCardCost = ExactFigure.sum(allRows.filter(isGiftCardDispatch).map((row) => ExactFigure.of(row.totalCostBase)))
   const sourceOrderIds = rows
     .map((row) => row.movement.referenceType === 'SalesOrder' ? row.movement.referenceId : null)
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
-  const { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById, refundedByLine } = await loadRevenueByOrderProduct(sourceOrderIds)
+  const { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById, refundedByLine, goodsByLineId } = await loadRevenueByOrderProduct(sourceOrderIds)
   // A dispatch of a product other than its sales line's is a bundle component: the line's value is split over the components (below), and these
   // rows take no part in the matching of the other rows, so a component also sold on its own line is not mixed with it.
   const bundleLineIdByRow = rows.map((row) => {
@@ -2220,11 +2248,11 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       // Revenue (including the shipment-line link, which carries its own line total) only for invoiced orders.
       orderId: !bundleLineIdByRow[index] && row.movement.referenceType === 'SalesOrder' && row.movement.referenceId != null && invoicedOrderIds.has(row.movement.referenceId) ? row.movement.referenceId : null,
       productId: row.movement.product.id,
-      shipmentLine: row.movement.shipmentLine
+      shipmentLine: row.movement.shipmentLine && goodsByLineId.has(row.movement.shipmentLine.lineId)
         ? {
             lineId: row.movement.shipmentLine.lineId,
             lineProductId: row.movement.shipmentLine.line.productId,
-            lineTotalBase: row.movement.shipmentLine.line.totalBase,
+            lineTotalBase: goodsByLineId.get(row.movement.shipmentLine.lineId)!,
             lineQty: row.movement.shipmentLine.line.qty,
           }
         : null,
@@ -2282,12 +2310,12 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   // A view filtered to a component still takes that component's share of the bundle's refunds.
   const scope = productScope ? new Set([...productScope, ...sharedLines.map((line) => line.productId)]) : null
   const credits = resolveCogsRefundCreditKeys(refundLines, reportRevenueKeys, scope)
-  await shareBundleLines(inputs, bundleLineIdByRow, sharedLines, refundedByLine, credits)
+  await shareBundleLines(inputs, bundleLineIdByRow, sharedLines.map((line) => ({ ...line, totalBase: goodsByLineId.get(line.lineId) ?? 0 })), refundedByLine, credits)
   // THE TOTALS COME UP UNROUNDED (Codex round 2 HIGH 2). They used to be rebuilt here by parsing the
   // rows' own six-decimal strings back into Decimals, so the amount was a sum of 300 roundings while
   // the `≤` beside it was derived from the unrounded credit interval — and the advertised ceiling came
   // out below the truth. o3d-la3n's rule, applied: sum unrounded, derive the verdict last, round once.
-  const { rows: allRows, credits: creditSummary, totals } = aggregateCogsReport(inputs, groupBy, credits)
+  const { rows: groupRows, credits: creditSummary, totals } = aggregateCogsReport(inputs, groupBy, credits)
   // The verdict is derived HERE, once, from the interval the rows carried up unrounded — not folded
   // from the rows' own verdicts and not rebuilt from their published (signed, rounded) credit
   // columns. That is o3d-la3n's whole finding: endpoints add, magnitudes matter, classify last.
@@ -2302,7 +2330,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   const gl = options.glComparison === false
     ? { glBalanceBase: null, glVarianceBase: null, notices: [] as string[] }
     : await cogsGlMovementForPeriod(dateFrom, dateTo, totals.cogsBase, filters)
-  const paged = paginate(allRows, filters, options)
+  const paged = paginate(groupRows, filters, options)
   return {
     dateFrom,
     dateTo,
@@ -2334,7 +2362,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
     },
     notices: [
       ...gl.notices,
-      allRows.some((row) => !row.revenueCaptured)
+      groupRows.some((row) => !row.revenueCaptured)
         // o3d-rv4a r5, Codex round 5 MEDIUM 2: what the report DOES with credit around an Unmatched row. A
         // row is withheld if ANY of its movements cannot be matched; credit against a line it DID match is
         // still attributed to the row (its credit columns), and only credit naming a line or product the
@@ -2345,6 +2373,8 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       // revenue LESS the net-basis credit raised in the period; the gross-basis and unproven-basis
       // credit is published beside it and bounds the figures rather than being converted or guessed.
       REFUND_BASIS_NOTICE_COGS_MARGIN,
+      GIFT_CARD_NOTICE,
+      giftCardCost.sign() === 0 ? '' : `Cost of ${giftCardCost.exactString()} booked against dispatches of gift card lines is left out of this report.`,
       bundleLines.size > 0
         ? 'A bundle is sold as one product and dispatched as its components: its net sales value and its refunds are split over the components by their share of cost (by quantity where all cost nothing), and each such row names the bundle.'
         : '',

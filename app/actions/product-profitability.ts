@@ -5,7 +5,7 @@ import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -223,7 +223,7 @@ export async function getProductProfitability(): Promise<{
       totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, cogsBase: true } },
-      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, totalBase: true, totalForeign: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
   })
   const [currentFyInvoiced, previousFyInvoiced] = await Promise.all([
@@ -286,19 +286,23 @@ export async function getProductProfitability(): Promise<{
       // which is then "at most" the figure shown. Quantity nets off every refunded unit whatever the basis.
       const orderFacts = refundOrderFacts(order)
       for (const refund of order.refunds) {
-        for (const rl of refund.lines) {
+        // The whole refund is converted first, then attributed line by line.
+        const allocation = allocateRefund(refund, orderFacts)
+        for (const [refundLineIndex, rl] of refund.lines.entries()) {
           const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) : undefined)
           const agg = key ? map.get(key) : undefined
           if (!agg || isGiftCardRefundLine(rl, orderFacts)) continue
           agg.qtySold -= Number(rl.qty)
-          const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
-          if (net.unconverted.isZero()) {
-            agg.revenue -= Number(net.goods)
-            agg.revenueExact = agg.revenueExact.sub(net.goods)
+          const share = allocation.lines[refundLineIndex]!
+          // Shipping, duty or a fee is not this product's revenue.
+          if (share.part !== 'goods') continue
+          if (share.unconverted.isZero()) {
+            agg.revenue -= Number(share.amount)
+            agg.revenueExact = agg.revenueExact.sub(share.amount)
             continue
           }
-          const amount = Number(net.unconverted)
-          const placement = refundLineBucket(refund.totalsBasis, net.unconverted)
+          const amount = Number(share.unconverted)
+          const placement = refundLineBucket(refund.totalsBasis, share.unconverted)
           // The positive part is taken from the ENTRY, beside the signed bucket (o3d-la3n).
           const positive = Math.max(amount, 0)
           if (placement.bucket === 'gross') { agg.refundsGrossBasis += amount; agg.refundsGrossBasisPositive += positive }

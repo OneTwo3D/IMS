@@ -66,7 +66,7 @@ test('a gift card sold is not goods; the order paid with a card is, in full', ()
   const card = { ...goods, id: 'card', productId: 'gift', giftCard: true, totalBase: 25 }
   const bought = { ...goods, id: 'goods', totalBase: 100 }
   // Goods 100 and a card 25, less a 10 order discount (borne by the goods), 20 % VAT on the goods.
-  const mixed = { totalBase: 133, taxBase: 18, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null }
+  const mixed = { totalBase: 133, taxBase: 18, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null, fxRateToBase: 1 }
   const split = orderSplit(mixed)
   assert.equal(split.goods.toString(), '90')
   assert.equal(split.giftCards.toString(), '25')

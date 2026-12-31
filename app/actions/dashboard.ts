@@ -11,7 +11,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, estimatedLineCost, hasUnknownCost, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
@@ -714,16 +714,18 @@ export async function getDashboardData(
     // whole period was credited back, and a product that is all returns is precisely what a
     // best-sellers list must not rank on gross sales alone.
     for (const refund of o.refunds) {
-      for (const rl of refund.lines) {
+      // The whole refund is converted first, then attributed line by line.
+      const allocation = allocateRefund(refund, orderFacts)
+      for (const [refundLineIndex, rl] of refund.lines.entries()) {
         const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
         if (!key || isGiftCardRefundLine(rl, orderFacts)) continue
         const row = topProductRow(key, '', '')
         row.qtyRefunded += Number(rl.qty)
-        const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
+        const share = allocation.lines[refundLineIndex]!
         // Shipping, duty or a fee refunded against a product line's id is not this product's revenue.
-        if (net.goods.isZero() && net.unconverted.isZero()) continue
-        const converted = net.unconverted.isZero()
-        const value = converted ? net.goods : net.unconverted
+        if (share.part !== 'goods' || (share.amount.isZero() && share.unconverted.isZero())) continue
+        const converted = share.unconverted.isZero()
+        const value = converted ? share.amount : share.unconverted
         const amount = Number(value)
         const placement = refundLineBucket(converted ? 'NET' : refund.totalsBasis, value)
         const positive = Math.max(amount, 0)
