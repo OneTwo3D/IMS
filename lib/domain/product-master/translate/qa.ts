@@ -98,6 +98,7 @@ export function checkText({ source, target, locale, glossary, max }: { source: s
 
 /** The names and attributes of the tags, apart from the texts of `alt` and `title`, in no order. */
 function markupOf(html: string): string {
+  // wms-connector-boundary-ok: 2026-12-31: the tags of the description being compared
   return (html.match(/<\/?[a-zA-Z][^<>]*>/g) ?? []).map((tag) => tag.replace(/(\s(?:alt|title)=)"[^"]*"/g, '$1""')).sort().join('')
 }
 

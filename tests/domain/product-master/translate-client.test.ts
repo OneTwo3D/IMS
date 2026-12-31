@@ -38,7 +38,7 @@ async function failure(work: Promise<unknown>): Promise<TranslateFailure> {
 test('the request: the product text is a field of the user message, the answer is ordered by a schema, one attempt', async () => {
   const { calls, send } = client(() => json(message()))
   assert.deepEqual(await send(request), { segments: [{ id: 's1', text: 'Ja' }], inputTokens: 43, outputTokens: 7 })
-  const [{ body }] = calls as [{ body: Record<string, unknown> }]
+  const [{ body }] = calls as unknown as [{ body: Record<string, unknown> }]
   assert.equal(calls.length, 1)
   assert.deepEqual([body.model, body.max_tokens, body.system], ['test-model', 1234, 'Translate.'])
   assert.equal((body.output_config as { format: { type: string } }).format.type, 'json_schema')

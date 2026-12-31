@@ -191,6 +191,7 @@ export async function draftTranslation({ productId, locale, client, now, fresh =
   }
 
   const failed: QaFinding[] = []
+  // wms-connector-boundary-ok: 2026-12-31: the translated text of a product put together again
   const put = (plan: (string | number)[]): string => plan.map((piece) => {
     if (typeof piece === 'string') return piece
     const part = parts[piece]!

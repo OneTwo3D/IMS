@@ -8,7 +8,7 @@ export function copy(locale: ShopLocale, over: Partial<EditorCopy> = {}): Editor
   return {
     productId: 'p1', locale, name: `Name ${locale}`, slug: `name-${locale}`, shortDescription: null, description: null, specs: [],
     seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null },
-    state: 'DRAFT', origin: 'person', stale: false, lockedByPerson: false, version: 1, sourceHash: null, currentSourceHash: null,
+    state: 'DRAFT', origin: 'person', stale: false, lockedByPerson: false, version: 1, sourceHash: null, currentSourceHash: null, findings: [],
     temporarySlug: false, lock: null, touchedHere: false, changedSourceFields: [], ...over,
   }
 }

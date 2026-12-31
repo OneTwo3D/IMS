@@ -220,7 +220,7 @@ export async function shareImageRefusal(tx: Prisma.TransactionClient, productId:
   return refuse('invalid', 'seo.shareImageMediaId: there is no picture of this product with that id.')
 }
 
-const setByPerson = (copy: ProductCopy) => copy.state !== 'APPROVED' && copy.updatedById !== null
+const setByPerson = (copy: Pick<ProductCopy, 'state' | 'updatedById'>) => copy.state !== 'APPROVED' && copy.updatedById !== null
 
 async function writeCopy(args: {
   productId: string
