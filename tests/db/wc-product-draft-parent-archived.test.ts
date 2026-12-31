@@ -17,7 +17,8 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
 
 const CONFLICTS = 'wc_product_permanent_conflicts'
-const SETTINGS = [CONFLICTS, 'wc_product_conflict_overflow', 'last_wc_product_sync_at', 'last_wc_product_reconcile_at', 'wc_product_pull_excluded_skus']
+const VERSION = 'wc_settings_version'
+const SETTINGS = [CONFLICTS, VERSION, 'wc_product_conflict_overflow', 'last_wc_product_sync_at', 'last_wc_product_reconcile_at', 'wc_product_pull_excluded_skus']
 
 /** What the shop serves: by id for a direct read, `walk` for the modified-after page walk. */
 const store = {
@@ -26,6 +27,8 @@ const store = {
   errors: new Map<number, string>(),
   walk: [] as unknown[],
   walkServed: false,
+  /** Runs while the shop answers a direct read. */
+  onRead: null as null | (() => Promise<void>),
 }
 
 mock.module('@/lib/connectors/woocommerce/api', {
@@ -35,6 +38,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
       if (variations) return { data: (params.page ?? '1') === '1' ? store.variations.get(Number(variations[1])) ?? [] : [], totalPages: 1, totalItems: 0 }
       const one = /^\/products\/(\d+)$/.exec(path)
       if (one) {
+        await store.onRead?.()
         const error = store.errors.get(Number(one[1]))
         if (error) return { data: null, totalPages: 0, totalItems: 0, error }
         return { data: store.products.get(Number(one[1])) ?? null, totalPages: 1, totalItems: 1 }
@@ -225,5 +229,51 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
       assert.equal((await db.product.findUniqueOrThrow({ where: { id: f.parent.id } })).name, `${f.sku} renamed`, 'imported')
       await db.setting.deleteMany({ where: { key: CONFLICTS } })
     }
+  })
+
+  await t.test('re-attempt: a product restored while the shop is being read keeps its conflict', async () => {
+    const f = await family({ parent: 'ARCHIVED', children: ['ARCHIVED'], foreign: true })
+    await bury(f, f.shop('draft'))
+    let restored: Promise<unknown> | undefined
+    store.onRead = async () => {
+      store.onRead = null
+      // Changed but not yet committed when the run looks at the row; committed while it waits.
+      await new Promise<void>((ready) => {
+        restored = db.$transaction(async (tx) => {
+          await tx.product.update({ where: { id: f.parent.id }, data: { lifecycleStatus: 'DRAFT', ownLifecycleStatus: 'DRAFT', active: true } })
+          ready()
+          await new Promise((resolve) => setTimeout(resolve, 700))
+        })
+      })
+    }
+    await reconcile()
+    await restored
+    assert.deepEqual(await stored(), [f.wcId])
+    assert.equal(await inbox(f.wcId), 1)
+    await db.setting.deleteMany({ where: { key: CONFLICTS } })
+  })
+
+  await t.test('re-attempt: an answer read before the shop settings changed drops nothing', async () => {
+    const f = await family({ parent: 'ARCHIVED', children: ['ARCHIVED'], foreign: true })
+    await bury(f, f.shop('draft'))
+    store.onRead = async () => {
+      store.onRead = null
+      await db.setting.upsert({ where: { key: VERSION }, create: { key: VERSION, value: 'changed' }, update: { value: 'changed' } })
+    }
+    await reconcile()
+    assert.deepEqual(await stored(), [f.wcId])
+    assert.equal(await inbox(f.wcId), 1)
+    await db.setting.deleteMany({ where: { key: { in: [CONFLICTS, VERSION] } } })
+  })
+
+  await t.test('re-attempt: a failed look-up is that product\'s failure, and the run carries on', async () => {
+    const f = await family({ parent: 'ARCHIVED', children: ['ARCHIVED'], foreign: true })
+    await bury(f, f.shop('draft'))
+    // Postgres refuses a NUL in a text value.
+    store.products.set(f.wcId, { ...f.shop('draft'), sku: `${f.sku}\u0000x` })
+    await reconcile()
+    assert.deepEqual(await stored(), [f.wcId])
+    assert.equal(await inbox(f.wcId), 1)
+    await db.setting.deleteMany({ where: { key: CONFLICTS } })
   })
 })
