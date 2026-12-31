@@ -21,10 +21,8 @@ export function normalizeProductCategoryName(value: string): string {
     .toLocaleLowerCase('en-US') ?? ''
 }
 
-// The minimal named entities WooCommerce category names actually carry. Numeric
-// entities (&#038; &#8217; …) are handled generically below, so this set only
-// needs the named forms that have no numeric equivalent in practice.
-const NAMED_HTML_ENTITIES: Record<string, string> = {
+// The markup entities, matched in any case (&AMP; is valid HTML too). Every other named entity is case sensitive: &Uuml; is not &uuml;.
+const MARKUP_ENTITIES: Record<string, string> = {
   amp: '&',
   lt: '<',
   gt: '>',
@@ -32,6 +30,23 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
   apos: "'",
   nbsp: ' ',
 }
+
+// The Latin-1 entities, in code point order from U+00A0.
+const LATIN1_ENTITY_NAMES = ( // wms-connector-boundary-ok: 2026-12-29: HTML entity names, which cannot spell a connector id
+  'nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest ' +
+  'Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig ' +
+  'agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml'
+).split(' ')
+
+const NAMED_HTML_ENTITIES = new Map<string, string>([
+  ...LATIN1_ENTITY_NAMES.map((name, index): [string, string] => [name, String.fromCodePoint(0xa0 + index)]),
+  ...Object.entries({
+    ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', sbquo: '‚', ldquo: '“', rdquo: '”', bdquo: '„', lsaquo: '‹', rsaquo: '›',
+    hellip: '…', bull: '•', permil: '‰', prime: '′', Prime: '″', minus: '−', euro: '€', trade: '™',
+    larr: '←', rarr: '→', harr: '↔', le: '≤', ge: '≥', ne: '≠', asymp: '≈', infin: '∞', Delta: 'Δ', Omega: 'Ω', mu: 'μ',
+    OElig: 'Œ', oelig: 'œ', Scaron: 'Š', scaron: 'š', Yuml: 'Ÿ', ensp: ' ', emsp: ' ', thinsp: ' ',
+  }),
+])
 
 /**
  * Decode HTML entities (named + numeric decimal/hex) in a string. WooCommerce
@@ -54,7 +69,7 @@ export function decodeHtmlEntities(value: string): string {
         return match
       }
     }
-    return NAMED_HTML_ENTITIES[body.toLowerCase()] ?? match
+    return MARKUP_ENTITIES[body.toLowerCase()] ?? NAMED_HTML_ENTITIES.get(body) ?? match
   })
 }
 
