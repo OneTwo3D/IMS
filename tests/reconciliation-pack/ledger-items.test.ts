@@ -8,6 +8,8 @@ import { identityToken } from '../../lib/reconciliation-pack/identity.ts'
 import type { ImsRead, ImsReadOptions, XeroPostingRow, XeroPostings } from '../../lib/reconciliation-pack/ims-readers.ts'
 import { INVENTORY_LEG_TOKEN, TRANSIT_LEG_TOKEN, runLedgerItem, type LedgerItemContext } from '../../lib/reconciliation-pack/ledger-items.ts'
 import { buildReport } from '../../lib/reconciliation-pack/report.ts'
+import { XERO_DOCUMENT_ID_RULE, pickXeroSwitchEnv, typesWithRule } from '../../lib/reconciliation-pack/xero-switch.ts'
+import { AccountingSyncType } from '../../app/generated/prisma/enums.ts'
 import { memoisedInvariant, runItems } from '../../lib/reconciliation-pack/run.ts'
 import { CODES, D, PREVIOUS, REF, REF_ABSENT, REF_PROVEN_ABSENT, cleanBracket, dateOf, fakeBasisPort, fakeRun, goodState, healthyLiveness, type FakeState } from './basis-fixtures.ts'
 import { NOW, realEvidence } from './helpers.ts'
@@ -168,15 +170,88 @@ test('R10 passes at P1 when both ledger legs agree and no IMS-originated write e
   assert.deepEqual([transit.ims, transit.vendor], ['10', '10'])
 })
 
-// [mutation: the phase check removed - R10 decided at P2]
-test('R10 is decided at P1 only: at P2 (IMS posts by design) it has no runner, and it never asks for the postings', async () => {
-  for (const phase of ['P2', 'P0'] as const) {
-    const rig = imsRig(noPostings())
-    const item = await runLedgerItem('R10', await settled(), ctx({ phase, ims: rig.ims }))
-    assert.deepEqual([item.outcome, item.reasons], ['inconclusive', ['NO_RUNNER']], phase)
-    assert.equal(rig.calls.length, 0)
-  }
+// [mutation: the phase check removed - R10 decided at P0]
+test('R10 has no runner at P0, and never asks for the postings', async () => {
+  const rig = imsRig(noPostings())
+  const item = await runLedgerItem('R10', await settled(), ctx({ phase: 'P0', ims: rig.ims }))
+  assert.deepEqual([item.outcome, item.reasons], ['inconclusive', ['NO_RUNNER']])
+  assert.equal(rig.calls.length, 0)
   assert.equal(itemApplicability('R10', 'P0'), 'not-applicable')
+})
+
+// ---- R10 at P2: Xero still held, or live -----------------------------------------------------------
+
+const LIVE_FROM = '2026-10-10T00:00:00.000Z'
+const HELD_ENV = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }
+const LIVE_ENV = { ...HELD_ENV, XERO_WRITE_ALLOWED_TENANT: '11111111-2222-3333-4444-555555555555', XERO_WRITES_LIVE_FROM: LIVE_FROM }
+const p2 = (env: Record<string, string> | undefined, rig: ImsRig) => ctx({ phase: 'P2', ims: rig.ims, producerEnv: env, now: () => NOW })
+
+// [mutation: P1 reads the producer environment]
+test('R10 at P1 does not depend on the Xero switch variables: the same read, the same verdict, whatever they say', async () => {
+  for (const env of [undefined, HELD_ENV, LIVE_ENV, { XERO_WRITES_LIVE_FROM: 'nonsense' }] as Array<Record<string, string> | undefined>) {
+    const rig = imsRig({ p0: verified(), rows: [row('cposting0000000000000001a', '2026-10-05T10:00:00.000Z')] })
+    const item = await runLedgerItem('R10', await settled(), ctx({ ims: rig.ims, producerEnv: env, now: () => NOW }))
+    assert.deepEqual([item.outcome, item.reasons], ['fail', ['DIFFERENCES']])
+    assert.deepEqual(rig.calls, [{ sections: ['xeroPostings'] }])
+  }
+})
+
+test('R10 at P2 with Xero HELD is the P1 claim: passes with no write since the first load, fails on one, and asks for the unfiltered postings', async () => {
+  const quiet = imsRig(noPostings())
+  const pass = await runLedgerItem('R10', await settled(), p2(HELD_ENV, quiet))
+  assert.deepEqual([pass.outcome, pass.reasons], ['pass', []])
+  assert.deepEqual(quiet.calls, [{ sections: ['xeroPostings'] }], 'no live-from instant is passed while Xero is held')
+  const written = await runLedgerItem('R10', await settled(), p2(HELD_ENV, imsRig({ p0: verified(), rows: [row('cposting0000000000000001a', '2026-10-05T10:00:00.000Z'), row('cposting0000000000000002a', '2026-09-01T00:00:00.000Z')] })))
+  assert.deepEqual([written.outcome, keys(written, 'onlyIms'), keys(written, 'outOfPopulation')], ['fail', ['cposting0000000000000001a'], ['cposting0000000000000002a']])
+})
+
+// [mutation: the live-from instant not handed to the reader / the live rows filtered again by the P0 boundary]
+test('R10 at P2 with Xero LIVE asks the reader for the offending rows only, passes on none, and lists every row it returns', async () => {
+  const quiet = imsRig(noPostings())
+  const pass = await runLedgerItem('R10', await settled(), p2(LIVE_ENV, quiet))
+  assert.deepEqual([pass.outcome, pass.reasons], ['pass', []])
+  assert.deepEqual(quiet.calls, [{ sections: ['xeroPostings'], xeroLiveFrom: LIVE_FROM, asOf: D }])
+  const bad = await runLedgerItem('R10', await settled(), p2(LIVE_ENV, imsRig({ p0: verified(), rows: [row('cposting0000000000000001a', '2026-10-05T10:00:00.000Z'), row('cposting0000000000000002a', '2026-10-12T10:00:00.000Z', { status: 'PROCESSING' })] })))
+  assert.deepEqual([bad.outcome, bad.reasons, keys(bad, 'onlyIms').sort()], ['fail', ['DIFFERENCES'], ['cposting0000000000000001a', 'cposting0000000000000002a']])
+})
+
+test('R10 at P2 live still needs a verified first load, and a live-from instant before that load began is no record to judge by', async () => {
+  const absent = await runLedgerItem('R10', await settled(), p2(LIVE_ENV, imsRig({ p0: { state: 'absent' }, rows: [] })))
+  assert.deepEqual([absent.outcome, absent.reasons], ['inconclusive', ['NO_POPULATION_RECORD']])
+  const early = await runLedgerItem('R10', await settled(), p2({ ...LIVE_ENV, XERO_WRITES_LIVE_FROM: '2026-09-01T00:00:00Z' }, imsRig(noPostings())))
+  assert.deepEqual([early.outcome, early.reasons], ['inconclusive', ['NO_POPULATION_RECORD']])
+})
+
+// [mutation: an unclear state treated as held / as a pass]
+test('R10 at P2: every unclear state of the Xero switch is inconclusive, never a pass and never read as held; the postings are not read', async () => {
+  const cases: Array<[string, Record<string, string> | undefined, string]> = [
+    ['no environment', undefined, 'SOURCE_UNREADABLE'],
+    ['enforcement not set', {}, 'NO_POPULATION_RECORD'],
+    ['enforcement not naming xero', { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'mintsoft,woocommerce' }, 'NO_POPULATION_RECORD'],
+    ['enforcement unreadable', { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero,,' }, 'SOURCE_UNREADABLE'],
+    ['grant without instant', { ...HELD_ENV, XERO_WRITE_ALLOWED_TENANT: LIVE_ENV.XERO_WRITE_ALLOWED_TENANT }, 'NO_POPULATION_RECORD'],
+    ['instant without grant', { ...HELD_ENV, XERO_WRITES_LIVE_FROM: LIVE_FROM }, 'NO_POPULATION_RECORD'],
+    ['instant unreadable', { ...LIVE_ENV, XERO_WRITES_LIVE_FROM: '10 October 2026' }, 'SOURCE_UNREADABLE'],
+    ['grant unreadable', { ...LIVE_ENV, XERO_WRITE_ALLOWED_TENANT: 'two words' }, 'SOURCE_UNREADABLE'],
+    ['instant still to come', { ...LIVE_ENV, XERO_WRITES_LIVE_FROM: '2027-01-01T00:00:00Z' }, 'NO_POPULATION_RECORD'],
+  ]
+  for (const [name, env, reason] of cases) {
+    const rig = imsRig(noPostings())
+    const item = await runLedgerItem('R10', await settled(), p2(env, rig))
+    assert.deepEqual([item.outcome, item.reasons, item.entries], ['inconclusive', [reason], undefined], name)
+    assert.equal(rig.calls.length, 0, name)
+  }
+})
+
+test('the sync types that may be SYNCED with no Xero document are exactly the ones that create none', () => {
+  assert.deepEqual(typesWithRule('none').sort(), ['BILL_ATTACHMENT', 'INVOICE_EMAIL', 'INVOICE_PDF', 'PURCHASE_CREDIT_NOTE_ALLOCATION', 'TAX_RATE_SYNC', 'WC_INVOICE_NOTE'])
+  assert.deepEqual(typesWithRule('refund-payment'), ['CREDIT_NOTE_ALLOCATION'])
+  assert.equal(Object.keys(XERO_DOCUMENT_ID_RULE).length, Object.values(AccountingSyncType).length)
+})
+
+test('the switch variables handed to the pack are the three it reads and nothing else; a blank one is absent', () => {
+  assert.deepEqual(pickXeroSwitchEnv({ ...LIVE_ENV, MINTSOFT_WRITE_ALLOWED: 'x', DATABASE_URL: 'u', XERO_CLIENT_SECRET: 's' }), LIVE_ENV)
+  assert.deepEqual(pickXeroSwitchEnv({ XERO_WRITES_LIVE_FROM: '' }), {})
 })
 
 // [mutation: the postings leg removed / an IMS-originated write not an identity]

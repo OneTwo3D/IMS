@@ -195,6 +195,8 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
     if (!accountAllowed(uid, owner)) return refuse('ACCOUNT_NOT_ALLOWED')
     const parent = options.env ?? process.env
     if (!parent.DATABASE_URL) return refuse('DATABASE_URL_MISSING')
+    // Read BEFORE the replacement below: `parent` is process.env itself in a real run, and these variables are not among the kept ones.
+    const producerEnv = pickXeroSwitchEnv(parent)
     // Before anything imports the application's database client.
     const kept = buildPackEnv(parent, parent.HOME ?? '/tmp', args.vendorReadsOnly)
     if (options.env === undefined && options.keepProcessEnv !== true) replaceProcessEnv(kept)
@@ -263,7 +265,7 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
       ledgerRunners: deps.ledgerRunners,
       // What the previous report carries for each item that settles, from the chain read above (trusted, or the run stopped).
       carried: Object.fromEntries(PACK_ITEM_IDS.filter((id) => getPackItem(id).settles).map((id) => [id, carriedStateFromChain(chain, id, { phase: args.phase, systemIdentifier: systemIdentifier! })])) as Partial<Record<PackItemId, CarriedState>>,
-      context: { phase: args.phase, asOf: args.asOf!, now: deps.now, acceptances: accepted.file, invariant: memoisedInvariant(deps.runInvariant), ims: (readOptions) => readIms(deps, readOptions), vendorReads: args.vendorReadsOnly, producerEnv: pickXeroSwitchEnv(parent), vendor, wmsSession, qoblex, skuExclusions: exclusions.file, wmsSkus: args.vendorReadsOnly ? deps.wmsSkus : undefined, xeroOptions: args.vendorReadsOnly ? deps.xeroOptions : undefined },
+      context: { phase: args.phase, asOf: args.asOf!, now: deps.now, acceptances: accepted.file, invariant: memoisedInvariant(deps.runInvariant), ims: (readOptions) => readIms(deps, readOptions), vendorReads: args.vendorReadsOnly, producerEnv, vendor, wmsSession, qoblex, skuExclusions: exclusions.file, wmsSkus: args.vendorReadsOnly ? deps.wmsSkus : undefined, xeroOptions: args.vendorReadsOnly ? deps.xeroOptions : undefined },
     })
     const finishedAt = deps.now()
     const published = publishPackReport(reportDir, {

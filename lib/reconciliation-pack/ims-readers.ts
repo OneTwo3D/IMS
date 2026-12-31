@@ -109,6 +109,7 @@ export type ImsSnapshots = { asOf: string; run: { stockLevelCount: number; snaps
  * log row of the Xero connector that could be a write to Xero (of ANY type: a posting, an attachment, an e-mail, a tax-rate push):
  * SYNCED, PROCESSING (the write may have happened), or carrying an external document id. `at` is when it happened: the sync time,
  * else the time processing started, else the time the row was created. The row's own status is kept so a reader can see why it is in.
+ * With `xeroLiveFrom` set (R10 at P2 once Xero is live) `rows` is instead only the rows that break the claim (see the reader).
  */
 export type XeroPostingRow = { id: string; type: string; status: string; at: string }
 export type XeroPostings = { p0: { state: 'absent' } | { state: 'unverified' } | { state: 'verified'; startedAt: string }; rows: XeroPostingRow[] }

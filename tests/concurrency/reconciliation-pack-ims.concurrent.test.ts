@@ -309,3 +309,48 @@ test('[reconciliation pack] xeroPostings reads the P0 record and every row that 
     await db.$executeRawUnsafe(`DELETE FROM first_load_apply_runs WHERE id LIKE '${XP}%'`)
   }
 })
+
+// [mutation: any branch of the live query widened or narrowed: the live-from split, the SYNCED-without-id rule, the PROCESSING age]
+const XL = `RCXL${process.pid}`
+test('[reconciliation pack] xeroPostings with a live-from instant reads ONLY the rows that break R10 (Xero live)', { skip: !RUN }, async () => {
+  const { readers, db } = await load()
+  const insert = (id: string, type: string, status: string, doc: string | null, createdAt: string, extra: { connector?: string; syncedAt?: string; processingStartedAt?: string; payload?: string } = {}) =>
+    db.$executeRawUnsafe(`INSERT INTO accounting_sync_logs (id, connector, type, status, "referenceType", "referenceId", "externalTransactionId", "createdAt", "syncedAt", "processingStartedAt", payload) VALUES ($1, $2, $3::"AccountingSyncType", $4::"AccountingSyncStatus", 'SalesOrder', $5, $6, $7::timestamp, $8::timestamp, $9::timestamp, $10::jsonb)`,
+      `${XL}-${id}`, extra.connector ?? 'xero', type, status, `${XL}-${id}-ref`, doc, createdAt, extra.syncedAt ?? null, extra.processingStartedAt ?? null, extra.payload ?? null)
+  try {
+    // The first load started 1 October 09:00, Xero is live from 10 October 00:00, the cycle date is 19 October.
+    await db.$executeRawUnsafe(`DELETE FROM first_load_apply_runs`)
+    await db.$executeRawUnsafe(`INSERT INTO first_load_apply_runs (id, singleton, version, manifest_digest, run_id, status, steps, facts, created_at, updated_at) VALUES ($1, true, 1, 'digest', 'run', 'VERIFIED', '{}', '{}', '2026-10-01 09:00:00', '2026-10-02 18:30:00')`, `${XL}-run`)
+    // Before the live-from instant.
+    await insert('held-write', 'SALES_INVOICE', 'SYNCED', 'doc', '2026-10-05 10:00:00')
+    await insert('held-row-sent-later', 'SALES_INVOICE', 'SYNCED', 'doc', '2026-10-09 23:00:00', { syncedAt: '2026-10-11 10:00:00' })
+    await insert('before-load', 'SALES_INVOICE', 'SYNCED', 'doc', '2026-09-01 10:00:00')
+    await insert('held-pending', 'SALES_INVOICE', 'PENDING', null, '2026-10-05 10:00:00')
+    // Since it: confirmed.
+    await insert('ok-at-boundary', 'SALES_INVOICE', 'SYNCED', 'doc', '2026-10-10 00:00:00')
+    await insert('ok-email', 'INVOICE_EMAIL', 'SYNCED', null, '2026-10-12 10:00:00')
+    await insert('ok-tax-rate', 'TAX_RATE_SYNC', 'SYNCED', null, '2026-10-12 10:00:00')
+    await insert('ok-allocation', 'CREDIT_NOTE_ALLOCATION', 'SYNCED', null, '2026-10-12 10:00:00', { payload: '{"operation":"ALLOCATE"}' })
+    await insert('ok-recent-processing', 'SALES_INVOICE', 'PROCESSING', null, '2026-10-12 10:00:00', { processingStartedAt: '2026-10-20 00:00:00' })
+    await insert('ok-failed', 'SALES_INVOICE', 'FAILED', null, '2026-10-12 10:00:00')
+    await insert('ok-pending', 'SALES_INVOICE', 'PENDING', null, '2026-10-12 10:00:00')
+    await insert('ok-other-connector', 'SALES_INVOICE', 'SYNCED', null, '2026-10-12 10:00:00', { connector: 'retired-ledger' })
+    // Since it: not confirmed.
+    await insert('no-id', 'SALES_INVOICE', 'SYNCED', null, '2026-10-12 10:00:00')
+    await insert('blank-id', 'COGS_JOURNAL', 'SYNCED', '  ', '2026-10-12 10:00:00')
+    await insert('refund-no-id', 'CREDIT_NOTE_ALLOCATION', 'SYNCED', null, '2026-10-12 10:00:00', { payload: '{"operation":"REFUND_PAYMENT"}' })
+    await insert('stuck', 'INVOICE_PDF', 'PROCESSING', null, '2026-10-12 10:00:00', { processingStartedAt: '2026-10-19 23:59:59' })
+    await insert('stuck-unclaimed', 'SALES_INVOICE', 'PROCESSING', null, '2026-10-12 10:00:00')
+
+    const read = await withClient((client) => readers.readImsSnapshot(client, { sections: ['xeroPostings'], asOf: '2026-10-19', xeroLiveFrom: '2026-10-10T00:00:00.000Z' }))
+    assert.ok(read.ok && read.sections.xeroPostings!.ok, JSON.stringify(read))
+    if (!read.ok || !read.sections.xeroPostings!.ok) return
+    const value = read.sections.xeroPostings!.value
+    assert.equal(value.p0.state, 'verified')
+    assert.deepEqual(value.rows.filter((r) => r.id.startsWith(XL)).map((r) => r.id.slice(XL.length + 1)).sort(),
+      ['blank-id', 'held-row-sent-later', 'held-write', 'no-id', 'refund-no-id', 'stuck', 'stuck-unclaimed'])
+  } finally {
+    await db.$executeRawUnsafe(`DELETE FROM accounting_sync_logs WHERE id LIKE '${XL}%'`)
+    await db.$executeRawUnsafe(`DELETE FROM first_load_apply_runs WHERE id LIKE '${XL}%'`)
+  }
+})
