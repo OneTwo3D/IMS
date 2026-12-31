@@ -14,7 +14,7 @@
  */
 import { lineVatRate, type CreditNoteLineFacts, type MoneyViewLine, type RefundAmounts } from '@/lib/domain/sales/sales-order-money-view'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
-import { currencyMinorUnits } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
 import { planCreditNoteRounding, predictTargetedTotal, type CreditNoteTarget } from '@/lib/domain/sales/credit-note-closing-rounding'
 
@@ -115,7 +115,8 @@ export function postedCreditNoteModel(input: {
   const sent = input.payloadLines.map((l) => {
     const qty = Number(l.quantity ?? 1)
     const unit = xeroUnitDpFields(qty, Number(l.unitAmount ?? 0)).UnitAmount
-    return { qty, unit, amount: roundMinor(qty * unit, input.currency) }
+    // Rounded as decimals, as Xero does: in binary 8.325 is a hair under and would print as 8.32 where the posted line is 8.33.
+    return { qty, unit, amount: roundQuantity(toDecimal(qty).mul(unit), currencyMinorUnits(input.currency)).toNumber() }
   })
   const raws = input.payloadLines.map((l, i) => {
     const { qty, amount } = sent[i]

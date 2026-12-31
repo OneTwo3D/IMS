@@ -3064,7 +3064,8 @@ model SalesOrderRefund {
   /// and left the fee out of its amount while the fee items stayed on it. The fee's repayment arrives separately and is applied to this credit note by hand.
   /// NULL: no such gap (every other refund, and every row written before the column).
   easFeeGapForeign Decimal? @db.Decimal(18, 4) @map("eas_fee_gap_foreign")
-  /// o3d-k26m.17: what the storefront refund actually paid out (the WooCommerce `amount`), recorded only when the credit note credits more (the fee gap above).
+  /// o3d-k26m.17: what the storefront refund actually paid out (the WooCommerce `amount`), recorded when the credit note credits more (the fee gap above), or
+  /// when the figure was typed with VAT included and IMS worked the VAT out of it: the credit note then totals it (no fee gap on such a row).
   /// A gateway refund payment against the credit note is held to this. NULL otherwise.
   storefrontAmountForeign Decimal? @db.Decimal(18, 4) @map("storefront_amount_foreign")
   /// o3d-pnc8p: the open fee repayment (easFeeGapForeign > 0) is cleared only by an operator's "repayment applied" acknowledgement, as o3d-ioss-xero 0.2.6 keeps `_o3d_ioss_fee_open`.

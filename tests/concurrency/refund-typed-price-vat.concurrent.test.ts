@@ -6,10 +6,33 @@ import { config } from 'dotenv'
 
 /**
  * A TYPED PRICE REFUND THROUGH THE REAL WRITER (syncWcRefund -> createRefund -> createSalesOrderRefund), against a real PostgreSQL (scratch database). WooCommerce fills a line's tax only when its quantity changes, so a price typed on a 20% line arrives as total 5.00, total_tax 0.
- * The sync reads it as GROSS at the order's rate (net 4.1667, VAT 0.8333), the writer's posted-VAT fence accepts it, and the credit note's VAT on that line is 0.83 - not refused, not 0.
+ * The sync reads it as GROSS at the order's rate (net 4.1667, VAT 0.8333), the writer's posted-VAT fence accepts it, and the queued credit note comes to exactly what was typed.
  */
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
+
+const xeroRateOf = (type: string) => (type.startsWith('OUTPUT2_') ? 20 : null)
+/** Xero connected and posting, with a Rounding Difference account: the refund then queues its credit note. */
+const SETTINGS: Array<[string, string]> = [['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_sales_account', '4000'], ['xero_rounding_difference_account', '860']]
+
+async function withXero(t: { after: (fn: () => Promise<void>) => void }, db: Db) {
+  const previous = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
+  for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  t.after(async () => {
+    await db.setting.deleteMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
+    for (const { key, value } of previous) await db.setting.create({ data: { key, value } })
+  })
+}
+
+/** The queued credit note of the order's one refund: what Xero is predicted to hold for it, and what its PDF totals. */
+async function builtCreditNote(db: Db, refundId: string) {
+  const { postedCreditNoteModel, predictedPostedTotal } = await import('../../lib/domain/sales/credit-note-document.ts')
+  const row = await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: refundId }, select: { payload: true } })
+  const payload = row.payload as unknown as { lines: Array<{ taxType: string; taxRatePosted: number; quantity: number; unitAmount: number }>; orderTotal?: number; closingTarget?: { previous: number | null } }
+  const common = { currency: 'GBP', payloadLines: payload.lines, lineAmountsIncludeTax: false, orderTotal: payload.orderTotal }
+  const model = postedCreditNoteModel({ ...common, vatIsOwnLine: false, rateOf: (i) => payload.lines[i]!.taxRatePosted, closingTarget: payload.closingTarget })
+  return { xero: predictedPostedTotal(common), pdf: model.total.gross, roundingLine: model.rows.some((r) => r.description === 'Rounding adjustment') }
+}
 
 let depsPromise: ReturnType<typeof loadDepsOnce> | undefined
 function loadDeps() { depsPromise ??= loadDepsOnce(); return depsPromise }
@@ -18,6 +41,7 @@ async function loadDepsOnce() {
   config({ quiet: true })
   mock.module('../../lib/domain/sales/post-refund-release.ts', { namedExports: { releaseReservationsAfterRefund: async () => undefined } })
   mock.module('next/headers', { namedExports: { headers: async () => new Headers(), cookies: async () => ({ get: () => undefined, getAll: () => [], has: () => false }) } })
+  mock.module('../../lib/connectors/xero/tax-rate-lookup.ts', { namedExports: { loadStoredXeroRateOf: async () => ({ ok: true, rateOf: xeroRateOf }) } })
   mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
   const realAuth = await import('../../lib/auth/server.ts')
   mock.module('../../lib/auth/server.ts', { namedExports: { ...realAuth, requirePermission: async () => ({ user: { id: 'ioss-cn-test' } }), requireFreshPermission: async () => ({ user: { id: 'ioss-cn-test' } }), freshAuthFailureResult: () => null } })
@@ -54,6 +78,9 @@ async function cleanup(db: Db, fx: Fixture | undefined) {
   if (!fx) return
   const refunds = await db.salesOrderRefund.findMany({ where: { orderId: fx.orderId }, select: { id: true } })
   const ids = refunds.map((r) => r.id)
+  // The queued credit notes have outbox jobs, which nothing else removes.
+  const rows = await db.accountingSyncLog.findMany({ where: { referenceId: { in: [...ids, fx.orderId] } }, select: { id: true } })
+  for (const row of rows) await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['accountingSyncLogId'], equals: row.id } } })
   await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: [...ids, fx.orderId] } } }).catch(() => {})
   await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: ids } } }).catch(() => {})
   await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: fx.orderId } } }).catch(() => {})
@@ -79,6 +106,7 @@ test('[typed price refund] a typed 5.00 (tax 0) on a 20% line is recorded throug
   const deps = await loadDeps()
   const fx = await seed(deps, { orderRate: '0.2' })
   t.after(async () => { await cleanup(deps.db, fx) })
+  await withXero(t, deps.db)
   const { syncWcRefund } = await import('../../lib/connectors/woocommerce/sync/refund-sync.ts')
   const outcome = await syncWcRefund(fx.externalOrderId, typedPriceRefund(wooRefundId(), fx.externalOrderId) as never)
   assert.notEqual(outcome.outcome, 'quarantined-refusal', outcome.error)
@@ -90,9 +118,23 @@ test('[typed price refund] a typed 5.00 (tax 0) on a 20% line is recorded throug
   assert.equal(line.totalForeign.toString(), '4.1667')
   assert.equal(line.chargedTaxForeign?.toString(), '0.8333')
   assert.equal(Number(line.postedTaxRate), 0.2, 'posted under the 20% identity')
-  const net = Number(line.totalForeign)
-  assert.equal((net * Number(line.postedTaxRate)).toFixed(2), '0.83', 'the credit note VAT on the typed line')
-  assert.equal((net * (1 + Number(line.postedTaxRate))).toFixed(2), '5.00', 'and its gross is what the operator typed')
+  // 4.17 + 0.83 and 5.00 + 1.00 of shipping: the lines reach what was paid, so no Rounding line.
+  assert.deepEqual(await builtCreditNote(deps.db, refunds[0]!.id), { xero: 11, pdf: 11, roundingLine: false })
+})
+
+test('[typed price refund] 0.15, 9.99 and 11.49 alone post for exactly that, with a Rounding line; 18.35 needs none', { skip }, async (t) => {
+  const deps = await loadDeps()
+  await withXero(t, deps.db)
+  const { syncWcRefund } = await import('../../lib/connectors/woocommerce/sync/refund-sync.ts')
+  for (const [typed, roundingLine] of [[0.15, true], [9.99, true], [11.49, true], [18.35, false]] as const) {
+    const fx = await seed(deps, { orderRate: '0.2' })
+    t.after(async () => { await cleanup(deps.db, fx) })
+    const id = wooRefundId()
+    const outcome = await syncWcRefund(fx.externalOrderId, { ...typedPriceRefund(id, fx.externalOrderId), amount: typed.toFixed(2), line_items: [], shipping_lines: [] } as never)
+    const refund = await deps.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: fx.orderId }, select: { id: true, storefrontAmountForeign: true } })
+    assert.equal(Number(refund.storefrontAmountForeign), typed, outcome.error)
+    assert.deepEqual(await builtCreditNote(deps.db, refund.id), { xero: typed, pdf: typed, roundingLine }, String(typed))
+  }
 })
 
 test('[typed price refund] when the order rate cannot be established the refund is QUARANTINED, nothing is recorded, and the message does not send the operator to map a tax code', { skip }, async (t) => {

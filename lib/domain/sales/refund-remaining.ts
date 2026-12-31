@@ -224,8 +224,18 @@ export type PriorRefund = { totalForeign: DecimalInput; totalsBasis: string | nu
  * The figure with VAT an earlier refund STATES or was PAID at; null where neither is recorded. On an order with counted store credit the paid
  * figure is the MONEY alone, so it is not used.
  */
-export function recordedRefundGross(order: StoreCreditFacts, refund: { statedGrossForeign: DecimalInput | null; paidGrossForeign: DecimalInput | null }): DecimalInput | null {
-  return refund.statedGrossForeign ?? (countedStoreCredit(order).gt(0) ? null : refund.paidGrossForeign)
+export function recordedRefundGross(order: StoreCreditFacts, refund: { statedGrossForeign: DecimalInput | null; paidGrossForeign: DecimalInput | null } & TypedRefundFacts): DecimalInput | null {
+  return refund.statedGrossForeign ?? (countedStoreCredit(order).gt(0) ? null : typedRefundGross(refund) ?? refund.paidGrossForeign)
+}
+
+export type TypedRefundFacts = { storefrontAmountForeign: DecimalInput | null; easFeeGapForeign: DecimalInput | null }
+
+/**
+ * The figure with VAT a shop refund was TYPED as: the storefront amount, where the VAT was worked out of it (`storefrontAmountForeign` without a
+ * fee gap; with one, the storefront paid less than the credit note credits and the amount is not the refund's figure).
+ */
+export function typedRefundGross(refund: TypedRefundFacts): DecimalInput | null {
+  return refund.easFeeGapForeign != null && toDecimal(refund.easFeeGapForeign).gt(0) ? null : refund.storefrontAmountForeign
 }
 
 /**
