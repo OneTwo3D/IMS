@@ -343,10 +343,17 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/forecasting.ts',
-    figures: ['productsByRevenue', 'revenueByProduct', 'totalRevenue'],
+    figures: ['productsByRevenue', 'rankedRevenue', 'revenueByProduct', 'revenuePartIds', 'revenueRecipes', 'splitBundleRevenue', 'totalRevenue'],
     treatment: 'refund-blind',
     reason:
-      'ABC classification ranks products by cumulative line revenue share. A RANKING, not a published money figure; it exposes no revenue number to a reader.',
+      'ABC classification ranks products by cumulative line revenue share, a bundle\'s revenue counted for its parts. A RANKING, not a published money figure; it exposes no revenue number to a reader.',
+  },
+  {
+    file: 'lib/domain/inventory/bundle-demand.ts',
+    figures: ['revenueByProduct', 'splitBundleRevenue'],
+    treatment: 'refund-blind',
+    reason:
+      'Moves the line revenue of a bundle to its parts for the forecast ABC ranking above. It publishes no money figure.',
   },
   {
     file: 'app/actions/product-profitability.ts',
