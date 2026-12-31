@@ -4194,6 +4194,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // Both settings empty (the default) stamps nothing.
     const warrantySettings = await readWarrantySettings(db)
     const orderHasWarrantyCoupon = orderHasWarrantyCoupon_((wcOrder.coupon_lines ?? []).map((c) => String(c.code ?? '')), warrantySettings.codes)
+    // An operator's gift-card answer fills a line whose flag the shop does not give (gift-card-line-resolution.ts).
+    const giftCardAnswers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrder.id))
     const lineData = mappedLines.map((l, idx) => {
       const resolved = lineTaxResolved[idx]
       const netForeign = toDecimal(l.qty).mul(l.unitPriceForeign).sub(l.discountAmount)
