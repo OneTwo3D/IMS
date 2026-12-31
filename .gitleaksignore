@@ -41,3 +41,6 @@ a1ac7491aa9b56ef90391a94c5c6c3bd125f5e23:tests/woo-recording.test.ts:generic-api
 f45989727ce412d1b1a3f3ea30aa64a910cddc89:tests/cron/cart-checkout-recovery.test.ts:generic-api-key:4
 7d86a587a8d9cdad791c65f2496d8946f50416d0:tests/cron/cart-expiry.test.ts:generic-api-key:4
 3abde9496f1a90ea1f37a32db080a77559d554e7:tests/cron/cart-comparison.test.ts:generic-api-key:4
+# Made-up CRON_SECRET and service key values set by the translation tests for their own requests; not a credential.
+ad4a55fde28d2416ec3cc6c0573ab1a8ef370766:tests/cron/product-translate.test.ts:generic-api-key:4
+1f2f9c42a455a2a9204c36f95ebc0f5cd3c35f77:tests/domain/product-master/translate-client.test.ts:generic-api-key:7
