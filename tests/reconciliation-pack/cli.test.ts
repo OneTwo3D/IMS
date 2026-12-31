@@ -178,6 +178,45 @@ test('the environment is REPLACED by a whitelist before the database client coul
   assert.deepEqual(buildPackEnv({ PGHOST: 'h', DATABASE_URL: 'u', PATH: '/bin', X: '1', LANG: '' }, '/h'), { HOME: '/h', DATABASE_URL: 'u', PATH: '/bin' })
 })
 
+// [mutation: the switch variables read from process.env AFTER it was replaced by the whitelist / put back into it]
+test('a run over the REAL process.env (replaced by the whitelist) still reads the Xero switch: held and live are told apart', async () => {
+  const saved = { ...process.env }
+  const HELD = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }
+  const LIVE = { ...HELD, XERO_WRITE_ALLOWED_TENANT: '11111111-2222-3333-4444-555555555555', XERO_WRITES_LIVE_FROM: '2026-10-10T00:00:00Z' }
+  for (const [switchEnv, expected] of [[HELD, ['pass', []]], [LIVE, ['fail', ['DIFFERENCES']]]] as const) {
+    const dir = scratchDir(bases)
+    const r = rig()
+    let inProcess: Array<string | undefined> = []
+    const client: ImsQueryClient = {
+      async query(sql) {
+        if (/pg_current_snapshot/.test(sql)) return { rows: [{ snapshot: '10:20:', read_only: 'on', isolation: 'repeatable read' }] }
+        if (/pg_control_system/.test(sql)) return { rows: [{ sid: SID, db: 'ims' }] }
+        if (/FROM first_load_apply_runs/.test(sql)) return { rows: [{ status: 'VERIFIED', started: '2026-10-01T09:00:00.000Z' }] }
+        // Only the live query (rows that break the claim) asks for the age of a PROCESSING row: it alone gets one here.
+        if (/COALESCE\("processingStartedAt", "createdAt"\)/.test(sql)) return { rows: [{ id: 'cposting0000000000000001a', type: 'SALES_INVOICE', status: 'PROCESSING', at: '2026-10-12T10:00:00.000Z' }] }
+        return { rows: [] }
+      },
+    }
+    r.deps.openIms = async () => {
+      inProcess = [process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS, process.env.XERO_WRITE_ALLOWED_TENANT, process.env.XERO_WRITES_LIVE_FROM]
+      return { client, close: async () => undefined }
+    }
+    try {
+      for (const name of Object.keys(LIVE)) delete process.env[name]
+      Object.assign(process.env, { DATABASE_URL: 'postgresql://ims@127.0.0.1:1/x', ...switchEnv })
+      await runPackCli({ argv: ['--phase', 'P2', '--as-of', D, '--items', 'R10', '--report-dir', dir], uid: 1000, checkoutOwnerUid: 1000, repoRoot: '/var/tmp', deps: r.deps, stdout: (t) => r.out.push(t), stderr: (t) => r.err.push(t) })
+    } finally {
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, saved)
+    }
+    assert.deepEqual(inProcess, [undefined, undefined, undefined], 'the variables are data only, never back in the process environment')
+    const chain = readPackChain(dir)
+    assert.ok(chain.ok && chain.head, text(r))
+    const item = chain.ok ? chain.head!.record.items.find((i) => i.id === 'R10')! : undefined
+    assert.deepEqual([item?.outcome, item?.reasons], expected, text(r))
+  }
+})
+
 // ---- a run --------------------------------------------------------------------------------------
 
 test('P0 with a clean report: R3, R4 and R15 pass, exit 0, one report published and readable, only read-only statements sent, no network', async () => {

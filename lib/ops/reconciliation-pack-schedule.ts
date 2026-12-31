@@ -7,6 +7,7 @@ import { resolveCronEnablement } from '@/lib/domain/settings/cron-enablement'
 import { buildChildEnv, startNpmScript, type ChildResult, type ChildSpec, type StartedScript } from '@/lib/ops/readiness-gate-collect'
 import { INSTANCE_ROLE_ENV_VAR } from '@/lib/ops/instance-identity'
 import { VENDOR_ENV, mayKeepInstanceRole } from '@/lib/reconciliation-pack/cli'
+import { pickXeroSwitchEnv } from '@/lib/reconciliation-pack/xero-switch'
 import { checkAncestors, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
 import { PACK_REPORT_DIR_ENV, resolvePackReportDir, MAX_EVIDENCE_BYTES, MAX_REPORT_JSON_BYTES, PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN, PACK_SCHEMA_VERSION } from '@/lib/reconciliation-pack/constants'
 import { RUN_ID_RE, parseReport, sha256Hex, verifyEvidence } from '@/lib/reconciliation-pack/report'
@@ -80,9 +81,9 @@ export type ScheduledPackDeps = {
   consoleError?: (line: string) => void
 }
 
-/** The child's environment: the gate commands' whitelist, plus the storefront-credential key names ONLY for a vendor-reads run. */
+/** The child's environment: the gate commands' whitelist and the Xero switch variables (R10 reads them at P2), plus the storefront-credential key names ONLY for a vendor-reads run. */
 export function scheduledChildEnv(source: Record<string, string | undefined>, vendorReads: boolean): Record<string, string> {
-  const env = buildChildEnv(source)
+  const env: Record<string, string> = { ...buildChildEnv(source), ...pickXeroSwitchEnv(source) }
   // A blank value is passed on too: the child must refuse it, not run on the default.
   // The child must publish where the verifier (this process) looks: the whitelist would otherwise drop the variable and the child would
   // fall back to /var/tmp while the verifier reads the state volume.

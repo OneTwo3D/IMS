@@ -10,10 +10,20 @@
  *        by the existing pure evaluator (evaluateAccountGlReconciliation, unchanged) and the pack's own comparison, which must
  *        agree. At P1 the strict figure is RECORDED; the P1 pass rule belongs to R5 (D2), so R6 does not decide the P1 verdict.
  *   R10  (a) the same inventory comparison, and the Stock in Transit movement of the cycle day against the transit sub-ledger
- *        movement, each within GBP 1; (b) ZERO IMS-originated writes to Xero since the first load began (D5): each such sync-log
- *        row is an identity on the IMS side only, so one is a finding, listed by its id. COGS and Unearned Revenue have no other
- *        test at P1: nothing IMS sends may reach them. R10 is decided at P1; at P2 IMS posts by design, so (b) cannot be the
- *        claim there and the item reports NO_RUNNER rather than a pass on half of it.
+ *        movement, each within GBP 1; (b) depends on whether IMS is due to post, and each sync-log row that breaks it is an identity
+ *        on the IMS side only, so one is a finding, listed by its id.
+ *        P1, and P2 while Xero is HELD: ZERO IMS-originated writes to Xero since the first load began (D5).
+ *        P2 once Xero is LIVE (xero-switch.ts): no write by a row created before the live-from instant, and every row created from
+ *        it has a confirmed outcome (a SYNCED row that must name a Xero document does, and no row is still PROCESSING from before
+ *        the end of D). Only the offending rows are read. FAILED rows are not repeated here: the invariant report raises each as
+ *        the warning accounting_sync_failed (within the sync-log retention window), which R15 requires to be accepted in writing.
+ *        P2 with the switch neither clearly held nor clearly live: inconclusive.
+ *        COGS AND UNEARNED REVENUE have no amount comparison here. While nothing IMS sends may reach Xero, (b) is their test.
+ *        Once IMS posts, R15 judges them, and only this far. COGS: the Xero movement of the account over the latest stored balance
+ *        window against the COGS sub-ledger (cogs_gl_subledger_mismatch), and, only when that ran, the queued journals against the
+ *        sub-ledger (cogs_subledger_queued_journal_mismatch). A comparison that could not run is an INFO finding
+ *        (cogs_gl_comparison_unavailable), which R15 and the gate do not count: the nightly check shows it. Unearned Revenue:
+ *        order-level checks on IMS's own records; the balance of the account in Xero is compared with nothing.
  *
  *   R11  (P2 only; at P0 and P1 it is not-applicable and nothing is read) the stored Stock in Transit balance of Xero for D against the WHOLE transit
  *        sub-ledger of IMS to D (transit-schedule.ts: open orders, non-open orders still holding transit, and the refund-in-transit leg), within GBP 1 inclusive, AND the transit account must not be the allocated (or
@@ -37,6 +47,7 @@ import type { ImsRead, ImsReadOptions } from '@/lib/reconciliation-pack/ims-read
 import { evaluateAccountGlReconciliation } from '@/lib/domain/accounting/account-gl-reconciliation'
 import { buildTransitSchedule, TRANSIT_BALANCE_KEY, TRANSIT_BALANCE_TOKEN } from '@/lib/reconciliation-pack/transit-schedule'
 import type { ItemInput } from '@/lib/reconciliation-pack/report'
+import { readXeroSwitchState, type XeroSwitchEnv } from '@/lib/reconciliation-pack/xero-switch'
 import type { ReadinessPhase } from '@/lib/ops/readiness-gate-constants'
 
 export const LEDGER_ITEM_IDS = ['R6', 'R10', 'R11'] as const
@@ -53,6 +64,10 @@ export type LedgerItemContext = {
   asOf: string
   /** Reads the IMS side in one read-only snapshot (R10's postings leg). Absent = the leg cannot be read. */
   ims?: (options: ImsReadOptions) => Promise<ImsRead>
+  /** The Xero switch variables (xero-switch.ts), read by R10 at P2 only. Absent = unreadable; process.env is never consulted here. */
+  producerEnv?: XeroSwitchEnv
+  /** The clock the live-from instant is judged against. Absent = now. */
+  now?: () => Date
 }
 
 /** The identities of the two ledger comparisons. Fixed words, not data: they print as they are (a test pins that). */
@@ -160,8 +175,7 @@ function runR6(basis: AsOfBasis, context: LedgerItemContext): ItemInput {
 }
 
 async function runR10(basis: AsOfBasis, context: LedgerItemContext): Promise<ItemInput> {
-  // (b) is the claim at P1 only; at P2 IMS posts by design and the item has no runner on this build.
-  if (context.phase !== 'P1') return inconclusive('R10', 'NO_RUNNER')
+  if (context.phase !== 'P1' && context.phase !== 'P2') return inconclusive('R10', 'NO_RUNNER')
   const checked = availableBasis(basis, context.asOf)
   if (!checked.ok) return inconclusive('R10', ...checked.reasons)
 
@@ -169,9 +183,15 @@ async function runR10(basis: AsOfBasis, context: LedgerItemContext): Promise<Ite
   const legs = [inventoryLeg(checked.basis), transitLeg(checked.basis)]
   const reasons = legs.flatMap((leg) => (leg.ok ? [] : leg.reasons))
 
+  // (b) depends on whether IMS is due to post. At P1 it never is. At P2 the Xero switch says, and anything but a clear answer
+  // withholds the item.
+  const xero = context.phase === 'P2' ? readXeroSwitchState(context.producerEnv, context.now?.() ?? new Date()) : null
+  if (xero?.state === 'unclear') return inconclusive('R10', ...reasons, xero.reason)
+  const liveFrom = xero?.state === 'live' ? xero.liveFrom : null
+
   const readIms = context.ims
   if (readIms === undefined) return inconclusive('R10', ...reasons, 'SOURCE_UNREADABLE')
-  const read = await readIms({ sections: ['xeroPostings'] })
+  const read = await readIms(liveFrom === null ? { sections: ['xeroPostings'] } : { sections: ['xeroPostings'], xeroLiveFrom: liveFrom, asOf: context.asOf })
   if (!read.ok) return inconclusive('R10', ...reasons, read.reason)
   const section = read.sections.xeroPostings
   if (section === undefined || !section.ok) return inconclusive('R10', ...reasons, section === undefined ? 'SOURCE_UNREADABLE' : section.reason)
@@ -179,6 +199,8 @@ async function runR10(basis: AsOfBasis, context: LedgerItemContext): Promise<Ite
   if (p0.state !== 'verified') return inconclusive('R10', ...reasons, 'NO_POPULATION_RECORD')
   const startedAt = Date.parse(p0.startedAt)
   if (Number.isNaN(startedAt)) return inconclusive('R10', ...reasons, 'NO_POPULATION_RECORD')
+  // A live-from instant before the first load began would leave nothing for "no write before the switch" to be about.
+  if (liveFrom !== null && !(Date.parse(liveFrom) >= startedAt)) return inconclusive('R10', ...reasons, 'NO_POPULATION_RECORD')
   if (reasons.length > 0) return inconclusive('R10', ...reasons)
 
   const okLegs = legs.filter((leg): leg is OkLeg => leg.ok)
@@ -189,12 +211,14 @@ async function runR10(basis: AsOfBasis, context: LedgerItemContext): Promise<Ite
     const key: KeyPart[] = [{ kind: 'ims-id', raw: row.id }]
     // An id that is not a usable identity is never matched on a guess (canonicalKey would throw on it).
     if (!isKey(key)) return inconclusive('R10', 'BAD_KEY')
-    // An IMS-originated write is an identity on the IMS side only: the claim allows none. Its value is the count, 1.
+    // A row the claim does not allow (at P1 and while held: any write; once live: the offending rows the reader returns) is an
+    // identity on the IMS side only. Its value is the count, 1.
     ims.push({ key, value: '1' })
     const at = Date.parse(row.at)
     // An instant that cannot be read is neither before nor after the load: unknown, so the item is inconclusive (never "in" by default).
     if (Number.isNaN(at)) return inconclusive('R10', 'NO_POPULATION_RECORD')
-    if (at >= startedAt) population.add(canonicalKey(key))
+    // Once live the reader has already applied each rule's own bound to every row it returns.
+    if (liveFrom !== null || at >= startedAt) population.add(canonicalKey(key))
   }
   const result = compareItem('R10', { ims, vendor, imsComplete: true, vendorComplete: true, population })
   if (!legsAgree(result, okLegs)) return inconclusive('R10', 'SOURCE_UNREADABLE')

@@ -154,6 +154,16 @@ test('the child environment is a whitelist: the credential key names are added o
   assert.deepEqual([on.SETTINGS_ENCRYPTION_KEY, on.ENCRYPTION_KEY, on.DATABASE_URL], ['s', 'e', 'u'])
 })
 
+// [mutation: the switch variables dropped from the child environment - every scheduled P2 run would be inconclusive]
+test('the child environment carries the three Xero switch variables, for either kind of run, and no other grant', () => {
+  const switchEnv = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all', XERO_WRITE_ALLOWED_TENANT: 't', XERO_WRITES_LIVE_FROM: '2026-10-10T00:00:00Z' }
+  for (const vendorReads of [false, true]) {
+    const env = scheduledChildEnv({ PATH: '/bin', ...switchEnv, MINTSOFT_WRITE_ALLOWED: 'x', WC_WRITEBACK_ALLOWED_ORIGIN: 'y' }, vendorReads)
+    for (const [name, value] of Object.entries(switchEnv)) assert.equal(env[name], value, name)
+    assert.ok(!('MINTSOFT_WRITE_ALLOWED' in env) && !('WC_WRITEBACK_ALLOWED_ORIGIN' in env))
+  }
+})
+
 test('OVERLAP: a second scheduled start while one runs does not run; it is recorded; the first completes; the lock is then free again', async () => {
   let held = false
   const events: string[] = []
