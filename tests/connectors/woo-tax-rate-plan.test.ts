@@ -809,6 +809,22 @@ test('REVIEW: a changed or other-shop match is unclear, and a shop rate above 0%
   assert.deepEqual([rows.get('7')!.concerns, rows.get('7')!.notes], [[], ['SHARED_ZERO_RATE']])
 })
 
+test('REVIEW: a rate with components is compared at its effective percentage, not at its rate column', () => {
+  const componentRates = [
+    { taxRateId: 'rGB', rate: '0.1000', compoundOnPrevious: false, active: true, sortOrder: 0 },
+    { taxRateId: 'rGB', rate: '0.0500', compoundOnPrevious: false, active: true, sortOrder: 1 },
+  ]
+  const concernsAt = (shopRate: string) => {
+    const input = unstamped(consistent())
+    input.woo[0] = { ...input.woo[0]!, rate: shopRate }
+    input.mappings[0] = mapOf(input.woo[0]!, 'rGB', { storeIdentity: null })
+    return reviewAdoption({ woo: input.woo, rates: input.rates, mappings: input.mappings, componentRates, recordedOwnedWooIds: new Set(), storeIdentity: STORE }).rows[0]!.concerns
+  }
+  assert.deepEqual(concernsAt('15.0000'), [])
+  // 20% is the rate column, which IMS does not compute with here.
+  assert.deepEqual(concernsAt('20.0000'), ['PERCENT_DIFFERS'])
+})
+
 test('REVIEW: the fingerprint of a row changes with either side of it, and only then', () => {
   const base = unstamped(consistent())
   const print = (input: Input) => review(input).rows.map((row) => row.fingerprint)
