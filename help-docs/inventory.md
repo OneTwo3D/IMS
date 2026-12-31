@@ -25,6 +25,8 @@ Select multiple products using the checkboxes, then choose a bulk action from th
 
 ### Column Visibility
 
+The list is ordered by name (then SKU) until you click a column heading.
+
 Click the **Columns** button to show or hide table columns. Your selection is saved in the browser so it persists between sessions. Available columns include:
 
 - **Name**, **SKU**, **Type**, **Status** (the lifecycle status) — visible by default

@@ -199,7 +199,7 @@ export async function listProducts(params: {
   const canSeePrices = hasPermission(session.user.role, 'inventory.prices')
   const page = Math.max(1, params.page ?? 1)
   const pageSize = params.pageSize ?? 50
-  const sortField = params.sort ?? 'sku'
+  const sortField = params.sort ?? 'name'
   const sortDir = params.dir ?? 'asc'
   const isComputedSort = !DB_SORT_FIELDS.has(sortField)
 
@@ -234,7 +234,10 @@ export async function listProducts(params: {
           select: { remainingQty: true, unitCostBase: true },
         } } : {}),
       },
-      orderBy: isComputedSort ? { sku: 'asc' } : { [sortField]: sortDir },
+      // Screen list only (no export reads it). SKU then id break ties, so that paging is stable.
+      orderBy: isComputedSort || sortField === 'name'
+        ? [{ name: isComputedSort ? 'asc' : sortDir }, { sku: 'asc' }, { id: 'asc' }]
+        : [{ [sortField]: sortDir }, { sku: 'asc' }, { id: 'asc' }],
       // For computed sorts, fetch all rows so we can sort in memory then paginate
       ...(isComputedSort ? {} : { skip: (page - 1) * pageSize, take: pageSize }),
     }),
@@ -410,7 +413,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
             preferredSupplier: { select: { id: true, name: true } },
             stockLevels: { select: { quantity: true, reservedQty: true } },
           },
-          orderBy: { sku: 'asc' },
+          orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
         },
         stockLevels: {
           include: { warehouse: { select: { id: true, code: true, name: true, type: true } } },

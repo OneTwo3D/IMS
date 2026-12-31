@@ -38,6 +38,7 @@ import {
   stockCountKind,
   type StockCountKindValue,
 } from '@/lib/domain/inventory/stock-count-plan'
+import { compareNameSkuId } from '@/lib/ui/by-product-name'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 30000 }
 
@@ -135,6 +136,8 @@ function mapCount(c: Prisma.StockCountGetPayload<{ select: typeof COUNT_SELECT }
       reconciledQty: l.reconciledQty == null ? null : Number(l.reconciledQty),
     }).removable,
   }))
+  // Shown by name. The stored/loaded order stays SKU (COUNT_SELECT), which is what the writes read.
+  lines.sort((a, b) => compareNameSkuId({ name: a.productName, sku: a.sku, id: a.id }, { name: b.productName, sku: b.sku, id: b.id }))
   return {
     id: c.id,
     reference: c.reference,
@@ -815,7 +818,7 @@ export async function searchStockCountProducts(input: unknown): Promise<StockCou
     db.product.count({ where }),
     db.product.findMany({
       where,
-      orderBy: { sku: 'asc' },
+      orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
       take: limit,
       select: {
         id: true, sku: true, name: true, type: true, lifecycleStatus: true,

@@ -284,7 +284,7 @@ export function GlobalSearch() {
                       onClick={() => go(hit.href)}
                       className={`flex cursor-pointer items-baseline gap-3 rounded-lg px-3 py-2 ${active === i ? 'bg-primary-tint text-primary-tint-foreground' : ''}`}
                     >
-                      <span className="font-semibold">{hit.label}</span>
+                      <span className="min-w-0 break-words font-semibold">{hit.label}</span>
                       {hit.detail && <span className="truncate text-sm text-muted-foreground">{hit.detail}</span>}
                     </div>
                   )

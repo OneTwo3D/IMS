@@ -66,7 +66,7 @@ export default async function DeadStockPage({ searchParams }: { searchParams: Pr
   const resolvedSearchParams = await searchParams
   const { filters, thresholdNotice } = filtersFromSearch(resolvedSearchParams, costVisible)
   const [report, filterOptions, organisation] = await Promise.all([
-    getDeadStockReport(filters).catch((error: unknown) => {
+    getDeadStockReport(filters, { sortBy: 'name' }).catch((error: unknown) => {
       if (error instanceof InventoryHealthSourceLimitError) return emptyDeadStockReportForSourceLimit(filters, error)
       throw error
     }),

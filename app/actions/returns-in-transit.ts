@@ -229,7 +229,7 @@ export async function getBookArrivalContext(input: unknown): Promise<BookArrival
   const quantities = await db.$transaction((tx) => loadReturnQuantities(tx, found))
   const shippedIds = [...quantities].filter(([, entry]) => entry.shipped.gt(0)).map(([productId]) => productId)
   if (shippedIds.length === 0) return { ok: false, error: `Order ${shopOrderNumber(order)} has not shipped anything, so nothing can come back from it.` }
-  const products = await db.product.findMany({ where: { id: { in: shippedIds } }, select: { id: true, sku: true, name: true }, orderBy: [{ sku: 'asc' }, { id: 'asc' }] })
+  const products = await db.product.findMany({ where: { id: { in: shippedIds } }, select: { id: true, sku: true, name: true }, orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }] })
   const transit = await listReturnsInTransit(db, { orderId: order.id, limit: Number.MAX_SAFE_INTEGER })
   const inTransit = new Map<string, ReturnType<typeof toDecimal>>()
   for (const row of transit.rows) inTransit.set(row.productId, (inTransit.get(row.productId) ?? toDecimal(0)).add(row.qtyInTransit))

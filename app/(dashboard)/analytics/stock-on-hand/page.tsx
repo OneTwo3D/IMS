@@ -62,7 +62,7 @@ export default async function StockOnHandPage({ searchParams }: { searchParams: 
   const resolvedSearchParams = await searchParams
   const filters = filtersFromSearch(resolvedSearchParams, costVisible)
   const [report, filterOptions, organisation] = await Promise.all([
-    getStockOnHandReport(filters),
+    getStockOnHandReport(filters, { sortBy: 'name' }),
     getStockPositionFilterOptions(stockPositionSelectedFilterOptionInputs(filters)),
     getOrganisation(),
   ])
@@ -93,7 +93,7 @@ export default async function StockOnHandPage({ searchParams }: { searchParams: 
       key: 'unitCost',
       label: `Unit cost (${currency})`,
       align: 'right' as const,
-      render: (row: StockOnHandReportRow) => row.unitCostBase == null ? 'Unvalued' : formatMoneyCode(Number(row.unitCostBase), currency, { minimumFractionDigits: 6, maximumFractionDigits: 6 }),
+      render: (row: StockOnHandReportRow) => row.unitCostBase == null ? 'Unvalued' : formatMoneyCode(Number(row.unitCostBase), currency, { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
     },
     {
       key: 'value',

@@ -16,6 +16,7 @@ import {
 } from '@/app/actions/goods-in'
 import { runKeyedAction, UnresolvedActions, type UnresolvedAction } from '@/lib/domain/inventory/keyed-action'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { compareNameSkuId } from '@/lib/ui/by-product-name'
 
 type Contents = Awaited<ReturnType<typeof getGoodsInContents>>
 type Reason = { id: string; name: string }
@@ -61,7 +62,9 @@ export function GoodsInClient({ initialContents, targets, reasons }: Props) {
   const scanRef = useRef<HTMLInputElement>(null)
   useEffect(() => { scanRef.current?.focus() }, [])
 
-  const { warehouse, items, problem } = contents
+  const { warehouse, problem } = contents
+  // By name on this screen. The action's own SKU order is also the scanner API's, so it is not changed there.
+  const items = [...contents.items].sort((a, b) => compareNameSkuId({ ...a, id: a.productId }, { ...b, id: b.productId }))
   const selected = items.find((i) => i.productId === selectedId) ?? null
   const selectedBlocked = selected !== null && unresolved.some((u) => u.itemId === selected.productId)
 

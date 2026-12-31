@@ -127,6 +127,11 @@ export type SalesAnalyticsReport<Row> = {
   rows: Row[]
   pageInfo: PageInfo
   totals: Record<string, string>
+  /**
+   * Sales Analytics in original currency only: the same figures as `totals`, once per currency and never added
+   * across currencies. `totals` itself (which the CSV export writes) is unchanged.
+   */
+  totalsByCurrency?: Array<{ currency: string; totals: Record<string, string> }>
   notices: string[]
 }
 
@@ -894,7 +899,10 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
   }
   const zero = () => new Prisma.Decimal(0)
   // Totals are summed over ORDERS, not rows: an order with no goods line still has shipping, fees and VAT.
-  const totals = { revenue: zero(), giftCards: zero(), tax: zero(), shipping: zero(), fees: zero(), orderTotal: zero(), discount: zero(), shippingAndFeesRefunded: zero(), credits: emptyCredits() }
+  const emptyTotals = () => ({ revenue: zero(), giftCards: zero(), tax: zero(), shipping: zero(), fees: zero(), orderTotal: zero(), discount: zero(), shippingAndFeesRefunded: zero(), credits: emptyCredits() })
+  const totals = emptyTotals()
+  // Original-currency view: the same sums once per order currency.
+  const currencyTotals = new Map<string, ReturnType<typeof emptyTotals>>()
 
   function group(key: string, label: string, currency: string): Group {
     const current = rowsByKey.get(key) ?? {
@@ -930,15 +938,23 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     const credit = orderCredit(order, (refundsByOrder.get(stored.id) ?? []).map((refund) => refundInMode(refund, mode)))
     const goodsLines = order.lines.map((line, index) => ({ line, goods: split.lineGoods[index]! })).filter(({ line }) => !isFeeLine(line) && !isGiftCardLine(line))
     const discount = goodsLines.reduce((sum, { line }) => sum.add(toDecimal(line.discountAmount)), toDecimal(order.discountAmount))
-    totals.revenue = totals.revenue.add(split.goods)
-    totals.giftCards = totals.giftCards.add(split.giftCards)
-    totals.tax = totals.tax.add(split.vat)
-    totals.shipping = totals.shipping.add(split.shipping)
-    totals.fees = totals.fees.add(split.fees)
-    totals.orderTotal = totals.orderTotal.add(split.total)
-    totals.discount = totals.discount.add(discount)
-    totals.shippingAndFeesRefunded = totals.shippingAndFeesRefunded.add(credit.shippingAndFees)
-    for (const entry of credit.goods) addCredit(totals.credits, entry.basis, entry.amount)
+    const buckets = [totals]
+    if (mode === 'foreign') {
+      const own = currencyTotals.get(order.currency) ?? emptyTotals()
+      currencyTotals.set(order.currency, own)
+      buckets.push(own)
+    }
+    for (const sum of buckets) {
+      sum.revenue = sum.revenue.add(split.goods)
+      sum.giftCards = sum.giftCards.add(split.giftCards)
+      sum.tax = sum.tax.add(split.vat)
+      sum.shipping = sum.shipping.add(split.shipping)
+      sum.fees = sum.fees.add(split.fees)
+      sum.orderTotal = sum.orderTotal.add(split.total)
+      sum.discount = sum.discount.add(discount)
+      sum.shippingAndFeesRefunded = sum.shippingAndFeesRefunded.add(credit.shippingAndFees)
+      for (const entry of credit.goods) addCredit(sum.credits, entry.basis, entry.amount)
+    }
     // In the totals above, so that they still add up to the order totals, but it is not a sales order: no row, no count.
     if (split.giftCardOnly) continue
     const currencyKey = mode === 'foreign' ? `:${order.currency}` : ''
@@ -1019,11 +1035,33 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     .sort((a, b) => toDecimal(b.netRevenue).cmp(a.netRevenue) || a.label.localeCompare(b.label))
 
   const paged = paginate(rows, filters, deps?.paginate !== false)
-  const totalsNetRevenueBound = netLinearFigureBoundDecimal({
-    basisComplete: creditBasisComplete(totals.credits, FIGURE_BASIS),
-    unplacedCredit: unplacedCreditInterval(totals.credits, FIGURE_BASIS),
-  })
-  const totalNetRevenue = boundedMoneyString(totals.revenue.sub(comparableCredit(totals.credits, FIGURE_BASIS)), baseCurrency, totalsNetRevenueBound)
+  const publishTotals = (sum: ReturnType<typeof emptyTotals>, currency: string): Record<string, string> => {
+    const netRevenueBound = netLinearFigureBoundDecimal({
+      basisComplete: creditBasisComplete(sum.credits, FIGURE_BASIS),
+      unplacedCredit: unplacedCreditInterval(sum.credits, FIGURE_BASIS),
+    })
+    return {
+      revenue: moneyString(sum.revenue, currency),
+      tax: moneyString(sum.tax, currency),
+      shipping: moneyString(sum.shipping, currency),
+      dutyAndFees: moneyString(sum.fees, currency),
+      giftCards: moneyString(sum.giftCards, currency),
+      orderTotal: moneyString(sum.orderTotal, currency),
+      discount: moneyString(sum.discount, currency),
+      netRevenue: boundedMoneyString(sum.revenue.sub(comparableCredit(sum.credits, FIGURE_BASIS)), currency, netRevenueBound),
+      netRevenueBound,
+      shippingAndFeesRefunded: moneyString(sum.shippingAndFeesRefunded, currency),
+      refundsGrossBasis: moneyString(sum.credits.gross, currency),
+      refundsNetBasis: moneyString(sum.credits.net, currency),
+      refundsUnknownBasis: moneyString(sum.credits.unknown, currency),
+    }
+  }
+  const published = publishTotals(totals, baseCurrency)
+  const totalsNetRevenueBound = published.netRevenueBound!
+  const totalNetRevenue = published.netRevenue!
+  const byCurrency = [...currencyTotals.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, sum]) => ({ currency, sum, totals: publishTotals(sum, currency) }))
 
   return {
     generatedAt: generatedAt.toISOString(),
@@ -1031,23 +1069,13 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     dateTo: dateOnly(window.toLabel),
     rows: paged.rows,
     pageInfo: paged.pageInfo,
-    totals: {
-      revenue: moneyString(totals.revenue, baseCurrency),
-      tax: moneyString(totals.tax, baseCurrency),
-      shipping: moneyString(totals.shipping, baseCurrency),
-      dutyAndFees: moneyString(totals.fees, baseCurrency),
-      giftCards: moneyString(totals.giftCards, baseCurrency),
-      orderTotal: moneyString(totals.orderTotal, baseCurrency),
-      discount: moneyString(totals.discount, baseCurrency),
-      netRevenue: totalNetRevenue,
-      netRevenueBound: totalsNetRevenueBound,
-      shippingAndFeesRefunded: moneyString(totals.shippingAndFeesRefunded, baseCurrency),
-      refundsGrossBasis: moneyString(totals.credits.gross, baseCurrency),
-      refundsNetBasis: moneyString(totals.credits.net, baseCurrency),
-      refundsUnknownBasis: moneyString(totals.credits.unknown, baseCurrency),
-    },
+    totals: { ...published, netRevenueBound: totalsNetRevenueBound },
+    ...(mode === 'foreign' ? { totalsByCurrency: byCurrency.map(({ currency, totals: own }) => ({ currency, totals: own })) } : {}),
     notices: [
-      ...unsubtractedRefundNotice('Net revenue', totalNetRevenue, totals.credits),
+      // Original-currency view: one notice per currency, so that no amounts of two currencies are added.
+      ...(mode === 'foreign'
+        ? byCurrency.flatMap(({ currency, sum, totals: own }) => unsubtractedRefundNotice(`Net revenue (${currency})`, own.netRevenue!, sum.credits))
+        : unsubtractedRefundNotice('Net revenue', totalNetRevenue, totals.credits)),
       'Orders are counted on the day the shop took them. Cancelled orders are left out.',
       'Revenue is goods sold, excluding VAT, after discounts. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately. Revenue + shipping + duty and fees + VAT + gift cards sold is the order total.',
       GIFT_CARD_NOTICE,

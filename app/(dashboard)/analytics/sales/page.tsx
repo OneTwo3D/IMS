@@ -12,27 +12,28 @@ export default async function SalesAnalyticsPage({ searchParams }: { searchParam
   await requireRole('ADMIN', 'MANAGER', 'FINANCE')
   const filters = salesAnalyticsFiltersFromSearch(await searchParams)
   const report = await loadSalesReportForPage(filters)
-  // In the original-currency view a row is in its own currency ('Multiple' has none), and the totals add
-  // several currencies together, so they carry no symbol.
+  // In the original-currency view a row is in its own currency, and each total is given once per currency.
   const rowCurrency = (row: SalesReportRow) => row.currency
-  const totalCurrency = filters.currencyMode === 'foreign' ? null : undefined
-  const bound = (value: string | undefined) => boundWords((value ?? 'exact') as DerivedFigureBound)
+  const perCurrency = report.totalsByCurrency?.length ? report.totalsByCurrency : undefined
+  const amounts = (key: string, text: (totals: Record<string, string>) => string = (totals) => totals[key] ?? '0') =>
+    perCurrency?.map(({ currency, totals }) => ({ currency, value: text(totals) }))
+  const boundedWordsText = (totals: Record<string, string>) => `${boundWords((totals.netRevenueBound ?? 'exact') as DerivedFigureBound)}${totals.netRevenue}`
   const columns: Array<SalesAnalyticsColumn<SalesReportRow>> = [
     { key: 'group', label: 'Group', render: (row) => row.label, footer: 'Totals' },
-    { key: 'currency', label: 'Currency', render: (row) => row.currency },
+    { key: 'currency', label: 'Currency', render: (row) => row.currency, footer: perCurrency ? perCurrency.map(({ currency }) => <span key={currency} className="block">{currency}</span>) : undefined },
     { key: 'orders', label: 'Orders', align: 'right', render: (row) => row.orderCount.toLocaleString() },
     { key: 'lines', label: 'Lines', align: 'right', render: (row) => row.lineCount.toLocaleString() },
-    { key: 'revenue', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Revenue (goods ex VAT)', align: 'right', render: (row) => row.revenue, footer: report.totals.revenue },
+    { key: 'revenue', kind: 'money', currency: rowCurrency, label: 'Revenue (goods ex VAT)', align: 'right', render: (row) => row.revenue, footer: report.totals.revenue, footerAmounts: amounts('revenue') },
     // o3d-kyey: the refund-aware figure sits BESIDE the invoiced one rather than replacing it — this
     // report's contract is that its totals reconcile to SalesOrder totals, and a figure net of credit
     // notes cannot also do that. A figure that is not exact says so in words; the notices give the reason.
-    { key: 'netRevenue', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Net revenue', align: 'right', render: (row) => `${boundWords(row.netRevenueBound)}${row.netRevenue}`, footer: `${bound(report.totals.netRevenueBound)}${report.totals.netRevenue}` },
-    { key: 'tax', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Tax', align: 'right', render: (row) => row.tax, footer: report.totals.tax },
-    { key: 'shipping', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Shipping', align: 'right', render: (row) => row.shipping, footer: report.totals.shipping },
-    { key: 'discount', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Discount', align: 'right', render: (row) => row.discount, footer: report.totals.discount },
-    { key: 'creditGross', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Credit (gross basis)', align: 'right', render: (row) => row.refundsGrossBasis, footer: report.totals.refundsGrossBasis },
-    { key: 'creditNet', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Credit (net basis)', align: 'right', render: (row) => row.refundsNetBasis, footer: report.totals.refundsNetBasis },
-    { key: 'creditUnknown', kind: 'money', currency: rowCurrency, footerCurrency: totalCurrency, label: 'Credit (unproven basis)', align: 'right', render: (row) => row.refundsUnknownBasis, footer: report.totals.refundsUnknownBasis },
+    { key: 'netRevenue', kind: 'money', currency: rowCurrency, label: 'Net revenue', align: 'right', render: (row) => `${boundWords(row.netRevenueBound)}${row.netRevenue}`, footer: boundedWordsText(report.totals), footerAmounts: amounts('netRevenue', boundedWordsText) },
+    { key: 'tax', kind: 'money', currency: rowCurrency, label: 'Tax', align: 'right', render: (row) => row.tax, footer: report.totals.tax, footerAmounts: amounts('tax') },
+    { key: 'shipping', kind: 'money', currency: rowCurrency, label: 'Shipping', align: 'right', render: (row) => row.shipping, footer: report.totals.shipping, footerAmounts: amounts('shipping') },
+    { key: 'discount', kind: 'money', currency: rowCurrency, label: 'Discount', align: 'right', render: (row) => row.discount, footer: report.totals.discount, footerAmounts: amounts('discount') },
+    { key: 'creditGross', kind: 'money', currency: rowCurrency, label: 'Credit (gross basis)', align: 'right', render: (row) => row.refundsGrossBasis, footer: report.totals.refundsGrossBasis, footerAmounts: amounts('refundsGrossBasis') },
+    { key: 'creditNet', kind: 'money', currency: rowCurrency, label: 'Credit (net basis)', align: 'right', render: (row) => row.refundsNetBasis, footer: report.totals.refundsNetBasis, footerAmounts: amounts('refundsNetBasis') },
+    { key: 'creditUnknown', kind: 'money', currency: rowCurrency, label: 'Credit (unproven basis)', align: 'right', render: (row) => row.refundsUnknownBasis, footer: report.totals.refundsUnknownBasis, footerAmounts: amounts('refundsUnknownBasis') },
   ]
 
   const baseCurrency = await getBaseCurrencyDisplay()
@@ -48,13 +49,13 @@ export default async function SalesAnalyticsPage({ searchParams }: { searchParam
       rowKey={(row) => row.key}
       columns={columns}
       summary={[
-        { kind: 'money', currency: totalCurrency, label: 'Revenue (goods ex VAT)', value: report.totals.revenue },
-        { kind: 'money', currency: totalCurrency, label: 'Net revenue', value: `${bound(report.totals.netRevenueBound)}${report.totals.netRevenue}` },
-        { kind: 'money', currency: totalCurrency, label: 'Tax', value: report.totals.tax },
-        { kind: 'money', currency: totalCurrency, label: 'Shipping', value: report.totals.shipping },
-        { kind: 'money', currency: totalCurrency, label: 'Duty and fees charged to customers', value: report.totals.dutyAndFees ?? '0' },
-        { kind: 'money', currency: totalCurrency, label: 'Gift cards sold (not sales)', value: report.totals.giftCards ?? '0' },
-        { kind: 'money', currency: totalCurrency, label: 'Order total (incl. VAT)', value: report.totals.orderTotal ?? '0' },
+        { kind: 'money', amounts: amounts('revenue'), label: 'Revenue (goods ex VAT)', value: report.totals.revenue },
+        { kind: 'money', amounts: amounts('netRevenue', boundedWordsText), label: 'Net revenue', value: boundedWordsText(report.totals) },
+        { kind: 'money', amounts: amounts('tax'), label: 'Tax', value: report.totals.tax },
+        { kind: 'money', amounts: amounts('shipping'), label: 'Shipping', value: report.totals.shipping },
+        { kind: 'money', amounts: amounts('dutyAndFees'), label: 'Duty and fees charged to customers', value: report.totals.dutyAndFees ?? '0' },
+        { kind: 'money', amounts: amounts('giftCards'), label: 'Gift cards sold (not sales)', value: report.totals.giftCards ?? '0' },
+        { kind: 'money', amounts: amounts('orderTotal'), label: 'Order total (incl. VAT)', value: report.totals.orderTotal ?? '0' },
         { label: 'Rows', value: report.pageInfo.totalRows.toLocaleString() },
       ]}
       notices={report.notices}

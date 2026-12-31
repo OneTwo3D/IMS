@@ -6,7 +6,7 @@
  * the rest is kept, so a bound stays attached to its figure. Text with no number ("Withheld") is unchanged.
  *
  * Nothing is rounded: the digits are read as the decimal string they are (never through a double), padded
- * to two decimals, and a figure that already has more (a unit cost) keeps them.
+ * to two decimals, and a figure with more (a unit cost) keeps them, without trailing zeros.
  */
 
 /** The organisation's base currency symbol, a foreign ISO code, or null for a sum that has no one currency. */
@@ -19,7 +19,8 @@ function formatAmount(token: string, currency: ReportMoneyCurrency): string {
   const digits = negative ? token.slice(1) : token
   const options = {
     minimumFractionDigits: 2,
-    maximumFractionDigits: Math.max(2, digits.split('.')[1]?.length ?? 0),
+    // Trailing zeros beyond two decimals say nothing (9.600000 is 9.60); every other digit is kept.
+    maximumFractionDigits: Math.max(2, digits.split('.')[1]?.replace(/0+$/, '').length ?? 0),
   }
   const isZero = !/[1-9]/.test(digits)
   const sign = negative && !isZero ? '-' : ''

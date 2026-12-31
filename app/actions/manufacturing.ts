@@ -246,7 +246,7 @@ export async function getBomProducts(): Promise<BomProduct[]> {
         orderBy: { sortOrder: 'asc' },
       },
     },
-    orderBy: { sku: 'asc' },
+    orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
   })
 
   return products.map((p) => ({

@@ -11,6 +11,7 @@ import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib
 import { businessDateYmd } from '@/lib/business-date'
 import { startOfNextBusinessDay } from '@/lib/domain/inventory/inventory-snapshot'
 import { QUARANTINE_WAREHOUSE_TYPE, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
+import { compareProductName } from '@/lib/ui/by-product-name'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -811,7 +812,7 @@ export async function getStockPositionFilterOptions(
 
 export async function getStockOnHandReport(
   filters: StockPositionFilters = {},
-  options: { paginate?: boolean; deps?: StockPositionReportDeps } = { paginate: true },
+  options: { paginate?: boolean; deps?: StockPositionReportDeps; sortBy?: 'name' } = { paginate: true },
 ): Promise<StockOnHandReport> {
   const client = options.deps?.client ?? db as StockPositionReportClient
   const getOnHandAsOf = options.deps?.getOnHandAsOf ?? defaultGetOnHandAsOf
@@ -916,6 +917,8 @@ export async function getStockOnHandReport(
     })
     .filter((row): row is StockOnHandReportRow => row != null)
     .sort((a, b) => a.sku.localeCompare(b.sku) || a.warehouseCode.localeCompare(b.warehouseCode))
+  // The screen asks for name order; SKU order stays for the export. Stable, so SKU and warehouse break ties.
+  if (options.sortBy === 'name') rows.sort(compareProductName)
 
   const totals = rows.reduce(
     (sum, row) => ({
@@ -970,7 +973,7 @@ function stripStockOnHandValue(row: StockOnHandReportRow): StockOnHandReportRow 
 
 export async function getStockAllocationReport(
   filters: StockPositionFilters = {},
-  options: { paginate?: boolean; deps?: StockPositionReportDeps } = { paginate: true },
+  options: { paginate?: boolean; deps?: StockPositionReportDeps; sortBy?: 'name' } = { paginate: true },
 ): Promise<StockAllocationReport> {
   const client = options.deps?.client ?? db as StockPositionReportClient
   const loadReservationSourceRows = options.deps?.loadReservationSourceRows ?? defaultLoadReservationSourceRows
@@ -1074,6 +1077,8 @@ export async function getStockAllocationReport(
     || a.warehouseCode.localeCompare(b.warehouseCode)
     || a.source.localeCompare(b.source)
     || a.referenceLabel.localeCompare(b.referenceLabel))
+  // The screen asks for name order; SKU order stays for the export. Stable, so SKU and warehouse break ties.
+  if (options.sortBy === 'name') rows.sort(compareProductName)
   const paged = options.paginate === false ? { rows, pageInfo: pageInfo(rows.length, 1, Math.max(rows.length, 1)) } : paginate(rows, filters)
 
   return {
@@ -1174,7 +1179,7 @@ async function loadNegativeStockMovements(
 
 export async function getNegativeStockReport(
   filters: StockPositionFilters = {},
-  options: { paginate?: boolean; now?: () => Date; deps?: StockPositionReportDeps } = { paginate: true },
+  options: { paginate?: boolean; now?: () => Date; deps?: StockPositionReportDeps; sortBy?: 'name' } = { paginate: true },
 ): Promise<NegativeStockReport> {
   const client = options.deps?.client ?? db as StockPositionReportClient
   const getOnHandAsOf = options.deps?.getOnHandAsOf ?? defaultGetOnHandAsOf
@@ -1316,6 +1321,8 @@ export async function getNegativeStockReport(
     })
     .filter((row): row is NegativeStockReportRow => row != null)
     .sort((a, b) => a.sku.localeCompare(b.sku) || a.warehouseCode.localeCompare(b.warehouseCode))
+  // The screen asks for name order; SKU order stays for the export. Stable, so SKU and warehouse break ties.
+  if (options.sortBy === 'name') rows.sort(compareProductName)
 
   const minimumQty = rows.reduce((min, row) => {
     const qty = toDecimal(row.minimumQty)

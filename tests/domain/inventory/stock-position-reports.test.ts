@@ -104,6 +104,10 @@ test('stock-on-hand report enriches as-of rows, totals the full filtered set, an
   assert.equal(report.rows[0]?.reservationQtySource, 'current_missing_snapshot')
   assert.equal(report.rows[0]?.availableQty, '8')
 
+  // SKU order by default (the export); the screen asks for name order: Gadget (SKU-2) before Widget (SKU-1).
+  assert.deepEqual(report.rows.map((row) => row.sku), ['SKU-1', 'SKU-2'])
+  const byName = await getStockOnHandReport({ includeCost: true, pageSize: 50 }, { sortBy: 'name', deps: { client, getOnHandAsOf } })
+  assert.deepEqual(byName.rows.map((row) => row.sku), ['SKU-2', 'SKU-1'])
 })
 
 test('stock-on-hand current report keeps live reservation scope', async () => {

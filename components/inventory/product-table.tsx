@@ -167,7 +167,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
   const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key] && (canSeeStockValue || c.key !== 'inventoryValue'))
   const totalPages = Math.ceil(total / pageSize)
 
-  const currentSort = searchParams.sort
+  const currentSort = searchParams.sort ?? 'name' // the list's default order
   const currentDir = searchParams.dir ?? 'asc'
 
   function buildBaseParams() {

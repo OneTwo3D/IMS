@@ -2969,3 +2969,23 @@ test('gross margin: a negative-only unplaced credit marks revenue and profit as 
   assert.deepEqual([offRow.totals.revenueBase, offRow.rows[0]?.revenueBaseBound], ['100', 'exact'])
   assert.deepEqual([offRow.totals.revenueBaseBound, offRow.totals.grossProfitBaseBound], ['lower', 'lower'])
 })
+
+test('sales analytics in original currency totals each currency on its own, and base currency is as before', async () => {
+  const inCurrency = (currency: string, id: string, totalBase: string) => ({ ...order({ id, customerId: id, customerName: id, totalBase, taxBase: '0', lines: [{ id: `line-${id}`, productId: 'product-1', totalBase }] }), currency })
+  const client: SalesFulfillmentAnalyticsClient = {
+    ...baseClient(),
+    salesOrder: { findMany: async () => [inCurrency('EUR', 'order-1', '100.10'), inCurrency('USD', 'order-2', '60.20'), inCurrency('EUR', 'order-3', '0.20')] },
+    salesOrderRefund: { findMany: async () => [] },
+  }
+
+  const original = await getSalesAnalyticsReport({ ...WINDOW, currencyMode: 'foreign' }, { client, now: NOW })
+  assert.deepEqual(original.totalsByCurrency?.map(({ currency, totals }) => [currency, totals.revenue, totals.netRevenue, totals.orderTotal]), [
+    ['EUR', '100.3', '100.3', '100.3'],
+    ['USD', '60.2', '60.2', '60.2'],
+  ])
+  // The mixed sum the CSV export writes is left as it was.
+  assert.equal(original.totals.revenue, '160.5')
+
+  const base = await getSalesAnalyticsReport({ ...WINDOW }, { client, now: NOW })
+  assert.equal(base.totalsByCurrency, undefined)
+})
