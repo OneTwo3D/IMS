@@ -459,14 +459,16 @@ test('machine draft of a translation', { skip }, async (t) => {
     assert.equal(again.calls.length, 0)
   })
 
-  await t.test('the job: only approved English of products not archived; no call where there is nothing to do', async () => {
+  await t.test('the job: only approved English of products neither archived nor a Component; no call where there is nothing to do', async () => {
     await db.setting.deleteMany({ where: { key: FAILURES } })
     const unapproved = await product()
     await saveCopyDraft({ productId: unapproved, locale: 'en', fields: fields({ slug: `${RUN}-unapproved`, name: 'Edited fitting' }), expectedVersion: 2, userId: 'u1' })
     const archived = await product()
     await db.product.update({ where: { id: archived }, data: { lifecycleStatus: 'ARCHIVED' } })
+    const component = await product()
+    await db.product.update({ where: { id: component }, data: { lifecycleStatus: 'COMPONENT' } })
     const service = fake()
-    assert.equal((await done(job([unapproved, archived], service.client))).drafted, 0)
+    assert.equal((await done(job([unapproved, archived, component], service.client))).drafted, 0)
     const id = await product()
     await masters(PRODUCT_MASTER_GROUPS.filter((group) => group !== 'translations'))
     assert.deepEqual(await job([id], service.client), { skipped: 'not_master' })

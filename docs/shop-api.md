@@ -328,6 +328,7 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 | `quantity` | The quantity is not a whole number in range. |
 | `unknown_product` | No product has that id. |
 | `variable_parent` | The product has variants: send a variant. |
+| `component` | The product is a part that is not sold on its own (it may be sold inside a kit). |
 | `not_sellable` | The product is not sold. |
 | `tax_inclusive_price` | Its price is held with VAT, which cannot be priced yet. |
 | `no_price` | It has no price. |

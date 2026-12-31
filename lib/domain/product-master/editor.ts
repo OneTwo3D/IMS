@@ -33,7 +33,7 @@ export type EditorCopy = ProductCopyView & {
 export type ReadOnly = { fields: string[]; groups: ProductMasterGroup[]; note: string | null }
 /** What the Product tab holds and the Webshop tab only shows. No cost price is read for it. Decimals as strings. */
 export type ProductData = {
-  status: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+  status: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
   salesPrice: string | null
   salePrice: string | null
   taxInclusive: boolean

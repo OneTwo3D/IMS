@@ -171,7 +171,9 @@ export function reasonSentence(reason: string, trace: QuoteTraceEntry[], labels:
   const namesOf = (entries: QuoteTraceEntry[]) => [...new Set(entries.map((entry) => String(entry.detail.productId)))].map((id) => labels[id] ?? id).join(', ')
   const zero = namesOf(refused.filter((entry) => entry.detail.why === 'zero_price'))
   const free = zero ? ` A product with a price of 0 is refused unless it is marked as sold free of charge: ${zero}.` : ''
-  return `${reasonText(reason)}${refused.length === 0 ? '' : ` Affected: ${namesOf(refused)}.`}${free}`
+  const parts = namesOf(refused.filter((entry) => entry.detail.why === 'component'))
+  const component = parts ? ` A Component is a part that is not sold on its own: ${parts}.` : ''
+  return `${reasonText(reason)}${refused.length === 0 ? '' : ` Affected: ${namesOf(refused)}.`}${component}${free}`
 }
 
 /** Which discounts of the lines are unknown, because what gives them was not read or could not be used: 0.00 would be a guess. */

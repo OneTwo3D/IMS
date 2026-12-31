@@ -838,6 +838,12 @@ test('a product refused for a price of 0 is named with what would let it be sold
   assert.match(html, /Affected: SKU-9 Gadget\. A product with a price of 0 is refused unless it is marked as sold free of charge: SKU-9 Gadget\./)
 })
 
+test('a refused Component is said to be a part that is not sold on its own', async () => {
+  const trace = [{ step: 1, code: 'line_refused', detail: { productId: 'p7', why: 'component' } }]
+  const html = await resultView({ ...incomplete, reasons: ['product_unavailable'], trace }, { labels: { p7: 'SKU-7 Screw' } })
+  assert.match(html, /Affected: SKU-7 Screw\. A Component is a part that is not sold on its own: SKU-7 Screw\./)
+})
+
 test('of several refused products, those refused for a price of 0 are named', async () => {
   const trace = [{ step: 1, code: 'line_refused', detail: { productId: 'p8', why: 'not_sellable' } }, { step: 1, code: 'line_refused', detail: { productId: 'p9', why: 'zero_price' } }]
   const html = await resultView({ ...incomplete, reasons: ['product_unavailable'], trace }, { labels: { p8: 'SKU-8 Widget', p9: 'SKU-9 Gadget' } })

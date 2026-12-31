@@ -237,3 +237,7 @@
 
 - IMS can draft German, French and Spanish product texts from the approved English copy, hourly, within a daily spending limit. Every draft waits in review; a person approves it. Placeholders protect markup, names, SKUs and measurements, and each draft lists what its checks found.
 - New settings (`product_translation_*`), an encrypted API key, the job `product-translate` (off by default) and two migrations (findings on a copy, translation memory, daily spend; the English text at which a translation was set back to draft).
+
+### Component products in the webshop (switched off)
+
+- A product with the lifecycle status **Component** is not shown by the webshop and gets no publication; the cart refuses it as a line of its own (`component`) and still sells a kit that holds it. It is left out of translation drafting.

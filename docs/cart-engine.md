@@ -30,7 +30,7 @@ Each step takes a working state, the input and the facts, and returns a new stat
 
 Shop prices exist in GBP only. A sale price below the list price replaces it (one equal to or above it does not count); the importer does not read sale dates, so a stored sale price is taken as active. In another currency each unit price is the GBP price × the day's exchange rate × (1 + the currency's surcharge), rounded once to 2 decimals before it is multiplied by the quantity (`quote/shop-rate.ts`). The surcharges are in the setting `cart_currency_surcharges` (see `docs/settings.md`); they change shop prices only, never the accounting rate.
 
-Two input lines of one product become one line. A line that cannot be priced is left out of the quote rather than priced at zero, with a `line_refused` trace entry naming the product and why: `quantity` (not a whole number from 1 to 9999, on any input line or in the sum), `unknown_product`, `variable_parent`, `not_sellable`, `tax_inclusive_price`, `no_price` (no list price, or a negative list or sale price), `zero_price` (below) or `no_exchange_rate` (also for a rate of zero or less).
+Two input lines of one product become one line. A line that cannot be priced is left out of the quote rather than priced at zero, with a `line_refused` trace entry naming the product and why: `quantity` (not a whole number from 1 to 9999, on any input line or in the sum), `unknown_product`, `variable_parent`, `component` (a part that is never sold on its own, lifecycle status Component; a kit that holds one is priced as any kit), `not_sellable`, `tax_inclusive_price`, `no_price` (no list price, or a negative list or sale price), `zero_price` (below) or `no_exchange_rate` (also for a rate of zero or less).
 
 **A price of 0** is refused (`zero_price`, reason `product_unavailable`) unless the product is marked as sold free of charge (`Product.soldFree`): a list price of 0, a sale price of 0 or an amount that rounds to 0 in the basket's currency. A missing price stays `no_price`, also for a marked product, and the mark on a product with a price does nothing. The mark is the product's own (a variant does not take its parent's) and is set by a person only (product form, CSV import, Edit by CSV): no connector or order import writes it. A discount rule or coupon may still bring a priced product to 0. Manual orders, WooCommerce orders, invoices and stock ignore the mark. Gift cards (stored price 0, amount chosen by the buyer) stay refused until the plan that builds them.
 
@@ -393,7 +393,7 @@ The reasons are stable codes. `details` says, for a program, what a reason is ab
 
 | Reason | Detail |
 |---|---|
-| `product_unavailable`, `no_exchange_rate` (of a line) | `line`, `productId`, `why` (`quantity`, `unknown_product`, `variable_parent`, `not_sellable`, `tax_inclusive_price`, `no_price`, `zero_price`, `no_exchange_rate`); one entry per basket line of the product |
+| `product_unavailable`, `no_exchange_rate` (of a line) | `line`, `productId`, `why` (`quantity`, `unknown_product`, `variable_parent`, `component`, `not_sellable`, `tax_inclusive_price`, `no_price`, `zero_price`, `no_exchange_rate`); one entry per basket line of the product |
 | `unsupported_coupon` | `code`, `why` |
 | `no_address` | `missing`: `country` |
 | `shipping_unavailable` | `missing`: what Calcurates needs and the address lacks (`postcode`); no entry for any other failure |

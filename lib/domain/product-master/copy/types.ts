@@ -32,7 +32,7 @@ export type ProductCopyView = CopyFields & { productId: string; locale: ShopLoca
 }
 
 /** Why a product is not shown to the public (copy/publish.ts). */
-export type NotShownCode = 'never_published' | 'archived' | 'parent_not_shown' | 'hidden_by_person' | 'withdrawn_by_shop'
+export type NotShownCode = 'never_published' | 'archived' | 'component' | 'parent_not_shown' | 'hidden_by_person' | 'withdrawn_by_shop'
 export type NotShown = { code: NotShownCode; why: string }
 
 /** The address a publication was refused for: who holds it, and whether that product is shown. */

@@ -8,6 +8,8 @@ import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
  * product goes from Archived to Component.
  */
 
+/** Never shown by the webshop, whatever is published: a retired product, and a part that is never sold on its own. */
+export const WEBSHOP_HIDDEN_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ARCHIVED', 'COMPONENT']
 export const SELLABLE_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ACTIVE', 'EOL']
 export const PURCHASABLE_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ACTIVE', 'DRAFT', 'COMPONENT']
 export const REORDER_ELIGIBLE_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ACTIVE', 'DRAFT', 'COMPONENT']

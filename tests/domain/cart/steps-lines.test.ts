@@ -108,6 +108,7 @@ const refused: [string, Case, string][] = [
   ['quantity 10000', { quantity: 10000 }, 'quantity'],
   ['a VARIABLE parent', { product: { type: 'VARIABLE' } }, 'variable_parent'],
   ['a product that is not sellable', { product: { sellable: false } }, 'not_sellable'],
+  ['a Component, a part that is never sold on its own', { product: { lifecycleStatus: 'COMPONENT', sellable: false } }, 'component'],
   ['a product with no price', { product: { salesPriceBase: null } }, 'no_price'],
   ['a sale price without a list price', { product: { salesPriceBase: null, salePriceBase: '9.99' } }, 'no_price'],
   ['a price that includes VAT', { product: { salesPriceTaxInclusive: true } }, 'tax_inclusive_price'],

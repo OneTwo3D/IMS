@@ -36,12 +36,14 @@ function mergeQuantities(lines: QuoteInput['lines']): Map<string, number> {
 }
 
 /** The `why` words of a refused line. */
-export type LineRefusal = 'quantity' | 'unknown_product' | 'variable_parent' | 'not_sellable' | 'tax_inclusive_price' | 'no_price' | 'zero_price' | 'no_exchange_rate'
+export type LineRefusal = 'quantity' | 'unknown_product' | 'variable_parent' | 'component' | 'not_sellable' | 'tax_inclusive_price' | 'no_price' | 'zero_price' | 'no_exchange_rate'
 
 function refusal(product: ProductFact | undefined, quantity: number): LineRefusal | null {
   if (!isQuantity(quantity)) return 'quantity'
   if (!product) return 'unknown_product'
   if (product.type === 'VARIABLE') return 'variable_parent'
+  // A part that is never sold on its own says so. Inside a kit it is sold with the kit, whose own status is what counts.
+  if (product.lifecycleStatus === 'COMPONENT') return 'component'
   if (!product.sellable) return 'not_sellable'
   if (product.salesPriceTaxInclusive) return 'tax_inclusive_price'
   if (product.salesPriceBase === null) return 'no_price' // a sale price alone is not enough: rule percentages need the regular price

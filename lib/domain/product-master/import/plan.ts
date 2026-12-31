@@ -1119,6 +1119,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     }
     const open = isPublic(read)
     const archived = stored.lifecycleStatus === 'ARCHIVED'
+    const component = stored.lifecycleStatus === 'COMPONENT'
     const shownIn = SHOP_LOCALES.filter((locale) => { const each = locale === SOURCE_LOCALE ? read : copies.get(locale); return open && each !== undefined && isPublic(each) })
     const intents = SHOP_LOCALES.flatMap((locale) => {
       const each = locale === SOURCE_LOCALE ? read : copies.get(locale)
@@ -1128,6 +1129,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     if (read.visibility === 'catalog' || read.visibility === 'search') note('visibility', subject, read.visibility)
     for (const [locale, each] of versions) if (!isPublic(each)) note('unpublishedInShop', `${subject} ${locale}`, stateOf(each))
     if (archived) note('unpublishedInShop', subject, 'archived in the IMS')
+    if (component) note('unpublishedInShop', subject, 'a Component in the IMS')
     for (const [locale, each] of versions) if (each.swatches !== null && each.swatches !== undefined) note('swatches', `${subject} ${locale}`, JSON.stringify(each.swatches).slice(0, 300))
 
     const brandIds = read.primaryBrandExternalId ? [read.primaryBrandExternalId, ...read.brandExternalIds] : read.brandExternalIds
@@ -1191,6 +1193,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       for (const [locale, each] of [[SOURCE_LOCALE, variation] as const, ...translated]) if (!isPublic(each)) note('unpublishedInShop', `${what} ${locale}`, stateOf(each))
       if (!open) note('unpublishedInShop', what, `its parent is ${stateOf(read)}`)
       if (archived || row.lifecycleStatus === 'ARCHIVED') note('unpublishedInShop', what, 'archived in the IMS')
+      else if (component || row.lifecycleStatus === 'COMPONENT') note('unpublishedInShop', what, 'a Component in the IMS')
       if (holds.length === 0) holdBack(row.id, 'it has no values')
       if (holds.length === 0) note('noValues', what, counted.length === 0 ? 'the shop gives no value for it' : 'none of its values is written')
       else {
@@ -1200,7 +1203,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       const barcode = barcodeFor(what, variation.gtin, row)
       variants.push({
         sku, name: variation.name, productId: row.id, copies: variantCopies, catalogueVisible: null, barcode, pictures: picturesOf(what, row.id, variation, translated), lists: [], holds,
-        publishable: open && isPublic(variation) && !archived && row.lifecycleStatus !== 'ARCHIVED',
+        publishable: open && isPublic(variation) && !archived && !component && row.lifecycleStatus !== 'ARCHIVED' && row.lifecycleStatus !== 'COMPONENT',
         incompleteFor: [], englishSkipped,
         shownIn: SHOP_LOCALES.filter((locale) => {
           const each = locale === SOURCE_LOCALE ? variation : translated.get(locale)
@@ -1238,7 +1241,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       ...(wholeCategories ? { categories: { keys: categoryKeys, primary } } : {}),
       holds,
       keeps: [],
-      publishable: open && !archived,
+      publishable: open && !archived && !component,
       incompleteFor: [],
       shownIn,
       shown: open,

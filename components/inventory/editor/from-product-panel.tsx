@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 
 import type { ProductData, ProductEditor } from '@/lib/domain/product-master/editor'
 
-const STATUS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED: 'Archived' } as const
+const STATUS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED: 'Archived', COMPONENT: 'Component' } as const
 const TYPE: Record<string, string> = { SIMPLE: 'Simple', VARIABLE: 'Variable', VARIANT: 'Variant', KIT: 'Kit / Bundle', BOM: 'Bill of Materials', NON_INVENTORY: 'Non-Inventory' }
 const TAX = { STANDARD: 'Standard', REDUCED: 'Reduced', SECOND_REDUCED: 'Second reduced', ZERO: 'Zero', EXEMPT: 'Exempt' } as const
 

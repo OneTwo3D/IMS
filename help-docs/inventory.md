@@ -544,6 +544,7 @@ While a variable product is **Active**, each of its variations (including Kit an
 A Component behaves like a Draft: it cannot be put on a sales order or chosen as an exchange item, and it can be purchased, reordered, counted, moved and used in kits and assemblies. Its stock is sent to the shop as for a Draft. It differs from a Draft in these ways:
 
 - **The shop never changes it.** A WooCommerce import leaves it a Component, whether the shop shows it as published or draft.
+- **The IMS's own webshop (not open yet) does not show it.** It cannot be published there, a page it already has is not shown while it is a Component, the cart does not sell it on its own (a kit that holds it can be sold), and it is not drafted for translation.
 - **It is switched off in the shop**, as described in [Archiving and Component switch the product off in the shop](#archiving-and-component-switch-the-product-off-in-the-shop). If the shop later shows it as published, IMS switches it off again and notes this in the product's activity log.
 - **The dashboard's low-stock and out-of-stock counts include it.** It is not counted as an active product.
 - It is never archived automatically.

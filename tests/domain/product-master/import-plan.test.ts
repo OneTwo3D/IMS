@@ -700,3 +700,11 @@ test('a setter that refuses what it is given leaves a line for a person, not a f
   await r.step('A (a)', 'attributes', async () => ({ ok: false as const, code: 'invalid', message: 'too long' }), { item: 'id-A' })
   assert.deepEqual([r.run.failed, r.run.refusedByIms.length, [...r.blocked.keys()]], [[], 1, ['id-A']])
 })
+
+test('a Component in the IMS is listed as not published, like an archived product', async () => {
+  const shop = world()
+  stored('A', { lifecycleStatus: 'COMPONENT' })
+  shop.family({ sku: 'A' })
+  const result = await plan(shop)
+  listed(result, 'unpublishedInShop', 'a Component in the IMS')
+})

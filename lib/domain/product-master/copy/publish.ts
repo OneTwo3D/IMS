@@ -300,6 +300,8 @@ export function notShownReasons(product: Shown & { parent: Shown | null }): NotS
     // The parent first: a variation under an archived parent shows as archived because of it.
     parent?.lifecycleStatus === 'ARCHIVED' && { code: 'parent_not_shown', why: 'its parent is archived in the IMS' },
     product.lifecycleStatus === 'ARCHIVED' && { code: 'archived', why: 'it is archived in the IMS' },
+    parent?.lifecycleStatus === 'COMPONENT' && { code: 'parent_not_shown', why: 'its parent is a Component in the IMS' },
+    product.lifecycleStatus === 'COMPONENT' && { code: 'component', why: 'it is a Component in the IMS, a part that is never sold on its own' },
     product.hiddenByPerson && { code: 'hidden_by_person', why: 'a person has hidden it' },
     parent?.hiddenByPerson && { code: 'parent_not_shown', why: 'a person has hidden its parent' },
     product.shopHidden && { code: 'withdrawn_by_shop', why: 'the shop does not show it' },
@@ -428,6 +430,12 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
     for (const productId of ids) {
       const input = inputs.get(productId)!
       const refuse = (code: CopyRefusal['code'], message: string): CopyRefusal => ({ ok: false, code, productId, message })
+      // A Component gets no publication. Taking a language off the page it already has stays possible.
+      if (!without && input.product.lifecycleStatus === 'COMPONENT') {
+        return refuse('invalid', input.product.parent?.lifecycleStatus === 'COMPONENT'
+          ? `Not published: the parent of ${input.product.sku} is a Component in the IMS, a part that is never sold on its own.`
+          : `Not published: ${input.product.sku} is a Component in the IMS, a part that is never sold on its own.`)
+      }
       const source = input.copies.find((copy) => copy.locale === SOURCE_LOCALE)
       if (source?.state !== 'APPROVED') return refuse('invalid', source ? `The English copy${named(input)} is not approved.` : `There is no English copy${named(input)}.`)
       const { product, latest } = input
