@@ -291,11 +291,11 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
   })
 
   await t.test('auto-archive leaves a family with a Draft or Component variation alone', async () => {
-    const draft = await family('EOL', 'ACTIVE', 'DRAFT')
+    const draft = await family('ACTIVE', 'DRAFT')
     await edit(draft.parent, 'EOL')
-    const component = await family('EOL', 'ACTIVE', 'COMPONENT')
+    const component = await family('ACTIVE', 'COMPONENT')
     await edit(component.parent, 'EOL')
-    const sold = await family('EOL', 'ACTIVE', 'ARCHIVED')
+    const sold = await family('ACTIVE', 'ARCHIVED')
     await edit(sold.parent, 'EOL')
     const all = [draft, component, sold].flatMap((f) => [f.parent, ...f.children])
     await archiveExhaustedEolProducts({
@@ -310,7 +310,7 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
   })
 
   await t.test('the correction script lists exactly the rows that do not show what the rule gives (dry run)', async () => {
-    const { parent, children: [stale, right] } = await family('ACTIVE', 'ARCHIVED', 'DRAFT')
+    const { parent, children: [stale, right] } = await family('ARCHIVED', 'DRAFT')
     await edit(parent, 'EOL')
     // As saved by the earlier rule: the parent's status on a variation that is itself Archived.
     await db.product.update({ where: { id: stale!.id }, data: { lifecycleStatus: 'EOL' } })

@@ -68,16 +68,17 @@ When something goes wrong, three places hold the information you need:
 - "Incoming supply" includes WMS ASN states `CREATE_PENDING` and `CREATE_IN_FLIGHT` — stuck or dead-lettered ASNs can defer archive indefinitely. Check the WMS ASN list for the product.
 - A **retired** transfer reservation does not defer it. When a retry finds that the WMS stock-sync alignment has already brought units in, the old reservation is closed and its expected quantity is reduced to exactly what it was credited, so it counts as nothing still to come. Such a row stays visible in the transfer's ASN list as a closed `CREATE_PENDING` entry.
 - A variation under a parent that is not Active is not archived on its own: the parent is archived once the whole family has no stock and no incoming supply.
+- A parent with a variation set to Draft or Component is not archived automatically.
 - Manually archive from the product page if needed.
 
 ### A variation shows Draft, EOL, Archived or Component although I set it to Active
-- Its parent product is not Active, and variations take the parent's status. The variation's edit form shows its own status with a note naming the parent. Set the parent to Active.
+- Its parent product is not Active, and the parent's status applies. The variation's edit form shows its own status with a note naming the parent. Set the parent to Active.
 
 ### An archived or Component product is still on sale in the shop
 - Check **Sync > Exceptions** and the product's activity log for a failed or waiting shop status write.
 - It waits while the WooCommerce integration or product sync is switched off, or shop writes are held.
 - If IMS does not yet own this write on the installation (before the switch-over step), nothing is sent: set the product to draft in the shop by hand.
-- A variation that shows Archived or Component only because of its parent is not changed itself; the parent product is set to draft.
+- A variation that shows Archived or Component only because of its parent is not changed itself; the parent product is set to draft. A variation whose own status is Archived or Component is set to private.
 - Another language still shows it: the shop's translation plugin did not follow (for example a translation it did not create). Set that copy to draft in the shop.
 
 ### A product brought back to Active is still a draft in the shop
