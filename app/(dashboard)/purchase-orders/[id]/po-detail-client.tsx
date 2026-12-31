@@ -2883,7 +2883,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                   <TableCell className="px-4">
                     {/* The name wraps (ProductLink truncates on one line by default), so a long name does not force the table to scroll sideways. */}
                     <div className="min-w-56">
-                      <ProductLink productId={line.productId} sku={line.sku} name={line.productName} nameClassName="text-xs text-muted-foreground" />
+                      <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
                       {line.qtyAwaitingReplacement > 0 && (
                         <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-400">{line.qtyAwaitingReplacement} awaiting replacement</p>
                       )}

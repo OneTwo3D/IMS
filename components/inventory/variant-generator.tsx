@@ -239,8 +239,8 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
             <TableHeader>
               <TableRow>
                 <TableHead className="w-12 px-2" />
-                <TableHead>SKU</TableHead>
                 <TableHead>Name</TableHead>
+                <TableHead>SKU</TableHead>
                 <TableHead className="text-right">Stock</TableHead>
                 <TableHead className="text-right">Allocated</TableHead>
                 <TableHead className="text-right">Available</TableHead>
@@ -265,15 +265,15 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                       )}
                     </Link>
                   </TableCell>
+                  <TableCell className="min-w-40 text-sm font-semibold break-words">{v.name}</TableCell>
                   <TableCell>
                     <Link
                       href={`/inventory/${v.id}`}
-                      className="font-mono text-sm text-primary hover:underline"
+                      className="font-mono text-xs text-primary hover:underline"
                     >
                       {v.sku}
                     </Link>
                   </TableCell>
-                  <TableCell className="text-sm">{v.name}</TableCell>
                   <TableCell className="text-right font-mono text-sm">
                     <ProductStockFigure row={v} value={v.totalStock} />
                   </TableCell>

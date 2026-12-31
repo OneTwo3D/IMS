@@ -107,7 +107,7 @@ export async function searchPickerProducts(input: {
   const best = await db.product.findMany({
     where: { AND: [buildPickerBestMatchWhere(input.profile, query), { id: { notIn: excludeIds } }] },
     select: PICKER_SELECT,
-    orderBy: { sku: 'asc' },
+    orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
     take: limit,
   })
   const rows: PickerRow[] = [...best]
@@ -115,7 +115,7 @@ export async function searchPickerProducts(input: {
     const rest = await db.product.findMany({
       where: { AND: [buildPickerSearchWhere(input.profile, query), { id: { notIn: [...excludeIds, ...rows.map((r) => r.id)] } }] },
       select: PICKER_SELECT,
-      orderBy: { sku: 'asc' },
+      orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
       take: limit - rows.length,
     })
     rows.push(...rest)

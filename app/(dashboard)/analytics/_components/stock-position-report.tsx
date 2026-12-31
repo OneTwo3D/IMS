@@ -311,7 +311,7 @@ export function StockPositionReportPage<Row>({
                       <TableCell className="text-center">{selectionColumn.cell(row, index)}</TableCell>
                     )}
                     {columns.map((column) => (
-                      <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>
+                      <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums whitespace-nowrap' : ''}>
                         {column.render(row)}
                       </TableCell>
                     ))}
@@ -330,7 +330,7 @@ export function StockPositionReportPage<Row>({
               <tr>
                 {selectionColumn && <td className="px-3 py-2" />}
                 {columns.map((column) => (
-                  <td key={column.key} className={`px-3 py-2 text-sm ${column.align === 'right' ? 'text-right tabular-nums' : ''}`}>
+                  <td key={column.key} className={`px-3 py-2 text-sm ${column.align === 'right' ? 'text-right tabular-nums whitespace-nowrap' : ''}`}>
                     {notComputed ? (column.footer != null ? '—' : null) : (column.footer ?? null)}
                   </td>
                 ))}

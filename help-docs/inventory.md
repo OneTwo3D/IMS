@@ -25,9 +25,11 @@ Select multiple products using the checkboxes, then choose a bulk action from th
 
 ### Column Visibility
 
+The list is ordered by name (then SKU) until you click a column heading.
+
 Click the **Columns** button to show or hide table columns. Your selection is saved in the browser so it persists between sessions. Available columns include:
 
-- **SKU**, **Name**, **Type**, **Status** (the lifecycle status) — visible by default
+- **Name**, **SKU**, **Type**, **Status** (the lifecycle status) — visible by default
 - **Parent SKU**, **Barcode**, **MPN**, **Category**, **Dimensions**, **Weight** — hidden by default
 - **Preferred Supplier** — the supplier auto-recorded from the most recent purchase order (hidden by default; see [Preferred Supplier](#preferred-supplier))
 - **Regular Price** (visible by default), **Sale Price**, **Tax Incl.** — pricing columns. Prices and tax category are only shown and editable for roles holding the price permission (Admin, Manager, Finance); Warehouse users see them blank, cannot change them on the product form, and a CSV import containing price values is refused for them.
@@ -442,7 +444,7 @@ The queue lists pending proposals, least confident first:
 
 | Column | Meaning |
 |---|---|
-| **Product** | SKU and name. |
+| **Product** | Name and SKU. |
 | **Proposed code** | The suggested 8-digit CN code. A red **not declarable** badge means it is not on the current year's CN list. |
 | **Confidence** | A band (**high** 85 and over, **medium** 60 to 84, **low** below 60) and a 0 to 100 score. The score is IMS's own check of the code against the CN list, the product's category and its description, not just the AI's self-reported confidence. |
 | **Flags** | Why the score is what it is, for example an invalid format, a code not in the CN list, a superseded code, a category that does not match the code's heading, or a brand-only description. |
@@ -665,7 +667,7 @@ Kit and BOM children are created **without components**. Open each child's own p
 
 A child's combination is read from its name: the values after the parent's name (for example `T-Shirt - L Blue` or `T-Shirt — L / Blue`), ignoring letter case, extra spaces and, where the values cannot be confused, their order. This covers generated, WooCommerce-imported and hand-added children, in every status including **End of life** and **Archived**. If the values part of a child's name holds all the values of a combination among other words (for example after you remove an attribute or a value, or `Light Blue` where the value is `Blue`), that combination is not created; the message names it and the child's SKU, so you can add it by hand if it is a different item. The same happens when two combinations would get the same name (`PLA` with `Matte Black`, and `PLA Matte` with `Black`): one is created and the message names the other. Add that one by hand with a slash between the values (`Filament - PLA Matte / Black`). A product can have at most 6 attributes for generating variants. If you add an attribute, the new combinations are created and the older children stay as they are. If a run stops part way, the message says how many were created; run it again to add the rest. After generating, the message lists the SKUs of children whose names do not read as one of the current combinations (a hand-typed name, a removed value or a changed set of attributes): check those for duplicates. In the products list, these children are labelled **Variant child (Kit)** or **Variant child (BOM)**, to tell them apart from a standalone Kit or BOM.
 
-The child table on a Variable product's detail page shows each variant with its thumbnail, SKU, name, stock, allocated, available, incoming, price, and status. Click any child SKU to open its detail page.
+The child table on a Variable product's detail page shows each variant with its thumbnail, name, SKU, stock, allocated, available, incoming, price, and status. Click any child SKU to open its detail page.
 
 For advanced catalogues, a Variable parent can mix normal variants with bundle variants and BOM variants. The parent remains a grouping layer only; stock and fulfillment behavior always comes from the child SKU type.
 

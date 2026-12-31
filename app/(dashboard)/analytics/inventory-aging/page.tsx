@@ -55,7 +55,7 @@ export default async function InventoryAgingPage({ searchParams }: { searchParam
   const resolvedSearchParams = await searchParams
   const filters = filtersFromSearch(resolvedSearchParams, costVisible)
   const [report, filterOptions, organisation] = await Promise.all([
-    getInventoryAgingReport(filters).catch((error: unknown) => {
+    getInventoryAgingReport(filters, { sortBy: 'name' }).catch((error: unknown) => {
       if (error instanceof InventoryHealthSourceLimitError) return emptyInventoryAgingReportForSourceLimit(filters, error)
       throw error
     }),

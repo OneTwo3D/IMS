@@ -28,6 +28,7 @@ import { ROUTE_TEXT, approvalFormLines, approvalPayload, type ApprovalChoice } f
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 import type { CaseGoodsIn } from '@/lib/domain/returns/goods-in-view'
 import { KIND_LABELS, SOURCE_LABELS, STAGE_LABELS, nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 const EVENT_TEXT: Record<string, string> = {
   opened: 'Case opened',
@@ -186,7 +187,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
               {view.items.map((item) => (
                 <li key={item.caseLineId} className="space-y-2 py-3 first:pt-0">
                   <div className="flex flex-wrap justify-between gap-2">
-                    <p className="min-w-0 break-words font-medium">{item.sku ? `${item.sku} - ` : ''}{item.description}{item.isPart ? ' (part of a kit)' : ''}</p>
+                    <ProductIdentity name={item.isPart ? `${item.description} (part of a kit)` : item.description} sku={item.sku} className="min-w-0" />
                     <p>{money(item.amount)}</p>
                   </div>
                   <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm sm:grid-cols-4 lg:grid-cols-7">

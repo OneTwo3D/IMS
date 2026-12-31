@@ -36,6 +36,7 @@ import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { formatMoney } from '@/lib/utils'
 import { formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 const TYPE_LABELS: Record<ProductType, string> = {
   SIMPLE: 'Simple',
@@ -321,10 +322,9 @@ export default async function ProductDetailPage({
                 <div className="space-y-1.5 text-sm">
                   {productComponents.map((c) => (
                     <div key={c.id} className="flex items-center justify-between gap-3 border-b border-border/50 pb-1.5 last:border-0">
-                      <span className="min-w-0 truncate">
-                        <Link href={`/inventory/${c.componentId}`} className="font-mono text-xs hover:underline">{c.componentSku}</Link>
-                        <span className="ml-2 text-muted-foreground">{c.componentName}</span>
-                      </span>
+                      <Link href={`/inventory/${c.componentId}`} className="min-w-0 hover:underline">
+                        <ProductIdentity name={c.componentName} sku={c.componentSku} />
+                      </Link>
                       <span className="font-mono">x {Number(c.qty).toLocaleString()}</span>
                     </div>
                   ))}

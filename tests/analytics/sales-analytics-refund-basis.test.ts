@@ -2969,3 +2969,29 @@ test('gross margin: a negative-only unplaced credit marks revenue and profit as 
   assert.deepEqual([offRow.totals.revenueBase, offRow.rows[0]?.revenueBaseBound], ['100', 'exact'])
   assert.deepEqual([offRow.totals.revenueBaseBound, offRow.totals.grossProfitBaseBound], ['lower', 'lower'])
 })
+
+test('sales analytics in original currency totals each currency on its own, and base currency is as before', async () => {
+  const inCurrency = (currency: string, id: string, totalBase: string) => ({ ...order({ id, customerId: id, customerName: id, totalBase, taxBase: '0', lines: [{ id: `line-${id}`, productId: 'product-1', totalBase }] }), currency })
+  const client: SalesFulfillmentAnalyticsClient = {
+    ...baseClient(),
+    salesOrder: { findMany: async () => [inCurrency('EUR', 'order-1', '100.10'), inCurrency('USD', 'order-2', '60.20'), inCurrency('EUR', 'order-3', '0.20')] },
+    salesOrderRefund: { findMany: async () => [] },
+  }
+
+  const original = await getSalesAnalyticsReport({ ...WINDOW, currencyMode: 'foreign' }, { client, now: NOW })
+  assert.deepEqual(original.totalsByCurrency?.map(({ currency, totals }) => [currency, totals.revenue, totals.netRevenue, totals.orderTotal]), [
+    ['EUR', '100.3', '100.3', '100.3'],
+    ['USD', '60.2', '60.2', '60.2'],
+  ])
+  assert.ok(original.productByKey?.[original.rows[0]!.key]?.name)
+  const { salesAnalyticsCsvResponse } = await import('@/app/api/export/sales-analytics/route')
+  // The file carries one set of totals per currency and no sum across them.
+  const file = await salesAnalyticsCsvResponse('sales', original, { currencyMode: 'foreign' }, '2026-01-31', { url: 'http://ims.test/x?metadata=1' }).text()
+  assert.match(file, /totals\.EUR\.revenue.*100\.3/)
+  assert.match(file, /totals\.USD\.revenue.*60\.2/)
+  assert.doesNotMatch(file, /totals\.revenue|160\.5/)
+
+  const base = await getSalesAnalyticsReport({ ...WINDOW }, { client, now: NOW })
+  assert.equal(base.totalsByCurrency, undefined)
+  assert.match(await salesAnalyticsCsvResponse('sales', base, {}, '2026-01-31', { url: 'http://ims.test/x?metadata=1' }).text(), /totals\.revenue/)
+})

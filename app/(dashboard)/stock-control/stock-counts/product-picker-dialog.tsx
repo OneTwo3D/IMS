@@ -114,8 +114,8 @@ export function ProductPickerDialog({
                   <th className="px-3 py-1.5 w-8">
                     <input type="checkbox" aria-label="Select all shown" checked={allShownPicked} disabled={selectable.length === 0} onChange={toggleAllShown} />
                   </th>
-                  <th className="px-3 py-1.5">SKU</th>
                   <th className="px-3 py-1.5">Name</th>
+                  <th className="px-3 py-1.5">SKU</th>
                   <th className="px-3 py-1.5">Category</th>
                   <th className="px-3 py-1.5 text-right">On hand</th>
                 </tr>
@@ -126,12 +126,12 @@ export function ProductPickerDialog({
                     <td className="px-3 py-1">
                       <input type="checkbox" aria-label={`Select ${r.sku}`} checked={r.inCount || picked.includes(r.id)} disabled={r.inCount} onChange={() => toggle(r.id)} />
                     </td>
-                    <td className="px-3 py-1 font-mono text-xs">{r.sku}</td>
                     <td className="px-3 py-1">
-                      {r.name}
+                      <span className="font-semibold break-words">{r.name}</span>
                       {r.inCount && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Already on this count</span>}
                       {r.lifecycleStatus === 'ARCHIVED' && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Archived</span>}
                     </td>
+                    <td className="px-3 py-1 font-mono text-xs">{r.sku}</td>
                     <td className="px-3 py-1 text-xs text-muted-foreground">{r.categoryName ?? '—'}</td>
                     <td className="px-3 py-1 text-right font-mono text-xs">{r.onHand}</td>
                   </tr>

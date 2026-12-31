@@ -42,7 +42,7 @@ export async function globalSearch(role: string, rawQuery: string): Promise<Sear
       ? db.product.findMany({
           where: { active: true, OR: [{ sku: contains }, { name: contains }] },
           select: { id: true, sku: true, name: true },
-          orderBy: { sku: 'asc' },
+          orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
           take: LIMIT,
         })
       : [],
@@ -78,7 +78,7 @@ export async function globalSearch(role: string, rawQuery: string): Promise<Sear
   if (products.length) {
     groups.push({
       key: 'products', title: 'Products', moreHref: `/inventory?search=${enc}`,
-      hits: products.map((p) => ({ id: p.id, label: p.sku, detail: p.name, href: `/inventory/${p.id}` })),
+      hits: products.map((p) => ({ id: p.id, label: p.name, detail: p.sku, href: `/inventory/${p.id}` })),
     })
   }
   if (customers.length) {

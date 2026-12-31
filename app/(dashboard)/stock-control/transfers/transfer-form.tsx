@@ -22,6 +22,7 @@ import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { ReservedStockDialog, confirmedReleasesOf } from '@/components/inventory/reserved-stock-dialog'
 import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 type StockLevels = Record<string, Record<string, StockLevelEntry>>
@@ -165,8 +166,7 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
                       className="w-full text-left px-3 py-2 text-sm hover:bg-muted flex items-center gap-3 border-b border-border/50 last:border-0"
                       onMouseDown={() => addProduct(p)}
                     >
-                      <span className="font-mono font-medium text-xs w-28 shrink-0 truncate">{p.sku}</span>
-                      <span className="text-muted-foreground truncate flex-1">{p.name}</span>
+                      <ProductIdentity name={p.name} sku={p.sku} className="flex-1" />
                       <span className="text-xs text-muted-foreground shrink-0 font-mono">
                         {(() => { const s = stockAt(p.id, fromId); return s.total === s.available ? s.total : `${s.total} (${s.available})` })()}
                       </span>

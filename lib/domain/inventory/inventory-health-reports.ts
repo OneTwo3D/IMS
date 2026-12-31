@@ -17,6 +17,7 @@ import { HISTORICAL_IMPORT_REFERENCE_TYPES } from '@/lib/domain/inventory/stock-
 import { startOfNextBusinessDay } from '@/lib/domain/inventory/inventory-snapshot'
 import { exclusiveEndOfUtcDay, subtractUtcDays } from '@/lib/domain/math/date-window'
 import { SourceScanTooLargeError, sourceLimitNotice } from '@/lib/security/source-scan-error'
+import { compareProductName } from '@/lib/ui/by-product-name'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -476,7 +477,7 @@ function summarizeBuckets(rows: InventoryAgingReportRow[]): InventoryAgingReport
 
 export async function getInventoryAgingReport(
   filters: StockPositionFilters = {},
-  options: { paginate?: boolean; deps?: InventoryHealthReportDeps; buckets?: AgingBucketDefinition[] } = { paginate: true },
+  options: { paginate?: boolean; deps?: InventoryHealthReportDeps; buckets?: AgingBucketDefinition[]; sortBy?: 'name' } = { paginate: true },
 ): Promise<InventoryAgingReport> {
   const client = options.deps?.client ?? db as InventoryHealthReportClient
   const now = options.deps?.now ?? (() => new Date())
@@ -484,6 +485,8 @@ export async function getInventoryAgingReport(
   const productType = validProductType(filters.productType)
   const layers = buildDirectAgingLayers(await loadCostLayerContexts(client, filters, asOf))
   const rows = toReportRows(layers, asOf, options.buckets)
+  // The screen asks for name order; SKU order stays for the export. Stable, so SKU and warehouse, age break ties.
+  if (options.sortBy === 'name') rows.sort(compareProductName)
   const totals = rows.reduce((sum, row) => ({
     qty: sum.qty.add(toDecimal(row.qty)),
     valueBase: sum.valueBase.add(toDecimal(row.valueBase ?? 0)),
@@ -860,7 +863,7 @@ export function attributeWarehouseLessDemand<T extends VelocitySaleInput>(
 
 export async function getDeadStockReport(
   filters: StockPositionFilters = {},
-  options: { paginate?: boolean; deps?: InventoryHealthReportDeps } = { paginate: true },
+  options: { paginate?: boolean; deps?: InventoryHealthReportDeps; sortBy?: 'name' } = { paginate: true },
 ): Promise<DeadStockReport> {
   const client = options.deps?.client ?? db as InventoryHealthReportClient
   const now = options.deps?.now ?? (() => new Date())
@@ -897,7 +900,7 @@ export async function getDeadStockReport(
   const costVisible = filters.includeCost === true
   // calculateDeadStock orders by value descending, which would leak the relative value of each row (and decide which rows land on
   // page one) to roles without inventory.prices; those roles get a SKU / warehouse order instead.
-  if (!costVisible) rows.sort((a, b) => a.sku.localeCompare(b.sku) || a.warehouseCode.localeCompare(b.warehouseCode))
+  if (!costVisible) rows.sort((a, b) => (options.sortBy === 'name' ? compareProductName(a, b) : 0) || a.sku.localeCompare(b.sku) || a.warehouseCode.localeCompare(b.warehouseCode))
   const totals = rows.reduce((sum, row) => ({
     qty: sum.qty.add(toDecimal(row.qty)),
     valueBase: sum.valueBase.add(toDecimal(row.valueBase ?? 0)),

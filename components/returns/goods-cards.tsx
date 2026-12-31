@@ -16,6 +16,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import type { ReturnCaseAction } from '@/lib/domain/returns/access'
 import type { CaseGoodsIn, GoodsInBooking, GoodsInLine, GoodsInLineProduct } from '@/lib/domain/returns/goods-in-view'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Run = (where: string, call: () => Promise<ReturnCaseActionResult>, done: string, after?: () => void) => void
 
@@ -149,8 +150,8 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
                 const asksCost = mayAdjustStock && product.costUnknown && draft.destination !== 'SCRAP'
                 return (
                   <div key={key} className="space-y-2" data-testid={`goods-${product.sku}`}>
+                    {line.products.length > 1 ? <ProductIdentity name={product.name} sku={product.sku} /> : null}
                     <p className="break-words text-sm">
-                      {line.products.length > 1 ? `${product.sku} - ${product.name}: ` : ''}
                       {product.expected === null ? '' : `${product.expected} still expected. `}
                       {booked ? `Booked: ${booked}.` : 'Nothing booked yet.'}
                     </p>
