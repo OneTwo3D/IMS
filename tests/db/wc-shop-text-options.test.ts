@@ -40,9 +40,10 @@ test('an option stored under the shop\'s encoded name is matched after cleaning:
 
   const RAW = 'Gr&ouml;&szlig;e &amp; Farbe'
   const CLEAN = 'Größe & Farbe'
+  const shopId = randomInt(100_000_000, 2_000_000_000)
   const pull = async (shopName: string) => {
     const result = await syncWcProductToIms({
-      id: randomInt(100_000_000, 2_000_000_000), sku, name: 'Fan', type: 'variable', status: 'publish', description: '', short_description: '',
+      id: shopId, sku, name: 'Fan', type: 'variable', status: 'publish', description: '', short_description: '',
       regular_price: '', sale_price: '', weight: '', dimensions: { length: '', width: '', height: '' }, images: [], categories: [], meta_data: [],
       variations: [1], attributes: [{ id: 1, name: shopName, position: 0, visible: true, variation: true, options: ['2&nbsp;m', '<b>5 m</b>'] }],
     } as unknown as Parameters<typeof syncWcProductToIms>[0])
