@@ -690,7 +690,7 @@ The **Tax Rates** tab maps WooCommerce tax rates to One Two Inventory tax rates.
 **Confirm matches.** The **Confirm matches** card on the **Tax Rates** tab (Sync > Tax Rates) is where you confirm that each mapped store rate really is the IMS rate beside it. Until then the dashboard warning says the store's tax rates are not linked correctly.
 
 1. Press **Show matches to confirm**. The store's tax rates are read only when you press it. Only mappings that are waiting for a confirmation are listed: never confirmed, made for another store address, or changed in the store since. A store rate with no mapping is not listed; map it under **Store rate mapping** first.
-2. Compare the two sides: percentage, country, state and class. A row marked **Clear** agrees. Any other row says what is unclear or in conflict (for example a different percentage, two store rates on one IMS rate, or an IMS rate that is switched off).
+2. Compare the two sides: percentage, country, state and class. The IMS percentage is the one IMS computes tax at (for a rate made of components, their combined effective percentage, not the rate's own rate figure). A row marked **Clear** agrees. Any other row says what is unclear or in conflict (for example a different percentage, two store rates on one IMS rate, or an IMS rate that is switched off).
 3. Press **Confirm** on a row, or **Confirm all clear matches**. An unclear row is never included in the bulk button: confirm it on its own, after you accept what it says.
 4. If the store or IMS side of a row changed after the list was shown, that row is refused and the list is read again.
 
