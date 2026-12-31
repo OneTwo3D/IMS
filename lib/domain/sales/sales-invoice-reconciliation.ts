@@ -159,6 +159,15 @@ export class SalesInvoiceUncertainGiftCardError extends SalesInvoiceDoesNotRecon
   }
 }
 
+/** A gift card line that cannot be posted: no usable liability account, or VAT on the card (lib/domain/accounting/gift-card-sold-account.ts). Refused, never posted to Sales. */
+export class SalesInvoiceGiftCardError extends SalesInvoiceDoesNotReconcileError {
+  constructor(problem: string, currency: string) {
+    super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
+    this.message = `${problem} It was not queued and the order was not moved or saved.`
+    this.name = 'SalesInvoiceGiftCardError'
+  }
+}
+
 /**
  * A reverse-charge line with no reverse-charge sales tax type configured (o3d-hqvrp.53). The swap is what moves the line off
  * its taxable code; with the setting empty the line would keep that code and the ledger would add VAT that the reconciliation

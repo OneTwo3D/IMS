@@ -83,11 +83,12 @@ export async function editedLinesKeptWithoutVat(
     where: { id: orderId },
     select: {
       id: true, accountingInvoiceId: true, shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { orderBy: { id: 'asc' }, select: { id: true, productId: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true } },
+      lines: { orderBy: { id: 'asc' }, select: { id: true, productId: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true, giftCard: true } },
     },
   })
   if (!order) return new Set()
   const verdicts = await invoicedGiftCardUpdateVerdicts(client, order, order.lines)
-  const kept = new Set(order.lines.filter((_, index) => verdicts[index] !== 'other').map((line) => line.id))
+  // A line stored as a gift card stays without VAT too, whether or not the posted invoice names it.
+  const kept = new Set(order.lines.filter((line, index) => verdicts[index] !== 'other' || line.giftCard === true).map((line) => line.id))
   return new Set(matchContinuedOrderLines(order.lines, edited).flatMap((lineId, index) => (lineId !== null && kept.has(lineId) && !edited[index]!.taxRateId ? [index] : [])))
 }
