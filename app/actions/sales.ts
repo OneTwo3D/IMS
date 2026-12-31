@@ -188,6 +188,7 @@ import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { giftCardLinesProblem, giftCardSoldAccountCode, refundedGiftCardAccount } from '@/lib/domain/accounting/gift-card-sold-account'
+import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, SalesInvoiceGiftCardError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -3786,7 +3787,7 @@ async function queueRefundAccountingActions(input: {
     : 'problem' in cardAccount
       ? { reason: cardAccount.problem, handPost: cardAccount.handPost === true }
       : cardVatProblem && cardAccount.account !== settings.salesAccount
-        ? { reason: 'This refunds a gift card line that carries VAT, so IMS cannot credit it on the liability account. Settle this credit note by hand.', handPost: true }
+        ? { reason: withHandPostSafety('This refunds a gift card line that carries VAT, so IMS cannot credit it on the liability account. Settle this credit note by hand.'), handPost: true }
         : null
 
   // THE RECORDED OBLIGATIONS OF THIS HAND-OFF: the credit note, plus every sync staging recorded.

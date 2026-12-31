@@ -337,7 +337,7 @@ export function invoiceBasisIdsInBatchOrder(proofs: ReadonlyMap<string, InvoiceB
   })
 }
 
-type InvoiceBasisPreviewOrder = { id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal; lines?: Array<{ totalBase: Prisma.Decimal }> }
+type InvoiceBasisPreviewOrder = { id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal; lines: Array<{ totalBase: Prisma.Decimal }> }
 
 /**
  * The unpaid-invoice rows a daily-batch PREVIEW lists, read the way the batch reads them (o3d-04dyj R2-4): every proven

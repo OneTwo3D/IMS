@@ -9,6 +9,8 @@
  * Pure: no database, no network.
  */
 
+import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
+
 export const GIFT_CARD_SOLD_ACCOUNT_SETTING = 'xero_store_credit_sold_account'
 
 type GiftCardAccounts = { salesAccount?: string | null; storeCreditSoldAccount?: string | null }
@@ -61,12 +63,12 @@ export function refundedGiftCardAccount(input: {
   queuedAccounts: ReadonlyArray<string> | null
   accounts: GiftCardAccounts
 }): RefundedGiftCardAccount {
-  const several = 'The invoice carries gift card lines on more than one account, so IMS cannot tell which one this refund reverses. Settle this credit note by hand.'
+  const several = withHandPostSafety('The invoice carries gift card lines on more than one account, so IMS cannot tell which one this refund reverses. Settle this credit note by hand.')
   if (input.invoicePosted) {
     if (input.posted === null) {
       return input.recordPending
         ? { problem: 'An update of this order\'s invoice is still being sent, so the account its gift card is on is not yet known. Retry once it has posted.' }
-        : { problem: 'This refunds a gift card, but IMS has no record of which account the posted invoice put it on. Settle this credit note by hand.', handPost: true }
+        : { problem: withHandPostSafety('This refunds a gift card, but IMS has no record of which account the posted invoice put it on. Settle this credit note by hand.'), handPost: true }
     }
     const used = input.posted.giftCardAccounts ?? []
     if (used.length > 1) return { problem: several, handPost: true }
