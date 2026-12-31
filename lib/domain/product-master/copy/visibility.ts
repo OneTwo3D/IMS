@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import { webshopStatus } from '@/lib/products/lifecycle'
 import { mastersIn } from '../settings'
 import { lockProductRow } from './service'
 import type { CopyResult } from './types'
@@ -59,7 +60,13 @@ export async function setDiscontinued(args: { productId: string; rule: Discontin
     const current = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { discontinuedRule: true, successorProductId: true } })
     if (current.discontinuedRule === rule && current.successorProductId === successor) return { ok: true, value: { changed: false } }
     if ((await mastersIn(tx)).content !== 'ims') return { ok: false, code: 'not_master', message: 'Not saved: WooCommerce is still the master of the discontinued rule and the successor (group content).' }
-    if (successor !== null && (await tx.product.count({ where: { id: successor } })) === 0) return { ok: false, code: 'invalid', message: 'There is no product with the id of the successor.' }
+    if (successor !== null) {
+      const chosen = await tx.product.findUnique({ where: { id: successor }, select: { lifecycleStatus: true, ownLifecycleStatus: true } })
+      if (!chosen) return { ok: false, code: 'invalid', message: 'There is no product with the id of the successor.' }
+      // Only a new one is judged: a successor that was stored before its status changed stays, and its rule can still be changed.
+      const hidden = successor === current.successorProductId ? null : webshopStatus(chosen).hidden
+      if (hidden) return { ok: false, code: 'invalid', message: `Not saved: the successor is ${hidden === 'COMPONENT' ? 'a Component' : 'archived'} in the IMS, and the webshop does not show it.` }
+    }
     if (rule === 'redirect' && (await tx.product.count({ where: { id: successor!, discontinuedRule: 'redirect', successorProductId: productId } })) > 0) {
       return { ok: false, code: 'invalid', message: 'The successor redirects to this product: two products cannot redirect to each other.' }
     }

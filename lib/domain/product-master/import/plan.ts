@@ -1,6 +1,7 @@
 import { canonicalJson } from '@/lib/first-load/snapshot'
 import { barcodeVariants, gtinCheck } from '@/lib/products/scan-code'
 import { buildProductCategoryPathNormalized, cleanProductCategoryName } from '@/lib/products/categories'
+import { webshopStatus } from '@/lib/products/lifecycle'
 import { findShortcodes, safePublicAddress, sanitiseDescriptionHtml } from '../copy/sanitise'
 import { LOCALE_NAMES, notShownBecause, publicationDifferences } from '../copy/publish'
 import { changedFields, fieldsOf, storedForm } from '../copy/service'
@@ -145,7 +146,7 @@ export type ItemIntent = {
   tags?: string[]
   categories?: { keys: string[]; primary: string | null }
   holds: Holding[]
-  /** Public in the shop and not archived in the IMS (R260): only then is a first publication made. */
+  /** Public in the shop and neither archived nor a Component in the IMS, in either status (R260): only then is a first publication made. */
   publishable: boolean
   /** What the plan left out of the product: while there is any, no first publication is made (R261). */
   incompleteFor: string[]
@@ -524,10 +525,10 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const seen = new Set<string>()
     for (let at: typeof group | undefined = group; at && !seen.has(at.en.externalId); at = at.en.parentExternalId ? englishCategory.get(at.en.parentExternalId) : undefined) {
       seen.add(at.en.externalId)
-      const segment = cleanProductCategoryName(at.en.name)
+      const segment = cleanProductCategoryName(at.en.sentName ?? at.en.name)
       if (segment) segments.unshift(segment)
     }
-    const name = cleanProductCategoryName(group.en.name)
+    const name = cleanProductCategoryName(group.en.sentName ?? group.en.name)
     if (!name) { note('notImported', `category term ${group.en.externalId}`, 'it has no name'); return [] }
     const path = buildProductCategoryPathNormalized(segments)
     const byPath = state.categories.find((row) => row.nameNormalized === path)
@@ -536,10 +537,11 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     const texts = SHOP_LOCALES.flatMap((locale) => {
       const term = group.locales[locale]
       if (!term) return []
-      const slug = slugFrom(term.slug) || slugFrom(term.name)
-      if (!slug || !term.name.trim()) { note('notImported', `category ${name}`, `its ${locale} page has no usable name or slug`); return [] }
+      const shownName = cleanProductCategoryName(term.sentName ?? term.name)
+      const slug = slugFrom(term.slug) || slugFrom(shownName ?? '')
+      if (!slug || !shownName) { note('notImported', `category ${name}`, `its ${locale} page has no usable name or slug`); return [] }
       if (slug !== term.slug) note('slugChanged', `category ${name} ${locale}`, `${term.slug} is written ${slug}`)
-      return [{ locale, externalTermId: term.externalId, name: term.name, slug, description: term.description ? clean(`category ${name} ${locale}`, term.description) : null, seo: termSeoOf(term.seo) }]
+      return [{ locale, externalTermId: term.externalId, name: shownName, slug, description: term.description ? clean(`category ${name} ${locale}`, term.description) : null, seo: termSeoOf(term.seo) }]
     })
     return [{ key: group.en.externalId, name, path, parentKey: group.en.parentExternalId, storedId: byLink ?? byPath?.id ?? null, texts, depth: segments.length }]
   }).sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path))
@@ -1118,8 +1120,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       texts.set(locale, { short: each.shortDescriptionHtml ? clean(`${subject} ${locale} short description`, each.shortDescriptionHtml) : null, description: each.descriptionHtml ? clean(`${subject} ${locale} description`, each.descriptionHtml) : null })
     }
     const open = isPublic(read)
-    const archived = stored.lifecycleStatus === 'ARCHIVED'
-    const component = stored.lifecycleStatus === 'COMPONENT'
+    const hidden = webshopStatus(stored).hidden // of either of its statuses
     const shownIn = SHOP_LOCALES.filter((locale) => { const each = locale === SOURCE_LOCALE ? read : copies.get(locale); return open && each !== undefined && isPublic(each) })
     const intents = SHOP_LOCALES.flatMap((locale) => {
       const each = locale === SOURCE_LOCALE ? read : copies.get(locale)
@@ -1128,8 +1129,8 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
     })
     if (read.visibility === 'catalog' || read.visibility === 'search') note('visibility', subject, read.visibility)
     for (const [locale, each] of versions) if (!isPublic(each)) note('unpublishedInShop', `${subject} ${locale}`, stateOf(each))
-    if (archived) note('unpublishedInShop', subject, 'archived in the IMS')
-    if (component) note('unpublishedInShop', subject, 'a Component in the IMS')
+    if (hidden === 'ARCHIVED') note('unpublishedInShop', subject, 'archived in the IMS')
+    if (hidden === 'COMPONENT') note('unpublishedInShop', subject, 'a Component in the IMS')
     for (const [locale, each] of versions) if (each.swatches !== null && each.swatches !== undefined) note('swatches', `${subject} ${locale}`, JSON.stringify(each.swatches).slice(0, 300))
 
     const brandIds = read.primaryBrandExternalId ? [read.primaryBrandExternalId, ...read.brandExternalIds] : read.brandExternalIds
@@ -1192,8 +1193,9 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       }
       for (const [locale, each] of [[SOURCE_LOCALE, variation] as const, ...translated]) if (!isPublic(each)) note('unpublishedInShop', `${what} ${locale}`, stateOf(each))
       if (!open) note('unpublishedInShop', what, `its parent is ${stateOf(read)}`)
-      if (archived || row.lifecycleStatus === 'ARCHIVED') note('unpublishedInShop', what, 'archived in the IMS')
-      else if (component || row.lifecycleStatus === 'COMPONENT') note('unpublishedInShop', what, 'a Component in the IMS')
+      const rowHidden = webshopStatus(row).hidden
+      if (hidden === 'ARCHIVED' || rowHidden === 'ARCHIVED') note('unpublishedInShop', what, 'archived in the IMS')
+      else if (hidden || rowHidden) note('unpublishedInShop', what, 'a Component in the IMS')
       if (holds.length === 0) holdBack(row.id, 'it has no values')
       if (holds.length === 0) note('noValues', what, counted.length === 0 ? 'the shop gives no value for it' : 'none of its values is written')
       else {
@@ -1203,7 +1205,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       const barcode = barcodeFor(what, variation.gtin, row)
       variants.push({
         sku, name: variation.name, productId: row.id, copies: variantCopies, catalogueVisible: null, barcode, pictures: picturesOf(what, row.id, variation, translated), lists: [], holds,
-        publishable: open && isPublic(variation) && !archived && !component && row.lifecycleStatus !== 'ARCHIVED' && row.lifecycleStatus !== 'COMPONENT',
+        publishable: open && isPublic(variation) && !hidden && !rowHidden,
         incompleteFor: [], englishSkipped,
         shownIn: SHOP_LOCALES.filter((locale) => {
           const each = locale === SOURCE_LOCALE ? variation : translated.get(locale)
@@ -1241,7 +1243,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
       ...(wholeCategories ? { categories: { keys: categoryKeys, primary } } : {}),
       holds,
       keeps: [],
-      publishable: open && !archived && !component,
+      publishable: open && !hidden,
       incompleteFor: [],
       shownIn,
       shown: open,
@@ -1520,7 +1522,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
   const holderOf = (productId: string) => {
     const row = rowOf.get(productId)
     if (!row) return ''
-    const why = notShownBecause({ lifecycleStatus: row.lifecycleStatus, shopHidden: marked.get(row.id)!, hiddenByPerson: row.hiddenByPersonAt !== null, parent: row.parent && { lifecycleStatus: row.parent.lifecycleStatus, shopHidden: marked.get(row.parentId!) ?? row.parent.shopHiddenSince !== null, hiddenByPerson: row.parent.hiddenByPersonAt !== null } })
+    const why = notShownBecause({ lifecycleStatus: row.lifecycleStatus, ownLifecycleStatus: row.ownLifecycleStatus, shopHidden: marked.get(row.id)!, hiddenByPerson: row.hiddenByPersonAt !== null, parent: row.parent && { lifecycleStatus: row.parent.lifecycleStatus, ownLifecycleStatus: row.parent.ownLifecycleStatus, shopHidden: marked.get(row.parentId!) ?? row.parent.shopHiddenSince !== null, hiddenByPerson: row.parent.hiddenByPersonAt !== null } })
     return `: held by ${row.sku} (${row.name})${why ? `, which is not shown (${why})` : ''}${byProduct.has(productId) || !everyItem.has(productId) ? '' : ', which this run does not import'}`
   }
   const drop = (item: ItemIntent, copy: CopyIntent, why: string) => {

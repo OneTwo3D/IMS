@@ -55,7 +55,7 @@ export function FromProductPanel({ product, data, currency }: { product: Product
       </dl>
       {data.variants.length > 0 ? (
         <Table caption="Variants" head={['SKU', 'Name', 'Status', `Price (${currency})`, `Sale price (${currency})`, 'Barcode']}
-          rows={data.variants.map((variant) => [<a key="sku" className="underline" href={`/inventory/${variant.id}/editor`}>{variant.sku}</a>, variant.name, STATUS[variant.status], price(variant.salesPrice, variant.taxInclusive), price(variant.salePrice, variant.taxInclusive), variant.barcode ?? none])} />
+          rows={data.variants.map((variant) => [<a key="sku" className="underline" href={`/inventory/${variant.id}/editor`}>{variant.sku}</a>, variant.name, variant.blockedByOwnStatus ? `${STATUS[variant.status]} (own status: ${STATUS[variant.blockedByOwnStatus]})` : STATUS[variant.status], price(variant.salesPrice, variant.taxInclusive), price(variant.salePrice, variant.taxInclusive), variant.barcode ?? none])} />
       ) : null}
       {data.components.length > 0 ? (
         <Table caption="Components" head={['SKU', 'Name', 'Quantity']} rows={data.components.map((component) => [<a key="sku" className="underline" href={`/inventory/${component.id}`}>{component.sku}</a>, component.name, component.qty])} />

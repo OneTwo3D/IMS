@@ -102,6 +102,7 @@ const SHOP_STATUS: Record<ShopStatus, { tone: 'neutral' | 'success' | 'warning';
   published: { tone: 'success', text: 'Published' },
   published_unlisted: { tone: 'neutral', text: 'Published, not in lists' },
   changes_waiting: { tone: 'warning', text: 'Changes waiting' },
+  not_shown: { tone: 'neutral', text: 'Not shown' },
 }
 
 export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null, shopStatus }: Props) {

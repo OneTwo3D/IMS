@@ -30,6 +30,7 @@ export function editor(over: Over = {}): ProductEditor {
     publication: null,
     changesWaiting: null,
     notShown: [],
+    notSold: null,
     hidden: null,
     discontinued: { rule: null, successorProductId: null },
     successor: null,

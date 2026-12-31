@@ -140,6 +140,7 @@ export type QuoteStep = (state: QuoteState, input: QuoteInput, facts: QuoteFacts
 
 export type ProductFact = {
   productId: string; sku: string; name: string; type: string; lifecycleStatus: string; sellable: boolean
+  ownLifecycleStatus?: string // only where the product's own status differs from the effective one above
   salesPriceBase: string | null; salePriceBase: string | null; salesPriceTaxInclusive: boolean; taxCategory: TaxCategory
   parentProductId: string | null // the VARIABLE parent; null for a simple product
   categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[] // canonical shop term ids, as on QuoteLine; a variant carries its parent's

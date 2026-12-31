@@ -1,5 +1,5 @@
 import { db } from '@/lib/db'
-import { WEBSHOP_HIDDEN_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
+import { WEBSHOP_STATUS_NOT_HIDDEN } from '@/lib/products/lifecycle'
 import { PRODUCT_TRANSLATE_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { acquirePinnedAdvisoryLockOrNull } from '@/lib/db/pinned-advisory-lock'
 import { getSettingValue } from '@/lib/settings-store'
@@ -72,7 +72,7 @@ function parsed(stored: string | null): Failures {
 /** What there is to draft, in the order to draft it, and the failure record without what no longer applies. */
 async function candidates(now: Date, productIds: readonly string[] | undefined, recorded: Failures) {
   const sources = await db.productCopy.findMany({
-    where: { locale: SOURCE_LOCALE, state: 'APPROVED', product: { lifecycleStatus: { notIn: WEBSHOP_HIDDEN_PRODUCT_STATUSES }, ...(productIds ? { id: { in: [...productIds] } } : {}) } },
+    where: { locale: SOURCE_LOCALE, state: 'APPROVED', product: { ...WEBSHOP_STATUS_NOT_HIDDEN, ...(productIds ? { id: { in: [...productIds] } } : {}) } },
   })
   const translations = await db.productCopy.findMany({
     where: { locale: { in: [...TARGET_LOCALES] }, productId: { in: sources.map((source) => source.productId) } },

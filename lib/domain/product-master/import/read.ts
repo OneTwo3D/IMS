@@ -103,6 +103,8 @@ export type WooTermRead = {
   order: number | null
   swatch: Record<string, unknown> | null
   seo: WooSeo
+  /** Of a category only: the name before cleanShopName. */
+  sentName?: string
 }
 
 export type WooTranslationGroupsPage = { page: number; pages: number; total: number; groups: WooTranslationGroup[]; refused: Refused[] }
@@ -338,6 +340,8 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           parentExternalId: t.parent_id,
           slug: t.slug,
           name: cleanShopName(t.name),
+          // A category's name also as the shop sends it: the plan cleans that with the one function the category mirror uses.
+          ...(t.taxonomy === 'product_cat' ? { sentName: t.name } : {}),
           description: t.description,
           order: t.order,
           swatch: t.swatch,

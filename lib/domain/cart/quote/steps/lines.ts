@@ -1,4 +1,5 @@
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { webshopStatus } from '@/lib/products/lifecycle'
 import { toExact, toMoney } from '../money'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { ProductFact, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
@@ -43,7 +44,7 @@ function refusal(product: ProductFact | undefined, quantity: number): LineRefusa
   if (!product) return 'unknown_product'
   if (product.type === 'VARIABLE') return 'variable_parent'
   // A part that is never sold on its own says so. Inside a kit it is sold with the kit, whose own status is what counts.
-  if (product.lifecycleStatus === 'COMPONENT') return 'component'
+  if (webshopStatus(product).component) return 'component'
   if (!product.sellable) return 'not_sellable'
   if (product.salesPriceTaxInclusive) return 'tax_inclusive_price'
   if (product.salesPriceBase === null) return 'no_price' // a sale price alone is not enough: rule percentages need the regular price

@@ -1,5 +1,6 @@
-import { Prisma, type ProductCopy } from '@/app/generated/prisma/client'
+import { Prisma, type ProductCopy, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { webshopStatus, type ProductStatuses } from '@/lib/products/lifecycle'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '../groups'
 import { getProductMasterMap } from '../settings'
@@ -25,13 +26,13 @@ export const PUBLISHED_GROUPS: readonly ProductMasterGroup[] = ['content', 'seo'
  * queries does not grow with the number of products.
  */
 type Inputs = {
-  product: { id: string; sku: string; name: string; catalogueVisible: boolean; discontinuedRule: string | null; successorProductId: string | null; brandId: string | null; categoryId: string | null; lifecycleStatus: string; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null; parent: ParentState | null; categoryLinks: { categoryId: string }[]; tagLinks: { tagId: string }[] }
+  product: { id: string; sku: string; name: string; catalogueVisible: boolean; discontinuedRule: string | null; successorProductId: string | null; brandId: string | null; categoryId: string | null; lifecycleStatus: ProductLifecycleStatus; ownLifecycleStatus: ProductLifecycleStatus | null; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null; parent: ParentState | null; categoryLinks: { categoryId: string }[]; tagLinks: { tagId: string }[] }
   copies: ProductCopy[]
   latest: { version: number; snapshot: PublishedProduct; snapshotHash: string } | null
   media: { id: string; kind: string; storageKey: string; mime: string; bytes: number; width: number | null; height: number | null; alt: Prisma.JsonValue; title: Prisma.JsonValue }[]
   attributes: PublishedProduct['attributes']
 }
-type ParentState = { lifecycleStatus: string; hiddenByPersonAt: Date | null; shopHiddenSince: Date | null }
+type ParentState = ProductStatuses & { hiddenByPersonAt: Date | null; shopHiddenSince: Date | null }
 
 async function inputsOf(tx: Prisma.TransactionClient, productIds: readonly string[]): Promise<Map<string, Inputs>> {
   const ids = [...productIds]
@@ -39,8 +40,8 @@ async function inputsOf(tx: Prisma.TransactionClient, productIds: readonly strin
   const products = await tx.product.findMany({
     where: { id: { in: ids } },
     select: {
-      id: true, sku: true, name: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, brandId: true, categoryId: true, lifecycleStatus: true, hiddenByPersonAt: true, shopHiddenSince: true,
-      parent: { select: { lifecycleStatus: true, hiddenByPersonAt: true, shopHiddenSince: true } },
+      id: true, sku: true, name: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, brandId: true, categoryId: true, lifecycleStatus: true, ownLifecycleStatus: true, hiddenByPersonAt: true, shopHiddenSince: true,
+      parent: { select: { lifecycleStatus: true, ownLifecycleStatus: true, hiddenByPersonAt: true, shopHiddenSince: true } },
       categoryLinks: { select: { categoryId: true } }, tagLinks: { select: { tagId: true } },
     },
   })
@@ -185,9 +186,18 @@ export async function planPublication(productIds: readonly string[]): Promise<Co
     const source = input.copies.find((copy) => copy.locale === SOURCE_LOCALE)
     const named = ids.length > 1 ? ` (${input.product.sku})` : ''
     if (source?.state !== 'APPROVED') return { ok: false, code: 'invalid', productId, message: source ? `The English copy${named} is not approved.` : `There is no English copy${named}.` }
+    const component = componentRefusal(input)
+    if (component) return { ok: false, code: 'invalid', productId, message: component }
     plans.push(planOf(input))
   }
   return { ok: true, value: plans }
+}
+
+/** A Component gets no publication: the sentence that says so, for the preview and for the click, or nothing. */
+function componentRefusal({ product }: Inputs): string | null {
+  if (!webshopStatus(product).component) return null
+  const whose = product.parent && webshopStatus(product.parent).component ? `the parent of ${product.sku}` : product.sku
+  return `Not published: ${whose} is a Component in the IMS, a part that is never sold on its own.`
 }
 
 /** How what would be published now differs from the newest publication. */
@@ -289,19 +299,23 @@ export async function isShownToPublic(productId: string): Promise<boolean> {
   return (await db.product.count({ where: { id: productId, ...SHOWN_TO_PUBLIC } })) > 0
 }
 
-const STATE = { lifecycleStatus: true, shopHiddenSince: true, hiddenByPersonAt: true } as const
-type Shown = { lifecycleStatus: string; shopHidden: boolean; hiddenByPerson: boolean }
-const shownState = (row: ParentState): Shown => ({ lifecycleStatus: row.lifecycleStatus, shopHidden: row.shopHiddenSince !== null, hiddenByPerson: row.hiddenByPersonAt !== null })
+const STATE = { lifecycleStatus: true, ownLifecycleStatus: true, shopHiddenSince: true, hiddenByPersonAt: true } as const
+type Shown = ProductStatuses & { shopHidden: boolean; hiddenByPerson: boolean }
+const shownState = (row: ParentState): Shown => ({ lifecycleStatus: row.lifecycleStatus, ownLifecycleStatus: row.ownLifecycleStatus, shopHidden: row.shopHiddenSince !== null, hiddenByPerson: row.hiddenByPersonAt !== null })
 
 /** Every reason a product that has a publication, or a copy, is not shown; empty where nothing stands in the way. The same conditions as SHOWN_TO_PUBLIC, less the publication. */
 export function notShownReasons(product: Shown & { parent: Shown | null }): NotShown[] {
   const { parent } = product
+  // The product's own status, where the effective one does not hide it already.
+  const own = webshopStatus(product).ownBlocks
   const reasons: (NotShown | false | null | undefined)[] = [
     // The parent first: a variation under an archived parent shows as archived because of it.
     parent?.lifecycleStatus === 'ARCHIVED' && { code: 'parent_not_shown', why: 'its parent is archived in the IMS' },
     product.lifecycleStatus === 'ARCHIVED' && { code: 'archived', why: 'it is archived in the IMS' },
     parent?.lifecycleStatus === 'COMPONENT' && { code: 'parent_not_shown', why: 'its parent is a Component in the IMS' },
     product.lifecycleStatus === 'COMPONENT' && { code: 'component', why: 'it is a Component in the IMS, a part that is never sold on its own' },
+    own === 'ARCHIVED' && { code: 'archived', why: 'its own status in the IMS is Archived' },
+    own === 'COMPONENT' && { code: 'component', why: 'its own status in the IMS is Component, a part that is never sold on its own' },
     product.hiddenByPerson && { code: 'hidden_by_person', why: 'a person has hidden it' },
     parent?.hiddenByPerson && { code: 'parent_not_shown', why: 'a person has hidden its parent' },
     product.shopHidden && { code: 'withdrawn_by_shop', why: 'the shop does not show it' },
@@ -431,17 +445,14 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
       const input = inputs.get(productId)!
       const refuse = (code: CopyRefusal['code'], message: string): CopyRefusal => ({ ok: false, code, productId, message })
       // A Component gets no publication. Taking a language off the page it already has stays possible.
-      if (!without && input.product.lifecycleStatus === 'COMPONENT') {
-        return refuse('invalid', input.product.parent?.lifecycleStatus === 'COMPONENT'
-          ? `Not published: the parent of ${input.product.sku} is a Component in the IMS, a part that is never sold on its own.`
-          : `Not published: ${input.product.sku} is a Component in the IMS, a part that is never sold on its own.`)
-      }
+      const component = without ? null : componentRefusal(input)
+      if (component) return refuse('invalid', component)
       const source = input.copies.find((copy) => copy.locale === SOURCE_LOCALE)
       if (source?.state !== 'APPROVED') return refuse('invalid', source ? `The English copy${named(input)} is not approved.` : `There is no English copy${named(input)}.`)
       const { product, latest } = input
       if (without && !latest?.snapshot.locales[without]) return { ok: true, value: [{ productId, version: latest?.version ?? 0, changed: false }] }
       if (onlyFirstIn) {
-        if (product.lifecycleStatus === 'ARCHIVED' || product.parent?.lifecycleStatus === 'ARCHIVED') return refuse('invalid', 'The product is archived.')
+        if (webshopStatus(product).hidden || (product.parent && webshopStatus(product.parent).hidden)) return refuse('invalid', 'The product is archived.')
         const masters = await mastersIn(tx)
         if (PUBLISHED_GROUPS.some((group) => masters[group] !== 'woo')) return refuse('not_master', 'The IMS is the master of part of what would be published.')
         if (latest) return { ok: true, value: [{ productId, version: latest.version, changed: false }] }

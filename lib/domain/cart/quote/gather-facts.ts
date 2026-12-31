@@ -4,7 +4,7 @@ import { resolveFxRatesToBase } from '@/lib/currencies/fx-lookup'
 import { R7_FX_MAX_RATE_AGE_DAYS } from '@/lib/reconciliation-pack/constants'
 import { isValidCurrencyCode } from '@/lib/currencies/fx-select'
 import type { db } from '@/lib/db'
-import { isSellableProductStatus } from '@/lib/products/lifecycle'
+import { webshopStatus } from '@/lib/products/lifecycle'
 import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
 import type { BalanceProvider, BusinessIdValidator, DutyProvider, ShippingProvider } from '../providers/types'
 import { wooTermsOf, type WooCatalogue } from '../providers/woo-catalogue'
@@ -89,7 +89,7 @@ const provider = <T>(call: () => Promise<ProviderResult<T>>): Promise<ProviderRe
 // --- The database ---
 
 const PRODUCT_FIELDS = {
-  id: true, sku: true, name: true, type: true, lifecycleStatus: true, active: true, parentId: true,
+  id: true, sku: true, name: true, type: true, lifecycleStatus: true, ownLifecycleStatus: true, active: true, parentId: true,
   salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true,
   hsCode: true, countryOfOrigin: true, weight: true, soldFree: true, depthCm: true, widthCm: true, heightCm: true,
 } satisfies Prisma.ProductSelect
@@ -108,7 +108,8 @@ function productFact(row: ProductRow, parent: ProductRow | null): ProductFact {
   const hsCode = own((from) => text(from.hsCode))
   return {
     productId: row.id, sku: row.sku, name: row.name, type: row.type, lifecycleStatus: row.lifecycleStatus,
-    sellable: isSellableProductStatus(row.lifecycleStatus) && row.active,
+    sellable: webshopStatus(row).sold && row.active,
+    ...(row.ownLifecycleStatus && row.ownLifecycleStatus !== row.lifecycleStatus ? { ownLifecycleStatus: row.ownLifecycleStatus } : {}),
     salesPriceBase: plain(row.salesPriceBase), salePriceBase: plain(row.salePriceBase), salesPriceTaxInclusive: row.salesPriceTaxInclusive,
     taxCategory: row.taxCategory, parentProductId: row.parentId,
     categoryIds: [], categoryIdsWithAncestors: [], brandIds: [],

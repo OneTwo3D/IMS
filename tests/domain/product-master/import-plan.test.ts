@@ -708,3 +708,35 @@ test('a Component in the IMS is listed as not published, like an archived produc
   const result = await plan(shop)
   listed(result, 'unpublishedInShop', 'a Component in the IMS')
 })
+
+test("a variation's own status keeps it from being published although its effective status would not", async () => {
+  const shop = world()
+  stored('P', { type: 'VARIABLE', lifecycleStatus: 'EOL' })
+  stored('P-1', { type: 'VARIANT', parentId: 'id-P', lifecycleStatus: 'EOL', ownLifecycleStatus: 'COMPONENT' })
+  stored('P-2', { type: 'VARIANT', parentId: 'id-P', lifecycleStatus: 'EOL', ownLifecycleStatus: 'ARCHIVED' })
+  stored('P-3', { type: 'VARIANT', parentId: 'id-P', lifecycleStatus: 'EOL', ownLifecycleStatus: 'ACTIVE' })
+  shop.attribute('pa_colour', 'Colour')
+  const values = ['Red', 'Blue', 'Green'].map((name) => shop.term('pa_colour', { en: name }).en!)
+  const ids = shop.family({ sku: 'P', attributes: [shop.uses('pa_colour', values, true)] }, ['en'])
+  shop.variations(ids.en!, values.map((term_id, index) => ({ sku: `P-${index + 1}`, variation_values: [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id, value: 'x' }] })))
+  const { plan: result, intents } = await analyse(shop)
+  assert.deepEqual(intents.families[0]!.variants.map((variant) => [variant.sku, variant.publishable]), [['P-1', false], ['P-2', false], ['P-3', true]])
+  listed(result, 'unpublishedInShop', /P-1.*a Component in the IMS/)
+  listed(result, 'unpublishedInShop', /P-2.*archived in the IMS/)
+})
+
+test('a category name is cleaned once, by the one function the category mirror uses', async () => {
+  const shop = world()
+  const { cleanProductCategoryName, buildProductCategoryPathNormalized } = await import('@/lib/products/categories')
+  const tagged = 'Nozzles <em>hardened</em>'
+  const encoded = 'Nuts &amp;amp; bolts'
+  const parent = shop.term('product_cat', { en: tagged, de: encoded })
+  const child = shop.term('product_cat', { en: encoded }, { parent_id: parent.en })
+  stored('A')
+  shop.family({ sku: 'A', category_ids: [child.en] })
+  const { intents } = await analyse(shop)
+  const [first, second] = intents.categories
+  assert.deepEqual([first!.name, second!.name], [cleanProductCategoryName(tagged), cleanProductCategoryName(encoded)])
+  assert.equal(second!.path, buildProductCategoryPathNormalized([cleanProductCategoryName(tagged)!, cleanProductCategoryName(encoded)!]))
+  assert.deepEqual(first!.texts.map((text) => [text.locale, text.name]), [['en', cleanProductCategoryName(tagged)], ['de', cleanProductCategoryName(encoded)]])
+})

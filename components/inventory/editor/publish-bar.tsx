@@ -145,6 +145,7 @@ export function PublishBar(props: PublishBarProps) {
             <ul className="list-disc pl-5">{editor.notShown.map((reason) => <li key={`${reason.code} ${reason.why}`}>{reason.why}</li>)}</ul>
           </div>
         ) : null}
+        {editor.notSold ? <p className="text-sm">The webshop does not sell this product: {editor.notSold}.</p> : null}
         {readOnly.fields.length > 0 && readOnly.groups.length > 0 ? (
           <p className="text-sm text-muted-foreground">Read only here, because WooCommerce is the master of them: {readOnlyNames(readOnly.groups)}.{readOnly.note ? ` ${readOnly.note}` : ''}</p>
         ) : null}

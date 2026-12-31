@@ -1,3 +1,4 @@
+import { WEBSHOP_STATUS_NOT_HIDDEN } from '@/lib/products/lifecycle'
 import type { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 
 /**
@@ -62,6 +63,8 @@ export function pickerProfileWhere(profile: ProductPickerProfile): Prisma.Produc
   return {
     type: { notIn: [...rule.excludeTypes] },
     lifecycleStatus: { in: [...rule.lifecycle] },
+    // The webshop's successor is judged by the own status too (lib/products/lifecycle.ts); no other picker is.
+    ...(profile === 'webshop-successor' ? { AND: WEBSHOP_STATUS_NOT_HIDDEN.AND } : {}),
   }
 }
 

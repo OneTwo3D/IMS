@@ -1,3 +1,4 @@
+import { isSellableProductStatus, webshopStatus } from '@/lib/products/lifecycle'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
@@ -50,7 +51,7 @@ export type ProductData = {
   oversellAllowed: boolean
   webshopPreorder: boolean
   /** `taxInclusive`: each variant has its own VAT basis. */
-  variants: { id: string; sku: string; name: string; status: ProductData['status']; salesPrice: string | null; salePrice: string | null; taxInclusive: boolean; barcode: string | null }[]
+  variants: { id: string; sku: string; name: string; status: ProductData['status']; blockedByOwnStatus?: 'DRAFT' | 'ARCHIVED' | 'COMPONENT' | null; salesPrice: string | null; salePrice: string | null; taxInclusive: boolean; barcode: string | null }[]
   components: { id: string; sku: string; name: string; qty: string }[]
 }
 export type ProductEditor = {
@@ -68,6 +69,8 @@ export type ProductEditor = {
   changesWaiting: PublicationDifference | null
   /** Empty: shown to the public. */
   notShown: NotShown[]
+  /** Why the webshop does not sell it although the status above would allow it: its own status. Null otherwise. */
+  notSold: string | null
   hidden: { since: string; byUserId: string | null } | null
   discontinued: { rule: DiscontinuedRule | null; successorProductId: string | null }
   /** The successor, so that the screen can name it; null where there is none. */
@@ -101,9 +104,9 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       where: { id: productId },
       select: {
         id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true,
-        lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, barcode: true, mpn: true, weight: true, widthCm: true, heightCm: true, depthCm: true,
+        lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, barcode: true, mpn: true, weight: true, widthCm: true, heightCm: true, depthCm: true,
         hsCode: true, countryOfOrigin: true, customsDescription: true, oversellAllowed: true, webshopPreorder: true,
-        variants: { orderBy: { sku: 'asc' }, select: { id: true, sku: true, name: true, lifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
+        variants: { orderBy: { sku: 'asc' }, select: { id: true, sku: true, name: true, lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
         productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true } } } },
       },
     })
@@ -163,6 +166,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       publication: latest ? { version: latest.version, publishedAt: latest.publishedAt.toISOString(), languages: SHOP_LOCALES.filter((locale) => snapshot?.locales?.[locale]) } : null,
       changesWaiting: differences.get(productId) ?? null,
       notShown: (await whyNotShown(productId, tx)) ?? [],
+      notSold: notSoldFor(product),
       hidden: product.hiddenByPersonAt ? { since: product.hiddenByPersonAt.toISOString(), byUserId: product.hiddenByPersonId } : null,
       discontinued: { rule: product.discontinuedRule as DiscontinuedRule | null, successorProductId: product.successorProductId },
       successor,
@@ -194,13 +198,20 @@ function textPictureAddress(media: { storageKey: string; width: number | null })
   }
 }
 
+/** Where the status shown would sell the product and its own status does not. */
+function notSoldFor(product: { lifecycleStatus: ProductData['status']; ownLifecycleStatus: ProductData['status'] | null }): string | null {
+  const own = webshopStatus(product).ownBlocks
+  return own !== null && isSellableProductStatus(product.lifecycleStatus) ? `its own status in the IMS is ${OWN_STATUS_NAMES[own]}` : null
+}
+const OWN_STATUS_NAMES = { DRAFT: 'Draft', ARCHIVED: 'Archived', COMPONENT: 'Component' } as const
+
 type Decimalish = { toString(): string } | null
 const text = (value: Decimalish) => (value === null ? null : value.toString())
 
 function dataOf(product: {
-  lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; taxCategory: ProductData['taxCategory']; barcode: string | null; mpn: string | null
+  lifecycleStatus: ProductData['status']; ownLifecycleStatus: ProductData['status'] | null; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; taxCategory: ProductData['taxCategory']; barcode: string | null; mpn: string | null
   weight: Decimalish; widthCm: Decimalish; heightCm: Decimalish; depthCm: Decimalish; hsCode: string | null; countryOfOrigin: string | null; customsDescription: string | null; oversellAllowed: boolean; webshopPreorder: boolean
-  variants: { id: string; sku: string; name: string; lifecycleStatus: ProductData['status']; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; barcode: string | null }[]
+  variants: { id: string; sku: string; name: string; lifecycleStatus: ProductData['status']; ownLifecycleStatus: ProductData['status'] | null; salesPriceBase: Decimalish; salePriceBase: Decimalish; salesPriceTaxInclusive: boolean; barcode: string | null }[]
   productComponents: { qty: { toString(): string }; component: { id: string; sku: string; name: string } }[]
 }): ProductData {
   return {
@@ -221,7 +232,7 @@ function dataOf(product: {
     oversellAllowed: product.oversellAllowed,
     webshopPreorder: product.webshopPreorder,
     variants: product.variants.map((variant) => ({
-      id: variant.id, sku: variant.sku, name: variant.name, status: variant.lifecycleStatus, salesPrice: text(variant.salesPriceBase), salePrice: text(variant.salePriceBase), taxInclusive: variant.salesPriceTaxInclusive, barcode: variant.barcode,
+      id: variant.id, sku: variant.sku, name: variant.name, status: variant.lifecycleStatus, blockedByOwnStatus: webshopStatus(variant).ownBlocks, salesPrice: text(variant.salesPriceBase), salePrice: text(variant.salePriceBase), taxInclusive: variant.salesPriceTaxInclusive, barcode: variant.barcode,
     })),
     components: product.productComponents.map((row) => ({ ...row.component, qty: row.qty.toString() })),
   }
