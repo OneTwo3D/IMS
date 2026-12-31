@@ -415,3 +415,19 @@ test('products: a NEGATIVE-only unplaced credit is a floor, and no published num
   assert.equal(row.marginPctBound, 'indeterminate')
   assert.equal(summary.avgMarginPctBound, 'indeterminate')
 })
+
+test('products: a whole-order VAT-inclusive refund over several lines is converted before it is shared to products', async () => {
+  const base = productOrder({ id: 'o-two', lineTotalBase: 60, cogsBase: 10, refunds: [] })
+  PRODUCT_ORDERS = [{
+    ...base,
+    totalBase: 120,
+    taxBase: 20,
+    lines: [base.lines[0]!, { ...base.lines[0]!, productId: 'p2', sku: 'SKU-2', description: 'Gadget', totalBase: 40 }],
+    refunds: [{ totalBase: 120, totalsBasis: 'GROSS', lines: [{ productId: 'p1', qty: 1, totalBase: 72 }, { productId: 'p2', qty: 1, totalBase: 48 }] }],
+  }]
+  const { getProductSalesStats } = await import('@/app/actions/sales-stats')
+  const { rows, summary } = await getProductSalesStats()
+  assert.deepEqual(rows.map((row) => [row.productId, row.netRevenue, row.netRevenueBound]).sort(), [['p1', 0, 'exact'], ['p2', 0, 'exact']])
+  assert.equal(summary.totalRefunds, 100)
+  assert.equal(summary.totalRefundsGrossBasis, 0)
+})

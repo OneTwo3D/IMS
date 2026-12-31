@@ -108,3 +108,14 @@ test("the shop's refund time is read as UTC, and an absent or unreadable one is 
   assert.equal(shopRefundInstant({ date_created_gmt: '' }), null)
   assert.equal(shopRefundInstant({ date_created_gmt: 'not a date' }), null)
 })
+
+test('a full refund of an order partly paid with store credit is converted: the credit is part of what was sold', () => {
+  const order = { totalBase: 70, taxBase: 20, fxRateToBase: 1, lines: [{ ...goods, id: 'goods', totalBase: 100 }], storeCreditForeign: 50, storeCreditAssessment: 'ASSESSED' }
+  const refund = { totalBase: 120, totalsBasis: 'GROSS', lines: [{ salesOrderLineId: 'goods', totalBase: 120, productId: null, lineKind: 'sale' }] }
+  const split = splitRefund(refund, refundOrderFacts(order))
+  assert.equal(split.goods.toString(), '100')
+  assert.equal(split.unconverted.toString(), '0')
+  // Credit that does not count (never assessed) is not part of the order, so the same refund is not the whole of it.
+  const unassessed = splitRefund(refund, refundOrderFacts({ ...order, storeCreditAssessment: null }))
+  assert.equal(unassessed.unconverted.toString(), '120')
+})

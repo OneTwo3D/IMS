@@ -199,7 +199,10 @@ test('sales, returns and front page reports use the shop dates and state goods e
     assert.equal(Number(oldRow.returnedQty), 1, 'a return without a refund')
     assert.equal(Number(oldRow.refundedQty), 0)
     near(returns.totals.shippingAndFeesRefunded, 9.6, 'shipping refunded')
-    near(returns.totals.refundedTotal, 71.6, 'all refunds: 40 + 9.60 + 12 + 10')
+    // Net and VAT-inclusive refunds are not added into one total: each basis is stated on its own.
+    assert.equal(returns.totals.refundedTotal, 'Mixed basis')
+    near(returns.totals.refundedTotalNetBasis, 50, 'all refunds excluding VAT: 40 + 10')
+    near(returns.totals.refundedTotalGrossBasis, 21.6, 'all refunds including VAT: 9.60 + 12')
     near(Number(returns.totals.refundValueNetBasis) + Number(returns.totals.refundValueGrossBasis) + Number(returns.totals.shippingAndFeesRefunded) + Number(returns.totals.unlinedRefunded), 71.6, 'reconciliation')
     const twoRow = returns.rows.find((row) => row.customerName === `Two ${run}`)!
     assert.equal(Number(twoRow.returnedQty), 0, 'a refund is not a return')
