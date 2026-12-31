@@ -179,4 +179,25 @@ test('bundles in reorder planning on a real database', { skip }, async (t) => {
     assert.match(await notice({ supplierId: supplier.id }), named)
     assert.equal((await rowsById({ includeZero: true })).rows.has(gone), false, 'still not planned')
   })
+
+  await t.test('an archived bundle nested in a sold bundle is named once, and only there', async () => {
+    const archived = { lifecycleStatus: 'ARCHIVED', active: false }
+    const part = await product('NPART', 'SIMPLE', archived)
+    const nested = await product('NESTED', 'KIT', archived)
+    const middle = await product('MIDDLE', 'KIT')
+    const top = await product('TOP', 'KIT')
+    const unsold = await product('UNSOLD', 'KIT')
+    const unsoldNested = await product('UNSOLDNESTED', 'KIT', archived)
+    await recipe(nested, [[holder, '1'], [part, '1']])
+    await recipe(middle, [[nested, '1']])
+    // The nested bundle is reached twice.
+    await recipe(top, [[middle, '1'], [nested, '2']])
+    await recipe(unsoldNested, [[holder, '1']])
+    await recipe(unsold, [[unsoldNested, '1']])
+    await sell(top, 1)
+    await sell(top, 1)
+    const notices = (await rowsById({})).report.notices.join('\n')
+    assert.ok(notices.includes(`${sku('TOP')} (archived: ${sku('NESTED')}, ${sku('NPART')})`), notices)
+    assert.ok(!notices.includes(sku('UNSOLDNESTED')), 'not in the recipe of anything sold')
+  })
 })

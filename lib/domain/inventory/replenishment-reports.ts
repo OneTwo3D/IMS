@@ -40,7 +40,7 @@ import {
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { BUNDLE_SPLIT_NOTICE, splitBundleSales, archivedBundlePartNotice, unplannedBundleNotice } from '@/lib/domain/inventory/bundle-demand'
-import { loadBundleRecipes, type BundleRecipeProblem } from '@/lib/products/bundle-availability'
+import { loadBundleRecipes, recipeComponentIds, type BundleRecipeProblem } from '@/lib/products/bundle-availability'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -851,7 +851,7 @@ type VelocitySources = {
   bundleSkusByPart: Map<string, Set<string>>
   /** Bundles that sold in the window but have no usable recipe, by id. */
   unsplitBundles: Map<string, { sku: string; problem: BundleRecipeProblem }>
-  /** Bundle SKU to the SKUs of its archived parts that sales in the window fell on: those shares are not counted. */
+  /** Bundle SKU to the SKUs of the archived parts and nested bundles in its recipe, for bundles sold in the window. */
   archivedBundleParts: Map<string, Set<string>>
 }
 
@@ -949,7 +949,7 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
   }
   if (bundleSales.length === 0) return sources
 
-  const { recipes } = await loadBundleRecipes(bundleClient(client), bundleSales.map((row) => row.productId))
+  const { recipes, graph } = await loadBundleRecipes(bundleClient(client), bundleSales.map((row) => row.productId))
   const { parts, unsplit } = splitBundleSales(bundleSales, recipes)
   for (const row of unsplit) {
     sources.unsplitBundles.set(row.productId, { sku: row.product.sku, problem: recipes.get(row.productId)?.problem ?? 'unreadable' })
@@ -970,18 +970,19 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
     },
   }) as Array<SaleMovementRow['product'] & { id: string }>
   const partById = new Map(partProducts.map((product) => [product.id, product]))
-  // Named whatever the report is filtered to, like the bundles that cannot be split.
+  // Named whatever the report is filtered to, like the bundles that cannot be split. The whole recipe is checked: a nested
+  // bundle is expanded into its parts, so it is never among the parts themselves.
+  const recipeIdsBySku = new Map(parts.map((part) => [part.sale.product.sku, recipeComponentIds(part.sale.productId, graph)]))
   const archived = await client.product.findMany({
-    where: { id: { in: partIds }, lifecycleStatus: 'ARCHIVED' },
+    where: { id: { in: [...new Set([...recipeIdsBySku.values()].flatMap((ids) => [...ids]))] }, lifecycleStatus: 'ARCHIVED' },
     select: { id: true, sku: true, lifecycleStatus: true },
   }) as Array<{ id: string; sku: string; lifecycleStatus: string }>
   const archivedSkuById = new Map(archived.filter((product) => product.lifecycleStatus === 'ARCHIVED').map((product) => [product.id, product.sku]))
+  for (const [bundleSku, ids] of recipeIdsBySku) {
+    const skus = [...ids].flatMap((id) => archivedSkuById.get(id) ?? [])
+    if (skus.length > 0) sources.archivedBundleParts.set(bundleSku, new Set(skus))
+  }
   for (const part of parts) {
-    const archivedSku = archivedSkuById.get(part.partId)
-    if (archivedSku) {
-      const bundleSku = part.sale.product.sku
-      sources.archivedBundleParts.set(bundleSku, (sources.archivedBundleParts.get(bundleSku) ?? new Set()).add(archivedSku))
-    }
     const product = partById.get(part.partId)
     if (!product) continue
     sales.push({
