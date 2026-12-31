@@ -12,6 +12,7 @@ import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limi
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
 import { appendParams, currentParams, toneClass, type SummaryTone } from './report-utils'
+import { reportCell, reportFooter, reportSummaryValue, type ReportBaseCurrency, type ReportMoneyColumn, type ReportMoneySummaryItem } from './report-money'
 
 export type PurchasingAnalyticsReportKey = 'open-pos' | 'supplier-performance' | 'ppv' | 'spend' | 'lead-times'
 
@@ -21,7 +22,7 @@ export type PurchasingAnalyticsFilterValues = {
   pageSize?: string
 }
 
-export type PurchasingAnalyticsColumn<Row> = {
+export type PurchasingAnalyticsColumn<Row> = ReportMoneyColumn<Row> & {
   key: string
   label: string
   align?: 'left' | 'right'
@@ -38,7 +39,9 @@ type PurchasingAnalyticsReportPageProps<Row> = {
   rows: Row[]
   rowKey: (row: Row, index: number) => string
   columns: Array<PurchasingAnalyticsColumn<Row>>
-  summary: Array<{ label: string; value: string; tone?: SummaryTone }>
+  summary: Array<ReportMoneySummaryItem & { label: string; value: string; tone?: SummaryTone }>
+  /** Needed by every page with a `money` column or summary. */
+  baseCurrency?: ReportBaseCurrency
   notices?: string[]
 }
 
@@ -52,6 +55,7 @@ export function PurchasingAnalyticsReportPage<Row>({
   rowKey,
   columns,
   summary,
+  baseCurrency,
   notices = [],
 }: PurchasingAnalyticsReportPageProps<Row>) {
   const params = currentParams(filters)
@@ -78,7 +82,7 @@ export function PurchasingAnalyticsReportPage<Row>({
         {summary.map((item) => (
           <div key={item.label} className="rounded-md border p-3">
             <p className="text-xs text-muted-foreground">{item.label}</p>
-            <p className={`mt-1 text-xl font-semibold tabular-nums ${toneClass(item.tone)}`}>{notComputed ? '—' : item.value}</p>
+            <p className={`mt-1 text-xl font-semibold tabular-nums ${toneClass(item.tone)}`}>{notComputed ? '—' : reportSummaryValue(item, baseCurrency)}</p>
           </div>
         ))}
       </div>
@@ -132,14 +136,14 @@ export function PurchasingAnalyticsReportPage<Row>({
             ) : rows.map((row, index) => (
               <TableRow key={rowKey(row, index)}>
                 {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{column.render(row)}</TableCell>
+                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{reportCell(column, row, baseCurrency)}</TableCell>
                 ))}
               </TableRow>
             ))}
             {rows.length > 0 && columns.some((column) => column.footer != null) && (
               <TableRow className="bg-muted/30 font-medium">
                 {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{notComputed ? (column.footer != null ? '—' : null) : (column.footer ?? null)}</TableCell>
+                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{notComputed ? (column.footer != null ? '—' : null) : (reportFooter(column, baseCurrency) ?? null)}</TableCell>
                 ))}
               </TableRow>
             )}

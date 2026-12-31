@@ -18,6 +18,7 @@ import {
   manufacturingAnalyticsFiltersFromSearch,
   type ManufacturingAnalyticsSearchParams,
 } from '../_components/manufacturing-analytics-page-utils'
+import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { ProductIdentity } from '@/components/inventory/product-identity'
 
 export const metadata: Metadata = { title: 'Production Variance' }
@@ -44,7 +45,7 @@ const columns: Array<ManufacturingAnalyticsColumn<ProductionVarianceReportRow>> 
   { key: 'variance', label: 'Variance', align: 'right', render: (row) => row.varianceQty },
   { key: 'variancePct', label: 'Variance %', align: 'right', render: (row) => row.variancePct ? `${row.variancePct}%` : '-' },
   { key: 'overConsumed', label: 'Over-consumed', align: 'right', render: (row) => row.overConsumedQty },
-  { key: 'overConsumedValue', label: 'Over-consumed value', align: 'right', render: (row) => row.overConsumedValueBase },
+  { key: 'overConsumedValue', kind: 'money', label: 'Over-consumed value', align: 'right', render: (row) => row.overConsumedValueBase },
   { key: 'yield', label: 'Order yield %', align: 'right', render: (row) => row.orderYieldPct ? `${row.orderYieldPct}%` : '-' },
 ]
 
@@ -66,11 +67,13 @@ export default async function ProductionVariancePage({ searchParams }: Props) {
       notices: [sourceLimitNotice(error)],
     }
   }
+  const baseCurrency = await getBaseCurrencyDisplay()
   return (
     <ManufacturingAnalyticsReportPage
       title="Production Variance"
       description="Planned BOM component demand versus actual PRODUCTION_OUT consumption for assembly production orders."
       reportKey="production-variance"
+      baseCurrency={baseCurrency}
       filters={manufacturingAnalyticsFiltersForUi(filters)}
       pageInfo={report.pageInfo}
       rows={report.rows}
@@ -80,7 +83,7 @@ export default async function ProductionVariancePage({ searchParams }: Props) {
         { label: 'Planned qty', value: report.totals.plannedQty ?? '0' },
         { label: 'Actual qty', value: report.totals.actualQty ?? '0' },
         { label: 'Variance qty', value: report.totals.varianceQty ?? '0', tone: report.totals.varianceQty === '0' ? 'default' : 'warning' },
-        { label: 'Over-consumed value', value: report.totals.overConsumedValueBase ?? '0', tone: report.totals.overConsumedValueBase === '0' ? 'default' : 'warning' },
+        { kind: 'money', label: 'Over-consumed value', value: report.totals.overConsumedValueBase ?? '0', tone: report.totals.overConsumedValueBase === '0' ? 'default' : 'warning' },
       ]}
       notices={report.notices}
     />

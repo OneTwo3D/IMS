@@ -2,6 +2,7 @@ import type { OpenPurchaseOrderReportRow } from '@/lib/domain/purchasing/purchas
 import { requirePurchasingAnalyticsAccess } from '@/lib/security/purchasing-analytics-page-access'
 import { PurchasingAnalyticsReportPage, type PurchasingAnalyticsColumn } from '../_components/purchasing-analytics-report'
 import { loadOpenPurchaseOrdersReportForPage, purchasingAnalyticsFiltersForUi, purchasingAnalyticsFiltersFromSearch, type PurchasingAnalyticsSearchParams } from '../_components/purchasing-analytics-page-utils'
+import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 
 type Props = {
   searchParams: Promise<PurchasingAnalyticsSearchParams>
@@ -15,25 +16,27 @@ const columns: Array<PurchasingAnalyticsColumn<OpenPurchaseOrderReportRow>> = [
   { key: 'overdue', label: 'Overdue', render: (row) => row.overdue ? 'Yes' : 'No' },
   { key: 'days', label: 'Days sent', align: 'right', render: (row) => row.daysSinceSent },
   { key: 'qty', label: 'Outstanding qty', align: 'right', render: (row) => row.outstandingQty },
-  { key: 'value', label: 'Outstanding value', align: 'right', render: (row) => row.outstandingValueBase },
+  { key: 'value', kind: 'money', label: 'Outstanding value', align: 'right', render: (row) => row.outstandingValueBase },
 ]
 
 export default async function OpenPurchaseOrdersAnalyticsPage({ searchParams }: Props) {
   await requirePurchasingAnalyticsAccess()
   const filters = purchasingAnalyticsFiltersFromSearch(await searchParams)
   const report = await loadOpenPurchaseOrdersReportForPage(filters)
+  const baseCurrency = await getBaseCurrencyDisplay()
   return (
     <PurchasingAnalyticsReportPage
       title="Open Purchase Orders"
       description="Outstanding purchase orders by supplier, expected delivery, overdue state, remaining quantity, and remaining base value."
       reportKey="open-pos"
+      baseCurrency={baseCurrency}
       filters={purchasingAnalyticsFiltersForUi(filters)}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.poId}
       columns={columns}
       summary={[
-        { label: 'Outstanding value', value: report.totals.outstandingValueBase ?? '0' },
+        { kind: 'money', label: 'Outstanding value', value: report.totals.outstandingValueBase ?? '0' },
         { label: 'Outstanding qty', value: report.totals.outstandingQty ?? '0' },
         { label: 'Overdue POs', value: report.totals.overdue ?? '0', tone: Number(report.totals.overdue ?? 0) > 0 ? 'warning' : 'default' },
       ]}

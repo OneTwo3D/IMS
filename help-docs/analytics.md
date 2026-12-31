@@ -12,6 +12,8 @@ Most current reports provide:
 - **Warehouse, category, supplier, product type, or status filters** where relevant
 - **Pagination** with selectable row counts
 - **Summary tiles** for report-level totals
+- **Money** is shown with its currency symbol, thousands separators and at least two decimals (unit costs may show more), and a negative amount as -£1.00. Totals are in the base currency; an amount in another currency carries that currency's own symbol. Where a total adds up several currencies it has no symbol. CSV exports keep plain numbers.
+- **Products** are listed by name first, with the SKU smaller underneath
 - **CSV export** for the filtered result set
 - **Drill-through links** to source products, orders, shipments, purchase orders, or production orders where the source document is available
 - **An (i) icon beside the report title.** The report's description and its methodology notices (what the figures include, rounding, estimated lead times, products that could not be planned, and so on) are in that tooltip. Hover over it or tab to it with the keyboard to read them; there is no separate notices box on the page.

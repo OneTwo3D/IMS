@@ -24,6 +24,7 @@ import { saveView, type SavedView } from '@/app/actions/sales-stats'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
+import { formatReportMoney, reportMoneyCurrency } from '@/lib/ui/report-money'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
 import { WITHHELD_CELL_TEXT, MEASURED_ZERO_CELL_TEXT, WITHHELD_HEADING_SUFFIX } from '@/lib/analytics/withheld-figure-cell'
 
@@ -224,6 +225,8 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
   const fmtDate = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' })
   const baseCurrency = useBaseCurrency()
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
+  // A foreign amount carries its own currency, never the base symbol.
+  const fmtForeign = (value: number, code: string) => formatReportMoney(String(value), reportMoneyCurrency(code, baseCurrency))
   const moneyLabel = (label: string) => `${label} (${baseCurrency.code})`
   const [tab, setTab] = useState<Tab>('products')
   const [filterRules, setFilterRules] = useState<FilterRule[]>([])
@@ -355,7 +358,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
       if (key === 'productName') return <ProductLink productId={row.productId} sku={row.sku} name={row.productName} />
       if (key === 'poReference') return <Link href={`/purchase-orders/${row.poId}`} className="hover:underline font-mono text-xs">{row.poReference}</Link>
       if (key === 'status') return <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium bg-muted">{v}</span>
-      if (key === 'totalForeign') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{Number(v).toFixed(2)}</span>
+      if (key === 'totalForeign') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{fmtForeign(v, row.currency)}</span>
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'invoiceDate') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
       if (key === 'qtyBilled') return <span className="tabular-nums text-xs">{v}</span>
@@ -396,6 +399,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
       if (key === 'reference') return <Link href={`/purchase-orders/${row.poId}`} className="hover:underline font-mono text-xs">{row.reference}</Link>
       if (key === 'status') return <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium bg-muted">{v}</span>
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
+      if (key === 'unitCostForeign' || key === 'totalForeign') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{fmtForeign(v, row.currency)}</span>
       if (key === 'qty') return <span className="tabular-nums text-xs">{v}</span>
       if (key === 'createdAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
     }
