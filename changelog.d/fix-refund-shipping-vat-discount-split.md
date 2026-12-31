@@ -1,4 +1,0 @@
-### Fixed
-
-- Refunding the shipping charge of a WooCommerce order whose lines were edited in IMS, with its discount split by VAT rate: IMS read the shipping VAT as too low by the discount's VAT and refused the refund (or, when the figure came out at zero or below, did not check it properly). It now adds the split's VAT back, so the refund is accepted with the right VAT and a tax code with another rate is still refused. The refund screen, the accounting retry and Sync > Exceptions give the same answer, and an amount-only shop refund of such an order can again be converted from gross to net.
-- A WooCommerce order edited in IMS with a discount and no stored split no longer has its shipping VAT read as if the order had never been edited: as on an order made in IMS, the VAT cannot be separated, so Sync > Exceptions asks for the refund to be allocated to the order lines.
