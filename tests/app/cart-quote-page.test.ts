@@ -300,6 +300,14 @@ test('a customer with an address replaces every field', async () => {
   assert.deepEqual(await afterA(customerC), { ...nothing, customerId: 'c', country: 'FR', postcode: '75001', city: 'Paris', line1: 'C line 1' })
 })
 
+test('a product of the test basket and of its result is shown name first, then the SKU', async () => {
+  const { BasketForm } = await client()
+  const { EMPTY_FORM } = await texts()
+  const line = { productId: 'p1', label: 'Widget (SKU-1)', name: 'Widget', sku: 'SKU-1', quantity: '1' }
+  const form = render(React.createElement(BasketForm, { initial: { ...EMPTY_FORM, lines: [line] } as never, customers: [], currencies: [], offered: [], pending: false, onSubmit() {} }))
+  for (const html of [form, await resultView(complete)]) assert.match(html, /class="text-sm font-semibold[^"]*">Widget<[^]*?>SKU-1</)
+})
+
 // --- What the page says beside a result ---
 
 const resultView = async (quote: unknown, extra: object = {}) => {

@@ -80,7 +80,7 @@ test('the product tab’s facts are shown read only with the VAT basis, without 
   const data = productData({ salesPrice: '19.96', salePrice: null, taxInclusive: false, barcode: '1040000055', hsCode: '85312040', countryOfOrigin: 'CN', weight: '0.03', widthCm: '5', heightCm: '3', depthCm: '5', oversellAllowed: true })
   const markup = html(React.createElement(FromProductPanel, { product: editor().product, data, currency: 'GBP' }))
   const seen = text(markup)
-  for (const part of ['Regular price (GBP, ex VAT) 19.96', 'Sale price (GBP, ex VAT) None', 'Barcode / EAN 1040000055', 'Weight 0.03 kg', 'Size (W × H × D) 5 × 3 × 5 cm', 'HS code 85312040', 'Country of origin CN', 'When out of stock Orders allowed', 'Status Active', 'Type Simple', 'SKU SKU-1']) {
+  for (const part of ['Regular price (GBP, ex VAT) £19.96', 'Sale price (GBP, ex VAT) None', 'Barcode / EAN 1040000055', 'Weight 0.03 kg', 'Size (W × H × D) 5 × 3 × 5 cm', 'HS code 85312040', 'Country of origin CN', 'When out of stock Orders allowed', 'Status Active', 'Type Simple', 'SKU SKU-1']) {
     assert.ok(seen.includes(part), `missing: ${part} in ${seen}`)
   }
   assert.doesNotMatch(seen, /cost/i)
@@ -92,8 +92,17 @@ test('variants and kit components are listed likewise', async () => {
   const { FromProductPanel } = await import('@/components/inventory/editor/from-product-panel')
   const data = productData({ variants: [{ id: 'v1', sku: 'V-1', name: 'Red', status: 'ACTIVE', salesPrice: '2', salePrice: null, taxInclusive: false, barcode: null }], components: [{ id: 'c1', sku: 'C-1', name: 'Screw', qty: '4' }] })
   const markup = html(React.createElement(FromProductPanel, { product: { ...editor().product, type: 'VARIABLE' }, data, currency: 'GBP' }))
-  assert.match(text(markup), /Variants.*V-1.*Red/)
-  assert.match(text(markup), /Components.*C-1.*Screw.*4/)
+  // The name first, then the SKU, in the one component every staff list uses; money as money.
+  assert.match(text(markup), /Variants Product .*Red V-1 .*£2\.00 ex VAT/)
+  assert.match(text(markup), /Components Product .*Screw C-1 4/)
+  assert.match(markup, /class="text-sm font-semibold[^"]*">Red</)
+})
+
+test('the successor of a discontinued product is named first, with its SKU under it', async () => {
+  const { DiscontinuedRuleForm } = await import('@/components/inventory/editor/discontinued-rule')
+  const shown = { ...editor(), successor: { id: 'p2', sku: 'NEW-1', name: 'Newer thing' }, discontinued: { rule: 'redirect' as const, successorProductId: 'p2' } }
+  const markup = html(React.createElement(DiscontinuedRuleForm, { editor: shown, pick: null, onPick() {}, pending: false, onSave() {} }))
+  assert.match(markup, /href="\/inventory\/p2\/editor"[^]*?class="text-sm font-semibold[^"]*">Newer thing<[^]*?>NEW-1</)
 })
 
 test('the product data box has a tablist at its side and keeps every panel in the document', async () => {

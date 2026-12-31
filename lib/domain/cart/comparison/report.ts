@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { compareText } from '@/lib/ui/by-product-name'
 import { businessDateYmd } from '@/lib/business-date'
 import { readWooFreeShippingMethods, type WooFreeShippingRow } from '@/lib/connectors/woocommerce/cart-reference'
 import type { db } from '@/lib/db'
@@ -170,7 +171,7 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
       currency, percent: row.surchargePercent === null ? null : toDecimal(row.surchargePercent.toString()).toFixed(), markup: row.shopMarkup,
       differs: row.surchargeDiffers,
     })),
-    fixedPriceProducts: products.map(({ sku, name }) => ({ sku, name })).sort((a, b) => a.sku.localeCompare(b.sku)),
+    fixedPriceProducts: products.map(({ sku, name }) => ({ sku, name })).sort((a, b) => compareText(a.name, b.name) || a.sku.localeCompare(b.sku)),
     lastFailure: gate.lastFailure && orderNamed(gate.lastFailure.salesOrderId),
     unreadable: unreadable.map(({ salesOrderId, kind }) => ({ ...orderNamed(salesOrderId), kind })), unreadableTotal: gate.unreadable.length,
     notCompared: { live: notComparedOf(readable.filter((row) => row.kind === 'LIVE')), replay: notComparedOf(readable.filter((row) => row.kind === 'REPLAY')) },

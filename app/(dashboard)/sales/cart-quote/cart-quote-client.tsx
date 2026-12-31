@@ -4,6 +4,7 @@ import { useRef, useState } from 'react'
 
 import { runTestQuote } from '@/app/actions/cart-quote-test'
 import type { AddressData } from '@/app/actions/customers'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -82,7 +83,7 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offere
   const chooseCustomer = (customerId: string) => update(applyCustomer(form, customers.find((c) => c.id === customerId) ?? null))
   const enteredWithPrice = useRef(false)
   const add = (product: PickedProduct) => {
-    update({ lines: [...form.lines, { productId: product.id, label: `${product.sku} ${product.name}`, quantity: '1' }] })
+    update({ lines: [...form.lines, { productId: product.id, label: `${product.name} (${product.sku})`, name: product.name, sku: product.sku, quantity: '1' }] })
     setSearch('')
   }
   const codes = codesProblem(form.codes)
@@ -116,7 +117,7 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offere
             {picker.results.map((product) => (
               <li key={product.id}>
                 <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => add(product)}>
-                  {product.sku} {product.name}
+                  <ProductIdentity name={product.name} sku={product.sku} />
                 </button>
               </li>
             ))}
@@ -125,7 +126,7 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offere
         )}
         {form.lines.map((line, index) => (
           <div key={line.productId} className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 flex-1 text-sm">{line.label}</span>
+            <span className="min-w-0 flex-1 text-sm">{line.name ? <ProductIdentity name={line.name} sku={line.sku} /> : line.label}</span>
             <Input aria-label={`Quantity of ${line.label}`} className="w-24" type="number" min={1} max={100000} step={1} required value={line.quantity}
               onChange={(event) => update({ lines: form.lines.map((l, i) => (i === index ? { ...l, quantity: event.target.value } : l)) })} />
             <Button type="button" variant="outline" size="sm" onClick={() => update({ lines: form.lines.filter((_, i) => i !== index) })}>
@@ -262,7 +263,7 @@ function LinesTable({ lines, currency, unknown }: { lines: QuoteLine[]; currency
       <TableBody>
         {lines.map((line, index) => (
           <TableRow key={index}>
-            <TableCell>{line.description}<span className="block text-xs text-muted-foreground">{line.sku}</span></TableCell>
+            <TableCell><ProductIdentity name={line.description} sku={line.sku} /></TableCell>
             <TableCell>{line.quantity}</TableCell>
             <TableCell>{money(line.unitPrice, currency)}</TableCell>
             <TableCell>{money(unknown.rule ? null : line.ruleDiscount, currency)}</TableCell>

@@ -39,7 +39,7 @@ test('the section is not there when nothing is to be checked', async () => {
 
 test('a row shows the amount, checkout, time, provider, reference and sentence', async () => {
   const html = await render([row()])
-  for (const text of ['Webshop checkouts to check (1)', '16.74 GBP', 'Checkout co-1', 'Paid on 2026-12-02', 'Payment provider dummy, reference dummy_co-1.', 'The order could not be made.', 'No button here refunds money', '“Try again” can take the customer’s payment', 'look that payment up at the payment provider']) {
+  for (const text of ['Webshop checkouts to check (1)', '£16.74', 'Checkout co-1', 'Paid on 2026-12-02', 'Payment provider dummy, reference dummy_co-1.', 'The order could not be made.', 'No button here refunds money', '“Try again” can take the customer’s payment', 'look that payment up at the payment provider']) {
     assert.ok(html.includes(text), text)
   }
   assert.ok((await render([row({ paidAt: null, paymentProvider: null })])).includes('Started on 2026-12-01. No payment provider.'))

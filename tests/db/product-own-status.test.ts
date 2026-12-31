@@ -168,7 +168,9 @@ test('own status x parent status in the webshop', { skip }, async (t) => {
     assert.deepEqual([part.data.status, part.notShown.map((reason) => reason.why)], ['DRAFT', ['its own status in the IMS is Component, a part that is never sold on its own']])
     assert.equal((await view('own EOL, parent EOL')).notSold, null)
     assert.equal((await view('own ACTIVE, parent DRAFT')).notSold, null)
+    await db.product.update({ where: { id: ids.get('own EOL, parent EOL')! }, data: { name: `${RUN} 0 first by name` } })
     const family = ok(await getProductEditor(parents.get('EOL')!)).data.variants
+    assert.equal(family[0]!.id, ids.get('own EOL, parent EOL'), 'the variants are listed by name, then SKU')
     const of = (label: string) => family.find((variant) => variant.id === ids.get(label))!
     assert.deepEqual([of('own DRAFT, parent EOL').status, of('own DRAFT, parent EOL').blockedByOwnStatus, of('own EOL, parent EOL').blockedByOwnStatus], ['DRAFT', null, null])
   })

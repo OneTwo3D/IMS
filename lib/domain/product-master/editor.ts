@@ -108,7 +108,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
         id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true,
         lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, barcode: true, mpn: true, weight: true, widthCm: true, heightCm: true, depthCm: true,
         hsCode: true, countryOfOrigin: true, customsDescription: true, oversellAllowed: true, webshopPreorder: true,
-        variants: { orderBy: { sku: 'asc' }, select: { id: true, sku: true, name: true, lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
+        variants: { orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }], select: { id: true, sku: true, name: true, lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
         productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true } } } },
       },
     })

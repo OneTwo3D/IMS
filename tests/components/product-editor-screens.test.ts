@@ -194,5 +194,5 @@ test('I6: the list before a publication names each product and what goes out of 
   const { PlanList } = await import('@/components/inventory/editor/publish-dialog')
   const plan = { productId: 'p2', sku: 'B-2', name: 'Other', first: true, changed: true, token: 't', languages: [{ locale: 'en' as const, what: 'new' as const }], stayOut: [{ locale: 'de' as const, why: 'no_text' as const }], media: false, taxonomy: false, product: false }
   const markup = html(React.createElement(PlanList, { plans: [{ ...plan, productId: 'p1', sku: 'A-1' }, plan] }))
-  assert.match(markup, /A-1, Other \(first publication\)[\s\S]*B-2[\s\S]*English: new on the page[\s\S]*German: stays out, there is no text/)
+  assert.match(markup, />Other<[^]*?>A-1<[^]*?first publication[^]*?>B-2<[\s\S]*English: new on the page[\s\S]*German: stays out, there is no text/)
 })

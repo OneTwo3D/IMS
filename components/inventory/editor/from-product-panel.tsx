@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react'
 
+import { ProductIdentity } from '@/components/inventory/product-identity'
 import type { ProductData, ProductEditor } from '@/lib/domain/product-master/editor'
+import { formatReportMoney } from '@/lib/ui/report-money'
 
 const STATUS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED: 'Archived', COMPONENT: 'Component' } as const
 const TYPE: Record<string, string> = { SIMPLE: 'Simple', VARIABLE: 'Variable', VARIANT: 'Variant', KIT: 'Kit / Bundle', BOM: 'Bill of Materials', NON_INVENTORY: 'Non-Inventory' }
@@ -23,15 +25,16 @@ export function FromProductPanel({ product, data, currency }: { product: Product
   const basis = (taxInclusive: boolean) => (taxInclusive ? 'inc VAT' : 'ex VAT')
   const vat = basis(data.taxInclusive)
   const none = 'None'
+  const money = (value: string) => formatReportMoney(value, { code: currency })
   /** Each variant has its own VAT basis, said beside each price. */
-  const price = (value: string | null, taxInclusive: boolean) => (value === null ? none : `${value} ${basis(taxInclusive)}`)
+  const price = (value: string | null, taxInclusive: boolean) => (value === null ? none : `${money(value)} ${basis(taxInclusive)}`)
   const size = [data.widthCm, data.heightCm, data.depthCm]
   const facts: [string, string][] = [
     ['Status', STATUS[data.status]],
     ['Type', TYPE[product.type] ?? product.type],
     ['SKU', product.sku],
-    [`Regular price (${currency}, ${vat})`, data.salesPrice ?? none],
-    [`Sale price (${currency}, ${vat})`, data.salePrice ?? none],
+    [`Regular price (${currency}, ${vat})`, data.salesPrice === null ? none : money(data.salesPrice)],
+    [`Sale price (${currency}, ${vat})`, data.salePrice === null ? none : money(data.salePrice)],
     ['Tax category', TAX[data.taxCategory]],
     ['Barcode / EAN', data.barcode ?? none],
     ['MPN', data.mpn ?? none],
@@ -54,11 +57,11 @@ export function FromProductPanel({ product, data, currency }: { product: Product
         ))}
       </dl>
       {data.variants.length > 0 ? (
-        <Table caption="Variants" head={['SKU', 'Name', 'Status', `Price (${currency})`, `Sale price (${currency})`, 'Barcode']}
-          rows={data.variants.map((variant) => [<a key="sku" className="underline" href={`/inventory/${variant.id}/editor`}>{variant.sku}</a>, variant.name, variant.blockedByOwnStatus ? `${STATUS[variant.status]} (own status: ${STATUS[variant.blockedByOwnStatus]})` : STATUS[variant.status], price(variant.salesPrice, variant.taxInclusive), price(variant.salePrice, variant.taxInclusive), variant.barcode ?? none])} />
+        <Table caption="Variants" head={['Product', 'Status', `Price (${currency})`, `Sale price (${currency})`, 'Barcode']}
+          rows={data.variants.map((variant) => [<a key="product" className="underline" href={`/inventory/${variant.id}/editor`}><ProductIdentity name={variant.name} sku={variant.sku} /></a>, variant.blockedByOwnStatus ? `${STATUS[variant.status]} (own status: ${STATUS[variant.blockedByOwnStatus]})` : STATUS[variant.status], price(variant.salesPrice, variant.taxInclusive), price(variant.salePrice, variant.taxInclusive), variant.barcode ?? none])} />
       ) : null}
       {data.components.length > 0 ? (
-        <Table caption="Components" head={['SKU', 'Name', 'Quantity']} rows={data.components.map((component) => [<a key="sku" className="underline" href={`/inventory/${component.id}`}>{component.sku}</a>, component.name, component.qty])} />
+        <Table caption="Components" head={['Product', 'Quantity']} rows={data.components.map((component) => [<a key="product" className="underline" href={`/inventory/${component.id}`}><ProductIdentity name={component.name} sku={component.sku} /></a>, component.qty])} />
       ) : null}
       <p className="text-sm text-muted-foreground">
         To look at only. These stay in the Product tab. <a className="underline" href={`/inventory/${product.id}`}>Change in the Product tab</a>

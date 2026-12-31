@@ -1,5 +1,6 @@
 'use client'
 
+import { ProductIdentity } from '@/components/inventory/product-identity'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import type { PublicationPlan } from '@/lib/domain/product-master/copy/publish'
 
@@ -11,7 +12,7 @@ export function PlanList({ plans }: { plans: readonly PublicationPlan[] }) {
     <div className="max-h-[50vh] space-y-3 overflow-y-auto">
       {plans.map((plan) => (
         <div key={plan.productId}>
-          <p className="font-medium">{plan.sku}, {plan.name}{plan.first ? ' (first publication)' : ''}</p>
+          <div className="flex flex-wrap items-baseline gap-2"><ProductIdentity name={plan.name} sku={plan.sku} />{plan.first ? <span className="text-sm">(first publication)</span> : null}</div>
           <ul className="list-disc pl-5">{planLines(plan).map((line) => <li key={line}>{line}</li>)}</ul>
         </div>
       ))}

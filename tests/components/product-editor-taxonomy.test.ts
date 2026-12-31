@@ -79,7 +79,7 @@ test('attributes: each type has its own input, in English; saving is off until s
   assert.match(text(markup), /Voltage \(V\)/)
   assert.match(markup, /value="Hello"/)
   assert.doesNotMatch(markup, /Hallo/)
-  assert.match(text(markup), /V-24, Voron 2\.4/)
+  assert.match(text(markup), /Voron 2\.4 \(V-24\)/)
   assert.match(markup, /<button[^>]*aria-label="Save Colour"[^>]*disabled=""|<button[^>]*disabled=""[^>]*aria-label="Save Colour"|<button[^>]*aria-label="Save Colour"[^>]*aria-disabled="true"/)
   assert.match(markup, /aria-label="Remove Colour"/)
   const typed = panel({}, { drafts: { volt: { base: [{ attributeId: 'volt', number: '5' }], entries: [{ attributeId: 'volt', number: '12' }] } } })

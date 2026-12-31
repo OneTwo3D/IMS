@@ -152,10 +152,11 @@ test('the surcharge used and its state come from one row, a currency without a p
 test('the products of the fixed-price orders are read for all of them', async () => {
   let asked: string[] = []
   const client = holding(Array.from({ length: 201 }, () => stored({ cause: 'fixed_currency_price', status: 'PASS_INPUT_CHANGED' }))) as unknown as Record<string, unknown>
-  client.product = { findMany: async (args: { where: { salesOrderLines: { some: { orderId: { in: string[] } } } } }) => { asked = args.where.salesOrderLines.some.orderId.in; return [{ sku: 'B', name: 'b' }, { sku: 'A', name: 'a' }] } }
+  client.product = { findMany: async (args: { where: { salesOrderLines: { some: { orderId: { in: string[] } } } } }) => { asked = args.where.salesOrderLines.some.orderId.in; return [{ sku: 'B', name: 'Bolt' }, { sku: 'A', name: 'washer' }, { sku: 'C', name: 'bolt' }] } }
   const view = await readComparisonSummary(client as never, NOW)
   assert.equal(asked.length, 201)
-  assert.deepEqual(view.fixedPriceProducts, [{ sku: 'A', name: 'a' }, { sku: 'B', name: 'b' }])
+  // By name in any letter case, then by SKU, as every staff list of products.
+  assert.deepEqual(view.fixedPriceProducts, [{ sku: 'B', name: 'Bolt' }, { sku: 'C', name: 'bolt' }, { sku: 'A', name: 'washer' }])
 })
 
 test('the summary says how many days it takes, whether the comparison is on and when it last compared a new order', async () => {

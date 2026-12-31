@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useState, useTransition } from 'react'
 
+import { ProductIdentity } from '@/components/inventory/product-identity'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -252,7 +253,7 @@ export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView 
         {summary.fixedPriceProducts.length > 0 && (
           <>
             <p>Products of those orders:</p>
-            <ul className="list-disc pl-5">{summary.fixedPriceProducts.map((product) => <li key={product.sku}>{product.sku} {product.name}</li>)}</ul>
+            <ul className="list-disc pl-5">{summary.fixedPriceProducts.map((product) => <li key={product.sku}><ProductIdentity name={product.name} sku={product.sku} /></li>)}</ul>
           </>
         )}
       </Section>

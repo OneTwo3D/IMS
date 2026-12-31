@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { formatReportMoney } from '@/lib/ui/report-money'
 import {
   cartCheckoutBusinessIdChecked, cartCheckoutChecked, cartCheckoutPaymentDealtWith, retryCartCheckoutCompletion, type CartCheckoutActionResult, type CartCheckoutPage,
 } from '@/app/actions/cart-checkouts'
@@ -109,7 +110,7 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <div className="min-w-0 space-y-0.5">
                 <div className="font-medium">
-                  {`${row.amountDue} ${row.currency}`}
+                  {formatReportMoney(row.amountDue, { code: row.currency })}
                   {row.orderId && (
                     <>
                       {', order '}

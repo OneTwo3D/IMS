@@ -176,7 +176,7 @@ test('causes, failing orders, the order view link and the notices are shown', as
   assert.match(text, /DKK 2% not recorded The same as Aelia's markup/)
   assert.match(text, /SEK none none The same as Aelia's markup/)
   assert.match(text, /4 orders differ because of a fixed price/)
-  assert.match(text, /SKU-7 Fixed thing/)
+  assert.match(text, /Fixed thing SKU-7/)
   assert.doesNotMatch(text, /more failing orders/)
   assert.match(words(await view({ failingTotal: 250 })), /There are more failing orders than the ones listed: 250 in all/)
 })

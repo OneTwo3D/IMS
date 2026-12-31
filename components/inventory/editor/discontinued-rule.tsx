@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { DiscontinuedRule } from '@/lib/domain/product-master/copy/visibility'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
@@ -48,7 +49,7 @@ export function DiscontinuedRuleForm({ editor, pick, onPick, pending, onSave }: 
       {rule === 'none' ? null : (
         <div className="space-y-2">
           <p className="text-sm">
-            Successor: {successor ? <a className="underline" href={`/inventory/${successor.id}/editor`}>{successor.sku}, {successor.name}</a> : 'none'}
+            Successor: {successor ? <a className="inline-block align-top underline" href={`/inventory/${successor.id}/editor`}><ProductIdentity name={successor.name} sku={successor.sku} /></a> : 'none'}
             {successor && !readOnly ? <Button type="button" size="sm" variant="ghost" onClick={() => setSuccessor(null)}>Remove the successor</Button> : null}
           </p>
           {readOnly ? null : (
@@ -62,7 +63,7 @@ export function DiscontinuedRuleForm({ editor, pick, onPick, pending, onSave }: 
                   {results.map((product) => (
                     <li key={product.id}>
                       <button type="button" className="w-full px-2 py-1 text-left text-sm hover:bg-muted" onClick={() => { setSuccessor({ id: product.id, sku: product.sku, name: product.name }); setQuery('') }}>
-                        {product.sku}, {product.name}
+                        <ProductIdentity name={product.name} sku={product.sku} />
                       </button>
                     </li>
                   ))}

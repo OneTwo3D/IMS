@@ -232,7 +232,7 @@ export function latestOnly() {
 // --- The form ---
 
 export type BasketFormState = {
-  lines: { productId: string; label: string; quantity: string }[]
+  lines: { productId: string; label: string; name?: string; sku?: string; quantity: string }[]
   customerId: string; customerType: 'private' | 'business'; vatNumber: string; eori: string
   country: string; state: string; postcode: string; city: string; line1: string; line2: string; company: string
   currency: string; codes: string

@@ -78,13 +78,13 @@ test('a jump to a field opens what hides it, then puts the focus on it', async (
 
 test('a variant’s prices carry the variant’s own VAT basis', async () => {
   const { FromProductPanel } = await import('@/components/inventory/editor/from-product-panel')
-  const variant = (sku: string, taxInclusive: boolean) => ({ id: sku, sku, name: sku, status: 'ACTIVE' as const, salesPrice: '12.00', salePrice: '10.00', taxInclusive, barcode: null })
+  const variant = (sku: string, taxInclusive: boolean) => ({ id: sku, sku, name: `${sku} name`, status: 'ACTIVE' as const, salesPrice: '12.00', salePrice: '10.00', taxInclusive, barcode: null })
   const shown = text(html(React.createElement(FromProductPanel, {
     product: editor().product, currency: 'GBP', data: productData({ salesPrice: '9.00', salePrice: '8.00', taxInclusive: false, variants: [variant('V-ex', false), variant('V-inc', true)] }),
   })))
-  assert.match(shown, /V-ex .*12\.00 ex VAT 10\.00 ex VAT/)
-  assert.match(shown, /V-inc .*12\.00 inc VAT 10\.00 inc VAT/)
-  assert.match(shown, /Sale price \(GBP, ex VAT\) 8\.00/)
+  assert.match(shown, /V-ex name V-ex .*£12\.00 ex VAT £10\.00 ex VAT/)
+  assert.match(shown, /V-inc name V-inc .*£12\.00 inc VAT £10\.00 inc VAT/)
+  assert.match(shown, /Sale price \(GBP, ex VAT\) £8\.00/)
 })
 
 test('messages name the fields as the screen does', async () => {

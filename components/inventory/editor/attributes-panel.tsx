@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 
+import { ProductIdentity } from '@/components/inventory/product-identity'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -37,7 +38,7 @@ export function AttributesPanel({ taxonomy, locale, drafts, onDraft, pending, re
   const [removing, setRemoving] = useState<Attribute | null>(null)
   const linkedName = (id: string, draft: AttributeDraft | undefined) => {
     const product = taxonomy.linked.find((each) => each.id === id)
-    return product ? `${product.sku}, ${product.name}` : (draft?.names?.[id] ?? id)
+    return product ? `${product.name} (${product.sku})` : (draft?.names?.[id] ?? id)
   }
   const shown = taxonomy.attributes.filter((attribute) => heldOf(taxonomy.held, attribute.id).length > 0 || drafts[attribute.id])
   /** A variant takes, of an attribute used for variations, only what its parent has. */
@@ -137,7 +138,7 @@ export function AttributesPanel({ taxonomy, locale, drafts, onDraft, pending, re
               <LinkedProduct
                 label={label}
                 chosen={entries[0]?.linkedProductId ? linkedName(entries[0].linkedProductId, draft) : null}
-                onPick={(product) => type([{ attributeId: id, linkedProductId: product.id }], { [product.id]: `${product.sku}, ${product.name}` })}
+                onPick={(product) => type([{ attributeId: id, linkedProductId: product.id }], { [product.id]: `${product.name} (${product.sku})` })}
               />
             )}
             {moved ? (
@@ -199,7 +200,7 @@ function LinkedProduct({ label, chosen, onPick }: { label: string; chosen: strin
           {results.map((product) => (
             <li key={product.id}>
               <button type="button" className="w-full px-2 py-1 text-left text-sm hover:bg-muted" onClick={() => { onPick({ id: product.id, sku: product.sku, name: product.name }); setQuery('') }}>
-                {product.sku}, {product.name}
+                <ProductIdentity name={product.name} sku={product.sku} />
               </button>
             </li>
           ))}
