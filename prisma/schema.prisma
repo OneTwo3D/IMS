@@ -1106,6 +1106,8 @@ model ProductCopy {
   stale            Boolean   @default(false)
   lockedByPerson   Boolean   @default(false)
   /// Of a machine draft: what the checks found (translate/qa.ts). Emptied by any later write that changes the text.
+  /// Of a translation a person sent back to draft: the hash of the English text at that moment. It is drafted again only when the English differs.
+  sentBackSourceHash String?
   findings         Json?
   version          Int       @default(1)
   approvedById     String?

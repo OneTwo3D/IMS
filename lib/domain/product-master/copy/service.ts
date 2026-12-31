@@ -300,6 +300,8 @@ async function writeCopy(args: {
       // Findings are of one text: a later write that changes it empties them, a change of state does not.
       ...(machine ? { findings: machine.findings.length > 0 ? machine.findings : Prisma.DbNull } : worked ? { findings: Prisma.DbNull } : {}),
       originUnknown: args.originUnknown ?? false,
+      // A text written anew is no longer the one that was sent back.
+      ...(worked || machine ? { sentBackSourceHash: null } : {}),
       approvedById: null,
       approvedAt: state === 'APPROVED' ? new Date() : null,
       // An import keeps the mark that a person has had the copy in hand, but not where it takes their approval away (R287): that would read as a state the person set.
@@ -363,16 +365,17 @@ export async function saveCopyDraft(args: { productId: string; locale: ShopLocal
 /**
  * WHETHER A PERSON HOLDS A TRANSLATION, so that no machine draft replaces it: it is locked, typed or edited in the IMS, not the machine's own (imported, a person's, or of unknown origin),
  * or a person has set it to review or draft. An approval alone holds nothing (R287): the draft that follows a change of the English text waits in review while the published page keeps the
- * approved text. A copy a person sent back to draft is free again once its English has changed.
+ * approved text. A copy a person sent back to draft is free again only once the English text differs from the one of the moment it was sent back; one sent back before that was recorded
+ * stays held.
  */
-export function heldByPerson(copy: Pick<ProductCopy, 'lockedByPerson' | 'editedHere' | 'origin' | 'originUnknown' | 'state' | 'updatedById' | 'sourceHash'>, english: string | null): boolean {
+export function heldByPerson(copy: Pick<ProductCopy, 'lockedByPerson' | 'editedHere' | 'origin' | 'originUnknown' | 'state' | 'updatedById' | 'sentBackSourceHash'>, english: string | null): boolean {
   if (copy.lockedByPerson || copy.editedHere || copy.originUnknown || copy.origin !== 'machine') return true
-  return setByPerson(copy) && !(copy.state === 'DRAFT' && copy.sourceHash !== english)
+  return setByPerson(copy) && !(copy.state === 'DRAFT' && copy.sentBackSourceHash !== null && english !== null && copy.sentBackSourceHash !== english)
 }
 
 /** The texts a machine translates; everything else of a translation is carried over. */
 export type MachineText = { name: string; shortDescription: string | null; description: string | null; specs: SpecRow[]; titleOverride: string | null; seoDescription: string | null }
-export type MachineDraftRefusal = { ok: false; code: 'switch_off' | 'locked' | 'conflict' | 'not_found' | 'not_master' | 'invalid'; message: string }
+export type MachineDraftRefusal = { ok: false; code: 'switch_off' | 'locked' | 'conflict' | 'not_found' | 'not_master' | 'not_approved' | 'invalid'; message: string }
 
 /** The first of `base`, `base-2`, ... that no other product has in this language, from `from` on. */
 async function freeSlug(productId: string, locale: ShopLocale, base: string, from: number): Promise<{ slug: string; number: number }> {
@@ -390,6 +393,8 @@ async function freeSlug(productId: string, locale: ShopLocale, base: string, fro
  */
 export async function saveMachineDraft(args: {
   productId: string; locale: TargetLocale; text: MachineText; sent: CopyFields; expectedVersion: number; findings: QaFinding[]
+  /** Saved only while the English copy is still approved. */
+  approvedOnly?: boolean
 }): Promise<{ ok: true; value: ProductCopyView } | MachineDraftRefusal> {
   const { productId, locale, text, sent, expectedVersion } = args
   const { titleOverride, seoDescription, ...texts } = text
@@ -413,6 +418,7 @@ export async function saveMachineDraft(args: {
       judge: async (current, english, masters, tx) => {
         if (!(await translationSwitchesOn(tx))) return deny('switch_off', 'Machine translation is switched off.')
         if (masters.translations !== 'ims') return deny('not_master', 'WooCommerce is still the master of translations.')
+        if (args.approvedOnly && (await copyOf(tx, productId, SOURCE_LOCALE))?.state !== 'APPROVED') return deny('not_approved', 'The English copy is no longer approved.')
         if (current && heldByPerson(current, english)) return deny('locked', 'A person holds this copy, so no machine draft replaces it.')
         if ((current?.version ?? 0) !== expectedVersion) return deny('conflict', 'The copy has changed since the translation was started. Nothing was saved.')
         const kept = current ? fieldsOf(current) : null
@@ -573,6 +579,7 @@ export async function setCopyState(args: {
         approvedAt: approving ? new Date() : null,
         updatedById: userId,
         version: { increment: 1 },
+        ...(to === 'DRAFT' && locale !== SOURCE_LOCALE ? { sentBackSourceHash: english } : {}),
         ...(seen === null ? {} : { sourceHash: seen, sourceParts: Prisma.DbNull, stale: seen !== english }),
       },
     })
