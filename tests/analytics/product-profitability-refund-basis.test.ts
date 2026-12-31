@@ -1,3 +1,4 @@
+import { orderWindow } from '../helpers/period-window'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
@@ -39,8 +40,10 @@ function order(o: OrderFixture) {
     // Ex-VAT contract, no discounts, no FX — the refund basis is the only variable.
     fxRateToBase: 1, discountAmount: 0, pricesIncludeVat: false, taxRatePercent: 20,
     shoppingLinks: [],
+    // VAT of 10 on top of the lines, as on a mixed-rate order: a VAT-inclusive credit cannot be converted from these figures.
+    totalBase: Number(o.lines.reduce((s, l) => s + l.totalBase, 10).toFixed(6)), taxBase: 10, shippingBase: 0,
     lines: o.lines.map((l) => ({ ...l, discountAmount: 0, taxRate: { rate: 0.2 } })),
-    refunds: o.refunds,
+    refunds: o.refunds.map((r) => ({ totalBase: r.lines.reduce((s, l) => s + l.totalBase, 0), ...r })),
   }
 }
 
@@ -62,8 +65,8 @@ mock.module('@/lib/db', {
       costLayer: { findMany: async () => [] },
       salesOrder: {
         // Honours the invoiced-basis clause: a fixture marked `uninvoiced` is dropped when the query carries it.
-        findMany: async (args: { where: { createdAt: { gte: Date }; OR?: unknown } }) =>
-          (args.where.createdAt.gte.getFullYear() === CURRENT_FY_YEAR ? CURRENT_FY_ORDERS : PREVIOUS_FY_ORDERS)
+        findMany: async (args: { where: { OR?: unknown } }) =>
+          (orderWindow(args.where).gte.getFullYear() === CURRENT_FY_YEAR ? CURRENT_FY_ORDERS : PREVIOUS_FY_ORDERS)
             .filter((o) => !(args.where.OR && (o as { uninvoiced?: boolean }).uninvoiced)),
       },
     },

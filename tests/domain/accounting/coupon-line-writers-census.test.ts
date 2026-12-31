@@ -47,7 +47,7 @@ test('line creators: the set is pinned, and each non-import creator writes 0', (
 test('manual create, edit-created, exchange and clone lines write couponDiscountAmount 0', () => {
   const sales = sources.find((s) => s.path === 'app/actions/sales.ts')!.text
   assert.ok(sales.includes('lines: { create: lineData.map((l) => ({ ...l, couponDiscountAmount: 0 })) }'), 'createSalesOrder')
-  assert.ok(sales.includes('.filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 }))'), 'edit-created lines')
+  assert.ok(sales.includes('lineData.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0, giftCard: giftCardOf(index) }] : []))'), 'edit-created lines')
   assert.ok(sales.includes('data: { orderId, ...line, couponDiscountAmount: 0, exchangeForRefundId: context.refundId }'), 'exchange lines')
   assert.match(sales, /discountAmount: l\.discountAmount,\s*couponDiscountAmount: 0,\s*taxRateId: l\.taxRateId \? \(cloneRates/, 'clone lines')
 })

@@ -1,3 +1,4 @@
+import { orderWindow, refundWindow } from '../helpers/period-window'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Prisma } from '@/app/generated/prisma/client'
@@ -74,7 +75,7 @@ const NOW = () => new Date('2026-11-20T12:00:00.000Z')
 test('Sales analytics windows the order createdAt on London days (BST July)', async () => {
   const seen: Parameters<typeof salesClient>[0] = {}
   const report = await getSalesAnalyticsReport({ dateFrom: '2026-07-01', dateTo: '2026-07-31' }, { client: salesClient(seen), now: NOW })
-  const createdAt = seen.orders!.createdAt as { gte: Date; lt: Date }
+  const createdAt = orderWindow(seen.orders)
   assert.equal(iso(createdAt.gte), '2026-06-30T23:00:00.000Z')
   assert.equal(iso(createdAt.lt), '2026-07-31T23:00:00.000Z')
   assert.equal(report.dateFrom, '2026-07-01', 'the displayed label stays the typed day')
@@ -87,7 +88,7 @@ test('Returns analytics nets a 23:40Z refund in the SAME London period as the 23
   const included = async (range: { dateFrom: string; dateTo: string }) => {
     const seen: Parameters<typeof salesClient>[0] = {}
     await getReturnsAnalyticsReport(range, { client: salesClient(seen), now: NOW })
-    const window = (seen.refunds as { refund: { refundedAt: { gte: Date; lt: Date } } }).refund.refundedAt
+    const window = refundWindow(seen.refunds)
     return refundAt >= window.gte && refundAt < window.lt
   }
   assert.equal(await included({ dateFrom: '2026-07-01', dateTo: '2026-07-31' }), true, 'July holds the 23:40Z refund')

@@ -690,7 +690,7 @@ test('a credit naming NO product is kept under a product filter — fail closed 
   assert.equal(totals.revenueBaseBound, 'upper')
 })
 
-test('COGS and Gross Margin load the SAME period of credit, from the query each actually issues (Codex r2 HIGH 1)', async () => {
+test('COGS and Gross Margin load credit for the SAME window, from the query each actually issues (Codex r2 HIGH 1)', async () => {
   // Consistency with Gross Margin is the entire basis of this design, so where the two must agree it
   // is PROVED, not documented. Both wheres are captured from the queries the two reports really run,
   // over the same window, and compared whole. Re-adding an order-id restriction to either side — or
@@ -724,7 +724,12 @@ test('COGS and Gross Margin load the SAME period of credit, from the query each 
     now: () => new Date('2026-06-30T00:00:00.000Z'),
   } as unknown as Parameters<typeof getMarginAnalyticsReport>[1])
   assert.ok(marginWhere, 'the Gross Margin report issued no refund-line query')
-  assert.deepEqual(cogsWhere, marginWhere, 'the two reports must ask for one and the same period of credit')
+  // Gross Margin places a refund on the day the SHOP made it (`shopRefundedAt`, else `refundedAt`); the COGS report still places it on
+  // `refundedAt`. Same window on both, and nothing but the date column differs. When COGS moves to the shop date, make this an equality again.
+  const period = (cogsWhere as { AND: Array<{ refund: { refundedAt?: unknown } }> }).AND[0]!
+  const window = period.refund.refundedAt
+  assert.deepEqual(period, { refund: { refundedAt: window } })
+  assert.deepEqual((marginWhere as { AND: unknown[] }).AND[0], { refund: { deletedAt: null, AND: [{ OR: [{ shopRefundedAt: window }, { shopRefundedAt: null, refundedAt: window }] }] } })
 })
 
 // ---------------------------------------------------------------------------------------------

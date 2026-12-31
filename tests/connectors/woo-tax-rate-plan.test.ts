@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
-  ADOPTION_REASONS, DELETE_REASONS, WOO_TAX_BLOCKER_CODES, WOO_TAX_FINDING_CODES, identityOfMapping, identityOfWoo, normaliseStoreIdentity, ownedWooIdsFromRecords, planAdoption, planWooTaxRates, revalidateWooTaxChange, sameRateIdentity,
+  ADOPTION_REASONS, DELETE_REASONS, WOO_TAX_BLOCKER_CODES, WOO_TAX_FINDING_CODES, identityOfMapping, identityOfWoo, normaliseStoreIdentity, ownedWooIdsFromRecords, planAdoption, planWooTaxRates, revalidateWooTaxChange, reviewAdoption, sameRateIdentity,
   type WooTaxChange, type WooTaxMappingRow, type WooTaxPlan, type WooTaxPlanInput,
 } from '../../lib/connectors/woocommerce/tax-rate-plan.ts'
 import { assessStorefrontTaxMappings } from '../../lib/tax/storefront-mapping-readiness.ts'
@@ -762,4 +762,63 @@ test('BLOCKER: an unmapped postcode- or city-scoped store rate with the name, co
   other.rates.push(ims('rPT', { name: 'PT-30 VAT', countryCode: 'PT' }))
   other.woo.push(woo('70', { name: 'PT-20 VAT', country: 'PT', state: '', postcode: '90*' }), woo('71', { name: 'PT-30 VAT', country: 'ES', state: '', postcode: '90*' }))
   assert.deepEqual(plan(other).blockers, [])
+})
+
+// ---------------------------------------------------------------------------
+// The adoption review (the confirm-matches screen)
+// ---------------------------------------------------------------------------
+
+const review = (input: Input) => reviewAdoption({ woo: input.woo, rates: input.rates, mappings: input.mappings, componentRates: [], recordedOwnedWooIds: new Set(), storeIdentity: STORE })
+const unstamped = (input: Input): Input => ({ ...input, mappings: input.mappings.map((m) => ({ ...m, storeIdentity: null })) })
+
+test('REVIEW: the rows are exactly the adoption plan, and matches that agree on both sides are clear', () => {
+  const input = unstamped(consistent())
+  const r = review(input)
+  assert.deepEqual(r.plan, planAdoption({ woo: input.woo, rates: input.rates, mappings: input.mappings, storeIdentity: STORE }))
+  assert.deepEqual(r.rows.map((row) => [row.wooId, row.concerns]), [['1', []], ['2', []], ['3', []], ['4', []]])
+  assert.equal(r.rows[1]!.ims.percent, '19.0000')
+  assert.equal(r.rows[3]!.shop.state, '30')
+})
+
+test('REVIEW: what the planner would correct or delete after adoption is stated as unclear', () => {
+  const input = unstamped(consistent())
+  input.woo[1] = woo('2', { name: 'German VAT', country: 'AT', rate: '18.0000', class: 'reduced-rate', shipping: false })
+  input.woo.push(woo('5', { name: 'GB VAT' }))
+  input.mappings.push(mapOf(input.woo[4]!, 'rGB', { storeIdentity: null }))
+  input.rates[2] = { ...input.rates[2]!, active: false }
+  const rows = new Map(review(input).rows.map((row) => [row.wooId, row]))
+  assert.deepEqual(rows.get('2')!.concerns, ['CLASS_DIFFERS', 'COUNTRY_DIFFERS', 'PERCENT_DIFFERS'])
+  assert.deepEqual(rows.get('2')!.notes, ['NAME_DIFFERS', 'SHIPPING_OFF'])
+  assert.deepEqual(rows.get('1')!.concerns, ['MORE_THAN_ONE_SHOP_RATE'])
+  assert.deepEqual(rows.get('5')!.concerns, ['MORE_THAN_ONE_SHOP_RATE'])
+  assert.deepEqual(rows.get('3')!.concerns, ['IMS_RATE_INACTIVE'])
+  assert.deepEqual(rows.get('4')!.concerns, [])
+})
+
+test('REVIEW: a changed or other-shop match is unclear, and a shop rate above 0% on the shared UK zero rate is too', () => {
+  const input = consistent()
+  input.woo[0] = woo('1', { name: 'UK VAT' })
+  input.mappings[1] = { ...input.mappings[1]!, storeIdentity: OTHER_STORE }
+  input.rates.push(ims('rZERO', { name: 'Zero Rated', rate: '0.0000', accountingTaxType: 'ZERORATEDOUTPUT', taxCategory: 'ZERO' }))
+  input.woo.push(woo('6', { name: 'Zero Rated', rate: '20.0000', country: 'US' }), woo('7', { name: 'Zero Rated', rate: '0.0000', country: 'CH', class: 'zero-rate' }))
+  input.mappings.push(mapOf(input.woo[4]!, 'rZERO', { storeIdentity: null }), mapOf(input.woo[5]!, 'rZERO', { storeIdentity: null }))
+  const rows = new Map(review(input).rows.map((row) => [row.wooId, row]))
+  assert.deepEqual(rows.get('1')!.concerns, ['SHOP_RATE_CHANGED'])
+  assert.deepEqual(rows.get('2')!.concerns, ['OTHER_SHOP'])
+  assert.deepEqual(rows.get('6')!.concerns, ['PERCENT_DIFFERS'])
+  assert.deepEqual([rows.get('7')!.concerns, rows.get('7')!.notes], [[], ['SHARED_ZERO_RATE']])
+})
+
+test('REVIEW: the fingerprint of a row changes with either side of it, and only then', () => {
+  const base = unstamped(consistent())
+  const print = (input: Input) => review(input).rows.map((row) => row.fingerprint)
+  assert.deepEqual(print(base), print(unstamped(consistent())))
+  const shop = unstamped(consistent())
+  shop.woo[0] = { ...shop.woo[0]!, state: 'X' }
+  assert.notEqual(print(shop)[0], print(base)[0])
+  assert.equal(print(shop)[1], print(base)[1])
+  const imsSide = unstamped(consistent())
+  imsSide.rates[1] = { ...imsSide.rates[1]!, name: 'DE VAT new' }
+  assert.notEqual(print(imsSide)[1], print(base)[1])
+  assert.equal(print(imsSide)[0], print(base)[0])
 })

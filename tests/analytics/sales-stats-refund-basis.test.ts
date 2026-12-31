@@ -44,7 +44,9 @@ function productOrder(opts: {
 }) {
   return {
     id: opts.id,
-    totalBase: opts.lineTotalBase * 1.2,
+    // VAT of 10, as on a mixed-rate order: a VAT-inclusive credit cannot be converted from these figures.
+    totalBase: opts.lineTotalBase + 10,
+    taxBase: 10,
     discountAmount: 0,
     fxRateToBase: 1,
     pricesIncludeVat: false,
@@ -57,7 +59,7 @@ function productOrder(opts: {
       qty: opts.qty ?? 1, totalBase: opts.lineTotalBase, discountAmount: 0,
       cogsBase: opts.cogsBase, taxRate: { rate: 0.2 },
     }],
-    refunds: opts.refunds,
+    refunds: opts.refunds.map((r) => ({ totalBase: r.lines.reduce((s, l) => s + l.totalBase, 0), ...r })),
   }
 }
 
