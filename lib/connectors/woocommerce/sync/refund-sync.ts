@@ -2,6 +2,7 @@
  * WooCommerce → IMS refund sync.
  */
 
+import { cleanShopName } from '@/lib/products/shop-name'
 import { readRefundMoneyCheck, withoutRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
 import { cancelledOrderParkMessage, findUnfinishedCancelledRefund, UNFINISHED_REFUND_PARK_MARK, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import type { RefundUnitSplit } from '@/lib/domain/sales/refund-service'
@@ -979,6 +980,15 @@ function parityShippingOf(wcRefund: WcRefund, wcOrder: ParityWcOrder | null): Pa
   })
 }
 
+/**
+ * The staff text of a refunded goods line. Where the order line keeps the shop's wording beside an English text, the refund line takes the
+ * English one; otherwise the shop's name of the refunded item, cleaned, as before.
+ */
+function refundedLineText(shopName: string | undefined, imsLine: { description: string; customerDescription?: string | null } | undefined): string {
+  if (imsLine?.customerDescription) return imsLine.description
+  return cleanShopName(shopName) || imsLine?.description || 'Refund item'
+}
+
 export async function syncWcRefund(
   externalOrderId: number,
   wcRefund: WcRefund,
@@ -1035,7 +1045,7 @@ export async function syncWcRefund(
         discountTaxSplit: true,
         lines: {
           select: {
-            id: true, productId: true, externalLineItemId: true, externalFeeItemId: true, description: true, qty: true, totalBase: true, totalForeign: true,
+            id: true, productId: true, externalLineItemId: true, externalFeeItemId: true, description: true, customerDescription: true, qty: true, totalBase: true, totalForeign: true,
             taxBase: true,
             taxForeign: true,
             taxRate: { select: { rate: true, reverseCharge: true } },
@@ -1419,7 +1429,7 @@ export async function syncWcRefund(
         refundLines.push({
           lineId: imsLine?.id,
           productId: imsLine?.productId ?? null,
-          description: rl.name || imsLine?.description || 'Refund item',
+          description: refundedLineText(rl.name, imsLine),
           qty,
           totalForeign: roundDecimalNumber(refundTotal, 4),
           totalBase: refundGbp,
@@ -1563,7 +1573,7 @@ export async function syncWcRefund(
         refundLines.push({
           lineId: imsLine.id,
           productId: imsLine.productId ?? null,
-          description: rl.name || imsLine.description || 'Refund item',
+          description: refundedLineText(rl.name, imsLine),
           qty: 0,
           totalForeign: roundDecimalNumber(net, 4),
           totalBase: divideRoundedNumber(net, fxRate, 4),
@@ -1607,7 +1617,7 @@ export async function syncWcRefund(
         refundLines.push({
           lineId: matched[index]!,
           productId: null,
-          description: feeLine.name || 'Fee refund',
+          description: cleanShopName(feeLine.name) || 'Fee refund',
           qty: 0,
           totalForeign: roundDecimalNumber(feeNet, 4),
           totalBase: divideRoundedNumber(feeNet, fxRate, 4),
