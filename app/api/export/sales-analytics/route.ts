@@ -97,24 +97,29 @@ export const SALES_ANALYTICS_EXPORTS: Record<SalesAnalyticsExportType, SalesAnal
  * each, by iteration rather than by a hand-kept list. A totals key added tomorrow ships tomorrow —
  * the property the parity test asserts structurally, and the reason it is not a column list.
  */
+type ExportedTotals = { totals: Record<string, string>; totalsByCurrency?: Array<{ currency: string; totals: Record<string, string> }> }
+
 function exportMetadata(
   spec: SalesAnalyticsExportSpec,
   filters: SalesAnalyticsFilters,
-  totals: Record<string, string>,
+  report: ExportedTotals,
 ): Record<string, unknown> {
   return {
     dateFrom: filters.dateFrom,
     dateTo: filters.dateTo,
     groupBy: filters.groupBy,
     ...(spec.refundTreatment ? { refundTreatment: spec.refundTreatment } : {}),
-    ...Object.fromEntries(Object.entries(totals).map(([key, value]) => [`totals.${key}`, value])),
+    // Original-currency view: one set of totals per currency (`totals.EUR.revenue`), never one sum across currencies.
+    ...(report.totalsByCurrency?.length
+      ? Object.fromEntries(report.totalsByCurrency.flatMap(({ currency, totals }) => Object.entries(totals).map(([key, value]) => [`totals.${currency}.${key}`, value])))
+      : Object.fromEntries(Object.entries(report.totals).map(([key, value]) => [`totals.${key}`, value]))),
   }
 }
 
 /** The serialiser both the route and its parity test go through, so neither can test a copy. */
 export function salesAnalyticsCsvResponse(
   reportType: SalesAnalyticsExportType,
-  report: { rows: Record<string, unknown>[]; totals: Record<string, string> },
+  report: { rows: Record<string, unknown>[] } & ExportedTotals,
   filters: SalesAnalyticsFilters,
   date: string,
   req: { url: string },
@@ -124,7 +129,7 @@ export function salesAnalyticsCsvResponse(
     req,
     toCsv(report.rows, spec.columns),
     `${spec.filename}-${date}.csv`,
-    exportMetadata(spec, filters, report.totals),
+    exportMetadata(spec, filters, report),
   )
 }
 

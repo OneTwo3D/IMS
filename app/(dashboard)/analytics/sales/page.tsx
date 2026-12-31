@@ -5,6 +5,7 @@ import type { SalesReportRow } from '@/lib/domain/sales/sales-fulfillment-analyt
 import { SalesAnalyticsReportPage, type SalesAnalyticsColumn } from '../_components/sales-analytics-report'
 import { loadSalesReportForPage, salesAnalyticsFiltersForUi, salesAnalyticsFiltersFromSearch, type SalesAnalyticsSearchParams } from '../_components/sales-analytics-page-utils'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 export const metadata: Metadata = { title: 'Sales Analytics' }
 
@@ -19,7 +20,7 @@ export default async function SalesAnalyticsPage({ searchParams }: { searchParam
     perCurrency?.map(({ currency, totals }) => ({ currency, value: text(totals) }))
   const boundedWordsText = (totals: Record<string, string>) => `${boundWords((totals.netRevenueBound ?? 'exact') as DerivedFigureBound)}${totals.netRevenue}`
   const columns: Array<SalesAnalyticsColumn<SalesReportRow>> = [
-    { key: 'group', label: 'Group', render: (row) => row.label, footer: 'Totals' },
+    { key: 'group', label: 'Group', render: (row) => { const product = report.productByKey?.[row.key]; return product ? <ProductIdentity name={product.name} sku={product.sku} /> : row.label }, footer: 'Totals' },
     { key: 'currency', label: 'Currency', render: (row) => row.currency, footer: perCurrency ? perCurrency.map(({ currency }) => <span key={currency} className="block">{currency}</span>) : undefined },
     { key: 'orders', label: 'Orders', align: 'right', render: (row) => row.orderCount.toLocaleString() },
     { key: 'lines', label: 'Lines', align: 'right', render: (row) => row.lineCount.toLocaleString() },

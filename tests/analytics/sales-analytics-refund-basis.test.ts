@@ -2983,9 +2983,15 @@ test('sales analytics in original currency totals each currency on its own, and 
     ['EUR', '100.3', '100.3', '100.3'],
     ['USD', '60.2', '60.2', '60.2'],
   ])
-  // The mixed sum the CSV export writes is left as it was.
-  assert.equal(original.totals.revenue, '160.5')
+  assert.ok(original.productByKey?.[original.rows[0]!.key]?.name)
+  const { salesAnalyticsCsvResponse } = await import('@/app/api/export/sales-analytics/route')
+  // The file carries one set of totals per currency and no sum across them.
+  const file = await salesAnalyticsCsvResponse('sales', original, { currencyMode: 'foreign' }, '2026-01-31', { url: 'http://ims.test/x?metadata=1' }).text()
+  assert.match(file, /totals\.EUR\.revenue.*100\.3/)
+  assert.match(file, /totals\.USD\.revenue.*60\.2/)
+  assert.doesNotMatch(file, /totals\.revenue|160\.5/)
 
   const base = await getSalesAnalyticsReport({ ...WINDOW }, { client, now: NOW })
   assert.equal(base.totalsByCurrency, undefined)
+  assert.match(await salesAnalyticsCsvResponse('sales', base, {}, '2026-01-31', { url: 'http://ims.test/x?metadata=1' }).text(), /totals\.revenue/)
 })

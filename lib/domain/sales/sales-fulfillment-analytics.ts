@@ -129,9 +129,11 @@ export type SalesAnalyticsReport<Row> = {
   totals: Record<string, string>
   /**
    * Sales Analytics in original currency only: the same figures as `totals`, once per currency and never added
-   * across currencies. `totals` itself (which the CSV export writes) is unchanged.
+   * across currencies. The page and the CSV export use these instead of `totals`, which adds the currencies.
    */
   totalsByCurrency?: Array<{ currency: string; totals: Record<string, string> }>
+  /** Sales Analytics by product only: name and SKU per row key, for the screen. The CSV keeps its `label`. */
+  productByKey?: Record<string, { name: string; sku: string | null }>
   notices: string[]
 }
 
@@ -903,6 +905,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
   const totals = emptyTotals()
   // Original-currency view: the same sums once per order currency.
   const currencyTotals = new Map<string, ReturnType<typeof emptyTotals>>()
+  const productByKey = new Map<string, { name: string; sku: string | null }>()
 
   function group(key: string, label: string, currency: string): Group {
     const current = rowsByKey.get(key) ?? {
@@ -989,6 +992,9 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
           ? `${DELETED_PRODUCT_PREFIX}${line.description}`
           : `${line.sku ?? line.product?.sku ?? 'No SKU'} ${line.product?.name ?? line.description}`.trim()
       const current = group(key, label, currency)
+      if (grouping !== 'category' && !deleted) {
+        productByKey.set(key, productByKey.get(key) ?? { name: line.product?.name ?? line.description, sku: line.sku ?? line.product?.sku ?? null })
+      }
       current.orderIds.add(order.id)
       current.orderCount = current.orderIds.size
       current.lineCount += 1
@@ -1071,6 +1077,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     pageInfo: paged.pageInfo,
     totals: { ...published, netRevenueBound: totalsNetRevenueBound },
     ...(mode === 'foreign' ? { totalsByCurrency: byCurrency.map(({ currency, totals: own }) => ({ currency, totals: own })) } : {}),
+    ...(productByKey.size > 0 ? { productByKey: Object.fromEntries(productByKey) } : {}),
     notices: [
       // Original-currency view: one notice per currency, so that no amounts of two currencies are added.
       ...(mode === 'foreign'
@@ -1080,7 +1087,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
       'Revenue is goods sold, excluding VAT, after discounts. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately. Revenue + shipping + duty and fees + VAT + gift cards sold is the order total.',
       GIFT_CARD_NOTICE,
       REFUND_BASIS_NOTICE_SALES,
-      mode === 'foreign' ? 'Foreign-currency product/category rows are split by original order currency; customer/channel rows show Multiple when a group contains more than one original currency.' : `Base-currency rows use ${baseCurrency} amounts recorded on the order.`,
+      mode === 'foreign' ? 'Foreign-currency rows are split by original order currency, and each total is given once per currency.' : `Base-currency rows use ${baseCurrency} amounts recorded on the order.`,
     ],
   }
 }
