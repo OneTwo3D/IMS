@@ -391,7 +391,7 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
     const form = new FormData()
     form.set('file', new File([`sku,name,type,lifecycleStatus\n${imported.sku},${imported.sku},SIMPLE,ARCHIVED\n`], 'products.csv', { type: 'text/csv' }))
     const result = await importProductsCsv(form)
-    assert.equal(result.updated, 1, JSON.stringify(result))
+    assert.equal((result as { updated?: number }).updated, 1, JSON.stringify(result))
 
     const bulk = await product()
     const store = createProductCsvStore(db)
@@ -421,7 +421,7 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
       const form = new FormData()
       form.set('file', new File([`sku,name,type,lifecycleStatus\n${imported.sku},${imported.sku},SIMPLE,ARCHIVED\n`], 'products.csv', { type: 'text/csv' }))
       const result = await importProductsCsv(form)
-      assert.equal(result.updated, 1, JSON.stringify(result))
+      assert.equal((result as { updated?: number }).updated, 1, JSON.stringify(result))
     }
     const bulkEdit = async (markWarehouse: boolean) => {
       const store = createProductCsvStore(db)

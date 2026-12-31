@@ -36,5 +36,5 @@ export const mintsoftCronOutcomes = {
   'mintsoft-stock-sync': (r: MintsoftStockSyncCronResult) => from(r, ...r.details.map((detail) => enumResult(detail, ['errors', 'stockEnqueueFailures']))),
   // failed: number (booked-in events that failed to process); stockEnqueueFailures: processed receipts whose storefront stock enqueue failed; error texts in the recheck
   // and in the discontinued-mark drain (discontinuePushes: errors, deadLettered, error)
-  'mintsoft-webhook-sweeper': (r: MintsoftWebhookSweeperCronResult) => from(r, counts(r, ['failed', 'stockEnqueueFailures']), structural(r)),
+  'mintsoft-webhook-sweeper': (r: MintsoftWebhookSweeperCronResult) => from(r, counts(r, ['failed', 'stockEnqueueFailures', 'deadLettered']), structural(r)),
 }

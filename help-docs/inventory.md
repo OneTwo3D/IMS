@@ -584,6 +584,18 @@ This is the only way IMS changes a status in the shop. The **IMS to WooCommerce*
 - On an installation where the switch-over step that hands this write to IMS is not live yet, the change is recorded as held back and is **not** sent later: change the shop by hand.
 
 
+### Archiving also marks the product discontinued in Mintsoft
+
+Where the Mintsoft integration is on, setting a product to **Archived** (by any of the routes above, the automatic archive included) also marks it **discontinued** in Mintsoft. **End of life**, **Draft** and **Component** send nothing.
+
+- **The status a product shows is what counts.** Each variation is its own product in Mintsoft, so archiving a parent marks every variation. The variable product itself has none.
+- **Only a product Mintsoft holds no stock of is marked.** IMS reads Mintsoft's stock in every warehouse first. While there is stock, or Mintsoft has no stock record for the product at all, nothing is changed: the product's activity log carries a warning with the figure, and IMS looks again every 6 hours. If the stock cannot be read, nothing is changed and it is tried again. A product Mintsoft never lists a stock record for stays unmarked; mark it in Mintsoft by hand.
+- **Back from Archived** (to Active, End of life, Draft or Component) removes the mark, but only one IMS itself set. A product marked discontinued in Mintsoft by hand, or by the first load, stays as it is.
+- Bundles (kits) are left alone: mark them in Mintsoft by hand. A product that has no Mintsoft link is left alone too, and linking it later does not mark it.
+- **Archiving without the sync permission does not mark Mintsoft.** The status is saved and nothing is queued for Mintsoft, and nothing picks the product up later on its own. It is queued the next time that product's status (or its parent's) is changed by someone with the permission, or by the system. To mark it sooner, do it in Mintsoft by hand, or have someone with the permission set the product back and archive it again. The same applies to bringing a product back: its mark stays until then.
+- The change is queued with the save and sent within a few minutes. It waits while the Mintsoft integration is off or warehouse writes are held. A failure is retried; after 8 attempts it is listed on **Sync > Exceptions**, where **Replay** reads both systems again before sending anything.
+- On an installation where the switch-over step that hands Mintsoft writes to IMS is not live yet, the change is recorded as held back and is **not** sent later.
+
 ## Preferred Supplier
 
 Each product can be linked to one **preferred supplier** — the supplier the system uses for reorder forecasting. The preferred supplier is updated automatically when you send a purchase order to a supplier for that product.
