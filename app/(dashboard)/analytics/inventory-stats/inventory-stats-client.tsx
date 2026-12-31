@@ -401,7 +401,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
             <TableBody className="divide-y">
               {filteredOnHand.map((r) => (
                 <TableRow key={`${r.productId}-${r.warehouseCode}`}>
-                  {cols.map((k) => { const c = onhandColR[k]; return <TableCell key={k} className={c.align === 'right' ? 'text-right' : ''}>{c.render(r)}</TableCell> })}
+                  {cols.map((k) => { const c = onhandColR[k]; return <TableCell key={k} className={c.align === 'right' ? 'text-right whitespace-nowrap' : ''}>{c.render(r)}</TableCell> })}
                 </TableRow>
               ))}
             </TableBody>

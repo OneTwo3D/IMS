@@ -202,7 +202,7 @@ export function InventoryLedgerReportPage<Row>({
             {rows.map((row, index) => (
               <TableRow key={rowKey(row, index)}>
                 {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>
+                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums whitespace-nowrap' : ''}>
                     {column.render(row)}
                   </TableCell>
                 ))}
@@ -218,7 +218,7 @@ export function InventoryLedgerReportPage<Row>({
             <tfoot className="border-t bg-muted/30 font-medium">
               <tr>
                 {columns.map((column) => (
-                  <td key={column.key} className={`px-3 py-2 text-sm ${column.align === 'right' ? 'text-right tabular-nums' : ''}`}>
+                  <td key={column.key} className={`px-3 py-2 text-sm ${column.align === 'right' ? 'text-right tabular-nums whitespace-nowrap' : ''}`}>
                     {notComputed ? (column.footer != null ? '—' : null) : (column.footer ?? null)}
                   </td>
                 ))}

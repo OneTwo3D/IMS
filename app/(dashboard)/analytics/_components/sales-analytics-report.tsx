@@ -168,14 +168,14 @@ export function SalesAnalyticsReportPage<Row>({
             ) : rows.map((row, index) => (
               <TableRow key={rowKey(row, index)}>
                 {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{reportCell(column, row, baseCurrency)}</TableCell>
+                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums whitespace-nowrap' : ''}>{reportCell(column, row, baseCurrency)}</TableCell>
                 ))}
               </TableRow>
             ))}
             {rows.length > 0 && columns.some((column) => column.footer != null) && (
               <TableRow className="bg-muted/30 font-medium">
                 {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{notComputed ? (column.footer != null ? '—' : null) : (reportFooter(column, baseCurrency) ?? null)}</TableCell>
+                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums whitespace-nowrap' : ''}>{notComputed ? (column.footer != null ? '—' : null) : (reportFooter(column, baseCurrency) ?? null)}</TableCell>
                 ))}
               </TableRow>
             )}

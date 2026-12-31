@@ -523,7 +523,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                   {visibleCols.map((c) => (
                     <TableCell
                       key={c.key}
-                      className={numericCols.has(c.key) ? 'text-right font-mono text-sm' : c.key === 'name' ? 'min-w-56 max-w-md' : undefined}
+                      className={numericCols.has(c.key) ? 'text-right font-mono text-sm whitespace-nowrap' : c.key === 'name' ? 'min-w-56 max-w-md' : undefined}
                     >
                       {renderCell(p, c.key)}
                     </TableCell>

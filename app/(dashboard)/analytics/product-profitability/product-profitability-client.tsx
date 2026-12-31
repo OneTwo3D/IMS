@@ -764,7 +764,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
             {pageRows.map((r) => (
               <TableRow key={r.productId}>
                 {activeCols.map((col) => (
-                  <TableCell key={col.key} className={col.align === 'right' ? 'text-right' : ''}>
+                  <TableCell key={col.key} className={col.align === 'right' ? 'text-right whitespace-nowrap' : ''}>
                     {renderCell(r, col.key)}
                   </TableCell>
                 ))}

@@ -834,7 +834,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
                 <TableRow key={r.productId}>
                   {cols.map((key) => {
                     const col = productColRenderers[key]
-                    return <TableCell key={key} className={col.align === 'right' ? 'text-right' : ''}>{col.render(r)}</TableCell>
+                    return <TableCell key={key} className={col.align === 'right' ? 'text-right whitespace-nowrap' : ''}>{col.render(r)}</TableCell>
                   })}
                 </TableRow>
               ))}

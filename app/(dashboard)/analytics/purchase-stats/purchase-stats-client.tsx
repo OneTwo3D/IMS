@@ -505,7 +505,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
           <TableBody className="divide-y">
             {fp.map((r) => (
               <TableRow key={r.productId}>
-                {cols.map((k) => { const c = colR[k]; return <TableCell key={k} className={c.align === 'right' ? 'text-right' : ''}>{c.render(r)}</TableCell> })}
+                {cols.map((k) => { const c = colR[k]; return <TableCell key={k} className={c.align === 'right' ? 'text-right whitespace-nowrap' : ''}>{c.render(r)}</TableCell> })}
               </TableRow>
             ))}
           </TableBody>
