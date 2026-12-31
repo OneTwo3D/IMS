@@ -125,7 +125,7 @@ async function importOrder(w: World, shape: ImportShape) {
   const cardSubtotal = shape.cardGross ?? 0
   const off = shape.cardDiscount ?? 0
   const credit = shape.storeCredit ? goodsNet + vat : 0
-  const lines = []
+  const lines: Array<Record<string, unknown>> = []
   if (goodsNet) lines.push({ id: 1, name: 'Widget', product_id: 1, variation_id: 0, quantity: 1, tax_class: '', subtotal: money(goodsNet), subtotal_tax: money(vat), total: money(goodsNet), total_tax: money(vat), sku: w.goods.sku, price: goodsNet, taxes: [{ id: w.wcRateId, total: money(vat), subtotal: money(vat) }], meta_data: [] })
   if (cardSubtotal) lines.push({ id: 2, name: 'Gift card', product_id: 2, variation_id: 0, quantity: 1, tax_class: '', subtotal: money(cardSubtotal), subtotal_tax: '0.00', total: money(cardSubtotal - off), total_tax: '0.00', sku: w.card.sku, price: cardSubtotal - off, taxes: [], meta_data: [{ id: 9, key: '_o3d_is_voucher', value: 'yes' }] })
   const coupon = off
