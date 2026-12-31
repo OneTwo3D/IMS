@@ -12,6 +12,18 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## 10.14.0 - 2026-12-31
 
+### Operator actions
+
+- Run the migrations: eleven, all expand-only.
+- Leave `return_cases_enabled` off.
+- Before rolling back to an older version, set every Component product back to Draft. An older version fails when it reads that status.
+- Run `scripts/rederive-variation-statuses.ts`, first as the dry run it is by default, and apply it once the list is right.
+- Run `npm run refunds:shop-date:backfill` and `npm run sales:gift-card-lines:backfill`, first as a dry run, then with `--apply`. Until then earlier refunds and gift card sales are reported as before.
+- Optional, each list-only unless applied: `scripts/refresh-shop-text.ts`, `scripts/backfill-order-language.ts` and `scripts/cleanup-translated-wc-categories.ts`.
+- Add a write-off reason under Settings > Inventory before closing missing units as written off.
+- Set the gift card liability account in the Xero settings before posting is switched on. An invoice with a gift card is refused while it is blank.
+- On an existing nginx site, add the two `proxy_buffer` lines from the shipped configuration.
+
 ### Return cases: confirm the stop and refund from the case page (switched off) (sales)
 
 - The case page shows the units still to be stopped and confirms some or all of them.
