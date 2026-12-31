@@ -337,6 +337,8 @@ export function invoiceBasisIdsInBatchOrder(proofs: ReadonlyMap<string, InvoiceB
   })
 }
 
+type InvoiceBasisPreviewOrder = { id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal; lines?: Array<{ totalBase: Prisma.Decimal }> }
+
 /**
  * The unpaid-invoice rows a daily-batch PREVIEW lists, read the way the batch reads them (o3d-04dyj R2-4): every proven
  * order, in chunks (never a silent `slice`), and ISOLATED: a failure of the invoice-basis read is returned as `error`
@@ -345,14 +347,14 @@ export function invoiceBasisIdsInBatchOrder(proofs: ReadonlyMap<string, InvoiceB
 export async function readUnpaidInvoiceBasisPreviewOrders(
   client: SyncLogReader & Pick<Prisma.TransactionClient, 'salesOrder'>,
   since: Date,
-): Promise<{ rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }>; orderedIds: string[]; error: string | null }> {
+): Promise<{ rows: InvoiceBasisPreviewOrder[]; orderedIds: string[]; error: string | null }> {
   try {
     const proven = await findProvenInvoiceBasisCandidates(client, since)
-    const rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }> = []
+    const rows: InvoiceBasisPreviewOrder[] = []
     for (const ids of chunk([...proven.keys()].sort())) {
       rows.push(...await client.salesOrder.findMany({
         where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, id: { in: ids } },
-        select: { id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true },
+        select: { id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true, lines: { where: { giftCard: true }, select: { totalBase: true } } },
         orderBy: { id: 'asc' },
       }))
     }
