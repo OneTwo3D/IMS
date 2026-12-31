@@ -28,7 +28,7 @@ export type CellRecord = Readonly<Record<string, string>>
 /** The base currency the first load supports; a supplier or order with no currency takes it (the importers' own default). */
 export const NORMAL_FORM_BASE_CURRENCY = 'GBP'
 export const DEFAULT_STOCK_UNIT = 'pcs'
-export const LIFECYCLE_STATUSES = ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'] as const
+export const LIFECYCLE_STATUSES = ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] as const
 
 /** Anything that prints as a plain decimal: a Prisma Decimal, decimal.js, or a string. */
 export interface DecimalLike {

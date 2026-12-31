@@ -48,11 +48,12 @@ Five categories that change how the product behaves:
 - **Non-Inventory** — a sellable line that is not stocked (services, fees, digital goods).
 
 **Lifecycle status**
-The publishing state of a product. Four values:
+The publishing state of a product. Five values:
 - **Draft** — the product is being prepared. Can be purchased but is not yet sellable. Useful for catalogue additions that aren't ready for the storefront.
 - **Active** — the product is live, sellable, and re-orderable. The normal operating state.
 - **EOL (End of Life)** — the product is being sold off. Can still be sold from existing stock, but cannot be re-ordered and is excluded from reorder forecasts. When EOL stock and incoming supply reach zero, the system auto-archives it.
 - **Archived** — the product is withdrawn. Cannot be sold or re-ordered. Stock and incoming supply are zero (or have been zeroed out).
+- **Component** — a part that is never sold on its own. It can be purchased, counted and used in kits and assemblies, and stays a draft in the shop.
 
 While a variable product is not Active, its variations show and behave as the parent's status. Their own status is kept and applies again when the parent is Active.
 

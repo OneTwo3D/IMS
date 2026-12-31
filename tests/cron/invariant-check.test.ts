@@ -246,7 +246,8 @@ test('scheduled invariant check logs counts and notifies only for critical findi
 
   assert.equal(notifications.length, 1)
   assert.equal(notifications[0]?.type, 'error')
-  assert.match(String(notifications[0]?.message), /2 critical finding/)
+  assert.equal(notifications[0]?.message, 'Stock on hand is below zero (1). An entry for the accounts failed without saying why (1).')
+  assert.equal(notifications[0]?.actionUrl, '/sync/exceptions')
   assert.equal(typeof storedCriticalHash, 'string')
 
   const repeatedResult = await runScheduledInvariantCheck({
@@ -413,7 +414,7 @@ test('named warning codes notify when newly appearing or rising, and are quiet o
   await runWithWarnings(store, warningFindings(code, 2))
   assert.equal(store.notifications().length, 2, 'newly appearing: one row per active admin')
   assert.equal(store.notifications()[0]?.type, 'warning')
-  assert.match(String(store.notifications()[0]?.message), /stock_cost_layer_quantity_mismatch 0 -> 2/)
+  assert.match(String(store.notifications()[0]?.message), /Stock on hand does not match its cost records: 2 \(was 0\)/)
 
   await runWithWarnings(store, warningFindings(code, 2))
   assert.equal(store.notifications().length, 2, 'same count is deduplicated')
@@ -424,7 +425,7 @@ test('named warning codes notify when newly appearing or rising, and are quiet o
 
   await runWithWarnings(store, warningFindings(code, 2))
   assert.equal(store.notifications().length, 4, 'rising again after a fall notifies again')
-  assert.match(String(store.notifications()[2]?.message), /stock_cost_layer_quantity_mismatch 1 -> 2/, 'the message carries the previous count')
+  assert.match(String(store.notifications()[2]?.message), /Stock on hand does not match its cost records: 2 \(was 1\)/, 'the message carries the previous count')
   assert.deepEqual([...new Set(store.notifications().map((n) => n.userId))].sort(), ['admin-1', 'admin-2'], 'admin-scoped: never a null-user broadcast')
 
   await runWithWarnings(store, [])
@@ -555,7 +556,7 @@ test('a truncated report does not move the baseline; admins hear about it once; 
   await runWithWarnings(store, [...warningFindings(code, 1), truncatedFinding])
   assert.deepEqual(store.read(), { [code]: 3 }, 'counts kept: the 1 visible finding is a floor, not a count')
   assert.equal(store.notifications().length, 2, 'one truncation notice per admin')
-  assert.equal(store.notifications()[0]?.title, 'Invariant report was truncated')
+  assert.equal(store.notifications()[0]?.title, 'Nightly check could not look at everything')
 
   await runWithWarnings(store, [...warningFindings(code, 9), truncatedFinding])
   assert.deepEqual(store.read(), { [code]: 3 }, 'a rise seen only through a capped list is not acted on either')
@@ -622,7 +623,7 @@ test('either report cap marker makes a run truncated (the sales row cap too)', a
   })
   assert.equal(result.status, 'completed')
   assert.deepEqual(store.read(), { transfer_stranded_in_transit: 3 }, 'counts kept, not cleared by the capped sales list')
-  assert.equal(store.notifications()[0]?.title, 'Invariant report was truncated')
+  assert.equal(store.notifications()[0]?.title, 'Nightly check could not look at everything')
 })
 
 test('every caller that runs the scheduled check with its writers silenced also silences the warning baseline (read-only callers write nothing)', async () => {

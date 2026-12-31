@@ -70,21 +70,21 @@ When something goes wrong, three places hold the information you need:
 - A variation under a parent that is not Active is not archived on its own: the parent is archived once the whole family has no stock and no incoming supply.
 - Manually archive from the product page if needed.
 
-### A variation shows Draft, EOL or Archived although I set it to Active
+### A variation shows Draft, EOL, Archived or Component although I set it to Active
 - Its parent product is not Active, and variations take the parent's status. The variation's edit form shows its own status with a note naming the parent. Set the parent to Active.
 
-### An archived product is still on sale in the shop
+### An archived or Component product is still on sale in the shop
 - Check **Sync > Exceptions** and the product's activity log for a failed or waiting shop status write.
 - It waits while the WooCommerce integration or product sync is switched off, or shop writes are held.
 - If IMS does not yet own this write on the installation (before the switch-over step), nothing is sent: set the product to draft in the shop by hand.
-- A variation that shows Archived only because of its parent is not changed itself; the parent product is set to draft.
+- A variation that shows Archived or Component only because of its parent is not changed itself; the parent product is set to draft.
 - Another language still shows it: the shop's translation plugin did not follow (for example a translation it did not create). Set that copy to draft in the shop.
 
 ### A product brought back to Active is still a draft in the shop
 - IMS publishes only what it switched off itself. If it was already a draft, or its status was changed in the shop, publish it there.
 
 ### Publishing in WooCommerce does not make a product Active again
-- A product set to EOL or Archived in IMS keeps that status. Change it in IMS.
+- A product set to EOL, Archived or Component in IMS keeps that status. Change it in IMS.
 
 
 ## Sales orders

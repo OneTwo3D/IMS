@@ -42,6 +42,7 @@ const LIFECYCLE_OPTIONS = [
   { value: 'DRAFT', label: 'Draft' },
   { value: 'EOL', label: 'End of Life' },
   { value: 'ARCHIVED', label: 'Archived' },
+  { value: 'COMPONENT', label: 'Component' },
 ] as const
 
 const PAGE_SIZE = 50
@@ -444,6 +445,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
         <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${
           r.lifecycleStatus === 'ACTIVE' ? 'bg-green-100 text-green-700'
           : r.lifecycleStatus === 'ARCHIVED' ? 'bg-gray-100 text-gray-500'
+          : r.lifecycleStatus === 'COMPONENT' ? 'bg-blue-100 text-blue-700'
           : 'bg-orange-100 text-orange-700'
         }`}>{r.lifecycleStatus}</span>
       )

@@ -7,7 +7,7 @@ import { enqueueStockSync } from '@/lib/shopping'
 
 const BATCH = 100
 
-const LABELS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED: 'Archived' } as const
+const LABELS = { DRAFT: 'Draft', ACTIVE: 'Active', EOL: 'End of life', ARCHIVED: 'Archived', COMPONENT: 'Component' } as const
 
 /**
  * What a change of a parent's status owes its variations. Call AFTER the transaction has committed, with the variations
