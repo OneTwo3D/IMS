@@ -21,6 +21,7 @@ import {
   MAX_STORED_PERMANENT_CONFLICTS,
   readPermanentConflicts,
   recordPermanentConflictDelta,
+  recordPermanentConflictDeltaIn,
   selectPermanentConflictReattempts,
   PERMANENT_CONFLICT_ATTEMPT_WARNING_THRESHOLD,
   type PermanentConflictDelta,
@@ -418,6 +419,35 @@ async function recordStructureConflicts(
       // InputJsonValue.
       payload: JSON.parse(JSON.stringify({ reason: 'product_structure_conflict', conflicts: args.conflicts })),
     },
+  })
+}
+
+/**
+ * Drops a stored conflict that no longer needs an import: the shop says the product is not published, and the IMS row the import
+ * would write (found by SKU, as the import finds it) is Archived. False, with nothing changed, whenever that is not plainly so.
+ * Decided and stored in one transaction: the row lock holds off a status change until the conflict is gone, and an answer read
+ * under earlier shop settings drops nothing (the import then refuses it by the same version).
+ */
+async function dropArchivedConflict(wcProduct: WcFullProduct, wcProductId: number, readAt: Date, expectedVersion: string): Promise<boolean> {
+  if (wcProduct.id !== wcProductId || !wcProduct.status || wcProduct.status === 'publish') return false
+  const sku = asTrimmedString(wcProduct.sku)
+  if (!sku) return false
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${WC_SYNC_ADVISORY_LOCK_KEY})`
+    const version = await tx.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY } })
+    if ((version?.value ?? '0') !== expectedVersion) return false
+    const [row] = await tx.$queryRaw<Array<{ lifecycleStatus: string }>>`SELECT "lifecycleStatus"::text AS "lifecycleStatus" FROM products WHERE sku = ${sku} FOR SHARE`
+    if (row?.lifecycleStatus !== 'ARCHIVED') return false
+    await tx.shoppingSyncLog.deleteMany({
+      where: {
+        connector: 'woocommerce', direction: 'FROM_CONNECTOR', entityType: 'Product',
+        status: WC_PRODUCT_STRUCTURE_CONFLICT_STATUS, externalId: String(wcProductId), createdAt: { lt: readAt },
+      },
+    })
+    const { rejected } = await recordPermanentConflictDeltaIn(tx, { add: [], remove: [{ id: wcProductId, at: readAt.toISOString() }], attempted: [], failed: [] })
+    // Only an addition can be refused, and this adds nothing; if one ever is, nothing of this is stored.
+    if (rejected.length > 0) throw new Error('The list of product conflicts could not be updated.')
+    return true
   })
 }
 
@@ -2911,12 +2941,15 @@ export async function syncAllWcProducts(
     if ((entry.attempts ?? 0) + 1 >= PERMANENT_CONFLICT_ATTEMPT_WARNING_THRESHOLD) stuckRetries.push(`${entry.sku || `id ${entry.id}`} (${(entry.attempts ?? 0) + 1} attempts: ${error.slice(0, 100)})`)
   }
   const recoveredSkus: string[] = []
+  const archivedSkus: string[] = []
   const storedConflicts = await readPermanentConflicts()
   const storedConflictIds = new Set(storedConflicts.map((item) => item.id))
   if (modifiedAfter && storedConflicts.length > 0) {
     const { chosen, notAttempted } = selectPermanentConflictReattempts(storedConflicts)
     for (const entry of chosen) {
       const { creds: retryCreds, syncVersion: retryVersion } = await snapshotProductSyncContext()
+      // A conflict recorded after this read (a webhook for the product just published) is not the one dropped below.
+      const readAt = new Date()
       const { data: fetched, error: fetchError } = await wcFetch(`/products/${entry.id}`, {}, retryCreds)
       if (fetchError) {
         if (/^WC API error: 404\b/.test(fetchError)) {
@@ -2931,6 +2964,17 @@ export async function syncAllWcProducts(
       if (!fetchedProduct || !fetchedProduct.sku) {
         // A product with no SKU is skipped by the main loop too: it cannot be imported, so stop carrying it.
         conflictDelta.remove.push({ id: entry.id, at: new Date().toISOString() })
+        continue
+      }
+      // Archived in IMS and not on sale in the shop: there is nothing to import, and nothing for an operator to resolve.
+      // Publishing it moves its modified date, so the walk below picks it up again and reports any conflict it still has.
+      try {
+        if (await dropArchivedConflict(fetchedProduct, entry.id, readAt, retryVersion)) {
+          archivedSkus.push(fetchedProduct.sku)
+          continue
+        }
+      } catch (error) {
+        noteRetryFailure(entry, error instanceof Error ? error.message : String(error))
         continue
       }
       const retried = await syncWcProductToIms(fetchedProduct, retryVersion, skippedSkus)
@@ -3245,6 +3289,15 @@ export async function syncAllWcProducts(
     await logActivity({
       entityType: 'SYNC', action: 'wc_product_conflict_recovered', tag: 'sync', level: 'INFO',
       description: `Imported ${recoveredSkus.length} previously buried WooCommerce product(s) on re-attempt: ${recoveredSkus.slice(0, 20).join(', ')}.`,
+      resolveUser: false,
+    })
+  }
+
+  if (archivedSkus.length > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_conflict_dropped_archived', tag: 'sync', level: 'INFO',
+      description: `${archivedSkus.length} WooCommerce product(s) with a stored conflict are Archived in IMS and not published in the shop, so they were not imported and the conflict was removed: ${archivedSkus.slice(0, 20).join(', ')}.`,
+      metadata: { mode, skus: archivedSkus },
       resolveUser: false,
     })
   }
