@@ -32,6 +32,8 @@ const warehouse = {
   getError: null as null | string,
   stockError: null as null | string,
   onStockRead: null as null | (() => Promise<void>),
+  /** Laid over the stock rows of one product (by Mintsoft id). */
+  stockRow: null as null | { id: string; over: Record<string, unknown> },
 }
 const ok = (data: unknown): Answer => ({ data, status: 200 })
 
@@ -54,7 +56,7 @@ async function fakeMintsoftRequest(path: string, init?: RequestInit): Promise<An
     if (warehouse.stockError) return { data: null, status: 500, error: warehouse.stockError }
     const id = new URLSearchParams(path.split('?')[1]).get('WarehouseId')!
     return ok([...warehouse.products.values()].filter((p) => p.stock[id] !== undefined)
-      .map((p) => ({ SKU: p.SKU, ProductId: p.ID, WarehouseId: Number(id), ClientId: p.ClientId, Level: p.stock[id], TotalStockLevel: p.stock[id] })))
+      .map((p) => ({ SKU: p.SKU, ProductId: p.ID, WarehouseId: Number(id), ClientId: p.ClientId, Level: p.stock[id], TotalStockLevel: p.stock[id], ...(warehouse.stockRow?.id === String(p.ID) ? warehouse.stockRow.over : {}) })))
   }
   if (warehouse.getError) return { data: null, status: 500, error: warehouse.getError }
   const product = warehouse.products.get(path.split('/').pop()!)
@@ -64,6 +66,16 @@ async function fakeMintsoftRequest(path: string, init?: RequestInit): Promise<An
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 mock.module('next/navigation', { namedExports: { redirect: (url: string) => { throw new Error(`REDIRECT ${url}`) } } })
+let shopVariations: unknown[] = []
+mock.module('@/lib/connectors/woocommerce/api', {
+  namedExports: {
+    wcFetch: async (path: string, params?: { page?: string }) => ({
+      data: path.endsWith('/variations') && (params?.page ?? '1') === '1' ? shopVariations : [], totalPages: 1, totalItems: 0, error: null,
+    }),
+    wcPut: async () => ({ data: null, error: null }),
+    wcPost: async () => ({ data: null, error: null }),
+  },
+})
 mock.module('@/lib/shopping', {
   namedExports: {
     enqueueStockSync: async () => {},
@@ -375,6 +387,52 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
     assert.deepEqual(postsFor(p), [])
     assert.equal((await link(p)).discontinuedByImsExternalId, null)
     assert.ok((await myJobs(p.id)).every((j) => j.status === 'SUCCEEDED'))
+  })
+
+  await t.test('a zero on a row that names another warehouse, client or SKU is not a zero', async () => {
+    for (const wrong of [{ WarehouseId: 99 }, { ClientId: 90 }, { ClientId: undefined }, { SKU: 'SOMETHING-ELSE' }]) {
+      const p = await product()
+      await setStatus(p.id, 'ARCHIVED')
+      warehouse.stockRow = { id: p.remoteId, over: wrong }
+      try {
+        await drain()
+      } finally {
+        warehouse.stockRow = null
+      }
+      assert.deepEqual(postsFor(p), [], JSON.stringify(wrong))
+      assert.match((await myJobs(p.id))[0]!.lastError ?? '', /does not name that warehouse, our client and that SKU/)
+      await drain()
+      assert.deepEqual(postsFor(p), [marked(p)])
+    }
+  })
+
+  await t.test('the shop import that puts a product under an Archived parent marks it, once; one that changes nothing queues nothing', async () => {
+    const { syncWcProductToIms } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+    const parent = await product({ type: 'VARIABLE', status: 'ARCHIVED' })
+    const joining = await product()
+    const wcId = 1_600_000_000 + randomInt(100_000_000)
+    await db.product.update({ where: { id: parent.id }, data: { externalProductId: BigInt(wcId) } })
+    const blank = { description: '', sale_price: '', weight: '', dimensions: { length: '', width: '', height: '' }, attributes: [], meta_data: [] }
+    shopVariations = [{ ...blank, id: wcId + 1, sku: joining.sku, status: 'publish', regular_price: '10' }]
+    const load = async () => {
+      const result = await syncWcProductToIms({
+        ...blank, id: wcId, sku: parent.sku, name: parent.sku, type: 'variable', status: 'publish', short_description: '', regular_price: '',
+        images: [], categories: [], variations: [wcId + 1],
+      } as never)
+      assert.equal(result.success, true, JSON.stringify(result))
+    }
+    try {
+      await load()
+      const row = await db.product.findUniqueOrThrow({ where: { id: joining.id } })
+      assert.deepEqual([row.parentId, row.lifecycleStatus, row.ownLifecycleStatus], [parent.id, 'ARCHIVED', 'ACTIVE'], 'precondition')
+      assert.equal((await myJobs(joining.id)).length, 1)
+      await load()
+      assert.equal((await myJobs(joining.id)).length, 1)
+      await drain()
+      assert.deepEqual(postsFor(joining), [marked(joining)])
+    } finally {
+      shopVariations = []
+    }
   })
 
   await t.test('another SKU under the stored id is never written to', async () => {

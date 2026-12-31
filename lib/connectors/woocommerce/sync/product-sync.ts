@@ -1439,6 +1439,7 @@ export async function syncWcProductToIms(
         // WooCommerce `simple` product AGREES — neither side claims a parent, WooCommerce never
         // contradicted the composition, and nothing went unapplied. That is the ordinary bundle
         // pairing, and turning it into an inbox row would bury the real conflicts under it.
+        const archivedMoves = new Set<string>()
         if (!parentWrite.wooShapeAgrees) {
           const refusal = parentWrite.parentRoleRefusal
           structureConflicts.push(
@@ -1481,6 +1482,7 @@ export async function syncWcProductToIms(
               storableGtin,
               publishedComponents,
               otherLanguage,
+              archivedMoves,
             ),
           )
         }
@@ -1490,9 +1492,9 @@ export async function syncWcProductToIms(
         if (childrenBefore.length > 0) {
           await rederiveChildren(tx, productId)
           followedParent = await changesSince(tx, childrenBefore)
-          // A variation the import moved under, or out from under, an Archived parent.
-          await queueWmsDiscontinueSync(tx, followedParent.filter((change) => change.from === 'ARCHIVED' || change.to === 'ARCHIVED').map((change) => change.id), { warehouse: true })
+          for (const change of followedParent) if (change.from === 'ARCHIVED' || change.to === 'ARCHIVED') archivedMoves.add(change.id)
         }
+        await queueWmsDiscontinueSync(tx, [...archivedMoves], { warehouse: true })
 
         // --- Product options (variation attributes) ---
         //
@@ -2090,6 +2092,8 @@ async function applyVariations(
   publishedComponents: Set<string>,
   /** The parent is a translation: none of its variations is created (an existing row is still updated). */
   otherLanguage: boolean,
+  /** Collects the existing rows whose shown status this import moved to or from Archived (the warehouse's discontinued mark follows it). */
+  archivedMoves: Set<string>,
 ): Promise<WcProductStructureConflict[]> {
   const conflicts: WcProductStructureConflict[] = []
   const variationContent: Array<{ productId: string; source: Parameters<typeof storeWcProductContent>[2] }> = []
@@ -2338,6 +2342,8 @@ async function applyVariations(
       // The adoption landed; same rule as the parent branch (r4).
       if (adoptionTransformsRow) structurallyTransformed.set(existing.id, existing.sku)
       await bumpFulfillmentGraphVersions(tx, existing.id, kitnessMutation)
+      const shownBefore = storedStatuses.get(existing.id)?.shown ?? existing.lifecycleStatus
+      if (updateData.lifecycleStatus !== shownBefore && (updateData.lifecycleStatus === 'ARCHIVED' || shownBefore === 'ARCHIVED')) archivedMoves.add(existing.id)
       variationContent.push({ productId: existing.id, source: v })
       // Reflect the FULL applied update, not just the new mapping. A later sibling sharing this
       // SKU builds its `?? existing.x` fallbacks from this row; caching the pre-update values

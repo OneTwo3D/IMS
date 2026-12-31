@@ -154,7 +154,7 @@ async function readRemote(request: Request, externalId: string): Promise<Read<Re
 }
 
 /** The stock of one product over every warehouse Mintsoft lists. Any doubt is a failed read, never a zero. */
-async function readStock(request: Request, externalId: string, sku: string): Promise<Read<{ rows: number; onHand: number }>> {
+async function readStock(request: Request, externalId: string, sku: string, clientId: unknown): Promise<Read<{ rows: number; onHand: number }>> {
   const listed = await request<unknown>('/api/Warehouse')
   if (listed.error) return { ok: false, reason: `the Mintsoft warehouse list could not be read: ${listed.error}`, held: listed.held }
   try {
@@ -171,11 +171,16 @@ async function readStock(request: Request, externalId: string, sku: string): Pro
       const answer = await request<unknown>(`/api/Product/StockLevels?${new URLSearchParams({ WarehouseId: warehouse })}`)
       if (answer.error) return { ok: false, reason: `the stock of Mintsoft warehouse ${warehouse} could not be read: ${answer.error}`, held: answer.held }
       for (const line of normalizeMintsoftStockLevels(answer.data)) {
-        const rowId = String((line.raw as { ProductId?: unknown } | undefined)?.ProductId ?? '')
+        const raw = line.raw as { ProductId?: unknown; WarehouseId?: unknown; ClientId?: unknown } | undefined
+        const rowId = String(raw?.ProductId ?? '')
         if (!/^[1-9][0-9]*$/.test(rowId)) return { ok: false, reason: `a stock row of Mintsoft warehouse ${warehouse} names no product` }
         if (rowId !== externalId) {
           if (line.sku === sku.trim()) return { ok: false, reason: `the stock of Mintsoft warehouse ${warehouse} holds ${sku} under another product id (${rowId})` }
           continue
+        }
+        // As in first-load-archive-write.ts: a row that contradicts the question proves nothing about this product.
+        if (String(raw?.WarehouseId) !== warehouse || String(raw?.ClientId) !== String(clientId) || line.sku !== sku.trim()) {
+          return { ok: false, reason: `the stock row of ${sku} in Mintsoft warehouse ${warehouse} does not name that warehouse, our client and that SKU` }
         }
         rows += 1
         onHand += line.onHand
@@ -235,7 +240,7 @@ async function attempt(productId: string, request: Request, mayStillSend: () => 
     return { kind: 'done' }
   }
   if (target) {
-    const stock = await readStock(request, externalId, product.sku)
+    const stock = await readStock(request, externalId, product.sku, remote.clientId)
     if (!stock.ok) return failed(stock)
     if (stock.value.rows === 0) return { kind: 'waiting', reason: `Mintsoft shows no stock record of ${product.sku} in any warehouse, so its stock is unknown and it is not marked discontinued` }
     if (stock.value.onHand !== 0) return { kind: 'waiting', reason: `Mintsoft still holds ${stock.value.onHand} of ${product.sku}, so it is not marked discontinued yet` }
