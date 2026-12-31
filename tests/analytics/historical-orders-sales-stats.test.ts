@@ -9,11 +9,11 @@ const MARKED = new Date('2026-12-01T10:00:00.000Z')
 
 function order(id: string, over: { cogsBase: number | null; outsideImsFulfilmentAt: Date | null; shipments: unknown[]; refunds?: unknown[] }) {
   return {
-    id, totalBase: 120, discountAmount: 0, fxRateToBase: 1, pricesIncludeVat: false, taxRatePercent: 0.2,
+    id, totalBase: 110, taxBase: 10, discountAmount: 0, fxRateToBase: 1, pricesIncludeVat: false, taxRatePercent: 0.2,
     customerName: 'Acme', salesRep: null, shoppingLinks: [],
     outsideImsFulfilmentAt: over.outsideImsFulfilmentAt, shipments: over.shipments,
     lines: [{ productId: 'p1', sku: 'SKU-1', description: 'Widget', qty: 1, totalBase: 100, discountAmount: 0, cogsBase: over.cogsBase, taxRate: { rate: 0.2 } }],
-    refunds: over.refunds ?? [],
+    refunds: ((over.refunds ?? []) as Array<{ lines: Array<{ totalBase: number }> }>).map((r) => ({ totalBase: r.lines.reduce((s, l) => s + l.totalBase, 0), ...r })),
   }
 }
 

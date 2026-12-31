@@ -105,8 +105,9 @@ test('a row mixing NET and GROSS credits states NO single value (o3d-iigc r5)', 
   assert.equal(row.refundValueGrossBasis, '120')
   assert.equal(row.refundValueUnknownBasis, '0')
   // Quantity is basis-independent, so it still takes every line.
-  assert.equal(row.returnedQty, '2')
-  assert.equal(row.returnRatePct, '20')
+  assert.equal(row.refundedQty, '2')
+  assert.equal(row.returnedQty, '0', 'a refund alone is not a return')
+  assert.equal(row.returnRatePct, '0')
 })
 
 test('a row on ONE basis still states its value, on that basis (o3d-iigc r5 control)', async () => {
@@ -185,7 +186,7 @@ test('the PERIOD total refuses too, and keeps its three buckets (o3d-iigc r5)', 
   assert.equal(result.totals.refundValueGrossBasis, '120')
   assert.equal(result.totals.refundValueUnknownBasis, '5')
   // Quantity is unaffected by any of this.
-  assert.equal(result.totals.returnedQty, '3')
+  assert.equal(result.totals.refundedQty, '3')
 })
 
 test('the report states, in its own notices, what a blank value means (o3d-iigc r5)', async () => {

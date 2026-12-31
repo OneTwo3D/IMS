@@ -20,6 +20,7 @@ type Line = {
 function lineRow(spec: Line) {
   return {
     refundId: spec.refundId,
+    productId: 'p1',
     qty: new Prisma.Decimal(spec.qty),
     totalBase: new Prisma.Decimal(spec.totalBase),
     refund: { totalsBasis: spec.totalsBasis, returnReasonId: spec.reason?.id ?? null, returnReason: spec.reason ? { name: spec.reason.name } : null },
@@ -47,7 +48,7 @@ test('counts and values are totalled per reason; a refund with two lines counts 
     { refundId: 'r2', qty: '1', totalBase: '25', totalsBasis: 'NET', reason: DAMAGED },
     { refundId: 'r3', qty: '1', totalBase: '10', totalsBasis: 'NET', reason: CHANGED },
   ])
-  assert.deepEqual(result.rows.map((r) => [r.reason, r.refundCount, r.returnedQty, r.refundValueBase]), [
+  assert.deepEqual(result.rows.map((r) => [r.reason, r.refundCount, r.refundedQty, r.refundValueBase]), [
     ['Damaged', 2, '4', '125'],
     ['Changed mind', 1, '1', '10'],
   ])

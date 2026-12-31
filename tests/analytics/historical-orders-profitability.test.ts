@@ -1,3 +1,4 @@
+import { orderWindow } from '../helpers/period-window'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
@@ -12,8 +13,9 @@ function order(over: { cogsBase: number | null; outsideImsFulfilmentAt: Date | n
   return {
     fxRateToBase: 1, discountAmount: 0, pricesIncludeVat: false, taxRatePercent: 20, shoppingLinks: [],
     outsideImsFulfilmentAt: over.outsideImsFulfilmentAt, shipments: over.shipments,
+    totalBase: 110, taxBase: 10, shippingBase: 0,
     lines: [{ productId: 'p1', qty: 1, totalBase: 100, cogsBase: over.cogsBase, discountAmount: 0, taxRate: { rate: 0.2 } }],
-    refunds: over.refunds ?? [],
+    refunds: ((over.refunds ?? []) as Array<{ lines: Array<{ totalBase: number }> }>).map((r) => ({ totalBase: r.lines.reduce((s, l) => s + l.totalBase, 0), ...r })),
   }
 }
 
@@ -26,7 +28,7 @@ mock.module('@/lib/db', {
       product: { findMany: async () => [{ id: 'p1', sku: 'SKU-1', name: 'Widget', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', salesPriceBase: null, salePriceBase: null, stockLevels: [] }] },
       costLayer: { findMany: async () => [] },
       salesOrder: {
-        findMany: async (args: { where: { createdAt: { gte: Date } } }) => (args.where.createdAt.gte.getFullYear() === NOW.getFullYear() ? CURRENT : []),
+        findMany: async (args: { where: unknown }) => (orderWindow(args.where).gte.getFullYear() === NOW.getFullYear() ? CURRENT : []),
       },
     },
   },

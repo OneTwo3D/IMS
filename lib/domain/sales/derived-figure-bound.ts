@@ -79,6 +79,17 @@ export function boundSuffix(bound: DerivedFigureBound): string {
   return ''
 }
 
+/** A bound in words, printed before the figure: "at most 12.00". */
+export function boundWords(bound: DerivedFigureBound): string {
+  if (bound === 'upper') return 'at most '
+  if (bound === 'lower') return 'at least '
+  if (bound === 'indeterminate') return 'about '
+  return ''
+}
+
+/** Why a sales figure is not exact, in words: what follows "at most ..., ". */
+export const UNSUBTRACTED_REFUNDS_REASON = 'because some refunds are recorded including VAT or on an unknown basis and could not be subtracted'
+
 /**
  * The same marks printed BEFORE a receivable or turnover figure: `≤`, or `≈` where the direction could
  * not be established, and nothing when exact. These figures are never a `≥`.

@@ -329,6 +329,7 @@ type SalesOrderAgingRow = {
   customerName: string | null
   customerEmail: string | null
   createdAt: Date
+  externalCreatedAt: Date | null
   invoicedAt: Date | null
   paymentDueAt: Date | null
   paidAt: Date | null
@@ -1102,6 +1103,7 @@ export async function getArAgingReport(
       customerName: true,
       customerEmail: true,
       createdAt: true,
+      externalCreatedAt: true,
       invoicedAt: true,
       paymentDueAt: true,
       paidAt: true,
