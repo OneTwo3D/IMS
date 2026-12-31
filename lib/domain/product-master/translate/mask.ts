@@ -138,14 +138,29 @@ const UNSTORABLE = /[\u0000\p{Cs}]/u
 /** Control characters and those that are not seen or turn the direction of the text. */
 const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cs}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu
 
-/** Endings that make "name.ending" a web address. Lower case only, so that a sentence begun without a space is not one ("Ende.Dann"); no file endings. */
-const DOMAIN_ENDINGS = 'com|net|org|info|biz|shop|store|online|site|xyz|top|app|dev|io|co|uk|ie|de|fr|es|eu|ch|at|it|nl|be|pl|pt|dk|se|no|fi|cz|ru|cn|in|jp|kr|br|au|nz|ca|us|me|tv|cc|ly|gg|to|example|invalid|test'
+/** Without width, so that they hide in a word or split an address. */
+const ZERO_WIDTH = /[\u00ad\u200b-\u200d\u2060\ufeff]/gu
+
+/**
+ * ENDINGS THAT MAKE "name.ending" A WEB ADDRESS, in two lists. Those that are no common word of German, French, Spanish or English count in any letter case. Those that are a word, an
+ * abbreviation or a unit there ("Ende.es" with a space missing, "setup.sh") count only with a slash and path behind them; with "www." before them they are caught as addresses anyway.
+ * Other endings, and most non-Latin ones, pass (docs/product-master.md).
+ */
+const PLAIN_ENDINGS = 'com|net|org|info|biz|shop|store|xyz|link|click|travel|io|uk|ch|nl|pl|pt|dk|fi|cz|ru|cn|jp|kr|br|nz|gg|ly|example|invalid|рф|рус|укр'
+const WORD_ENDINGS = 'es|no|at|in|to|me|be|it|de|fr|se|sh|co|us|ca|au|ie|eu|tv|cc|app|top|dev|online|site|test'
+const domain = (endings: string, behind: string): RegExp =>
+  new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?\\.)*[\\p{L}\\p{N}-]{2,}\\.(?:${endings})(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])${behind}`, 'giu')
+/** A domain the English has, in whatever letter case and however often, is not an added one. */
+const DOMAINS: readonly RegExp[] = [domain(PLAIN_ENDINGS, ''), domain(WORD_ENDINGS, '(?=\\/[^\\s<>"\'])')]
+
 /** Addresses, mail addresses and {placeholders}, each as written. */
 const ADDED: readonly (readonly ['html_changed' | 'placeholder_invented', RegExp])[] = [
-  ['html_changed', /(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<![\p{L}\p{N}:])\/\/(?=[\p{L}\p{N}])|www\.|(?:mailto|javascript|data|tel):(?=\S))[^\s<>"']*/giu],
+  ['html_changed', /(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<![\p{L}\p{N}:])\/\/(?=[\p{L}\p{N}])|www\.|(?<![\p{L}\p{N}_-])(?:mailto|javascript|data):(?=\S))[^\s<>"']*/giu],
+  // Lower case only: "Tel:+49 1" is a label in front of a number. A link in an href is markup, and refused as that.
+  ['html_changed', /(?<![\p{L}\p{N}_-])tel:(?=\+?\d[\d().-]{3})[^\s<>"']*/gu],
   ['html_changed', /[\p{L}\p{N}_.+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu],
-  ['html_changed', new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?\\.)*[\\p{L}\\p{N}-]{2,}\\.(?:${DOMAIN_ENDINGS})(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`, 'gu')],
-  ['html_changed', /(?<![\p{L}\p{N}_.])(?:\d{1,3}\.){3}\d{1,3}(?![\p{L}\p{N}_]|\.\d)/gu],
+  // An IP address only with a port or a path (a scheme is caught above): "Version 1.2.3.4" is a number.
+  ['html_changed', /(?<![\p{L}\p{N}_.])(?:\d{1,3}\.){3}\d{1,3}(?=:\d|\/[^\s<>"'])/gu],
   ['placeholder_invented', /\{[A-Za-z_][\w.]*\}|%(?:\d+\$)?[sd](?![\p{L}])/gu],
 ]
 
@@ -161,10 +176,16 @@ function more(source: string, target: string, found: RegExp): boolean {
   return false
 }
 
+/** Whether `target` names a domain that `source` does not. */
+function otherDomain(source: string, target: string, found: RegExp): boolean {
+  const known = new Set((source.match(found) ?? []).map((name) => name.toLowerCase()))
+  return (target.match(found) ?? []).some((name) => !known.has(name.toLowerCase()))
+}
+
 /**
  * THE TOKEN CHECK of one translated segment, against its masked English: every token back exactly once, none invented, and no markup, shortcode, address, mail address, placeholder or hidden
- * character that the English does not have. In a description both are read as the sanitiser reads them, character references decoded, so that nothing comes back written around the check; in a
- * plain value, which is stored as written, no new reference is taken. A translation that fails is never stored or remembered.
+ * character that the English does not have. In a description both are read as the sanitiser reads them, character references decoded, so that nothing comes back written around the check; a plain value
+ * is stored as written. In both, no character reference that the English does not have is left or taken. A translation that fails is never stored or remembered.
  */
 export function tokenFailures(maskedSource: string, maskedTarget: string, html: boolean): ('placeholder_lost' | 'placeholder_invented' | 'html_changed')[] {
   const tokens = (maskedSource.match(/⟦\d+⟧/g) ?? []).map((placeholder) => ({ placeholder, original: '' }))
@@ -176,9 +197,12 @@ export function tokenFailures(maskedSource: string, maskedTarget: string, html: 
   const [source, target] = [read(maskedSource), read(maskedTarget)]
   if (MARKUP.some((found) => count(target, found) > count(source, found))) failures.add('html_changed')
   // Without the tokens: a token is not part of an address.
-  const [from, to] = [source.replace(/⟦\d+⟧/g, ' '), target.replace(/⟦\d+⟧/g, ' ')]
+  // Addresses are looked for as a reader sees them: without what has no width, and with a wide full stop as a full stop.
+  const plain = (text: string) => text.replace(/⟦\d+⟧/g, ' ').replace(ZERO_WIDTH, '').replace(/[\u3002\uff0e\uff61]/g, '.')
+  const [from, to] = [plain(source), plain(target)]
   for (const [code, found] of ADDED) if (more(from, to, found)) failures.add(code)
-  if (!html && count(maskedTarget, REFERENCE) > count(maskedSource, REFERENCE)) failures.add('html_changed')
+  if (DOMAINS.some((found) => otherDomain(from, to, found))) failures.add('html_changed')
+  if (more(source, target, REFERENCE) || more(source, target, ZERO_WIDTH)) failures.add('html_changed')
   if (UNSTORABLE.test(target) || (html ? count(target, HIDDEN) > count(source, HIDDEN) : count(target, HIDDEN) > 0)) failures.add('html_changed')
   return [...failures]
 }

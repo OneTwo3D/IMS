@@ -89,8 +89,8 @@ test('an address, mail address or placeholder the English does not have is refus
     for (const html of [true, false]) assert.notDeepEqual(tokenFailures('Read the manual first.', `Lies ${added} zuerst.`, html), [], `${added} ${html}`)
   }
   // What the English has may stand in the translation.
-  assert.deepEqual(tokenFailures('Sold on example.com only.', 'Nur auf example.com.', false), [])
-  assert.notDeepEqual(tokenFailures('Sold on example.com only.', 'Nur auf example.com und example.com.', false), [])
+  // A domain the English has may stand in any letter case, and more than once.
+  assert.deepEqual(tokenFailures('Sold on example.com only.', 'Nur auf Example.com und example.COM.', false), [])
 })
 
 test('file names, sizes, abbreviations, decimals and a full stop without a space are not addresses', () => {
@@ -122,4 +122,39 @@ test('a long text is not cut inside a tag or a comment', () => {
   assert.equal(pieces.join(''), html)
   assert.ok(pieces.length > 1)
   for (const piece of pieces) assert.equal(piece.lastIndexOf('<') < piece.lastIndexOf('>') || !piece.includes('<'), true, piece)
+})
+
+/** What a model could add that must not pass, each as it stands in a translation. */
+const REFUSED = [
+  'EVIL.COM', 'Evil.Com', 'evil.link', 'evil.click', 'evil.travel', 'пример.рф', 'evil。com', 'evil．com', 'evil\u200b.com', 'ev\u00adil.com',
+  'evil.de/x', 'EVIL.ES/pay', 'evil.at/a', 'evil.in/a', 'www.evil.de', 'http://1.2.3.4', '1.2.3.4:8080', '1.2.3.4/pay', 'tel:+4912345678', 'data:text/html,x',
+]
+/** Text that is none of those: a missing space, a file, a number, a word with a colon. */
+const PASSING = [
+  'Ende.es geht', 'Pieza.es buena', 'Montar.no usar', 'Schraube.at', 'Art.no 5', 'ca.at', 'ABS.to', 'config.in', 'setup.sh', 'Tel:+49 1', 'Metadata:x', 'Version 1.2.3.4',
+  'printer.cfg', 'teil.stl', 'main.py', 'README.md', 'M3x8', 'z.B. so', 'd.h. so', 'e.g. here', 'i.e. here', '2.5 und 3.14', 'Ende.dann', '24V//5V', 'Node.js',
+]
+
+test('added addresses are refused in every form named, and ordinary text is not taken for one', () => {
+  for (const html of [true, false]) {
+    for (const added of REFUSED) assert.notDeepEqual(tokenFailures('Read the manual first.', `Lies ${added} zuerst.`, html), [], `passed: ${added} ${html}`)
+    for (const text of PASSING) assert.deepEqual(tokenFailures('Read the manual first.', `Lies ${text} zuerst.`, html), [], `refused: ${text} ${html}`)
+  }
+})
+
+test('characters without width are refused where the English does not have them', () => {
+  for (const char of ['\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad']) {
+    for (const html of [true, false]) {
+      const code = char.codePointAt(0)!.toString(16)
+      assert.deepEqual(tokenFailures('Some text', `Ein${char}Text`, html), ['html_changed'], `${code} ${html}`)
+      assert.deepEqual(tokenFailures(`So${char}me`, `Ei${char}n`, html), [], `${code} ${html} kept`)
+    }
+  }
+})
+
+test('a character reference left after decoding that the English does not have is refused in descriptions', () => {
+  for (const added of ['&lbrack;gallery&rbrack;', 'evil&period;com', '&commat;', '&percnt;s', '&shy;', '&amp;lbrack;']) {
+    assert.notDeepEqual(tokenFailures('Read the manual.', `Lies ${added} das.`, true), [], added)
+  }
+  assert.deepEqual(tokenFailures('A &unknown; word', 'Ein &unknown; Wort', true), [])
 })
