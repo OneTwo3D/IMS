@@ -346,6 +346,10 @@ export const BUILT_IN_WMS_CONNECTOR_REGISTRATIONS: WmsConnectorRegistrations<Wms
             : m.unmarkMintsoftTransferAsnForeign(sourceId, externalAsnId),
         }
       },
+      productDiscontinue: async () => {
+        const m = await import('@/lib/connectors/mintsoft/sync/product-discontinue-jobs')
+        return { queue: (tx, productId) => m.scheduleMintsoftProductDiscontinue(tx, productId) }
+      },
       productSync: async () => {
         const [product, bundle, outcome] = await Promise.all([
           import('@/lib/connectors/mintsoft/sync/product-sync'),

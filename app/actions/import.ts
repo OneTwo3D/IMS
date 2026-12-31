@@ -24,6 +24,7 @@ import { validateProductStructureChange } from '@/lib/products/type-transforms'
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import { detectComponentCycle } from '@/lib/products/component-cycle'
 import { normalizeCsvCountryOfOrigin } from '@/lib/products/country-of-origin'
 import {
@@ -777,6 +778,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             const followed = status && status.lifecycleStatus !== shownBefore ? await rederiveChildren(tx, existingProduct.id) : []
             if (queuesShop && status && (status.lifecycleStatus !== shownBefore || status.ownLifecycleStatus !== ownBefore)) {
               shopQueued.push(...await queueShopStatusSync(tx, [existingProduct.id]))
+              await queueWmsDiscontinueSync(tx, [existingProduct.id], { warehouse: warehouseSync })
             }
             return {
               conflict: null,

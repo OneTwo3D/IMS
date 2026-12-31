@@ -6081,6 +6081,11 @@ model WmsProductLink {
   /// which covers only the product meta. `{ pushed: { <field>: <hash> }, shadowed: { <field>: <hash> } }`:
   /// `pushed` is what the connector last accepted, `shadowed` what was last recorded without sending.
   contentSyncState  Json?
+  /// The warehouse product IMS itself marked discontinued because it was archived in IMS (lib/domain/wms/product-discontinue.ts).
+  /// Only while this equals externalProductId does IMS remove the mark again.
+  discontinuedByImsExternalId String?
+  /// Set just before a discontinued-mark write and cleared once its outcome is known. While it is recent, that write may still arrive.
+  discontinueUnconfirmedAt    DateTime?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 

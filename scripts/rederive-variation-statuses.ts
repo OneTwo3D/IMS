@@ -15,6 +15,7 @@ import { db } from '../lib/db/index'
 import { effectiveStatus } from '../lib/products/effective-status'
 import { rederiveChildren } from '../lib/products/status-inheritance'
 import { queueShopStatusSync } from '../lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '../lib/domain/wms/product-discontinue'
 import { runStatusChangeSideEffects } from '../lib/products/status-change-effects'
 
 const APPLY = process.argv.includes('--apply')
@@ -54,10 +55,12 @@ async function main() {
   }
   let changed = 0
   for (const parentId of new Set(rows.map((row) => row.parentId))) {
-    // The shop job is only queued here; the outbox cron sends it.
+    // The shop and warehouse jobs are only queued here; the outbox crons send them.
     const changes = await db.$transaction(async (tx) => {
       const changed = await rederiveChildren(tx, parentId)
-      await queueShopStatusSync(tx, changed.map((change) => change.id))
+      const ids = changed.map((change) => change.id)
+      await queueShopStatusSync(tx, ids)
+      await queueWmsDiscontinueSync(tx, ids, { warehouse: true })
       return changed
     }, { maxWait: 15_000, timeout: 75_000 })
     await runStatusChangeSideEffects(changes, { warehouse: true })

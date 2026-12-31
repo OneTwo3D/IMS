@@ -27,6 +27,7 @@ import type {
   WmsTransferAsnStateCore,
 } from './asn-types'
 import type { WmsDeltaScopeLock } from '@/lib/domain/wms/delta-scope-lock'
+import type { Prisma } from '@/app/generated/prisma/client'
 
 /**
  * The PO/transfer ASN flows, as the generic facade (app/actions/wms-asn.ts) calls them.
@@ -79,6 +80,14 @@ export type WmsProductSyncOutcome = { ok: true } | { ok: false; detail: string }
 export type WmsProductSyncActions = {
   syncProduct(productId: string, triggeredBy: WmsSyncTrigger): Promise<WmsProductSyncOutcome | void>
   syncBundle(productId: string, triggeredBy: WmsSyncTrigger): Promise<WmsProductSyncOutcome | void>
+}
+
+/**
+ * The warehouse system's "discontinued" mark of a product (lib/domain/wms/product-discontinue.ts). `queue` records the job on the
+ * transaction of the status change; false when the producer-side hold shadowed it. The connector's own drain sends it.
+ */
+export type WmsProductDiscontinueActions = {
+  queue(tx: Prisma.TransactionClient, productId: string): Promise<boolean>
 }
 
 /**
@@ -162,6 +171,8 @@ export type ZonelessDespatchReading = 'europe-london'
 export type WmsConnectorHooks = {
   asn?: () => Promise<WmsAsnActions>
   productSync?: () => Promise<WmsProductSyncActions>
+  /** Omitted by a connector whose warehouse system has no discontinued mark. */
+  productDiscontinue?: () => Promise<WmsProductDiscontinueActions>
   bookedInRecheck?: () => Promise<WmsBookedInRecheckActions>
   dispatchPrecondition?: WmsDispatchPrecondition
   /** The /sync WMS panel's data. Omitted by a connector with no dashboard of its own. */

@@ -90,6 +90,12 @@ export const MintsoftBookedInOutboxPayloadSchema = z.object({
   eventId: nonEmptyString,
 })
 
+// The durable "set or remove the discontinued mark of this product in the warehouse system" job. Only the product id: every attempt reads what
+// IMS wants, the warehouse's product and its stock afresh (lib/connectors/mintsoft/sync/product-discontinue-jobs.ts).
+export const MintsoftProductDiscontinueOutboxPayloadSchema = z.object({
+  productId: nonEmptyString,
+})
+
 // audit-grob: landed-cost adjustment journals are enqueued into the outbox IN the
 // recalc transaction (durable), then drained idempotently. Payload is the subset
 // of LandedCostRecalcResult the journal builder consumes.
@@ -681,6 +687,23 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
       },
       replay: 'unsafe-to-replay',
     },
+    // A product archived in IMS (or back from it): the warehouse's discontinued mark and nothing else. UNSAFE for the reason the storefront
+    // status is: the activity log sits outside the re-read guard. A row whose worker died is parked for an operator; Replay is safe because the
+    // next attempt re-reads IMS, the warehouse product and its stock first.
+    'product.discontinue': {
+      name: 'productDiscontinue',
+      destination: 'mintsoft',
+      schema: MintsoftProductDiscontinueOutboxPayloadSchema,
+      effects: {
+        keyedBy: 'effect-sequence',
+        guardedEffect: 'the warehouse product update of the discontinued flag, behind a fresh warehouse read, a stock read and an IMS re-read on every attempt',
+        effectsOutsideTheGuard: [
+          'wms_product_links.discontinuedByImsExternalId / discontinueUnconfirmedAt',
+          'logActivity mintsoft_product_discontinue_set / _waiting_stock / _left / _retry / _dead_lettered',
+        ],
+      },
+      replay: 'unsafe-to-replay',
+    },
   },
   accounting: {
     // The drain re-runs `queueLandedCostAdjustmentJournals`, which writes NOTHING to Xero: it
@@ -795,6 +818,7 @@ export type WcInvoiceDocumentOutboxPayload = z.infer<typeof WcInvoiceDocumentOut
 export type WcTrackshipRefireOutboxPayload = z.infer<typeof WcTrackshipRefireOutboxPayloadSchema>
 export type XeroAccountingOutboxPayload = z.infer<typeof XeroAccountingOutboxPayloadSchema>
 export type MintsoftBookedInOutboxPayload = z.infer<typeof MintsoftBookedInOutboxPayloadSchema>
+export type MintsoftProductDiscontinueOutboxPayload = z.infer<typeof MintsoftProductDiscontinueOutboxPayloadSchema>
 
 function getOutboxRegistryEntry(connector: string, operation: string): OutboxRegistryEntry | null {
   const connectorRegistry = INTEGRATION_OUTBOX_REGISTRY[connector as RegisteredOutboxConnector]

@@ -23,6 +23,7 @@ import {
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, setOwnStatus } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import {
   validateProductStructureChange,
 } from '@/lib/products/type-transforms'
@@ -1181,6 +1182,7 @@ export async function updateProduct(
     const followed = statusBefore.lifecycleStatus === status.lifecycleStatus ? [] : await rederiveChildren(tx, id)
     if (statusBefore.lifecycleStatus !== status.lifecycleStatus || ownStatusOf(statusBefore) !== status.ownLifecycleStatus) {
       shopQueued = await queueShopStatusSync(tx, [id])
+      await queueWmsDiscontinueSync(tx, [id], { warehouse: hasPermission(session.user.role, 'sync') })
     }
 
     if (revalidated.clearComponents) {
@@ -2193,7 +2195,11 @@ export async function deleteOrDeactivateVariant(
     revalidatePath('/inventory')
     return { action: 'deleted' }
   } else {
-    const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, [id], 'EOL'), PARENT_LOCK_TX)
+    const { inherited } = await db.$transaction(async (tx) => {
+      const result = await setOwnStatus(tx, [id], 'EOL')
+      await queueWmsDiscontinueSync(tx, [id], { warehouse: hasPermission(session.user.role, 'sync') })
+      return result
+    }, PARENT_LOCK_TX)
     await runStatusChangeSideEffects(inherited, { warehouse: hasPermission(session.user.role, 'sync') })
 
     await logActivity({
@@ -2283,6 +2289,7 @@ export async function bulkDeactivateProducts(
   // A variation with its own Component status shows it under an End of life parent, and then owes the shop a switch-off.
   const { inherited, shopQueued } = await db.$transaction(async (tx) => {
     const changes = await setOwnStatus(tx, ids, 'EOL')
+    await queueWmsDiscontinueSync(tx, ids, { warehouse: hasPermission(session.user.role, 'sync') })
     return { ...changes, shopQueued: await queueShopStatusSync(tx, changes.inherited.map((change) => change.id)) }
   }, PARENT_LOCK_TX)
   await logActivity({

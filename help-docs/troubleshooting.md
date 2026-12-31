@@ -84,6 +84,15 @@ When something goes wrong, three places hold the information you need:
 ### A product brought back to Active is still a draft in the shop
 - IMS publishes only what it switched off itself. If it was already a draft, or its status was changed in the shop, publish it there.
 
+### An archived product is not marked discontinued in Mintsoft
+- Read the product's activity log. A warning about stock means Mintsoft still holds some, or has no stock record for it: IMS looks again every 6 hours and marks it once the stock is gone.
+- Check **Sync > Exceptions** for a change that gave up, and fix the cause before using **Replay**.
+- The person who archived it may not have the sync permission: nothing was queued and nothing picks it up later. Mark it in Mintsoft by hand, or have someone with the permission set it back and archive it again.
+- Nothing is sent for bundles, for a product with no Mintsoft link, or for a change made before the switch-over step was live.
+
+### A product brought back from Archived is still discontinued in Mintsoft
+- IMS removes only the mark it set itself. A mark set by hand or by the first load stays: remove it in Mintsoft.
+
 ### Publishing in WooCommerce does not make a product Active again
 - A product set to EOL, Archived or Component in IMS keeps that status. Change it in IMS.
 

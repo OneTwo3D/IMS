@@ -130,3 +130,24 @@ test('every writer of a status also queues the shop write it owes, or says why n
   assert.deepEqual(calls, SHOP_QUEUE_CALLS)
   assert.deepEqual(writers.filter((path) => !(path in calls)).sort(), Object.keys(SHOP_QUEUE_EXEMPT).sort())
 })
+
+/** Who owes the warehouse system's discontinued mark (lib/domain/wms/product-discontinue.ts): every file that writes a status. */
+const WMS_QUEUE_CALLS: Record<string, number> = {
+  'app/actions/import.ts': 1, // CSV update (a created row has no warehouse link yet)
+  'app/actions/products.ts': 3, // edit, deactivate and bulk deactivate (from Archived that is a return)
+  'lib/connectors/woocommerce/sync/product-sync.ts': 1, // variations moved under or out from under an Archived parent
+  'lib/domain/inventory/product-lifecycle-archive.ts': 1, // auto-archive
+  'lib/products/csv-roundtrip/store.ts': 1, // bulk edit by CSV
+  'scripts/rederive-variation-statuses.ts': 1, // variations of an Archived parent
+}
+
+test('every writer of a status also queues the warehouse mark it owes', () => {
+  const calls: Record<string, number> = {}
+  for (const path of [...files('app'), ...files('lib'), ...files('scripts')]) {
+    if (path === 'lib/products/status-inheritance.ts' || path === 'lib/domain/wms/product-discontinue.ts' || FIXTURE.test(path)) continue
+    const source = readFileSync(join(ROOT, path), 'utf8')
+    if (!STATUS_WRITERS.test(source)) continue
+    calls[path] = source.match(/\bqueueWmsDiscontinueSync\(/g)?.length ?? 0
+  }
+  assert.deepEqual(calls, WMS_QUEUE_CALLS)
+})
