@@ -1595,7 +1595,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
       {/* Tax Rates tab — audit-wrwr: unified WC/accounting/IMS mapper */}
       {tab === 'tax' && (
         <div id="shop-tax-rates" className="space-y-4 scroll-mt-4">
-          <ShopTaxMatchConfirmCard />
+          <ShopTaxMatchConfirmCard canConfirm={canManageConnection} />
           <StoreTaxRateMappingCard />
           <UnifiedTaxRateMapper context="settings" wcConnected={wcConfigured} accountingConnected={accountingConnected} />
         </div>

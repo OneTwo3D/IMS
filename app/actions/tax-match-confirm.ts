@@ -2,7 +2,7 @@
 
 import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
-import { requirePermission } from '@/lib/auth/server'
+import { requireAdmin, requirePermission } from '@/lib/auth/server'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { getWcCredentials } from '@/lib/connectors/woocommerce/api'
 import { ADOPTION_CONCERNS, ADOPTION_NOTES, type AdoptionReviewRow } from '@/lib/connectors/woocommerce/tax-rate-plan'
@@ -17,7 +17,8 @@ import {
 
 // ---------------------------------------------------------------------------
 // Confirming which shop tax rate is which IMS tax rate, on screen. It records the confirmation in IMS only: the store is READ, never written (the
-// dependencies handed on carry no write port). Same permission as the other mapping writers (app/actions/tax-store-mapping.ts): `sync`.
+// dependencies handed on carry no write port). The `sync` permission shows the list; only an
+// administrator confirms, because a confirmed rate is one IMS may later correct or delete in the shop.
 // ---------------------------------------------------------------------------
 
 export type ShopTaxMatchSide = { name: string; country: string; state: string; taxClass: string; percent: number | null }
@@ -86,9 +87,9 @@ export async function getShopTaxMatchesToConfirm(): Promise<ShopTaxMatchList> {
 
 const confirmSchema = z.array(z.object({ wooId: z.string().min(1).max(32), imsRateId: z.string().min(1).max(64), fingerprint: z.string().regex(/^[0-9a-f]{64}$/) })).min(1).max(1000)
 
-/** Records the given matches as confirmed, in IMS only. More than one at once never includes an unclear one; a row that changed since it was shown is refused. */
+/** Administrators only. Records the given matches as confirmed, in IMS only. More than one at once never includes an unclear one; a row that changed since it was shown is refused. */
 export async function confirmShopTaxMatches(input: Array<{ wooId: string; imsRateId: string; fingerprint: string }>): Promise<ShopTaxMatchConfirmation> {
-  const session = await requirePermission('sync')
+  const session = await requireAdmin()
   const userId = (session as { user?: { id?: string | null } } | null | undefined)?.user?.id ?? null
   const none = { confirmed: 0, alreadyConfirmed: 0, changed: [], needsOwnConfirm: [] }
   const parsed = confirmSchema.safeParse(input)

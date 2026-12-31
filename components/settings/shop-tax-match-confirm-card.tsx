@@ -43,7 +43,7 @@ function resultText(res: ShopTaxMatchConfirmation): string {
 /**
  * Confirms which shop tax rate is which IMS tax rate. Nothing is read from the shop until the button is pressed, and nothing is ever written to it.
  */
-export function ShopTaxMatchConfirmCard() {
+export function ShopTaxMatchConfirmCard({ canConfirm }: { canConfirm: boolean }) {
   const [list, setList] = useState<ShopTaxMatchList | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
@@ -92,6 +92,7 @@ export function ShopTaxMatchConfirmCard() {
           Confirm that each matched shop tax rate really is the IMS tax rate beside it. This is recorded in IMS only; nothing is sent to the shop.
           A confirmed shop rate is treated as that IMS rate, including when IMS is later allowed to update the shop’s tax rates.
           Shop rates with no match yet are not listed: match them under Store rate mapping first.
+          {canConfirm ? '' : ' Only an administrator can confirm.'}
         </p>
       </div>
 
@@ -99,7 +100,7 @@ export function ShopTaxMatchConfirmCard() {
         <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void load()}>
           {busy === 'load' && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}Show matches to confirm
         </Button>
-        {clear.length > 0 && (
+        {canConfirm && clear.length > 0 && (
           <Button type="button" size="sm" disabled={busy !== null} onClick={() => void confirm('all', clear)}>
             {busy === 'all' && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}Confirm all clear matches ({clear.length})
           </Button>
@@ -133,9 +134,9 @@ export function ShopTaxMatchConfirmCard() {
                   {match.notes.map((n) => <p key={n} className="text-muted-foreground">{n}</p>)}
                 </TableCell>
                 <TableCell className="align-top">
-                  <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => confirmOne(match)} aria-label={`Confirm the match of shop rate ${match.wooId}`}>
+                  {canConfirm && <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => confirmOne(match)} aria-label={`Confirm the match of shop rate ${match.wooId}`}>
                     {busy === match.wooId && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}Confirm
-                  </Button>
+                  </Button>}
                 </TableCell>
               </TableRow>
             ))}

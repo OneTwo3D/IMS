@@ -16,7 +16,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 }
 const SKIP = { skip: skip && 'set RUN_DB_RETENTION_TESTS=1' } as const
 
-const session = { userId: '', role: 'MANAGER' }
+const session = { userId: '', role: 'ADMIN' }
 let world: World | null = null
 let reachable = true
 let storeReads = 0
@@ -49,9 +49,9 @@ async function withUnconfirmed(t: test.TestContext, body: (w: World) => Promise<
     world = w
     reachable = true
     storeReads = 0
-    const user = await w.m.db.user.create({ data: { email: `matches-${w.woo.w1}@example.test`, name: 'M', passwordHash: 'x', role: 'MANAGER', active: true }, select: { id: true } })
+    const user = await w.m.db.user.create({ data: { email: `matches-${w.woo.w1}@example.test`, name: 'M', passwordHash: 'x', role: 'ADMIN', active: true }, select: { id: true } })
     session.userId = user.id
-    session.role = 'MANAGER'
+    session.role = 'ADMIN'
     await w.m.db.shoppingTaxRateMapping.updateMany({ where: { externalTaxRateId: { in: Object.values(w.woo) } }, data: { storeIdentity: null } })
     try {
       await body(w)
@@ -139,7 +139,19 @@ test('a role without `sync` can neither list nor confirm, and the shop is not re
     storeReads = 0
     const a = await actions()
     await assert.rejects(() => a.getShopTaxMatchesToConfirm(), /sync/)
-    await assert.rejects(() => a.confirmShopTaxMatches([pick(rows.get(w.woo.w1)!)]), /sync/)
+    await assert.rejects(() => a.confirmShopTaxMatches([pick(rows.get(w.woo.w1)!)]), /ADMIN|Forbidden/)
+    assert.equal(storeReads, 0)
+    assert.equal((await stamps(w))[w.woo.w1], null)
+    assert.equal((await logs(w)).length, 0)
+  })
+})
+
+test('a manager sees the list but cannot confirm: only an administrator can', SKIP, async (t) => {
+  await withUnconfirmed(t, async (w) => {
+    session.role = 'MANAGER'
+    const rows = await mine(w)
+    storeReads = 0
+    await assert.rejects(async () => (await actions()).confirmShopTaxMatches([pick(rows.get(w.woo.w1)!)]), /ADMIN|Forbidden/)
     assert.equal(storeReads, 0)
     assert.equal((await stamps(w))[w.woo.w1], null)
     assert.equal((await logs(w)).length, 0)

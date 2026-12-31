@@ -67,7 +67,7 @@ test('no invoice claim where the rate is on no sales invoice', async () => {
 test('shop tax rates not linked for the EU set-up: no rate differs, and what to do', async () => {
   const shown = text(await banner({ scheme: { rates: [rate(220), rate(239), rate(112)], mappings: [mapping(239), mapping(112)] } }))
   assert.match(shown, /No VAT percentage differs here\./)
-  assert.match(shown, /then confirm the matches\./)
+  assert.match(shown, /then confirm the matches \(administrators only\)\./)
   assert.doesNotMatch(shown, /differs? from Xero|invoice|EU VAT declaration|Woo rate|220/i)
 })
 
