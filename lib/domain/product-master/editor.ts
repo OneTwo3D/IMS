@@ -141,6 +141,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       currentSourceHash,
       lockedByPerson: copy.lockedByPerson,
       version: copy.version,
+      findings: (copy.findings ?? []) as ProductCopyView['findings'],
       temporarySlug: isTemporarySlug(copy.slug),
       lock: copy.editedHere ? 'edited_here' : !copy.lockedByPerson ? null : copy.originUnknown ? 'origin_unknown' : 'edited_in_shop',
       touchedHere: copy.updatedById !== null,
@@ -235,7 +236,7 @@ export async function saveProductCopy(args: { productId: string; locale: ShopLoc
   let changed: string[] = []
   // A person's save: a machine draft has its own way in (the service), so no input of a screen can claim to be one.
   const { productId, locale, fields, expectedVersion, sourceHash, userId } = args
-  const result = await saveCopyDraft({ productId, locale, fields, expectedVersion, sourceHash, userId, origin: 'person', report: (names) => { changed = names } })
+  const result = await saveCopyDraft({ productId, locale, fields, expectedVersion, sourceHash, userId, report: (names) => { changed = names } })
   // A save that changes nothing writes nothing, and no entry.
   if (result.ok && result.value.version !== expectedVersion) await record(result.value.productId, userId, 'copy_saved', 'Saved the webshop text', { locale: result.value.locale, version: result.value.version, fields: changed })
   return result

@@ -4,8 +4,12 @@ import { Prisma, type ProductCopy } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
+import { slugFrom } from '../import/content'
 import { groupOfField, type ProductMasterMap } from '../groups'
 import { getProductMasterMap, mastersIn } from '../settings'
+import type { TargetLocale } from '../translate/glossary'
+import type { QaFinding } from '../translate/qa'
+import { translationSwitchesOn } from '../translate/settings'
 import { safePublicAddress, sanitiseDescriptionHtml } from './sanitise'
 import {
   COPY_FIELD_KEYS,
@@ -90,7 +94,7 @@ const hash = z.string().regex(/^[0-9a-f]{64}$/, 'the SHA-256 of the English text
 /** A translation names the English text it was made from, null where there was none. The English copy names nothing. */
 const named = (value: { locale: ShopLocale; sourceHash?: string | null }) => value.locale === SOURCE_LOCALE || value.sourceHash !== undefined
 const UNNAMED = { path: ['sourceHash'], message: 'say which English text this translation was made from (null if there was none)' }
-const draftSchema = z.object({ ...versioned, fields: copyFieldsSchema, origin: z.enum(['person', 'machine']).default('person'), sourceHash: hash.nullable().optional() }).refine(named, UNNAMED)
+const draftSchema = z.object({ ...versioned, fields: copyFieldsSchema, sourceHash: hash.nullable().optional() }).refine(named, UNNAMED)
 const importSchema = z.object({
   ...target,
   fields: copyFieldsSchema,
@@ -134,6 +138,7 @@ function viewOf(copy: ProductCopy, englishHash: string | null): ProductCopyView 
     currentSourceHash: englishHash,
     lockedByPerson: copy.lockedByPerson,
     version: copy.version,
+    findings: (copy.findings ?? []) as QaFinding[],
   }
 }
 
@@ -194,8 +199,8 @@ async function englishHash(tx: Prisma.TransactionClient, productId: string): Pro
   return source ? sourceHashOf(fieldsOf(source)) : null
 }
 
-/** Of a write of texts. `typed`: a person typed them. */
-type Write = { fields: CopyFields; typed?: boolean }
+/** Of a write of texts. `typed`: a person typed them. `machine`: a machine draft, which is stored in review with its findings and the English text that was sent. */
+type Write = { fields: CopyFields; typed?: boolean; machine?: { sourceHash: string; sourceParts: Record<string, string>; findings: QaFinding[] } }
 /**
  * Of a write that changes no text: the state to follow the shop with, the English text the translation was made from, and that its origin is now known. `release`: the state that goes was a
  * person's approval, which holds nothing (R287), so their mark goes with it.
@@ -230,7 +235,7 @@ async function writeCopy(args: {
   /** Of an import: the shop could not say where the translation comes from. */
   originUnknown?: boolean
   /** Judged under the lock. `unchanged` keeps the stored copy as it is; `rehash` only records the English text a translation was made from. */
-  judge: (current: ProductCopy | null, english: string | null, masters: ProductMasterMap) => Refusal | 'unchanged' | Adjust | Write
+  judge: (current: ProductCopy | null, english: string | null, masters: ProductMasterMap, tx: Prisma.TransactionClient) => Refusal | 'unchanged' | Adjust | Write | Promise<Refusal | 'unchanged' | Adjust | Write>
   /** Told when a row was written. */
   written?: () => void
   /** Told when the write took back an approval a person had given (R289). */
@@ -247,7 +252,7 @@ async function writeCopy(args: {
     const current = await copyOf(tx, productId, locale)
     const before = await englishHash(tx, productId)
     // Read after the product's lock, the order every writer takes them in.
-    const verdict = args.judge(current, before, await mastersIn(tx))
+    const verdict = await args.judge(current, before, await mastersIn(tx), tx)
     if (verdict === 'unchanged') return { ok: true, value: viewOf(current!, before) }
     if ('ok' in verdict) return verdict
     if ('adjust' in verdict) {
@@ -267,7 +272,7 @@ async function writeCopy(args: {
       if (release && current!.state === 'APPROVED' && restate !== 'APPROVED') args.released?.()
       return { ok: true, value: viewOf(adjusted, before) }
     }
-    const { fields } = verdict
+    const { fields, machine } = verdict
     slug = fields.slug
     const noPicture = await shareImageRefusal(tx, productId, fields.seo.shareImageMediaId)
     if (noPicture) return noPicture
@@ -276,9 +281,10 @@ async function writeCopy(args: {
 
     const english = translation ? await englishHash(tx, productId) : sourceHashOf(fields)
     const worked = !current || sourceHashOf(fieldsOf(current)) !== sourceHashOf(fields)
-    const sourceHash = !translation ? null : worked ? (args.sourceHash ?? null) : current.sourceHash
+    // A machine draft was made from the text that was sent, also where it came out as it was.
+    const sourceHash = !translation ? null : machine ? machine.sourceHash : worked ? (args.sourceHash ?? null) : current.sourceHash
     // What a person set back to draft (or sent to review) stays so, whatever the shop says.
-    const state = (args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState
+    const state = (machine ? 'IN_REVIEW' : args.approve !== undefined && current && setByPerson(current) ? current.state : args.approve ? 'APPROVED' : 'DRAFT') as CopyState
     const data = {
       ...fields,
       state,
@@ -289,6 +295,10 @@ async function writeCopy(args: {
       sourceHash,
       // What was recorded of another English text says nothing about this one.
       ...(current && sourceHash !== current.sourceHash ? { sourceParts: Prisma.DbNull } : {}),
+      // A draft made from English that moved during the call keeps the parts of what was sent, so that the next draft redoes only what differs.
+      ...(machine ? { sourceParts: machine.sourceHash === english ? Prisma.DbNull : machine.sourceParts } : {}),
+      // Findings are of one text: a later write that changes it empties them, a change of state does not.
+      ...(machine ? { findings: machine.findings.length > 0 ? machine.findings : Prisma.DbNull } : worked ? { findings: Prisma.DbNull } : {}),
       originUnknown: args.originUnknown ?? false,
       approvedById: null,
       approvedAt: state === 'APPROVED' ? new Date() : null,
@@ -322,33 +332,105 @@ async function writeCopy(args: {
 }
 
 /**
- * A person's or a machine's edit. `expectedVersion` is the version that was edited, 0 where there was no copy yet. A change to a field whose group WooCommerce still masters is refused.
+ * A person's edit. `expectedVersion` is the version that was edited, 0 where there was no copy yet. A change to a field whose group WooCommerce still masters is refused.
  * `sourceHash`, required for every language but English: the `currentSourceHash` of the view that was worked from.
  */
-export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; origin?: 'person' | 'machine'; sourceHash?: string | null; report?: (changed: string[]) => void }): Promise<CopyResult<ProductCopyView>> {
+export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; sourceHash?: string | null; report?: (changed: string[]) => void }): Promise<CopyResult<ProductCopyView>> {
   const parsed = draftSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
-  const { productId, locale, fields, expectedVersion, userId, origin, sourceHash } = parsed.data
+  const { productId, locale, fields, expectedVersion, userId, sourceHash } = parsed.data
   const masters = await getProductMasterMap()
   return writeCopy({
     productId,
     locale,
     fields,
     userId,
-    origin,
+    origin: 'person',
     sourceHash,
     judge: (current) => {
-      if (origin === 'machine' && current?.lockedByPerson) return refuse('conflict', 'A person has edited this copy, so a machine draft does not replace it.')
       if ((current?.version ?? 0) !== expectedVersion) return MOVED_ON
       const changed = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields)
       const held = changed.filter((field) => masters[groupOfField(field, locale)!] === 'woo')
       if (held.length > 0) return refuse('not_master', heldByWoo(held, locale, masters, current !== null))
       // A person's save that changes no text writes nothing: state, version and marks stay. (The English basis of a translation only moves with its text.)
-      if (origin === 'person' && current && changed.length === 0) return 'unchanged'
+      if (current && changed.length === 0) return 'unchanged'
       args.report?.(changed)
-      return { fields, typed: origin === 'person' }
+      return { fields, typed: true }
     },
   })
+}
+
+/**
+ * WHETHER A PERSON HOLDS A TRANSLATION, so that no machine draft replaces it: it is locked, typed or edited in the IMS, not the machine's own (imported, a person's, or of unknown origin),
+ * or a person has set it to review or draft. An approval alone holds nothing (R287): the draft that follows a change of the English text waits in review while the published page keeps the
+ * approved text. A copy a person sent back to draft is free again once its English has changed.
+ */
+export function heldByPerson(copy: Pick<ProductCopy, 'lockedByPerson' | 'editedHere' | 'origin' | 'originUnknown' | 'state' | 'updatedById' | 'sourceHash'>, english: string | null): boolean {
+  if (copy.lockedByPerson || copy.editedHere || copy.originUnknown || copy.origin !== 'machine') return true
+  return setByPerson(copy) && !(copy.state === 'DRAFT' && copy.sourceHash !== english)
+}
+
+/** The texts a machine translates; everything else of a translation is carried over. */
+export type MachineText = { name: string; shortDescription: string | null; description: string | null; specs: SpecRow[]; titleOverride: string | null; seoDescription: string | null }
+export type MachineDraftRefusal = { ok: false; code: 'switch_off' | 'locked' | 'conflict' | 'not_found' | 'not_master' | 'invalid'; message: string }
+
+/** The first of `base`, `base-2`, ... that no other product has in this language, from `from` on. */
+async function freeSlug(productId: string, locale: ShopLocale, base: string, from: number): Promise<{ slug: string; number: number }> {
+  for (let number = from; ; number++) {
+    const slug = number === 1 ? base : `${base}-${number}`
+    if ((await db.productCopy.count({ where: { locale, slug, productId: { not: productId } } })) === 0) return { slug, number }
+  }
+}
+
+/**
+ * THE MACHINE'S WAY IN (translate/draft.ts), and nobody else's: one write, IN_REVIEW, origin `machine`, no user (R322). Judged under the product's lock: the switches, that the IMS masters
+ * translations, that no person holds the copy and that it is still the version the translation was made over. `sent`: the English copy that was sent; where English has moved on since, the
+ * draft is saved and marked out of date. A new copy gets its slug from the translated name and takes noindex and the share picture from English; an existing one keeps slug, noindex, canonical
+ * address, share picture and keyphrase.
+ */
+export async function saveMachineDraft(args: {
+  productId: string; locale: TargetLocale; text: MachineText; sent: CopyFields; expectedVersion: number; findings: QaFinding[]
+}): Promise<{ ok: true; value: ProductCopyView } | MachineDraftRefusal> {
+  const { productId, locale, text, sent, expectedVersion } = args
+  const { titleOverride, seoDescription, ...texts } = text
+  const sourceHash = sourceHashOf(sent)
+  // Short enough that a number still fits behind it.
+  const base = slugFrom(texts.name).slice(0, 190).replace(/-+$/, '') || slugFrom(sent.slug).slice(0, 190) || 'product'
+  let free = await freeSlug(productId, locale, base, 1)
+  for (let attempt = 0; ; attempt++) {
+    let refusal: MachineDraftRefusal | null = null
+    const deny = (code: MachineDraftRefusal['code'], message: string) => {
+      refusal = { ok: false, code, message }
+      return refuse('conflict', message)
+    }
+    const result = await writeCopy({
+      productId,
+      locale,
+      fields: { ...texts, slug: free.slug, seo: { ...EMPTY_FIELDS.seo } },
+      userId: null,
+      origin: 'machine',
+      sourceHash,
+      judge: async (current, english, masters, tx) => {
+        if (!(await translationSwitchesOn(tx))) return deny('switch_off', 'Machine translation is switched off.')
+        if (masters.translations !== 'ims') return deny('not_master', 'WooCommerce is still the master of translations.')
+        if (current && heldByPerson(current, english)) return deny('locked', 'A person holds this copy, so no machine draft replaces it.')
+        if ((current?.version ?? 0) !== expectedVersion) return deny('conflict', 'The copy has changed since the translation was started. Nothing was saved.')
+        const kept = current ? fieldsOf(current) : null
+        const seo = kept ? kept.seo : { ...EMPTY_FIELDS.seo, noindex: sent.seo.noindex, shareImageMediaId: sent.seo.shareImageMediaId }
+        // A share picture that has gone since is left out: the copy could not be saved with it.
+        const share = (await shareImageRefusal(tx, productId, seo.shareImageMediaId)) ? null : seo.shareImageMediaId
+        const fields = copyFieldsSchema.safeParse({ ...texts, slug: kept?.slug ?? free.slug, seo: { ...seo, shareImageMediaId: share, titleOverride, description: seoDescription } })
+        if (!fields.success) return deny('invalid', invalid(fields.error).message)
+        return { fields: fields.data, machine: { sourceHash, sourceParts: sourcePartsOf(sent), findings: args.findings } }
+      },
+    })
+    if (result.ok) return result
+    if (refusal) return refusal
+    if (result.code === 'not_found') return { ok: false, code: 'not_found', message: result.message }
+    if (result.code !== 'slug_taken' || attempt >= 4) return { ok: false, code: 'conflict', message: result.message }
+    // Another product took the address between the look and the write.
+    free = await freeSlug(productId, locale, base, free.number + 1)
+  }
 }
 
 /** Which fields are refused because WooCommerce masters their groups, naming the groups. */

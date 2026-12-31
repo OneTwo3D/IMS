@@ -1,3 +1,5 @@
+import type { QaFinding } from '../translate/qa'
+
 /** The shop's languages. English is the source the others are translated from. */
 export const SHOP_LOCALES = ['en', 'de', 'fr', 'es'] as const
 export type ShopLocale = (typeof SHOP_LOCALES)[number]
@@ -25,6 +27,8 @@ export type ProductCopyView = CopyFields & { productId: string; locale: ShopLoca
   sourceHash: string | null
   /** The English copy as it is now, or null where there is none: what a save of a translation made now names. */
   currentSourceHash: string | null
+  /** Of a machine draft: what the checks found, until the text is changed; else empty. */
+  findings: QaFinding[]
 }
 
 /** Why a product is not shown to the public (copy/publish.ts). */
