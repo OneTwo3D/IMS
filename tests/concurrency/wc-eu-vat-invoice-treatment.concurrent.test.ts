@@ -1880,7 +1880,7 @@ test('[eu vat] the SWEEP never releases a treated hold that carries the not-tota
 const GIFT_CARD_CUT_IN = 'eu_vat_gift_card_flag_cut_in'
 const STORE_SETTING = 'wc_url'
 const STORE_A = 'https://store-a.example'
-async function giftCardHold(t: test.TestContext, cutIn: { atPark: string | null; atRelease: string | null }, answer?: { isGiftCard: boolean; store?: string; flipTo?: boolean }) {
+async function giftCardHold(t: test.TestContext, cutIn: { atPark: string | null; atRelease: string | null }, answer?: { isGiftCard: boolean; store?: string; flipTo?: boolean; beforeImport?: boolean }) {
   const db = await loadDb()
   await mockAccounting()
   switchOn = true
@@ -1900,6 +1900,8 @@ async function giftCardHold(t: test.TestContext, cutIn: { atPark: string | null;
   // The order carries a gift-card line with NO flag (the plugin did not write one): lenient before the cut-in, a refusal from it on. It was created 2026-11-02.
   const unflagged = (m: Meta) => { const p = payload(externalId, wcRateId, m); p.line_items[0]!.meta_data = []; return p }
   await setCutIn(cutIn.atPark)
+  const recordAnswer = async () => { await db.euVatGiftCardLineResolution.create({ data: { connector: 'woocommerce', storeIdentity: answer!.store ?? STORE_A, externalOrderId: String(externalId), externalLineItemId: 1, isGiftCard: answer!.isGiftCard, resolvedByUserId: 'test-operator' } }) }
+  if (answer?.beforeImport) await recordAnswer()
   const first = await importWcOrder(unflagged(PLUGIN('821')) as never)
   assert.equal(first.success, true)
   const orderId = (await db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
@@ -1908,7 +1910,7 @@ async function giftCardHold(t: test.TestContext, cutIn: { atPark: string | null;
   const stampedAtPark = (await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { euVatRegime: true } })).euVatRegime
   await setCutIn(cutIn.atRelease)
   // An operator's answer for the unflagged line (WooCommerce line item 1), recorded before the re-import.
-  if (answer) await db.euVatGiftCardLineResolution.create({ data: { connector: 'woocommerce', storeIdentity: answer.store ?? STORE_A, externalOrderId: String(externalId), externalLineItemId: 1, isGiftCard: answer.isGiftCard, resolvedByUserId: 'test-operator' } })
+  if (answer && !answer.beforeImport) await recordAnswer()
   const withNumber = () => unflagged([{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...PLUGIN('821')]) as never
   let abortedImport: { stamp: string | null; status: string; error: string | null } | null = null
   if (answer?.flipTo !== undefined) {
@@ -1924,6 +1926,8 @@ async function giftCardHold(t: test.TestContext, cutIn: { atPark: string | null;
   await importWcOrder(withNumber())
   return {
     abortedImport, parkedMarker, stampedAtPark,
+    // What the order line says about the unflagged line after the last import.
+    lineGiftCard: (await db.salesOrderLine.findFirstOrThrow({ where: { orderId, externalLineItemId: 1 }, select: { giftCard: true } })).giftCard,
     after: await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } }),
     rows: await db.accountingSyncLog.findMany({ where: { type: 'SALES_INVOICE', referenceId: orderId } }),
   }
@@ -1955,6 +1959,11 @@ test('[eu vat] gift-card line with no flag, cut-in BEFORE the order, then an ope
   assert.equal(stampedAtPark, null, 'nothing was stamped while it was unanswered')
   assert.equal(rows.length, 1, 'released')
   assert.equal(after.status, 'SYNCED')
+})
+
+test('[eu vat] an order imported with an answer "not a gift card" already recorded: its line says no, as the shop\u2019s own "no" does, not "nobody said"', { skip }, async (t) => {
+  const { lineGiftCard } = await giftCardHold(t, { atPark: '2026-11-01', atRelease: '2026-11-01' }, { isGiftCard: false, beforeImport: true })
+  assert.equal(lineGiftCard, false)
 })
 
 test('[eu vat] the same, answered "a gift card": the flag is settled, and the line the shop charged VAT on is not posted as a gift card: the hold stays with that reason', { skip }, async (t) => {
