@@ -6,7 +6,7 @@ import { releaseSpend, reserveSpend, settleSpend } from './budget'
 import { inputTokensUpperBound, TranslateFailure, type TranslateClient, type TranslateRequest } from './client'
 import { GLOSSARY_KEEP, systemPrompt, type TargetLocale } from './glossary'
 import { attributeTexts, decodeEntities, maskForTranslation, nestingDiffers, replaceAttributeTexts, splitAtBlocks, tokenFailures, unmask, type MaskWords, type Token } from './mask'
-import { readMemory, writeMemory } from './memory'
+import { forgetRefusal, readMemory, readRefusals, writeMemory, writeRefusal } from './memory'
 import { checkText, checkTranslation, linksReordered, type QaCode, type QaField, type QaFinding } from './qa'
 import { getTranslationConfig, translationSwitchesOn, type TranslationConfig } from './settings'
 
@@ -16,7 +16,7 @@ import { getTranslationConfig, translationSwitchesOn, type TranslationConfig } f
  * The product's text is DATA: it is masked, sent as a field of its own, and what comes back is taken only for the parts that were asked for, checked against the tokens that were sent, and
  * sanitised like any description. Every call is paid for in advance out of the day's budget (budget.ts), and what was paid for is remembered (memory.ts) also where the draft cannot be saved.
  */
-export type DraftFailureCode = 'switch_off' | 'locked' | 'no_source' | 'not_approved' | 'not_master' | 'not_configured' | 'not_found' | 'conflict' | 'budget_spent' | 'model_error' | 'stopped'
+export type DraftFailureCode = 'switch_off' | 'locked' | 'no_source' | 'not_approved' | 'not_master' | 'not_configured' | 'settings_unreadable' | 'not_found' | 'conflict' | 'budget_spent' | 'model_error' | 'stopped'
 export type DraftResult =
   | { ok: true; state: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; unchanged: boolean; fromMemory: number; fromModel: number; findings: QaFinding[] }
   /**
@@ -29,8 +29,11 @@ export type DraftResult =
 const BATCH_CHARS = 6000
 /** The most calls one draft makes, the second asking included. A text that needs more is finished by a later draft, from the memory. */
 export const MAX_CALLS = 24
-/** No call is started with less time than this left. */
-export const MIN_CALL_MS = 5000
+/**
+ * No call is started, and nothing reserved for it, with less time than this left: one that is cut off has an unknown outcome and stays booked at its highest cost. How long a real call takes is
+ * not measured yet, so this is set generously.
+ */
+export const MIN_CALL_MS = 90_000
 
 type Field = QaField
 type Part = { field: Field; row?: number; where?: string; source: string; masked: string; tokens: Token[]; html: boolean; max: number }
@@ -62,23 +65,24 @@ function refusalOf(part: Part, target: string): QaCode | null {
 
 const stopped = (why: 'time' | 'stop' | 'calls'): Failure => ({ ok: false, code: 'stopped', why, message: 'The draft was stopped before it was finished. Nothing was saved.' })
 
-type Limits = { clock: () => Date; deadline?: number; stop?: () => boolean }
+type Limits = { clock: () => Date; timer: () => number; deadline?: number; stop?: () => boolean; onUnbooked?: () => void }
 
 /** A failure to book is passed over: the reservation then stands, which is the higher figure, and a paid answer is not lost. */
-async function book(entry: () => Promise<void>): Promise<void> {
+async function book(entry: () => Promise<void>, onUnbooked: (() => void) | undefined): Promise<void> {
   try {
     await entry()
   } catch {
     // The reservation stays.
+    onUnbooked?.()
   }
 }
 
 /** The service, with every call reserved and settled, and the draft's limits looked at before each. */
-function paidCaller(client: TranslateClient, config: TranslationConfig, locale: TargetLocale, { clock, deadline, stop }: Limits) {
+function paidCaller(client: TranslateClient, config: TranslationConfig, locale: TargetLocale, { clock, timer, deadline, stop, onUnbooked }: Limits) {
   let calls = 0
   return async (parts: readonly Part[]): Promise<{ ok: true; targets: (string | null)[] } | Failure> => {
     if (stop?.()) return stopped('stop')
-    const left = deadline === undefined ? undefined : deadline - Date.now()
+    const left = deadline === undefined ? undefined : deadline - timer()
     if (left !== undefined && left < MIN_CALL_MS) return stopped('time')
     if (calls >= MAX_CALLS) return stopped('calls')
     const chars = parts.reduce((sum, part) => sum + part.masked.length, 0)
@@ -100,15 +104,15 @@ function paidCaller(client: TranslateClient, config: TranslationConfig, locale: 
     } catch (error) {
       // Nothing of the error is passed on: it may hold the key or the request.
       const kind = error instanceof TranslateFailure ? error.kind : 'unknown'
-      if (kind === 'refused' || kind === 'not_configured') await book(() => releaseSpend(reserved.reservation))
+      if (kind === 'refused' || kind === 'not_configured') await book(() => releaseSpend(reserved.reservation), onUnbooked)
       const usage = error instanceof TranslateFailure ? error.usage : undefined
-      if (kind === 'unusable' && usage) await book(() => settleSpend(reserved.reservation, usage, config))
+      if (kind === 'unusable' && usage) await book(() => settleSpend(reserved.reservation, usage, config), onUnbooked)
       if (kind === 'not_configured') return failure('not_configured', 'The translation service did not accept the key or the model.')
       // Cut off by the draft's own deadline, not by a fault of the service.
-      if (kind === 'unknown' && deadline !== undefined && Date.now() >= deadline) return stopped('time')
+      if (kind === 'unknown' && deadline !== undefined && timer() >= deadline) return stopped('time')
       return failure('model_error', `The translation service gave no usable answer (${kind}).`)
     }
-    await book(() => settleSpend(reserved.reservation, answer, config))
+    await book(() => settleSpend(reserved.reservation, answer, config), onUnbooked)
     // Only the ids that were asked for, each once: an id given twice says nothing.
     const targets = request.segments.map(({ id }) => {
       const given = answer.segments.filter((segment) => segment.id === id)
@@ -161,13 +165,17 @@ export type DraftRequest = {
   config?: TranslationConfig
   /** Only from an English copy that is approved, also when the draft is saved. The job asks for this; a person's own call may draft from English that is not. */
   approvedOnly?: boolean
-  /** Milliseconds since the epoch: no call starts close to it and none lasts beyond it. */
+  /** By `timer`: no call starts with less than MIN_CALL_MS left to it and none lasts beyond it. A draft given less than MIN_CALL_MS in all can never call. */
   deadline?: number
+  /** What the deadline is measured by, in milliseconds; the machine's clock unless a test gives another. */
+  timer?: () => number
+  /** A call whose cost could not be booked: its reservation stays, the higher figure. */
+  onUnbooked?: () => void
   /** Looked at before every call. */
   stop?: () => boolean
 }
 
-export async function draftTranslation({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, stop }: DraftRequest): Promise<DraftResult> {
+export async function draftTranslation({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, timer = Date.now, stop, onUnbooked }: DraftRequest): Promise<DraftResult> {
   if (!(await translationSwitchesOn(db))) return failure('switch_off', 'Machine translation is switched off.')
   const product = await db.product.findUnique({ where: { id: productId }, select: { sku: true, variants: { select: { sku: true } } } })
   if (!product) return failure('not_found', 'There is no such product.')
@@ -184,6 +192,7 @@ export async function draftTranslation({ productId, locale, client, clock = () =
     return { ok: true, state: current.state, unchanged: true, fromMemory: 0, fromModel: 0, findings: (current.findings ?? []) as QaFinding[] }
   }
   const configured = config ? { ok: true as const, config } : await getTranslationConfig()
+  if (!configured.ok && configured.unreadable) return failure('settings_unreadable', 'The settings of machine translation could not be read.')
   if (!configured.ok) return failure('not_configured', `Machine translation is not set up: ${configured.missing.join(', ')}.`)
 
   // Which fields' English moved since the copy was drafted (R325); null: all of them are done anew.
@@ -204,7 +213,12 @@ export async function draftTranslation({ productId, locale, client, clock = () =
     return false
   })
 
-  const call = paidCaller(client, configured.config, locale, { clock, deadline, stop })
+  // What was refused twice before is not paid for again, unless the draft is asked for anew.
+  const refusedBefore = fresh ? new Map<Part, string>() : await readRefusals(locale, todo)
+  for (const [part, code] of refusedBefore) outcomes.set(unitKey(part), { failed: code as QaCode })
+  const asked = todo.filter((part) => !refusedBefore.has(part))
+
+  const call = paidCaller(client, configured.config, locale, { clock, timer, deadline, stop, onUnbooked })
   /** The parts in the calls they are sent in. */
   const batched = (list: readonly Part[]): Part[][] => {
     const batches: Part[][] = []
@@ -223,10 +237,13 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   const take = async (part: Part, target: string | null): Promise<void> => {
     const refusal = target === null ? 'empty' : refusalOf(part, target)
     if (refusal) {
+      // Twice: remembered. Too long is not asked twice.
+      if (outcomes.has(unitKey(part))) await writeRefusal(locale, part, refusal)
       outcomes.set(unitKey(part), { failed: refusal })
       return
     }
     outcomes.set(unitKey(part), { masked: target! })
+    if (fresh) await forgetRefusal(locale, part)
     const back = unmask(target!, part.tokens)
     if (back.ok && !(part.html && linksReordered(part.source, back.text)) && checkText({ source: part.source, target: back.text, locale, glossary: words, max: part.max }).length === 0) {
       await writeMemory(locale, [{ masked: part.masked, target: target! }])
@@ -240,10 +257,10 @@ export async function draftTranslation({ productId, locale, client, clock = () =
     }
     return null
   }
-  const first = await ask(todo)
+  const first = await ask(asked)
   if (first) return first
   // The failed ones once more, together; too long is not the token check, and another try would not shorten it.
-  const second = await ask(todo.filter((part) => {
+  const second = await ask(asked.filter((part) => {
     const outcome = outcomes.get(unitKey(part))!
     return 'failed' in outcome && outcome.failed !== 'too_long'
   }))
@@ -298,5 +315,5 @@ export async function draftTranslation({ productId, locale, client, clock = () =
     text: { name, shortDescription, description, specs, titleOverride: seo.titleOverride, seoDescription: seo.description },
   })
   if (!saved.ok) return failure(saved.code === 'invalid' ? 'model_error' : saved.code, saved.message)
-  return { ok: true, state: 'IN_REVIEW', unchanged: false, fromMemory, fromModel: units.length - fromMemory, findings }
+  return { ok: true, state: 'IN_REVIEW', unchanged: false, fromMemory, fromModel: asked.length, findings }
 }

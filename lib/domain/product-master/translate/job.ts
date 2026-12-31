@@ -18,7 +18,10 @@ import { getTranslationConfig, translationSwitchesOn } from './settings'
 export const DEFAULT_DRAFTS_PER_RUN = 10
 /**
  * THE LONGEST A RUN TAKES: every call starts before RUN_MS is over and is cut off at it (draft.ts), so RUN_MS (240 s) plus the saving of one draft and of the failure record (database only,
- * seconds): below 300 s, and so below the 600 s a proxy in front of the route waits.
+ * seconds): below 300 s, and so below the 600 s a proxy in front of the route waits. No call starts with less than MIN_CALL_MS (90 s) left, so none starts after 150 s; how long a real call
+ * takes is not measured yet.
+ *
+ * A LOST LOCK is noticed between calls only, so up to one call (CALL_MS) late, and a second run may pay for the same draft in that time. Saving stays safe through the copy's version.
  */
 const RUN_MS = 4 * 60_000
 const CALL_MS = 120_000
@@ -37,6 +40,8 @@ export type ProductTranslateSummary = {
   tooLarge: number
   modelErrors: number
   errors: number
+  /** Calls whose cost could not be booked: their reservations stay, so the day's budget runs out early. */
+  unbooked: number
   /** Stopped for the run's time or the cap of calls; what was paid for is remembered. */
   unfinished: number
   /** Deleted, or without an approved English copy, by the time its turn came. */
@@ -45,11 +50,11 @@ export type ProductTranslateSummary = {
   waiting: number
   /** Work is left. */
   more: boolean
-  stopped: null | 'not_configured' | 'budget_spent' | 'model_error' | 'not_master' | 'switch_off' | 'time' | 'lock_lost'
+  stopped: null | 'not_configured' | 'settings_unreadable' | 'budget_spent' | 'model_error' | 'not_master' | 'switch_off' | 'time' | 'lock_lost'
 }
 export type ProductTranslateJobResult = { skipped: 'switch_off' | 'already_running' | 'not_master' } | ProductTranslateSummary
 
-export type ProductTranslateOptions = { client?: TranslateClient; clock?: () => Date; limit?: number; runMs?: number; productIds?: readonly string[] }
+export type ProductTranslateOptions = { client?: TranslateClient; clock?: () => Date; limit?: number; runMs?: number; timer?: () => number; productIds?: readonly string[] }
 
 type Failures = Record<string, { hash: string; n: number; at: number }>
 type Candidate = { productId: string; locale: TargetLocale; stale: boolean; since: number; failures: number }
@@ -99,11 +104,12 @@ async function candidates(now: Date, productIds: readonly string[] | undefined, 
 }
 
 async function run(options: ProductTranslateOptions, lockLost: () => boolean): Promise<ProductTranslateJobResult> {
-  const deadline = Date.now() + (options.runMs ?? RUN_MS)
+  const timer = options.timer ?? Date.now
+  const deadline = timer() + (options.runMs ?? RUN_MS)
   if ((await getProductMasterMap()).translations !== 'ims') return { skipped: 'not_master' }
-  const summary: ProductTranslateSummary = { drafted: 0, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, unfinished: 0, gone: 0, waiting: 0, more: false, stopped: null }
+  const summary: ProductTranslateSummary = { drafted: 0, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, unbooked: 0, unfinished: 0, gone: 0, waiting: 0, more: false, stopped: null }
   const configured = await getTranslationConfig()
-  if (!configured.ok) return { ...summary, stopped: 'not_configured' }
+  if (!configured.ok) return { ...summary, stopped: configured.unreadable ? 'settings_unreadable' : 'not_configured' }
   // One configuration for the whole run: the model that is called is the one whose prices are booked.
   const { config } = configured
   const client = options.client ?? createTranslateClient({ apiKey: config.apiKey, model: config.model, timeoutMs: CALL_MS })
@@ -113,27 +119,28 @@ async function run(options: ProductTranslateOptions, lockLost: () => boolean): P
   const { found, failures, hashes, waiting } = await candidates(clock(), options.productIds, recorded)
   summary.waiting = waiting
   let written = JSON.stringify(recorded)
+  /** A record that cannot be written is counted, and the run goes on; the next write holds it too. */
   const keep = async () => {
     const value = JSON.stringify(failures)
     if (value === written) return
-    await db.setting.upsert({ where: { key: FAILURES_KEY }, create: { key: FAILURES_KEY, value }, update: { value } })
-    written = value
+    try {
+      await db.setting.upsert({ where: { key: FAILURES_KEY }, create: { key: FAILURES_KEY, value }, update: { value } })
+      written = value
+    } catch {
+      summary.errors += 1
+    }
   }
   let taken = 0
   for (const { productId, locale } of found) {
     if (taken >= limit) break
     if (lockLost()) summary.stopped = 'lock_lost'
-    else if (deadline - Date.now() < MIN_CALL_MS) summary.stopped = 'time'
+    else if (deadline - timer() < MIN_CALL_MS) summary.stopped = 'time'
     if (summary.stopped) break
     taken += 1
     const key = `${productId}:${locale}`
-    // Written at once: a run that dies must not pay for the same failures again.
-    const failed = async () => {
-      failures[key] = { hash: hashes.get(productId)!, n: (failures[key]?.n ?? 0) + 1, at: clock().getTime() }
-      await keep()
-    }
+    let failed = false
     try {
-      const result = await draftTranslation({ productId, locale, client, clock, config, approvedOnly: true, deadline, stop: lockLost })
+      const result = await draftTranslation({ productId, locale, client, clock, config, approvedOnly: true, deadline, timer, stop: lockLost, onUnbooked: () => { summary.unbooked += 1 } })
       if (result.ok) {
         summary[result.unchanged ? 'unchanged' : 'drafted'] += 1
         delete failures[key]
@@ -144,24 +151,29 @@ async function run(options: ProductTranslateOptions, lockLost: () => boolean): P
         if (result.tooLarge) summary.tooLarge += 1
         else summary.stopped = 'budget_spent'
         // Recorded also where it had already paid for something: it would be begun and paid again each day, ahead of those behind it.
-        if (result.tooLarge || result.spent) await failed()
+        failed = Boolean(result.tooLarge || result.spent)
       } else if (result.code === 'stopped') {
         if (result.why === 'stop') summary.stopped = 'lock_lost'
         else {
           summary.unfinished += 1
           if (result.why === 'time') summary.stopped = 'time'
           // One that had the whole run, or all the calls a draft may make, waits its turn behind the others.
-          if (result.why === 'calls' || taken === 1) await failed()
+          failed = result.why === 'calls' || taken === 1
         }
       } else if (result.code === 'model_error') {
         summary.modelErrors += 1
-        await failed()
+        failed = true
         if (summary.modelErrors >= MODEL_ERRORS) summary.stopped = 'model_error'
       } else summary.stopped = result.code
     } catch {
       // Nothing of the error is kept: it may hold the key or product text.
       summary.errors += 1
-      await failed()
+      failed = true
+    }
+    // Once for each, and written at once: a run that dies must not pay for the same failures again.
+    if (failed) {
+      failures[key] = { hash: hashes.get(productId)!, n: (failures[key]?.n ?? 0) + 1, at: clock().getTime() }
+      await keep()
     }
     if (summary.stopped) break
   }

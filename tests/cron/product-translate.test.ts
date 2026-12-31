@@ -3,21 +3,21 @@ import test, { mock } from 'node:test'
 
 process.env.CRON_SECRET = 'test-cron-secret-0123456789abcdef0123456789abcdef'
 
-const state = { on: true, locked: false, lockAsked: 0, released: 0, masters: 0, throws: false, maintenance: false }
+const state = { on: true, locked: false, lockAsked: 0, released: 0, masters: 0, throws: false, maintenance: false, master: 'woo' }
 
 mock.module('@/lib/cron-rate-limit', { namedExports: { enforceCronRateLimit: async () => null } })
 mock.module('@/lib/maintenance-mode', { namedExports: { getMaintenanceModeResponse: async () => (state.maintenance ? new Response('{}', { status: 503 }) : null) } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} } })
 mock.module('@/lib/db', { namedExports: { db: {} } })
 mock.module('@/lib/settings-store', { namedExports: { getSettingValue: async () => null } })
-mock.module('@/lib/domain/product-master/translate/settings', { namedExports: { translationSwitchesOn: async () => state.on, getTranslationConfig: async () => ({ ok: false, missing: [] }) } })
+mock.module('@/lib/domain/product-master/translate/settings', { namedExports: { translationSwitchesOn: async () => state.on, getTranslationConfig: async () => ({ ok: false, missing: [], unreadable: true }) } })
 mock.module('@/lib/domain/product-master/translate/draft', { namedExports: { MIN_CALL_MS: 5000, draftTranslation: async () => { throw new Error('not expected') } } })
 mock.module('@/lib/domain/product-master/settings', {
   namedExports: {
     getProductMasterMap: async () => {
       state.masters++
       if (state.throws) throw new Error('Quillfeather key sk-secret')
-      return { translations: 'woo' }
+      return { translations: state.master }
     },
   },
 })
@@ -32,7 +32,7 @@ mock.module('@/lib/db/pinned-advisory-lock', {
 
 const load = async () => (await import('@/app/api/cron/product-translate/route')).GET
 const request = (auth = `Bearer ${process.env.CRON_SECRET}`) => new Request('http://ims.example.invalid/api/cron/product-translate', { headers: { authorization: auth } })
-const reset = () => Object.assign(state, { on: true, locked: false, lockAsked: 0, released: 0, masters: 0, throws: false, maintenance: false })
+const reset = () => Object.assign(state, { on: true, locked: false, lockAsked: 0, released: 0, masters: 0, throws: false, maintenance: false, master: 'woo' })
 const call = async () => {
   const response = await (await load())(request())
   return { status: response.status, body: await response.json() }
@@ -61,6 +61,13 @@ test('a run already going is skipped; the lock is let go after a run', async () 
   assert.equal(state.released, 1)
 })
 
+test('settings that cannot be read are a stop of their own and a failed run', async () => {
+  reset()
+  state.master = 'ims'
+  const answer = await call()
+  assert.deepEqual([answer.status, answer.body.stopped, answer.body.drafted], [500, 'settings_unreadable', 0])
+})
+
 test('a run that throws is a failed run whose answer and log hold no error text', async () => {
   reset()
   state.throws = true
@@ -85,10 +92,12 @@ test('in maintenance mode the route runs nothing', async () => {
 test('the outcome: an aborted run, no setup and errors fail; a skip is skipped; a spent budget is ok', async () => {
   const { cronOutcome } = await import('@/lib/ops/cron-outcomes')
   const of = (result: object) => cronOutcome('product-translate', result as never)
-  const summary = { drafted: 1, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, unfinished: 0, gone: 0, waiting: 0, more: false, stopped: null }
+  const summary = { drafted: 1, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, unfinished: 0, gone: 0, waiting: 0, unbooked: 0, more: false, stopped: null }
   assert.equal(of(summary), 'ok')
   assert.equal(of({ ...summary, stopped: 'budget_spent' }), 'ok')
   assert.equal(of({ ...summary, stopped: 'not_configured' }), 'failed')
+  assert.equal(of({ ...summary, stopped: 'settings_unreadable' }), 'failed')
+  assert.equal(of({ ...summary, unbooked: 1 }), 'ok')
   assert.equal(of({ ...summary, stopped: 'model_error', modelErrors: 3 }), 'failed')
   assert.equal(of({ ...summary, modelErrors: 1 }), 'failed')
   assert.equal(of({ ...summary, errors: 1 }), 'failed')

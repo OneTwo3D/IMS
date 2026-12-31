@@ -176,7 +176,7 @@ type CartExpiryCronResult = CartExpiryCronSummary | { skipped: 'switch_off' } | 
 export type CartCheckoutRecoveryCronSummary = { completed: number; retried: number; flagged: number; expired: number; pendingResolved: number; failed: number }
 type CartCheckoutRecoveryCronResult = CartCheckoutRecoveryCronSummary | { skipped: 'switch_off' } | { aborted: 'run_failed' }
 // Written out here for the same reason. The route holds it to the job's own result.
-export type ProductTranslateCronSummary = { drafted: number; unchanged: number; locked: number; conflicts: number; tooLarge: number; modelErrors: number; errors: number; unfinished: number; gone: number; waiting: number; more: boolean; stopped: string | null }
+export type ProductTranslateCronSummary = { drafted: number; unchanged: number; locked: number; conflicts: number; tooLarge: number; modelErrors: number; errors: number; unbooked: number; unfinished: number; gone: number; waiting: number; more: boolean; stopped: string | null }
 type ProductTranslateCronResult = ProductTranslateCronSummary | { skipped: 'switch_off' | 'already_running' | 'not_master' } | { aborted: 'run_failed' }
 type InvoiceDocumentsCronResult = Ret<typeof runInvoiceDocumentSweep> & { health: Ret<typeof getInvoiceDocumentHealth> }
 type XeroChartSyncCronResult = Ret<typeof syncChartOfAccounts> | Skip
@@ -191,7 +191,7 @@ export const cronOutcomes = {
   // a skip by design; aborted: the run threw; errors, modelErrors, a product that no day's budget holds (tooLarge), or stopped for want of setup or a failing service: a failed run. A spent budget is the budget doing its work
   'product-translate': (r: ProductTranslateCronResult) => {
     const run = r as Partial<ProductTranslateCronSummary>
-    return from(r, 'aborted' in r || (run.errors ?? 0) > 0 || (run.modelErrors ?? 0) > 0 || (run.tooLarge ?? 0) > 0 || run.stopped === 'not_configured' || run.stopped === 'model_error' ? 'failed' : null)
+    return from(r, 'aborted' in r || (run.errors ?? 0) > 0 || (run.modelErrors ?? 0) > 0 || (run.tooLarge ?? 0) > 0 || run.stopped === 'not_configured' || run.stopped === 'settings_unreadable' || run.stopped === 'model_error' ? 'failed' : null)
   },
   // a skip by design; aborted: the run threw; failed: baskets that could not be expired or deleted
   'cart-expiry': (r: CartExpiryCronResult) => from(r, 'aborted' in r || ((r as Partial<CartExpiryCronSummary>).failed ?? 0) > 0 ? 'failed' : null),

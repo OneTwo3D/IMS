@@ -1105,9 +1105,9 @@ model ProductCopy {
   /// Of a translation: the English text has changed since.
   stale            Boolean   @default(false)
   lockedByPerson   Boolean   @default(false)
-  /// Of a machine draft: what the checks found (translate/qa.ts). Emptied by any later write that changes the text.
   /// Of a translation a person sent back to draft: the hash of the English text at that moment. It is drafted again only when the English differs.
   sentBackSourceHash String?
+  /// Of a machine draft: what the checks found (translate/qa.ts). Emptied by any later write that changes the text.
   findings         Json?
   version          Int       @default(1)
   approvedById     String?
@@ -1122,7 +1122,8 @@ model ProductCopy {
   @@map("product_copies")
 }
 
-/// Translations already paid for, by the hash of the MASKED English segment and of the language's style version (translate/memory.ts). Product text only.
+/// Translations already paid for, by the hash of the MASKED English segment and of the language's style version; also the parts refused twice, under a key of their own, with the finding's code
+/// in place of the translation (translate/memory.ts). Product text only.
 model TranslationMemoryEntry {
   id                 String   @id @default(cuid())
   sourceLocale       String

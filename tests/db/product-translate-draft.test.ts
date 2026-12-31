@@ -69,7 +69,7 @@ function fake(change: (id: string, text: string, call: number) => string | null 
   return { client, calls, sent: () => calls.flatMap((call) => call.segments.map((segment) => segment.text)) }
 }
 
-type More = { fresh?: boolean; approvedOnly?: boolean; deadline?: number; stop?: () => boolean; clock?: () => Date }
+type More = { fresh?: boolean; approvedOnly?: boolean; deadline?: number; timer?: () => number; stop?: () => boolean; clock?: () => Date }
 const NEXT_DAY = new Date('2031-05-05T10:00:00Z')
 const DAYS = ['2031-05-04', '2031-05-05']
 /** Paragraphs long enough that each is sent in a call of its own, all different. */
@@ -433,7 +433,7 @@ test('machine draft of a translation', { skip }, async (t) => {
     assert.equal((await copy(id))!.origin, 'imported')
   })
   const FAILURES = 'product_translation_failures'
-  const job = (ids: string[], client: TranslateClient, more: { limit?: number; now?: Date; runMs?: number } = {}) => runProductTranslateJob({ client, clock: () => more.now ?? NOW, limit: more.limit, runMs: more.runMs, productIds: ids })
+  const job = (ids: string[], client: TranslateClient, more: { limit?: number; now?: Date; runMs?: number; timer?: () => number } = {}) => runProductTranslateJob({ client, clock: () => more.now ?? NOW, limit: more.limit, runMs: more.runMs, timer: more.timer, productIds: ids })
   const done = async (result: ReturnType<typeof job>) => {
     const summary = await result
     assert.ok('drafted' in summary, JSON.stringify(summary))
@@ -571,23 +571,121 @@ test('machine draft of a translation', { skip }, async (t) => {
     await drafted(id, service.client)
   })
 
+  /** The time the deadline is measured by, moved by the test alone. */
+  const hand = () => {
+    let at = 0
+    return { timer: () => at, pass: (ms: number) => { at += ms } }
+  }
+
   await t.test('a draft stops between calls at its deadline or when told: nothing written, what was paid for remembered', async () => {
     const id = await product({ description: long(3) })
-    const deadline = Date.now() + 5400
+    const time = hand()
     const limits: number[] = []
     const slow: TranslateClient = async (request) => {
       limits.push(request.timeoutMs!)
-      await pause(600)
+      time.pass(120_000)
       return fake().client(request)
     }
-    const late = await refused(id, slow, 'stopped', { deadline })
-    assert.deepEqual([late.why, limits.length, limits[0]! <= 5400], ['time', 1, true])
+    const late = await refused(id, slow, 'stopped', { deadline: 200_000, timer: time.timer })
+    assert.deepEqual([late.why, limits], ['time', [200_000]])
     assert.equal(await copy(id), null)
     assert.ok((await db.translationMemoryEntry.count()) > 0)
     const service = fake()
     const told = await refused(id, service.client, 'stopped', { stop: () => service.calls.length >= 1 })
     assert.deepEqual([told.why, service.calls.length], ['stop', 1])
     assert.equal(await copy(id), null)
+  })
+
+  await t.test('no call and no reservation with less than 90 s left; with that much, the call is made', async () => {
+    const id = await product()
+    const service = fake()
+    const short = await refused(id, service.client, 'stopped', { deadline: 89_999, timer: () => 0 })
+    assert.deepEqual([short.why, service.calls.length, await spentOn(DAYS[0]!)], ['time', 0, BigInt(0)])
+    await drafted(id, service.client, { deadline: 90_000, timer: () => 0 })
+    assert.equal(service.calls.length, 1)
+  })
+
+  await t.test('a call cut off by the deadline keeps its reservation', async () => {
+    const id = await product()
+    const time = hand()
+    const failure = await refused(id, async () => {
+      time.pass(100_000)
+      throw new TranslateFailure('unknown')
+    }, 'stopped', { deadline: 100_000, timer: time.timer })
+    assert.equal(failure.why, 'time')
+    assert.ok((await spentOn(DAYS[0]!)) > BigInt(1000))
+  })
+
+  await t.test('a part refused twice is not asked for again until drafted again', async () => {
+    const text = '<p>Read the manual</p>'
+    const [first, second, third] = [await product({ name: 'Manual one', description: text }), await product({ name: 'Manual two', description: text }), await product({ name: 'Manual three', description: text })]
+    const bad = fake((_id, sent) => (sent.includes('manual') && sent.includes('Read') ? `${sent} www.evil.example` : after('DE', sent)))
+    await drafted(first, bad.client)
+    assert.equal(bad.sent().filter((sent) => sent.includes('Read')).length, 2)
+    const next = fake()
+    const result = await drafted(second, next.client)
+    assert.equal(next.sent().filter((sent) => sent.includes('Read')).length, 0)
+    assert.equal((await copy(second))!.description, text)
+    assert.ok(result.findings.some((finding) => finding.field === 'description' && finding.code === 'html_changed'))
+    const again = fake()
+    await drafted(second, again.client, { fresh: true })
+    assert.equal(again.sent().filter((sent) => sent.includes('Read')).length, 1)
+    assert.equal((await copy(second))!.description, '<p>DE Read the manual</p>')
+    const last = fake()
+    await drafted(third, last.client)
+    assert.equal((await copy(third))!.description, '<p>DE Read the manual</p>')
+  })
+
+  await t.test('the job: less than 90 s of the run left starts nothing', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const id = await product({ name: 'Short fitting' })
+    const service = fake()
+    const summary = await done(job([id], service.client, { runMs: 89_999, timer: () => 0 }))
+    assert.deepEqual([summary.stopped, summary.unfinished, service.calls.length, await spentOn(DAYS[0]!), summary.more], ['time', 0, 0, BigInt(0), true])
+  })
+
+  await t.test('the job: a lost lock stops the draft before its next call', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const id = await product({ name: 'Locked fitting', description: long(3) })
+    const { PRODUCT_TRANSLATE_LOCK_KEY } = await import('@/lib/db/advisory-locks')
+    const service = fake()
+    const summary = await done(job([id], async (request) => {
+      await db.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid::bigint = ${PRODUCT_TRANSLATE_LOCK_KEY}
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+      // Long enough for the lock's connection to report its end.
+      await pause(500)
+      return service.client(request)
+    }))
+    assert.deepEqual([summary.stopped, summary.drafted, service.calls.length], ['lock_lost', 0, 1])
+  })
+
+  await t.test('the job: a failure record that cannot be written is counted, recorded once, and the run goes on', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const id = await product({ name: 'Unrecorded fitting' })
+    await db.$executeRawUnsafe('CREATE SEQUENCE a7a_refuse_once')
+    await db.$executeRawUnsafe(`CREATE FUNCTION a7a_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW."key" = '${FAILURES}' AND nextval('a7a_refuse_once') = 1 THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`)
+    await db.$executeRawUnsafe('CREATE TRIGGER a7a_refuse BEFORE INSERT OR UPDATE ON "settings" FOR EACH ROW EXECUTE FUNCTION a7a_refuse()')
+    try {
+      let calls = 0
+      const summary = await done(job([id], async () => { calls += 1; throw new TranslateFailure('unknown') }, { limit: 1 }))
+      assert.deepEqual([summary.modelErrors, summary.errors, calls], [1, 1, 1])
+      assert.equal((JSON.parse(await failureRecord()) as Record<string, { n: number }>)[`${id}:de`]!.n, 1)
+    } finally {
+      await db.$executeRawUnsafe('DROP TRIGGER a7a_refuse ON "settings"')
+      await db.$executeRawUnsafe('DROP FUNCTION a7a_refuse()')
+      await db.$executeRawUnsafe('DROP SEQUENCE a7a_refuse_once')
+    }
+  })
+
+  await t.test('the job: a booking that fails is counted', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const id = await product({ name: 'Unbooked fitting' })
+    const summary = await done(job([id], async (request) => {
+      await db.productTranslationSpend.deleteMany({ where: { day: { in: DAYS } } })
+      return fake().client(request)
+    }))
+    assert.deepEqual([summary.drafted, summary.unbooked, summary.errors], [3, 3, 0])
   })
 
   await t.test('a draft makes only so many calls', async () => {
@@ -699,10 +797,11 @@ test('machine draft of a translation', { skip }, async (t) => {
   await t.test('the job: a draft the run had no time to finish is counted as unfinished, not as a model error', async () => {
     await db.setting.deleteMany({ where: { key: FAILURES } })
     const id = await product({ name: 'Endless fitting', description: long(3) })
+    const time = hand()
     const summary = await done(job([id], async (request) => {
-      await pause(600)
+      time.pass(120_000)
       return fake().client(request)
-    }, { runMs: 5400 }))
+    }, { runMs: 200_000, timer: time.timer }))
     assert.deepEqual([summary.stopped, summary.unfinished, summary.modelErrors, summary.drafted, summary.more], ['time', 1, 0, 0, true])
     assert.ok((await failureRecord()).includes(`${id}:de`))
   })

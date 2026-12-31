@@ -27,12 +27,12 @@ export type TranslationConfig = {
   /** US dollars per million tokens, above zero. No default: a price cannot be known without the model. */
   inputUsdPerMtok: string
   outputUsdPerMtok: string
-  /** US dollars a UTC day; the default only where none is stored. "0" where the stored value cannot be read or says nothing: nothing is then sent. */
+  /** US dollars a UTC day; the default only where none is stored. "0" where the stored value says nothing: nothing is then sent. */
   budgetUsd: string
 }
 
-/** What is stored, or the names of what is missing. */
-export async function getTranslationConfig(): Promise<{ ok: true; config: TranslationConfig } | { ok: false; missing: string[] }> {
+/** What is stored, or the names of what is missing. `unreadable`: reading it failed, which says nothing about what is stored; nothing may be sent then. */
+export async function getTranslationConfig(): Promise<{ ok: true; config: TranslationConfig } | { ok: false; missing: string[]; unreadable?: true }> {
   const read = async (key: string) => {
     try {
       return ((await getSettingValue(key)) ?? '').trim()
@@ -54,7 +54,7 @@ export async function getTranslationConfig(): Promise<{ ok: true; config: Transl
     if (stored === null) budgetUsd = DEFAULT_DAILY_BUDGET_USD
     else if (AMOUNT.test(stored.trim())) budgetUsd = stored.trim()
   } catch {
-    // Unreadable: nothing is sent.
+    return { ok: false, missing: [TRANSLATION_BUDGET_KEY], unreadable: true }
   }
   return { ok: true, config: { apiKey: apiKey!, model: model!, inputUsdPerMtok: input!, outputUsdPerMtok: output!, budgetUsd } }
 }
