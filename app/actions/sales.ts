@@ -2080,11 +2080,14 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       }
       // THE LINES ARE EDITED IN PLACE where they continue. A continued line keeps its row, so the WooCommerce line item id (externalLineItemId) a later storefront refund names, its fee kind and its other links survive the edit;
       // only a line the operator removed is deleted and only a line added in IMS is created (it has no storefront id). Deleting and recreating every line (the first version) orphaned every later itemised refund.
-      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true, warrantyReplacement: true }, orderBy: { id: 'asc' } })
+      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true, warrantyReplacement: true, giftCard: true }, orderBy: { id: 'asc' } })
       // A draft is held by nothing outside its own rows (no storefront id, no allocation, no document), so it is rewritten whole, as it always was.
       // One exception: a line a rejected or withdrawn return case names is continued, so that the case keeps its line.
       const continued = isDraft ? staying : matchContinuedOrderLines(existingLines, input.lines)
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
+      // A rewritten draft replaces rows: what each new one stands for keeps its gift-card flag (a continued row keeps its column).
+      const stoodFor = matchContinuedOrderLines(existingLines, input.lines)
+      const giftCardOf = (index: number) => existingLines.find((l) => l.id === stoodFor[index])?.giftCard ?? null
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
         if (lineId !== null) {
@@ -2116,7 +2119,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           ...(current._count.shoppingLinks > 0 && !isDraft && current.wcLineBaseline === null
             ? { wcLineBaseline: { totalForeign: Number(current.totalForeign), lines: existingLines.filter((l) => l.externalLineItemId !== null).map((l) => ({ externalLineItemId: l.externalLineItemId, qty: Number(l.qty), sku: l.sku })), wcLines: wcLinesAtEdit(current.wcSeenLines, existingLines) } as Prisma.InputJsonValue }
             : {}),
-          lines: { create: lineData.filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 })) },
+          lines: { create: lineData.flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0, giftCard: giftCardOf(index) }] : [])) },
         },
       })
 
@@ -5875,6 +5878,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
             sku: l.sku,
             description: l.description,
             qty: l.qty,
+            giftCard: l.giftCard,
             unitPriceForeign: l.unitPriceForeign,
             unitPriceBase: divideRoundedNumber(l.unitPriceForeign, fxRate, 6),
             discountStr: l.discountStr,

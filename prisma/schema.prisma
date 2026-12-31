@@ -2955,6 +2955,8 @@ model SalesOrderLine {
   /// Null on every goods line and on any fee line that carries no wclc marker. Identifies a fee line without
   /// inferring it from an empty SKU.
   wclcFeeKind     String?    @map("wclc_fee_kind")
+  /// Whether the line sold a gift card, from the shop's own line flag (or an operator's answer). Null: not recorded, read as an ordinary line.
+  giftCard        Boolean?   @map("gift_card")
   /// MIRRORED from the line item meta `_wc_label_customs_unit_value`: the operator-set per-unit customs value override, in the
   /// ORDER currency, exactly as WooCommerce holds it. Null when the line carries none (or an unusable one). Never recomputed.
   wcCustomsUnitValue Decimal? @db.Decimal(18, 6) @map("wc_customs_unit_value")

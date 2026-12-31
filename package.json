@@ -107,6 +107,7 @@
     "sales:invoicing-state:recompute": "tsx scripts/recompute-invoicing-state.ts",
     "refunds:basis:backfill": "tsx scripts/backfill-refund-basis.ts",
     "refunds:shop-date:backfill": "tsx scripts/backfill-refund-shop-dates.ts",
+    "sales:gift-card-lines:backfill": "tsx scripts/backfill-gift-card-lines.ts",
     "wc:hand-linked-warehouse-state:backfill": "tsx scripts/backfill-hand-linked-warehouse-state.ts",
     "grir:opening-balance": "tsx scripts/grir-opening-balance.ts",
     "allocated:opening-journal": "tsx scripts/allocated-opening-journal.ts",

@@ -111,6 +111,8 @@ export async function resolveGiftCardLineAction(salesOrderId: string, externalLi
         create: { ...key, isGiftCard, resolvedByUserId: session.user.id },
         update: { isGiftCard, resolvedByUserId: session.user.id, resolvedAt: new Date() },
       })
+      // The order line says so too (an answer is only taken while the shop's own flag is unreadable): sales reports read the line.
+      await tx.salesOrderLine.updateMany({ where: { orderId: salesOrderId, externalLineItemId }, data: { giftCard: isGiftCard } })
       await logActivityInTransaction(tx, {
         userId: session.user.id,
         entityType: 'SALES_ORDER',

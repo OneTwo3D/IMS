@@ -8,6 +8,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { businessDateYmd } from '@/lib/business-date'
 import { salesInvoiceDocumentDay } from '@/lib/domain/accounting/document-date'
 import { readWcLineCustomsUnitValue } from './duty-tax-mirror'
+import { currentGiftCardStoreIdentity, loadGiftCardLineResolutions } from './gift-card-line-resolution'
 import { mirrorIossFromRegime } from './duty-tax-regime-mirror'
 import { heldOrderInvoiceObligation } from './held-order-invoice-obligation'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, laterCursor, statusListCovers, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
@@ -46,7 +47,7 @@ import { drainDeferredWcOrderDivergences, noteDrainOutcome, rerunDeferredWcOrder
 import {
   mapWcAddress, upsertCustomer, mapWcLineItems, logWcUnmatchedLines,
   mapWcFeeLines, readWclcOrderComponents, mapWcShipping, resolveWcTaxRateById, findMappedWcTaxRate, collectingUnmappedWcRates, getFxRateToBase, isMissingFxRateError,
-  readWcCustomerVat, resolveWcOrderLevelDiscount,
+  readWcCustomerVat, resolveWcOrderLevelDiscount, readWcGiftCardFlag,
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
@@ -1848,9 +1849,11 @@ async function updateExistingWcOrderCore(
       for (const item of wcOrder.line_items) {
         // A line item that carries no meta list says nothing about the override: leave the stored value alone.
         if (typeof item?.id !== 'number' || !Array.isArray(item.meta_data)) continue
+        // The gift-card flag too, where the delivery gives one: silence never clears what is stored (an operator's answer included).
+        const giftCard = readWcGiftCardFlag(item)
         await tx.salesOrderLine.updateMany({
           where: { orderId, externalLineItemId: item.id },
-          data: { wcCustomsUnitValue: readWcLineCustomsUnitValue(item) },
+          data: { wcCustomsUnitValue: readWcLineCustomsUnitValue(item), ...(giftCard === null ? {} : { giftCard }) },
         })
       }
     }
@@ -4130,6 +4133,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // Both settings empty (the default) stamps nothing.
     const warrantySettings = await readWarrantySettings(db)
     const orderHasWarrantyCoupon = orderHasWarrantyCoupon_((wcOrder.coupon_lines ?? []).map((c) => String(c.code ?? '')), warrantySettings.codes)
+    // An operator's gift-card answer fills a line whose flag the shop does not give (gift-card-line-resolution.ts).
+    const giftCardAnswers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrder.id))
     const lineData = mappedLines.map((l, idx) => {
       const resolved = lineTaxResolved[idx]
       const netForeign = toDecimal(l.qty).mul(l.unitPriceForeign).sub(l.discountAmount)
@@ -4145,6 +4150,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         externalFeeItemId: l.externalFeeItemId ?? null,
         wclcFeeKind: l.wclcFeeKind ?? null,
         wcCustomsUnitValue: l.wcCustomsUnitValue ?? null,
+        giftCard: l.giftCard ?? (l.externalLineItemId != null ? giftCardAnswers.get(l.externalLineItemId) ?? null : null),
         sku: l.sku,
         description: l.description,
         qty: l.qty,
