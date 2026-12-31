@@ -27,7 +27,7 @@ export type TranslationConfig = {
   /** US dollars per million tokens, above zero. No default: a price cannot be known without the model. */
   inputUsdPerMtok: string
   outputUsdPerMtok: string
-  /** US dollars a UTC day. "0" where the stored value cannot be read: nothing is then sent. */
+  /** US dollars a UTC day; the default only where none is stored. "0" where the stored value cannot be read or says nothing: nothing is then sent. */
   budgetUsd: string
 }
 
@@ -40,14 +40,21 @@ export async function getTranslationConfig(): Promise<{ ok: true; config: Transl
       return '' // A value that cannot be decrypted is no value; the error could hold it.
     }
   }
-  const [apiKey, model, input, output, budget] = await Promise.all(
-    [TRANSLATION_API_KEY_KEY, TRANSLATION_MODEL_KEY, TRANSLATION_INPUT_PRICE_KEY, TRANSLATION_OUTPUT_PRICE_KEY, TRANSLATION_BUDGET_KEY].map(read),
+  const [apiKey, model, input, output] = await Promise.all(
+    [TRANSLATION_API_KEY_KEY, TRANSLATION_MODEL_KEY, TRANSLATION_INPUT_PRICE_KEY, TRANSLATION_OUTPUT_PRICE_KEY].map(read),
   )
   const price = (value: string) => AMOUNT.test(value) && Number(value) > 0
   const missing = [
     !apiKey && TRANSLATION_API_KEY_KEY, !model && TRANSLATION_MODEL_KEY, !price(input!) && TRANSLATION_INPUT_PRICE_KEY, !price(output!) && TRANSLATION_OUTPUT_PRICE_KEY,
   ].filter((key): key is string => Boolean(key))
   if (missing.length > 0) return { ok: false, missing }
-  const budgetUsd = budget === '' ? DEFAULT_DAILY_BUDGET_USD : AMOUNT.test(budget!) ? budget! : '0'
+  let budgetUsd = '0'
+  try {
+    const stored = await getSettingValue(TRANSLATION_BUDGET_KEY)
+    if (stored === null) budgetUsd = DEFAULT_DAILY_BUDGET_USD
+    else if (AMOUNT.test(stored.trim())) budgetUsd = stored.trim()
+  } catch {
+    // Unreadable: nothing is sent.
+  }
   return { ok: true, config: { apiKey: apiKey!, model: model!, inputUsdPerMtok: input!, outputUsdPerMtok: output!, budgetUsd } }
 }

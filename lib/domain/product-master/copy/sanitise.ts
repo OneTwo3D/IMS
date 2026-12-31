@@ -78,7 +78,7 @@ const OLD_NAMES: ReadonlySet<string> = new Set([...LATIN1.split(' '), 'amp', 'lt
 const C1 = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ'
 
 /** In text a browser reads the old names without a semicolon ("&nbsp x"); in an attribute they are left as written. */
-function decodeEntities(value: string, inText = false): string {
+export function decodeEntities(value: string, inText = false): string {
   return value.replace(/&(#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[a-zA-Z][a-zA-Z0-9]{0,31};?)/g, (whole, body: string) => {
     if (body[0] !== '#') {
       const full = body.endsWith(';') ? ENTITIES.get(body.slice(0, -1)) : undefined

@@ -11,7 +11,8 @@ import type { TargetLocale } from './glossary'
  * is asked for: the prices in the settings are those of the one configured.
  */
 export type TranslateSegment = { id: string; text: string }
-export type TranslateRequest = { system: string; segments: TranslateSegment[]; locale: TargetLocale; maxOutputTokens: number }
+/** `timeoutMs`: what is left for this call, where that is less than the client's own limit. */
+export type TranslateRequest = { system: string; segments: TranslateSegment[]; locale: TargetLocale; maxOutputTokens: number; timeoutMs?: number }
 export type TranslateAnswer = { segments: TranslateSegment[]; inputTokens: number; outputTokens: number }
 export type TranslateClient = (request: TranslateRequest) => Promise<TranslateAnswer>
 
@@ -57,10 +58,21 @@ function segmentsOf(text: string): TranslateSegment[] | null {
 const REFUSED = new Set([400, 409, 413, 422, 429, 529])
 const CONFIGURATION = new Set([401, 403, 404])
 
+/** Given to the SDK, which would otherwise take ANTHROPIC_BASE_URL from the environment. */
+const SERVICE = 'https://api.anthropic.com'
+/** The only headers that leave. The SDK adds what ANTHROPIC_CUSTOM_HEADERS holds, also over the key, so they are not passed through. */
+const SENT_HEADERS = ['accept', 'content-type', 'anthropic-version']
+
 /** `fetch`: the transport, for tests. */
-export function createTranslateClient({ apiKey, model, timeoutMs, fetch }: { apiKey: string; model: string; timeoutMs: number; fetch?: typeof globalThis.fetch }): TranslateClient {
-  // `authToken: null` and a silent logger: nothing but the configured key is sent, and nothing of a request is printed, whatever the environment says.
-  const api = new Anthropic({ apiKey, authToken: null, maxRetries: 0, timeout: timeoutMs, logLevel: 'off', fetch })
+export function createTranslateClient({ apiKey, model, timeoutMs, fetch = globalThis.fetch }: { apiKey: string; model: string; timeoutMs: number; fetch?: typeof globalThis.fetch }): TranslateClient {
+  const send: typeof globalThis.fetch = (url, init) => {
+    const given = new Headers(init?.headers)
+    const headers = new Headers({ 'x-api-key': apiKey })
+    for (const name of SENT_HEADERS) if (given.has(name)) headers.set(name, given.get(name)!)
+    return fetch(url, { ...init, headers })
+  }
+  // `authToken: null` and a silent logger: nothing of a request is printed, whatever the environment says.
+  const api = new Anthropic({ apiKey, authToken: null, baseURL: SERVICE, maxRetries: 0, timeout: timeoutMs, logLevel: 'off', fetch: send })
   return async (request) => {
     let response: Anthropic.Message
     try {
@@ -70,7 +82,7 @@ export function createTranslateClient({ apiKey, model, timeoutMs, fetch }: { api
         system: request.system,
         output_config: { format: { type: 'json_schema', schema: SCHEMA } },
         messages: [{ role: 'user', content: userContent(request) }],
-      }, { signal: AbortSignal.timeout(timeoutMs) })
+      }, { signal: AbortSignal.timeout(Math.min(timeoutMs, request.timeoutMs ?? timeoutMs)) })
     } catch (error) {
       const status = error instanceof Anthropic.APIError ? error.status : undefined
       throw new TranslateFailure(status === undefined ? 'unknown' : CONFIGURATION.has(status) ? 'not_configured' : REFUSED.has(status) ? 'refused' : 'unknown')

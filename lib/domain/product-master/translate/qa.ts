@@ -69,7 +69,8 @@ const FORMAL: Readonly<Record<TargetLocale, (target: string, source: string) => 
     const possessive = target.match(word('sus?', 'iu'))
     return possessive && word('you|your|yours', 'iu').test(source) && !word('tú|tu|tus|te|ti|contigo', 'iu').test(target) ? possessive[0] : null
   },
-  fr: (target) => (target.match(word('tu|toi|te|ton|ta|tes|Tu|Toi|Te|Ton|Ta|Tes')) ?? target.match(/(?<![\p{L}\p{N}-])[tT]['’](?=\p{L})/u))?.[0] ?? null,
+  // "tu", "toi" and "te" also behind a hyphen ("Peux-tu", "Assure-toi").
+  fr: (target) => (target.match(/(?<![\p{L}\p{N}'’])(?:tu|toi|te|Tu|Toi|Te)(?![\p{L}\p{N}-])/u) ?? target.match(word('ton|ta|tes|Ton|Ta|Tes')) ?? target.match(/(?<![\p{L}\p{N}-])[tT]['’](?=\p{L})/u))?.[0] ?? null,
 }
 
 /** Short texts are often the same in both languages ("Hotend", "Filament"): only prose of this length is judged. */
@@ -102,21 +103,30 @@ function markupOf(html: string): string {
   return (html.match(/<\/?[a-zA-Z][^<>]*>/g) ?? []).map((tag) => tag.replace(/(\s(?:alt|title)=)"[^"]*"/g, '$1""')).sort().join('')
 }
 
+/** The link targets of a description, in the order they stand. */
+const links = (html: string): string[] => [...html.matchAll(/<a\s[^<>]*?href="([^"]*)"/gi)].map((match) => match[1]!)
+/** The same links, but not in the same order: languages may rightly reorder, so this refuses nothing. */
+export function linksReordered(source: string, target: string): boolean {
+  const [from, to] = [links(source), links(target)]
+  return from.join(' ') !== to.join(' ') && [...from].sort().join(' ') === [...to].sort().join(' ')
+}
+
 /** Every finding of a translation of the whole copy, by field. A field the English copy leaves empty is not judged. */
 export function checkTranslation(source: CopyFields, target: CopyFields, locale: TargetLocale, glossary: MaskWords): QaFinding[] {
   const findings: QaFinding[] = []
-  const check = (field: QaField, from: string | null, to: string | null, row?: number) => {
+  const check = (field: QaField, from: string | null, to: string | null, row?: number, part?: string) => {
     if (!from) return
     const problems = checkText({ source: from, target: to ?? '', locale, glossary })
     if ((field === 'description' || field === 'shortDescription') && to !== null && markupOf(from) !== markupOf(to)) problems.push({ code: 'html_changed', detail: 'The markup differs from the English text.' })
-    for (const problem of problems) findings.push({ field, ...(row === undefined ? {} : { row }), ...problem })
+    else if (to !== null && linksReordered(from, to)) problems.push({ code: 'html_changed', detail: 'The links are in another order than in English. Check that each goes with its words.' })
+    for (const problem of problems) findings.push({ field, ...(row === undefined ? {} : { row }), ...problem, ...(part ? { detail: `${part}: ${problem.detail}` } : {}) })
   }
   check('name', source.name, target.name)
   check('shortDescription', source.shortDescription, target.shortDescription)
   check('description', source.description, target.description)
   source.specs.forEach((row, index) => {
-    check('specs', row.label, target.specs[index]?.label ?? null, index + 1)
-    check('specs', row.value, target.specs[index]?.value ?? null, index + 1)
+    check('specs', row.label, target.specs[index]?.label ?? null, index + 1, 'Label')
+    check('specs', row.value, target.specs[index]?.value ?? null, index + 1, 'Value')
   })
   check('seo.titleOverride', source.seo.titleOverride, target.seo.titleOverride)
   check('seo.description', source.seo.description, target.seo.description)

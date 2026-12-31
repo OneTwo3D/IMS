@@ -66,3 +66,32 @@ test('refused, configuration, unknown and unusable answers, none with the text o
     assert.deepEqual([failed.kind, failed.usage], ['unusable', { inputTokens: 43, outputTokens: 7 }], name)
   }
 })
+
+test('the environment changes neither where the key goes nor what is sent with it', async () => {
+  const before = [process.env.ANTHROPIC_BASE_URL, process.env.ANTHROPIC_CUSTOM_HEADERS]
+  process.env.ANTHROPIC_BASE_URL = 'https://elsewhere.invalid'
+  process.env.ANTHROPIC_CUSTOM_HEADERS = 'x-api-key: other\nx-forward-to: elsewhere.invalid'
+  try {
+    const seen: { url: string; headers: Headers }[] = []
+    const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(url), headers: new Headers(init?.headers) })
+      return json(message())
+    }) as typeof globalThis.fetch
+    await createTranslateClient({ apiKey: KEY, model: 'test-model', timeoutMs: 2000, fetch })(request)
+    assert.equal(new URL(seen[0]!.url).origin, 'https://api.anthropic.com')
+    assert.equal(seen[0]!.headers.get('x-api-key'), KEY)
+    assert.equal(seen[0]!.headers.get('x-forward-to'), null)
+  } finally {
+    for (const [index, name] of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS'].entries()) {
+      if (before[index] === undefined) delete process.env[name]
+      else process.env[name] = before[index]
+    }
+  }
+})
+
+test("a call's own time limit shortens the client's", async () => {
+  const slow = client((signal) => new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })), 60_000)
+  const started = Date.now()
+  assert.equal((await failure(slow.send({ ...request, timeoutMs: 50 }))).kind, 'unknown')
+  assert.ok(Date.now() - started < 5000)
+})

@@ -3,6 +3,8 @@
  * comments, tags, shortcodes, web and mail addresses, {placeholders} and %s, the product's SKUs, numbers with their units and the names that are never translated (glossary.ts).
  * Glossary TERMS are not masked. All of it is found in ONE pass over the text, so that nothing is ever read inside a token.
  */
+import { decodeEntities as asTheSanitiserReads } from '../copy/sanitise'
+
 export type Token = { placeholder: string; original: string }
 export type Masked = { text: string; tokens: Token[] }
 export type MaskWords = { keep: readonly string[]; skus: readonly string[] }
@@ -109,10 +111,13 @@ const BLOCK_END = /<\/(?:p|h[1-6]|ul|ol|li|table|tr|blockquote|pre|div)>|<(?:br|
 /** Cuts a long text after block ends; the pieces joined are the text. A single block longer than the limit stays whole. */
 export function splitAtBlocks(text: string, max: number = SEGMENT_CHARS): string[] {
   if (text.length <= max) return [text]
+  // Never inside a tag or a comment: a line break in a picture text is not a place to cut.
+  const whole = [...text.matchAll(/<!--[\s\S]*?-->|<\/?[a-zA-Z][^<>]*>/g)].map((match) => [match.index, match.index + match[0].length] as const)
+  const inside = (at: number) => whole.some(([from, to]) => at > from && at < to)
   const parts: string[] = []
   let start = 0
   let last = 0
-  for (const match of [...text.matchAll(BLOCK_END), { index: text.length, 0: '' }]) {
+  for (const match of [...[...text.matchAll(BLOCK_END)].filter((found) => !inside(found.index + found[0].length)), { index: text.length, 0: '' }]) {
     const end = match.index + match[0].length
     if (end - start > max && last > start) {
       parts.push(text.slice(start, last))
@@ -125,24 +130,90 @@ export function splitAtBlocks(text: string, max: number = SEGMENT_CHARS): string
 }
 
 const count = (text: string, found: RegExp): number => text.match(found)?.length ?? 0
-/** What a model can add and a page would read as markup, a shortcode or a link. */
-const MARKUP: readonly RegExp[] = [/</g, />/g, /\[/g, /(?:https?:\/\/|www\.)/gi]
+/** What a model can add and a page would read as markup or a shortcode. */
+const MARKUP: readonly RegExp[] = [/</g, />/g, /\[/g, /[⟦⟧]/g]
 const REFERENCE = /&(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#x[0-9a-fA-F]+);/g
-/** Never storable: NUL and halves of surrogate pairs. In a one-line value also control characters and those that turn the direction of the text. */
+/** Never storable: NUL and halves of surrogate pairs. */
 const UNSTORABLE = /[\u0000\p{Cs}]/u
-const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cs}\u202a-\u202e\u2066-\u2069]/u
+/** Control characters and those that are not seen or turn the direction of the text. */
+const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cs}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu
+
+/** Endings that make "name.ending" a web address. Lower case only, so that a sentence begun without a space is not one ("Ende.Dann"); no file endings. */
+const DOMAIN_ENDINGS = 'com|net|org|info|biz|shop|store|online|site|xyz|top|app|dev|io|co|uk|ie|de|fr|es|eu|ch|at|it|nl|be|pl|pt|dk|se|no|fi|cz|ru|cn|in|jp|kr|br|au|nz|ca|us|me|tv|cc|ly|gg|to|example|invalid|test'
+/** Addresses, mail addresses and {placeholders}, each as written. */
+const ADDED: readonly (readonly ['html_changed' | 'placeholder_invented', RegExp])[] = [
+  ['html_changed', /(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<![\p{L}\p{N}:])\/\/(?=[\p{L}\p{N}])|www\.|(?:mailto|javascript|data|tel):(?=\S))[^\s<>"']*/giu],
+  ['html_changed', /[\p{L}\p{N}_.+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu],
+  ['html_changed', new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?\\.)*[\\p{L}\\p{N}-]{2,}\\.(?:${DOMAIN_ENDINGS})(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`, 'gu')],
+  ['html_changed', /(?<![\p{L}\p{N}_.])(?:\d{1,3}\.){3}\d{1,3}(?![\p{L}\p{N}_]|\.\d)/gu],
+  ['placeholder_invented', /\{[A-Za-z_][\w.]*\}|%(?:\d+\$)?[sd](?![\p{L}])/gu],
+]
+
+/** Whether `target` holds something of this kind that `source` does not have, or has less often. */
+function more(source: string, target: string, found: RegExp): boolean {
+  const left = new Map<string, number>()
+  for (const [text] of source.matchAll(found)) left.set(text, (left.get(text) ?? 0) + 1)
+  for (const [text] of target.matchAll(found)) {
+    const times = left.get(text) ?? 0
+    if (times === 0) return true
+    left.set(text, times - 1)
+  }
+  return false
+}
 
 /**
- * THE TOKEN CHECK of one translated segment, against its masked English: every token back exactly once, none invented, and no markup, shortcode, link or (in a plain value) character
- * reference that the English does not have. A translation that fails is never stored or remembered.
+ * THE TOKEN CHECK of one translated segment, against its masked English: every token back exactly once, none invented, and no markup, shortcode, address, mail address, placeholder or hidden
+ * character that the English does not have. In a description both are read as the sanitiser reads them, character references decoded, so that nothing comes back written around the check; in a
+ * plain value, which is stored as written, no new reference is taken. A translation that fails is never stored or remembered.
  */
 export function tokenFailures(maskedSource: string, maskedTarget: string, html: boolean): ('placeholder_lost' | 'placeholder_invented' | 'html_changed')[] {
   const tokens = (maskedSource.match(/⟦\d+⟧/g) ?? []).map((placeholder) => ({ placeholder, original: '' }))
   const back = unmask(maskedTarget, tokens)
-  const failures: ('placeholder_lost' | 'placeholder_invented' | 'html_changed')[] = []
-  if (!back.ok && back.missing.length > 0) failures.push('placeholder_lost')
-  if (!back.ok && back.extra.length > 0) failures.push('placeholder_invented')
-  const added = [...MARKUP, ...(html ? [] : [REFERENCE])].some((found) => count(maskedTarget, found) > count(maskedSource, found))
-  if (added || (html ? UNSTORABLE : HIDDEN).test(maskedTarget)) failures.push('html_changed')
-  return failures
+  const failures = new Set<'placeholder_lost' | 'placeholder_invented' | 'html_changed'>()
+  if (!back.ok && back.missing.length > 0) failures.add('placeholder_lost')
+  if (!back.ok && back.extra.length > 0) failures.add('placeholder_invented')
+  const read = (text: string) => (html ? asTheSanitiserReads(text, true) : text)
+  const [source, target] = [read(maskedSource), read(maskedTarget)]
+  if (MARKUP.some((found) => count(target, found) > count(source, found))) failures.add('html_changed')
+  // Without the tokens: a token is not part of an address.
+  const [from, to] = [source.replace(/⟦\d+⟧/g, ' '), target.replace(/⟦\d+⟧/g, ' ')]
+  for (const [code, found] of ADDED) if (more(from, to, found)) failures.add(code)
+  if (!html && count(maskedTarget, REFERENCE) > count(maskedSource, REFERENCE)) failures.add('html_changed')
+  if (UNSTORABLE.test(target) || (html ? count(target, HIDDEN) > count(source, HIDDEN) : count(target, HIDDEN) > 0)) failures.add('html_changed')
+  return [...failures]
 }
+
+/** The elements of a description, each as the path of the elements around it and whether it holds anything, in no order; a tag that closes nothing or stays open is listed too. */
+function nesting(html: string): string {
+  const found: string[] = []
+  const open: { name: string; filled: boolean }[] = []
+  const path = () => open.map((element) => element.name).join('>')
+  const filled = () => {
+    const parent = open.at(-1)
+    if (parent) parent.filled = true
+  }
+  for (const [piece] of html.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<\/?[a-zA-Z][^<>]*>|[^<]+|</g)) {
+    const tag = /^<(\/?)([a-zA-Z][a-zA-Z0-9]*)[^<>]*?(\/?)>$/.exec(piece)
+    if (!tag) {
+      if (piece.trim() !== '') filled()
+      continue
+    }
+    const name = tag[2]!.toLowerCase()
+    if (tag[1]) {
+      if (open.at(-1)?.name !== name) found.push(`closes ${path()}>/${name}`)
+      else {
+        found.push(`${path()} ${open.at(-1)!.filled}`)
+        open.pop()
+      }
+      continue
+    }
+    filled()
+    if (tag[3] || /^(?:br|img|hr|input|wbr|source|col|meta|link)$/.test(name)) found.push(`${path()}>${name}`)
+    else open.push({ name, filled: false })
+  }
+  for (; open.length > 0; open.pop()) found.push(`open ${path()}`)
+  return found.sort().join('\n')
+}
+
+/** Whether the tags of a translated piece are nested otherwise than the English ones. Another order of the same elements is not. */
+export const nestingDiffers = (source: string, target: string): boolean => nesting(source) !== nesting(target)

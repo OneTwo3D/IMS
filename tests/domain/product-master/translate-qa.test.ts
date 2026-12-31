@@ -82,3 +82,25 @@ test('a picture text inside a description is checked too', () => {
   const findings = checkTranslation(source, fields({ name: 'Messingdüse', description: '<p><img src="/a.png" alt="Packung mit 9"></p>', specs: [{ label: 'Packung', value: '5 Stück' }] }), 'de', glossary)
   assert.deepEqual(findings.map((finding) => [finding.field, finding.code]), [['description', 'number_changed']])
 })
+
+test('French "tu", "toi" and "te" are seen behind a hyphen too', () => {
+  for (const text of ['Peux-tu le monter ?', 'Assure-toi que la buse est froide.', 'Règle-toi là-dessus.']) assert.ok(codes('Can you mount it?', text, 'fr').includes('address_form'), text)
+})
+
+const copy = (description: string, specs: CopyFields['specs'] = []): CopyFields => ({
+  name: 'N', slug: 'n', shortDescription: null, description, specs,
+  seo: { titleOverride: null, description: null, shareImageMediaId: null, noindex: false, canonicalOverride: null, focusKeyphrase: null },
+})
+
+test('links in another order are a finding', () => {
+  const english = copy('<p><a href="/one">first manual</a> <a href="/two">second manual</a></p>')
+  const swapped = copy('<p><a href="/two">erste Anleitung</a> <a href="/one">zweite Anleitung</a></p>')
+  const findings = checkTranslation(english, swapped, 'de', glossary)
+  assert.ok(findings.some((finding) => finding.code === 'html_changed' && /order/.test(finding.detail)), JSON.stringify(findings))
+  assert.deepEqual(checkTranslation(english, english, 'de', glossary).filter((finding) => finding.code === 'html_changed'), [])
+})
+
+test('a finding of a specification says whether it is the label or the value', () => {
+  const findings = checkTranslation(copy('', [{ label: 'Weight 5', value: '7 pieces' }]), copy('', [{ label: 'Gewicht 6', value: '8 Stück' }]), 'de', glossary)
+  assert.deepEqual(findings.map((finding) => finding.detail.split(':')[0]), ['Label', 'Value'])
+})
