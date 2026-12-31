@@ -4,13 +4,13 @@ import { Prisma, type ProductCopy } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
-import { slugFrom } from '../import/content'
 import { groupOfField, type ProductMasterMap } from '../groups'
 import { getProductMasterMap, mastersIn } from '../settings'
 import type { TargetLocale } from '../translate/glossary'
 import type { QaFinding } from '../translate/qa'
 import { translationSwitchesOn } from '../translate/settings'
 import { safePublicAddress, sanitiseDescriptionHtml } from './sanitise'
+import { slugFrom } from './slug'
 import {
   COPY_FIELD_KEYS,
   SEO_FIELD_KEYS,

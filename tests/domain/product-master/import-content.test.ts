@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { lossesOf, replaceEmbeds, slugFrom } from '@/lib/domain/product-master/import/content'
+import { slugFrom } from '@/lib/domain/product-master/copy/slug'
+import { lossesOf, replaceEmbeds } from '@/lib/domain/product-master/import/content'
 
 /** What the shop's text becomes on the way in, apart from the sanitiser (import/content.ts). */
 

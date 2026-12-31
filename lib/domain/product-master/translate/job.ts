@@ -72,7 +72,7 @@ async function candidates(now: Date, productIds: readonly string[] | undefined, 
       const key = `${source.productId}:${locale}`
       const copy = stored.get(key)
       // Of an out of date copy the stored hash is not the English one, which is all heldByPerson asks of it.
-      if (copy && (!copy.stale || heldByPerson(copy, null))) continue
+      if (copy && (!copy.stale || heldByPerson(copy, ''))) continue
       const before = recorded[key]
       const failed = before && before.hash === sourceHashOf(fieldsOf(source)) ? before : undefined
       if (failed) {

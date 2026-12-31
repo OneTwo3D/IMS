@@ -85,23 +85,6 @@ export function replaceEmbeds(html: string, shopHosts: readonly string[]): { htm
   return { html: out.join(''), kept, leftOut }
 }
 
-/** A slug as the IMS takes it (a-z, 0-9, hyphens, at most 200), from the shop's, which may hold other letters percent-encoded or underscores. */
-export function slugFrom(text: string): string {
-  let decoded = text
-  try {
-    decoded = decodeURIComponent(text)
-  } catch {
-    // Not percent-encoded after all.
-  }
-  return decoded
-    .toLowerCase()
-    .replaceAll('ß', 'ss').replaceAll('æ', 'ae').replaceAll('œ', 'oe').replaceAll('ø', 'o')
-    .normalize('NFKD').replace(/\p{M}/gu, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .slice(0, 200)
-    .replace(/^-+|-+$/g, '')
-}
-
 const BLOCK_TAGS = /<\/?(?:address|article|aside|blockquote|br|caption|center|dd|details|div|dl|dt|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul)(?![a-z0-9_-])[^>]{0,4000}>/gi
 /** What the sanitiser writes, and what it writes as one of those: a difference in their number is its own bookkeeping, not a loss. `div` and `span` carry nothing a reader sees. */
 const KNOWN = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'strong', 'b', 'em', 'i', 'a', 'table', 'caption', 'thead', 'tbody', 'tr', 'th', 'td', 'br', 'img', 'pre', 'code', 'blockquote', 'sup', 'sub', 'del', 'hr', 'figcaption', 'div', 'span'])
