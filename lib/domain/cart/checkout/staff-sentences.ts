@@ -112,6 +112,10 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     text: 'The order could not be made: it sells a gift card, which is money owed to its holder, and the account for that is not set or is the Sales account (Gift Card Sales (gift cards sold), under Integrations, Xero, Accounts). Set it, then try again.',
     retry: true,
   },
+  invoice_gift_card_taxed: {
+    text: 'The order could not be made: a gift card line carries VAT, and a gift card is invoiced without VAT. Refund the payment at the payment provider, or make the order by hand.',
+    retry: false,
+  },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },
   regime_disagrees: {
     text: 'The order could not be made: its VAT scheme does not come out as it was priced, which can be a changed tax rate. Trying again can help once that is put right.',

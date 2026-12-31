@@ -2052,7 +2052,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
       // A rewritten draft replaces rows: what each new one stands for keeps its gift-card flag (a continued row keeps its column).
       const stoodFor = matchContinuedOrderLines(existingLines, input.lines)
-      const giftCardOf = (index: number) => existingLines.find((l) => l.id === stoodFor[index])?.giftCard ?? null
+      // A line that stands for no stored one (a second line of a product added in the form) is a card line where a line of its product on this order is one.
+      const cardProducts = new Set(existingLines.flatMap((l) => (l.giftCard === true && l.productId ? [l.productId] : [])))
+      const giftCardOf = (index: number) => existingLines.find((l) => l.id === stoodFor[index])?.giftCard ?? (cardProducts.has(lineData[index]!.productId!) ? true : null)
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
         if (lineId !== null) {
@@ -5432,6 +5434,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     await lockOrderNamedTaxRate(tx, so.taxRateName, { lineRateIds: so.lines.map((l) => l.taxRateId), allowMissing: !cloneNameWasActive })
     const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId))
     // A clone is numbered like any manual order. It has always started from "SO-" whatever the configured prefix, so the default keeps doing that; a pattern set in Settings applies to it like to every other manual order.
+    const giftCardStamp = clonedGiftCardStamp(so.euVatRegimeBasis)
     return tx.salesOrder.create({
       data: {
         orderNumber: ref,
@@ -5463,7 +5466,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         // the column default it read an inclusive manual order's gross prices as net, and the invoice it now queues added the VAT twice.
         pricesIncludeVat: storedAmountsIncludeVat(so),
         // The lines below copy their gift card mark, so the stamp's list of those products goes with it.
-        ...(clonedGiftCardStamp(so.euVatRegimeBasis) ? { euVatRegimeBasis: clonedGiftCardStamp(so.euVatRegimeBasis)! } : {}),
+        ...(giftCardStamp ? { euVatRegimeBasis: giftCardStamp } : {}),
         notes: so.notes,
         internalNotes: so.internalNotes,
         lines: {

@@ -15,6 +15,7 @@ export const CHECKOUT_CODES = [
   'invoice_shipping_account_missing', 'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete',
   'invoice_connector_unsupported', 'invoice_fee_taxed_outside_scheme', 'invoice_tax_code_missing',
   'invoice_gift_card_account_missing',
+  'invoice_gift_card_taxed',
   // recovery (recovery.ts)
   'payment_overdue', 'capture_unanswered', 'capture_not_possible',
 ] as const

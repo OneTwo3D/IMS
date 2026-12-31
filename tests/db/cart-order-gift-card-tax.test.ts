@@ -80,8 +80,9 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await world.cleanUp()
   })
 
-  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions>; cardsOnly?: boolean }
-  async function ordered({ country, price = '10.00', ddp = [], patch = {}, deps: over = {}, cardsOnly = false }: Spec) {
+  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions>; cardsOnly?: boolean; beforeCompletion?: () => Promise<void> }
+  /** A basket of goods and a card, priced, and what starting its checkout answers. */
+  async function starting({ country, price = '10.00', ddp = [], patch = {}, deps: over = {}, cardsOnly = false }: Spec) {
     const goods = await item(price, 1000)
     const card = await item('25.00', 0, { taxCategory: 'ZERO' })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
@@ -92,11 +93,16 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const using = deps({ overrides: { dutyConfig: dutyConfig(ddp), euFeeConfig: {}, duty: DUTY }, virtual: [card.id], ...over })
     const priced = await quote(cartToQuoteInput(cart.view, now), using)
     assert.equal(priced.status, 'complete', JSON.stringify(priced))
-    const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    const start = () => startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    return { goods, card, cart, start, started: await start() }
+  }
+  async function ordered(spec: Spec) {
+    const { goods, card, cart, started } = await starting(spec)
     assert.ok(started.ok, JSON.stringify(started))
     const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
     const paid = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
     assert.ok(paid.ok && paid.status === 'PAID', JSON.stringify(paid))
+    await spec.beforeCompletion?.()
     const completed = await completeCheckout(started.checkout.id, new Date(), { provider })
     assert.ok(completed.ok, JSON.stringify(completed))
     const order = await db.salesOrder.findUniqueOrThrow({ where: { id: completed.orderId }, include: { lines: true } })
@@ -348,13 +354,115 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     assert.equal((after - before).toFixed(2), expected.toFixed(2))
   })
 
+  await t.test('the amount the batch defers for a webshop order with a coupon is its goods after the coupon, and its shipping', async () => {
+    const { revenueDeferralGrossAmount } = await import('@/lib/domain/accounting/daily-batch-discount-fence')
+    const made = await ordered({ country: 'GB', patch: { codes: ['TEN'] }, deps: { coupons: [couponFact(0, 'percent', '10')] } })
+    assert.ok(Number(made.card.couponDiscountAmount) > 0 && Number(made.goods.couponDiscountAmount) > 0, 'PRECONDITION: the coupon took something off both')
+    const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
+    const expected = Number(made.goods.totalBase) + Number(made.order.shippingBase)
+    assert.equal(revenueDeferralGrossAmount({ ...stored, refunds: [] } as never).toFixed(2), expected.toFixed(2))
+  })
+
+  await t.test('on a coupon-shaped invoice and its credit note the card stays at its price on its liability account, the coupon on the discount account', async (t) => {
+    const keys = ['xero_coupon_discount_account_enabled', 'xero_coupon_discount_account_enabled_at']
+    const before = await db.setting.findMany({ where: { key: { in: keys } } })
+    await db.setting.deleteMany({ where: { key: { in: keys } } })
+    await db.setting.createMany({ data: [{ key: keys[0]!, value: 'true' }, { key: keys[1]!, value: '2026-01-01T00:00:00Z' }] })
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    t.after(async () => {
+      await db.setting.deleteMany({ where: { key: { in: keys } } })
+      if (before.length > 0) await db.setting.createMany({ data: before.map(({ key, value }) => ({ key, value })) })
+      await db.user.deleteMany({ where: { id: STAFF } })
+    })
+    const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
+    const { planCreditNoteCouponLines } = await import('@/lib/connectors/xero/coupon-discount-lines')
+    const rateOf = () => 20
+    type Sent = { AccountCode: string; TaxType: string; Quantity: number; UnitAmount: number; DiscountAmount?: number; TaxAmount?: number; Description: string }
+
+    const made = await ordered({ country: 'GB', patch: { codes: ['TEN'] }, deps: { coupons: [couponFact(0, 'percent', '10')] } })
+    const payload = made.payload as Payload & { _couponDiscountToAccount?: boolean; discountAccountCode?: string }
+    assert.deepEqual([payload._couponDiscountToAccount, payload.discountAccountCode], [true, '210'])
+    const sent = buildSalesInvoicePayload({ ...payload, couponDiscountToAccount: true } as never, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', rateOf) as { LineItems: Sent[] }
+    const cardName = `${made.card.description}`
+    const ofCard = sent.LineItems.filter((l) => l.Description === cardName || l.Description === `Coupon discount: ${cardName}`)
+    assert.deepEqual(ofCard.map((l) => [l.AccountCode, l.TaxType, l.Quantity * l.UnitAmount, l.DiscountAmount, l.TaxAmount]), [['850', 'NONE', 50, undefined, undefined], ['210', 'NONE', -5, undefined, 0]])
+
+    await post(made)
+    const note = await refund(made, [share(made.goods, 1), share(made.card, 1)], 'part refund of a coupon-shaped order', true) as Payload & { _couponDiscountToAccount?: boolean; discountAccountCode?: string; lineAmountsIncludeTax?: boolean }
+    assert.deepEqual([note._couponDiscountToAccount, note.discountAccountCode], [true, '210'])
+    onNoVat(note, [22.5])
+    const cardAt = note.lines.findIndex((l) => l.noTaxKind === 'gift-card-no-tax')
+    const split = planCreditNoteCouponLines({ lines: note.lines as never, inclusive: Boolean(note.lineAmountsIncludeTax), discountAccountCode: '210', rateOf, what: 'Credit note' }).find((s) => s.lineIndex === cardAt)
+    assert.ok(split, 'the card hands its share of the coupon back')
+    assert.deepEqual([split.goods.Quantity * split.goods.UnitAmount, split.discountLine.AccountCode, split.discountLine.TaxType, split.discountLine.UnitAmount, split.discountLine.TaxAmount], [25, '210', 'NONE', -2.5, 0])
+    await postableNote(note)
+  })
+
+  await t.test('a card is not sold while its account cannot be used: the start refuses before anything is paid, and staff are told once', async () => {
+    const key = 'xero_store_credit_sold_account'
+    const sales = (await db.setting.findUniqueOrThrow({ where: { key: 'xero_sales_account' } })).value
+    const told = () => db.activityLog.findMany({ where: { action: 'cart_checkout_not_started_vat', entityId: { contains: 'gift_card' } } })
+    await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
+    try {
+      for (const value of [null, sales]) {
+        await db.setting.deleteMany({ where: { key } })
+        if (value !== null) await db.setting.create({ data: { key, value } })
+        for (const country of ['GB', 'US', 'DE']) {
+          const tried = await starting({ country })
+          for (const answer of [tried.started, await tried.start()]) {
+            assert.equal(answer.ok, false, `${country}: ${JSON.stringify(answer)}`)
+            assert.ok(!answer.ok && answer.code === 'cross_border_not_supported', JSON.stringify(answer))
+            assert.equal(!answer.ok && 'message' in answer && answer.message, 'Gift cards cannot be bought at the moment. Take the gift card out of the basket to buy the rest.')
+          }
+          assert.equal(await db.cartCheckout.count({ where: { cartId: tried.cart.id } }), 0, 'nothing is written to pay for')
+        }
+      }
+      const entries = await told()
+      assert.equal(entries.length, 1, 'one entry, however many baskets, countries and attempts')
+      assert.match(entries[0]!.description, /Gift Card Sales \(gift cards sold\)/)
+      // A basket with no card is not held up.
+      await db.setting.deleteMany({ where: { key } })
+      const goods = await item('10.00', 1000)
+      const cart = await basket([{ productId: goods.id, quantity: 1 }], { shipTo: { country: 'GB', postcode: '10115', city: 'Town', line1: '1 Test Street' }, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null } })
+      const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
+      const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
+      const now = new Date()
+      const using = deps({ overrides: { dutyConfig: dutyConfig([]), euFeeConfig: {}, duty: DUTY } })
+      const priced = await quote(cartToQuoteInput(cart.view, now), using)
+      const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+      assert.ok(started.ok, JSON.stringify(started))
+    } finally {
+      await db.setting.upsert({ where: { key }, create: { key, value: '850' }, update: { value: '850' } })
+    }
+  })
+
+  // The quote never taxes a card, so a taxed one is made at the database: the order's card line is written with a trace of VAT.
+  await t.test('a card line with VAT is flagged at once under a code of its own, and is not offered another try', async () => {
+    const { staffSentence } = await import('@/lib/domain/cart/checkout/staff-sentences')
+    const drop = async () => {
+      await db.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_taxed_gift_card ON sales_order_lines')
+      await db.$executeRawUnsafe('DROP FUNCTION IF EXISTS test_taxed_gift_card()')
+    }
+    await db.$executeRawUnsafe('CREATE FUNCTION test_taxed_gift_card() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW."taxForeign" := 0.0001; RETURN NEW; END $$')
+    try {
+      await db.$executeRawUnsafe('CREATE TRIGGER test_taxed_gift_card BEFORE INSERT ON sales_order_lines FOR EACH ROW WHEN (NEW.gift_card) EXECUTE FUNCTION test_taxed_gift_card()')
+      let id = ''
+      await assert.rejects(ordered({ country: 'GB', beforeCompletion: async () => { id = (await db.cartCheckout.findFirstOrThrow({ where: { status: 'PAID' }, orderBy: { createdAt: 'desc' } })).id } }))
+      const waiting = await db.cartCheckout.findUniqueOrThrow({ where: { id } })
+      assert.deepEqual([waiting.status, waiting.salesOrderId, waiting.lastErrorCode, waiting.needsAttentionAt !== null, waiting.completeAttempts], ['PAID', null, 'invoice_gift_card_taxed', true, 1])
+      const sentence = staffSentence({ ...waiting, needsAttentionAt: waiting.needsAttentionAt } as never)
+      assert.match(sentence, /gift card line carries VAT/)
+    } finally {
+      await drop()
+    }
+  })
+
   await t.test('with no gift card account, the paid checkout waits for staff under a code that names it, and the next try makes the order', async () => {
     const key = 'xero_store_credit_sold_account'
-    await db.setting.deleteMany({ where: { key } })
     try {
-      await assert.rejects(ordered({ country: 'GB' }))
+      await assert.rejects(ordered({ country: 'GB', beforeCompletion: async () => { await db.setting.deleteMany({ where: { key } }) } }))
     } finally {
-      await db.setting.create({ data: { key, value: '850' } })
+      await db.setting.upsert({ where: { key }, create: { key, value: '850' }, update: { value: '850' } })
     }
     const waiting = await db.cartCheckout.findFirstOrThrow({ where: { lastErrorCode: { startsWith: 'invoice_' } }, orderBy: { createdAt: 'desc' } })
     assert.deepEqual([waiting.status, waiting.salesOrderId, waiting.lastErrorCode, waiting.needsAttentionAt !== null], ['PAID', null, 'invoice_gift_card_account_missing', true])
@@ -425,6 +533,40 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       const note = await refund(made, [share(card, 1)], `${spec.country}: refund of the card after the edits`)
       onNoVat(note, [25])
       await postableNote(note)
+    }
+  })
+
+  await t.test('a second line of a card added in the order form is a card line too', async () => {
+    const { updateSalesOrder } = await import('@/app/actions/sales')
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    try {
+      for (const spec of [{ country: 'GB' }, { country: 'US' }]) {
+        const made = await ordered(spec)
+        await post(made)
+        const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
+        const address = stored.shippingAddress as Record<string, string>
+        const asLine = (l: typeof stored.lines[number]) => ({ productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })
+        const cardLine = stored.lines.find((l) => l.productId === made.card.productId)!
+        const goodsLine = stored.lines.find((l) => l.productId === made.goods.productId)!
+        const saved = await updateSalesOrder(stored.id, {
+          customerName: stored.customerName!, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
+          billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: false, shippingForeign: Number(stored.shippingForeign),
+          ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+          // A paid order keeps its total, so each two-unit line becomes a line of one unit and a second, new line of one.
+          lines: [...stored.lines.map((l) => ({ orderLineId: l.id, ...asLine(l), qty: 1 })), { ...asLine(cardLine), qty: 1 }, { ...asLine(goodsLine), qty: 1 }],
+        } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+        assert.equal(saved.success, true, `${spec.country}: ${saved.error}`)
+        const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
+        assert.deepEqual(after.lines.filter((l) => l.productId === made.card.productId).map((l) => [l.giftCard, Number(l.taxForeign)]), [[true, 0], [true, 0]], spec.country)
+        // A line of goods added beside a line of goods is what it was: no mark is made up for it.
+        assert.deepEqual(after.lines.filter((l) => l.productId === made.goods.productId).map((l) => l.giftCard === true), [false, false], spec.country)
+        const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE', status: 'PENDING' } })
+        const payload = update.payload as unknown as Payload
+        onNoVat(payload, [25, 25])
+        assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [], spec.country)
+      }
+    } finally {
+      await db.user.deleteMany({ where: { id: STAFF } })
     }
   })
 

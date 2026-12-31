@@ -111,7 +111,7 @@ export function orderWriteFromQuote(args: {
     productId: quoted.productId, sku: quoted.sku, description: quoted.description, quantity: quoted.quantity,
     ...priceOf(quoted, requireDecimal(nets[i]!)),
     couponDiscount: quoted.couponDiscount, net: nets[i]!, tax: taxes[i]!, taxRateId: quoted.taxRateId,
-    // The quote's one mark of a gift card, stored as the shop import stores the shop's: the reports leave such a line out of sales.
+    // The quote's one mark of a gift card, stored as the shop import stores the shop's: it puts the line on the gift card liability account with No VAT, and the reports leave it out of sales.
     giftCard: quoted.voucher === true,
   }))
   const fees = quote.fees.map((fee, i) => line({

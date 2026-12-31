@@ -430,8 +430,8 @@ function failureCode(error: unknown): CheckoutCode {
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceTreatmentRefusedError && error.missing) return SETUP_CODES[error.missing]
   // Before the reconciliation refusal: all are kinds of it.
-  // A card that carries VAT (the quote never taxes one) is no missing setting: it falls through to the general refusal.
-  if (error instanceof SalesInvoiceGiftCardError && error.blocker === 'account') return 'invoice_gift_card_account_missing'
+  // A card that carries VAT (the quote never taxes one) has a code of its own: the quote is frozen, so no try changes it.
+  if (error instanceof SalesInvoiceGiftCardError) return error.blocker === 'taxed' ? 'invoice_gift_card_taxed' : 'invoice_gift_card_account_missing'
   if (error instanceof SalesInvoiceExtraNotMappedError) return error.which === 'shipping' ? 'invoice_shipping_account_missing' : 'invoice_discount_account_missing'
   if (error instanceof SalesInvoiceReverseChargeSwapNotSetError) return 'invoice_reverse_charge_type_missing'
   if (error instanceof RetiredTaxCodeInPayloadError) return 'invoice_tax_code_missing'
@@ -454,6 +454,7 @@ const FLAGGED_AT_ONCE: readonly string[] = [
   'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_shipping_account_missing',
   'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported',
   'invoice_fee_taxed_outside_scheme', 'invoice_tax_code_missing', 'invoice_gift_card_account_missing',
+  'invoice_gift_card_taxed',
 ] satisfies CheckoutCode[]
 
 /**

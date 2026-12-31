@@ -4,6 +4,7 @@ import { storedSchemePostingTypeProblem } from '@/lib/connectors/xero/scheme-pos
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { resolveEuVatRegime, type EuVatRegimeDecision } from '@/lib/domain/accounting/eu-vat-regime'
+import { giftCardSoldAccountProblem } from '@/lib/domain/accounting/gift-card-sold-account'
 import { treatmentSetupProblem } from '@/lib/domain/sales/stamped-order-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { cartToQuoteInput, lockCart, readCart, type CartOwner, type CartView } from '../basket/service'
@@ -96,11 +97,15 @@ const START_REFUSAL_SAID_AGAIN_AFTER_MS = 24 * 60 * 60_000
 /** Refusals where the same rates are right for one country and wrong for another. */
 const BY_DESTINATION: readonly string[] = ['rate_country_mismatch', 'rate_scheme_mismatch', 'domestic_rate_abroad', 'scheme_rate_outside_destination', 'tax_without_scheme_rate']
 
+const GIFT_CARD_SETUP_CODE = 'invoice_setup_gift_card'
+
 /**
  * What staff have to put right, without anything of one basket's: the code, the scheme, the tax rates and, where it matters, the country. Never the
  * reason's text, which holds the basket's tax amount.
  */
 function refusalKey(code: string, quote: CompleteQuote): string {
+  // The gift card account is one setting: neither the country nor the basket's rates make it another cause.
+  if (code === GIFT_CARD_SETUP_CODE) return `cart-vat:${code}`
   const { scheme, destination } = quote.treatment!
   const rates = [...new Set(quote.totals.taxByRate.map((entry) => entry.taxRateId ?? 'none'))].sort()
   return ['cart-vat', code, scheme, BY_DESTINATION.includes(code) ? destination : '', rates.join(',')].join(':')
@@ -130,7 +135,8 @@ async function recordStartRefusal(quote: CompleteQuote, code: string, reason: st
 
 /**
  * What the order's invoice will need, asked before anything is paid, by the same check the invoice itself is held to: the rounding account, which every order
- * needs because its invoice has to total what was paid, and for a treated invoice the other accounts and, for a scheme, the posting type. Nothing is asked
+ * needs because its invoice has to total what was paid, the gift card liability account where the basket holds a card, and for a treated invoice the
+ * other accounts and, for a scheme, the posting type. Nothing is asked
  * where no sales invoice would be queued, and a plain sale asks for nothing on a connector other than Xero, whose setting the rounding account is.
  */
 async function invoiceSetup(priced: CompleteQuote, decision: Extract<EuVatRegimeDecision, { kind: 'SCHEME' | 'SKIP' }>, settings: Awaited<ReturnType<typeof getAccountingSettings>>) {
@@ -138,6 +144,9 @@ async function invoiceSetup(priced: CompleteQuote, decision: Extract<EuVatRegime
   const retyped = scheme !== null || (decision.kind === 'SKIP' && decision.vatExemptB2b)
   const markedFees = priced.fees.length > 0
   if (!settings.syncEnabled || !settings.connector || !(await isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))) return null
+  // By the function the invoice queue asks, and on any connector, as there: a paid card with no account to go to makes no order.
+  const card = priced.lines.some((line) => line.voucher) ? giftCardSoldAccountProblem(settings) : null
+  if (card) return { missing: 'gift_card' as const, reason: card }
   if (!retyped && !markedFees && settings.connector !== 'xero') return null
   return treatmentSetupProblem({
     connector: settings.connector, scheme, markedFees, taxedFee: scheme === null && priced.fees.some((fee) => !requireDecimal(fee.tax!).isZero()), rounding: true,
@@ -166,8 +175,10 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   await recordStartRefusal(priced, code, reason)
   return {
     ok: false, code: 'cross_border_not_supported',
-    // A domestic basket is stopped by how its rate is set up, which the shopper is told nothing about.
-    message: treatment.scheme === 'domestic' ? 'This basket cannot be checked out at the moment.' : 'Baskets for this destination and delivery terms cannot be checked out at the moment.',
+    // A card that cannot be sold is named, so that the rest of the basket can be bought without it. A domestic basket is otherwise stopped by how
+    // its rate is set up, which the shopper is told nothing about.
+    message: code === GIFT_CARD_SETUP_CODE ? 'Gift cards cannot be bought at the moment. Take the gift card out of the basket to buy the rest.'
+      : treatment.scheme === 'domestic' ? 'This basket cannot be checked out at the moment.' : 'Baskets for this destination and delivery terms cannot be checked out at the moment.',
     details: { scheme: treatment.scheme, deliveryTerms: treatment.deliveryTerms },
   }
 }

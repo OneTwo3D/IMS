@@ -168,6 +168,7 @@ test('a setting an invoice was refused for is named to staff, and none hides beh
     ['invoice_fee_taxed_outside_scheme', /fee carries VAT/],
     ['invoice_tax_code_missing', /retired tax code or none.*Integrations, Xero, Tax/],
     ['invoice_gift_card_account_missing', /Gift Card Sales \(gift cards sold\).*Integrations, Xero, Accounts/],
+    ['invoice_gift_card_taxed', /gift card line carries VAT.*Refund/],
   ]
   for (const [code, pattern] of named) assert.match(staffSentence(flagged(code)), pattern, code)
   assert.doesNotMatch(staffSentence(flagged('regime_disagrees')), /account/)
