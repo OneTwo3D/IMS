@@ -126,6 +126,7 @@ const DELIBERATE_ALL: Record<string, string> = {
   'app/api/export/bom-recipes/route.ts': 'export of every Bom with a bomClaimed column so strays are visible rather than hidden',
   'lib/first-load/apply/db/observe.ts': 'first-load verification compares the product\'s CLAIMED Bom (manufacturingBom) with its components; it reports, it does not plan',
   'lib/first-load/apply/db/attribution.ts': 'first-load attribution counts rows the load wrote; nothing is planned from them',
+  'scripts/lib/component-suggestions.ts': 'read-only list for the owner of products that look like Components: any recipe naming a product, retired ones included, is a reason to show it; nothing is planned or set from it',
 }
 
 test('every file that reads boms / bom_items is classified (a new reader fails until it is)', () => {

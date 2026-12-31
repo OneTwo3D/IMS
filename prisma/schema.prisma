@@ -38,6 +38,8 @@ enum ProductLifecycleStatus {
   ACTIVE
   EOL
   ARCHIVED
+  /// A part that is never sold on its own (lib/products/lifecycle.ts).
+  COMPONENT
 }
 
 enum WarehouseType {

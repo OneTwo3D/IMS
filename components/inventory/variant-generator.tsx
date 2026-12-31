@@ -37,12 +37,14 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
     ACTIVE: 'Active',
     EOL: 'End of life',
     ARCHIVED: 'Archived',
+    COMPONENT: 'Component',
   }
   const statusVariants: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
     DRAFT: 'secondary',
     ACTIVE: 'default',
     EOL: 'secondary',
     ARCHIVED: 'outline',
+    COMPONENT: 'secondary',
   }
   const [options, setOptions] = useState<Option[]>(
     initialOptions.length > 0

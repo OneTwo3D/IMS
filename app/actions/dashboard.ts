@@ -1,5 +1,6 @@
 'use server'
 
+import { countsForStockAlerts } from '@/lib/products/lifecycle'
 import { db } from '@/lib/db'
 import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
 import { loadPurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -573,7 +574,7 @@ export async function getDashboardData(
   }
 
   for (const p of products) {
-    if (p.lifecycleStatus !== 'ACTIVE') continue
+    if (!countsForStockAlerts(p.lifecycleStatus)) continue
     const totalStock = p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0)
     const available = p.stockLevels.reduce((s, sl) => s + Number(sl.quantity) - Number(sl.reservedQty), 0)
     if (totalStock <= 0) kpi.outOfStockCount++
