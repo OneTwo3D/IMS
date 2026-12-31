@@ -43,6 +43,7 @@ import {
   type WcProductStatusOutboxPayload,
 } from '@/lib/domain/integrations/outbox-registry'
 import { SHOP_STATUS_SELECT, shopTime, shopWriteUnsettledMs, wantedShopStatusOfRow, type ShopStatusAction, type ShopStatusRow } from '@/lib/products/shop-status'
+import { ownStatusOf } from '@/lib/products/status-inheritance'
 import { createWriteLedger, runInWriteLedger, type WriteLedger } from '@/lib/security/write-ledger'
 import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { wcFetch, wcPut } from '../api'
@@ -169,7 +170,8 @@ async function attempt(productId: string, ledger: WriteLedger): Promise<Verdict>
 
   const found = await locate(product)
   if (found === 'missing') {
-    await log(productId, 'wc_product_status_left', 'WARNING', `${product.sku} was not found in the shop, so its status there was not changed`)
+    // A Component need not be in the shop at all, so that is no warning.
+    await log(productId, 'wc_product_status_left', product.lifecycleStatus === 'COMPONENT' ? 'INFO' : 'WARNING', `${product.sku} was not found in the shop, so its status there was not changed`)
     return { kind: 'done' }
   }
   if ('error' in found) return { kind: found.permanent ? 'needs-operator' : 'retry', reason: found.error }
@@ -230,7 +232,7 @@ async function write(productId: string, ledger: WriteLedger, product: ShopStatus
     where: { id: productId },
     data: { shopStatusWrittenAt: shopTime(stored.date_modified_gmt) ?? new Date(), shopHiddenByImsAt: action === 'show' ? null : undefined, shopWriteUnconfirmedAt: null },
   })
-  await log(productId, 'wc_product_status_set', 'INFO', `${product.sku} set to "${status}" in the shop (${action === 'hide' ? 'archived in IMS' : 'Active again in IMS'})`)
+  await log(productId, 'wc_product_status_set', 'INFO', `${product.sku} set to "${status}" in the shop (${action === 'show' ? 'Active again in IMS' : ownStatusOf(product) === 'COMPONENT' ? 'a Component in IMS' : 'archived in IMS'})`)
 
   // A change made while the request was on the wire.
   const now = await readProduct(productId)

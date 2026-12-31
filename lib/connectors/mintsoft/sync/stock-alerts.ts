@@ -273,7 +273,7 @@ export async function recordStockDifferencesAndAlert(input: {
     const users = await tx.user.findMany({ where: { email: { in: recipients, mode: 'insensitive' } }, select: { id: true } })
     for (const user of users) {
       await tx.notification.create({
-        data: { userId: user.id, type: 'warning', title: rendered.title, message: rendered.message, actionUrl: '/sync?connector=mintsoft' },
+        data: { userId: user.id, type: 'warning', title: rendered.title, message: rendered.message, actionUrl: '/sync?connector=mintsoft&show=stock-discrepancies' },
       })
     }
     // Staff mail through the outbox (retries, attempt history). Keys are per batch and address, so no row can be queued twice.

@@ -13,7 +13,9 @@ import { COUPON_DISCOUNT_PAYLOAD_KEY } from '@/lib/domain/accounting/coupon-disc
 import { predictedUntaxedTotal, type TreatableLine, type TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { roundMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
-export type ExpectedHeldLine = { description: string; quantity: number; unitAmount: number; discountAmount: number; untaxedFee: boolean; markedFee: boolean }
+export type ExpectedHeldLine = { description: string; quantity: number; unitAmount: number; discountAmount: number; untaxedFee: boolean; markedFee: boolean
+  /** Other wordings of this same line a parked payload may carry: the shop's own (parked before orders were named in English or before names were cleaned). */
+  alsoDescribedAs?: readonly (string | null | undefined)[] }
 export type ExpectedHeldInvoice = {
   lines: readonly ExpectedHeldLine[]
   /** What the importer would send now: the shipping amount (undefined when none) and the order-level discount (undefined when none). */
@@ -55,7 +57,7 @@ export function heldInvoiceDifference(
     const line = lines[index] as Record<string, unknown> | null
     const label = `line ${index + 1} "${want.description}"`
     if (line === null || typeof line !== 'object') return `${label} is not readable in the parked invoice`
-    if (line.description !== want.description) return `${label}: the parked description is "${String(line.description)}"`
+    if (line.description !== want.description && !(typeof line.description === 'string' && want.alsoDescribedAs?.includes(line.description))) return `${label}: the parked description is "${String(line.description)}"`
     if (!same(line.quantity, want.quantity)) return `${label}: the parked quantity is ${String(line.quantity)}, the order's is ${want.quantity}`
     if (!same(line.unitAmount, want.unitAmount)) return `${label}: the parked unit amount is ${String(line.unitAmount)}, the order's is ${want.unitAmount}`
     if (!same(line.discountAmount, want.discountAmount > 0 ? want.discountAmount : undefined)) return `${label}: the parked discount is ${String(line.discountAmount ?? 0)}, the order's is ${want.discountAmount}`

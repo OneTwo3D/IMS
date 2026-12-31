@@ -1,3 +1,4 @@
+import { customerLineText } from '@/lib/domain/sales/line-wording'
 import { db } from '@/lib/db'
 import { EmailRecipientErasedError } from '@/lib/domain/erasure/email-recipient'
 import { assertNoStoreCreditInvoiceDocument } from '@/lib/domain/accounting/store-credit-invoice-refusal'
@@ -110,7 +111,7 @@ async function generateInvoicePdf(so: SoForPdf, branding: Awaited<ReturnType<typ
   const vatDetail = invoiceLineVatDetail(so.lines)
   const rows = so.lines.map((l, i) => [
     String(i + 1),
-    l.description + (l.sku ? ` (${l.sku})` : ''),
+    customerLineText(l) + (l.sku ? ` (${l.sku})` : ''),
     String(Number(l.qty)),
     Number(l.unitPriceForeign).toFixed(2),
     vatDetail.rateCells[i],
@@ -266,7 +267,7 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
       trackingNumber: true,
       shippingService: true,
       createdAt: true,
-      lines: { select: { description: true, sku: true, qty: true } },
+      lines: { select: { description: true, customerDescription: true, sku: true, qty: true } },
       shipments: {
         where: { status: 'SHIPPED' },
         select: { trackingNumber: true, shippingService: true },
@@ -295,7 +296,7 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
     trackingEntries.push({ trackingNumber: so.trackingNumber, carrier: so.shippingService })
   }
 
-  const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${l.description}${l.sku ? ` (${l.sku})` : ''}`)
+  const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l)}${l.sku ? ` (${l.sku})` : ''}`)
   const trackingLines = trackingEntries.map((t) =>
     t.carrier ? `${t.carrier} — tracking number ${t.trackingNumber}` : `Tracking number ${t.trackingNumber}`)
 
@@ -373,7 +374,7 @@ async function buildStorefrontPartialShipmentEmail(orderId: string, shipmentId: 
   if (!so.customerEmail) throw new Error('No customer email address')
   const shipment = await db.shipment.findUnique({
     where: { id: shipmentId },
-    select: { orderId: true, status: true, trackingNumber: true, shippingService: true, shippedAt: true, lines: { select: { qty: true, line: { select: { description: true, sku: true } } } } },
+    select: { orderId: true, status: true, trackingNumber: true, shippingService: true, shippedAt: true, lines: { select: { qty: true, line: { select: { description: true, customerDescription: true, sku: true } } } } },
   })
   if (!shipment || shipment.orderId !== orderId) throw new Error('Shipment not found on this order')
   if (shipment.status !== 'SHIPPED') throw new Error('Shipment has not been despatched; no partial-shipment e-mail is sent')
@@ -383,7 +384,7 @@ async function buildStorefrontPartialShipmentEmail(orderId: string, shipmentId: 
   const tz = await getDisplayTimeZone()
   const entries = shipment.trackingNumber ? [{ trackingNumber: shipment.trackingNumber, carrier: shipment.shippingService ?? so.shippingService }] : []
   const { lines: trackingLines, cta } = trackingBlock(entries)
-  const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${l.line.description}${l.line.sku ? ` (${l.line.sku})` : ''}`)
+  const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l.line)}${l.line.sku ? ` (${l.line.sku})` : ''}`)
   const subject = `Part of your order ${ref} has been dispatched`
   const html = await renderEmailHtml(branding, {
     recipientName: so.customerName ?? 'Customer',

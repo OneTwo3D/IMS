@@ -18,6 +18,8 @@ import { RefusedActionsSection } from './refused-actions-section'
 import { WcOrderDivergencesSection } from './wc-order-divergences-section'
 import { listCartCheckoutsNeedingAttention } from '@/app/actions/cart-checkouts'
 import { CartCheckoutsSection } from './cart-checkouts-section'
+import { getNightlyCheckView } from '@/app/actions/nightly-check'
+import { NightlyCheckSection } from './nightly-check-section'
 
 export const metadata: Metadata = {
   title: 'Sync Exceptions',
@@ -27,7 +29,7 @@ export const dynamic = 'force-dynamic'
 
 export default async function SyncExceptionsPage({ searchParams }: { searchParams: Promise<{ gcPage?: string; wqPage?: string; srPage?: string; rdPage?: string; srtPage?: string; ccPage?: string }> }) {
   const { gcPage, wqPage, srPage, rdPage, srtPage, ccPage } = await searchParams
-  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, session, scannedReturnPage, cartCheckoutPage] = await Promise.all([
+  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, session, scannedReturnPage, cartCheckoutPage, nightlyCheck] = await Promise.all([
     getExceptionInboxData(),
     listGiftCardLinesToResolve(Number.parseInt(gcPage ?? '0', 10) || 0),
     listWmsOperatorTasks(Number.parseInt(wqPage ?? '0', 10) || 0),
@@ -39,9 +41,11 @@ export default async function SyncExceptionsPage({ searchParams }: { searchParam
     getSession(),
     listScannedReturnTasks(Number.parseInt(srtPage ?? '0', 10) || 0),
     listCartCheckoutsNeedingAttention(Number.parseInt(ccPage ?? '0', 10) || 0),
+    getNightlyCheckView(),
   ])
   return (
     <div className="space-y-4">
+      <NightlyCheckSection view={nightlyCheck} />
       <CartCheckoutsSection data={cartCheckoutPage} />
       <RefundDeleteTasksSection data={refundDeletePage} />
       <ShopRefundTasksSection data={shopRefundPage} />

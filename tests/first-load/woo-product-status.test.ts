@@ -508,3 +508,12 @@ test('L3/L8: every status is asked for by name for ALL products (no type filter)
   const varPages = b.requests.filter((q) => /\/variations$/.test(q.path) && q.query.status === 'any')
   for (const field of ['id', 'sku', 'status', 'attributes']) assert.ok(varPages.every((q) => (q.query._fields ?? '').split(',').includes(field)), `variation ${field}`)
 })
+
+test('a Component in the products file stays a Component whatever WooCommerce says: no shop status is taken for it', () => {
+  const result = run({
+    products: ds('products', [product('S-1', 'SIMPLE', { lifecycleStatus: 'COMPONENT' }), product('S-2', 'SIMPLE', { lifecycleStatus: 'COMPONENT' })]),
+    'woo-products': ds('woo-products', [{ sku: 'S-1', status: 'publish' }, { sku: 'S-2', status: 'draft' }]),
+  })
+  assert.equal(lifecycleOf(result, 'S-1'), 'COMPONENT')
+  assert.equal(lifecycleOf(result, 'S-2'), 'COMPONENT')
+})

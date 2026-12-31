@@ -58,12 +58,12 @@ type Props = {
     webshopPreorder?: boolean
     soldFree?: boolean
     active?: boolean
-    lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+    lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
     leadTimeDays?: number | null
     observedLeadTimeDays?: number | null
   }
   /** Set when the parent is not Active: the field below holds the variation's own status, and the parent's is shown. */
-  statusOverride?: { parentSku: string; parentStatus: 'DRAFT' | 'EOL' | 'ARCHIVED' }
+  statusOverride?: { parentSku: string; parentStatus: 'DRAFT' | 'EOL' | 'ARCHIVED' | 'COMPONENT' }
   stockUnitOptions?: string[]
   onClose?: () => void
   title?: string
@@ -81,7 +81,7 @@ const PRODUCT_TYPES = [
   { value: 'NON_INVENTORY', label: 'Non-Inventory (service / fee)' },
 ]
 
-const STATUS_NAMES = { DRAFT: 'Draft', EOL: 'End of life', ARCHIVED: 'Archived' } as const
+const STATUS_NAMES = { DRAFT: 'Draft', EOL: 'End of life', ARCHIVED: 'Archived', COMPONENT: 'Component' } as const
 
 const CHILD_PRODUCT_TYPES = new Set(['VARIANT', 'KIT', 'BOM'])
 const CATEGORY_DIACRITICS = /\p{Diacritic}/gu
@@ -256,6 +256,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <option value="DRAFT">Draft</option>
           <option value="EOL">End of life</option>
           <option value="ARCHIVED">Archived</option>
+          <option value="COMPONENT">Component</option>
         </Select>
         {statusOverride && fields.parentId === defaultValues?.parentId && (
           <p role="note" className="text-xs font-medium">
@@ -263,7 +264,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           </p>
         )}
         <p className="text-xs text-muted-foreground">
-          Active products can be sold and reordered. Draft products can be purchased before publication. EOL products can sell down existing stock but are excluded from reorder forecasts. Archived products are retired.
+          Active products can be sold and reordered. Draft products can be purchased before publication. EOL products can sell down existing stock but are excluded from reorder forecasts. Archived products are retired. Component products are parts never sold on their own: you can buy, count and use them in kits, and they stay drafts in the shop.
         </p>
       </div>
 

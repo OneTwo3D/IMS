@@ -33,13 +33,13 @@ const SELLABLE: readonly ProductType[] = ['VARIABLE', 'NON_INVENTORY']
 
 /** The rules each picker had when it filtered a preloaded list: the type exclusions and the lifecycle statuses on offer. */
 export const PICKER_PROFILES: Readonly<Record<ProductPickerProfile, ProfileRule>> = {
-  'stock-transfer': { excludeTypes: STOCKED_ONLY, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
-  'stock-adjustment': { excludeTypes: STOCKED_ONLY, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
-  'purchase-order': { excludeTypes: STOCKED_ONLY, lifecycle: ['ACTIVE', 'DRAFT'] },
+  'stock-transfer': { excludeTypes: STOCKED_ONLY, lifecycle: ['DRAFT', 'ACTIVE', 'EOL', 'COMPONENT'] },
+  'stock-adjustment': { excludeTypes: STOCKED_ONLY, lifecycle: ['DRAFT', 'ACTIVE', 'EOL', 'COMPONENT'] },
+  'purchase-order': { excludeTypes: STOCKED_ONLY, lifecycle: ['ACTIVE', 'DRAFT', 'COMPONENT'] },
   'sales-order': { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
   exchange: { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
   // Kit and BOM components: a kit may itself be a component.
-  'kit-component': { excludeTypes: SELLABLE, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
+  'kit-component': { excludeTypes: SELLABLE, lifecycle: ['DRAFT', 'ACTIVE', 'EOL', 'COMPONENT'] },
   // The successor of a discontinued product in the webshop: any kind, a parent too.
   'webshop-successor': { excludeTypes: [], lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
 }

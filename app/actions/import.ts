@@ -488,7 +488,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
     // row keeps importing, but its lifecycle is left alone rather than reset from a snapshot.
     const lifecycleStatusValid = lifecycleStatusRaw === null
       || lifecycleStatusRaw === 'DRAFT' || lifecycleStatusRaw === 'ACTIVE'
-      || lifecycleStatusRaw === 'EOL' || lifecycleStatusRaw === 'ARCHIVED'
+      || lifecycleStatusRaw === 'EOL' || lifecycleStatusRaw === 'ARCHIVED' || lifecycleStatusRaw === 'COMPONENT'
     if (!lifecycleStatusValid) {
       result.errors.push(
         `Row ${lineNum} (${sku}): unrecognised lifecycleStatus "${lifecycleStatusRaw}" — the product's current `

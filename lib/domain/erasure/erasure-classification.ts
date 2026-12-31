@@ -38,7 +38,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // wcSeenLines (JSON): the WooCommerce line item ids and quantities of the last compared delivery, plus its modified time and a digest. Product figures only.
   SalesOrder: {
     erased: ['customerName', 'customerEmail', 'customerVatNumber', 'customerEori', 'billingAddress', 'shippingAddress', 'notes', 'internalNotes', 'trackingNumber'],
-    notPersonal: ['id', 'externalOrderNumber', 'withdrawalLastWcStatus', 'withdrawalRequestId', 'currency', 'customerId', 'shippingService', 'courierKey', 'shippingMethodId', 'taxRateName', 'shipFromWarehouseId', 'salesRep', 'discountStr', 'discountRestatement', 'discountTaxSplit', 'euVatLineAccount', 'euVatRegimeBasis', 'orderNumber', 'iossNumber', 'deliveryTerm', 'paymentMethod', 'paymentMethodTitle', 'revenueDeferredBatchRef', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindRef', 'revenueDeferralUnwindInvoiceId', 'inventoryAllocatedBatchRef', 'allocationBatchSyncLogId', 'allocationBatchConnector', 'allocationBatchAccountCode', 'allocationBatchPasses', 'wcLineBaseline', 'wcSeenLines'],
+    notPersonal: ['id', 'externalOrderNumber', 'withdrawalLastWcStatus', 'withdrawalRequestId', 'currency', 'language', 'customerId', 'shippingService', 'courierKey', 'shippingMethodId', 'taxRateName', 'shipFromWarehouseId', 'salesRep', 'discountStr', 'discountRestatement', 'discountTaxSplit', 'euVatLineAccount', 'euVatRegimeBasis', 'orderNumber', 'iossNumber', 'deliveryTerm', 'paymentMethod', 'paymentMethodTitle', 'revenueDeferredBatchRef', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindRef', 'revenueDeferralUnwindInvoiceId', 'inventoryAllocatedBatchRef', 'allocationBatchSyncLogId', 'allocationBatchConnector', 'allocationBatchAccountCode', 'allocationBatchPasses', 'wcLineBaseline', 'wcSeenLines'],
     retained: {
       invoiceNumber: 'issued invoice number, statutory record',
       accountingInvoiceId: 'ledger document id, statutory record',
@@ -168,7 +168,10 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   SalesOrderLine: {
     erased: [],
     notPersonal: ['wclcFeeKind', 'sku', 'discountStr', 'fulfillmentRequirements', 'exchangeForRefundId'],
-    retained: { description: 'the product or fee text on an invoiced line: part of the retained sale record' },
+    retained: {
+      description: 'the product or fee text on an invoiced line: part of the retained sale record',
+      customerDescription: 'the same product text in the customer\'s language, printed on the sale record instead of it',
+    },
   },
   SalesOrderRefundLine: {
     erased: [],

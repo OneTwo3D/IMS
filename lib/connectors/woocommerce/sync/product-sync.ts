@@ -2,6 +2,8 @@
  * Bidirectional product sync between WooCommerce and IMS.
  */
 
+import { cleanShopDescription } from '@/lib/products/shop-description'
+import { cleanShopName, sameShopName } from '@/lib/products/shop-name'
 import { readWcHsCodeMirror } from './hs-code-mirror'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
 import { walkWcModifiedKeyset } from './modified-keyset-walk'
@@ -60,7 +62,7 @@ import {
   type StatusChange,
 } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
-import { ownStatusFromShop } from '@/lib/products/shop-status'
+import { kickShopStatusSync, ownStatusFromShop, queueShopStatusSync } from '@/lib/products/shop-status'
 import {
   connectorVariationAdoptionChangesStructure,
   decideConnectorParentWrite,
@@ -571,19 +573,6 @@ async function runManualWcProductSync(progress: ManualProductSyncProgress) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Strip HTML tags and decode common entities. */
-function stripHtml(html: string): string {
-  return html
-    .replace(/<[^>]*>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#039;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
 function asTrimmedString(value: unknown): string | null {
   if (typeof value === 'string') {
     const trimmed = value.trim()
@@ -971,7 +960,8 @@ export async function syncWcProductToIms(
     const otherLanguage = language !== null && language !== await getWcSourceLanguage()
 
     // --- Shared field extraction ---
-    const description = stripHtml(wcProduct.short_description || wcProduct.description || '')
+    const description = cleanShopDescription(wcProduct.short_description || wcProduct.description)
+    const name = cleanShopName(wcProduct.name)
     const salesPriceBase = parseNum(wcProduct.regular_price)
     const salePriceBase = parseNum(wcProduct.sale_price)
     const salePriceUpdate = resolveWcSalePriceUpdate(wcProduct.sale_price)
@@ -1037,7 +1027,7 @@ export async function syncWcProductToIms(
     )
 
     // --- Local writes: all of them, in ONE transaction ---
-    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts, followedParent } = await db.$transaction(
+    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts, followedParent, switchedOffAgain } = await db.$transaction(
       async (tx: Prisma.TransactionClient) => {
         // Fence step 3 (o3d-mlc7): the settings lock comes FIRST, before any per-SKU lock.
         // Both families are taken inside this transaction, so a fixed order between them is
@@ -1098,6 +1088,8 @@ export async function syncWcProductToIms(
         // The categories before any product row, the order a save and the deletion of a category lock in (lib/products/primary-category-link.ts): the new one and the one the row has now. The variations take
         // the new one and mostly had the old; a second update of a row (the end of a shop-status claim, then the sync's own write) locks its category again.
         await lockTargetCategories(tx, [imsCategoryId, existing?.categoryId])
+        // Components this delivery shows as published: switched off again after the writes.
+        const publishedComponents = new Set<string>()
         // The shop decides the OWN status (from the own one, never an inherited one). The parent row is locked first.
         const ownParentStatus = await lockProductStatus(tx, existing?.parentId ?? null)
         const stored = existing ? (await lockOwnStatuses(tx, [existing.id])).get(existing.id) : undefined
@@ -1105,7 +1097,7 @@ export async function syncWcProductToIms(
           existing
             ? await ownStatusFromShop(tx, existing.id, {
                 shopStatus: wcProduct.status, modifiedGmt: wcProduct.date_modified_gmt, own: stored?.own ?? ownStatusOf(existing), isVariation: false,
-              }, stored)
+              }, stored, publishedComponents)
             : deriveLifecycleStatusFromWooStatus(wcProduct.status),
           ownParentStatus,
         )
@@ -1207,7 +1199,7 @@ export async function syncWcProductToIms(
            */
           const buildParentUpdateData = (decision: ConnectorParentWriteDecision): Record<string, unknown> => {
             const updateData: Record<string, unknown> = {
-              name: wcProduct.name,
+              name,
               description: description || existing.description,
               imageUrl: imageRemoved ? null : imageUrl ?? existing.imageUrl,
               weight: weight ?? existing.weight,
@@ -1386,7 +1378,7 @@ export async function syncWcProductToIms(
           const created = await tx.product.create({
             data: {
               sku,
-              name: wcProduct.name,
+              name,
               description: description || null,
               imageUrl,
               barcode: gtin ? await storableGtin(gtin, null, sku) : gtin,
@@ -1472,7 +1464,7 @@ export async function syncWcProductToIms(
         } else if (isVariable) {
           structureConflicts.push(
             ...await applyVariations(
-              tx, variations, productId, wcProduct.name, imsCategoryId, structurallyTransformed, customs,
+              tx, variations, productId, name, imsCategoryId, structurallyTransformed, customs,
               customsWarnings,
               existing
                 ? { hsCode: existing.hsCode ?? null, countryOfOrigin: existing.countryOfOrigin ?? null, customsDescription: existing.customsDescription ?? null }
@@ -1480,6 +1472,7 @@ export async function syncWcProductToIms(
               pullExclusions,
               excludedVariationCounter,
               storableGtin,
+              publishedComponents,
               otherLanguage,
             ),
           )
@@ -1525,7 +1518,11 @@ export async function syncWcProductToIms(
           }),
         )
 
+        const queued = await queueShopStatusSync(tx, [...publishedComponents])
+        const switchedOffAgain = queued.length === 0 ? [] : await tx.product.findMany({ where: { id: { in: queued } }, select: { id: true, sku: true } })
+
         return {
+          switchedOffAgain,
           syncedProductId: productId,
           syncedSku: productSku,
           customsWarnings,
@@ -1549,6 +1546,18 @@ export async function syncWcProductToIms(
     }
     // Every way into this import (webhook, cron, admin or `sync` action) may queue the warehouse.
     await runStatusChangeSideEffects(followedParent, { warehouse: true })
+    for (const product of switchedOffAgain) {
+      await logActivity({
+        entityType: 'PRODUCT',
+        entityId: product.id,
+        action: 'component_published_in_shop',
+        tag: 'sync',
+        level: 'WARNING',
+        description: `${product.sku} is a Component in IMS but the shop shows it as published, so it is being switched off there again`,
+        resolveUser: false,
+      })
+    }
+    await kickShopStatusSync(switchedOffAgain.map((product) => product.id))
 
     // Customs values IMS could not use (and a defaulted origin on a new row): a durable WARNING the
     // operator can see, never a failure of the import. logActivity swallows its own errors.
@@ -2072,6 +2081,8 @@ async function applyVariations(
   excludedVariationCounter: ExcludedVariationCounter,
   /** The variation's GTIN, or null (and a warning) when another product has its other spelling. */
   storableGtin: (code: string, productId: string | null, rowSku: string) => Promise<string | null>,
+  /** Components this delivery shows as published (lib/products/shop-status.ts). */
+  publishedComponents: Set<string>,
   /** The parent is a translation: none of its variations is created (an existing row is still updated). */
   otherLanguage: boolean,
 ): Promise<WcProductStructureConflict[]> {
@@ -2127,13 +2138,13 @@ async function applyVariations(
     // Build variant name: parent name + attribute values
     const attrSuffix = Array.isArray(v.attributes)
       ? v.attributes
-        .map((a) => asTrimmedString(a.option))
-        .filter((option): option is string => Boolean(option))
+        .map((a) => cleanShopName(a.option))
+        .filter(Boolean)
         .join(' / ')
       : ''
     const variantName = attrSuffix ? `${parentName} — ${attrSuffix}` : parentName
 
-    const description = stripHtml(v.description || '')
+    const description = cleanShopDescription(v.description)
     const salesPriceBase = parseNum(v.regular_price)
     const salePriceBase = parseNum(v.sale_price)
     const salePriceUpdate = resolveWcSalePriceUpdate(v.sale_price)
@@ -2249,7 +2260,7 @@ async function applyVariations(
         heightCm: heightCm ?? existing.heightCm,
         ...lifecycleFields(
           // A row an earlier sibling with the same SKU wrote carries its new status; otherwise the locked one.
-          await ownStatusFromShop(tx, existing.id, { shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true }, storedStatuses.get(existing.id)),
+          await ownStatusFromShop(tx, existing.id, { shopStatus: v.status, modifiedGmt: v.date_modified_gmt, own: storedStatuses.get(existing.id)?.own ?? ownStatusOf(existing), isVariation: true }, storedStatuses.get(existing.id), publishedComponents),
           parentStatus,
         ),
         ...(preserveType ? {} : { type: 'VARIANT' }),
@@ -2383,9 +2394,16 @@ async function applyProductOptions(
   variationAttrs: NonNullable<WcFullProduct['attributes']>,
 ) {
   for (const attr of variationAttrs) {
-    const attrName = asTrimmedString(attr.name)
-    const optionValues = normalizeAttributeOptions(attr.options)
-    if (!attrName || optionValues.length === 0) continue
+    const shopName = asTrimmedString(attr.name)
+    const attrName = cleanShopName(shopName)
+    const optionValues = normalizeAttributeOptions(attr.options).map(cleanShopName).filter(Boolean)
+    if (!shopName || !attrName || optionValues.length === 0) continue
+    // The option's name is its key: a row stored under the shop's encoded spelling is renamed (or dropped where both exist), never doubled.
+    if (shopName !== attrName) {
+      const clean = await tx.productOption.findUnique({ where: { productId_name: { productId, name: attrName } }, select: { id: true } })
+      if (clean) await tx.productOption.deleteMany({ where: { productId, name: shopName } })
+      else await tx.productOption.updateMany({ where: { productId, name: shopName }, data: { name: attrName } })
+    }
     await tx.productOption.upsert({
       where: {
         productId_name: { productId, name: attrName },
@@ -2625,6 +2643,7 @@ async function pushImsProductToWcOnce(
     // The meta_data of the WooCommerce object about to be written, as just fetched (the identifier split merges into it).
     let currentWcMeta: unknown = undefined
     let currentWcGuid: unknown = undefined
+    let currentWcName: string | undefined
 
     if (product.parent?.sku) {
       const parentWcId = product.parent?.externalProductId != null ? Number(product.parent.externalProductId) : null
@@ -2680,6 +2699,7 @@ async function pushImsProductToWcOnce(
         }
         currentWcMeta = wcProduct.meta_data
         currentWcGuid = wcProduct.global_unique_id
+        currentWcName = wcProduct.name
       } else {
         const { data, error } = await wcFetch('/products', { sku: product.sku, per_page: '2' }, creds)
         if (error) return { success: false, error }
@@ -2696,6 +2716,7 @@ async function pushImsProductToWcOnce(
         resolvedId = wcProducts[0].id
         currentWcMeta = wcProducts[0].meta_data
         currentWcGuid = wcProducts[0].global_unique_id
+        currentWcName = wcProducts[0].name
         const persisted = await persistMappingIfVersionMatches(product.id, resolvedId, syncVersion)
         if (!persisted.ok) {
           return { success: false, error: describeMappingFailure(persisted, product.sku) }
@@ -2763,6 +2784,9 @@ async function pushImsProductToWcOnce(
         plan.leftover ? `Identifier ${plan.leftover} could not be placed (the product holds two codes for one slot) and was not written` : undefined,
       ].filter(Boolean).join('; ') || undefined
     }
+
+    // IMS holds the shop's name cleaned of markup and HTML codes. Where the two differ only in that writing, the name is not sent: the shop keeps its own.
+    if (currentWcName !== undefined && currentWcName !== product.name && sameShopName(currentWcName, product.name)) delete updateData.name
 
     const { data: putData, error: putError } = await wcPut(putPath, updateData, creds)
     if (putError) return { success: false, ...(isPermanentWcPutRejection(putError) ? { permanent: true } : {}), error: putError }

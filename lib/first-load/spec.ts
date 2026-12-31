@@ -104,7 +104,7 @@ export const RECIPE_TYPES: ReadonlySet<string> = new Set(['KIT', 'BOM'])
  */
 export const STOCK_BEARING_TYPES: ReadonlySet<string> = new Set(['SIMPLE', 'VARIANT', 'BOM'])
 
-export const LIFECYCLE_STATUSES = ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'] as const
+export const LIFECYCLE_STATUSES = ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] as const
 
 // ---------------------------------------------------------------------------
 // Importer template headers (what the output files must carry, byte for byte)
@@ -382,7 +382,7 @@ export const DATASETS: Record<DatasetName, DatasetSpec> = {
     columns: ['sku', 'status', 'reason', 'sheetId'],
     required: ['sku'],
     sources: [],
-    purpose: 'Owner decision: the IMS lifecycle of each product on the owner lifecycle review sheet (npm run first-load:lifecycle-review), read back from the filled sheet (.xlsx) or its CSV export of the Review tab, or a canonical file with these columns. `status` is one of Discontinued (EOL), Archived (ARCHIVED), Do not sell yet (DRAFT) or Active (ACTIVE); it has the HIGHEST precedence, over the WooCommerce-derived and the Qoblex lifecycle. Bound to the sheet generation the manifest names (lifecycleReview.generation) by `sheetId`. Archived for a SKU holding stock in any single warehouse or system (or whose stock was not read), and for a VARIABLE parent whose variations are not all Archived, is refused unless `reason` is filled (the parent rule has no override). A review-set SKU left blank blocks a real prepare, and so does a product that joined the review set of this run\'s inputs after the sheet was generated. Never column-mapped.',
+    purpose: 'Owner decision: the IMS lifecycle of each product on the owner lifecycle review sheet (npm run first-load:lifecycle-review), read back from the filled sheet (.xlsx) or its CSV export of the Review tab, or a canonical file with these columns. `status` is one of Discontinued (EOL), Archived (ARCHIVED), Do not sell yet (DRAFT), Active (ACTIVE) or Component (COMPONENT); it has the HIGHEST precedence, over the WooCommerce-derived and the Qoblex lifecycle. Bound to the sheet generation the manifest names (lifecycleReview.generation) by `sheetId`. Archived for a SKU holding stock in any single warehouse or system (or whose stock was not read), and for a VARIABLE parent whose variations are not all Archived, is refused unless `reason` is filled (the parent rule has no override). A review-set SKU left blank blocks a real prepare, and so does a product that joined the review set of this run\'s inputs after the sheet was generated. Never column-mapped.',
   },
   'ims-suppliers': {
     columns: ['name'],
@@ -564,7 +564,7 @@ export const APPLY_TIME_CHECKS: ReadonlyArray<{ id: string; area: string; check:
   { id: 'po-tax-rate', area: 'purchase-orders', check: 'Each line\'s taxRateName (names are matched case-insensitively, trimmed) or, when only a taxRateValue is given, its value (matched within 0.00005) resolves to an active IMS purchase tax rate, and no rate IMS applies (named, or the supplier default) is above the manifest maxPurchaseTaxRate. A line never carries both: the tool cannot show a name and a value agree.' },
   { id: 'lookup-keys-unique-in-ims', area: 'all', check: 'In IMS no two suppliers (name), warehouses (code), products (SKU) or tax rates (name) collide under the importers\' case-insensitive matching: they build a Map and the last duplicate wins silently. The tool performs the supplier and SKU parts only against an ims-suppliers / ims-skus list you supply; WITHOUT that list the collision check against IMS is NOT performed and the report says so. Warehouse codes and tax names are never checked by the tool.' },
   { id: 'po-reference-free', area: 'purchase-orders', check: 'No existing purchase order already has a prefixed orderKey as its reference (an existing one is skipped, not updated).' },
-  { id: 'po-product-lifecycle', area: 'purchase-orders', check: 'Products that exist in IMS but not in the products file are ACTIVE or DRAFT (the file\'s own products are checked here).' },
+  { id: 'po-product-lifecycle', area: 'purchase-orders', check: 'Products that exist in IMS but not in the products file are ACTIVE, DRAFT or COMPONENT (the file\'s own products are checked here).' },
   { id: 'transfer-reference-free', area: 'transfers', check: 'No existing transfer already has a prefixed transferKey as its reference.' },
   { id: 'transfer-source-stock', area: 'transfers', check: 'The opening-stock file for the source warehouse has been loaded first, nothing is reserved against it, and its cost layers cover the dispatched quantity.' },
   { id: 'barcode-free', area: 'products', check: 'No barcode in the products file is already used by a product that exists in IMS.' },

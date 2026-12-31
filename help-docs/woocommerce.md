@@ -574,9 +574,9 @@ to re-run the same dates.
 
 ### Product status
 
-A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
+A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL**, **Archived** or **Component** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
 
-The product push never sends a status, so **Draft** and **Active** changed in IMS do not reach the shop in any direction. The one status IMS writes is that of an archived product (below).
+The product push never sends a status, so **Draft** and **Active** changed in IMS do not reach the shop in any direction. The only statuses IMS writes are for archived and Component products (below).
 
 ### Products the pull must never create
 
@@ -597,9 +597,9 @@ By default IMS pushes the barcode to WooCommerce's GTIN field whenever it is all
 
 The product import also copies two sets of tariff codes that WooCommerce holds, into their own read-only fields on the product: the **US HS code** (the `pa_us_hs_code` attribute) and the **per-destination codes** the duty plug-in captured (`_dutify_hs_codes`, one code per destination country). They are kept **separately** from the product's own **HS code**, which stays the store's approved code (copied from the `hs_code` attribute as described above) and which IMS never overwrites from these. They follow WooCommerce on every import: a changed code updates, and a code removed in WooCommerce is cleared. IMS does not calculate or correct any of them, and nothing in IMS edits them.
 
-### Archived products
+### Archived and Component products
 
-Archiving a product in IMS writes its status (and nothing else) to the shop, whatever the product sync direction is. See [Archiving switches the product off in the shop](inventory.md#archiving-switches-the-product-off-in-the-shop).
+Archiving a product in IMS, or setting it to **Component**, writes its status (and nothing else) to the shop, whatever the product sync direction is. A Component stays a draft in the shop (a variation: private): if the shop later shows it as published, IMS switches it off again and notes this in the activity log. A product the shop does not have is not created. See [Archiving and Component switch the product off in the shop](inventory.md#archiving-and-component-switch-the-product-off-in-the-shop).
 
 ### What the connector will NOT change
 
@@ -667,6 +667,12 @@ Use **Push Stock Now** for an immediate sync. While it runs, a live count shows 
 Turning "Push stock levels to WooCommerce" on is refused until an administrator has recorded the owner's confirmation that the Qoblex stock push is stopped (the Owner confirmations page at `/sync/writer-confirmations`, administrators only). Two systems pushing stock would overwrite each other. Turning it off, or leaving it on when it already is, is not affected by that refusal; but IMS will not PUSH stock either until the confirmation is recorded, even if the setting was already on (the push is held, not lost, and goes out once the confirmation exists).
 
 The manual push runs against the **saved** setting: ticking "Push stock levels to WooCommerce" takes effect only after **Save Settings**. Until then the Push Stock Now button is blocked with a hint. If a push is refused server-side anyway (sync disabled, missing credentials, or no Sync-to-Store warehouses), it reports a red error — e.g. "Stock sync is disabled in settings — nothing was pushed" — rather than completing quietly.
+
+### Text from the shop
+
+Product names, variation options, descriptions and order line text are stored as plain text: HTML codes (`&nbsp;`, `&ndash;`, accented letters) are decoded and tags removed. A name is one line; a description keeps its paragraphs, line breaks and lists. When IMS pushes a product to the shop, a name that differs from the shop's only by this cleaning is left out, so the shop keeps its own formatting; descriptions are never pushed.
+
+Products imported earlier can be cleaned once with `tsx scripts/refresh-shop-text.ts` (lists what would change; `--apply` writes in IMS only). A name or description edited in IMS, or changed in the shop since it was imported, is listed and left alone.
 
 ## Tax Rates
 

@@ -115,7 +115,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -140,7 +141,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD1",
@@ -164,7 +166,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD2",
@@ -188,7 +191,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -308,7 +312,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -333,7 +338,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD1",
@@ -357,7 +363,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -477,7 +484,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -502,7 +510,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD2",
@@ -526,7 +535,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -646,7 +656,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -671,7 +682,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD1",
@@ -695,7 +707,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD2",
@@ -719,7 +732,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -839,7 +853,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -864,7 +879,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   }

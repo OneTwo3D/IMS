@@ -33,6 +33,7 @@ import {
 } from '@/app/actions/accounting-sync'
 import { accountingRetryDuplicateCaution } from '@/lib/domain/accounting/idempotency-retention'
 import { RetryAllFailedDialog } from './retry-all-failed-dialog'
+import { SYNC_SECTIONS } from '@/lib/domain/needs-attention/sync-sections'
 import {
   refreshAccountingBatchPreview,
   type AccountingBatchPreview,
@@ -204,15 +205,28 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
   const [savingTaxId, setSavingTaxId] = useState<string | null>(null)
   const [refreshingTaxRates, setRefreshingTaxRates] = useState(false)
   const [autoLinking, setAutoLinking] = useState(false)
-  const [tab, setTab] = useState<XeroTabId>('connection')
+  const searchParams = useSearchParams()
+  // A link from the count of failed rows (`?show=`) opens the tab holding them, showing only those.
+  const shownSection = searchParams.get('show')
+  const wantsFailed = shownSection === SYNC_SECTIONS.failedAccounting
+  const [tab, setTab] = useState<XeroTabId>(wantsFailed ? 'sync' : 'connection')
   const [logPage, setLogPage] = useState(0)
+  const [failedOnly, setFailedOnly] = useState(wantsFailed)
+  const [seenSection, setSeenSection] = useState(shownSection)
+  if (shownSection !== seenSection) {
+    setSeenSection(shownSection)
+    if (wantsFailed) {
+      setTab('sync')
+      setFailedOnly(true)
+      setLogPage(0)
+    }
+  }
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [retryAllOpen, setRetryAllOpen] = useState(false)
   const [reconcilingId, setReconcilingId] = useState<string | null>(null)
   /** o3d-psvi: the row whose sale is being re-checked. */
   const [releasingId, setReleasingId] = useState<string | null>(null)
   const [retryMsg, setRetryMsg] = useState<string | null>(null)
-  const searchParams = useSearchParams()
   // The panel's connector resolves through the registry, so an unknown `?connector=` falls back to
   // the first registered connector explicitly and the LABEL comes from that connector's definition.
   const requestedConnector = searchParams.get('connector')
@@ -533,8 +547,9 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
   }
 
   const LOG_PAGE_SIZE = 10
-  const logTotalPages = Math.max(1, Math.ceil(logs.length / LOG_PAGE_SIZE))
-  const pagedLogs = logs.slice(logPage * LOG_PAGE_SIZE, (logPage + 1) * LOG_PAGE_SIZE)
+  const listedLogs = failedOnly ? logs.filter((l) => l.status === 'FAILED') : logs
+  const logTotalPages = Math.max(1, Math.ceil(listedLogs.length / LOG_PAGE_SIZE))
+  const pagedLogs = listedLogs.slice(logPage * LOG_PAGE_SIZE, (logPage + 1) * LOG_PAGE_SIZE)
   const hasFailedEntries = logs.some(l => l.status === 'FAILED')
 
   // Show save bar on tabs with editable content
@@ -1221,10 +1236,15 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
           </Card>
 
           {/* Sync Log */}
-          <Card className="p-6 space-y-4">
+          <Card id={SYNC_SECTIONS.failedAccounting} className="p-6 space-y-4 scroll-mt-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold">Sync Log</h3>
               <div className="flex items-center gap-2">
+                {(hasFailedEntries || failedOnly) && (
+                  <Button variant="outline" size="sm" onClick={() => { setFailedOnly(!failedOnly); setLogPage(0) }}>
+                    {failedOnly ? 'Show all entries' : 'Show failed only'}
+                  </Button>
+                )}
                 {hasFailedEntries && (
                   <Button variant="outline" size="sm" onClick={() => { setRetryMsg(null); setRetryAllOpen(true) }}>
                     <RotateCcw className="h-3 w-3 mr-1" />
@@ -1249,8 +1269,8 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
               connector="xero"
               onDone={(text) => { setRetryMsg(text); router.refresh() }}
             />
-            {logs.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No sync entries yet.</p>
+            {listedLogs.length === 0 ? (
+              <p className="text-sm text-muted-foreground">{failedOnly ? 'No failed entries.' : 'No sync entries yet.'}</p>
             ) : (
               <>
                 <Table className="rounded-md border min-w-[600px]">
@@ -1457,7 +1477,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                 {logTotalPages > 1 && (
                   <div className="flex items-center justify-between pt-1">
                     <p className="text-xs text-muted-foreground">
-                      Showing {logPage * LOG_PAGE_SIZE + 1}–{Math.min((logPage + 1) * LOG_PAGE_SIZE, logs.length)} of {logs.length}
+                      Showing {logPage * LOG_PAGE_SIZE + 1}–{Math.min((logPage + 1) * LOG_PAGE_SIZE, listedLogs.length)} of {listedLogs.length}
                     </p>
                     <div className="flex items-center gap-1">
                       <Button variant="outline" size="sm" className="h-7 w-7 p-0" disabled={logPage === 0} onClick={() => setLogPage(logPage - 1)}>

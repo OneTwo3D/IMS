@@ -47,6 +47,6 @@ export const productSchema = z.object({
   heightCm: z.string().optional().nullable(),
   depthCm: z.string().optional().nullable(),
   active: z.boolean().default(true),
-  lifecycleStatus: z.enum(['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED']).default('ACTIVE'),
+  lifecycleStatus: z.enum(['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT']).default('ACTIVE'),
   leadTimeDays: z.string().optional().nullable(),
 })

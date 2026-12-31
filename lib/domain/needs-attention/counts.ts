@@ -5,6 +5,7 @@ import {
   type NeedsAttentionView,
 } from './categories'
 import { countNonInboxCategories, type SourceDeps } from './sources'
+import type { SyncConnectors } from './sync-sections'
 import { createTtlCache } from './ttl-cache'
 
 /** The inbox-summary fields the card reads (a structural slice of ExceptionInboxSummary). */
@@ -22,6 +23,8 @@ export type NeedsAttentionSnapshot = {
   /** Null for roles that cannot read the inbox. */
   inbox: InboxSummarySlice | null
   nonInbox: { failedAccounting: number; receiptReviews: number; stockDiscrepancies: number }
+  /** Where the three non-inbox counts are shown; absent when they were not read. */
+  connectors?: SyncConnectors
 }
 
 /**
@@ -44,7 +47,12 @@ export function countsFromSnapshot(snapshot: NeedsAttentionSnapshot): NeedsAtten
   }
 }
 
-const NO_NON_INBOX = { failedAccounting: 0, receiptReviews: 0, stockDiscrepancies: 0 }
+const NO_NON_INBOX: Awaited<ReturnType<typeof countNonInboxCategories>> = {
+  failedAccounting: 0,
+  receiptReviews: 0,
+  stockDiscrepancies: 0,
+  connectors: { accounting: null, wms: null },
+}
 
 /**
  * A count loader with its own TTL caches. The inbox summary is the heavy read (about twenty
@@ -72,7 +80,8 @@ export function createNeedsAttentionLoader(options: { sources: SourceDeps; ttlMs
         mayReadSync ? inboxSummary(loadInboxSummary) : Promise.resolve(null),
         mayReadSync || hasPermission(role, 'settings.company') ? nonInboxCache.get() : Promise.resolve(NO_NON_INBOX),
       ])
-      return buildNeedsAttentionView(countsFromSnapshot({ inbox, nonInbox }), role)
+      const { connectors, ...counted } = nonInbox
+      return buildNeedsAttentionView(countsFromSnapshot({ inbox, nonInbox: counted }), role, connectors)
     },
     clear() {
       nonInboxCache.clear()

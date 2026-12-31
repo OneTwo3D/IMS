@@ -44,11 +44,11 @@ const RAW_WRITES: Record<string, number> = {
 const SHOP_QUEUE_CALLS: Record<string, number> = {
   'app/actions/import.ts': 2, // CSV update and create
   'app/actions/products.ts': 2, // create and edit (deactivating sets End of life, which sends nothing)
+  'lib/connectors/woocommerce/sync/product-sync.ts': 1, // a Component the shop shows as published is switched off again
   'lib/domain/inventory/product-lifecycle-archive.ts': 1, // auto-archive
   'lib/products/csv-roundtrip/store.ts': 1, // bulk edit by CSV
 }
 const SHOP_QUEUE_EXEMPT: Record<string, string> = {
-  'lib/connectors/woocommerce/sync/product-sync.ts': 'the status comes from the shop',
   'scripts/rederive-variation-statuses.ts': 'one-off correction of inherited statuses, which send nothing',
 }
 const STATUS_WRITERS = /\b(lifecycleFields|lifecycleFieldsFor|setOwnStatus|rederiveChildren|rederiveProducts)\(/

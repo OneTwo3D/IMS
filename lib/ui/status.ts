@@ -1,7 +1,7 @@
 import {
   AlertTriangle, ArchiveX, Ban, CheckCircle2, CircleDashed, Clock, FileEdit, Hourglass, Info, Loader2,
   PackageCheck, PauseCircle, PackageOpen, RotateCcw, Send, ShieldAlert, Truck, XCircle, FileText, Factory, ClipboardList, Undo2,
-  type LucideIcon,
+  Puzzle, type LucideIcon,
 } from 'lucide-react'
 
 /**
@@ -116,6 +116,7 @@ const PRODUCT_LIFECYCLE = {
   ACTIVE: s('success', CheckCircle2, 'Active'),
   EOL: s('warning', ShieldAlert, 'End of life'),
   ARCHIVED: s('neutral', ArchiveX, 'Archived'),
+  COMPONENT: s('info', Puzzle, 'Component'),
 } satisfies Record<string, StatusSpec>
 
 export const STATUS_MAP = {

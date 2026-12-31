@@ -103,6 +103,17 @@ The IMS's own webshop is not open: its cart engine is switched off (see the cart
 - **Editing it:** it is a shop order. Its VAT is left as the checkout worked it out: shipping does not take the goods' rate when no VAT rate is chosen. Editing only its addresses checks the destination as for an order made by hand: moving it out of an export destination warns you that its VAT rates were not chosen again. An order you make by hand, and one you joined to a shop order by hand, behave as before.
 - **E-mails:** no order confirmation is sent yet; the webshop's own e-mails have to do that before the shop opens. The invoice e-mail goes to the customer as for any order with an e-mail address, where it is switched on.
 
+### Orders placed in another language
+
+Staff always read order lines in English. What goes to the customer uses the language of the order.
+
+- The order's language comes from the shop. An order that is not in English shows **Order language** in its header.
+- A line linked to a product carries the product's English name. The customer's own wording is kept beside it: the small button with the language code (for example **DE**) shows it. A line with no product keeps the shop's wording.
+- Order and dispatch e-mails, and the order, quote, invoice and credit note documents IMS makes, print the customer's wording. The accounting system, the warehouse, picking, returns, exports and reports use the English text. The fixed texts of e-mails and documents are not translated.
+- Editing a line's text or product removes the stored wording for that line.
+
+Orders imported earlier can be given their language once with `tsx scripts/backfill-order-language.ts` (lists what would change; `--apply` writes). It reads the shop and never writes to it, and skips any order with an accounting invoice, a queued or held posting, or a refund.
+
 ## Quotations
 
 A **quote** is an offer you send a customer before they order. In IMS a quote is a **Draft** order with a quote flag, a validity date and (once sent) the time it was queued for sending. It is not a new status, so every rule that applies to a Draft applies to it unchanged:
