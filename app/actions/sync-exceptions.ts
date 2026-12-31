@@ -644,7 +644,7 @@ export type BlockedWcOrderRow = {
 }
 
 /**
- * o3d-ymgc: a WooCommerce order the store marked completed that IMS PERMANENTLY refused to turn into shipments (a coverage shortfall).
+ * o3d-ymgc: a WooCommerce order the store marked completed that IMS PERMANENTLY refused to turn into shipments (a coverage shortfall, or an order with no lines).
  * The delivery was acknowledged, so this row is the order's only durable record. It clears by itself once the order is fulfilled,
  * completed or cancelled, so there is nothing to acknowledge.
  */

@@ -41,7 +41,7 @@ const dbMock = {
     },
   },
   salesOrder: { findUnique: async () => ({ ...state.order, shipFromWarehouseId: 'wh-wms' }), findFirst: async () => ({ ...state.order }) },
-  salesOrderLine: { findMany: async () => [] },
+  salesOrderLine: { count: async () => 1, findMany: async () => [] },
   shipmentLine: { findMany: async () => [] },
   salesOrderRefundLine: { findMany: async () => [] },
   stockMovement: { findMany: async () => [] },

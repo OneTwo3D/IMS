@@ -29,7 +29,7 @@ const dbMock = {
   wmsOrderPushLink: { findUnique: async () => null },
   wmsDespatchApplication: { findUnique: async () => null },
   salesOrder: { findUnique: async () => ({ id: 'so-5001', orderNumber: 'SO-5001', externalOrderNumber: 'SO-5001', status: 'ALLOCATED', shipFromWarehouseId: 'wh-wms' }) },
-  salesOrderLine: { findMany: async () => state.orderLines.map((row) => ({ ...row })) },
+  salesOrderLine: { count: async () => 1, findMany: async () => state.orderLines.map((row) => ({ ...row })) },
   // 4 ordered, 1 refunded without a restock: demand is 3.
   salesOrderRefundLine: { findMany: async () => [{ salesOrderLineId: 'l1', productId: 'p-c', qty: 1, refundId: 'r1', refund: { returnWarehouseId: null, chargeback: false, accountingRetryRequired: false } }] },
   stockMovement: { findMany: async () => [] },
