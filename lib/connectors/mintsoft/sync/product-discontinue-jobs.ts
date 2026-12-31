@@ -6,7 +6,7 @@
  *   - THE REQUEST is the one verified on the live tenant (see ../first-load-archive-write.ts): `POST /api/Product` with ONLY
  *     `{ID, SKU, DisCont}`. HTTP 200 proves nothing: `Success === true` is required and the product is read back;
  *   - DISCONTINUE ONLY WITH NO STOCK: the stock of the product over every warehouse Mintsoft lists is read first. Any stock, a warehouse
- *     list or stock list that cannot be read, or no stock row for it anywhere (never read as 0) = nothing is sent. Stock: the job waits and
+ *     list or stock list that cannot be read, a list that misses a warehouse connected to IMS, or no stock row for it anywhere (never read as 0) = nothing is sent. Stock: the job waits and
  *     looks again, without spending an attempt, for as long as it takes;
  *   - REMOVE ONLY WHAT IMS SET (`wms_product_links.discontinuedByImsExternalId`). A product already marked when IMS looks is done, and is
  *     not recorded as ours (the first-load archive command's marks stay that way too);
@@ -153,7 +153,7 @@ async function readRemote(request: Request, externalId: string): Promise<Read<Re
   }
 }
 
-/** The stock of one product over every warehouse Mintsoft lists. Any doubt is a failed read, never a zero. */
+/** The stock of one product over every warehouse Mintsoft lists, which must include every one connected to IMS. Any doubt is a failed read, never a zero. */
 async function readStock(request: Request, externalId: string, sku: string, clientId: unknown): Promise<Read<{ rows: number; onHand: number }>> {
   const listed = await request<unknown>('/api/Warehouse')
   if (listed.error) return { ok: false, reason: `the Mintsoft warehouse list could not be read: ${listed.error}`, held: listed.held }
@@ -165,6 +165,10 @@ async function readStock(request: Request, externalId: string, sku: string, clie
       return id
     })
     if (warehouses.length === 0) return { ok: false, reason: 'Mintsoft lists no warehouse, so the stock of the product is unknown' }
+    // A list without a warehouse IMS is connected to is not the whole list: its stock would be read as none.
+    const connected = await db.externalWmsBinding.findMany({ where: { connector: CONNECTOR, active: true }, select: { externalWarehouseId: true } })
+    const unlisted = connected.map((binding) => binding.externalWarehouseId.trim()).filter((id) => !warehouses.includes(id))
+    if (unlisted.length > 0) return { ok: false, reason: `Mintsoft does not list warehouse ${unlisted.join(', ')}, which is connected to IMS, so the stock of the product is unknown` }
     let rows = 0
     let onHand = 0
     for (const warehouse of warehouses) {
@@ -259,7 +263,7 @@ async function write(request: Request, wanted: Wanted, sku: string, mayStillSend
   if (!(await mayStillSend())) return { kind: 'retry', reason: `the Mintsoft write of ${product.sku} is no longer allowed to leave` }
 
   // Recorded BEFORE the request: a write whose answer is lost is still known to be ours. Withdrawn only when the request certainly
-  // changed nothing: it never left, or Mintsoft answered that it refused it.
+  // changed nothing: it never left, or Mintsoft answered that it refused it (Success false, or a direct 401).
   await mark(link, { discontinueUnconfirmedAt: new Date(), ...(target ? { discontinuedByImsExternalId: externalId } : {}) })
   const unmark = () => mark(link, { discontinueUnconfirmedAt: link.discontinueUnconfirmedAt, discontinuedByImsExternalId: link.discontinuedByImsExternalId })
 
@@ -268,7 +272,11 @@ async function write(request: Request, wanted: Wanted, sku: string, mayStillSend
     await unmark()
     return { kind: 'held', reason: answer.error ?? 'the write to Mintsoft is held' }
   }
-  if (answer.error) return { kind: 'retry', reason: answer.error }
+  if (answer.error) {
+    // A 401 straight back from this request (no redirect followed) proves it was not processed: the rule in ../api/client.ts.
+    if (answer.status === 401 && answer.redirectsFollowed === 0) await unmark()
+    return { kind: 'retry', reason: answer.error }
+  }
   const body = answer.data as { Success?: unknown; Message?: unknown } | null
   if (body?.Success === false) {
     await unmark()

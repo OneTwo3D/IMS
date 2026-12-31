@@ -15,7 +15,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 
 type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
 type Remote = { ID: number; SKU: string; ClientId: number; DisCont: boolean; Bundle: boolean; stock: Record<string, number> }
-type Answer = { data: unknown; status: number; error?: string; held?: boolean }
+type Answer = { data: unknown; status: number; error?: string; held?: boolean; redirectsFollowed?: number | null }
 
 const session = { user: { id: undefined as unknown as string, role: 'ADMIN', name: 'Test', email: 'discontinue@example.test' } }
 
@@ -276,6 +276,54 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
     assert.match(job!.lastError ?? '', /no stock record/)
     assert.deepEqual(postsFor(p), [])
     assert.equal((await link(p)).discontinuedByImsExternalId, null)
+  })
+
+  await t.test('a warehouse list without a warehouse connected to IMS sends nothing', async () => {
+    const missing = String(randomInt(100_000, 90_000_000))
+    const bound = await db.warehouse.create({ data: { code: `${RUN}-MS`, name: `${RUN}-MS`, type: 'STANDARD' } })
+    const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: RUN } })
+    const p = await product()
+    try {
+      await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: bound.id, connector: 'mintsoft', externalWarehouseId: missing } })
+      remote(p).stock[missing] = 5
+      await setStatus(p.id, 'ARCHIVED')
+      await drain()
+      const [job] = await myJobs(p.id)
+      assert.equal(job!.status, 'RETRYABLE_FAILED')
+      assert.match(job!.lastError ?? '', new RegExp(`does not list warehouse .*${missing}`))
+      assert.deepEqual(postsFor(p), [])
+
+      // Listed: its stock is seen, and the product waits for it.
+      warehouse.warehouses.push(missing)
+      await drain()
+      assert.match((await myJobs(p.id))[0]!.lastError ?? '', /still holds 5/)
+      remote(p).stock[missing] = 0
+      await drain()
+      assert.deepEqual(postsFor(p), [marked(p)])
+    } finally {
+      warehouse.warehouses = warehouse.warehouses.filter((id) => id !== missing)
+      await db.externalWmsBinding.deleteMany({ where: { connectionId: connection.id } })
+      await db.wmsConnection.delete({ where: { id: connection.id } })
+      await db.warehouse.delete({ where: { id: bound.id } })
+    }
+  })
+
+  await t.test('a refused key claims the mark only when the request may have been processed', async () => {
+    for (const [redirectsFollowed, claimed] of [[0, false], [1, true], [null, true]] as const) {
+      const p = await product()
+      await setStatus(p.id, 'ARCHIVED')
+      warehouse.postAnswer = { data: null, status: 401, error: 'Mintsoft request failed with status 401', redirectsFollowed }
+      try {
+        await drain()
+      } finally {
+        warehouse.postAnswer = null
+      }
+      const after = await link(p)
+      assert.equal(after.discontinuedByImsExternalId, claimed ? p.remoteId : null, String(redirectsFollowed))
+      assert.equal(after.discontinueUnconfirmedAt !== null, claimed, String(redirectsFollowed))
+      assert.equal((await myJobs(p.id))[0]!.status, 'RETRYABLE_FAILED')
+      await drain()
+    }
   })
 
   await t.test('Success false is not taken as done: retried, nothing claimed, and parked after the last attempt', async () => {
