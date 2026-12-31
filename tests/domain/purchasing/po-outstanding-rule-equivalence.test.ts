@@ -150,7 +150,7 @@ async function reorderInbound(sample: ReturnType<typeof reportSample>): Promise<
 async function openPoReport(sample: ReturnType<typeof reportSample>) {
   const unused = { findMany: async () => [] }
   const client: PurchasingAnalyticsClient = {
-    purchaseOrderLine: unused, purchaseReceipt: unused, purchaseReturnLine: unused, supplierProduct: unused,
+    purchaseOrderLine: unused, purchaseReceipt: unused, purchaseReturnLine: unused, supplierProduct: unused, costLayer: unused,
     wmsAsnLineMap: { findMany: async () => sample.flatMap((line) => line.asn) },
     purchaseOrder: {
       findMany: async () => sample.map((line, index) => ({

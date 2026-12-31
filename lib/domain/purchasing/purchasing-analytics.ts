@@ -8,6 +8,8 @@ import {
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { receiptArrivalDate } from '@/lib/domain/purchasing/arrival-date'
+import { landedUnit, loadPoLineReportCosts } from '@/lib/domain/purchasing/po-line-report-costs'
 import { headerDiscountFactorForPo } from '@/lib/domain/purchasing/landed-cost-allocation'
 import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
@@ -66,6 +68,8 @@ export type PurchasingAnalyticsClient = {
   purchaseReceipt: FindManyDelegate
   purchaseReturnLine: FindManyDelegate
   supplierProduct: FindManyDelegate
+  /** What the received units cost in stock (po-line-report-costs.ts). */
+  costLayer: FindManyDelegate
 }
 
 export type PurchasingAnalyticsDeps = {
@@ -183,8 +187,6 @@ type OpenPoRow = {
     qtyReplaced: PoLineQty
     qtyClosedShort: PoLineQty
     qtyClosedBilled: PoLineQty
-    unitCostBase: DecimalInput
-    landedUnitCostBase?: DecimalInput
     expectedDelivery?: Date | null
   }>
 }
@@ -192,6 +194,7 @@ type OpenPoRow = {
 type ReceiptRow = {
   id: string
   receivedAt: Date
+  arrivedAt?: Date | null
   po: {
     id: string
     reference: string
@@ -248,10 +251,8 @@ type PurchaseOrderLineRow = {
   productId: string
   qty: PoLineQty
   qtyClosedShort: PoLineQty
-  unitCostBase: DecimalInput
-  landedUnitCostBase: DecimalInput
-  totalBase: DecimalInput
   po: {
+    id: string
     reference: string
     supplierId: string
     poSentAt: Date | null
@@ -438,8 +439,6 @@ export async function getOpenPurchaseOrdersReport(
           qtyReplaced: true,
           qtyClosedShort: true,
           qtyClosedBilled: true,
-          unitCostBase: true,
-          landedUnitCostBase: true,
           expectedDelivery: true,
         },
       },
@@ -452,6 +451,8 @@ export async function getOpenPurchaseOrdersReport(
     client,
     orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: order.status }))),
   )
+
+  const costs = await loadPoLineReportCosts(client, orders.map((order) => order.id))
 
   const rows = orders.map<OpenPurchaseOrderReportRow>((order) => {
     let outstandingQty = new Prisma.Decimal(0)
@@ -466,10 +467,7 @@ export async function getOpenPurchaseOrdersReport(
         const eta = effectiveLineEta(line.expectedDelivery, order.expectedDelivery)
         if (eta && (!earliestEta || eta.getTime() < earliestEta.getTime())) earliestEta = eta
       }
-      const unitCost = line.landedUnitCostBase != null && toDecimal(line.landedUnitCostBase).gt(0)
-        ? line.landedUnitCostBase
-        : line.unitCostBase
-      outstandingValueBase = outstandingValueBase.add(outstandingToPay.mul(toDecimal(unitCost)))
+      outstandingValueBase = outstandingValueBase.add(outstandingToPay.mul(costs.get(line.id)?.expectedLandedUnit ?? 0))
     }
     const sentAt = order.poSentAt ?? order.createdAt
     return {
@@ -501,16 +499,18 @@ export async function getOpenPurchaseOrdersReport(
     outstandingValueBase: moneyString(totals.outstandingValueBase, baseCurrency),
     overdue: String(totals.overdue),
   }, [
-    'Open POs are PurchaseOrder.status in PO_SENT, PARTIALLY_RECEIVED, or SHIPPED, with poSentAt/createdAt inside the selected period; outstanding quantity is ordered less arrived per PO line (received, or booked in by the warehouse stock sync; a supplier return does not reopen it) and values open qty with landed unit cost when present.',
+    'Open POs are PurchaseOrder.status in PO_SENT, PARTIALLY_RECEIVED, or SHIPPED, with poSentAt/createdAt inside the selected period; outstanding quantity is ordered less arrived per PO line (received, or booked in by the warehouse stock sync; a supplier return does not reopen it) and values open qty at the expected landed cost (goods after the order discount, plus its share of the order\'s landed costs).',
   ], options.paginate !== false)
 }
 
 async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }): Promise<ReceiptRow[]> {
   const receipts = await client.purchaseReceipt.findMany({
-    where: { receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } },
+    // A receipt is dated by when the goods arrived (arrival-date.ts).
+    where: { OR: [{ arrivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } }, { arrivedAt: null, receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } }] },
     select: {
       id: true,
       receivedAt: true,
+      arrivedAt: true,
       po: {
         select: {
           id: true,
@@ -546,7 +546,11 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
     take: SOURCE_ROW_LIMIT + 1,
   }) as ReceiptRow[]
   assertSourceLimit(receipts.length, SOURCE_ROW_LIMIT, 'Purchase receipt source rows')
-  return receipts.flatMap(orderedUnitsOfReceipt)
+  // From here on `receivedAt` is the arrival instant.
+  return receipts
+    .map((receipt) => ({ ...receipt, receivedAt: receiptArrivalDate(receipt) }))
+    .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime())
+    .flatMap(orderedUnitsOfReceipt)
 }
 
 /**
@@ -645,7 +649,8 @@ export async function getSupplierPerformanceReport(
       supplier.receiptIds.add(receipt.id)
       if (receipt.po.expectedDelivery) {
         supplier.expectedReceiptCount += 1
-        if (receipt.receivedAt.getTime() <= receipt.po.expectedDelivery.getTime()) supplier.onTimeReceiptCount += 1
+        // By business day: the expected date is a day, so goods that arrive on it are on time.
+        if (businessDateYmd(receipt.receivedAt) <= businessDateYmd(receipt.po.expectedDelivery)) supplier.onTimeReceiptCount += 1
       }
       const sentAt = receipt.po.poSentAt ?? receipt.po.createdAt
       supplier.leadTimes.push(daysBetween(sentAt, receipt.receivedAt))
@@ -706,8 +711,8 @@ export async function getSupplierPerformanceReport(
     supplierCount: String(rows.length),
     receipts: String(rows.reduce((total, row) => total + row.receiptCount, 0)),
   }, [
-    'On-time rate compares PurchaseReceipt.receivedAt with PurchaseOrder.expectedDelivery for receipts that have an expected date. Supplier replacements are not counted.',
-    'Actual lead time is measured from poSentAt/createdAt to PurchaseReceipt.receivedAt, so it includes carrier transit plus any internal receiving delay before IMS receipt posting. Supplier replacements are not counted.',
+    'On time means the goods arrived on or before the expected delivery day, for receipts that have an expected date. Supplier replacements are not counted.',
+    'Actual lead time is measured from the order date to the day the goods arrived. A receipt entered in IMS counts as arriving when it was entered. Supplier replacements are not counted.',
     'RFQ response days use updatedAt for RFQs that reached QUOTE_RECEIVED or later because the schema does not store a dedicated quoteReceivedAt timestamp.',
   ], options.paginate !== false)
 }
@@ -729,11 +734,9 @@ export async function getPurchasePriceVarianceReport(
       productId: true,
       qty: true,
       qtyClosedShort: true,
-      unitCostBase: true,
-      landedUnitCostBase: true,
-      totalBase: true,
       po: {
         select: {
+          id: true,
           reference: true,
           supplierId: true,
           poSentAt: true,
@@ -750,6 +753,7 @@ export async function getPurchasePriceVarianceReport(
   }) as PurchaseOrderLineRow[]
   assertSourceLimit(lines.length, SOURCE_ROW_LIMIT, 'PPV source rows')
 
+  const costs = await loadPoLineReportCosts(client, [...new Set(lines.map((line) => line.po.id))])
   const priorBySupplierProduct = new Map<string, Prisma.Decimal>()
   const rows: PurchasePriceVarianceReportRow[] = []
   for (const line of lines) {
@@ -757,7 +761,7 @@ export async function getPurchasePriceVarianceReport(
     const quantity = purchaseOrderLineExpectedQty(line)
     if (quantity.lte(0) && toDecimal(line.qtyClosedShort).gt(0)) continue
     const receivedAt = line.po.receivedAt ?? line.po.createdAt
-    const actual = toDecimal(line.landedUnitCostBase).gt(0) ? toDecimal(line.landedUnitCostBase) : toDecimal(line.unitCostBase)
+    const actual = landedUnit(costs.get(line.id))
     const key = `${line.po.supplierId}:${line.productId}`
     const prior = priorBySupplierProduct.get(key)
     if (receivedAt.getTime() >= window.dateFrom.getTime() && receivedAt.getTime() < window.dateToExclusive.getTime()) {
@@ -788,6 +792,7 @@ export async function getPurchasePriceVarianceReport(
     varianceTotalBase: moneyString(totalVariance, baseCurrency),
     rowCount: String(rows.length),
   }, [
+    'Landed unit cost is what the received units cost in stock (their cost layers), with any units still to come at the expected landed cost.',
     'PPV reference price source is the previous received PO line for the same supplier and SKU in base currency; supplier_products.lastUnitCost is stored in supplier currency and is not used as a base-currency standard.',
   ], options.paginate !== false)
 }
@@ -951,7 +956,7 @@ export async function getLeadTimeReport(
     supplierSkuPairs: String(rows.length),
     maxP95LeadTimeDays: rows[0]?.p95LeadTimeDays ?? '0',
   }, [
-    'Lead time is PurchaseReceipt.receivedAt minus PurchaseOrder.poSentAt, falling back to PO createdAt when poSentAt is absent; it includes carrier transit plus any internal receiving delay before IMS receipt posting. Supplier replacements are not counted.',
+    'Lead time is from the order date to the day the goods arrived. A receipt entered in IMS counts as arriving when it was entered. Supplier replacements are not counted.',
     'The Reorder Planning report uses observed P95 lead time for a supplier/product when SupplierProduct.leadTimeDays is not configured.',
   ], options.paginate !== false)
 }

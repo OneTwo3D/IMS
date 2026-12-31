@@ -201,7 +201,7 @@ async function reorderInbound(line: typeof ARRIVED): Promise<number> {
 test('the reorder and open-order reports count awaited units as incoming, and value only ordinary ones', async () => {
   const openRows = async (line: typeof ARRIVED) => {
     const client: PurchasingAnalyticsClient = {
-      purchaseOrderLine: none, purchaseReceipt: none, purchaseReturnLine: none, supplierProduct: none, wmsAsnLineMap: none,
+      purchaseOrderLine: none, purchaseReceipt: none, purchaseReturnLine: none, supplierProduct: none, costLayer: none, wmsAsnLineMap: none,
       purchaseOrder: {
         findMany: async () => [{
           id: 'po', reference: 'PO', status: 'PARTIALLY_RECEIVED', poSentAt: null, expectedDelivery: null, createdAt: NOW(), supplierId: 's', supplier: { name: 'S' },
@@ -221,7 +221,7 @@ test('the reorder and open-order reports count awaited units as incoming, and va
 
 test('the supplier score does not read a replacement as over-delivery', async () => {
   const client: PurchasingAnalyticsClient = {
-    purchaseOrderLine: none, purchaseReturnLine: none, supplierProduct: none, wmsAsnLineMap: none, purchaseOrder: none,
+    purchaseOrderLine: none, purchaseReturnLine: none, supplierProduct: none, costLayer: none, wmsAsnLineMap: none, purchaseOrder: none,
     purchaseReceipt: {
       findMany: async () => [{
         id: 'r1', receivedAt: NOW(),
@@ -240,7 +240,7 @@ function replacedLaterClient(later = { qtyReceived: 1, qtyReplacement: 1 }): Pur
   const po = { id: 'po', reference: 'PO', supplierId: 's', expectedDelivery: new Date('2026-05-12T00:00:00Z'), poSentAt: new Date('2026-05-01T00:00:00Z'), createdAt: new Date('2026-05-01T00:00:00Z'), supplier: { name: 'S' } }
   const line = (qtyReceived: number, qtyReplacement: number) => ({ poLineId: 'l1', qtyReceived, qtyReplacement, poLine: { ...ARRIVED, productId: 'p', product: { sku: 'SKU', name: 'P', category: null } } })
   return {
-    purchaseOrderLine: none, purchaseReturnLine: { findMany: async () => [] }, supplierProduct: { findMany: async () => [] }, wmsAsnLineMap: none,
+    purchaseOrderLine: none, purchaseReturnLine: { findMany: async () => [] }, supplierProduct: { findMany: async () => [] }, costLayer: none, wmsAsnLineMap: none,
     purchaseOrder: { findMany: async () => [] },
     purchaseReceipt: {
       findMany: async () => [

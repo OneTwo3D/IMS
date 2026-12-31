@@ -6,6 +6,8 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { requirePermission } from '@/lib/auth/server'
 import { assertPurchasingAnalyticsAccess } from '@/lib/security/purchasing-analytics-access'
 import { COMMITTED_PURCHASE_ORDER_WHERE, INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { ORDER_ARRIVAL_RECEIPT_SELECT, orderArrivalDate, receiptArrivalDate } from '@/lib/domain/purchasing/arrival-date'
+import { landedValue, loadPoLineReportCosts, receivedLandedUnit } from '@/lib/domain/purchasing/po-line-report-costs'
 import { headerDiscountedReturnCreditBase } from '@/lib/domain/purchasing/return-credit-basis'
 import { hasPaymentMarker } from '@/lib/domain/purchasing/supplier-payment-basis'
 import { reconcileMinorUnits, roundToMinorUnit } from '@/lib/analytics/minor-unit-reconciliation'
@@ -60,7 +62,7 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
       lines: {
         select: {
           id: true, productId: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true,
-          totalBase: true, landedUnitCostBase: true,
+          totalBase: true,
           product: { select: { sku: true, name: true, type: true, stockUnit: true, barcode: true, mpn: true } },
         },
       },
@@ -72,6 +74,8 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
     pos.filter((po) => incomingStatuses.has(po.status))
       .flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyClosedShort: l.qtyClosedShort, qtyClosedBilled: l.qtyClosedBilled, qtyReceived: l.qtyReceived, poStatus: po.status }))),
   )
+
+  const costs = await loadPoLineReportCosts(db, pos.map((po) => po.id))
 
   const map = new Map<string, PurchaseProductRow>()
   const suppliersByProduct = new Map<string, Set<string>>()
@@ -107,8 +111,9 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
         row.incomingQty += requirePoLineOutstandingQty(incomingOutstanding, l.id).total.toNumber()
       }
       row.totalBase += goodsBase
-      const landed = Number(l.landedUnitCostBase)
-      if (landed > 0) row.landedCostBase += landed * expected
+      // Received units at their stock cost, the rest at the expected landed cost.
+      const cost = costs.get(l.id)
+      if (cost) row.landedCostBase += landedValue(cost).toNumber()
       row.supplierName = po.supplier.name
       if (!row.createdAt || po.createdAt.toISOString() > row.createdAt) row.createdAt = po.createdAt.toISOString()
       suppliersByProduct.get(pid)!.add(po.supplierId)
@@ -162,14 +167,15 @@ export async function getReceivedGoods(dateFrom?: string, dateTo?: string): Prom
   if (dateTo) dateFilter.lte = new Date(dateTo + 'T23:59:59')
 
   const receipts = await db.purchaseReceipt.findMany({
-    where: Object.keys(dateFilter).length ? { receivedAt: dateFilter } : undefined,
+    // Dated by when the goods arrived (arrival-date.ts).
+    where: Object.keys(dateFilter).length ? { OR: [{ arrivedAt: dateFilter }, { arrivedAt: null, receivedAt: dateFilter }] } : undefined,
     select: {
-      id: true, reference: true, receivedAt: true,
+      id: true, reference: true, receivedAt: true, arrivedAt: true,
       po: { select: { id: true, reference: true, status: true, supplier: { select: { name: true } } } },
       lines: {
         select: {
-          id: true, qtyReceived: true, qtyReplacement: true, warehouseId: true,
-          poLine: { select: { unitCostBase: true, landedUnitCostBase: true, product: { select: { id: true, sku: true, name: true } } } },
+          id: true, qtyReceived: true, qtyReplacement: true, warehouseId: true, poLineId: true,
+          poLine: { select: { unitCostBase: true, product: { select: { id: true, sku: true, name: true } } } },
         },
       },
     },
@@ -178,6 +184,9 @@ export async function getReceivedGoods(dateFrom?: string, dateTo?: string): Prom
 
   const warehouses = await db.warehouse.findMany({ select: { id: true, code: true } })
   const whMap = new Map(warehouses.map((w) => [w.id, w.code]))
+
+  const costs = await loadPoLineReportCosts(db, [...new Set(receipts.map((r) => r.po.id))])
+  receipts.sort((a, b) => receiptArrivalDate(b).getTime() - receiptArrivalDate(a).getTime())
 
   const rows: ReceivedGoodsRow[] = []
   for (const r of receipts) {
@@ -189,11 +198,12 @@ export async function getReceivedGoods(dateFrom?: string, dateTo?: string): Prom
         receiptLineId: l.id, poReference: r.po.reference, poId: r.po.id,
         supplierName: r.po.supplier.name, grnReference: r.reference,
         sku: l.poLine.product.sku, productName: l.poLine.product.name, productId: l.poLine.product.id,
-        receivedAt: r.receivedAt.toISOString(),
+        receivedAt: receiptArrivalDate(r).toISOString(),
         warehouseCode: l.warehouseId ? whMap.get(l.warehouseId) ?? null : null,
         qtyReceived: qty, qtyReplacement: replacement, unitCostBase: unitCost,
         totalBase: Math.round(Number(toDecimal(l.qtyReceived).sub(toDecimal(l.qtyReplacement))) * unitCost * 100) / 100,
-        landedUnitCostBase: Number(l.poLine.landedUnitCostBase),
+        // What the order line's received units cost in stock (their cost layers).
+        landedUnitCostBase: receivedLandedUnit(costs.get(l.poLineId)).toDecimalPlaces(6).toNumber(),
         status: r.po.status,
       })
     }
@@ -365,7 +375,8 @@ export async function getSupplierAging(): Promise<SupplierAgingRow[]> {
         // Gross/Tax/Total/PO Count with the quote pipeline (and doesn't surface quote-only suppliers).
         where: { type: 'GOODS', ...COMMITTED_PURCHASE_ORDER_WHERE },
         select: {
-          totalBase: true, taxBase: true, directFreightBase: true, poSentAt: true, receivedAt: true,
+          totalBase: true, taxBase: true, directFreightBase: true, poSentAt: true, receivedAt: true, status: true,
+          receipts: { select: ORDER_ARRIVAL_RECEIPT_SELECT },
           // o3d-iigc round 4: subtotalBase and the line totals were not fetched before, so the header
           // discount was not merely mishandled — it was NOT VISIBLE to this query at all.
           subtotalBase: true,
@@ -423,7 +434,8 @@ export async function getSupplierAging(): Promise<SupplierAgingRow[]> {
         else if (d > 30) unmarked31_60 = unmarked31_60.add(t)
         else unmarked0_30 = unmarked0_30.add(t)
       }
-      if (po.poSentAt && po.receivedAt) { const d = Math.round((po.receivedAt.getTime() - po.poSentAt.getTime()) / 86400000); if (d > 0 && d < 365) leadTimes.push(d) }
+      const arrived = orderArrivalDate(po)
+      if (po.poSentAt && arrived) { const d = Math.round((arrived.getTime() - po.poSentAt.getTime()) / 86400000); if (d > 0 && d < 365) leadTimes.push(d) }
     }
 
     // o3d-iigc round 2 (Codex finding 2): NET AMOUNT IS EX-VAT, AND THE COLUMN NOW SAYS SO.
