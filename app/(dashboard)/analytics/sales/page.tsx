@@ -46,6 +46,7 @@ export default async function SalesAnalyticsPage({ searchParams }: { searchParam
         { label: 'Tax', value: report.totals.tax },
         { label: 'Shipping', value: report.totals.shipping },
         { label: 'Duty and fees charged to customers', value: report.totals.dutyAndFees ?? '0' },
+        { label: 'Gift cards sold (not sales)', value: report.totals.giftCards ?? '0' },
         { label: 'Order total (incl. VAT)', value: report.totals.orderTotal ?? '0' },
         { label: 'Rows', value: report.pageInfo.totalRows.toLocaleString() },
       ]}

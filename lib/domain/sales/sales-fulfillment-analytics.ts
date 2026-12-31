@@ -56,7 +56,11 @@ import { orderDate, orderDateClause, refundDateClause, refundLinesInPeriodWhere 
 import {
   DELETED_PRODUCT_PREFIX,
   isDeletedProductLine,
+  GIFT_CARD_NOTICE,
   isFeeLine,
+  isGiftCardLine,
+  refundOrderFacts,
+  withoutGiftCardLines,
   lineLabel,
   orderSplit,
   refundLinePart,
@@ -353,6 +357,8 @@ type SalesOrderLineRow = {
   /** With `sku` and `productId`, what tells a duty or fee line from goods (order-figures.ts). */
   externalLineItemId?: number | null
   wclcFeeKind?: string | null
+  /** The line sold a gift card (not a sale); null = not recorded, an ordinary line. */
+  giftCard: boolean | null
   /**
    * o3d-4gh9: the line's PINNED fulfilment requirements (o3d-kouj). Optional in the type because
    * `lineFulfillmentRequirements` treats an absent snapshot as "expand the current graph", which is
@@ -442,7 +448,7 @@ type CogsEntryRow = {
      * and therefore the revenue — is denominated in. Null for unlinked/legacy rows.
      */
     shipmentLine: {
-      line: { productId: string | null; product: MarginProductRef | null } | null
+      line: { productId: string | null; giftCard?: boolean | null; product: MarginProductRef | null } | null
     } | null
   }
 }
@@ -484,7 +490,7 @@ type MarginRefundLineRow = FigureRefundLine & {
   productId: string | null
   totalBase: DecimalInput
   salesOrderLine: { productId: string | null; sku?: string | null; externalLineItemId?: number | null; wclcFeeKind?: string | null } | null
-  refund: { totalsBasis: string | null; order?: { totalBase: DecimalInput; taxBase: DecimalInput } }
+  refund: { totalsBasis: string | null; order?: Parameters<typeof refundOrderFacts>[0] }
 }
 
 async function loadOrderRefunds(client: SalesFulfillmentAnalyticsClient, orderIds: string[]): Promise<OrderRefundRow[]> {
@@ -511,7 +517,7 @@ type RefundLineRow = {
   product: { id: string; sku: string; name: string } | null
   lineKind?: string | null
   salesOrderLineId?: string | null
-  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null } | null
+  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard?: boolean | null } | null
   refund: {
     id: string
     reason: string | null
@@ -547,7 +553,7 @@ type DispatchMovementRow = {
    */
   shipmentLine: {
     lineId: string
-    line: { id: string; orderId?: string; productId: string | null; fulfillmentRequirements?: unknown; description?: string; product?: { sku: string; name: string } | null } | null
+    line: { id: string; orderId?: string; productId: string | null; giftCard?: boolean | null; fulfillmentRequirements?: unknown; description?: string; product?: { sku: string; name: string } | null } | null
   } | null
 }
 
@@ -726,6 +732,7 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
           sku: true,
           externalLineItemId: true,
           wclcFeeKind: true,
+          giftCard: true,
           description: true,
           qty: true,
           totalForeign: true,
@@ -784,6 +791,7 @@ async function loadSalesOrdersByIds(client: SalesFulfillmentAnalyticsClient, ord
           sku: true,
           externalLineItemId: true,
           wclcFeeKind: true,
+          giftCard: true,
           description: true,
           qty: true,
           totalForeign: true,
@@ -839,12 +847,12 @@ type OrderCredit = {
   shippingAndFees: Prisma.Decimal
 }
 
-/** An order's refunds as the reports subtract them: excluding VAT, goods apart from shipping, duty and fees. */
+/** An order's refunds as the reports subtract them: excluding VAT, goods apart from shipping, duty and fees. Gift cards given back are neither. */
 function orderCredit(order: { totalBase: DecimalInput; taxBase: DecimalInput; lines: SalesOrderLineRow[] }, refunds: OrderRefundRow[]): OrderCredit {
-  const feeLineIds = new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id))
+  const facts = refundOrderFacts(order)
   const credit: OrderCredit = { goods: [], shippingAndFees: new Prisma.Decimal(0) }
   for (const refund of refunds) {
-    const split = splitRefund(refund, { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds })
+    const split = splitRefund(refund, facts)
     if (!split.goods.isZero()) credit.goods.push({ basis: 'NET', amount: split.goods })
     if (!split.unconverted.isZero()) credit.goods.push({ basis: refund.totalsBasis, amount: split.unconverted })
     credit.shippingAndFees = credit.shippingAndFees.add(split.shipping).add(split.fees)
@@ -886,7 +894,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
   }
   const zero = () => new Prisma.Decimal(0)
   // Totals are summed over ORDERS, not rows: an order with no goods line still has shipping, fees and VAT.
-  const totals = { revenue: zero(), tax: zero(), shipping: zero(), fees: zero(), orderTotal: zero(), discount: zero(), shippingAndFeesRefunded: zero(), credits: emptyCredits() }
+  const totals = { revenue: zero(), giftCards: zero(), tax: zero(), shipping: zero(), fees: zero(), orderTotal: zero(), discount: zero(), shippingAndFeesRefunded: zero(), credits: emptyCredits() }
 
   function group(key: string, label: string, currency: string): Group {
     const current = rowsByKey.get(key) ?? {
@@ -920,9 +928,10 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     const order = orderInMode(stored, mode)
     const split = orderSplit(order)
     const credit = orderCredit(order, (refundsByOrder.get(stored.id) ?? []).map((refund) => refundInMode(refund, mode)))
-    const goodsLines = order.lines.map((line, index) => ({ line, goods: split.lineGoods[index]! })).filter(({ line }) => !isFeeLine(line))
+    const goodsLines = order.lines.map((line, index) => ({ line, goods: split.lineGoods[index]! })).filter(({ line }) => !isFeeLine(line) && !isGiftCardLine(line))
     const discount = goodsLines.reduce((sum, { line }) => sum.add(toDecimal(line.discountAmount)), toDecimal(order.discountAmount))
     totals.revenue = totals.revenue.add(split.goods)
+    totals.giftCards = totals.giftCards.add(split.giftCards)
     totals.tax = totals.tax.add(split.vat)
     totals.shipping = totals.shipping.add(split.shipping)
     totals.fees = totals.fees.add(split.fees)
@@ -930,6 +939,8 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     totals.discount = totals.discount.add(discount)
     totals.shippingAndFeesRefunded = totals.shippingAndFeesRefunded.add(credit.shippingAndFees)
     for (const entry of credit.goods) addCredit(totals.credits, entry.basis, entry.amount)
+    // In the totals above, so that they still add up to the order totals, but it is not a sales order: no row, no count.
+    if (split.giftCardOnly) continue
     const currencyKey = mode === 'foreign' ? `:${order.currency}` : ''
     const currency = mode === 'foreign' ? order.currency : baseCurrency
 
@@ -1025,6 +1036,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
       tax: moneyString(totals.tax, baseCurrency),
       shipping: moneyString(totals.shipping, baseCurrency),
       dutyAndFees: moneyString(totals.fees, baseCurrency),
+      giftCards: moneyString(totals.giftCards, baseCurrency),
       orderTotal: moneyString(totals.orderTotal, baseCurrency),
       discount: moneyString(totals.discount, baseCurrency),
       netRevenue: totalNetRevenue,
@@ -1037,7 +1049,8 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
     notices: [
       ...unsubtractedRefundNotice('Net revenue', totalNetRevenue, totals.credits),
       'Orders are counted on the day the shop took them. Cancelled orders are left out.',
-      'Revenue is goods sold, excluding VAT, after discounts. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately. Revenue + shipping + duty and fees + VAT is the order total.',
+      'Revenue is goods sold, excluding VAT, after discounts. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately. Revenue + shipping + duty and fees + VAT + gift cards sold is the order total.',
+      GIFT_CARD_NOTICE,
       REFUND_BASIS_NOTICE_SALES,
       mode === 'foreign' ? 'Foreign-currency product/category rows are split by original order currency; customer/channel rows show Multiple when a group contains more than one original currency.' : `Base-currency rows use ${baseCurrency} amounts recorded on the order.`,
     ],
@@ -1505,7 +1518,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   // which carry a dispatch costed for more units than it moved, which is a different answer.
   const { fullyCosted: fullyCostedOrders, inconsistent: inconsistentOrders, short: shortCostedOrders } = dispatchCostEvidenceByOrder(dispatchMovements, costedQtyByMovement)
   // Units not shipped yet are costed at today's unit cost (lib/analytics/unshipped-cost.ts): this report measures by order date.
-  const estimates = await loadUnshippedCostEstimates(orders.filter((order) => !isHistoricalSalesOrder(order, owedDespatches)), client)
+  const estimates = await loadUnshippedCostEstimates(orders.filter((order) => !isHistoricalSalesOrder(order, owedDespatches)).map(withoutGiftCardLines), client)
   // As in Sales Analytics: an order cohort, so ALL of these orders' credit counts, whenever raised.
   const refunds = await loadOrderRefunds(client, orders.map((order) => order.id))
   const refundsByOrder = new Map<string, OrderRefundRow[]>()
@@ -1537,8 +1550,15 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   }
   const groups = new Map<string, CustomerGroup>()
   let totalDutyAndFees = new Prisma.Decimal(0)
+  let totalGiftCards = new Prisma.Decimal(0)
   let totalShipping = new Prisma.Decimal(0)
   for (const order of orders) {
+    const split = orderSplit(order)
+    totalDutyAndFees = totalDutyAndFees.add(split.fees)
+    totalShipping = totalShipping.add(split.shipping)
+    totalGiftCards = totalGiftCards.add(split.giftCards)
+    // An order of gift cards only is not a sales order: it appears only as money still owed, when it is unpaid.
+    if (split.giftCardOnly && order.paidAt) continue
     // Through the same function the notice's `group=` is printed from, so the label the operator is
     // sent after is the identity the row was actually grouped under and not a re-derivation of it.
     const key = customerGroupKey({ customerId: order.customerId, customerName: customerName(order), customerEmail: order.customerEmail })
@@ -1573,11 +1593,26 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       profitExcludedOrderCount: 0,
       orderIds: new Set<string>(),
     }
-    const split = orderSplit(order)
     const orderRefunds = refundsByOrder.get(order.id) ?? []
     const credit = orderCredit(order, orderRefunds)
-    totalDutyAndFees = totalDutyAndFees.add(split.fees)
-    totalShipping = totalShipping.add(split.shipping)
+    const addExposure = () => {
+      if (order.paidAt) return
+      current.arExposure = current.arExposure.add(toDecimal(order.totalBase))
+      // Only an UNPAID order's credit reduces exposure: a credit note against an order already paid
+      // is a debt to the customer, not less money owed by them.
+      // What is owed includes VAT, so here the credit is taken INCLUDING it.
+      const facts = refundOrderFacts(order)
+      for (const refund of orderRefunds) {
+        const gross = splitRefund(refund, facts, 'GROSS')
+        addCredit(current.unpaidCredits, 'GROSS', gross.goods.add(gross.shipping).add(gross.fees).add(gross.giftCards))
+        addCredit(current.unpaidCredits, refund.totalsBasis, gross.unconverted)
+      }
+    }
+    if (split.giftCardOnly) {
+      addExposure()
+      groups.set(key, current)
+      continue
+    }
     current.orderIds.add(order.id)
     current.orderCount = current.orderIds.size
     current.revenue = current.revenue.add(split.goods)
@@ -1652,18 +1687,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       addCredit(current.credits, entry.basis, entry.amount)
       if (!leftOut) addCredit(current.profitCredits, entry.basis, entry.amount)
     }
-    if (!order.paidAt) {
-      current.arExposure = current.arExposure.add(toDecimal(order.totalBase))
-      // Only an UNPAID order's credit reduces exposure: a credit note against an order already paid
-      // is a debt to the customer, not less money owed by them.
-      // What is owed includes VAT, so here the credit is taken INCLUDING it.
-      const feeLineIds = new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id))
-      for (const refund of orderRefunds) {
-        const gross = splitRefund(refund, { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds }, 'GROSS')
-        addCredit(current.unpaidCredits, 'GROSS', gross.goods.add(gross.shipping).add(gross.fees))
-        addCredit(current.unpaidCredits, refund.totalsBasis, gross.unconverted)
-      }
-    }
+    addExposure()
     groups.set(key, current)
   }
 
@@ -1800,6 +1824,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       grossProfitBaseBound: totalExVatBound,
       costCapturedRows: String(period_.costCapturedRows),
       dutyAndFees: moneyString(totalDutyAndFees, baseCurrency),
+      giftCards: moneyString(totalGiftCards, baseCurrency),
       shipping: moneyString(totalShipping, baseCurrency),
       profitExcludedOrders: String(period_.profitExcludedOrders),
       // Travels beside the count it is NOT part of: an inconsistent customer is withheld like an
@@ -1814,6 +1839,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     notices: [
       ...unsubtractedRefundNotice('Net revenue', boundedMoneyString(period_.netRevenue, baseCurrency, totalNetRevenueBound), period_.credits),
       'Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the period. Shipping is not in it. Duty and fees charged to customers are not sales and are shown separately.',
+      GIFT_CARD_NOTICE,
       'AR exposure is unpaid sales-order totalBase (including VAT) for the selected period, less the refunds against those unpaid orders including VAT. COGS comes from CogsEntry rows linked to SALE_DISPATCH movements.',
       `Gross profit is withheld for a customer with an in-period order whose posted cost does not cover the revenue it is measured against — no COGS posted in the period, not every ordered stock unit dispatched within it, or a dispatch costed for more units than it moved — and the period total covers ${period_.costCapturedRows} of ${groups.size} customers. A missing cost is not a zero cost, and a partially dispatched order's cost is not the whole order's cost.`,
       // Named separately, and only when there is one: it is the cause an operator has to ACT on,
@@ -2098,8 +2124,8 @@ function orderCostCoverage(order: SalesOrderRow, dispatchedQtyByLine: Map<string
   for (const line of order.lines) {
     const ordered = toDecimal(line.qty)
     if (ordered.lte(0)) continue
-    // A duty or fee line is not a sale: it has no goods and no cost to wait for.
-    if (isFeeLine(line)) continue
+    // A duty, fee or gift card line is not a sale: it has no goods and no cost to wait for.
+    if (isFeeLine(line) || isGiftCardLine(line)) continue
     if (!line.productId || !line.product) return 'incomplete'
     if (line.product.type === ProductType.NON_INVENTORY) {
       sawNonStock = true
@@ -2141,6 +2167,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
               line: {
                 select: {
                   productId: true,
+                  giftCard: true,
                   product: { select: { sku: true, name: true, category: { select: { name: true } } } },
                 },
               },
@@ -2161,7 +2188,8 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   // counted. The refund lines below are restricted to the same orders.
   const orders = await loadSalesOrdersByIds(client, cogsOrderIds)
   const invoicedOrderIds = new Set(orders.map((order) => order.id))
-  const cogsRows = allCogsRows.filter((row) => row.movement.referenceType !== 'SalesOrder' || (row.movement.referenceId != null && invoicedOrderIds.has(row.movement.referenceId)))
+  const cogsRows = allCogsRows.filter((row) => row.movement.shipmentLine?.line?.giftCard !== true
+    && (row.movement.referenceType !== 'SalesOrder' || (row.movement.referenceId != null && invoicedOrderIds.has(row.movement.referenceId))))
   const cogsProductIds = new Set(cogsRows.map((row) => marginCogsBucket(row).productId))
   // o3d-kyey: the credit RAISED IN THE WINDOW, which is the period this report already measures —
   // it is anchored to CogsEntry.createdAt and prorates revenue to the quantity dispatched inside the
@@ -2186,7 +2214,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       // The sales line the credit reverses. Its product is the bucket the revenue was booked into;
       // for a KIT it differs from the refund line's own product, exactly as in marginCogsBucket.
       salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
-      refund: { select: { totalsBasis: true, order: { select: { totalBase: true, taxBase: true } } } },
+      refund: { select: { totalsBasis: true, order: { select: { totalBase: true, taxBase: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as MarginRefundLineRow[]
@@ -2222,7 +2250,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
     const split = orderSplit(order)
     dutyAndFees = dutyAndFees.add(split.fees)
     for (const [lineIndex, line] of order.lines.entries()) {
-      if (!line.productId || !cogsProductIds.has(line.productId)) continue
+      if (!line.productId || !cogsProductIds.has(line.productId) || isGiftCardLine(line)) continue
       const key = line.productId ?? `sku:${line.sku ?? line.description}`
       const current = groups.get(key) ?? emptyMarginGroup(
         line.productId,
@@ -2266,7 +2294,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   for (const refundLine of marginRefundLines) {
     const feeLine = refundLine.salesOrderLine && isFeeLine({ ...refundLine.salesOrderLine })
     const feeLineIds = new Set(feeLine && refundLine.salesOrderLineId ? [refundLine.salesOrderLineId] : [])
-    const orderFacts = refundLine.refund.order ?? { totalBase: 0, taxBase: 1 }
+    const orderFacts = refundOrderFacts(refundLine.refund.order ?? { totalBase: 0, taxBase: 1 })
     const net = splitRefund({ totalBase: refundLine.totalBase, totalForeign: refundLine.totalForeign, totalsBasis: refundLine.refund.totalsBasis, lines: [refundLine] }, { ...orderFacts, feeLineIds })
     const goods = net.goods.add(net.unconverted)
     if (goods.isZero()) continue
@@ -2388,6 +2416,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       'Line revenue is prorated to the quantity each line dispatched within the window (via the shipment-line link on dispatch movements), so a line shipped across periods books only its in-window revenue against in-window COGS.',
     'Kit lines are converted from component dispatch quantities to whole ordered units through the fulfillment-requirement graph, so a kit contributes revenue in the same units its line is priced in.',
       'Revenue is goods excluding VAT, after discounts. Shipping is not in it. Duty and fees charged on these orders are not sales and are shown separately.',
+      GIFT_CARD_NOTICE,
       ...unsubtractedRefundNotice('Revenue', boundedMoneyString(totalRevenue, baseCurrency, totalLinearBound), reportCredits),
       REFUND_BASIS_NOTICE_GROSS_MARGIN,
     ],
@@ -2424,7 +2453,12 @@ function statedRefundValue(
 /** What a refund line gives back that is not goods: shipping, or a duty or fee line. */
 function isGoodsRefundLine(line: Pick<RefundLineRow, 'salesOrderLineId' | 'productId' | 'totalBase' | 'lineKind' | 'salesOrderLine'>): boolean {
   const feeLineIds = new Set(line.salesOrderLineId && line.salesOrderLine && isFeeLine(line.salesOrderLine) ? [line.salesOrderLineId] : [])
-  return refundLinePart(line, feeLineIds) === 'goods'
+  return !isGiftCardSalesRefundLine(line) && refundLinePart(line, feeLineIds) === 'goods'
+}
+
+/** A refund line of a gift card: neither goods nor shipping, duty or a fee. */
+function isGiftCardSalesRefundLine(line: Pick<RefundLineRow, 'salesOrderLine'>): boolean {
+  return line.salesOrderLine?.giftCard === true
 }
 
 type ShippedUnits = { orderId: string | null; line: NonNullable<NonNullable<DispatchMovementRow['shipmentLine']>['line']> | null; productId: string; qty: Prisma.Decimal }
@@ -2525,7 +2559,7 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
   const baseCurrency = await baseCurrencyFromDeps(deps)
   const window = period(filters, generatedAt)
   const dateRange = { gte: window.dateFrom, lt: window.dateToExclusive }
-  const [refundLines, shippedMovements, refundHeaders] = await Promise.all([
+  const [refundLines, allShippedMovements, refundHeaders] = await Promise.all([
     client.salesOrderRefundLine.findMany({
       where: refundLinesInPeriodWhere(dateRange),
       select: {
@@ -2537,7 +2571,7 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
         totalBase: true,
         lineKind: true,
         salesOrderLineId: true,
-        salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
+        salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } },
         product: { select: { id: true, sku: true, name: true } },
         refund: {
           select: {
@@ -2573,7 +2607,7 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
             lineId: true,
             // o3d-4gh9: `fulfillmentRequirements` — a shipped line is converted through the recipe
             // it actually shipped under.
-            line: { select: { id: true, orderId: true, productId: true, fulfillmentRequirements: true, description: true, product: { select: { sku: true, name: true } } } },
+            line: { select: { id: true, orderId: true, productId: true, giftCard: true, fulfillmentRequirements: true, description: true, product: { select: { sku: true, name: true } } } },
           },
         },
       },
@@ -2586,7 +2620,9 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
       take: SOURCE_ROW_LIMIT + 1,
     }) as Promise<Array<{ id: string; totalBase: DecimalInput; lines?: Array<{ totalBase: DecimalInput }> }>>,
   ])
-  assertSourceLimit(Math.max(refundLines.length, shippedMovements.length), SOURCE_ROW_LIMIT, 'Returns analytics source rows')
+  assertSourceLimit(Math.max(refundLines.length, allShippedMovements.length), SOURCE_ROW_LIMIT, 'Returns analytics source rows')
+  // A gift card is not goods shipped, so it is in no return rate.
+  const shippedMovements = allShippedMovements.filter((movement) => movement.shipmentLine?.line?.giftCard !== true)
 
   // o3d-7r6x: RETURN RATE DIVIDED PARENT UNITS BY COMPONENT UNITS.
   //
@@ -2692,7 +2728,12 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
     exchangedUnknown: new Prisma.Decimal(0),
   })
   let shippingAndFeesRefunded = new Prisma.Decimal(0)
+  let giftCardsRefunded = new Prisma.Decimal(0)
   for (const line of refundLines) {
+    if (isGiftCardSalesRefundLine(line)) {
+      giftCardsRefunded = giftCardsRefunded.add(toDecimal(line.totalBase))
+      continue
+    }
     if (!isGoodsRefundLine(line)) {
       shippingAndFeesRefunded = shippingAndFeesRefunded.add(toDecimal(line.totalBase))
       continue
@@ -2815,7 +2856,8 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
       shippedQty: qtyString(totalShipped),
       returnRatePct: rate(totalReturned, totalShipped) ?? '—',
       returnRateExcludingExchangesPct: rate(totalReturned.sub(totalExchangedReturned), totalShipped) ?? '—',
-      // Refunded shipping, duty and fees: in no product row. Goods rows + this + amounts on no line = the refunds of the period.
+      // Refunded shipping, duty and fees, and gift cards given back: in no product row. Goods rows + these + amounts on no line = the refunds of the period.
+      giftCardsRefunded: moneyString(giftCardsRefunded, baseCurrency),
       shippingAndFeesRefunded: moneyString(shippingAndFeesRefunded, baseCurrency),
       unlinedRefunded: moneyString(unlined, baseCurrency),
       refundedTotal: moneyString(refundedTotal, baseCurrency),
@@ -2836,6 +2878,7 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
       'Refunded quantity and value are of the refunds made in the period, on the shop\'s date. Refunds of shipping, duty and fees are not in the product rows; they are one separate total.',
       'Dispatched quantity for kit products is converted from component movements to whole ordered units via the fulfillment-requirement graph, so the return rate divides like units by like units.',
       RETURNS_EXCHANGE_NOTICE,
+      `${GIFT_CARD_NOTICE} Refunds of gift cards are one separate total.`,
       RETURNS_MIXED_BASIS_NOTICE,
     ],
   }
@@ -2876,7 +2919,7 @@ export async function getReturnsByReasonReport(filters: SalesAnalyticsFilters = 
       productId: true,
       lineKind: true,
       salesOrderLineId: true,
-      salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
+      salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } },
       refund: { select: { totalsBasis: true, returnReasonId: true, returnReason: { select: { name: true } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,

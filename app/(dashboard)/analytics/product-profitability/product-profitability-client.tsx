@@ -618,7 +618,9 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
       <p className="text-xs text-muted-foreground">
         Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the financial year. Shipping is not in it.
         Duty and fees charged to customers (not sales): {formatMoney(summary.currentFyDutyAndFees, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.fyLabel},{' '}
-        {formatMoney(summary.previousFyDutyAndFees, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.prevFyLabel}. Deleted shop products are listed under the Archived status.
+        {formatMoney(summary.previousFyDutyAndFees, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.prevFyLabel}.{' '}
+        Gift cards sold (not sales): {formatMoney(summary.currentFyGiftCards, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.fyLabel},{' '}
+        {formatMoney(summary.previousFyGiftCards, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.prevFyLabel}. Deleted shop products are listed under the Archived status.
       </p>
       {(summary.currentFy.profitExcludedOrders > 0 || summary.previousFy.profitExcludedOrders > 0) && (
         <p className="text-xs text-muted-foreground" data-testid="profit-excludes-historical-note">

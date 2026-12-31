@@ -758,6 +758,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       <p className="text-xs text-muted-foreground">
         Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the period. Shipping is not in it.
         Duty and fees charged to customers (not sales): {fmtBase(summary.totalDutyAndFees)}.
+        Gift cards sold (not sales, and not in revenue, quantities or order counts): {fmtBase(summary.totalGiftCards)}.
       </p>
 
       {summary.profitExcludedOrders > 0 && (

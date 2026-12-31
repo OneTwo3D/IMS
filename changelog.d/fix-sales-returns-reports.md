@@ -7,3 +7,5 @@
 - Migration (expand-only): new column for the shop's refund time on a refund, filled by the import, and an index on the shop's order date. `npm run refunds:shop-date:backfill` fills it for refunds already imported (dry run unless `--apply` is given).
 - Figures will move compared with the previous release. `scripts/sql/sales-report-before-after.sql` prints old and new side by side for a period (read only).
 - Store credit counts towards an order's value only where the import assessed it, as in the refund limits.
+- Selling a gift card is no longer counted as a sale: card lines are left out of revenue, quantities, margin, best sellers, customer sales and refunds of goods, an order of cards only is not counted, and gift cards sold and refunded are shown on their own. The order paid with a card counts in full.
+- Migration (expand-only): new column on a sales order line saying whether it sold a gift card, filled from the shop's own flag on import. `npm run sales:gift-card-lines:backfill` fills it for existing lines (dry run unless `--apply` is given).

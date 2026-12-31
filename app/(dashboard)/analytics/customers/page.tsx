@@ -66,6 +66,7 @@ export default async function CustomerAnalyticsPage({ searchParams }: { searchPa
         { label: 'AR exposure', value: `${bound(report.totals.arExposureBaseBound)}${report.totals.arExposureBase}`, tone: 'warning' },
         { label: 'Shipping (not in revenue)', value: report.totals.shipping ?? '0' },
         { label: 'Duty and fees charged to customers', value: report.totals.dutyAndFees ?? '0' },
+        { label: 'Gift cards sold (not sales)', value: report.totals.giftCards ?? '0' },
         { label: 'Customers', value: report.pageInfo.totalRows.toLocaleString() },
       ]}
       notices={report.notices}
