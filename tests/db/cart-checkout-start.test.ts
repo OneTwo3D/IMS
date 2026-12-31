@@ -348,6 +348,30 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: variant, available: '0', lineIndexes: [0] }])
   })
 
+  // The kit's own figure is the one every IMS screen and the shop stock push show (lib/products/bundle-availability.ts).
+  await t.test('a kit is sold no further than the figure the IMS shows for it: parts of two warehouses make none, and an archived part none', async () => {
+    const { loadBundleAvailability } = await import('@/lib/products/bundle-availability')
+    const figure = async (id: string) => String((await loadBundleAvailability(db, [id])).get(id)!.available)
+    const here = await product('split-here', { salesPriceBase: '1.00' })
+    const there = await product('split-there', { salesPriceBase: '1.00' })
+    await stock(here, 5, 0, await warehouse())
+    await stock(there, 5, 0, await warehouse())
+    const split = await kit('split-set', [[here, '1'], [there, '1']], { salesPriceBase: '13.73' })
+    assert.equal(await figure(split), '0')
+    const cart = await basket([{ productId: split, quantity: 2 }])
+    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: split, available: '0', lineIndexes: [0] }])
+    assert.equal((await checkouts(cart.id)).length, 0)
+
+    const retired = await stocked('retired-part', 9, { lifecycleStatus: 'ARCHIVED' })
+    const old = await kit('retired-set', [[retired, '1']], { salesPriceBase: '13.73' })
+    assert.equal(await figure(old), '0')
+    assert.deepEqual(refused(await start(await basket([{ productId: old, quantity: 2 }])), 'out_of_stock').shortages, [{ productId: old, available: '0', lineIndexes: [0] }])
+
+    // The pre-order mark lets a kit start short, as it does for any product.
+    await db.product.update({ where: { id: split }, data: { webshopPreorder: true } })
+    started(await start(cart))
+  })
+
   await t.test('a product without stock keeping gets no hold and never blocks', async () => {
     const service_ = await product('service', { type: 'NON_INVENTORY', salesPriceBase: '13.73' })
     const cart = await basket([{ productId: service_, quantity: 2 }])

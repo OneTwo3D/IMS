@@ -2,6 +2,7 @@ import { Prisma, type CartCheckoutStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { lineFulfillmentRequirementQuantities } from '@/lib/products/fulfillment-requirement-snapshot'
 import {
   FulfillmentGraphCycleError,
@@ -188,6 +189,28 @@ export async function availableForBaskets(
   for (const hold of holds) available.set(hold.productId, available.get(hold.productId)!.sub(toDecimal(hold.quantity)))
   for (const [id, quantity] of available) if (quantity.lt(0)) available.set(id, zero)
   return available
+}
+
+/**
+ * THE KITS ASKED FOR BEYOND THE FIGURE THE IMS SHOWS FOR THEM (`loadBundleAvailability`, the one function for a bundle: whole kits per warehouse,
+ * then summed; an archived part allows none). The components' own sums alone would put a kit together from parts in two warehouses, or out of an
+ * archived one. It only ever refuses more: holds of other checkouts are counted on the components (`availableForBaskets`). A virtual line and a kit
+ * with the pre-order mark are not asked.
+ */
+export async function shortKits(
+  tx: Prisma.TransactionClient,
+  lines: { productId: string; quantity: number }[],
+  virtualProductIds: ReadonlySet<string> = new Set(),
+): Promise<{ productId: string; available: string; lineIndexes: number[] }[]> {
+  const shipped = lines.map((line, index) => ({ ...line, index })).filter((line) => !virtualProductIds.has(line.productId))
+  const rows = await tx.product.findMany({ where: { id: { in: shipped.map((line) => line.productId) }, type: 'KIT', webshopPreorder: false }, select: { id: true } })
+  if (rows.length === 0) return []
+  const bundles = await loadBundleAvailability(tx, rows.map((row) => row.id))
+  return [...bundles.keys()].sort().flatMap((productId) => {
+    const mine = shipped.filter((line) => line.productId === productId)
+    const { available } = bundles.get(productId)!
+    return mine.reduce((sum, line) => sum + line.quantity, 0) > available ? [{ productId, available: String(available), lineIndexes: mine.map((line) => line.index) }] : []
+  })
 }
 
 /**

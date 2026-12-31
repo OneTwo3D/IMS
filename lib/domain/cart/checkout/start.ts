@@ -15,7 +15,7 @@ import { quoteHash } from '../quote/quote-hash'
 import type { CompleteQuote, Money, Quote, QuoteFacts } from '../quote/types'
 import { requireDecimal } from '../quote/money'
 import { STOCK_HOLD_MINUTES } from '../settings'
-import { availableForBaskets, checkoutInQuestion, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts } from './holds'
+import { availableForBaskets, checkoutInQuestion, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts, shortKits } from './holds'
 import { acceptedBusinessId } from '../quote/displayed-subtotal'
 import { readRateMappings, regimeAccountsOf } from './regime-facts'
 import { regimeAgreesWithQuote, regimeInputFromQuote } from './regime-input'
@@ -232,7 +232,8 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
 
     const old = live[0] // a STARTED one of another total, version or hold: at most one, and ended only if this start succeeds
     // A virtual line holds nothing, in any basket.
-    const needed = await heldProducts(tx, locked.lines, new Set(priced.lines.filter((line) => line.virtual === true).map((line) => line.productId)))
+    const virtual = new Set(priced.lines.filter((line) => line.virtual === true).map((line) => line.productId))
+    const needed = await heldProducts(tx, locked.lines, virtual)
     if (!needed.ok) {
       return { ok: false, code: 'kit_not_usable', message: 'A kit of this basket cannot be put together at the moment.', details: { lineIndexes: needed.lineIndexes } }
     }
@@ -243,6 +244,9 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     const shortages = held
       .filter((product) => product.unmarkedLineIndexes.length > 0 && product.quantity.gt(available.get(product.productId)!))
       .map((product) => ({ productId: product.productId, available: available.get(product.productId)!.toFixed(), lineIndexes: product.unmarkedLineIndexes }))
+    // A kit whose short component already names its line is answered by that component.
+    const named = new Set(shortages.flatMap((shortage) => shortage.lineIndexes))
+    shortages.push(...(await shortKits(tx, locked.lines, virtual)).filter((kit) => !kit.lineIndexes.some((index) => named.has(index))))
     if (shortages.length > 0) return { ok: false, code: 'out_of_stock', message: 'There is not enough stock for this basket.', shortages }
 
     if (old) await endCheckout(tx, old.id, ['STARTED'], old.holdExpiresAt <= now ? 'EXPIRED' : 'CANCELLED')

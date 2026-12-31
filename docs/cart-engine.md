@@ -623,6 +623,8 @@ Every answer but a checkout writes nothing; an older checkout stays as it was.
 
 **Stock.** A kit needs its leaf components times the quantity; what several lines need of one product is added up. A product without stock keeping (`NON_INVENTORY`) gets no hold and is never short. A line of a virtual product (`lines[].virtual` of the quote) holds nothing and is never short, in any basket; a virtual product inside a kit follows the line of its kit.
 
+A kit is besides never sold beyond the figure the IMS shows for it everywhere (`lib/products/bundle-availability.ts`: the whole kits each warehouse's free stock allows, then summed; an archived part allows none), so parts lying in two warehouses make no kit. A kit refused for that alone is named in `shortages` by its own `productId` with that figure. A kit with the pre-order mark, and a virtual line, are not asked.
+
 What a basket can get of a product is `quantity - reservedQty`, never below 0 per warehouse, over the warehouses a storefront order is allocated from (active, available for sale, synced to the store, and without quarantine while the return condition switch is on), less the holds of other checkouts that have not ended, never below 0. A product that every line needing it is marked for pre-order is never refused as short, but is held, so that the sums are right.
 
 **A hold lasts 15 minutes** (`STOCK_HOLD_MINUTES`). Only baskets see it: it changes no `reservedQty`, so staff allocation and the live shop do not know of it, and either can take the stock. A paid basket whose stock has gone still becomes an order, with the shortfall as a backorder.
