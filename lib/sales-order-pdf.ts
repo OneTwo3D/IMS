@@ -4,6 +4,7 @@
  * document with a QUOTE heading, the date the prices are valid until, its own template (type `quote`) and no payment terms.
  * Money goes through the one shared helper (lib/pdf-order-money.ts), so the figures reconcile on every variant.
  */
+import { customerLineText } from '@/lib/domain/sales/line-wording'
 import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { db } from '@/lib/db'
 import { formatCountryDisplay } from '@/lib/countries'
@@ -59,6 +60,8 @@ export type SalesOrderPdfSource = {
   quoteValidUntil?: Date | null
   lines: {
     description: string
+    /** The customer's own wording, printed instead of `description` (lib/domain/sales/line-wording.ts). */
+    customerDescription?: string | null
     sku: string | null
     qty: unknown
     unitPriceForeign: unknown
@@ -71,6 +74,7 @@ export type SalesOrderPdfSource = {
 
 export const SALES_ORDER_PDF_LINE_SELECT = {
   description: true,
+  customerDescription: true,
   sku: true,
   qty: true,
   unitPriceForeign: true,
@@ -176,7 +180,7 @@ export async function renderSalesOrderPdf(
   const rows = so.lines.map((l, i) => [
     String(i + 1),
     l.sku ?? '',
-    l.description,
+    customerLineText(l),
     String(Number(l.qty)),
     Number(l.unitPriceForeign).toFixed(2),
     Number(l.discountAmount) > 0 ? `-${Number(l.discountAmount).toFixed(2)}` : '',

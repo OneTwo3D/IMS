@@ -19,6 +19,7 @@
  *
  * `planUnpaidRewrite` is pure (every input is passed in); `rewriteUnpaidOrderFromWc` reads, plans and writes.
  */
+import { readShopOrderLanguage } from '@/lib/domain/sales/line-wording'
 import { returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
@@ -49,8 +50,11 @@ export type RewriteLineData = {
   externalLineItemId: number
   wclcFeeKind: null
   wcCustomsUnitValue: string | null
+  /** Absent where the shop does not say, so that a rewrite keeps what the line holds. */
+  giftCard?: boolean | null
   sku: string
   description: string
+  customerDescription: string | null
   qty: number
   unitPriceForeign: number
   unitPriceBase: number
@@ -185,8 +189,10 @@ export function planUnpaidRewrite(input: RewriteInput): RewritePlan | RewriteRef
       externalLineItemId: item.id,
       wclcFeeKind: null,
       wcCustomsUnitValue: m.wcCustomsUnitValue ?? null,
+      ...(m.giftCard === undefined ? {} : { giftCard: m.giftCard }),
       sku: m.sku,
       description: m.description,
+      customerDescription: m.customerDescription ?? null,
       qty: m.qty,
       unitPriceForeign: m.unitPriceForeign,
       unitPriceBase: num(toDecimal(m.unitPriceForeign).div(fx), 6),
@@ -349,7 +355,8 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
     const fieldMapping = await import('./field-mapping')
     const coupons = await import('./coupon-classification')
     const items = Array.isArray(wcOrder.line_items) ? wcOrder.line_items : []
-    const mapped = await fieldMapping.mapWcLineItems(items, Number(pre.fxRateToBase))
+    const language = readShopOrderLanguage(wcOrder.lang)
+    const mapped = await fieldMapping.mapWcLineItems(items, Number(pre.fxRateToBase), language)
     const resolution = await importer.resolveWcOrderTaxResolution(wcOrder, mapped)
     const lineDiscountTotal = mapped.reduce((sum, l) => sum.plus(toDecimal(l.discountAmount)), toDecimal(0))
     const couponPlan = coupons.planWcOrderCoupons({
@@ -439,12 +446,12 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
       const productChangedIds = plan.lines.update.filter((l) => l.productChanged).map((l) => l.lineId)
       if (productChangedIds.length > 0) await recordPegsRemovedWithLines(tx, { salesOrderLineIds: productChangedIds }, null, { labelOverride: 'the product on the sales order line was changed in WooCommerce (the line stays, its pegs were for the old product)' })
       for (const { lineId, productChanged, data } of plan.lines.update) {
-        await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...data, ...(productChanged ? { fulfillmentRequirements: Prisma.DbNull } : {}) } })
+        await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...data, ...(productChanged ? { fulfillmentRequirements: Prisma.DbNull, giftCard: data.giftCard ?? null } : {}) } })
       }
       // An ordinary Prisma update: `updatedAt` moves, which is what makes the order an amend candidate of the warehouse push sweep.
       await tx.salesOrder.update({
         where: { id: orderId },
-        data: { ...plan.order, lines: { create: plan.lines.create } },
+        data: { ...plan.order, ...(language ? { language } : {}), lines: { create: plan.lines.create } },
       })
       await restageReturnCasesOfOrder(tx, orderId, { code: 'order_edited', now: new Date() }, { onlyIfChanged: true })
       if (current.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id: orderId, status: 'ALLOCATED' }, data: { status: 'PROCESSING' } })

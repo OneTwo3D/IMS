@@ -12,11 +12,14 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
   await requireRole('ADMIN', 'MANAGER', 'FINANCE')
   const filters = salesAnalyticsFiltersFromSearch(await searchParams)
   const [report, byReason] = await Promise.all([loadReturnsAnalyticsReportForPage(filters), getReturnsByReasonReport(filters)])
+  // Nothing shipped has no rate: a dash, not 0 %.
+  const percent = (value: string | null | undefined) => (value == null || value === '—' ? '—' : `${value}%`)
   const columns: Array<SalesAnalyticsColumn<ReturnsReportRow>> = [
     { key: 'product', label: 'Product', render: (row) => row.productId ? <ProductLink productId={row.productId} sku={row.sku} name={row.productName} /> : `${row.sku} ${row.productName}`, footer: 'Totals' },
     { key: 'customer', label: 'Customer', render: (row) => row.customerName },
     { key: 'reason', label: 'Reason', render: (row) => row.reason },
     { key: 'refunds', label: 'Refunds', align: 'right', render: (row) => row.refundCount.toLocaleString() },
+    { key: 'refunded', label: 'Refunded', align: 'right', render: (row) => row.refundedQty, footer: report.totals.refundedQty },
     { key: 'returned', label: 'Returned', align: 'right', render: (row) => row.returnedQty, footer: report.totals.returnedQty },
     // o3d-iigc round 5: a null here is an ADMISSION that the row's credits are not all on one basis,
     // so it renders as the marker, never as a blank and never as a zero — a zero would read as "this
@@ -30,15 +33,15 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
     { key: 'exchanged', label: 'Exchanged', align: 'right', render: (row) => row.exchangedQty, footer: report.totals.exchangedQty },
     { key: 'exchangedValue', label: 'Exchanged refund value', align: 'right', render: (row) => row.exchangedRefundValueBase ?? RETURNS_MIXED_BASIS_MARKER, footer: report.totals.exchangedRefundValueBase },
     { key: 'lostValue', label: 'Lost refund value', align: 'right', render: (row) => row.lostRefundValueBase ?? RETURNS_MIXED_BASIS_MARKER, footer: report.totals.lostRefundValueBase },
-    { key: 'shipped', label: 'Shipped', align: 'right', render: (row) => row.shippedQty },
-    { key: 'rate', label: 'Return rate', align: 'right', render: (row) => `${row.returnRatePct}%` },
-    { key: 'rateExcl', label: 'Return rate excl. exchanges', align: 'right', render: (row) => `${row.returnRateExcludingExchangesPct}%` },
+    { key: 'shipped', label: 'Shipped', align: 'right', render: (row) => row.shippedQty, footer: report.totals.shippedQty },
+    { key: 'rate', label: 'Return rate', align: 'right', render: (row) => percent(row.returnRatePct), footer: percent(report.totals.returnRatePct) },
+    { key: 'rateExcl', label: 'Return rate excl. exchanges', align: 'right', render: (row) => percent(row.returnRateExcludingExchangesPct), footer: percent(report.totals.returnRateExcludingExchangesPct) },
   ]
 
   const reasonColumns: Array<SalesAnalyticsColumn<ReturnsByReasonRow>> = [
     { key: 'reason', label: 'Return reason', render: (row) => row.reason },
     { key: 'refunds', label: 'Refunds', align: 'right', render: (row) => row.refundCount.toLocaleString() },
-    { key: 'returned', label: 'Returned', align: 'right', render: (row) => row.returnedQty },
+    { key: 'refunded', label: 'Refunded', align: 'right', render: (row) => row.refundedQty },
     { key: 'value', label: 'Refund value', align: 'right', render: (row) => row.refundValueBase ?? RETURNS_MIXED_BASIS_MARKER },
     { key: 'valueNet', label: 'Net-basis credit', align: 'right', render: (row) => row.refundValueNetBasis },
     { key: 'valueGross', label: 'Gross-basis credit', align: 'right', render: (row) => row.refundValueGrossBasis },
@@ -49,7 +52,7 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
     <>
     <SalesAnalyticsReportPage
       title="Returns"
-      description="Refund and returned-quantity analysis by SKU, customer, and reason, with return-rate context."
+      description="Return rate is the share of the units shipped in the period that have physically come back; a refund on its own is not a return."
       reportKey="returns"
       filters={salesAnalyticsFiltersForUi(filters)}
       pageInfo={report.pageInfo}
@@ -63,7 +66,13 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
         { label: 'Net-basis credit', value: report.totals.refundValueNetBasis },
         { label: 'Gross-basis credit', value: report.totals.refundValueGrossBasis },
         { label: 'Unproven-basis credit', value: report.totals.refundValueUnknownBasis },
+        { label: 'Refunded qty', value: report.totals.refundedQty ?? '0' },
         { label: 'Returned qty', value: report.totals.returnedQty },
+        { label: 'Return rate', value: percent(report.totals.returnRatePct) },
+        { label: 'Shipping, duty and fees refunded', value: report.totals.shippingAndFeesRefunded ?? '0' },
+        { label: 'Gift cards refunded', value: report.totals.giftCardsRefunded ?? '0' },
+        { label: 'Refunded with no line', value: report.totals.unlinedRefunded ?? '0' },
+        { label: 'All refunds of the period, as recorded', value: report.totals.refundedTotal ?? '0' },
         { label: 'Exchanged qty', value: report.totals.exchangedQty },
         { label: 'Replacement qty', value: report.totals.replacementQty },
         { label: 'Rows', value: report.pageInfo.totalRows.toLocaleString() },

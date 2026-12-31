@@ -2,12 +2,14 @@
  * WooCommerce → IMS order import.
  */
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, eligibleExportZeroRates, isExportDestination, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { readShopOrderLanguage } from '@/lib/domain/sales/line-wording'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 
 import { businessDateYmd } from '@/lib/business-date'
 import { salesInvoiceDocumentDay } from '@/lib/domain/accounting/document-date'
 import { readWcLineCustomsUnitValue } from './duty-tax-mirror'
+import { currentGiftCardStoreIdentity, loadGiftCardLineResolutions } from './gift-card-line-resolution'
 import { mirrorIossFromRegime } from './duty-tax-regime-mirror'
 import { heldOrderInvoiceObligation } from './held-order-invoice-obligation'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, laterCursor, statusListCovers, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
@@ -46,7 +48,7 @@ import { drainDeferredWcOrderDivergences, noteDrainOutcome, rerunDeferredWcOrder
 import {
   mapWcAddress, upsertCustomer, mapWcLineItems, logWcUnmatchedLines,
   mapWcFeeLines, readWclcOrderComponents, mapWcShipping, resolveWcTaxRateById, findMappedWcTaxRate, collectingUnmappedWcRates, getFxRateToBase, isMissingFxRateError,
-  readWcCustomerVat, resolveWcOrderLevelDiscount,
+  readWcCustomerVat, resolveWcOrderLevelDiscount, readWcGiftCardFlag,
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
@@ -1848,9 +1850,11 @@ async function updateExistingWcOrderCore(
       for (const item of wcOrder.line_items) {
         // A line item that carries no meta list says nothing about the override: leave the stored value alone.
         if (typeof item?.id !== 'number' || !Array.isArray(item.meta_data)) continue
+        // The gift-card flag too, where the delivery gives one: silence never clears what is stored (an operator's answer included).
+        const giftCard = readWcGiftCardFlag(item)
         await tx.salesOrderLine.updateMany({
           where: { orderId, externalLineItemId: item.id },
-          data: { wcCustomsUnitValue: readWcLineCustomsUnitValue(item) },
+          data: { wcCustomsUnitValue: readWcLineCustomsUnitValue(item), ...(giftCard === null ? {} : { giftCard }) },
         })
       }
     }
@@ -2539,7 +2543,7 @@ type FreshWcInvoiceInputs = {
 async function readFreshWcInvoiceInputs(wcOrder: WcFullOrder): Promise<{ ok: true; inputs: FreshWcInvoiceInputs } | { ok: false; code: 'currency' | 'store_credit' | 'coupons' }> {
   const currency = readWcOrderCurrency(wcOrder)
   if (currency === null) return { ok: false, code: 'currency' }
-  const mappedLines = [...(await mapWcLineItems(wcOrder.line_items, 1)), ...mapWcFeeLines(wcOrder.fee_lines)]
+  const mappedLines = [...(await mapWcLineItems(wcOrder.line_items, 1, readShopOrderLanguage(wcOrder.lang))), ...mapWcFeeLines(wcOrder.fee_lines)]
   const lineDiscountTotal = mappedLines.reduce((sum, line) => addMoney(sum, toDecimal(line.discountAmount)), toDecimal(0))
   const coupons = planWcOrderCoupons({
     couponLines: wcOrder.coupon_lines, orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency, baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode(),
@@ -2669,6 +2673,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     lines: mappedLines.map((l) => ({
       description: l.description, quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount > 0 ? roundDecimalNumber(l.discountAmount, 4) : 0,
       untaxedFee: l.isFeeLine === true && l.forceNoTax === true, markedFee: l.isFeeLine === true && l.wclcFeeKind != null,
+      alsoDescribedAs: [l.customerDescription, l.shopName],
     })),
     shippingAmount: amounts.shippingAmount, discountAmount: amounts.discountAmount, orderTotal: String(wcOrder.total ?? ''), currency,
   }
@@ -3898,7 +3903,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
 
     // Line items (each one may carry its own externalTaxRateId)
     const mappedLines = [
-      ...(await mapWcLineItems(wcOrder.line_items, fxRate)),
+      ...(await mapWcLineItems(wcOrder.line_items, fxRate, readShopOrderLanguage(wcOrder.lang))),
       ...mapWcFeeLines(wcOrder.fee_lines),
     ]
 
@@ -4130,6 +4135,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // Both settings empty (the default) stamps nothing.
     const warrantySettings = await readWarrantySettings(db)
     const orderHasWarrantyCoupon = orderHasWarrantyCoupon_((wcOrder.coupon_lines ?? []).map((c) => String(c.code ?? '')), warrantySettings.codes)
+    // An operator's gift-card answer fills a line whose flag the shop does not give (gift-card-line-resolution.ts).
+    const giftCardAnswers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrder.id))
     const lineData = mappedLines.map((l, idx) => {
       const resolved = lineTaxResolved[idx]
       const netForeign = toDecimal(l.qty).mul(l.unitPriceForeign).sub(l.discountAmount)
@@ -4145,8 +4152,10 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         externalFeeItemId: l.externalFeeItemId ?? null,
         wclcFeeKind: l.wclcFeeKind ?? null,
         wcCustomsUnitValue: l.wcCustomsUnitValue ?? null,
+        giftCard: l.giftCard ?? (l.externalLineItemId != null ? giftCardAnswers.get(l.externalLineItemId) ?? null : null),
         sku: l.sku,
         description: l.description,
+        customerDescription: l.customerDescription ?? null,
         qty: l.qty,
         unitPriceForeign: l.unitPriceForeign,
         unitPriceBase,
@@ -4248,6 +4257,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         data: {
           externalOrderNumber: wcOrder.number,
           orderNumber,
+          language: readShopOrderLanguage(wcOrder.lang),
           // o3d-k26m.1: persist WooCommerce's own invoice number so IMS shows, prints and posts
           // the same document number the customer's PDF already carries. Left null when the PDF
           // plugin has not numbered the invoice yet — a null here is the honest record that no

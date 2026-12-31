@@ -2,6 +2,7 @@
  * WooCommerce → IMS refund sync.
  */
 
+import { cleanShopName } from '@/lib/products/shop-name'
 import { readRefundMoneyCheck, withoutRefundMoneyCheck, withRefundMoneyCheck } from '@/lib/domain/sales/refund-money-split'
 import { cancelledOrderParkMessage, findUnfinishedCancelledRefund, UNFINISHED_REFUND_PARK_MARK, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import type { RefundUnitSplit } from '@/lib/domain/sales/refund-service'
@@ -953,6 +954,14 @@ export function needsOrderFeeMarkers(items: readonly ParityRefundItem[]): boolea
   return items.some((item) => item.type === 'fee' && item.marked !== true && item.linked === true)
 }
 
+/** When the shop made the refund, from `date_created_gmt` (UTC); null when it gives none. */
+export function shopRefundInstant(refund: Pick<WcRefund, 'date_created_gmt'>): Date | null {
+  const raw = refund.date_created_gmt?.trim()
+  if (!raw) return null
+  const instant = new Date(`${raw.replace(/Z$/, '')}Z`)
+  return Number.isNaN(instant.getTime()) ? null : instant
+}
+
 /**
  * o3d-pnc8p L1: was `other` made BEFORE `self` in the store? By `date_created_gmt`, then by id (order and refund ids share one ascending sequence); by id alone when
  * either date cannot be read. A refund made later is never one this refund repays.
@@ -977,6 +986,15 @@ function parityShippingOf(wcRefund: WcRefund, wcOrder: ParityWcOrder | null): Pa
     const original = Number.isFinite(originalId) && originalId > 0 ? wcOrder?.shipping_lines.find((orderLine) => Number(orderLine.id) === originalId) : undefined
     return { total: line.total, tax: line.total_tax, name: line.method_title, charged: original ? { net: original.total, tax: original.total_tax } : null }
   })
+}
+
+/**
+ * The staff text of a refunded goods line. Where the order line keeps the shop's wording beside an English text, the refund line takes the
+ * English one; otherwise the shop's name of the refunded item, cleaned, as before.
+ */
+function refundedLineText(shopName: string | undefined, imsLine: { description: string; customerDescription?: string | null } | undefined): string {
+  if (imsLine?.customerDescription) return imsLine.description
+  return cleanShopName(shopName) || imsLine?.description || 'Refund item'
 }
 
 export async function syncWcRefund(
@@ -1035,7 +1053,7 @@ export async function syncWcRefund(
         discountTaxSplit: true,
         lines: {
           select: {
-            id: true, productId: true, externalLineItemId: true, externalFeeItemId: true, description: true, qty: true, totalBase: true, totalForeign: true,
+            id: true, productId: true, externalLineItemId: true, externalFeeItemId: true, description: true, customerDescription: true, qty: true, totalBase: true, totalForeign: true,
             taxBase: true,
             taxForeign: true,
             taxRate: { select: { rate: true, reverseCharge: true } },
@@ -1419,7 +1437,7 @@ export async function syncWcRefund(
         refundLines.push({
           lineId: imsLine?.id,
           productId: imsLine?.productId ?? null,
-          description: rl.name || imsLine?.description || 'Refund item',
+          description: refundedLineText(rl.name, imsLine),
           qty,
           totalForeign: roundDecimalNumber(refundTotal, 4),
           totalBase: refundGbp,
@@ -1563,7 +1581,7 @@ export async function syncWcRefund(
         refundLines.push({
           lineId: imsLine.id,
           productId: imsLine.productId ?? null,
-          description: rl.name || imsLine.description || 'Refund item',
+          description: refundedLineText(rl.name, imsLine),
           qty: 0,
           totalForeign: roundDecimalNumber(net, 4),
           totalBase: divideRoundedNumber(net, fxRate, 4),
@@ -1607,7 +1625,7 @@ export async function syncWcRefund(
         refundLines.push({
           lineId: matched[index]!,
           productId: null,
-          description: feeLine.name || 'Fee refund',
+          description: cleanShopName(feeLine.name) || 'Fee refund',
           qty: 0,
           totalForeign: roundDecimalNumber(feeNet, 4),
           totalBase: divideRoundedNumber(feeNet, fxRate, 4),
@@ -1880,7 +1898,7 @@ export async function syncWcRefund(
         refundLines.filter((l) => l.qty > 0 || l.totalBase > 0),
         wcRefund.reason || 'WooCommerce refund',
         returnWarehouseId,
-        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
+        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, ...(shopRefundInstant(wcRefund) ? { shopRefundedAt: shopRefundInstant(wcRefund)! } : {}), shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
       )
     } catch (error) {
       if (!isExternalRefundIdUniqueConflict(error)) throw error

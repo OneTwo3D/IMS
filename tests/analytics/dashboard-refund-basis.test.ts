@@ -48,9 +48,10 @@ function order(o: OrderFixture) {
     createdAt: o.createdAt,
     // Ex-VAT contract: no order- or line-level discount, no FX, prices exclusive of VAT, so `gross`
     // is exactly the line total and the refund basis is the only thing under test.
-    totalBase: o.lineTotalBase,
+    totalBase: o.lineTotalBase + 10,
     subtotalBase: o.lineTotalBase,
     shippingBase: 0,
+    taxBase: 10,
     discountAmount: 0,
     fxRateToBase: 1,
     pricesIncludeVat: false,
@@ -378,4 +379,15 @@ test('a NEGATIVE-only unplaced credit is a floor on every net-derived figure, an
   const floor = { ...noon, marginPctBound: 'lower' as const }
   assert.match(client.marginChartTooltip(60, 'marginPct', floor, 'now', 'then')[0], /^60\.0% ≥ \(lower bound/)
   assert.match(client.bestSellerMarginTitle({ ...top, marginPctBound: 'lower' }) ?? '', /^Lower bound: /)
+})
+
+test('a cost booked on a gift card line is in no cost figure: the card is no sale either', async () => {
+  const mixed = order({ id: 'A', createdAt: TODAY_NOON, lineTotalBase: 100, cogsBase: 40, refunds: [] })
+  const card = { ...mixed.lines[0]!, id: 'card', productId: 'gift', sku: 'GIFT', totalBase: 25, cogsBase: 7, giftCard: true }
+  ORDERS = [{ ...mixed, totalBase: 135, subtotalBase: 125, lines: [...mixed.lines, card] }]
+  const { kpi } = await todayVsYesterday()
+
+  assert.equal(kpi.netSalesCurrent, 100)
+  assert.equal(kpi.cogsCurrent, 40)
+  assert.equal(kpi.profitCurrent, 60)
 })

@@ -55,15 +55,15 @@ function dispatchedAndCosted(ids: string[]) {
 
 test('customer mix: a historical order stays in revenue and order count but is left out of gross profit, with no withheld profit', async () => {
   // Acme: order-1 shipped through IMS (cost 40) + order-2 historical (outside IMS, nothing shipped, no cost).
-  // Each is 120 gross / 100 ex-VAT. Revenue 240 and 2 orders; profit is over order-1 alone: 100 - 40 = 60.
+  // Each is 120 gross / 100 ex-VAT. Revenue (goods excluding VAT) 200 and 2 orders; profit is over order-1 alone: 100 - 40 = 60.
   // Before the exclusion order-2 had no cost evidence, so the whole customer's profit was withheld.
   const orders = [order('order-1', 'Acme', { shipped: true }), order('order-2', 'Acme', { outside: true })]
   const client: SalesFulfillmentAnalyticsClient = { ...baseClient(), salesOrder: { findMany: async () => orders }, ...dispatchedAndCosted(['order-1']) }
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
   const row = report.rows[0]!
   assert.equal(row.orderCount, 2)
-  assert.equal(row.revenueBase, '240')
-  assert.equal(row.netRevenueBase, '240')
+  assert.equal(row.revenueBase, '200')
+  assert.equal(row.netRevenueBase, '200')
   assert.equal(row.netRevenueExVatBase, '100')
   assert.equal(row.grossProfitBase, '60')
   assert.equal(row.costCaptured, true)
@@ -93,9 +93,10 @@ test('customer mix: a customer with only historical orders keeps its revenue and
   }
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
   const row = report.rows[0]!
-  assert.equal(row.revenueBase, '120')
+  assert.equal(row.revenueBase, '100')
   assert.equal(row.netRevenueBase, '0', 'the credit still nets off revenue')
-  assert.equal(row.refundsGrossBasis, '120')
+  // The GROSS credit is the whole order, so it is converted from the order's own figures.
+  assert.equal(row.refundsNetBasis, '100')
   assert.equal(row.grossProfitBase, null, 'no cost basis: withheld, not a zero')
   assert.equal(row.costCaptured, false)
   assert.equal(row.costEvidence, 'excluded', 'neither a gap in the evidence nor complete beside a withheld profit')
@@ -143,7 +144,7 @@ test('margin: credit raised in the window against a historical order is out of t
   const orders = [marginOrder('costed', false, true), marginOrder('hist', true, false)]
   const refundLine = (id: string, total: string) => ({
     productId: 'product-1', totalBase: D(total), salesOrderLine: { productId: 'product-1' },
-    refund: { totalsBasis: 'NET', refundedAt: DAY, order: orders.find((o) => o.id === id) },
+    refund: { totalsBasis: 'NET', refundedAt: DAY, shopRefundedAt: null, deletedAt: null, order: orders.find((o) => o.id === id) },
   })
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),
