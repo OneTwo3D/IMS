@@ -39,7 +39,7 @@ test('every error code is listed with its status', () => {
 /** Every code of the services. The type check fails here when one is added, and when one is dropped. */
 const CHECKOUT_SERVICE_CODES: Record<CheckoutServiceCode, true> = {
   not_found: true, order_gone: true, checkout_in_progress: true, basket_changed: true, total_changed: true, incomplete: true, out_of_stock: true,
-  payment_under_review: true, cross_border_not_supported: true, store_credit_not_supported: true, no_exchange_rate: true, contact_missing: true, address_incomplete: true,
+  payment_under_review: true, cross_border_not_supported: true, gift_card_unavailable: true, store_credit_not_supported: true, no_exchange_rate: true, contact_missing: true, address_incomplete: true,
   kit_not_usable: true, stale: true, expired: true, payment_not_configured: true, already_paid: true, not_paid: true, failed: true,
   provider_unreachable: true,
 }

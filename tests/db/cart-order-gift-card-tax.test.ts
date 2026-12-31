@@ -411,7 +411,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
           const tried = await starting({ country })
           for (const answer of [tried.started, await tried.start()]) {
             assert.equal(answer.ok, false, `${country}: ${JSON.stringify(answer)}`)
-            assert.ok(!answer.ok && answer.code === 'cross_border_not_supported', JSON.stringify(answer))
+            assert.ok(!answer.ok && answer.code === 'gift_card_unavailable', JSON.stringify(answer))
             assert.equal(!answer.ok && 'message' in answer && answer.message, 'Gift cards cannot be bought at the moment. Take the gift card out of the basket to buy the rest.')
           }
           assert.equal(await db.cartCheckout.count({ where: { cartId: tried.cart.id } }), 0, 'nothing is written to pay for')

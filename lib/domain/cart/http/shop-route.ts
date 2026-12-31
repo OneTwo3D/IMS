@@ -40,6 +40,7 @@ export const SHOP_ERROR_STATUS = {
   not_paid: 409,
   order_gone: 409,
   cross_border_not_supported: 422,
+  gift_card_unavailable: 422,
   store_credit_not_supported: 422,
   no_exchange_rate: 422,
   contact_missing: 422,

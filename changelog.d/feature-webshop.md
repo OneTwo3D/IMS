@@ -249,3 +249,4 @@
 - A phone notification whose page address ends in a part of the page (`#...`) opens the page; before, it opened nothing.
 - The Webshop tab of a Component says **Not shown** for a page it already has and offers no changes to publish.
 - A basket with a gift card is refused before payment while the gift card liability account is not set or is the Sales account; a gift card line that carries VAT is flagged for staff at once under its own reason; a second line of a gift card added in the order form is a gift card line.
+- A checkout refused because gift cards cannot be sold at the moment answers its own code, `gift_card_unavailable`.

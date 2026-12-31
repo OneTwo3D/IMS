@@ -174,7 +174,7 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   console.warn(`[cart] a checkout was not started: ${agreement.ok ? 'its invoice could not be built' : 'the VAT rules do not agree with its quote'} (${code})`)
   await recordStartRefusal(priced, code, reason)
   return {
-    ok: false, code: 'cross_border_not_supported',
+    ok: false, code: code === GIFT_CARD_SETUP_CODE ? 'gift_card_unavailable' : 'cross_border_not_supported',
     // A card that cannot be sold is named, so that the rest of the basket can be bought without it. A domestic basket is otherwise stopped by how
     // its rate is set up, which the shopper is told nothing about.
     message: code === GIFT_CARD_SETUP_CODE ? 'Gift cards cannot be bought at the moment. Take the gift card out of the basket to buy the rest.'
