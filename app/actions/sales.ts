@@ -175,6 +175,7 @@ import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
 import { NO_TAX_TYPE } from '@/lib/domain/accounting/sales-document-tax-types'
+import { clonedGiftCardStamp } from '@/lib/domain/accounting/gift-card-lines'
 import { readRefundClosingFacts } from '@/lib/domain/sales/refund-closing-facts'
 import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
@@ -5461,6 +5462,8 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         // The amounts below are copied as stored, so the clone must read them the way the source did (see storedAmountsIncludeVat): left to
         // the column default it read an inclusive manual order's gross prices as net, and the invoice it now queues added the VAT twice.
         pricesIncludeVat: storedAmountsIncludeVat(so),
+        // The lines below copy their gift card mark, so the stamp's list of those products goes with it.
+        ...(clonedGiftCardStamp(so.euVatRegimeBasis) ? { euVatRegimeBasis: clonedGiftCardStamp(so.euVatRegimeBasis)! } : {}),
         notes: so.notes,
         internalNotes: so.internalNotes,
         lines: {

@@ -133,7 +133,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
   }
   const cardsOf = (payload: Payload) => payload.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax')
   const onNoVat = (payload: Payload, amounts: number[]) => {
-    assert.deepEqual(cardsOf(payload).map((l) => [l.quantity * l.unitAmount, l.accountCode, l.taxType, l.taxRateId]), amounts.map((a) => [a, '200', 'NONE', undefined]))
+    assert.deepEqual(cardsOf(payload).map((l) => [l.quantity * l.unitAmount, l.accountCode, l.taxType, l.taxRateId]), amounts.map((a) => [a, '850', 'NONE', undefined]))
   }
 
   const business: Partial<Spec> = { patch: { customerType: 'business', vatNumber: 'DE123456789' }, deps: { businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'DE123456789' } } as BusinessIdFact } }
@@ -317,6 +317,53 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     })
   })
 
+  await t.test('a clone of a webshop order carries the mark and the stamp of its card together', async (t) => {
+    const { cloneSalesOrder } = await import('@/app/actions/sales')
+    const { isStampedGiftCardLine } = await import('@/lib/domain/accounting/gift-card-lines')
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    t.after(() => db.user.deleteMany({ where: { id: STAFF } }))
+    const made = await ordered({ country: 'GB' })
+    const cloned = await cloneSalesOrder(made.order.id)
+    assert.ok(cloned.success, cloned.error)
+    try {
+      const clone = await db.salesOrder.findUniqueOrThrow({ where: { id: cloned.newId! }, include: { lines: true } })
+      const marks = clone.lines.map((l) => [l.productId, l.giftCard === true, isStampedGiftCardLine(clone.euVatRegimeBasis, l)])
+      assert.deepEqual(marks.sort(), [[made.card.productId, true, true], [made.goods.productId, false, false]].sort())
+      assert.deepEqual([clone.euVatRegime, clone.euVatRegimeStampedAt], [null, null], 'nothing of the VAT scheme is copied')
+    } finally {
+      await db.activityLog.deleteMany({ where: { entityId: cloned.newId! } })
+      await db.salesOrderLine.deleteMany({ where: { orderId: cloned.newId! } })
+      await db.salesOrder.delete({ where: { id: cloned.newId! } })
+    }
+  })
+
+  await t.test('the revenue deferral leaves the card of a webshop order out: it was never in Sales', async () => {
+    const { computeDailyBatchA1A2Preview } = await import('@/lib/domain/accounting/daily-batch-preview')
+    const before = (await computeDailyBatchA1A2Preview()).groupA1.totalRevenue
+    const made = await ordered({ country: 'GB' })
+    await post(made)
+    await db.salesOrder.update({ where: { id: made.order.id }, data: { paidAt: made.order.paidAt ?? new Date() } })
+    const after = (await computeDailyBatchA1A2Preview()).groupA1.totalRevenue
+    const expected = Number(made.order.totalBase) - Number(made.order.taxBase) - Number(made.card.totalBase)
+    assert.equal((after - before).toFixed(2), expected.toFixed(2))
+  })
+
+  await t.test('with no gift card account, the paid checkout waits for staff under a code that names it, and the next try makes the order', async () => {
+    const key = 'xero_store_credit_sold_account'
+    await db.setting.deleteMany({ where: { key } })
+    try {
+      await assert.rejects(ordered({ country: 'GB' }))
+    } finally {
+      await db.setting.create({ data: { key, value: '850' } })
+    }
+    const waiting = await db.cartCheckout.findFirstOrThrow({ where: { lastErrorCode: { startsWith: 'invoice_' } }, orderBy: { createdAt: 'desc' } })
+    assert.deepEqual([waiting.status, waiting.salesOrderId, waiting.lastErrorCode, waiting.needsAttentionAt !== null], ['PAID', null, 'invoice_gift_card_account_missing', true])
+    const again = await completeCheckout(waiting.id, new Date(Date.now() + 100 * 3_600_000))
+    assert.ok(again.ok, JSON.stringify(again))
+    const invoice = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: again.orderId, type: 'SALES_INVOICE' } })
+    onNoVat(invoice.payload as unknown as Payload, [50])
+  })
+
   await t.test('the regimes of the VOEC and DDP cases are the ones named', async () => {
     for (const [regime, spec] of [['VOEC', { country: 'NO' }], ['DDP', { country: 'DE', price: '200.00' }]] as const) {
       const { payload } = await ordered(spec)
@@ -419,7 +466,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const made = await ordered({ country: 'GB' })
     assert.ok(made.card.taxRateId, 'PRECONDITION: the card line names a rate')
     // The record as such an invoice would have left it: the card an ordinary line, on the code its rate had then.
-    const old = { ...made.payload, lines: made.payload.lines.map((l) => { if (l.noTaxKind !== 'gift-card-no-tax') return l; const { noTaxKind: _kind, ...line } = l; void _kind; return { ...line, taxType: 'ZERORATEDOUTPUT', taxRateId: made.card.taxRateId!, taxRateBasis: 'sales_line' } }) }
+    const old = { ...made.payload, lines: made.payload.lines.map((l) => { if (l.noTaxKind !== 'gift-card-no-tax') return l; const { noTaxKind: _kind, ...line } = l; void _kind; return { ...line, accountCode: '200', taxType: 'ZERORATEDOUTPUT', taxRateId: made.card.taxRateId!, taxRateBasis: 'sales_line' } }) }
     await db.accountingSyncLog.update({ where: { id: made.invoice.id }, data: { payload: old as never } })
     await post(made)
     const codes = postedTaxCodesFromPayload(old)!

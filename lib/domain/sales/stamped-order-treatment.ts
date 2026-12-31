@@ -22,7 +22,7 @@ import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/i
 import { currencyMinorUnits, roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 /** What the order stores about one of its lines, in the payload's line order. */
-export type StampedOrderLine = { wclcFeeKind: string | null; productId: string | null; taxRateId: string | null; taxForeign: unknown }
+export type StampedOrderLine = { wclcFeeKind: string | null; productId: string | null; taxRateId: string | null; taxForeign: unknown; giftCard: boolean | null }
 
 export type StampedOrderTreatmentArgs<P extends TreatablePayload> = {
   payload: P

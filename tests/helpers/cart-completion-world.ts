@@ -14,6 +14,8 @@ const SETTINGS: [string, string][] = [
   ['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_sync_sales_invoice', 'submitted'], ['xero_sales_account', '200'],
   ['xero_shipping_account', '260'], ['xero_discount_account', '210'], ['xero_eu_vat_ioss_account', '820'], ['xero_eu_vat_ddp_account', '821'],
   ['xero_eu_fee_account', '232'], ['xero_rounding_difference_account', '860'],
+  // A sold gift card is money owed, not a sale.
+  ['xero_store_credit_sold_account', '850'],
 ]
 
 /**

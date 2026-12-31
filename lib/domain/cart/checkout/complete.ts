@@ -18,7 +18,7 @@ import { mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { allocateNewOrder, createSalesOrderInTx, ORDER_TX_OPTIONS } from '@/lib/domain/sales/order-creation'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceGiftCardError } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
@@ -429,7 +429,9 @@ function failureCode(error: unknown): CheckoutCode {
   if (error instanceof RegimeDisagrees) return RULE_CODES[error.code] ?? 'regime_disagrees'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceTreatmentRefusedError && error.missing) return SETUP_CODES[error.missing]
-  // Before the reconciliation refusal: both are kinds of it.
+  // Before the reconciliation refusal: all are kinds of it.
+  // A card that carries VAT (the quote never taxes one) is no missing setting: it falls through to the general refusal.
+  if (error instanceof SalesInvoiceGiftCardError && error.blocker === 'account') return 'invoice_gift_card_account_missing'
   if (error instanceof SalesInvoiceExtraNotMappedError) return error.which === 'shipping' ? 'invoice_shipping_account_missing' : 'invoice_discount_account_missing'
   if (error instanceof SalesInvoiceReverseChargeSwapNotSetError) return 'invoice_reverse_charge_type_missing'
   if (error instanceof RetiredTaxCodeInPayloadError) return 'invoice_tax_code_missing'
@@ -451,7 +453,7 @@ const FLAGGED_AT_ONCE: readonly string[] = [
   // No try heals a setting that is not there; a stale Xero tax-rate list can heal, so that one is left to the recovery job.
   'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_shipping_account_missing',
   'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported',
-  'invoice_fee_taxed_outside_scheme', 'invoice_tax_code_missing',
+  'invoice_fee_taxed_outside_scheme', 'invoice_tax_code_missing', 'invoice_gift_card_account_missing',
 ] satisfies CheckoutCode[]
 
 /**

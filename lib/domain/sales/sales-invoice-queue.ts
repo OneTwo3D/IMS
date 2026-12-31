@@ -426,7 +426,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   if (reconciliation) throw new SalesInvoiceDoesNotReconcileError(reconciliation, so.currency)
   // A gift card line that cannot be posted refuses the document wherever it would really be queued (a switched-off or shadowed posting blocks nothing).
   const giftCardProblem = giftCardLinesProblem(so.lines.map((l) => ({ giftCard: l.giftCard, name: l.description ?? l.sku ?? 'Item', tax: Number(l.taxForeign ?? 0) })), settings)
-  const giftCardRefusal = giftCardProblem === null ? null : new SalesInvoiceGiftCardError(giftCardProblem, so.currency)
+  const giftCardRefusal = giftCardProblem === null ? null : new SalesInvoiceGiftCardError(giftCardProblem, so.currency, so.lines.some((l) => l.giftCard === true && Number(l.taxForeign ?? 0) > 0.000001) ? 'taxed' : 'account')
   if (options?.checkOnly || (!options?.updateInTx && !options?.enqueueInTx)) {
     if (giftCardRefusal && settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw giftCardRefusal
   }

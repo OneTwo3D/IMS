@@ -26,7 +26,7 @@ function schemeBasis(vatTotal: string, extra: Partial<StoredEuVatRegimeBasis> = 
 const skip = (vatExemptB2b: boolean): StoredEuVatRegimeBasis => ({ version: 1, outcome: 'SKIP', skipReason: vatExemptB2b ? 'vat_exempt_b2b' : 'no_scheme_vat', vatExemptB2b, warnings: [] })
 const stamp = (regime: StampedRegime['regime'], vatAccount: string | null): StampedRegime => ({ regime, vatAccount, stampedAt: AT, schemePostingTaxType: regime ? 'ZERORATEDOUTPUT' : null })
 
-const goodsLine = { productId: 'p1', taxRateId: 'r19', taxForeign: '3.8000', wclcFeeKind: null }
+const goodsLine = { giftCard: false, productId: 'p1', taxRateId: 'r19', taxForeign: '3.8000', wclcFeeKind: null }
 const goods = { itemCode: 'SKU1', description: 'Widget', quantity: 2, unitAmount: 10, accountCode: '200', taxType: 'OUTPUT2', taxRateId: 'r19', taxRateBasis: 'sales_line' }
 
 /** Goods 20.00, shipping 5.00, order discount 1.00, VAT 4.56 collected: total 28.56. */
@@ -95,7 +95,7 @@ test('taxable duty_flat and uhf fee lines go to the fee account on No VAT', () =
   const payload = treated(treatStampedOrderInvoice(args({
     payload: { currency: 'EUR', lines: [{ ...goods }, fee('Duty'), fee('Handling')], lineAmountsIncludeTax: false },
     stamp: stamp('DDP', '821'), basis: schemeBasis('4.94'), orderTax: '4.94', orderTotal: '30.94',
-    lines: [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'duty_flat' }, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf' }],
+    lines: [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'duty_flat', giftCard: false }, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf', giftCard: false }],
   })))
   assert.deepEqual(payload.lines.slice(1, 3).map((l) => [l.accountCode, l.taxType, l.noTaxKind]), [['232', 'NONE', 'fee-no-tax'], ['232', 'NONE', 'fee-no-tax']])
   assert.equal(vatLineOf(payload)[0].description, 'DDP import VAT collected — DE 19%')
@@ -141,7 +141,7 @@ test('a missing IOSS, DDP or fee account refuses, naming the setting', () => {
   assert.equal(ddp.missing, 'ddp')
   assert.match(ddp.reason, /EU DDP charges collected/)
   const fee = refused(treatStampedOrderInvoice(args({
-    accounts: { ...ACCOUNTS, fee: null }, lines: [goodsLine, { productId: null, taxRateId: null, taxForeign: '0', wclcFeeKind: 'duty_flat' }],
+    accounts: { ...ACCOUNTS, fee: null }, lines: [goodsLine, { productId: null, taxRateId: null, taxForeign: '0', wclcFeeKind: 'duty_flat', giftCard: false }],
     payload: { currency: 'EUR', lines: [{ ...goods }, { description: 'Duty', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'NONE', noTaxKind: 'fee-no-tax' }] },
   })))
   assert.equal(fee.missing, 'fee')
@@ -196,7 +196,7 @@ test('a scheme posting type the stored list cannot prove refuses, and so does a 
 
 test('a marked fee on an order outside the scheme goes to the fee account; one that carries VAT refuses', () => {
   const payload = { currency: 'GBP', lines: [{ ...goods, quantity: 1 }, { description: 'Handling', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'NONE', noTaxKind: 'fee-no-tax' }] }
-  const lines = [{ ...goodsLine, taxForeign: '2.00' }, { productId: null, taxRateId: null, taxForeign: '0', wclcFeeKind: 'uhf' }]
+  const lines = [{ ...goodsLine, taxForeign: '2.00' }, { productId: null, taxRateId: null, taxForeign: '0', wclcFeeKind: 'uhf', giftCard: false }]
   const base = { stamp: stamp(null, null), basis: skip(false), payload, lines, orderTotal: '15.00', orderTax: '2.00' }
   const out = treated(treatStampedOrderInvoice(args(base)))
   assert.deepEqual(out.lines[0], payload.lines[0])
@@ -215,7 +215,7 @@ test('a gift card recorded in the basis stays on No VAT on a scheme and on a bus
   for (const [s, basis, tax, total] of cases) {
     const payload = treated(treatStampedOrderInvoice(args({
       stamp: s, basis, orderTax: tax, orderTotal: total, payload: { ...args().payload, lines: [{ ...goods }, voucher] },
-      lines: [{ ...goodsLine, taxForeign: tax === '0' ? '0' : '3.80' }, { productId: 'gift', taxRateId: 'zero', taxForeign: '0', wclcFeeKind: null }],
+      lines: [{ ...goodsLine, taxForeign: tax === '0' ? '0' : '3.80' }, { productId: 'gift', taxRateId: 'zero', taxForeign: '0', wclcFeeKind: null, giftCard: true }],
     })))
     assert.deepEqual([payload.lines[1].taxType, payload.lines[1].noTaxKind, 'taxRateId' in payload.lines[1]], ['NONE', 'gift-card-no-tax', false])
   }
@@ -303,7 +303,7 @@ test('a marked fee that carries VAT outside a scheme is refused by the check tha
   assert.equal(treatmentSetupProblem(need)?.missing, 'taxed_fee')
   assert.equal(treatmentSetupProblem({ ...need, scheme: 'DDP' }), null)
   assert.equal(treatmentSetupProblem({ ...need, taxedFee: false }), null)
-  const lines = [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf' }]
+  const lines = [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf', giftCard: false }]
   const payload = { currency: 'GBP', lines: [{ ...goods, quantity: 1 }, { description: 'Handling', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'OUTPUT2' }] }
   assert.equal(refused(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(false), lines, payload, orderTotal: '16.57', orderTax: '4.37' }))).missing, 'taxed_fee')
 })
@@ -312,7 +312,7 @@ test('a gift card of a stamped order goes on No VAT, also where nothing else of 
   const card = { ...goods, description: 'Gift card', quantity: 1, unitAmount: 25 }
   const basis = { ...skip(false), giftCardProductIds: ['p-card'] }
   const over = {
-    stamp: stamp(null, null), basis, lines: [goodsLine, { productId: 'p-card', taxRateId: 'r0', taxForeign: '0.0000', wclcFeeKind: null }],
+    stamp: stamp(null, null), basis, lines: [goodsLine, { productId: 'p-card', taxRateId: 'r0', taxForeign: '0.0000', wclcFeeKind: null, giftCard: true }],
     payload: { currency: 'GBP', lines: [{ ...goods }, { ...card }] },
   }
   assert.equal(stampedInvoiceIsBuiltAsItStands(args(over)), true)

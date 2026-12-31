@@ -162,7 +162,8 @@ export class SalesInvoiceUncertainGiftCardError extends SalesInvoiceDoesNotRecon
 
 /** A gift card line that cannot be posted: no usable liability account, or VAT on the card (lib/domain/accounting/gift-card-sold-account.ts). Refused, never posted to Sales. */
 export class SalesInvoiceGiftCardError extends SalesInvoiceDoesNotReconcileError {
-  constructor(problem: string, currency: string) {
+  /** `taxed`: a gift card line carries VAT. `account`: the liability account cannot be used. */
+  constructor(problem: string, currency: string, public readonly blocker: 'account' | 'taxed' = 'account') {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
     this.message = `${problem} It was not queued and the order was not moved or saved.`
     this.name = 'SalesInvoiceGiftCardError'

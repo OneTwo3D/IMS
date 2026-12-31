@@ -342,7 +342,7 @@ export async function withStampedGiftCardLines(
   codes: PostedInvoiceTaxCodes | null,
 ): Promise<PostedInvoiceTaxCodes | null> {
   if (codes && !codes.giftCardsOnNoVat) return codes
-  const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { euVatRegimeBasis: true, lines: { select: { id: true, productId: true, taxForeign: true } } } })
+  const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { euVatRegimeBasis: true, lines: { select: { id: true, productId: true, taxForeign: true, giftCard: true } } } })
   const ids = new Set((order?.lines ?? []).filter((line) => isStampedGiftCardLine(order!.euVatRegimeBasis, line)).map((line) => line.id))
   if (ids.size === 0) return codes
   const base = codes ?? postedTaxCodesFromPayload({ lines: [] })!

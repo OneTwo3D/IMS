@@ -74,7 +74,7 @@ test('no order yet and flagged: payment dealt with for every code, try again onl
   for (const code of CHECKOUT_CODES) {
     const healable = ['provider_unreachable', 'capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check', 'invoice_not_queued', 'completion_failed', 'regime_disagrees', 'payment_overdue',
       'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_tax_type_unproven',
-      'invoice_shipping_account_missing', 'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported', 'invoice_tax_code_missing'].includes(code)
+      'invoice_shipping_account_missing', 'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported', 'invoice_tax_code_missing', 'invoice_gift_card_account_missing'].includes(code)
     assert.deepEqual(offered(flagged(code)), healable ? ['dealtWith', 'retry'] : ['dealtWith'], code)
     for (const status of ['STARTED', 'FAILED', 'EXPIRED', 'CANCELLED'] as const) assert.deepEqual(offered(flagged(code, { status })), ['dealtWith'], `${code} ${status}`)
   }
@@ -167,6 +167,7 @@ test('a setting an invoice was refused for is named to staff, and none hides beh
     ['invoice_connector_unsupported', /Xero.*under Settings, System, Plugins/],
     ['invoice_fee_taxed_outside_scheme', /fee carries VAT/],
     ['invoice_tax_code_missing', /retired tax code or none.*Integrations, Xero, Tax/],
+    ['invoice_gift_card_account_missing', /Gift Card Sales \(gift cards sold\).*Integrations, Xero, Accounts/],
   ]
   for (const [code, pattern] of named) assert.match(staffSentence(flagged(code)), pattern, code)
   assert.doesNotMatch(staffSentence(flagged('regime_disagrees')), /account/)

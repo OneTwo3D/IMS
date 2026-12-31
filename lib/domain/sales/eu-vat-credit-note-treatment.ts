@@ -94,7 +94,7 @@ export async function treatCreditNotePayload(params: {
       where: { id: params.orderId },
       select: {
         currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, euVatRegimeBasis: true, accountingInvoiceId: true,
-        lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
+        lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, giftCard: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
       },
     }),
     db.salesOrderRefund.findUnique({

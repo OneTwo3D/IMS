@@ -26,7 +26,7 @@ export async function salesOrderDestinationCountry(shippingAddress: unknown, bil
   return (toIsoCountryCode(raw) ?? raw)?.toLowerCase() || null
 }
 
-type ExportOrderLine = { productId: string | null; taxRateId?: string | null; taxForeign?: unknown }
+type ExportOrderLine = { productId: string | null; taxRateId?: string | null; taxForeign?: unknown; giftCard: boolean | null }
 
 /**
  * THE RATE SHIPPING AND THE ORDER DISCOUNT OF AN EXPORT ORDER TAKE when the order has no VAT of its own to give them (lib/tax/export-shipping-zero-rate.ts). The sales invoice and a refund raised before it has posted both ask here,
