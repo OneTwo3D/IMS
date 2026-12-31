@@ -3,6 +3,7 @@
 // WMS connectors register via the ./wms barrel, so this bootstrap stays
 // WMS-connector-agnostic (a new WMS connector is added to ./wms, not here).
 import './cart'
+import './product-master'
 import './system'
 import './wms'
 import './woocommerce'

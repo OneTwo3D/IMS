@@ -77,6 +77,49 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 
 **The share picture** (`seo.shareImageMediaId`) is a picture of the same product; any other id is refused with `invalid`.
 
+## Machine translation (drafts, switched off)
+
+IMS can draft the German, French and Spanish texts of a product from its approved English copy. **A person always reviews and approves a draft**: nothing is approved or published by the machine. That is slower than publishing straight away, and on purpose; the checks below find slips of form, not wrong meaning.
+
+**Switched on only when all of this is true:** `product_editor_enabled` and `product_translation_enabled` are `true`, IMS is the master of `translations`, and the model, both prices and the key are stored. Otherwise nothing is sent. The screen that shows drafts and their findings is not built yet.
+
+### Settings
+
+All are administrator settings with no settings screen.
+
+| Setting | Meaning |
+|---|---|
+| `product_translation_enabled` | The switch. Off by default; only on while `product_editor_enabled` is on |
+| `product_translation_model` | The identifier of the language model. No default |
+| `product_translation_input_usd_per_mtok`, `product_translation_output_usd_per_mtok` | The model's prices in US dollars per million tokens, from the provider's price list. No default; they must be changed together with the model |
+| `product_translation_daily_budget_usd` | The most that is spent in one UTC day. `3` by default; `0` or an unreadable value sends nothing |
+| `product_translation_api_key` | The provider's key, stored encrypted |
+
+The first five are set with `npm run settings:set -- --key <key> --value <value> --by <name> --reason "<text>" --yes --confirm-admin`, the key with `npm run cart:secret:set -- --key product_translation_api_key --by <name> --reason "<text>"`, piped in on standard input.
+
+### How a draft comes about
+
+- **What is sent:** the name, the two descriptions, the specification labels and values, the search title and description, and the texts of pictures inside a description. Tags, comments, shortcodes, web and mail addresses, `{placeholders}`, the product's SKUs, numbers with units and the names that are never translated are replaced by placeholders first. The text is sent as data, apart from the instruction. Ordered words (nozzle, build plate, and so on) are not replaced, so that they can take a plural or a case. German uses "du", Spanish "tú", French "vous".
+- **What is taken back:** only the parts that were asked for. A part that loses or invents a placeholder, or adds markup or a link, is asked for once more alone; after that it stays English and says so. A part too long for its field stays English. The result is cleaned like any description.
+- **What is written:** one copy, `IN_REVIEW`, origin `machine`. A new copy gets its address from the translated name (`-2`, `-3` where it is taken) and takes `noindex` and the share picture from English. An existing copy keeps its address, `noindex`, canonical address, share picture and keyphrase. Only texts whose English changed since the last draft are translated again. The published page keeps the approved text until the draft is approved and published.
+- **Left alone:** a copy a person has typed, edited in the shop or set to review or draft, and any copy that is imported, of a person or of unknown origin. An approval alone holds nothing. A copy a person set back to draft is drafted again once its English changes. The import from WooCommerce treats a draft as it treats any machine translation.
+- **If English changes while a draft is being made,** the draft is saved and marked out of date. If the translated copy itself changes, nothing is saved; what was paid for is remembered and used next time.
+- **Translation memory:** a part that passed every check is stored and not paid for twice.
+
+### Findings and what the checks cannot see
+
+A draft carries its findings, by field (and specification row), until its text is changed: `placeholder_lost`, `placeholder_invented`, `html_changed`, `too_long`, `empty`, `unchanged_from_source`, `length_ratio`, `number_changed`, `glossary_term`, `address_form`.
+
+The checks **cannot see whether the meaning is right**: a wrong word, a lost "not", or swapped left and right pass. The form of address is judged by a few words and verb forms and is sometimes flagged wrongly or missed. A number with a unit is kept exactly as in English, so "2.5 mm" keeps its decimal point. Ordered words are looked for only as written, with up to three further letters. Read every draft before approving it.
+
+### Spending
+
+Before each call its highest possible cost is set aside from the day's budget (`product_translation_spend`, one row per UTC day); afterwards the real cost replaces it. A call with an unknown outcome, such as a time-out, keeps the higher figure. No other model is used as a fallback, because the stored prices are those of the one model.
+
+### The job
+
+`product-translate` (**Settings > System > Scheduler**, group *Product editor*) is registered switched off, hourly at :41. It drafts out-of-date translations first and then missing ones, oldest first, of products that are not archived and whose English copy is approved, up to 10 a run. A run stops when the budget is spent, the setup is incomplete or the service fails three times. What fails waits an hour, then twice as long each time up to a week, or until its English changes, so that it does not block the rest. The answer holds counts only: `drafted`, `unchanged`, `locked`, `conflicts`, `tooLarge` (one call of the product costs more than a whole day's budget), `modelErrors`, `errors`.
+
 ## The product editor (server side)
 
 Code: `lib/domain/product-master/editor.ts`, actions in `app/actions/product-master.ts`. The screen is the **Webshop** tab of a product (below). Every action needs `inventory.edit` and answers `not_found` while the switch is off.

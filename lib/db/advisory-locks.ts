@@ -210,6 +210,12 @@ export const CART_COMPARISON_LOCK_KEY = 918_274_901
 export const PRODUCT_IMPORT_LOCK_KEY = 918_275_001
 
 /**
+ * MACHINE TRANSLATION's single-runner lock: held (session, TRY form, pinned connection) by the `product-translate` job for the whole run, so two runs do not pay for the same draft. Its
+ * own domain.
+ */
+export const PRODUCT_TRANSLATE_LOCK_KEY = 918_275_101
+
+/**
  * Every single-bigint domain above, for the uniqueness test. A new lock MUST be
  * declared here — the test fails on any module that writes its own key literal.
  */
@@ -229,6 +235,7 @@ export const SINGLE_KEY_ADVISORY_LOCKS = {
   FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY,
   CART_COMPARISON_LOCK_KEY,
   PRODUCT_IMPORT_LOCK_KEY,
+  PRODUCT_TRANSLATE_LOCK_KEY,
 } as const
 
 /**

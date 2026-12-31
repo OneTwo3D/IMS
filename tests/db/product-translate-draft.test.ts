@@ -38,7 +38,8 @@ async function setup() {
   const service = await import('@/lib/domain/product-master/copy/service')
   const publish = await import('@/lib/domain/product-master/copy/publish')
   const draft = await import('@/lib/domain/product-master/translate/draft')
-  return { db, settings, ...service, ...publish, ...draft }
+  const job = await import('@/lib/domain/product-master/translate/job')
+  return { db, settings, ...service, ...publish, ...draft, ...job }
 }
 
 const fields = (over: Partial<CopyFields> = {}, seo: Partial<CopyFields['seo']> = {}): CopyFields => ({
@@ -74,7 +75,7 @@ function ok<T>(result: CopyResult<T>): T {
 }
 
 test('machine draft of a translation', { skip }, async (t) => {
-  const { db, settings, fieldsOf, saveCopyDraft, saveImportedCopy, setCopyState, sourceHashOf, publishProduct, latestPublication, draftTranslation } = await setup()
+  const { db, settings, fieldsOf, saveCopyDraft, saveImportedCopy, setCopyState, sourceHashOf, publishProduct, latestPublication, draftTranslation, runProductTranslateJob } = await setup()
   const RUN = `tr-${process.pid}-${randomUUID().slice(0, 8)}`.toLowerCase()
   const productIds: string[] = []
   const keys = [...Object.keys(SETTINGS), 'product_master_groups']
@@ -425,4 +426,99 @@ test('machine draft of a translation', { skip }, async (t) => {
     assert.equal((await copy(id))!.name, 'Aus dem Shop')
     assert.equal((await copy(id))!.origin, 'imported')
   })
+  const FAILURES = 'product_translation_failures'
+  const job = (ids: string[], client: TranslateClient, more: { limit?: number; now?: Date } = {}) => runProductTranslateJob({ client, now: more.now ?? NOW, limit: more.limit, productIds: ids })
+  const done = async (result: ReturnType<typeof job>) => {
+    const summary = await result
+    assert.ok('drafted' in summary, JSON.stringify(summary))
+    return summary
+  }
+
+  await t.test('the job drafts out of date first, then missing, oldest first, up to its cap', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const [older, stale, newer] = [await product({ name: 'First fitting' }), await product({ name: 'Second fitting' }), await product({ name: 'Third fitting' })]
+    await drafted(stale, fake().client)
+    await english(stale, { slug: `${RUN}-stale`, name: 'Renamed fitting' }, 2)
+    const ids = [newer, stale, older]
+    const first = await done(job(ids, fake().client, { limit: 2 }))
+    assert.deepEqual([first.drafted, first.more, first.stopped], [2, true, null])
+    assert.equal((await copy(stale))!.name, 'DE Renamed fitting')
+    // Out of date first; of the missing ones the oldest product's first language.
+    assert.equal((await copy(older, 'de'))!.name, 'DE First fitting')
+    assert.equal(await copy(newer, 'de'), null)
+    const rest = await done(job(ids, fake().client, { limit: 50 }))
+    assert.deepEqual([rest.drafted, rest.more, rest.errors], [7, false, 0])
+    const again = fake()
+    assert.equal((await done(job(ids, again.client))).drafted, 0)
+    assert.equal(again.calls.length, 0)
+  })
+
+  await t.test('the job: only approved English of products not archived; no call where there is nothing to do', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const unapproved = await product()
+    await saveCopyDraft({ productId: unapproved, locale: 'en', fields: fields({ slug: `${RUN}-unapproved`, name: 'Edited fitting' }), expectedVersion: 2, userId: 'u1' })
+    const archived = await product()
+    await db.product.update({ where: { id: archived }, data: { lifecycleStatus: 'ARCHIVED' } })
+    const service = fake()
+    assert.equal((await done(job([unapproved, archived], service.client))).drafted, 0)
+    const id = await product()
+    await masters(PRODUCT_MASTER_GROUPS.filter((group) => group !== 'translations'))
+    assert.deepEqual(await job([id], service.client), { skipped: 'not_master' })
+    await masters(PRODUCT_MASTER_GROUPS)
+    await set('product_translation_enabled', 'false')
+    assert.deepEqual(await job([id], service.client), { skipped: 'switch_off' })
+    assert.equal(service.calls.length, 0)
+  })
+
+  await t.test('the job stops where it cannot go on: not set up, budget spent, the service failing', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const ids = [await product({ name: 'One fitting' }), await product({ name: 'Two fitting' })]
+    await db.setting.deleteMany({ where: { key: 'product_translation_model' } })
+    assert.equal((await done(job(ids, fake().client))).stopped, 'not_configured')
+    await set('product_translation_model', 'test-model')
+    await set('product_translation_daily_budget_usd', '0')
+    const spent = await done(job(ids, fake().client))
+    assert.deepEqual([spent.stopped, spent.drafted, spent.errors], ['budget_spent', 0, 0])
+    await set('product_translation_daily_budget_usd', '100')
+    let calls = 0
+    const down = await done(job(ids, async () => { calls += 1; throw new TranslateFailure('unknown') }))
+    assert.deepEqual([down.stopped, down.modelErrors, calls], ['model_error', 3, 3])
+  })
+
+  await t.test('a product that keeps failing waits and does not block those behind it', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const bad = await product({ name: 'Broken fitting' })
+    const good = await product({ name: 'Sound fitting' })
+    const client: TranslateClient = async (request) => {
+      if (request.segments.some((segment) => segment.text.includes('Broken'))) throw new TranslateFailure('unusable', { inputTokens: 1, outputTokens: 1 })
+      return fake().client(request)
+    }
+    const first = await done(job([bad, good], client, { limit: 2 }))
+    assert.deepEqual([first.modelErrors, first.drafted], [2, 0])
+    // The failed ones wait: the others are next.
+    const second = await done(job([bad, good], client, { limit: 2 }))
+    assert.deepEqual([second.modelErrors, second.drafted], [1, 1])
+    const third = await done(job([bad, good], client, { limit: 50 }))
+    assert.deepEqual([third.modelErrors, third.drafted], [0, 2])
+    // An hour later they are tried again, and English that changed is tried at once.
+    assert.equal((await done(job([bad], client, { now: new Date(NOW.getTime() + 3_600_001), limit: 1 }))).modelErrors, 1)
+    await english(bad, { slug: `${RUN}-mended`, name: 'Mended fitting' }, 2)
+    assert.equal((await done(job([bad], client))).drafted, 3)
+    assert.equal((await db.setting.findUnique({ where: { key: FAILURES } }))?.value ?? '{}', '{}')
+  })
+
+  await t.test('two runs at once do not pay twice', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const id = await product({ name: 'Shared fitting' })
+    let calls = 0
+    const slow: TranslateClient = async (request) => {
+      calls += 1
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      return fake().client(request)
+    }
+    const results = await Promise.all([job([id], slow), job([id], slow)])
+    assert.equal(results.filter((result) => 'skipped' in result && result.skipped === 'already_running').length, 1)
+    assert.equal(calls, 3)
+  })
+
 })

@@ -40,6 +40,11 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
     probes: { '*': { stopped: null }, errors: { errors: 1 } },
     skipState: { skipped: 'switch_off' },
   },
+  'product-translate': {
+    consumed: ['errors', 'modelErrors', 'aborted'],
+    ignored: { conflicts: 'a copy somebody changed during the run: nothing is written and the next run sees it anew' },
+    skipState: { skipped: 'switch_off' },
+  },
   'cart-expiry': { consumed: ['failed', 'aborted'], skipState: { skipped: 'switch_off' } },
   'cart-checkout-recovery': { consumed: ['failed', 'aborted'], skipState: { skipped: 'switch_off' } },
   'accounting-daily-batch': { consumed: ['errors'], skipState: { skipped: true, reason: 'x' } },

@@ -252,6 +252,10 @@ export const apiRouteAuthPolicy = {
     access: 'cron-secret',
     reason: 'Cron endpoint guarded by verifyCron.',
   },
+  '/api/cron/product-translate': {
+    access: 'cron-secret',
+    reason: 'Cron endpoint guarded by verifyCron.',
+  },
   '/api/cron/cart-expiry': {
     access: 'cron-secret',
     reason: 'Cron endpoint guarded by verifyCron.',

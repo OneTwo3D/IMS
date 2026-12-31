@@ -541,7 +541,11 @@ Both values are set with `npm run settings:set -- --key <key> --value '<JSON>' -
 
 ### Product editor (built, switched off)
 
-The switch `product_editor_enabled` (off by default) is for the product editor inside IMS, which is being built. It is an administrator switch with no settings screen: it is set on the server with `npm run settings:set ... --yes --confirm-admin`. No screen or job uses it yet, so turning it on changes nothing.
+The switch `product_editor_enabled` (off by default) is for the product editor inside IMS, which is being built. It is an administrator switch with no settings screen: it is set on the server with `npm run settings:set ... --yes --confirm-admin`. No screen uses it yet; on its own it changes nothing, and together with `product_translation_enabled` it lets the job `product-translate` work.
+
+### Machine translation of products (built, switched off)
+
+With `product_editor_enabled` and `product_translation_enabled` on, and IMS the master of product translations, the hourly job `product-translate` drafts German, French and Spanish texts of products whose English text is approved. **Every draft waits for a person to approve it.** It needs `product_translation_model`, the two prices `product_translation_input_usd_per_mtok` and `product_translation_output_usd_per_mtok`, the key `product_translation_api_key`, and spends at most `product_translation_daily_budget_usd` (3 US dollars by default) a day. All are administrator settings set on the server; see `docs/product-master.md`, "Machine translation".
 
 The setting `product_import_picture_hosts` names, separated by commas, the hosts besides the shop's own from which the product import may fetch pictures (for example a picture delivery network). It is empty unless set, is set the same way as the switch above, and has no settings screen. An entry that is no host name (an address, a port, a path) is left out by the import and named, also where it was written past the settings command.
 
@@ -596,6 +600,7 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/wms-watchdog` | Hourly checks for purchase-order receipts overdue with no warehouse booking, and warehouse bindings whose stock sync went quiet; alerts administrators once per breach | Hourly (at :15) | On |
 | `/api/cron/cart-comparison` | Price new store orders with the cart engine and record how the amounts differ. For testing the engine; does nothing unless the cart engine and its comparison are both switched on | Hourly (at :17) | Off |
 | `/api/cron/cart-checkout-recovery` | Finish webshop payments, orders and captures that were interrupted, end checkouts whose time has passed, and notify the administrators of those that need a check. Does nothing unless the cart engine is switched on | Every 5 minutes | Off |
+| `/api/cron/product-translate` | Draft missing and out-of-date German, French and Spanish product texts for a person to review. Does nothing unless the product editor and translation are both switched on and IMS is the master of translations | Hourly (at :41) | Off |
 | `/api/cron/cart-expiry` | Expire old webshop baskets, remove their contact details and addresses, and delete them 30 days later. Does nothing unless the cart engine is switched on | Daily at 03:23 | Off |
 | `/api/cron/email-outbox` | Send queued emails | Hourly | Not in the Scheduler list; schedule it from the server's own cron |
 | `/api/cron/hs-classify` | Background HS-code classification sweep | Every 15-30 min | Not in the Scheduler list; schedule it from the server's own cron |
