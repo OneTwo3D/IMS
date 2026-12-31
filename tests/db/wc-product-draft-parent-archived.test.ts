@@ -95,7 +95,7 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
     const parent = await db.product.create({
       data: { sku, name: sku, type: 'VARIABLE', externalProductId: BigInt(wcId), ...columns(options.parent, options.parent) },
     })
-    const variations = []
+    const variations: Array<ReturnType<typeof wcVariation>> = []
     for (const [index, own] of options.children.entries()) {
       const childSku = `${sku}-${index}`
       await db.product.create({
