@@ -4,9 +4,10 @@ import test, { mock } from 'node:test'
 import type { Prisma } from '@/app/generated/prisma/client'
 
 const queued: Array<Record<string, unknown>> = []
+const books = { cogsAccount: '5000', inventoryAccount: '1200', connector: 'xero' }
 mock.module('@/lib/accounting', {
   namedExports: {
-    getAccountingSettings: async () => ({ cogsAccount: '5000', inventoryAccount: '1200', connector: 'xero' }),
+    getAccountingSettings: async () => ({ ...books }),
     queueAccountingSyncTxWithOutcome: async (_tx: unknown, params: Record<string, unknown>) => {
       queued.push(params)
       return { queued: true, connector: 'xero' }
@@ -170,10 +171,10 @@ test('expectation-priced rows are untouched and cover is spent once across rows'
 })
 
 // ---- o3d-iil0b rounds 1-2: the ledger side of an adoption is an operator task, never a journal -------------
-const adoptionTx = (opts: { journals?: Array<{ referenceId: string; lines: Array<{ accountCode: string; credit?: number; debit?: number }> }>; movements?: Record<string, number>; products?: Record<string, string> }) => ({
+const adoptionTx = (opts: { journals?: Array<{ referenceId: string; connector?: string; lines: Array<{ accountCode: string; credit?: number; debit?: number }> }>; movements?: Record<string, number>; products?: Record<string, string> }) => ({
   wmsReturnsInbox: { findMany: async () => Object.keys(opts.movements ?? { ib1: 2 }).map((id) => ({ id, productId: opts.products?.[id] ?? 'p1' })) },
   stockMovement: { groupBy: async () => Object.entries(opts.movements ?? { ib1: 2 }).map(([referenceId, qty]) => ({ referenceId, _sum: { qty } })) },
-  accountingSyncLog: { findMany: async () => (opts.journals ?? []).map((j) => ({ referenceId: j.referenceId, payload: { lines: j.lines } })) },
+  accountingSyncLog: { findMany: async () => (opts.journals ?? []).map((j) => ({ referenceId: j.referenceId, connector: j.connector ?? 'xero', payload: { lines: j.lines } })) },
 }) as unknown as Prisma.TransactionClient
 const adoptionRun = async (tx: Prisma.TransactionClient, adoptions: Array<{ inboxId: string; qty: number }>, rows: Array<{ productId: string; qty: number; unitCostBase?: number }>) =>
   (await loadModule()).raiseAdoptionReclassTask(tx, { refundId: 'rf1', orderId: 'o1', orderRef: 'SO-1', adoptions, rows })
@@ -245,4 +246,51 @@ test('nothing to reverse (no shipped cost) books and reports nothing', async () 
   const result = await adoptionRun(adoptionTx({}), [{ inboxId: 'ib1', qty: 1 }], [])
   assert.deepEqual(result, { raised: false, advisory: false, owedCostBase: 0 })
   assert.equal(queued.length + reported.length, 0)
+})
+
+// A restock that credited the COGS account itself: the correction would be Dr COGS / Cr COGS.
+const restocked = (referenceId: string, account: string, amount = 30, connector?: string) =>
+  ({ referenceId, connector, lines: [{ accountCode: '1200', debit: amount }, { accountCode: account, credit: amount }] })
+const oneUnit = [{ productId: 'p1', qty: 1, unitCostBase: 40 }]
+const twoUnits = [{ productId: 'p1', qty: 2, unitCostBase: 40 }]
+
+test('every adopted row journalled to the COGS account and adopted whole raises nothing, also where the average cost differs from the shipped cost', async () => {
+  for (const amount of [40, 30]) {
+    reported.length = 0
+    queued.length = 0
+    const tx = adoptionTx({ journals: [restocked('ib1', '5000', amount)], movements: { ib1: 1 } })
+    assert.deepEqual(await adoptionRun(tx, [{ inboxId: 'ib1', qty: 1 }], oneUnit), { raised: false, advisory: false, owedCostBase: 0 })
+    assert.equal(reported.length, 0, `amount ${amount}`)
+    assert.equal(queued.length, 0)
+  }
+  reported.length = 0
+  const both = adoptionTx({ journals: [restocked('ib1', '5000'), restocked('ib2', '5000')], movements: { ib1: 1, ib2: 1 } })
+  assert.equal((await adoptionRun(both, [{ inboxId: 'ib1', qty: 1 }, { inboxId: 'ib2', qty: 1 }], twoUnits)).raised, false)
+  assert.equal(reported.length, 0)
+})
+
+test('a restock to the COGS account still raises the record where it is partly adopted, mixed, unjournalled or its account cannot be told', async () => {
+  const one = [{ inboxId: 'ib1', qty: 1 }]
+  const two = [{ inboxId: 'ib1', qty: 1 }, { inboxId: 'ib2', qty: 1 }]
+  const cases: Array<[string, Parameters<typeof adoptionTx>[0], typeof one, typeof oneUnit]> = [
+    ['partly adopted', { journals: [restocked('ib1', '5000')], movements: { ib1: 2 } }, one, oneUnit],
+    ['one row on the stock-gain account', { journals: [restocked('ib1', '5000'), restocked('ib2', '4900')], movements: { ib1: 1, ib2: 1 } }, two, twoUnits],
+    ['one row with no journal', { journals: [restocked('ib1', '5000')], movements: { ib1: 1, ib2: 1 } }, two, twoUnits],
+    ['a second journal of the row on another account', { journals: [restocked('ib1', '5000'), restocked('ib1', '4900')], movements: { ib1: 1 } }, one, oneUnit],
+    ['one journal crediting the COGS account and another', { journals: [{ referenceId: 'ib1', lines: [{ accountCode: '1200', debit: 30 }, { accountCode: '5000', credit: 15 }, { accountCode: '4900', credit: 15 }] }], movements: { ib1: 1 } }, one, oneUnit],
+    ['a journal with no credit line', { journals: [{ referenceId: 'ib1', lines: [] }], movements: { ib1: 1 } }, one, oneUnit],
+    ['a journal of another ledger', { journals: [restocked('ib1', '5000', 30, 'quickbooks')], movements: { ib1: 1 } }, one, oneUnit],
+  ]
+  for (const [label, opts, adoptions, rows] of cases) {
+    reported.length = 0
+    assert.equal((await adoptionRun(adoptionTx(opts), adoptions, rows)).raised, true, label)
+    assert.equal(reported.length, 1, label)
+  }
+  reported.length = 0
+  books.cogsAccount = ''
+  try {
+    assert.equal((await adoptionRun(adoptionTx({ journals: [restocked('ib1', '5000')], movements: { ib1: 1 } }), one, oneUnit)).raised, true, 'no COGS account configured')
+  } finally {
+    books.cogsAccount = '5000'
+  }
 })

@@ -447,6 +447,10 @@ const money2 = (n: number): number => Math.round(n * 100) / 100
  * record carries that debit. The amounts are given only where IMS can compute them (every adopted row taken whole); a row only partly adopted, or a
  * mix of journalled and unjournalled rows, is marked ADVISORY, and where IMS cannot tell which units were journalled the record says so.
  *
+ * NOTHING IS RAISED where every adopted row was taken whole and its restock journal credited the configured COGS account: the correction would be
+ * Dr COGS / Cr COGS. A difference between the average cost the restock booked and the original shipped cost stays in COGS, and moving it would
+ * need a Dr Inventory that the cost layers do not hold. Where the account used cannot be established, the record is raised.
+ *
  * The original cost is keyed by product (an average per unit within a product).
  */
 export async function raiseAdoptionReclassTask(
@@ -482,13 +486,18 @@ export async function raiseAdoptionReclassTask(
   const restockJournals = await tx.accountingSyncLog.findMany({
     // The restock journals that STAND (pending, processing or posted): the ledger module's own work-slot predicate, not a status list of mine.
     where: { type: 'INVENTORY_ADJUSTMENT', referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds }, ...WORK_SLOT_OCCUPIED_WHERE },
-    select: { referenceId: true, payload: true },
+    select: { referenceId: true, connector: true, payload: true },
   })
+  const cogsAccount = settings.cogsAccount?.trim()
+  /** Rows with a standing journal not shown to have credited the configured COGS account, and nothing else, in the chart now in use. */
+  const notCogsOnly = new Set<string>()
   const creditedByInbox = new Map<string, Map<string, number>>()
   const journalled = new Set<string>()
   for (const j of restockJournals) {
     journalled.add(j.referenceId)
     const lines = (j.payload as { lines?: Array<{ accountCode?: string; credit?: number }> } | null)?.lines ?? []
+    const credits = lines.filter((l) => Number(l.credit) > 0)
+    if (!cogsAccount || j.connector !== settings.connector || credits.length === 0 || credits.some((l) => l.accountCode?.trim() !== cogsAccount)) notCogsOnly.add(j.referenceId)
     for (const l of lines) {
       if (!l.accountCode || !(Number(l.credit) > 0) || l.accountCode === settings.inventoryAccount) continue
       const byAccount = creditedByInbox.get(j.referenceId) ?? new Map<string, number>()
@@ -501,6 +510,7 @@ export async function raiseAdoptionReclassTask(
   let owedCostBase = 0
   let anyJournalled = false
   let anyUnjournalled = false
+  let allBookedToCogs = true
   const rowNotes: string[] = []
   const rowMeta: Array<Record<string, unknown>> = []
   for (const a of params.adoptions) {
@@ -513,6 +523,7 @@ export async function raiseAdoptionReclassTask(
     const whole = rowQty > 0 && Math.abs(rowQty - a.qty) <= 1e-9
     const hasJournal = journalled.has(a.inboxId)
     if (hasJournal) anyJournalled = true; else anyUnjournalled = true
+    if (!hasJournal || !whole || notCogsOnly.has(a.inboxId)) allBookedToCogs = false
     const credited = creditedByInbox.get(a.inboxId)
     const creditedText = credited ? [...credited].map(([acc, v]) => `${acc} ${money2(v).toFixed(2)}`).join(', ') : 'none found'
     const head = `inbox row ${a.inboxId}: ${a.qty} of ${rowQty} unit(s) adopted`
@@ -528,7 +539,7 @@ export async function raiseAdoptionReclassTask(
   }
   if (anyJournalled && anyUnjournalled) advisory = true
   owedCostBase = money2(owedCostBase)
-  if (!(owedCostBase > 0)) return none
+  if (!(owedCostBase > 0) || allBookedToCogs) return none
 
   const unqueuedOutcome: EnqueueOutcomeLike = {
     queued: false,
