@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
@@ -13,7 +14,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/product-status-inheritance.test.ts would have been skipped')
 }
 
-type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
+type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
 
 const session = { user: { id: undefined as unknown as string, role: 'ADMIN', name: 'Test', email: 'status@example.test' } }
 const stockQueued: Array<{ ids: string[]; force: boolean }> = []
@@ -115,20 +116,22 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
   const queued = (id: string) => stockQueued.filter((entry) => entry.ids.includes(id))
 
   await t.test('draft, end of life and archive on the parent, and back, with mixed own statuses', async () => {
-    const { parent, children } = await family('ACTIVE', 'DRAFT', 'EOL', 'ARCHIVED')
-    const original = ['ACTIVE/ACTIVE/on', 'DRAFT/DRAFT/on', 'EOL/EOL/on', 'ARCHIVED/ARCHIVED/off']
-    for (const status of ['DRAFT', 'EOL', 'ARCHIVED'] as const) {
+    const { parent, children } = await family('ACTIVE', 'DRAFT', 'EOL', 'ARCHIVED', 'COMPONENT')
+    const original = ['ACTIVE/ACTIVE/on', 'DRAFT/DRAFT/on', 'EOL/EOL/on', 'ARCHIVED/ARCHIVED/off', 'COMPONENT/COMPONENT/on']
+    const under = {
+      DRAFT: ['DRAFT/ACTIVE/on', 'DRAFT/DRAFT/on', 'DRAFT/EOL/on', 'ARCHIVED/ARCHIVED/off', 'DRAFT/COMPONENT/on'],
+      EOL: ['EOL/ACTIVE/on', 'DRAFT/DRAFT/on', 'EOL/EOL/on', 'ARCHIVED/ARCHIVED/off', 'COMPONENT/COMPONENT/on'],
+      ARCHIVED: ['ARCHIVED/ACTIVE/off', 'ARCHIVED/DRAFT/off', 'ARCHIVED/EOL/off', 'ARCHIVED/ARCHIVED/off', 'ARCHIVED/COMPONENT/off'],
+    } as const
+    // Straight from one parent status to the next, then back to Active.
+    for (const status of ['DRAFT', 'EOL', 'ARCHIVED', 'ACTIVE', 'DRAFT', 'ACTIVE'] as const) {
       stockQueued.length = 0
       await edit(parent, status)
-      const flag = status === 'ARCHIVED' ? 'off' : 'on'
-      assert.deepEqual(await readAll(children), ['ACTIVE', 'DRAFT', 'EOL', 'ARCHIVED'].map((own) => `${status}/${own}/${flag}`))
-      // Entering Archived forces the stock sync of every variation that changes.
-      if (status === 'ARCHIVED') assert.ok(queued(children[0]!.id).every((entry) => entry.force))
+      assert.deepEqual(await readAll(children), status === 'ACTIVE' ? original : under[status], status)
       assert.ok(queued(children[0]!.id).length > 0, 'stock sync queued')
-      stockQueued.length = 0
-      await edit(parent, 'ACTIVE')
-      assert.deepEqual(await readAll(children), original)
-      if (status === 'ARCHIVED') assert.ok(queued(children[0]!.id).every((entry) => entry.force), 'forced on the way back too')
+      if (status === 'ARCHIVED') assert.ok(queued(children[0]!.id).every((entry) => entry.force))
+      // Own Archived shows Archived throughout, so nothing about it changes.
+      assert.equal(queued(children[3]!.id).length, 0, status)
     }
     assert.equal(await db.activityLog.count({ where: { entityId: parent.id, action: 'variation_status_followed_parent' } }), 6)
   })
@@ -285,6 +288,36 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
     await run()
     assert.equal(await read(hidden.parent.id), 'ARCHIVED/ARCHIVED/off')
     assert.deepEqual(await readAll(hidden.children), ['ARCHIVED/EOL/off', 'ARCHIVED/ACTIVE/off'])
+  })
+
+  await t.test('auto-archive leaves a family with a Draft or Component variation alone', async () => {
+    const draft = await family('EOL', 'ACTIVE', 'DRAFT')
+    await edit(draft.parent, 'EOL')
+    const component = await family('EOL', 'ACTIVE', 'COMPONENT')
+    await edit(component.parent, 'EOL')
+    const sold = await family('EOL', 'ACTIVE', 'ARCHIVED')
+    await edit(sold.parent, 'EOL')
+    const all = [draft, component, sold].flatMap((f) => [f.parent, ...f.children])
+    await archiveExhaustedEolProducts({
+      client: {
+        $transaction: db.$transaction.bind(db),
+        product: { findMany: (args: { where: object }) => db.product.findMany({ ...args, where: { AND: [args.where, { id: { in: all.map((p) => p.id) } }] } }) },
+      } as never,
+    })
+    assert.deepEqual(await readAll([draft.parent, ...draft.children]), ['EOL/EOL/on', 'EOL/ACTIVE/on', 'DRAFT/DRAFT/on'])
+    assert.deepEqual(await readAll([component.parent, ...component.children]), ['EOL/EOL/on', 'EOL/ACTIVE/on', 'COMPONENT/COMPONENT/on'])
+    assert.deepEqual(await readAll([sold.parent, ...sold.children]), ['ARCHIVED/ARCHIVED/off', 'ARCHIVED/ACTIVE/off', 'ARCHIVED/ARCHIVED/off'])
+  })
+
+  await t.test('the correction script lists exactly the rows that do not show what the rule gives (dry run)', async () => {
+    const { parent, children: [stale, right] } = await family('ACTIVE', 'ARCHIVED', 'DRAFT')
+    await edit(parent, 'EOL')
+    // As saved by the earlier rule: the parent's status on a variation that is itself Archived.
+    await db.product.update({ where: { id: stale!.id }, data: { lifecycleStatus: 'EOL' } })
+    const out = execFileSync(process.execPath, ['--import', 'tsx', 'scripts/rederive-variation-statuses.ts'], { encoding: 'utf8', env: process.env })
+    assert.match(out, new RegExp(`${parent.sku}\\tEOL\\t${stale!.sku}\\tARCHIVED`))
+    assert.ok(!out.includes(right!.sku), 'a Draft variation under an End of life parent is right as it is')
+    assert.equal(await read(stale!.id), 'EOL/ARCHIVED/on', 'the dry run writes nothing')
   })
 
   await t.test('a shop order for a variation that now shows Archived still imports', async () => {

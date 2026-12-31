@@ -40,6 +40,16 @@ test('a stock update that cannot be queued is a WARNING on the parent, and the o
   assert.equal(marked, 1)
 })
 
+test('variations that do not all show the parent status are counted by what they show', async () => {
+  entries.length = 0
+  await (await load())([
+    ...changes,
+    { id: 'v2', sku: 'PARENT-02', parentId: 'p1', from: 'DRAFT', to: 'COMPONENT' },
+  ], { warehouse: false })
+  assert.equal(entries.find((entry) => entry.action === 'variation_status_followed_parent')?.description,
+    'PARENT is Draft: 1 now shows Draft, 1 now shows Component')
+})
+
 test('it never throws, even when the activity log cannot be written either', async () => {
   logFails = true
   await assert.doesNotReject((await load())(changes, { warehouse: true }))

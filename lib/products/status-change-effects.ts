@@ -46,6 +46,11 @@ export async function runStatusChangeSideEffects(changes: readonly StatusChange[
       const parent = await db.product.findUnique({ where: { id: parentId }, select: { sku: true, lifecycleStatus: true } })
       if (!parent) return
       const count = `${family.length} variation${family.length === 1 ? '' : 's'}`
+      // Under a parent that is not Active a variation need not show the parent's status (effectiveStatus).
+      const shownAs = new Map<StatusChange['to'], number>()
+      for (const change of family) shownAs.set(change.to, (shownAs.get(change.to) ?? 0) + 1)
+      const allAsParent = shownAs.size === 1 && shownAs.has(parent.lifecycleStatus)
+      const tally = [...shownAs].map(([status, n]) => `${n} now ${n === 1 ? 'shows' : 'show'} ${LABELS[status]}`).join(', ')
       await logActivity({
         entityType: 'PRODUCT',
         entityId: parentId,
@@ -54,7 +59,9 @@ export async function runStatusChangeSideEffects(changes: readonly StatusChange[
         level: 'INFO',
         description: parent.lifecycleStatus === 'ACTIVE'
           ? `${parent.sku} is Active: ${count} show their own status again`
-          : `${parent.sku} is ${LABELS[parent.lifecycleStatus]}: ${count} now show ${LABELS[parent.lifecycleStatus]}`,
+          : allAsParent
+            ? `${parent.sku} is ${LABELS[parent.lifecycleStatus]}: ${count} now show ${LABELS[parent.lifecycleStatus]}`
+            : `${parent.sku} is ${LABELS[parent.lifecycleStatus]}: ${tally}`,
         metadata: { sku: parent.sku, parentStatus: parent.lifecycleStatus, variations: family.length },
         ...(options.userId ? { userId: options.userId } : { resolveUser: false }),
       })

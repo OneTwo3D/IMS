@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import ts from 'typescript'
 
 /**
- * `products.lifecycleStatus` is derived (a variation takes its parent's status while the parent is not Active), so it is
+ * `products.lifecycleStatus` is derived (from the own status and the parent's, lib/products/effective-status.ts), so it is
  * written only with columns built by lib/products/status-inheritance.ts. This reads every product write in app/, lib/ and
  * scripts/:
  *   - a literal `lifecycleStatus` or `ownLifecycleStatus` in the written data fails;
@@ -36,14 +36,13 @@ const RAW_WRITES: Record<string, number> = {
  */
 const SHOP_QUEUE_CALLS: Record<string, number> = {
   'app/actions/import.ts': 2, // CSV update and create
-  'app/actions/products.ts': 2, // create and edit (deactivating sets End of life, which sends nothing)
+  'app/actions/products.ts': 3, // create, edit and bulk deactivate (a parent set to End of life shows a Component variation)
   'lib/connectors/woocommerce/sync/product-sync.ts': 1, // a Component the shop shows as published is switched off again
   'lib/domain/inventory/product-lifecycle-archive.ts': 1, // auto-archive
   'lib/products/csv-roundtrip/store.ts': 1, // bulk edit by CSV
+  'scripts/rederive-variation-statuses.ts': 1, // correction of stored statuses
 }
-const SHOP_QUEUE_EXEMPT: Record<string, string> = {
-  'scripts/rederive-variation-statuses.ts': 'one-off correction of inherited statuses, which send nothing',
-}
+const SHOP_QUEUE_EXEMPT: Record<string, string> = {}
 const STATUS_WRITERS = /\b(lifecycleFields|lifecycleFieldsFor|setOwnStatus|rederiveChildren|rederiveProducts)\(/
 
 /** Test fixtures that create rows directly (a new row's own status is NULL, which reads as its shown status). */

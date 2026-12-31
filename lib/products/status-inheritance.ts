@@ -1,5 +1,6 @@
 /**
- * A variation takes its parent's lifecycle status while the parent is not Active.
+ * A variation takes its parent's lifecycle status while the parent is not Active, except where its own status is the
+ * stricter one (lib/products/effective-status.ts).
  *
  * `products.lifecycleStatus` is the EFFECTIVE status: what every list, filter and rule reads. `ownLifecycleStatus` is what
  * the product is set to itself; it is kept while the parent overrides it and applies again when the parent is Active.
@@ -11,11 +12,10 @@
  * not held up). A parent change and a variation edit therefore serialize on the parent row.
  */
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { effectiveStatus } from '@/lib/products/effective-status'
 import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
 
-export function effectiveStatus(own: ProductLifecycleStatus, parentStatus: ProductLifecycleStatus | null): ProductLifecycleStatus {
-  return parentStatus !== null && parentStatus !== 'ACTIVE' ? parentStatus : own
-}
+export { effectiveStatus }
 
 export function ownStatusOf(row: { lifecycleStatus: ProductLifecycleStatus; ownLifecycleStatus?: ProductLifecycleStatus | null }): ProductLifecycleStatus {
   return row.ownLifecycleStatus ?? row.lifecycleStatus

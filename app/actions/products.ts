@@ -2280,7 +2280,11 @@ export async function bulkDeactivateProducts(
   ids: string[]
 ): Promise<{ deactivated: number }> {
   const session = await requirePermission('inventory.edit')
-  const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, ids, 'EOL'), PARENT_LOCK_TX)
+  // A variation with its own Component status shows it under an End of life parent, and then owes the shop a switch-off.
+  const { inherited, shopQueued } = await db.$transaction(async (tx) => {
+    const changes = await setOwnStatus(tx, ids, 'EOL')
+    return { ...changes, shopQueued: await queueShopStatusSync(tx, changes.inherited.map((change) => change.id)) }
+  }, PARENT_LOCK_TX)
   await logActivity({
     entityType: 'PRODUCT',
     entityId: null,
@@ -2291,6 +2295,7 @@ export async function bulkDeactivateProducts(
     metadata: { count: ids.length },
   })
   await runStatusChangeSideEffects(inherited.filter((change) => !ids.includes(change.id)), { warehouse: hasPermission(session.user.role, 'sync') })
+  await kickShopStatusSync(shopQueued)
 
   const syncTargets = [...new Set(ids)]
   const productSyncResults = await Promise.allSettled(syncTargets.map(async (id) => pushProductMetadata(id)))
