@@ -15,6 +15,7 @@
  * caller: a bound that stays quiet reads as "covered everything".
  */
 
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 
 export const PERMANENT_CONFLICTS_SETTING = 'wc_product_permanent_conflicts'
@@ -164,28 +165,31 @@ export async function readPermanentConflicts(): Promise<PermanentConflict[]> {
  */
 export async function recordPermanentConflictDelta(delta: PermanentConflictDelta): Promise<{ rejected: Array<{ id: number; sku: string }> }> {
   if (delta.add.length === 0 && delta.remove.length === 0 && delta.attempted.length === 0 && delta.failed.length === 0) return { rejected: [] }
-  return db.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${PERMANENT_CONFLICTS_SETTING}))`
-    const row = await tx.setting.findUnique({ where: { key: PERMANENT_CONFLICTS_SETTING } })
-    const { items, rejected } = applyPermanentConflictDelta(parsePermanentConflicts(row?.value), delta, new Date().toISOString())
-    const value = JSON.stringify(items)
-    if (rejected.length > 0) {
-      // The cursor WILL move past these, so they are recorded durably (bounded) rather than only logged.
-      const marker = parsePermanentConflictOverflow((await tx.setting.findUnique({ where: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING } }))?.value)
-      const merged = new Map((marker?.ids ?? []).map((e) => [e.id, e]))
-      for (const entry of rejected) merged.set(entry.id, entry)
-      const ids = [...merged.values()]
-      const next: PermanentConflictOverflow = { since: marker?.since ?? new Date().toISOString(), ids: ids.slice(-MAX_OVERFLOW_IDS), truncated: (marker?.truncated ?? false) || ids.length > MAX_OVERFLOW_IDS }
-      const markerValue = JSON.stringify(next)
-      await tx.setting.upsert({ where: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING }, create: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING, value: markerValue }, update: { value: markerValue } })
-    } else if (items.length === 0) {
-      await tx.setting.deleteMany({ where: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING } })
-    }
-    await tx.setting.upsert({
-      where: { key: PERMANENT_CONFLICTS_SETTING },
-      create: { key: PERMANENT_CONFLICTS_SETTING, value },
-      update: { value },
-    })
-    return { rejected }
+  return db.$transaction((tx) => recordPermanentConflictDeltaIn(tx, delta))
+}
+
+/** The same inside the caller's transaction, for a removal that must be decided and stored as one step. */
+export async function recordPermanentConflictDeltaIn(tx: Prisma.TransactionClient, delta: PermanentConflictDelta): Promise<{ rejected: Array<{ id: number; sku: string }> }> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${PERMANENT_CONFLICTS_SETTING}))`
+  const row = await tx.setting.findUnique({ where: { key: PERMANENT_CONFLICTS_SETTING } })
+  const { items, rejected } = applyPermanentConflictDelta(parsePermanentConflicts(row?.value), delta, new Date().toISOString())
+  const value = JSON.stringify(items)
+  if (rejected.length > 0) {
+    // The cursor WILL move past these, so they are recorded durably (bounded) rather than only logged.
+    const marker = parsePermanentConflictOverflow((await tx.setting.findUnique({ where: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING } }))?.value)
+    const merged = new Map((marker?.ids ?? []).map((e) => [e.id, e]))
+    for (const entry of rejected) merged.set(entry.id, entry)
+    const ids = [...merged.values()]
+    const next: PermanentConflictOverflow = { since: marker?.since ?? new Date().toISOString(), ids: ids.slice(-MAX_OVERFLOW_IDS), truncated: (marker?.truncated ?? false) || ids.length > MAX_OVERFLOW_IDS }
+    const markerValue = JSON.stringify(next)
+    await tx.setting.upsert({ where: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING }, create: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING, value: markerValue }, update: { value: markerValue } })
+  } else if (items.length === 0) {
+    await tx.setting.deleteMany({ where: { key: PERMANENT_CONFLICT_OVERFLOW_SETTING } })
+  }
+  await tx.setting.upsert({
+    where: { key: PERMANENT_CONFLICTS_SETTING },
+    create: { key: PERMANENT_CONFLICTS_SETTING, value },
+    update: { value },
   })
+  return { rejected }
 }
