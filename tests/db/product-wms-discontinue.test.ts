@@ -115,6 +115,9 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
   const before = await db.setting.findUnique({ where: { key: PLUGIN } })
   const setPlugin = (value: string) => db.setting.upsert({ where: { key: PLUGIN }, create: { key: PLUGIN, value }, update: { value } })
   await setPlugin('true')
+  // Warehouses other test files left connected are not in this file's Mintsoft: switched off for the run (the tier runs one file at a time).
+  const leftConnected = (await db.externalWmsBinding.findMany({ where: { connector: 'mintsoft', active: true }, select: { id: true } })).map((b) => b.id)
+  await db.externalWmsBinding.updateMany({ where: { id: { in: leftConnected } }, data: { active: false } })
 
   const own = () => db.product.findMany({ where: { sku: { startsWith: RUN } }, select: { id: true } })
   const myJobs = async (productId?: string) => {
@@ -137,6 +140,7 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
     await db.productSyncMark.deleteMany({ where: { productId: { in: ids } } })
     await db.product.deleteMany({ where: { parentId: { in: ids } } })
     await db.product.deleteMany({ where: { id: { in: ids } } })
+    await db.externalWmsBinding.updateMany({ where: { id: { in: leftConnected } }, data: { active: true } })
     await db.setting.deleteMany({ where: { key: PLUGIN } })
     if (before) await db.setting.create({ data: { key: before.key, value: before.value } })
   })
