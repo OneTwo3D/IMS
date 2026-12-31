@@ -350,6 +350,41 @@ test('the gate DISCRIMINATES — a selected status still creates', async () => {
   assert.equal(state.findFirstCalls, 2, 'the pivot read, plus the re-ask under the first-import lock')
 })
 
+// --- an unpaid order with no lines is not created --------------------------------------------
+
+test('an unpaid order with no lines is handled and left out: no order, no refusal row, no activity, webhook ACKed', async () => {
+  reset()
+  state.settings.set('wc_sync_order_statuses', JSON.stringify(['pending', 'processing']))
+
+  const result = await importOrder(wcOrder(230, 'pending'))
+  assert.equal(result.success, true)
+  assert.equal(result.leftOut, 'unpaid_without_lines')
+  assert.equal(result.orderId, undefined)
+
+  for (const topic of ['order.created', 'order.updated']) {
+    const response = await pushOrder(wcOrder(230, 'pending'), topic)
+    assert.equal(response.status, 200, 'not retried')
+    assert.deepEqual(await response.json(), { ok: true, skipped: 'unpaid_order_without_lines' })
+  }
+  assert.equal(state.createdOrders, 0)
+  assert.equal(refusalRows().length, 0)
+  assert.deepEqual(state.activity, [], 'every save delivers it again: nothing goes to the activity log')
+})
+
+test('a queued FX snapshot of an unpaid order with no lines is retired, not replayed for ever', async () => {
+  reset()
+  state.refusalQueue.push({ id: 'fx-1', status: 'PENDING', payload: {} })
+
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const result = await importWcOrder(wcOrder(231, 'pending') as never, {
+    createAdmission: 'preauthorised-by-status-query',
+    pendingFxRetryLogId: 'fx-1',
+  })
+
+  assert.equal(result.leftOut, 'unpaid_without_lines')
+  assert.equal(state.refusalQueue[0].status, 'SYNCED')
+})
+
 // --- the refusal is durable, by order id ----------------------------------------------------
 
 test('a refusal writes a durable by-id queue row, because acknowledging stops redelivery', async () => {

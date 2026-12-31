@@ -853,7 +853,7 @@ export async function sweepWithdrawalSuppressions(limit = 50): Promise<{
       if (guarded.outcome === 'skipped-withdrawal') result.stillWithdrawn++
       else if (guarded.outcome === 'hand-linked') result.stillWithdrawn++
       else if (guarded.outcome === 'unresolved') result.unresolved++
-      else if (guarded.outcome === 'imported' && guarded.result.skipped) result.notAdmitted++
+      else if (guarded.outcome === 'imported' && (guarded.result.skipped || guarded.result.leftOut)) result.notAdmitted++
       else if (guarded.result.success && !guarded.compensationFailed) result.imported++
       else result.unresolved++
     } catch (e) {
