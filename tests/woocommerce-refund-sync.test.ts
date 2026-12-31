@@ -2113,6 +2113,40 @@ test('a typed price on a FOREIGN-currency order: net and VAT are foreign, totalB
   assert.equal(state.createRefundLines.find((l) => l.lineId === 'line-2')?.totalBase, 3.3334)
 })
 
+const typedGrossSeen = (state: ReturnType<typeof makeDependencies>) => (state.createRefundOptionsSeen[0] as { typedGrossForeign?: number } | undefined)?.typedGrossForeign
+
+test('the figure typed with VAT included is handed to the writer: typed lines beside others, several typed lines, and a refund of an amount alone', async () => {
+  const typedWidget = { ...typedPriceGadget, id: 93, total: '-9.99', meta_data: [{ id: 3, key: '_refunded_item_id', value: '501' }], refund_total: 9.99 }
+  for (const [amount, line_items, shipping_lines] of [
+    ['11.00', [typedPriceGadget], [typedShipping]],
+    ['20.99', [typedPriceGadget, typedWidget], [typedShipping]],
+    ['0.15', [], []],
+  ] as const) {
+    const state = makeDependencies({ alwaysMissExistingRefund: true, order: TYPED_ORDER })
+    const result = await syncWcRefund(1001, makeRefund({ amount, line_items: [...line_items], shipping_lines: [...shipping_lines] }), state.dependencies)
+    assert.equal(refundIsInIms(result.outcome), true, result.error)
+    assert.equal(typedGrossSeen(state), Number(amount), amount)
+  }
+})
+
+test('nothing is typed with VAT, so no figure is handed over: stated VAT, a zero-rated order, an EU-scheme order and a reverse-charge line', async () => {
+  const stated = { ...typedPriceGadget, total: '-10.00', total_tax: '-2.00' }
+  const reverseCharged = makeOrder({ grossTotal: 120, taxBase: 20, rate: 0.2, lineCount: 2 })
+  for (const line of reverseCharged.lines ?? []) line.taxRate = { rate: 0.2, reverseCharge: true } as never
+  for (const [why, order, amount, line] of [
+    ['stated VAT', TYPED_ORDER, '18.00', stated],
+    ['zero-rated', makeOrder({ grossTotal: 100, taxBase: 0, rate: 0, lineCount: 2 }), '11.00', typedPriceGadget],
+    ['EU scheme', { ...TYPED_ORDER, euVatRegime: 'IOSS' } as unknown as Partial<OrderDouble>, '11.00', typedPriceGadget],
+    ['reverse charge', reverseCharged, '11.00', typedPriceGadget],
+  ] as const) {
+    const state = makeDependencies({ alwaysMissExistingRefund: true, order })
+    await syncWcRefund(1001, makeRefund({ amount, line_items: [line], shipping_lines: [typedShipping] }), state.dependencies)
+    assert.equal(state.createRefundCalls, 1, why)
+    assert.equal(typedGrossSeen(state), undefined, why)
+    if (why !== 'stated VAT') assertAmountOnlyLine(state, { lineId: 'line-2', net: 5, tax: 0 })
+  }
+})
+
 const REASONS = [
   { id: 'rr-damaged', name: 'Damaged item', active: true, sortOrder: 1 },
   { id: 'rr-retired', name: 'Too small', active: false, sortOrder: 2 },

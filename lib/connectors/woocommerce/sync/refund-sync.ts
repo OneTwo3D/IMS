@@ -1374,6 +1374,9 @@ export async function syncWcRefund(
     // them back up via the order's tax rate.
     let mappedGrossForeign = toDecimal(0)
 
+    // Set where IMS works the VAT out of a figure typed with it included: that figure is then the one the credit note has to total.
+    let typedWithVat = false
+
     // Map refund lines
     const refundLines: {
       lineId?: string
@@ -1533,7 +1536,8 @@ export async function syncWcRefund(
       // the monetary-only fallback): net = typed / (1 + rate), VAT = typed - net. The gross added below stays the typed figure, so the reconciliation against the refund amount is unchanged.
       // Refused (quarantined) when that rate cannot be established, or the line's own rate disagrees with it. A line that states tax, a zero-rated line, and the rate-182 / IOSS routes (which state their own tax) are untouched.
       const typedPriceSplit = new Map<(typeof amountOnlyGoods)[number], { net: Decimal; tax: Decimal }>()
-      if (eas182StatedTaxForeign === undefined && so.euVatRegime == null) {
+      // (A rate-182 refund states its tax only on an order stamped on a scheme, so the stamp covers it.)
+      if (so.euVatRegime == null) {
         let typedPriceRefusal: string | null = null
         for (const rl of amountOnlyGoods) {
           if (typedPriceRefusal !== null) break
@@ -1555,6 +1559,7 @@ export async function syncWcRefund(
           const typedGross = parseDecimalAbs(rl.total)
           const typedNet = roundQuantity(typedGross.div(toDecimal(1).add((basis as { ok: true; vatRate: Decimal }).vatRate)), 4)
           typedPriceSplit.set(rl, { net: typedNet, tax: typedGross.sub(typedNet) })
+          typedWithVat = true
         }
         if (typedPriceRefusal !== null) {
           const error = typedPriceRefusal
@@ -1786,6 +1791,7 @@ export async function syncWcRefund(
         lineKind: 'sale',
       })
       mappedGrossForeign = refundAmountForeign
+      typedWithVat = so.euVatRegime == null && basis.vatRate.gt(0)
     }
 
     let mappedGrossRounded = roundDecimalNumber(mappedGrossForeign, 4)
@@ -1898,7 +1904,7 @@ export async function syncWcRefund(
         refundLines.filter((l) => l.qty > 0 || l.totalBase > 0),
         wcRefund.reason || 'WooCommerce refund',
         returnWarehouseId,
-        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, ...(shopRefundInstant(wcRefund) ? { shopRefundedAt: shopRefundInstant(wcRefund)! } : {}), shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
+        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, ...(shopRefundInstant(wcRefund) ? { shopRefundedAt: shopRefundInstant(wcRefund)! } : {}), shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typedWithVat && parityStatedGross === null ? { typedGrossForeign: refundAmountForeign.toNumber() } : {}), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
       )
     } catch (error) {
       if (!isExternalRefundIdUniqueConflict(error)) throw error

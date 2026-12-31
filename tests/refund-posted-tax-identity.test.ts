@@ -891,3 +891,14 @@ test('a charged pair made of MANY quantised pairs is allowed many roundings (o3d
   const stated = chargedShippingMoney({ currency: 'GBP', netForeign: 10, shippingTaxForeign: 2 })
   assert.equal(stated.ok && stated.sourceCount, 1, 'a STATED pair is one pair, quantised once')
 })
+
+test('money with no VAT stated: a refund that is not the storefront\'s is told about the tax code, a typed storefront price is not', () => {
+  const refusal = (taxStatedBySource: boolean) => {
+    const result = postedCreditNoteTotalCheck({ currency: 'GBP', netForeign: 10, taxForeign: 0, postedRate: toDecimal(0.2), kind: 'sale', label: 'The refunded line', chargedSourceCount: 1, taxStatedBySource })
+    assert.equal(result.ok, false)
+    return result.ok ? '' : result.reason
+  }
+  assert.match(refusal(false), /tax code/i)
+  assert.doesNotMatch(refusal(false), /storefront stated no VAT/)
+  assert.match(refusal(true), /storefront stated no VAT/)
+})
