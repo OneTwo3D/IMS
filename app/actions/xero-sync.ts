@@ -585,15 +585,25 @@ export type XeroSyncLogRow = {
   createdAt: string
 }
 
+/** How many failed rows older than the newest page the sync log still lists. A 'use server' file may only export async functions. */
+const OLDER_FAILED_SYNC_ROWS_LIMIT = 200
+
 export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
   // o3d-1fel: sync-log rows carry referenceId / externalTransactionId / errorMessage.
   await requireSyncPermission()
-  const rows = await db.accountingSyncLog.findMany({
+  const latest = await db.accountingSyncLog.findMany({
     where: { connector: 'xero' },
     orderBy: { createdAt: 'desc' },
     take: limit,
   })
-  return rows.map(r => ({
+  // Failed rows are counted on the front page whatever their age, so the list they are counted
+  // towards carries them too. Every one outside the newest page is older, so the order holds.
+  const olderFailed = latest.length < limit ? [] : await db.accountingSyncLog.findMany({
+    where: { connector: 'xero', status: 'FAILED', id: { notIn: latest.map((r) => r.id) } },
+    orderBy: { createdAt: 'desc' },
+    take: OLDER_FAILED_SYNC_ROWS_LIMIT,
+  })
+  return [...latest, ...olderFailed].map(r => ({
     id: r.id,
     type: r.type,
     status: r.status,

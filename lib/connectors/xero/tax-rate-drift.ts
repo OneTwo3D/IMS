@@ -14,6 +14,7 @@
 import type { XeroTaxRate } from './tax-rates'
 import type { NormalisedXeroTaxRate } from './tax-rate-list'
 import { Prisma } from '@/app/generated/prisma/client'
+import type { TaxRateDifference } from '@/lib/domain/accounting/tax-rate-difference'
 
 /**
  * IMS-shaped tax rate: a name plus active components. `rate` is the IMS-native decimal
@@ -129,7 +130,13 @@ export function computeTaxRateDrift(
  * A single-rate IMS tax rate (no active components): the tax type code its documents are posted on and the percentage IMS
  * computes tax at (the rate column, as a fraction text: "0.2000" is 20%).
  */
-export type ImsSingleTaxRate = { name: string; taxType: string; rate: string }
+export type ImsSingleTaxRate = {
+  name: string
+  taxType: string
+  rate: string
+  /** True where sales invoice lines post on this code, so Xero's percentage is the one an invoice gets. */
+  onSalesInvoices?: boolean
+}
 
 /**
  * Compare a single-rate IMS tax rate against the Xero tax type its CODE names (not its name: Xero's built-in types have their
@@ -139,20 +146,63 @@ export type ImsSingleTaxRate = { name: string; taxType: string; rate: string }
 export function computeSingleRateDrift(
   imsRate: ImsSingleTaxRate,
   xeroRates: readonly NormalisedXeroTaxRate[],
-): { result: TaxRateDriftResult; lines: string[] } {
+): { result: TaxRateDriftResult; lines: string[]; differences: TaxRateDifference[] } {
   const live = xeroRates.find((row) => row.taxType === imsRate.taxType)
   if (live === undefined) {
-    return { result: { status: 'missing-on-xero' }, lines: [`Xero has no tax type with the code ${imsRate.taxType}`] }
+    return {
+      result: { status: 'missing-on-xero' },
+      lines: [`Xero has no tax type with the code ${imsRate.taxType}`],
+      differences: [{ kind: 'xero', what: 'Tax type in Xero', now: 'in use', other: 'not found' }],
+    }
   }
   const lines: string[] = []
-  if (live.status !== 'ACTIVE') lines.push(`Tax type ${imsRate.taxType} is ${live.status} in Xero, not ACTIVE`)
+  const differences: TaxRateDifference[] = []
+  if (live.status !== 'ACTIVE') {
+    lines.push(`Tax type ${imsRate.taxType} is ${live.status} in Xero, not ACTIVE`)
+    differences.push({ kind: 'xero', what: 'Tax type status', now: 'in use', other: live.status.toLowerCase() })
+  }
   const ims = new Prisma.Decimal(imsRate.rate).mul(100)
   const stated = live.effectiveRate ?? live.displayTaxRate
-  if (stated === null) lines.push(`Tax type ${imsRate.taxType} states no rate in Xero, so it cannot be compared with IMS ${ims.toFixed()}%`)
-  else if (!ims.eq(new Prisma.Decimal(stated))) {
-    lines.push(`Tax type ${imsRate.taxType} rate: IMS ${ims.toFixed()}%, Xero ${new Prisma.Decimal(stated).toFixed()}%`)
+  if (stated === null) {
+    lines.push(`Tax type ${imsRate.taxType} states no rate in Xero, so it cannot be compared with IMS ${ims.toFixed()}%`)
+    differences.push({ kind: 'xero', what: 'VAT percentage', now: `${ims.toFixed()}%`, other: 'none given' })
+  } else if (!ims.eq(new Prisma.Decimal(stated))) {
+    const xero = new Prisma.Decimal(stated).toFixed()
+    lines.push(`Tax type ${imsRate.taxType} rate: IMS ${ims.toFixed()}%, Xero ${xero}%`)
+    differences.push({
+      kind: 'xero', what: 'VAT percentage', now: `${ims.toFixed()}%`, other: `${xero}%`,
+      ...(imsRate.onSalesInvoices && live.status === 'ACTIVE' ? { changesInvoiceVat: true } : {}),
+    })
   }
-  return { result: lines.length === 0 ? { status: 'equal' } : { status: 'mismatch', changes: [] }, lines }
+  return { result: lines.length === 0 ? { status: 'equal' } : { status: 'mismatch', changes: [] }, lines, differences }
+}
+
+/** The name-matched comparison's changes as IMS value against Xero value. */
+export function driftDifferences(result: TaxRateDriftResult): TaxRateDifference[] {
+  const row = (what: string, now: string, other: string): TaxRateDifference => ({ kind: 'xero', what, now, other })
+  if (result.status === 'missing-on-xero') return [row('Tax rate in Xero', 'in use', 'no rate of this name')]
+  if (result.status !== 'mismatch') return []
+  const yesNo = (value: boolean) => (value ? 'yes' : 'no')
+  return result.changes.map((change) => {
+    switch (change.kind) {
+      case 'parent-name':
+        return row('Name', change.ims, change.xero)
+      case 'component-added':
+        return row(`Part "${change.component}"`, 'not there', fmtPercent(change.xeroPercent))
+      case 'component-removed':
+        return row(`Part "${change.component}"`, fmtPercent(change.imsPercent), 'not there')
+      case 'component-rate':
+        return row(`VAT percentage of "${change.component}"`, fmtPercent(change.imsPercent), fmtPercent(change.xeroPercent))
+      case 'component-compound':
+        return row(`"${change.component}" charged on top of other tax`, yesNo(change.ims), yesNo(change.xero))
+      case 'duplicate-component':
+        return change.side === 'ims'
+          ? row(`Part "${change.component}"`, 'listed twice', 'cannot be compared')
+          : row(`Part "${change.component}"`, 'cannot be compared', 'listed twice')
+      default:
+        return assertNever(change)
+    }
+  })
 }
 
 function fmtPercent(percent: number): string {

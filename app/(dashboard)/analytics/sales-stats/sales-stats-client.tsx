@@ -57,7 +57,7 @@ const PRODUCT_FIELDS: FieldDef[] = [
   { key: 'stockUnit', label: 'Stock Unit', type: 'text' },
   { key: 'barcode', label: 'Barcode', type: 'text' },
   { key: 'mpn', label: 'MPN', type: 'text' },
-  { key: 'lifecycleStatus', label: 'Status', type: 'select', options: ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'] },
+  { key: 'lifecycleStatus', label: 'Status', type: 'select', options: ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] },
   { key: 'qtySold', label: 'Qty Sold', type: 'number' },
   { key: 'qtyRefunded', label: 'Qty Refunded', type: 'number' },
   { key: 'netQty', label: 'Net Qty', type: 'number' },
@@ -758,6 +758,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       <p className="text-xs text-muted-foreground">
         Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the period. Shipping is not in it.
         Duty and fees charged to customers (not sales): {fmtBase(summary.totalDutyAndFees)}.
+        Gift cards sold (not sales, and not in revenue, quantities or order counts): {fmtBase(summary.totalGiftCards)}.
       </p>
 
       {summary.profitExcludedOrders > 0 && (

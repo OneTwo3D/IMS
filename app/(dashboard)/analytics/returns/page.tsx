@@ -70,6 +70,7 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
         { label: 'Returned qty', value: report.totals.returnedQty },
         { label: 'Return rate', value: percent(report.totals.returnRatePct) },
         { label: 'Shipping, duty and fees refunded', value: report.totals.shippingAndFeesRefunded ?? '0' },
+        { label: 'Gift cards refunded', value: report.totals.giftCardsRefunded ?? '0' },
         { label: 'Refunded with no line', value: report.totals.unlinedRefunded ?? '0' },
         { label: 'All refunds of the period, as recorded', value: report.totals.refundedTotal ?? '0' },
         { label: 'Exchanged qty', value: report.totals.exchangedQty },

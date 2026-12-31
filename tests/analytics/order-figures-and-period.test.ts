@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { shopRefundInstant } from '@/lib/connectors/woocommerce/sync/refund-sync'
-import { isDeletedProductLine, isFeeLine, lineLabel, orderSplit, splitRefund } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardOnlyOrder, lineLabel, orderSplit, refundOrderFacts, splitRefund } from '@/lib/domain/sales/order-figures'
 import { orderDate, orderDateClause, refundDate, refundDateClause } from '@/lib/domain/sales/order-period'
 
-const goods = { productId: 'p1', sku: 'A', externalLineItemId: 1, wclcFeeKind: null, totalBase: 100 }
-const deleted = { productId: null, sku: 'wc-42', externalLineItemId: 2, wclcFeeKind: null, totalBase: 50 }
-const fee = { productId: null, sku: null, externalLineItemId: null, wclcFeeKind: null, totalBase: 15 }
+const goods = { productId: 'p1', sku: 'A', externalLineItemId: 1, wclcFeeKind: null, giftCard: null, totalBase: 100 }
+const deleted = { productId: null, sku: 'wc-42', externalLineItemId: 2, wclcFeeKind: null, giftCard: null, totalBase: 50 }
+const fee = { productId: null, sku: null, externalLineItemId: null, wclcFeeKind: null, giftCard: null, totalBase: 15 }
 /** Goods 150 less a 15 order discount, 15 duty, 8 shipping, 20 % VAT on goods and shipping. */
-const order = { totalBase: '186.6', taxBase: '28.6', shippingBase: 8, lines: [goods, deleted, fee] }
+const order = { totalBase: '186.6', taxBase: '28.6', shippingBase: 8, lines: [goods, deleted, fee], storeCreditForeign: 0, storeCreditAssessment: null }
 
 test('a fee line is not a sale; a deleted shop product is', () => {
   assert.equal(isFeeLine(fee), true)
@@ -28,6 +28,23 @@ test('an order splits into goods, shipping, duty and fees and VAT, which add bac
   assert.equal(split.lineGoods[2]!.toString(), '0')
 })
 
+test('store credit is a payment of the order only where the import assessed it', () => {
+  // 120 of goods: 70 left to pay, 50 of credit in an order currency at 2 to the base, so 25 in base.
+  const paid = { totalBase: 95, taxBase: 0, lines: [{ ...goods, totalBase: 120 }], storeCreditForeign: 50, fxRateToBase: 2 }
+  assert.equal(orderSplit({ ...paid, storeCreditAssessment: 'ASSESSED' }).total.toString(), '120')
+  for (const storeCreditAssessment of ['REVIEW_REQUIRED', null]) {
+    const split = orderSplit({ ...paid, storeCreditAssessment })
+    assert.equal(split.total.toString(), '95')
+    assert.equal(split.goods.toString(), '95')
+  }
+  // Never run: a query that leaves the assessment out must not type-check.
+  const unselected = () => {
+    // @ts-expect-error -- `storeCreditAssessment` is required
+    orderSplit(paid)
+  }
+  assert.ok(unselected)
+})
+
 test('refunds are taken to the basis asked for from stored figures only', () => {
   const facts = { totalBase: 120, taxBase: 20 }
   const line = { totalBase: 60, totalForeign: 60, productId: 'p1', salesOrderLineId: 'l1', lineKind: 'goods' }
@@ -43,6 +60,35 @@ test('refunds are taken to the basis asked for from stored figures only', () => 
   const shipping = splitRefund({ totalBase: 8, totalsBasis: 'NET', lines: [{ totalBase: 8, lineKind: 'shipping' }] }, facts)
   assert.equal(shipping.shipping.toString(), '8')
   assert.equal(shipping.goods.toString(), '0')
+})
+
+test('a gift card sold is not goods; the order paid with a card is, in full', () => {
+  const card = { ...goods, id: 'card', productId: 'gift', giftCard: true, totalBase: 25 }
+  const bought = { ...goods, id: 'goods', totalBase: 100 }
+  // Goods 100 and a card 25, less a 10 order discount (borne by the goods), 20 % VAT on the goods.
+  const mixed = { totalBase: 133, taxBase: 18, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null }
+  const split = orderSplit(mixed)
+  assert.equal(split.goods.toString(), '90')
+  assert.equal(split.giftCards.toString(), '25')
+  assert.equal(split.giftCardOnly, false)
+  assert.deepEqual(split.lineGoods.map(String), ['90', '0'])
+  assert.equal(split.goods.add(split.giftCards).add(split.vat).add(split.shipping).add(split.fees).toString(), split.total.toString())
+
+  const alone = { totalBase: 25, taxBase: 0, lines: [card, { ...fee, totalBase: 0 }], storeCreditForeign: 0, storeCreditAssessment: null }
+  assert.equal(isGiftCardOnlyOrder(alone), true)
+  assert.equal(orderSplit(alone).goods.toString(), '0')
+  assert.equal(orderSplit(alone).giftCards.toString(), '25')
+
+  // Refunding the whole mixed order, stated including VAT: the card goes back as it stands, the goods excluding VAT.
+  const facts = refundOrderFacts(mixed)
+  const line = (salesOrderLineId: string, totalBase: number) => ({ salesOrderLineId, totalBase, totalForeign: totalBase, productId: null, lineKind: 'sale' })
+  const whole = splitRefund({ totalBase: 133, totalsBasis: 'GROSS', lines: [line('goods', 108), line('card', 25)] }, facts)
+  assert.equal(whole.giftCards.toString(), '25')
+  assert.equal(whole.goods.toString(), '90')
+  const cardOnly = splitRefund({ totalBase: 25, totalsBasis: 'GROSS', lines: [line('card', 25)] }, facts)
+  assert.equal(cardOnly.giftCards.toString(), '25')
+  assert.equal(cardOnly.goods.toString(), '0')
+  assert.equal(cardOnly.unconverted.toString(), '0')
 })
 
 test('the shop date wins, and the date IMS holds is used only without it', () => {

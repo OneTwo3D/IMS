@@ -4,7 +4,7 @@ import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, lineLabel, orderSplit, splitRefund } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -133,6 +133,9 @@ export type ProfitabilitySummary = {
   /** Duty and fees charged to customers on the FY's orders: not sales, and in no figure here. */
   currentFyDutyAndFees: number
   previousFyDutyAndFees: number
+  /** Gift cards sold: not sales. */
+  currentFyGiftCards: number
+  previousFyGiftCards: number
   fyLabel: string       // e.g. "May 2025 – Apr 2026"
   prevFyLabel: string   // e.g. "May 2024 – Apr 2025"
 }
@@ -216,16 +219,19 @@ export async function getProductProfitability(): Promise<{
     where: { ...INVOICED_ORDER_WHERE, AND: [orderDateClause({ gte: from, lt: to })] },
     select: {
       id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
-      totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, fxRateToBase: true,
+      totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, cogsBase: true } },
+      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, cogsBase: true } },
       refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
   })
-  const [currentFyOrders, previousFyOrders] = await Promise.all([
+  const [currentFyInvoiced, previousFyInvoiced] = await Promise.all([
     fyOrders(currentFyStart, currentFyEnd),
     fyOrders(previousFyStart, previousFyEnd),
   ])
+  // An order of gift cards only is not a sales order: it adds to the duty, fees and gift card amounts and to nothing else.
+  const currentFyOrders = currentFyInvoiced.filter((order) => !isGiftCardOnlyOrder(order))
+  const previousFyOrders = previousFyInvoiced.filter((order) => !isGiftCardOnlyOrder(order))
   /** Deleted shop products met in either year: row key to label. */
   const deletedProducts = new Map<string, string>()
 
@@ -258,6 +264,7 @@ export async function getProductProfitability(): Promise<{
       const split = orderSplit(order)
       const keyByLineId = new Map<string, string>()
       for (const [lineIndex, line] of order.lines.entries()) {
+        if (isGiftCardLine(line)) continue
         const deleted = isDeletedProductLine(line)
         const key = line.productId ?? (deleted ? `deleted:${line.description}` : null)
         if (!key) continue
@@ -278,12 +285,12 @@ export async function getProductProfitability(): Promise<{
       }
       // Subtract refunds of goods, excluding VAT. A refund the stored figures cannot convert is bucketed beside the revenue,
       // which is then "at most" the figure shown. Quantity nets off every refunded unit whatever the basis.
-      const orderFacts = { totalBase: order.totalBase, taxBase: order.taxBase, feeLineIds: new Set(order.lines.filter((line) => isFeeLine(line)).map((line) => line.id)) }
+      const orderFacts = refundOrderFacts(order)
       for (const refund of order.refunds) {
         for (const rl of refund.lines) {
           const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) : undefined)
           const agg = key ? map.get(key) : undefined
-          if (!agg) continue
+          if (!agg || isGiftCardRefundLine(rl, orderFacts)) continue
           agg.qtySold -= Number(rl.qty)
           const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
           if (net.unconverted.isZero()) {
@@ -307,7 +314,7 @@ export async function getProductProfitability(): Promise<{
   const currentFyWithCost = ordersWithCostOnRecord(currentFyOrders, owedDespatches)
   const previousFyWithCost = ordersWithCostOnRecord(previousFyOrders, owedDespatches)
   // Units not shipped yet are costed at today's unit cost (lib/analytics/unshipped-cost.ts).
-  const estimates = await loadUnshippedCostEstimates([...currentFyWithCost, ...previousFyWithCost])
+  const estimates = await loadUnshippedCostEstimates([...currentFyWithCost, ...previousFyWithCost].map(withoutGiftCardLines))
 
   const currentFyMap = aggregateOrders(currentFyOrders)
   const previousFyMap = aggregateOrders(previousFyOrders)
@@ -432,8 +439,10 @@ export async function getProductProfitability(): Promise<{
     totalProducts: rows.length,
     currentFy: totalFyFigures((r) => r.currentFy),
     previousFy: totalFyFigures((r) => r.previousFy),
-    currentFyDutyAndFees: currentFyOrders.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
-    previousFyDutyAndFees: previousFyOrders.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
+    currentFyGiftCards: currentFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).giftCards), 0),
+    previousFyGiftCards: previousFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).giftCards), 0),
+    currentFyDutyAndFees: currentFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
+    previousFyDutyAndFees: previousFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
     fyLabel,
     prevFyLabel,
   }

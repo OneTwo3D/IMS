@@ -55,6 +55,9 @@ import { SoFormDialog } from '../so-form'
 import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
+import { LineCustomerWording } from '@/components/sales/line-customer-wording'
+import { isEnglishOrderLanguage } from '@/lib/domain/sales/line-wording'
+import { orderLanguageName } from '@/lib/domain/sales/order-language-name'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
 import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, FINISH_WITHDRAWAL_REFUSAL, NOTHING_TO_ALLOCATE_NOTICE, showWithdrawalHold } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
@@ -2127,6 +2130,12 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           <span className="text-muted-foreground">Currency</span>
           <p className="font-medium">{so.currency} ({sym})</p>
         </div>
+        {!isEnglishOrderLanguage(so.language) && (
+          <div>
+            <span className="text-muted-foreground">Order language</span>
+            <p className="font-medium">{orderLanguageName(so.language)}</p>
+          </div>
+        )}
         {so.paymentMethodTitle && (
           <div>
             <span className="text-muted-foreground">Payment</span>
@@ -2244,6 +2253,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                   </TableCell>
                   <TableCell className="px-4">
                     {line.productId ? <ProductLink productId={line.productId} sku={line.sku} name={line.description} /> : <span className="text-sm">{line.description}</span>}
+                    {line.customerDescription && <LineCustomerWording language={so.language} text={line.customerDescription} lineText={line.description} />}
                     {pegs.some((peg) => peg.salesOrderLineId === line.id) && <PeggedBadge />}
                     {line.exchangeForRefundId && (
                       <span data-testid="exchange-line-badge" className="ml-2 inline-flex items-center rounded-sm border border-emerald-300 bg-emerald-50 px-1 py-0 text-[10px] font-medium text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200">

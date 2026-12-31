@@ -150,6 +150,7 @@ export function mountClientComponent<P>(Component: (props: P) => ReactNodeish, i
       useSyncExternalStore: ((_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot()) as never,
       useMemo: ((factory: () => unknown) => factory()) as never,
       useCallback: ((callback: unknown) => callback) as never,
+      useId: (() => `:id${cursor++}:`) as never,
       useRef: ((initial: unknown) => {
         const index = cursor++
         if (!(index in cells)) cells[index] = { current: initial }

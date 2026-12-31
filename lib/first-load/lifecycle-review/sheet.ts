@@ -4,7 +4,7 @@
  * Tabs: "Review" (the review set, with the two decision columns), "All products" (every row, for the SKU mapping check), "SKU mismatches" (one line per
  * flag), "Notes" (how to fill it in, what was and was not read), and a HIDDEN "_binding" tab (the sheet id and the generation digest the read-back
  * checks). Every text cell is an inline string and no cell is a formula (xlsx.ts); a row holding stock anywhere is filled yellow, the SKU cells of a
- * row with a SKU mismatch orange. The "New IMS status" column carries a drop-down restricted to the four owner statuses.
+ * row with a SKU mismatch orange. The "New IMS status" column carries a drop-down restricted to the five owner statuses.
  *
  * THE REVIEW TAB IS PROTECTED (#1122 R1 MED-4), without a password (a guard against accidents, not a lock: the spreadsheet's own menu lifts it): every cell is
  * locked except "New IMS status" and "Override reason" on the rows that can be decided, so a one-column sort, a cut and paste or a row insert that would move
@@ -150,7 +150,7 @@ export function notesFor(model: ReviewModel, generation: GenerationFile, options
     `Owner lifecycle review, sheet ${generation.sheetId}`,
     '',
     `The Review tab lists ${model.review.length} product(s) and variation(s) that are draft, private or pending in WooCommerce, Archived in Qoblex, or discontinued in ${w}. ${decidable} of them are loaded into IMS and need a decision.`,
-    `Pick a "${DECISION_HEADERS.status}" for EACH of them: ${labels}. Discontinued can be sold but not ordered; Archived can be neither; Do not sell yet can be ordered but not sold; Active is both.`,
+    `Pick a "${DECISION_HEADERS.status}" for EACH of them: ${labels}. Discontinued can be sold but not ordered; Archived can be neither; Do not sell yet can be ordered but not sold; Active is both; Component is a part that can be ordered and used in kits but is never sold on its own.`,
     'Your decision wins over the WooCommerce status and the Qoblex state. A row you leave blank BLOCKS the real first load until it is decided.',
     `Archived is refused for a product that holds stock in ANY one Qoblex warehouse, in WooCommerce or in ${w} (yellow rows, "Stock > 0"), or whose stock was not read, unless you write an "${DECISION_HEADERS.reason}" on that row; the reason is then reported.`,
     `A VARIABLE parent shows the sum of its variations' stock and is yellow when any variation holds stock. Archived for a parent is refused while any of its variations would load with another status (decide every variation Archived first), and its variations' stock counts as its own.`,

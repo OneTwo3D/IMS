@@ -49,8 +49,8 @@ test('sales, returns and front page reports use the shop dates and state goods e
   const productB = await db.product.create({ data: { sku: `RP-B-${run}`, name: `Report product B ${run}` } })
   const orderIds: string[] = []
 
-  type Line = { productId?: string | null; sku?: string | null; description: string; qty?: number; total: number; externalLineItemId?: number | null }
-  const order = async (input: { shopAt: string | null; createdAt?: string; total: number; vat?: number; shipping?: number; currency?: string; rate?: number; customer: string; lines: Line[] }) => {
+  type Line = { giftCard?: boolean; productId?: string | null; sku?: string | null; description: string; qty?: number; total: number; externalLineItemId?: number | null }
+  const order = async (input: { shopAt: string | null; createdAt?: string; total: number; vat?: number; shipping?: number; currency?: string; rate?: number; customer: string; lines: Line[]; credit?: number; assessment?: 'ASSESSED' | 'REVIEW_REQUIRED' }) => {
     const rate = input.rate ?? 1
     const row = await db.salesOrder.create({
       data: {
@@ -60,6 +60,8 @@ test('sales, returns and front page reports use the shop dates and state goods e
         status: 'COMPLETED',
         customerName: `${input.customer} ${run}`,
         currency: input.currency ?? 'GBP',
+        storeCreditForeign: (input.credit ?? 0) * rate,
+        storeCreditAssessment: input.assessment,
         fxRateToBase: rate,
         subtotalForeign: (input.total - (input.vat ?? 0) - (input.shipping ?? 0)) * rate,
         shippingForeign: (input.shipping ?? 0) * rate,
@@ -73,6 +75,7 @@ test('sales, returns and front page reports use the shop dates and state goods e
           create: input.lines.map((line) => ({
             productId: line.productId ?? null,
             sku: line.sku ?? null,
+            giftCard: line.giftCard ?? null,
             externalLineItemId: line.externalLineItemId ?? null,
             description: line.description,
             qty: line.qty ?? 1,
@@ -220,6 +223,71 @@ test('sales, returns and front page reports use the shop dates and state goods e
     near(front.kpi.netSalesCurrent, 315, 'front page net sales')
     near(front.kpi.dutyAndFeesCurrent, 15, 'front page duty and fees')
     near(front.kpi.shippingCurrent, 8, 'front page shipping')
+
+    // ---- Store credit counts only where the import assessed it. Three orders of March 2011, each goods 100, 60 left to pay, 40 of credit:
+    // assessed = 100 sold; held for review and never assessed = 60 each. 220 in all.
+    const credit = { total: 60, credit: 40, customer: 'Credit' }
+    const paid = await order({ ...credit, shopAt: '2011-03-10T10:00:00Z', assessment: 'ASSESSED', lines: [{ productId: productB.id, description: 'assessed', total: 100 }] })
+    await order({ ...credit, shopAt: '2011-03-11T10:00:00Z', assessment: 'REVIEW_REQUIRED', lines: [{ productId: productB.id, description: 'held', total: 100 }] })
+    await order({ ...credit, shopAt: '2011-03-12T10:00:00Z', lines: [{ productId: productB.id, description: 'never assessed', total: 100 }] })
+    const March = { dateFrom: '2011-03-01', dateTo: '2011-03-31', pageSize: 500 }
+    near((await reports.getSalesAnalyticsReport(March)).totals.revenue, 220, 'sales analytics, store credit')
+    near((await reports.getCustomerAnalyticsReport(March)).totals.revenueBase, 220, 'customer mix, store credit')
+    near((await salesStats.getProductSalesStats('2011-03-01', '2011-03-31')).summary.totalNetRevenue, 220, 'sales statistics, store credit')
+    near((await dashboard.getDashboardData('custom', 'previous_year', '2011-03-01', '2011-03-31')).kpi.netSalesCurrent, 220, 'front page, store credit')
+    // Gross Margin loads its orders by their cost entries.
+    await db.$transaction(async (tx) => {
+      const layer = await tx.costLayer.create({ data: { productId: productB.id, warehouseId: warehouse.id, receivedQty: 1, remainingQty: 0, unitCostBase: 2 } })
+      await tx.stockMovement.create({ data: { type: 'SALE_DISPATCH', productId: productB.id, qty: 1, fromWarehouseId: warehouse.id, referenceType: 'SalesOrder', referenceId: paid.id, createdAt: at('2011-03-13T10:00:00Z'), cogsEntries: { create: { costLayerId: layer.id, qty: 1, unitCostBase: 2, totalCostBase: 2, createdAt: at('2011-03-13T10:00:00Z') } } } })
+    })
+    near((await reports.getMarginAnalyticsReport(March)).totals.revenueBase, 100, 'gross margin, store credit')
+
+    // ---- A gift card sold is not a sale. April 2011: (a) goods 100 (20 % VAT, 20) and a card 25 = 145; (b) a card of 40 alone.
+    // Sales: 100 goods, one order. Order totals 185 = 100 + 20 VAT + 65 of cards. The card on (a) is then refunded.
+    const giftProduct = await db.product.create({ data: { sku: `RP-G-${run}`, name: `Report gift card ${run}`, type: 'NON_INVENTORY' } })
+    const card = (total: number, externalLineItemId: number) => ({ productId: giftProduct.id, sku: giftProduct.sku, description: 'card', total, giftCard: true, externalLineItemId })
+    const both = await order({ shopAt: '2011-04-10T10:00:00Z', total: 145, vat: 20, customer: 'Cards', lines: [{ productId: productA.id, sku: productA.sku, description: 'with a card', total: 100 }, card(25, 11)] })
+    await order({ shopAt: '2011-04-11T10:00:00Z', total: 40, customer: 'Cards', lines: [card(40, 12)] })
+    await refund(both.id, 'GROSS', 25, [{ lineId: lineNamed(both, 'card').id, productId: giftProduct.id, qty: 1, total: 25 }], '2011-04-20T10:00:00Z')
+    const April = { dateFrom: '2011-04-01', dateTo: '2011-04-30', pageSize: 500 }
+    const aprilSales = await reports.getSalesAnalyticsReport(April)
+    near(aprilSales.totals.revenue, 100, 'gift cards: revenue')
+    near(aprilSales.totals.netRevenue, 100, 'gift cards: net revenue')
+    assert.equal(aprilSales.totals.netRevenueBound, 'exact')
+    near(aprilSales.totals.giftCards, 65, 'gift cards sold')
+    near(aprilSales.totals.orderTotal, 185, 'gift cards: order totals')
+    assert.deepEqual(aprilSales.rows.map((row) => row.label), [`${productA.sku} ${productA.name}`])
+    const aprilByCustomer = await reports.getSalesAnalyticsReport({ ...April, groupBy: 'customer' })
+    assert.equal(aprilByCustomer.rows[0]!.orderCount, 1)
+    const aprilCustomers = await reports.getCustomerAnalyticsReport(April)
+    near(aprilCustomers.totals.revenueBase, 100, 'gift cards: customer mix revenue')
+    near(aprilCustomers.totals.giftCards, 65, 'gift cards: customer mix, sold')
+    assert.equal(aprilCustomers.rows.find((row) => row.customerName === `Cards ${run}`)!.orderCount, 1)
+    const aprilReturns = await reports.getReturnsAnalyticsReport(April)
+    assert.equal(Number(aprilReturns.totals.refundedQty), 0, 'gift cards: no returned goods')
+    near(aprilReturns.totals.giftCardsRefunded, 25, 'gift cards refunded')
+    near(aprilReturns.totals.refundedTotal, 25, 'gift cards: all refunds')
+    assert.deepEqual((await reports.getReturnsByReasonReport(April)).rows, [])
+    const aprilStats = await salesStats.getProductSalesStats('2011-04-01', '2011-04-30')
+    near(aprilStats.summary.totalNetRevenue, 100, 'gift cards: statistics revenue')
+    near(aprilStats.summary.totalGiftCards, 65, 'gift cards: statistics, sold')
+    assert.equal(aprilStats.summary.totalOrders, 1)
+    assert.equal(aprilStats.summary.totalQtySold, 1)
+    assert.ok(!aprilStats.rows.some((row) => row.productId === giftProduct.id), 'the card is no product sold')
+    assert.ok(!(await salesStats.getDetails('2011-04-01', '2011-04-30')).some((row) => row.productId === giftProduct.id), 'details list goods')
+    const aprilFront = await dashboard.getDashboardData('custom', 'previous_year', '2011-04-01', '2011-04-30')
+    near(aprilFront.kpi.netSalesCurrent, 100, 'gift cards: front page net sales')
+    near(aprilFront.kpi.giftCardsCurrent, 65, 'gift cards: front page, sold')
+    assert.equal(aprilFront.kpi.ordersCurrent, 1)
+    assert.ok(!aprilFront.topProducts.some((row) => row.productId === giftProduct.id), 'no best seller')
+    // Gross Margin: the dispatched order's revenue is its goods.
+    await db.$transaction(async (tx) => {
+      const layer = await tx.costLayer.create({ data: { productId: productA.id, warehouseId: warehouse.id, receivedQty: 1, remainingQty: 0, unitCostBase: 2 } })
+      await tx.stockMovement.create({ data: { type: 'SALE_DISPATCH', productId: productA.id, qty: 1, fromWarehouseId: warehouse.id, referenceType: 'SalesOrder', referenceId: both.id, createdAt: at('2011-04-13T10:00:00Z'), cogsEntries: { create: { costLayerId: layer.id, qty: 1, unitCostBase: 2, totalCostBase: 2, createdAt: at('2011-04-13T10:00:00Z') } } } })
+    })
+    const aprilMargin = await reports.getMarginAnalyticsReport(April)
+    near(aprilMargin.totals.revenueBase, 100, 'gift cards: gross margin revenue')
+    near(aprilMargin.totals.refundsGrossBasis, 0, 'gift cards: no refund left unsubtracted')
 
     // ---- The backfill: dry run writes nothing; with apply it writes the shop's date and nothing else.
     await db.salesOrderRefund.update({ where: { id: r4.id }, data: { shopRefundedAt: null, externalRefundId: 990001 } })

@@ -709,8 +709,8 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         </p>
       )}
 
-      {/* Operational KPIs row — 2 cols mobile, 3 cols sm, 7 cols lg */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 sm:gap-3">
+      {/* Operational KPIs row — 2 cols mobile, 3 cols sm, 8 cols lg */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-8 gap-2 sm:gap-3">
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Open Orders</p>
           <p className="text-lg font-bold">{kpi.pendingSalesOrders}</p>
@@ -741,6 +741,11 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Duty and fees charged to customers</p>
           <p className="text-lg font-bold">{fmtBase(kpi.dutyAndFeesCurrent)}</p>
+          <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
+        </Card>
+        <Card className="p-3 text-center">
+          <p className="text-[10px] text-muted-foreground">Gift cards sold</p>
+          <p className="text-lg font-bold">{fmtBase(kpi.giftCardsCurrent)}</p>
           <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
         </Card>
         <Card className="p-3 text-center">

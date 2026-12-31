@@ -1,5 +1,6 @@
 'use server'
 
+import { countsForStockAlerts } from '@/lib/products/lifecycle'
 import { db } from '@/lib/db'
 import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
 import { loadPurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -9,7 +10,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, lineLabel, orderSplit, splitRefund } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, estimatedLineCost, hasUnknownCost, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
@@ -131,6 +132,8 @@ export type KpiSummary = {
   /** As netSalesBoundCurrent, for profitExcludedNetSalesCurrent: from the excluded orders' own unsubtracted credit. */
   profitExcludedNetSalesBoundCurrent: DerivedFigureBound
   shippingCurrent: number
+  /** Gift cards sold in the period: not sales. */
+  giftCardsCurrent: number
   /** Duty and fees charged to customers on the period's orders: not sales, and in no sales, profit or margin figure. */
   dutyAndFeesCurrent: number
   // Comparison period
@@ -378,9 +381,9 @@ export async function getDashboardData(
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true, externalCreatedAt: true,
         ...HISTORICAL_ORDER_MARKER_SELECT,
         refundStatus: true,
-        totalBase: true, subtotalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
+        totalBase: true, subtotalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
-        lines: { select: { id: true, cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, taxRate: { select: { rate: true } } } },
+        lines: { select: { id: true, cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, taxRate: { select: { rate: true } } } },
         // o3d-iigc round 5: the refund LINES are what Best Sellers needs — the header total says
         // nothing about which product was credited. `totalsBasis` lives on the header and governs
         // its lines (verified in round 2: the basis audit requires header/line reconciliation).
@@ -460,16 +463,17 @@ export async function getDashboardData(
     net: number; cogs: number; shipping: number
     /** Customer-paid duty and fees: not sales, in no figure above, shown as one amount. */
     dutyAndFees: number
+    /** Gift cards sold: not sales, in no figure above, shown as one amount. */
+    giftCards: number
   }
-  const feeLineIdsOf = (o: (typeof orders)[number]) => new Set(o.lines.filter((l) => isFeeLine(l)).map((l) => l.id))
   function aggregate(list: typeof orders, costedOnly = false): OrderAgg {
-    let gross = 0, discounts = 0, refunds = 0, cogs = 0, shipping = 0, dutyAndFees = 0
+    let gross = 0, discounts = 0, refunds = 0, cogs = 0, shipping = 0, dutyAndFees = 0, giftCards = 0
     let refundsGrossBasis = 0, refundsUnknownBasis = 0, refundBasisComplete = true
     let refundsGrossBasisPositive = 0, refundsUnknownBasisPositive = 0
     for (const o of list) {
       // Goods sales excluding VAT, after discounts (order-figures.ts): no shipping, no duty or fees.
       const split = orderSplit(o)
-      const lineDisc = o.lines.reduce((sum, line) => (isFeeLine(line) ? sum : sum + normalizeLineDiscountBase(o, line.discountAmount, line.taxRate?.rate)), 0)
+      const lineDisc = o.lines.reduce((sum, line) => (isFeeLine(line) || isGiftCardLine(line) ? sum : sum + normalizeLineDiscountBase(o, line.discountAmount, line.taxRate?.rate)), 0)
       const discount = lineDisc + Number(split.orderDiscount)
       gross += Number(split.goods) + discount
       discounts += discount
@@ -477,11 +481,12 @@ export async function getDashboardData(
       if (costedOnly) gross -= o.lines.reduce((sum, line, i) => (isDeletedProductLine(line) && line.cogsBase == null ? sum + Number(split.lineGoods[i]) : sum), 0)
       shipping += Number(split.shipping)
       dutyAndFees += Number(split.fees)
+      giftCards += Number(split.giftCards)
       // Refunds of goods, excluding VAT. One that the stored figures cannot convert is counted beside the figure and left OUT of `net`,
       // which is then "at most" rather than quietly wrong. Refunds of shipping, duty and fees are not goods.
-      const feeLineIds = feeLineIdsOf(o)
+      const facts = refundOrderFacts(o)
       for (const r of o.refunds) {
-        const part = splitRefund(r, { totalBase: o.totalBase, taxBase: o.taxBase, feeLineIds })
+        const part = splitRefund(r, facts)
         refunds += Number(part.goods)
         if (part.unconverted.isZero()) continue
         const amount = Number(part.unconverted)
@@ -491,10 +496,10 @@ export async function getDashboardData(
         else { refundsUnknownBasis += amount; refundsUnknownBasisPositive += positive }
         refundBasisComplete = false
       }
-      cogs += o.lines.reduce((s, l) => s + Number(l.cogsBase ?? 0) + estimatedLineCost(estimates, o.id, l.id), 0)
+      cogs += o.lines.reduce((s, l) => (isGiftCardLine(l) ? s : s + Number(l.cogsBase ?? 0) + estimatedLineCost(estimates, o.id, l.id)), 0)
     }
     const net = gross - discounts - refunds
-    return { gross, discounts, refunds, refundsGrossBasis, refundsUnknownBasis, refundBasisComplete, refundsGrossBasisPositive, refundsUnknownBasisPositive, net, cogs, shipping, dutyAndFees }
+    return { gross, discounts, refunds, refundsGrossBasis, refundsUnknownBasis, refundBasisComplete, refundsGrossBasisPositive, refundsUnknownBasisPositive, net, cogs, shipping, dutyAndFees, giftCards }
   }
 
   /** The interval an aggregate's unplaced credit leaves, both ends. */
@@ -507,7 +512,7 @@ export async function getDashboardData(
   const owedDespatches = await loadOwedDespatchOrderIds()
   const shownWindows: DateWindow[] = [[periodFrom, periodTo], [compFrom, compTo], ...buckets.flatMap((bucket) => [bucket.current, bucket.comparison])]
   const estimates: ReadonlyMap<string, OrderCostEstimate> = await loadUnshippedCostEstimates(orders.filter((o) =>
-    !isHistoricalOrder(o, owedDespatches) && shownWindows.some(([from, to]) => orderDate(o) >= from && orderDate(o) <= to)))
+    !isHistoricalOrder(o, owedDespatches) && shownWindows.some(([from, to]) => orderDate(o) >= from && orderDate(o) <= to)).map(withoutGiftCardLines))
 
   const currentOrders = ordersInRange(periodFrom, periodTo)
   const compOrders = ordersInRange(compFrom, compTo)
@@ -543,8 +548,11 @@ export async function getDashboardData(
     basisComplete: compCosted.refundBasisComplete,
   })
 
+  // An order of gift cards only is not a sales order: it is in no count.
+  const salesOrdersOf = (list: typeof orders) => list.filter((o) => !isGiftCardOnlyOrder(o))
+
   const kpi: KpiSummary = {
-    ordersCurrent: currentOrders.length,
+    ordersCurrent: salesOrdersOf(currentOrders).length,
     grossSalesCurrent: r2(cur.gross),
     discountsCurrent: r2(cur.discounts),
     refundsCurrent: r2(cur.refunds),
@@ -558,14 +566,15 @@ export async function getDashboardData(
     profitBoundCurrent,
     marginCurrent: marginPctOf(curCosted.net, curCosted.cogs, marginBoundCurrent),
     marginBoundCurrent,
-    profitExcludedOrdersCurrent: currentOrders.filter((o) => isHistoricalOrder(o, owedDespatches)).length,
+    profitExcludedOrdersCurrent: salesOrdersOf(currentOrders).filter((o) => isHistoricalOrder(o, owedDespatches)).length,
     estimatedCostOrdersCurrent: curEstimates.estimated,
     unknownCostOrdersCurrent: curEstimates.unknown,
     profitExcludedNetSalesCurrent: money(cur.net - curCosted.net, profitExcludedNetSalesBoundCurrent),
     profitExcludedNetSalesBoundCurrent,
     shippingCurrent: r2(cur.shipping),
+    giftCardsCurrent: r2(cur.giftCards),
     dutyAndFeesCurrent: r2(cur.dutyAndFees),
-    ordersComparison: compOrders.length,
+    ordersComparison: salesOrdersOf(compOrders).length,
     grossSalesComparison: r2(comp.gross),
     refundBasisCompleteComparison: comp.refundBasisComplete,
     netSalesBoundComparison,
@@ -573,7 +582,7 @@ export async function getDashboardData(
     cogsComparison: r2(compCosted.cogs),
     marginComparison: marginPctOf(compCosted.net, compCosted.cogs, marginBoundComparison),
     marginBoundComparison,
-    profitExcludedOrdersComparison: compOrders.filter((o) => isHistoricalOrder(o, owedDespatches)).length,
+    profitExcludedOrdersComparison: salesOrdersOf(compOrders).filter((o) => isHistoricalOrder(o, owedDespatches)).length,
     totalProducts: products.length,
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
     inventoryValue: r2(inventoryValue),
@@ -587,7 +596,7 @@ export async function getDashboardData(
   }
 
   for (const p of products) {
-    if (p.lifecycleStatus !== 'ACTIVE') continue
+    if (!countsForStockAlerts(p.lifecycleStatus)) continue
     const totalStock = p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0)
     const available = p.stockLevels.reduce((s, sl) => s + Number(sl.quantity) - Number(sl.reservedQty), 0)
     if (totalStock <= 0) kpi.outOfStockCount++
@@ -681,12 +690,11 @@ export async function getDashboardData(
   const lineKey = (l: { productId: string | null; sku: string | null; description: string }) => l.productId ?? (isDeletedProductLine(l) ? `deleted:${l.description}` : null)
   for (const o of list) {
     const split = orderSplit(o)
-    const feeLineIds = feeLineIdsOf(o)
-    const orderFacts = { totalBase: o.totalBase, taxBase: o.taxBase, feeLineIds }
+    const orderFacts = refundOrderFacts(o)
     const keyByLineId = new Map(o.lines.map((l) => [l.id, lineKey(l)]))
     for (const [lineIndex, l] of o.lines.entries()) {
       const key = lineKey(l)
-      if (!key) continue
+      if (!key || isGiftCardLine(l)) continue
       if (costedOnly && !l.productId && l.cogsBase == null) continue
       const label = lineLabel(l)
       const row = topProductRow(key, label.sku, label.name)
@@ -706,7 +714,7 @@ export async function getDashboardData(
     for (const refund of o.refunds) {
       for (const rl of refund.lines) {
         const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
-        if (!key) continue
+        if (!key || isGiftCardRefundLine(rl, orderFacts)) continue
         const row = topProductRow(key, '', '')
         row.qtyRefunded += Number(rl.qty)
         const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)

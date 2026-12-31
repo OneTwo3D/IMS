@@ -3,6 +3,7 @@
  * support AI. It selects and returns customer fields only: never the staff note, a warehouse, a destination or a scrap
  * decision. The caller has already checked that the person owns the orders.
  */
+import { customerLineText } from '@/lib/domain/sales/line-wording'
 import type { Prisma, ReturnCaseKind, ReturnCaseOutcome, ReturnCaseStage } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -147,7 +148,7 @@ export async function customerReturnCases(
           ...RETURN_CASE_FACTS_SELECT.lines.select,
           requestedQty: true,
           componentProductId: true,
-          salesOrderLine: { select: { ...RETURN_CASE_FACTS_SELECT.lines.select.salesOrderLine.select, sku: true, description: true } },
+          salesOrderLine: { select: { ...RETURN_CASE_FACTS_SELECT.lines.select.salesOrderLine.select, sku: true, description: true, customerDescription: true } },
         },
       },
     },
@@ -181,7 +182,7 @@ export async function customerReturnCases(
           item: {
             salesOrderLineId: line.salesOrderLineId,
             sku: part ? part.sku : line.salesOrderLine.sku,
-            description: part ? part.name : line.salesOrderLine.description,
+            description: part ? part.name : customerLineText(line.salesOrderLine),
             qty: '0',
           },
         }
