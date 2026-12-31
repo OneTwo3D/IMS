@@ -30,6 +30,8 @@ export type NightlyCheckResult = {
   warnings: Array<{ code: string; count: number }>
   /** Codes of single checks that could not run. */
   notChecked: string[]
+  /** Why a comparison with the ledger could not run, by its code. Absent on results stored before this was kept. */
+  notCheckedReasons?: Record<string, string>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

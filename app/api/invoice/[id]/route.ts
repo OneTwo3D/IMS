@@ -1,3 +1,4 @@
+import { customerLineText } from '@/lib/domain/sales/line-wording'
 import { NextResponse } from 'next/server'
 import { isFullyPaid } from '@/lib/domain/sales/paid-state'
 import { storeCreditBlock, storeCreditInvoiceDocumentRefusal } from '@/lib/domain/accounting/store-credit-invoice-refusal'
@@ -32,7 +33,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: {
         select: {
-          description: true, sku: true, qty: true, unitPriceForeign: true, discountAmount: true, totalForeign: true, taxForeign: true,
+          description: true, customerDescription: true, sku: true, qty: true, unitPriceForeign: true, discountAmount: true, totalForeign: true, taxForeign: true,
           taxRate: { select: { rate: true, reverseCharge: true } },
         },
       },
@@ -121,7 +122,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 
   const vatDetail = invoiceLineVatDetail(so.lines)
   const rows = so.lines.map((l, i) => [
-    String(i + 1), l.description + (l.sku ? ` (${l.sku})` : ''), String(Number(l.qty)),
+    String(i + 1), customerLineText(l) + (l.sku ? ` (${l.sku})` : ''), String(Number(l.qty)),
     Number(l.unitPriceForeign).toFixed(2), vatDetail.rateCells[i], Number(l.taxForeign).toFixed(2), view.lines[i].total.toFixed(2),
   ])
 
