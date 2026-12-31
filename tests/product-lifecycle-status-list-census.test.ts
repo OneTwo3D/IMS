@@ -37,6 +37,7 @@ const SHORT_LISTS: Record<string, Exemption> = {
   'lib/first-load/qoblex-api/native-maps.ts | ACTIVE,DRAFT,EOL': { count: 1, why: 'maps the states of the old system, which has no Component' },
   'lib/reconciliation-pack/qoblex-native-map.ts | ACTIVE,DRAFT,EOL': { count: 1, why: 'maps the states of the old system, which has no Component' },
   'lib/first-load/spec.ts | ACTIVE,DRAFT': { count: 1, why: 'describes what a shop status maps to; the shop has no Component' },
+  'lib/first-load/spec.ts | ACTIVE,COMPONENT,DRAFT': { count: 1, why: 'an apply-time check naming the statuses that can be purchased' },
   'lib/first-load/variant-parents.ts | ACTIVE,DRAFT': { count: 7, why: 'what a shop status maps to; the shop has no Component' },
   'lib/first-load/transform.ts | ACTIVE,DRAFT': { count: 1, why: 'what a shop status maps to; the shop has no Component' },
   'lib/first-load/transform.ts | ACTIVE,DRAFT,EOL': { count: 1, why: 'a warning about what a later shop push does with statuses taken from the old system' },
@@ -54,6 +55,7 @@ const SHORT_LISTS: Record<string, Exemption> = {
   'lib/products/picker-search.ts | ACTIVE,COMPONENT,DRAFT': { count: 1, why: 'purchase orders: not End of life or Archived' },
   'lib/products/picker-search.ts | ACTIVE,EOL': { count: 2, why: 'sales orders and exchanges: a Draft and a Component are never sold' },
   'lib/products/shop-status.ts | ACTIVE,ARCHIVED,COMPONENT': { count: 1, why: 'the statuses that write to the shop: Draft and End of life send nothing' },
+  'scripts/lib/component-suggestions.ts | ACTIVE,ARCHIVED,COMPONENT,DRAFT': { count: 1, why: 'the suggestion query: Draft or a parent not Active, never already Archived or Component; End of life is not asked about' },
 }
 
 function files(dir: string): string[] {

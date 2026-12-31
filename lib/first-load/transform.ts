@@ -799,7 +799,7 @@ const DECISION_LABELS = Object.keys(LIFECYCLE_DECISION_STATUSES) as LifecycleDec
  * it. A run that cannot recompute it (no verified snapshot) is LIFECYCLE_REVIEW_SET_UNCHECKED, an ERROR in a real prepare.
  *
  * Every row is reported. Refused (REJECTED, blocking): a bad SKU, a SKU that is neither a row of the review sheet nor in this run's review set (UNKNOWN_SKU:
- * decisions are keyed by the IMS SKU exactly as the sheet shows it), a SKU listed twice (every row of it), a status that is not one of the four labels, a SKU
+ * decisions are keyed by the IMS SKU exactly as the sheet shows it), a SKU listed twice (every row of it), a status that is not one of the five labels, a SKU
  * this run does not load, and Archived for a SKU holding stock unless the override reason is filled (then applied and reported, WARNING
  * ARCHIVED_WITH_STOCK_OVERRIDE). Stock is held when ANY single figure is above zero or was not read: one Qoblex warehouse at generation or in this run's
  * stock-lots (never the sum, MED-2), the WooCommerce figure at generation and in this run's snapshot (taken for EVERY product IMS loads, by IMS SKU, also one that

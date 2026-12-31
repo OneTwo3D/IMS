@@ -4,7 +4,7 @@
  * Tabs: "Review" (the review set, with the two decision columns), "All products" (every row, for the SKU mapping check), "SKU mismatches" (one line per
  * flag), "Notes" (how to fill it in, what was and was not read), and a HIDDEN "_binding" tab (the sheet id and the generation digest the read-back
  * checks). Every text cell is an inline string and no cell is a formula (xlsx.ts); a row holding stock anywhere is filled yellow, the SKU cells of a
- * row with a SKU mismatch orange. The "New IMS status" column carries a drop-down restricted to the four owner statuses.
+ * row with a SKU mismatch orange. The "New IMS status" column carries a drop-down restricted to the five owner statuses.
  *
  * THE REVIEW TAB IS PROTECTED (#1122 R1 MED-4), without a password (a guard against accidents, not a lock: the spreadsheet's own menu lifts it): every cell is
  * locked except "New IMS status" and "Override reason" on the rows that can be decided, so a one-column sort, a cut and paste or a row insert that would move
