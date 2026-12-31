@@ -11,6 +11,7 @@ import {
   dateText,
   xeroComparisonSentence,
 } from '@/lib/domain/nightly-check/words'
+import { isLedgerNotComparedCode, ledgerNotComparedSentence } from '@/lib/domain/nightly-check/ledger-not-compared'
 
 /** What the last nightly check found, in plain words. Nothing is shown when it found nothing and every part of it ran. */
 export function NightlyCheckSection({ view }: { view: NightlyCheckView | null }) {
@@ -18,7 +19,10 @@ export function NightlyCheckSection({ view }: { view: NightlyCheckView | null })
   const { result, orderNames, productNames } = view
   const notChecked = [
     ...result.failed.map((domain) => `All checks of ${DOMAIN_TEXT[domain]}`),
-    ...new Set(result.notChecked.map((code) => NOT_CHECKED_TEXT[code] ?? UNKNOWN_PROBLEM_TEXT)),
+    ...new Set(result.notChecked.map((code) => {
+      const reason = result.notCheckedReasons?.[code]
+      return reason && isLedgerNotComparedCode(code) ? ledgerNotComparedSentence(code, reason) : NOT_CHECKED_TEXT[code] ?? UNKNOWN_PROBLEM_TEXT
+    })),
   ]
   if (result.comparisons.length + result.problemCount + result.warnings.length + notChecked.length === 0) return null
   return (
