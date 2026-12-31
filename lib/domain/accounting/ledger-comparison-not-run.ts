@@ -4,17 +4,34 @@
  */
 import { getAccountingSettingsFor, getActiveAccountingConnectorInfo, isAccountingConnectorConnected } from '@/lib/accounting'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
-import { LEDGER_NOT_COMPARED_CODES, ledgerNotComparedSentence, type LedgerComparisonName } from '@/lib/domain/nightly-check/ledger-not-compared'
+import { LEDGER_NOT_COMPARED_CODES, ledgerNotComparedSentence, XERO_CONNECTION_MISSING_CODE, XERO_CONNECTION_MISSING_SENTENCE, type LedgerComparisonName } from '@/lib/domain/nightly-check/ledger-not-compared'
 import type { AccountingInvariantFinding } from './invariants'
+
+/** False: sync switched off, or Xero writes held (IMS does not post yet). */
+async function isPostingSwitchedOn(connector: 'xero', now: Date): Promise<boolean> {
+  if (!(await getAccountingSettingsFor(connector)).syncEnabled) return false
+  const today = now.toISOString().slice(0, 10)
+  return xeroProducerSeamVerdict({ connector, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date: today }, now }).kind !== 'shadow'
+}
 
 /** False: no connector, not connected, sync switched off, or Xero writes held (IMS does not post yet, so there is nothing to compare). */
 export async function isLedgerComparisonExpected(now: Date = new Date()): Promise<boolean> {
   const connector = (await getActiveAccountingConnectorInfo())?.id
   if (!connector) return false
   if (!(await isAccountingConnectorConnected(connector))) return false
-  if (!(await getAccountingSettingsFor(connector)).syncEnabled) return false
-  const today = now.toISOString().slice(0, 10)
-  return xeroProducerSeamVerdict({ connector, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date: today }, now }).kind !== 'shadow'
+  return isPostingSwitchedOn(connector, now)
+}
+
+/**
+ * XERO IS MEANT TO BE POSTING AND THERE IS NO STORED CONNECTION (a disconnect, a restored database): the comparisons above read that as "not
+ * expected" and stay silent, and nothing else reports it. A failed refresh and a connection blocked by the allow-list keep their stored row and
+ * have their own alerts, so neither reaches here. NIGHTLY CHECK ONLY: the accounting report, and so the go-live gate and the reconciliation
+ * pack, do not carry it. INFO.
+ */
+export async function xeroConnectionMissingFindings(now: Date): Promise<AccountingInvariantFinding[]> {
+  const connector = (await getActiveAccountingConnectorInfo())?.id
+  if (connector !== 'xero' || (await isAccountingConnectorConnected(connector)) || !(await isPostingSwitchedOn(connector, now))) return []
+  return [{ severity: 'info', code: XERO_CONNECTION_MISSING_CODE, message: XERO_CONNECTION_MISSING_SENTENCE, details: {} }]
 }
 
 /**
