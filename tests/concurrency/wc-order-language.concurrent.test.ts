@@ -223,6 +223,43 @@ test('the language backfill translates a stored order once, keeps updatedAt, and
   assert.deepEqual(texts((await orderOf(db, ids[1]!)).lines), [[stored, null]])
 })
 
+test('the language backfill writes nothing of an order with a line changed after planning, and the next run does it', { skip }, async (t) => {
+  const db = await loadDb()
+  const { planOrderLanguageBackfill, applyOrderLanguageBackfill } = await import('@/lib/connectors/woocommerce/sync/order-language-backfill')
+  const w = await world(t, db)
+  const externalId = newExternalId()
+  w.externalIds.push(externalId)
+  const stored = 'Werkzeugkopfplatine &#8211; 2-pin, Schwarz'
+  const line = { productId: w.product.id, sku: w.product.sku, qty: 1, unitPriceForeign: 10, unitPriceBase: 10, totalForeign: 10, totalBase: 10 }
+  await db.salesOrder.create({
+    data: {
+      status: 'PROCESSING', currency: 'GBP', subtotalForeign: 20, totalForeign: 20, subtotalBase: 20, totalBase: 20,
+      shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: String(externalId) } },
+      lines: { create: [{ ...line, externalLineItemId: 1, description: stored }, { ...line, externalLineItemId: 2, description: stored }] },
+    },
+  })
+  const before = await orderOf(db, externalId)
+  const read = async () => ({ data: [{ id: externalId, lang: 'de_DE', line_items: [{ id: 1, name: stored }, { id: 2, name: stored }] }] })
+  const mine = async () => (await planOrderLanguageBackfill(read)).plans.filter((p) => p.orderId === before.id)
+  const plans = await mine()
+  assert.equal(plans[0]!.lines.length, 2)
+
+  // Between planning and writing, the second line gets the shop's text cleaned (the other one-off script does that).
+  const cleaned = 'Werkzeugkopfplatine – 2-pin, Schwarz'
+  await db.salesOrderLine.update({ where: { id: before.lines[1]!.id }, data: { description: cleaned } })
+  const first = await applyOrderLanguageBackfill(plans)
+  assert.deepEqual([first.orders, first.lines, first.skipped.map((s) => s.orderId)], [0, 0, [before.id]])
+  assert.match(first.skipped[0]!.reason, /a line changed/)
+  const untouched = await orderOf(db, externalId)
+  assert.equal(untouched.language, null)
+  assert.deepEqual(texts(untouched.lines), [[stored, null], [cleaned, null]], 'the line that had not changed is not written either')
+
+  assert.deepEqual(await applyOrderLanguageBackfill(await mine()), { orders: 1, lines: 2, skipped: [] })
+  const after = await orderOf(db, externalId)
+  assert.equal(after.language, 'de')
+  assert.deepEqual(texts(after.lines), [['Toolhead board - 2-pin, Black', cleaned], ['Toolhead board - 2-pin, Black', cleaned]])
+})
+
 test('the shop-text refresh writes only a text that is still the old import\'s', { skip }, async (t) => {
   const db = await loadDb()
   const { applyShopTextRefresh } = await import('@/lib/connectors/woocommerce/sync/shop-text-refresh-apply')

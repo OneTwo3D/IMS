@@ -28,3 +28,14 @@ export async function ledgerComparisonNotRunFindings(
   if (notRun.length === 0 || !(await isLedgerComparisonExpected())) return []
   return notRun.map(({ code, reason }) => ({ severity: 'info', code, message: ledgerNotComparedSentence(code, reason), details: { reason } }))
 }
+
+/**
+ * The Allocated Inventory check has its own "could not run" finding, a WARNING that the report always carries: the go-live gate, the preflight and
+ * the reconciliation pack read the report. Only the NIGHTLY CHECK leaves it off its list and its notification where no comparison is expected.
+ * If that question cannot be answered, the finding stays.
+ */
+export async function findingsForNightlyCheck<T extends { code: string }>(findings: T[], now: Date): Promise<T[]> {
+  const unavailable = (finding: T) => finding.code === 'allocated_inventory_check_unavailable'
+  if (!findings.some(unavailable) || (await isLedgerComparisonExpected(now).catch(() => true))) return findings
+  return findings.filter((finding) => !unavailable(finding))
+}

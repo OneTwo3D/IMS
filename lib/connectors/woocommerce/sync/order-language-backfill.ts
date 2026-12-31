@@ -94,32 +94,44 @@ export async function planOrderLanguageBackfill(read: ShopRead): Promise<{ plans
   return { plans, skipped }
 }
 
-/** Writes one order at a time under its lock, asking again whether its texts are held. */
+/** A planned line was no longer as planned: the transaction is rolled back, so nothing of the order is written and it is planned again. */
+class PlannedLineMoved extends Error {}
+
+/** Writes one order at a time under its lock, asking again whether its texts are held. An order is written whole or not at all. */
 export async function applyOrderLanguageBackfill(plans: OrderPlan[]): Promise<{ orders: number; lines: number; skipped: OrderSkip[] }> {
   let orders = 0
   let lines = 0
   const skipped: OrderSkip[] = []
   for (const plan of plans) {
-    await db.$transaction(async (tx) => {
-      await lockSalesOrder(tx, plan.orderId)
-      const order = await tx.salesOrder.findUnique({ where: { id: plan.orderId }, select: ORDER_SELECT })
-      if (!order || order.language !== null) return
-      const held = plan.lines.length > 0 ? await heldTextReason(tx, order) : null
-      if (held) {
-        skipped.push({ orderId: plan.orderId, reference: plan.reference, reason: held })
-        return
-      }
-      for (const change of plan.lines) {
-        const { count } = await tx.salesOrderLine.updateMany({
-          where: { id: change.lineId, orderId: plan.orderId, description: change.from, customerDescription: null },
-          data: { description: change.to, customerDescription: change.customerDescription },
-        })
-        lines += count
-      }
-      // updatedAt is kept: nothing about the order's goods changed, so the warehouse amendment sweep and an open edit form must not see a change.
-      await tx.salesOrder.update({ where: { id: plan.orderId }, data: { language: plan.language, updatedAt: order.updatedAt } })
+    try {
+      const written = await db.$transaction(async (tx) => {
+        await lockSalesOrder(tx, plan.orderId)
+        const order = await tx.salesOrder.findUnique({ where: { id: plan.orderId }, select: ORDER_SELECT })
+        if (!order || order.language !== null) return null
+        const held = plan.lines.length > 0 ? await heldTextReason(tx, order) : null
+        if (held) {
+          skipped.push({ orderId: plan.orderId, reference: plan.reference, reason: held })
+          return null
+        }
+        for (const change of plan.lines) {
+          const { count } = await tx.salesOrderLine.updateMany({
+            where: { id: change.lineId, orderId: plan.orderId, description: change.from, customerDescription: null },
+            data: { description: change.to, customerDescription: change.customerDescription },
+          })
+          if (count === 0) throw new PlannedLineMoved()
+        }
+        // updatedAt is kept: nothing about the order's goods changed, so the warehouse amendment sweep and an open edit form must not see a change.
+        await tx.salesOrder.update({ where: { id: plan.orderId }, data: { language: plan.language, updatedAt: order.updatedAt } })
+        return plan.lines.length
+      })
+      // Counted only once committed.
+      if (written === null) continue
       orders += 1
-    })
+      lines += written
+    } catch (error) {
+      if (!(error instanceof PlannedLineMoved)) throw error
+      skipped.push({ orderId: plan.orderId, reference: plan.reference, reason: 'a line changed after it was planned; nothing was written, run again' })
+    }
   }
   return { orders, lines, skipped }
 }
