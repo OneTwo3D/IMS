@@ -19,6 +19,7 @@ import { loadAllocatedInventoryGlReconciliation, loadStoredAllocatedOpenItem, sc
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
 import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-reconciliation'
+import { ledgerComparisonNotRunFindings } from '@/lib/domain/accounting/ledger-comparison-not-run'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
@@ -2495,6 +2496,9 @@ export async function runAccountingInvariantReport(options: {
       },
     })
   }
+
+  // A comparison above that could not run says so (where one is expected at all).
+  findings.push(...await ledgerComparisonNotRunFindings([['inventory', inventoryReconciliation], ['cogs', cogsReconciliation], ['transit', transitReconciliation]]))
 
   // Independent of the GL: the journals as queued against what the sub-ledger recorded for the same window. A GL reconciliation that
   // agrees proves the journal arrived with the sub-ledger's own figure; this names a sub-ledger gap (a posting site that records no row,

@@ -2,6 +2,7 @@
  * WooCommerce → IMS order import.
  */
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, eligibleExportZeroRates, isExportDestination, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { readShopOrderLanguage } from '@/lib/domain/sales/line-wording'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 
@@ -2542,7 +2543,7 @@ type FreshWcInvoiceInputs = {
 async function readFreshWcInvoiceInputs(wcOrder: WcFullOrder): Promise<{ ok: true; inputs: FreshWcInvoiceInputs } | { ok: false; code: 'currency' | 'store_credit' | 'coupons' }> {
   const currency = readWcOrderCurrency(wcOrder)
   if (currency === null) return { ok: false, code: 'currency' }
-  const mappedLines = [...(await mapWcLineItems(wcOrder.line_items, 1)), ...mapWcFeeLines(wcOrder.fee_lines)]
+  const mappedLines = [...(await mapWcLineItems(wcOrder.line_items, 1, readShopOrderLanguage(wcOrder.lang))), ...mapWcFeeLines(wcOrder.fee_lines)]
   const lineDiscountTotal = mappedLines.reduce((sum, line) => addMoney(sum, toDecimal(line.discountAmount)), toDecimal(0))
   const coupons = planWcOrderCoupons({
     couponLines: wcOrder.coupon_lines, orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency, baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode(),
@@ -2672,6 +2673,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     lines: mappedLines.map((l) => ({
       description: l.description, quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount > 0 ? roundDecimalNumber(l.discountAmount, 4) : 0,
       untaxedFee: l.isFeeLine === true && l.forceNoTax === true, markedFee: l.isFeeLine === true && l.wclcFeeKind != null,
+      alsoDescribedAs: [l.customerDescription, l.shopName],
     })),
     shippingAmount: amounts.shippingAmount, discountAmount: amounts.discountAmount, orderTotal: String(wcOrder.total ?? ''), currency,
   }
@@ -3901,7 +3903,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
 
     // Line items (each one may carry its own externalTaxRateId)
     const mappedLines = [
-      ...(await mapWcLineItems(wcOrder.line_items, fxRate)),
+      ...(await mapWcLineItems(wcOrder.line_items, fxRate, readShopOrderLanguage(wcOrder.lang))),
       ...mapWcFeeLines(wcOrder.fee_lines),
     ]
 
@@ -4153,6 +4155,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         giftCard: l.giftCard ?? (l.externalLineItemId != null ? giftCardAnswers.get(l.externalLineItemId) ?? null : null),
         sku: l.sku,
         description: l.description,
+        customerDescription: l.customerDescription ?? null,
         qty: l.qty,
         unitPriceForeign: l.unitPriceForeign,
         unitPriceBase,
@@ -4254,6 +4257,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         data: {
           externalOrderNumber: wcOrder.number,
           orderNumber,
+          language: readShopOrderLanguage(wcOrder.lang),
           // o3d-k26m.1: persist WooCommerce's own invoice number so IMS shows, prints and posts
           // the same document number the customer's PDF already carries. Left null when the PDF
           // plugin has not numbered the invoice yet — a null here is the honest record that no

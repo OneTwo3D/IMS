@@ -11,6 +11,7 @@
  * on the whole sync (its WooCommerce client, its db reads), which in turn is what forces a test double
  * to stand in for this pure function and get it subtly wrong.
  */
+import { cleanShopName } from '@/lib/products/shop-name'
 import type { WcRefundLineItem } from './types'
 
 export function refundedOrderLineId(rl: WcRefundLineItem): number {
@@ -46,7 +47,8 @@ export function refundedFeeItemId(fee: WcRefundFeeLineLike): number | null {
  */
 export function matchRefundedFeeLines(feeLines: readonly WcRefundFeeLineLike[], orderLines: readonly FeeMatchOrderLine[]): Array<string | null> {
   const used = new Set<string>()
-  const name = (value: string | null | undefined) => (value ?? '').trim().toLowerCase()
+  // Names are compared cleaned on BOTH sides (the stored fee text is cleaned at import; an older one holds the shop's HTML codes).
+  const name = (value: string | null | undefined) => cleanShopName(value).toLowerCase()
   const feeShaped = orderLines.filter((line) => line.productId === null && line.externalLineItemId === null)
   const orderHasStoredFeeIds = feeShaped.some((line) => line.externalFeeItemId != null)
   return feeLines.map((fee) => {
@@ -57,7 +59,7 @@ export function matchRefundedFeeLines(feeLines: readonly WcRefundFeeLineLike[], 
     } else {
       const wanted = name(fee.name)
       if (wanted === '') return null
-      const sameName = feeShaped.filter((line) => name(line.description) === wanted)
+      const sameName = feeShaped.filter((line) => name(line.description) === wanted || (line.description ?? '').trim().toLowerCase() === wanted)
       target = sameName.length === 1 ? sameName[0]! : null
     }
     if (target === null || used.has(target.id)) return null

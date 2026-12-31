@@ -102,6 +102,8 @@ export type WcFullOrder = {
   version: string
   status: string
   currency: string
+  /** The language the order was placed in (Polylang for WooCommerce), e.g. "de". */
+  lang?: string
   date_created: string
   date_created_gmt: string
   date_modified: string
