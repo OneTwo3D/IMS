@@ -19,7 +19,7 @@ const activeAdmins = (tx: Prisma.TransactionClient) => tx.user.findMany({ where:
 
 /** One notice for each of them, in the transaction that records that they were told. */
 async function tellAdmins(tx: Prisma.TransactionClient, admins: { id: string }[], title: string, message: string): Promise<void> {
-  for (const admin of admins) await notifyInTransaction(tx, { userId: admin.id, type: 'warning', title, message, actionUrl: '/sync/exceptions' })
+  for (const admin of admins) await notifyInTransaction(tx, { userId: admin.id, type: 'warning', title, message, actionUrl: '/sync/exceptions#cart-checkouts' })
 }
 
 /**

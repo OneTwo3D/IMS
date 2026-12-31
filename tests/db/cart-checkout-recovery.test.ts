@@ -246,6 +246,7 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
     assert.deepEqual([made.status, made.lastErrorCode, made.attentionToldAt !== null], ['PAID', 'invoice_not_queued', true])
     const told = await notices()
     assert.deepEqual(told.map((n) => n.userId).sort(), admins.map((a) => a.id).sort())
+    assert.deepEqual([...new Set(told.map((n) => n.actionUrl))], ['/sync/exceptions#cart-checkouts'])
     for (const n of told) {
       assert.ok(n.message.includes(c.id))
       assert.ok(!n.message.includes(c.address) && !n.message.includes('Ada'), n.message)
