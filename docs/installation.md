@@ -6567,6 +6567,7 @@ The installer generates an nginx configuration at `/etc/nginx/sites-available/on
 - Additional hardening headers (Permissions-Policy, COOP, CORP) and `server_tokens off`
 - Client upload limit of 20 MB
 - Extended timeouts for long-running requests (PDF generation, imports)
+- Response header buffers of 16 KB (`proxy_buffer_size 16k; proxy_buffers 8 16k;` in `location /`): nginx reads all response headers into one buffer, 4 KB by default, and answers 502 or 503 when a CSV export's do not fit. Any other reverse proxy put in front of the app, and an nginx site installed before this setting, needs the same
 - Dedicated location block for webhook endpoints
 
 ## Host Security

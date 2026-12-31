@@ -27,6 +27,7 @@ import {
 } from './product-permanent-conflicts'
 import { wcFetch, wcPut, WC_PAGINATION_UNKNOWN, MAX_WC_PAGE_WALK_PAGES, describeWcPageWalkCeilingStall } from '../api'
 import { ensureWcCategoryTreeMirrored, resolveImsCategoryId } from './category-mirror'
+import { getWcSourceLanguage, readWcLanguage } from './shop-language'
 import { isPermanentProductSyncConflict, WcVariationLimitExceededError } from './product-sync-errors'
 import {
   WC_PRODUCT_WRITE_LOCK_NAMESPACE,
@@ -909,6 +910,9 @@ async function persistMappingIfVersionMatches(
 type ExcludedVariationCounter = { count: number; skus?: Set<string> }
 
 /** Thrown inside the write transaction to abandon it (nothing has been written yet) when the parent SKU is excluded from the pull. */
+/** Thrown inside the import transaction where the pull would CREATE a product from a shop product of another language: nothing is written. */
+class WcProductOtherLanguageSignal extends Error {}
+
 class WcProductPullExcludedSignal extends Error {
   constructor() {
     super('WooCommerce product pull: SKU is on the excluded list')
@@ -929,7 +933,7 @@ export async function syncWcProductToIms(
   observedVersion?: string,
   /** Collects (normalised) every SKU not created because it is on the pull-exclusion list, whatever this call then returns. */
   skippedSkus?: Set<string>,
-): Promise<{ success: boolean; error?: string; permanent?: boolean; /** The parent was not created because its SKU is on the operator's pull-exclusion list. */ excluded?: boolean; /** Variations not created because their SKU is on that list. */ excludedVariations?: number }> {
+): Promise<{ success: boolean; error?: string; permanent?: boolean; /** The parent was not created because its SKU is on the operator's pull-exclusion list. */ excluded?: boolean; /** Variations not created because their SKU is on that list. */ excludedVariations?: number; /** The parent was not created because it is a translation: not of the shop's source language. */ otherLanguage?: boolean }> {
   try {
     const sku = asTrimmedString(wcProduct.sku)
     if (!sku) return { success: true } // skip products without SKU
@@ -948,6 +952,11 @@ export async function syncWcProductToIms(
     if (observedVersion !== undefined && observedVersion !== syncVersion) {
       throw new WcSettingsVersionChangedError(observedVersion, syncVersion)
     }
+
+    // A product of another language than the shop's source language is a translation: it is never CREATED in the
+    // IMS. What an existing row gets from it is unchanged. A shop without translations sends no language.
+    const language = readWcLanguage(wcProduct.lang)
+    const otherLanguage = language !== null && language !== await getWcSourceLanguage()
 
     // --- Shared field extraction ---
     const description = cleanShopDescription(wcProduct.short_description || wcProduct.description)
@@ -983,12 +992,20 @@ export async function syncWcProductToIms(
     let imsCategoryId: string | null | undefined
     if (wcCategories.length > 0) {
       const mirror = await ensureWcCategoryTreeMirrored(pinnedCreds, syncVersion)
-      if (mirror) imsCategoryId = resolveImsCategoryId(wcCategories, wcProduct.meta_data, mirror)
+      if (mirror) {
+        imsCategoryId = resolveImsCategoryId(wcCategories, wcProduct.meta_data, mirror)
+        // Nothing resolved only because a term has no source-language term to stand for it: leave the category alone.
+        if (imsCategoryId === null && wcCategories.some((c) => mirror.unmapped?.has(c.id))) imsCategoryId = undefined
+      }
     }
 
     // --- Remote reads: ALL of them, before anything is written (o3d-uh2) ---
     // A variations page that fails throws from here, leaving the catalog untouched.
     const isVariable = wcProduct.type === 'variable' && wcProduct.variations?.length > 0
+    // A translation that is not in IMS is not created, so its variations are not read either: a failed read would hold up the pull for nothing.
+    if (isVariable && otherLanguage && !isWcProductPullExcluded(pullExclusions, sku) && !(await db.product.findFirst({ where: { sku }, select: { id: true } }))) {
+      return { success: true, otherLanguage: true }
+    }
     const variations = isVariable ? await fetchAllWcVariations(wcProduct.id, pinnedCreds) : []
 
     const variationAttrs = Array.isArray(wcProduct.attributes)
@@ -1351,6 +1368,7 @@ export async function syncWcProductToIms(
             skippedSkus?.add(normaliseExcludedSku(sku))
             throw new WcProductPullExcludedSignal()
           }
+          if (otherLanguage) throw new WcProductOtherLanguageSignal()
           const created = await tx.product.create({
             data: {
               sku,
@@ -1448,6 +1466,7 @@ export async function syncWcProductToIms(
               pullExclusions,
               excludedVariationCounter,
               storableGtin,
+              otherLanguage,
             ),
           )
         }
@@ -1593,6 +1612,7 @@ export async function syncWcProductToIms(
     return { success: true, ...(excludedVariationCounter.count > 0 ? { excludedVariations: excludedVariationCounter.count } : {}) }
   } catch (e) {
     if (e instanceof WcProductPullExcludedSignal) return { success: true, excluded: true }
+    if (e instanceof WcProductOtherLanguageSignal) return { success: true, otherLanguage: true }
     const permanent = isPermanentProductSyncConflict(e)
     await db.shoppingSyncLog.create({
       data: {
@@ -2034,6 +2054,8 @@ async function applyVariations(
   excludedVariationCounter: ExcludedVariationCounter,
   /** The variation's GTIN, or null (and a warning) when another product has its other spelling. */
   storableGtin: (code: string, productId: string | null, rowSku: string) => Promise<string | null>,
+  /** The parent is a translation: none of its variations is created (an existing row is still updated). */
+  otherLanguage: boolean,
 ): Promise<WcProductStructureConflict[]> {
   const conflicts: WcProductStructureConflict[] = []
   const variationContent: Array<{ productId: string; source: Parameters<typeof storeWcProductContent>[2] }> = []
@@ -2288,6 +2310,8 @@ async function applyVariations(
       // would write the first sibling's fresh description/image straight back out again.
       existingBySku.set(sku, { ...existing, ...updateData } as typeof existing)
     } else {
+      // Under a parent of another language (see syncWcProductToIms): a translation's variation is not created.
+      if (otherLanguage) continue
       if (isWcProductPullExcluded(pullExclusions, sku)) {
         excludedVariationCounter.count++
         excludedVariationCounter.skus?.add(normaliseExcludedSku(sku))
@@ -2947,6 +2971,8 @@ export async function syncAllWcProducts(
   }
   /** Parents and variations the pull declined to create because their SKU is on `wc_product_pull_excluded_skus`. */
   let excludedSkipped = 0
+  /** Products the pull declined to create because they are translations (another language than the source). */
+  let otherLanguageSkipped = 0
   const importProduct = async (product: WcFullProduct) => {
     if (!product.sku) {
       processedProducts++
@@ -2966,6 +2992,9 @@ export async function syncAllWcProducts(
       // On the operator's never-create list and not in IMS: counted as skipped, never an error, so it cannot hold the cursor.
       result.skipped++
       excludedSkipped++
+    } else if (r.success && r.otherLanguage) {
+      result.skipped++
+      otherLanguageSkipped++
     } else if (r.success) {
       excludedSkipped += r.excludedVariations ?? 0
       result.synced++
@@ -3012,6 +3041,14 @@ export async function syncAllWcProducts(
       entityType: 'SYNC', action: 'wc_product_pull_excluded_skipped', tag: 'sync', level: 'INFO',
       description: `WooCommerce product pull: ${excludedSkipped} product(s) or variation(s) not created because their SKU is on the excluded list`,
       metadata: { mode, count: excludedSkipped },
+      resolveUser: false,
+    })
+  }
+  if (otherLanguageSkipped > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_pull_other_language_skipped', tag: 'sync', level: 'INFO',
+      description: `WooCommerce product pull: ${otherLanguageSkipped} product(s) not created because they are not in the shop's source language`,
+      metadata: { mode, count: otherLanguageSkipped },
       resolveUser: false,
     })
   }

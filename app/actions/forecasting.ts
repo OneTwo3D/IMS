@@ -21,6 +21,8 @@ import {
   type ReorderPoSkip,
 } from '@/lib/domain/purchasing/reorder-po-planning'
 import { growthForCarry } from '@/lib/domain/inventory/forecast-growth'
+import { splitBundleSales } from '@/lib/domain/inventory/bundle-demand'
+import { loadBundleRecipes } from '@/lib/products/bundle-availability'
 import type { StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
 import { ProductType } from '@/app/generated/prisma/client'
 import { refuseRestrictedDestination } from '@/lib/domain/purchasing/po-warehouse-eligibility'
@@ -222,7 +224,8 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
   const products = await db.product.findMany({
     where: {
       lifecycleStatus: { in: REORDER_ELIGIBLE_PRODUCT_STATUSES },
-      type: { notIn: ['VARIABLE', 'NON_INVENTORY'] },
+      // A bundle (KIT) is never bought or made: its sales are demand for its parts, below.
+      type: { notIn: ['VARIABLE', 'NON_INVENTORY', 'KIT'] },
       ...(options.supplierId ? { preferredSupplierId: options.supplierId } : {}),
     },
     select: {
@@ -239,16 +242,24 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
       type: 'SALE_DISPATCH',
       createdAt: { gte: priorStart },
     },
-    select: { productId: true, qty: true, createdAt: true },
+    select: { productId: true, qty: true, createdAt: true, product: { select: { type: true } } },
     orderBy: { createdAt: 'asc' },
   })
+  const bundleIds = movements.filter((m) => m.product?.type === 'KIT').map((m) => m.productId)
+  const { recipes: bundleRecipes } = await loadBundleRecipes(db, bundleIds)
 
   // Group movements by product
   const movementsByProduct = new Map<string, { qty: number; date: Date }[]>()
+  // In date order, bundle sales split in place: the first entry of a list is that product's first sale.
   for (const m of movements) {
-    const list = movementsByProduct.get(m.productId) ?? []
-    list.push({ qty: Number(m.qty), date: m.createdAt })
-    movementsByProduct.set(m.productId, list)
+    const sold = m.product?.type === 'KIT'
+      ? splitBundleSales([m], bundleRecipes).parts.map((part) => ({ productId: part.partId, qty: part.qty }))
+      : [m]
+    for (const { productId, qty } of sold) {
+      const list = movementsByProduct.get(productId) ?? []
+      list.push({ qty: Number(qty), date: m.createdAt })
+      movementsByProduct.set(productId, list)
+    }
   }
 
   // 3. Calculate avg lead time per supplier from PO history
