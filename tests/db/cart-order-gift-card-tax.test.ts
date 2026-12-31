@@ -343,6 +343,27 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   })
 
+  // The mark has three values: a webshop order's goods are stored as NO, not left unsaid, and its card is credited where its recorded invoice line was booked.
+  await t.test('a refunded card goes back to the account of its invoice line whatever the setting says now, and goods are stored as no', async () => {
+    const { isStampedGiftCardLine } = await import('@/lib/domain/accounting/gift-card-lines')
+    const key = 'xero_store_credit_sold_account'
+    for (const [country, posted] of [['GB', true], ['US', false]] as const) {
+      const made = await ordered({ country })
+      if (posted) await post(made)
+      const stored = made.order.lines.filter((l) => l.productId !== null)
+      assert.deepEqual(stored.map((l) => [l.productId === made.card.productId, l.giftCard, isStampedGiftCardLine(made.order.euVatRegimeBasis, l)]).sort(), [[false, false, false], [true, true, true]], country)
+      const before = (await db.setting.findUniqueOrThrow({ where: { key } })).value
+      await db.setting.update({ where: { key }, data: { value: '855' } })
+      try {
+        onNoVat(await refund(made, [share(made.card, 1)], `${country}: card after the account moved`), [25])
+        const goods = await refund(made, [share(made.goods, 1)], `${country}: goods after the account moved`)
+        assert.deepEqual([cardsOf(goods), goods.lines.map((l) => l.accountCode).filter((code) => code === '850' || code === '855')], [[], []])
+      } finally {
+        await db.setting.update({ where: { key }, data: { value: before } })
+      }
+    }
+  })
+
   await t.test('the revenue deferral leaves the card of a webshop order out: it was never in Sales', async () => {
     const { computeDailyBatchA1A2Preview } = await import('@/lib/domain/accounting/daily-batch-preview')
     const before = (await computeDailyBatchA1A2Preview()).groupA1.totalRevenue
@@ -526,6 +547,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
         const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
         assert.deepEqual([after.totalForeign.toFixed(2), after.taxForeign.toFixed(2)], [made.order.totalForeign.toFixed(2), made.order.taxForeign.toFixed(2)], what)
         assert.equal(after.lines.find((l) => l.productId === made.card.productId)!.taxRateId, made.card.taxRateId, `${what}: the card line's stored rate`)
+        assert.equal(after.lines.find((l) => l.productId === made.goods.productId)!.giftCard, false, `${what}: the goods stay stored as no`)
         // As the sync would confirm it.
         await db.accountingSyncLog.update({ where: { id: update.id }, data: { status: 'SYNCED', externalTransactionId: `inv-${made.order.id}`, syncedAt: new Date() } })
       }
