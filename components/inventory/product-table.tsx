@@ -82,6 +82,7 @@ const STATUS_LABELS: Record<ProductLifecycleStatus, string> = {
   ACTIVE: 'Active',
   EOL: 'End of life',
   ARCHIVED: 'Archived',
+  COMPONENT: 'Component',
 }
 
 const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
@@ -89,6 +90,7 @@ const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 
   ACTIVE: 'default',
   EOL: 'secondary',
   ARCHIVED: 'outline',
+  COMPONENT: 'secondary',
 }
 
 export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null }: Props) {

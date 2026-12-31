@@ -2,6 +2,7 @@
 
 import { Card } from '@/components/ui/card'
 import { useRouter, useSearchParams } from 'next/navigation'
+import { useEffect } from 'react'
 import { SyncClient } from './sync-client'
 import { WMS_PANEL_ENTRIES, WmsSyncPanel, listWmsIntegrationCards } from './wms-sync-panel'
 import { AccountingConnectorPanel, isAccountingConnectorUiId } from './accounting-connector-panel'
@@ -142,6 +143,12 @@ export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappin
   const router = useRouter()
   const searchParams = useSearchParams()
   const requestedConnector = searchParams.get('connector')
+  // A link from a count names the section holding it. The panels below open the right tab from the same
+  // parameter during render, and a parent's effect runs after theirs, so the element is there by now.
+  const shownSection = searchParams.get('show')
+  useEffect(() => {
+    if (shownSection) document.getElementById(shownSection)?.scrollIntoView({ block: 'start' })
+  }, [shownSection, requestedConnector])
   const activeConnector = (
     requestedConnector === 'woocommerce' && !pluginState.woocommerce
   ) || (

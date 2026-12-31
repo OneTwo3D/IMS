@@ -12,7 +12,7 @@ The main inventory page displays all products in a searchable, filterable table.
 - **Search** -- Type a SKU, product name, or barcode to find products instantly.
 - **Filter by Type** -- Narrow the list to a specific product type (Simple, Variable, Kit / Bundle, Bill of Materials, Non-Inventory). The **Type** column also tells you where a product sits: **Variant parent** (a Variable product), **Variant child** (an ordinary variant), **Variant child (Kit)** or **Variant child (BOM)** (a Kit or BOM generated under a Variable parent), and plain **Kit** or **BOM** for a standalone bundle or manufactured product.
 - **Filter by Category** -- Show only products in one reporting category.
-- **Filter by Lifecycle Status** -- Show products in a specific lifecycle state: **Draft**, **Active**, **EOL** (end of life), or **Archived**. See [Lifecycle Status](#lifecycle-status) below for what each state means.
+- **Filter by Lifecycle Status** -- Show products in a specific lifecycle state: **Draft**, **Active**, **EOL** (end of life), **Archived** or **Component**. See [Lifecycle Status](#lifecycle-status) below for what each state means.
 - **Filter by Preferred Supplier** -- Show only products linked to a specific supplier. Useful for supplier-scoped reorder planning.
 
 ### Bulk Actions
@@ -503,7 +503,7 @@ Every time stock comes in, a new FIFO cost layer is created recording the wareho
 
 ## Lifecycle Status
 
-Every product has a lifecycle status that controls whether it can be sold, purchased, and what's expected of it in reorder planning. The four states form a typical lifecycle:
+Every product has a lifecycle status that controls whether it can be sold, purchased, and what's expected of it in reorder planning. Draft, Active, EOL and Archived form a typical lifecycle; Component is for parts you never sell on their own:
 
 | Status | Sellable? | Purchasable? | Appears in reorder forecasts? | Typical use |
 |---|---|---|---|---|
@@ -511,6 +511,7 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 | **Active** | Yes | Yes | Yes | The normal operating state. The product is live and re-orderable. |
 | **EOL** (End of Life) | Yes (from existing stock) | **No** | **No** | The product is being sold off. Existing stock can be sold; no more can be purchased; reorder forecasts skip it. |
 | **Archived** | No | No | No | The product is fully withdrawn. Set when EOL stock is exhausted (auto), or set manually to remove from active workflows. |
+| **Component** | No | Yes | Yes | A part that is never sold on its own. You can buy, count, move and use it in kits and assemblies. |
 
 ### Automatic transitions
 
@@ -520,7 +521,7 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 
 ### Variations follow their parent
 
-While a variable product is **Active**, each of its variations (including Kit and BOM variations) shows its own status. While the parent is **Draft**, **EOL** or **Archived**, every variation shows the parent's status and behaves as that status: in lists, filters, stock sync, sales, purchasing and forecasts.
+While a variable product is **Active**, each of its variations (including Kit and BOM variations) shows its own status. While the parent is **Draft**, **EOL**, **Archived** or **Component**, every variation shows the parent's status and behaves as that status: in lists, filters, stock sync, sales, purchasing and forecasts.
 
 - A variation's own status is kept. It applies again when the parent is set back to **Active**.
 - The edit form of a variation shows and changes its **own** status, also while the parent overrides it. A note under the field says which status is shown at the moment and why.
@@ -535,33 +536,46 @@ While a variable product is **Active**, each of its variations (including Kit an
 - **Setting up a new SKU?** Start as Draft. Switch to Active when the listing is ready.
 - **Phasing out a product?** Set to EOL. The system will keep selling existing stock and won't surface it in reorder suggestions. It auto-archives when stock and incoming supply hit zero.
 - **Product is fully discontinued?** Set to Archived directly. (If stock is non-zero, you may want to write it off first.)
+- **A part you only use inside kits or assemblies, and never sell by itself?** Set to Component.
+
+### Component products
+
+A Component behaves like a Draft: it cannot be put on a sales order or chosen as an exchange item, and it can be purchased, reordered, counted, moved and used in kits and assemblies. Its stock is sent to the shop as for a Draft. It differs from a Draft in these ways:
+
+- **The shop never changes it.** A WooCommerce import leaves it a Component, whether the shop shows it as published or draft.
+- **It is switched off in the shop**, as described in [Archiving and Component switch the product off in the shop](#archiving-and-component-switch-the-product-off-in-the-shop). If the shop later shows it as published, IMS switches it off again and notes this in the product's activity log.
+- **The dashboard's low-stock and out-of-stock counts include it.** It is not counted as an active product.
+- It is never archived automatically.
+
+To see which products might be Components, your administrator can run `scripts/list-component-suggestions.ts`. It lists products that are used in a kit or assembly, are Draft or under a parent that is not Active, and have never been sold on their own. It only prints the list; nothing is changed.
 
 ### Lifecycle status on bulk import
 
-The CSV import template includes a `lifecycleStatus` column. For first-time bulk imports, set to **Draft** if you want to review the catalogue before going live, or **Active** if everything is publish-ready. Do not use EOL/Archived for fresh imports.
+The CSV import template includes a `lifecycleStatus` column. For first-time bulk imports, set to **Draft** if you want to review the catalogue before going live, or **Active** if everything is publish-ready. Do not use EOL/Archived for fresh imports. Use **Component** for parts you never sell on their own.
 
 For a variation, the `lifecycleStatus` column in an import or export is its **own** status, not the one it currently shows because of its parent. An exported file can therefore be imported again without overwriting own statuses.
 
 ### Lifecycle status and WooCommerce
 
-When a product is imported from WooCommerce, **Published** makes it Active and anything else makes it Draft. A product set to **EOL** or **Archived** in IMS keeps that status until it is changed in IMS; publishing it in the shop does not revive it. For a variation this applies to its own status.
+When a product is imported from WooCommerce, **Published** makes it Active and anything else makes it Draft. A product set to **EOL**, **Archived** or **Component** in IMS keeps that status until it is changed in IMS; publishing it in the shop does not revive it. For a variation this applies to its own status.
 
-### Archiving switches the product off in the shop
+### Archiving and Component switch the product off in the shop
 
-Setting a product to **Archived** (on the product page, by CSV import or bulk edit, or by the automatic archive) switches it off in WooCommerce. Only the status is written there, never the name, price, barcode or content, and this does not depend on the product sync **direction**. It does need product sync to be switched on.
+Setting a product to **Archived** (on the product page, by CSV import or bulk edit, or by the automatic archive) or to **Component** (on the product page, or by CSV import or bulk edit) switches it off in WooCommerce. A product the shop has never had is not created or changed there. Only the status is written there, never the name, price, barcode or content, and this does not depend on the product sync **direction**. It does need product sync to be switched on.
 
 This is the only way IMS changes a status in the shop. The **IMS to WooCommerce** product push sends no status, so changing a product between **Draft** and **Active** in IMS changes nothing in the shop: publish or unpublish it there. Where WooCommerce products are also imported (direction *WC to IMS* or *Both*), the next import sets Draft or Active from the shop again.
 
 | In IMS | In the shop |
 |---|---|
-| A product without a parent, or a variable product, set to **Archived** | the product becomes a **draft**; its variations are left as they are |
-| A variation set to **Archived** under an **Active** parent | the variation becomes **private** |
-| A variation that shows Archived only because its parent is Archived | nothing |
+| A product without a parent, or a variable product, set to **Archived** or **Component** | the product becomes a **draft**; its variations are left as they are |
+| A variation set to **Archived** or **Component** under an **Active** parent | the variation becomes **private** |
+| A variation that shows Archived or Component only because its parent does | nothing |
 | **End of life** or **Draft** | nothing |
 | Back to **Active** | **published** again, but only if IMS itself had switched it off |
 
-- A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on.
-- A variation set to Archived while its parent is not Active becomes private when the parent is Active again.
+- A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on (except that a published Component is switched off again).
+- A **Component** that the shop shows as published again is switched off again. (An archived product you publish in the shop by hand stays published.)
+- A variation set to Archived or Component while its parent is not Active becomes private when the parent is Active again.
 - A product that is already not published in the shop is left as it is.
 - If the shop no longer has the product under its stored ID, IMS finds it by SKU. If it is not there either, nothing is changed and the activity log says so.
 - The language copies of the product are followed by the shop's own translation plugins; IMS writes the original only. A translation that was edited while it was off is not published again automatically: check the languages after bringing a product back.

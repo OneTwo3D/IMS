@@ -15,7 +15,7 @@ import { buildProductCsvTemplate } from '@/lib/products/csv-roundtrip/template'
 import type { ProductListFilter } from '@/lib/products/list-filter'
 
 const PRODUCT_TYPES = new Set(['ALL', 'SIMPLE', 'VARIABLE', 'VARIANT', 'KIT', 'BOM', 'NON_INVENTORY'])
-const LIFECYCLES = new Set(['ALL', 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'])
+const LIFECYCLES = new Set(['ALL', 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'])
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
