@@ -2390,9 +2390,10 @@ async function markWcGiftCardLines(wcOrderId: number | string, mappedLines: Awai
   const answers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrderId))
   for (const line of mappedLines) {
     const giftCard = line.giftCard ?? (line.externalLineItemId != null ? answers.get(line.externalLineItemId) : undefined)
-    if (giftCard !== true) continue
-    line.giftCard = true
-    if (line.taxForeign <= 0.000001) line.giftCardNoTax = true
+    if (giftCard === undefined) continue
+    // "Not a gift card" is stored like the shop's own "no" (`false`), never left as "nobody said".
+    line.giftCard = giftCard
+    if (giftCard && line.taxForeign <= 0.000001) line.giftCardNoTax = true
   }
 }
 

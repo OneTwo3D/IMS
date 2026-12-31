@@ -8,6 +8,8 @@ import test from 'node:test'
 import {
   GIFT_CARD_SOLD_ACCOUNT_SETTING, giftCardLinesProblem, giftCardSoldAccountCode, giftCardSoldAccountProblem, refundedGiftCardAccount,
 } from '../../lib/domain/accounting/gift-card-sold-account'
+import { invoicedLineAccount } from '../../lib/domain/sales/invoiced-gift-card-lines'
+import { giftCardAccountsOf } from '../../lib/domain/sales/posted-invoice-tax-codes'
 import { goodsRefundsOf, revenueBearingLines, revenueDeferralAmount, revenueDeferralGrossAmount } from '../../lib/domain/accounting/daily-batch-discount-fence'
 import { applyEuVatTreatment } from '../../lib/domain/accounting/eu-vat-treatment'
 
@@ -31,20 +33,44 @@ test('a document is refused for a card without an account or with VAT; one that 
   assert.equal(giftCardLinesProblem([{ giftCard: true, name: 'Card', tax: 0 }], ACCOUNTS), null)
 })
 
-test('a refunded card goes back to the account its invoice used', () => {
-  const base = { invoicePosted: true, recordPending: false, queuedAccounts: null, accounts: ACCOUNTS }
+const CARD = { productId: 'p1', sku: 'CARD', description: 'Gift card', qty: 1, unitPriceForeign: 50 }
+const posted = (...lines: Array<Record<string, unknown>>) => ({ giftCardAccounts: giftCardAccountsOf(lines), recordedLines: lines })
+const marked = (accountCode: string) => ({ itemCode: 'CARD', quantity: 1, unitAmount: 50, accountCode, taxType: 'NONE', noTaxKind: 'gift-card-no-tax' })
+const unmarked = (accountCode: string) => ({ itemCode: 'CARD', quantity: 1, unitAmount: 50, accountCode, taxType: 'NONE' })
+const WIDGET = { itemCode: 'WIDGET', quantity: 1, unitAmount: 100, accountCode: '201', taxType: 'OUTPUT2' }
+
+test('a refunded card goes back to the account its invoice line was put on', () => {
+  const base = { invoicePosted: true, recordPending: false, queued: null, refundedLines: [CARD], accounts: ACCOUNTS }
+  assert.deepEqual(refundedGiftCardAccount({ ...base, posted: posted(marked('817')) }), { account: '817' })
   assert.deepEqual(refundedGiftCardAccount({ ...base, posted: { giftCardAccounts: ['817'] } }), { account: '817' })
-  assert.deepEqual(refundedGiftCardAccount({ ...base, posted: {} }), { account: '200' }, 'an invoice from before this rule booked the card to Sales')
-  for (const posted of [{ giftCardAccounts: ['816', '817'] }, null]) {
-    const result = refundedGiftCardAccount({ ...base, posted })
-    assert.ok('problem' in result && result.handPost === true)
+  assert.deepEqual(refundedGiftCardAccount({ ...base, posted: posted(WIDGET, unmarked('190')) }), { account: '190', ordinarySale: true },
+    'an invoice from before this rule: its own Sales account, not the one set now')
+  for (const record of [posted(marked('816'), marked('817')), posted(WIDGET), {}, posted(unmarked('')), null]) {
+    const result = refundedGiftCardAccount({ ...base, posted: record })
+    assert.ok('problem' in result && result.handPost === true, JSON.stringify(record))
   }
   const pending = refundedGiftCardAccount({ ...base, posted: null, recordPending: true })
   assert.ok('problem' in pending && pending.handPost === undefined, 'a retry can succeed once the update has posted')
   const unposted = { ...base, invoicePosted: false, posted: null }
-  assert.deepEqual(refundedGiftCardAccount({ ...unposted, queuedAccounts: ['817'] }), { account: '817' })
+  const queued = (...lines: Array<Record<string, unknown>>) => ({ ...unposted, queued: posted(...lines) })
+  assert.deepEqual(refundedGiftCardAccount(queued(marked('817'))), { account: '817' })
+  assert.deepEqual(refundedGiftCardAccount(queued(unmarked('190'))), { account: '190', ordinarySale: true })
+  assert.deepEqual(refundedGiftCardAccount(queued(marked(''))), { account: '816' })
+  const unplaced = refundedGiftCardAccount(queued(WIDGET))
+  assert.ok('problem' in unplaced && unplaced.handPost === undefined)
   assert.deepEqual(refundedGiftCardAccount(unposted), { account: '816' })
   assert.ok('problem' in refundedGiftCardAccount({ ...unposted, accounts: { salesAccount: '200' } }))
+})
+
+test('the recorded line of a card is found by SKU, else description, else (record compacted) price and quantity; never guessed', () => {
+  const custom = { productId: null, sku: null, description: 'Voucher', qty: 1, unitPriceForeign: 50 }
+  const line = (over: Record<string, unknown>) => ({ quantity: 1, unitAmount: 50, accountCode: '190', taxType: 'NONE', ...over })
+  assert.deepEqual(invoicedLineAccount([line({ description: 'Voucher' })], custom), { account: '190', marked: false })
+  assert.deepEqual(invoicedLineAccount([line({}), WIDGET], custom), { account: '190', marked: false })
+  assert.equal(invoicedLineAccount([line({ description: 'Something else' })], custom), null)
+  assert.equal(invoicedLineAccount([line({}), line({ accountCode: '191' })], custom), null)
+  assert.equal(invoicedLineAccount([line({ noTaxKind: 'fee-no-tax' })], custom), null)
+  assert.deepEqual(invoicedLineAccount([line({ itemCode: 'CARD', unitAmount: 25, accountCode: '191' }), line({ itemCode: 'CARD' })], CARD), { account: '190', marked: false })
 })
 
 type Line = { totalBase: number; giftCard?: boolean | null }

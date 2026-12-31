@@ -10,6 +10,7 @@
  */
 
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
+import { invoicedLineAccount, type InvoicedAccountMatchLine } from '@/lib/domain/sales/invoiced-gift-card-lines'
 
 export const GIFT_CARD_SOLD_ACCOUNT_SETTING = 'xero_store_credit_sold_account'
 
@@ -46,37 +47,59 @@ export function giftCardLinesProblem(
 }
 
 export type RefundedGiftCardAccount =
-  | { account: string }
+  /** `ordinarySale`: the invoice booked the card as an ordinary sale, so the credit note reverses it there as an ordinary line. */
+  | { account: string; ordinarySale?: true }
   /** `handPost`: nothing will ever establish the account, so the credit note is settled by hand. Without it a retry can succeed. */
   | { problem: string; handPost?: true }
 
+/** What the recorded invoice lines say about ALL the refunded card lines: one answer, 'several' accounts, or null where any line cannot be placed. */
+function recordedCardAccount(recordedLines: ReadonlyArray<unknown>, refunded: ReadonlyArray<InvoicedAccountMatchLine>): { account: string; ordinarySale?: true } | 'several' | null {
+  const found = refunded.map((line) => invoicedLineAccount(recordedLines, line))
+  if (found.length === 0 || found.some((match) => match === null)) return null
+  const matches = found as Array<NonNullable<(typeof found)[number]>>
+  if (new Set(matches.map((m) => m.account)).size > 1 || new Set(matches.map((m) => m.marked)).size > 1) return 'several'
+  return { account: matches[0]!.account, ...(matches[0]!.marked ? {} : { ordinarySale: true as const }) }
+}
+
 /**
  * THE ACCOUNT A REFUNDED GIFT CARD IS CREDITED BACK TO: the one the order's invoice used, never today's setting for a document that already
- * exists. `posted` is the record of the posted invoice (null = posted but no usable record); `queuedAccounts` the card accounts of an invoice
- * built and not yet posted. A posted or queued invoice that names no gift card line booked the card as an ordinary sale (it predates the
- * liability treatment, or the card was not marked), so the credit note reverses it on Sales.
+ * exists. `posted` is the record of the posted invoice (null = posted but no usable record); `queued` an invoice built and not yet posted.
+ * `refundedLines` are the order lines being refunded as cards. The account is read from the invoice's own line, which also covers an invoice
+ * that did not mark it as a card (it predates the liability treatment, or the card was not marked): that one is reversed on the account it
+ * was booked to. Where the invoice does not show the account, the refund is refused.
  */
 export function refundedGiftCardAccount(input: {
   invoicePosted: boolean
-  posted: { giftCardAccounts?: ReadonlyArray<string> } | null
+  posted: { giftCardAccounts?: ReadonlyArray<string>; recordedLines?: ReadonlyArray<unknown> } | null
   recordPending: boolean
-  queuedAccounts: ReadonlyArray<string> | null
+  queued: { giftCardAccounts: ReadonlyArray<string>; recordedLines: ReadonlyArray<unknown> } | null
+  refundedLines: ReadonlyArray<InvoicedAccountMatchLine>
   accounts: GiftCardAccounts
 }): RefundedGiftCardAccount {
-  const several = withHandPostSafety('The invoice carries gift card lines on more than one account, so IMS cannot tell which one this refund reverses. Settle this credit note by hand.')
+  const several: RefundedGiftCardAccount = { problem: withHandPostSafety('The invoice carries gift card lines on more than one account, so IMS cannot tell which one this refund reverses. Settle this credit note by hand.'), handPost: true }
   if (input.invoicePosted) {
     if (input.posted === null) {
       return input.recordPending
         ? { problem: 'An update of this order\'s invoice is still being sent, so the account its gift card is on is not yet known. Retry once it has posted.' }
         : { problem: withHandPostSafety('This refunds a gift card, but IMS has no record of which account the posted invoice put it on. Settle this credit note by hand.'), handPost: true }
     }
+    const recorded = recordedCardAccount(input.posted.recordedLines ?? [], input.refundedLines)
+    if (recorded === 'several') return several
+    if (recorded) return recorded
     const used = input.posted.giftCardAccounts ?? []
-    if (used.length > 1) return { problem: several, handPost: true }
-    return { account: used[0] ?? input.accounts.salesAccount?.trim() ?? '' }
+    if (used.length > 1) return several
+    if (used[0]) return { account: used[0] }
+    return { problem: withHandPostSafety('This refunds a gift card, but IMS cannot tell from its record of the posted invoice which account that line was put on. Settle this credit note by hand.'), handPost: true }
   }
-  if (input.queuedAccounts !== null) {
-    if (input.queuedAccounts.length > 1) return { problem: several, handPost: true }
-    if (input.queuedAccounts[0]) return { account: input.queuedAccounts[0] }
+  if (input.queued !== null) {
+    const recorded = recordedCardAccount(input.queued.recordedLines, input.refundedLines)
+    if (recorded === 'several') return several
+    if (recorded) return recorded
+    if (input.queued.giftCardAccounts.length > 1) return several
+    if (input.queued.giftCardAccounts[0]) return { account: input.queued.giftCardAccounts[0] }
+    // A queued card line that was built with no account (none usable at the time) takes today's setting; one that cannot be placed is not guessed.
+    const unplaced = input.queued.recordedLines.every((line) => (line as { noTaxKind?: unknown } | null)?.noTaxKind !== 'gift-card-no-tax')
+    if (unplaced) return { problem: 'The invoice waiting to be posted does not show which account this gift card is on. Retry once it has posted.' }
   }
   const problem = giftCardSoldAccountProblem(input.accounts)
   return problem === null ? { account: giftCardSoldAccountCode(input.accounts) } : { problem }

@@ -1,0 +1,1 @@
+- fix: refunding a gift card on an invoice that booked it as an ordinary sale credits the account that invoice used, read from the recorded invoice line, not the Sales account set today; where the account cannot be read, nothing is guessed and the credit note is refused. An operator's "not a gift card" answer is stored on the order line as "no" when the order is imported.
