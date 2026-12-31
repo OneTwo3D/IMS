@@ -380,3 +380,14 @@ test('a NEGATIVE-only unplaced credit is a floor on every net-derived figure, an
   assert.match(client.marginChartTooltip(60, 'marginPct', floor, 'now', 'then')[0], /^60\.0% ≥ \(lower bound/)
   assert.match(client.bestSellerMarginTitle({ ...top, marginPctBound: 'lower' }) ?? '', /^Lower bound: /)
 })
+
+test('a cost booked on a gift card line is in no cost figure: the card is no sale either', async () => {
+  const mixed = order({ id: 'A', createdAt: TODAY_NOON, lineTotalBase: 100, cogsBase: 40, refunds: [] })
+  const card = { ...mixed.lines[0]!, id: 'card', productId: 'gift', sku: 'GIFT', totalBase: 25, cogsBase: 7, giftCard: true }
+  ORDERS = [{ ...mixed, totalBase: 135, subtotalBase: 125, lines: [...mixed.lines, card] }]
+  const { kpi } = await todayVsYesterday()
+
+  assert.equal(kpi.netSalesCurrent, 100)
+  assert.equal(kpi.cogsCurrent, 40)
+  assert.equal(kpi.profitCurrent, 60)
+})

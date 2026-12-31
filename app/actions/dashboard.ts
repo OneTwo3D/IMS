@@ -496,7 +496,7 @@ export async function getDashboardData(
         else { refundsUnknownBasis += amount; refundsUnknownBasisPositive += positive }
         refundBasisComplete = false
       }
-      cogs += o.lines.reduce((s, l) => s + Number(l.cogsBase ?? 0) + estimatedLineCost(estimates, o.id, l.id), 0)
+      cogs += o.lines.reduce((s, l) => (isGiftCardLine(l) ? s : s + Number(l.cogsBase ?? 0) + estimatedLineCost(estimates, o.id, l.id)), 0)
     }
     const net = gross - discounts - refunds
     return { gross, discounts, refunds, refundsGrossBasis, refundsUnknownBasis, refundBasisComplete, refundsGrossBasisPositive, refundsUnknownBasisPositive, net, cogs, shipping, dutyAndFees, giftCards }
