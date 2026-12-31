@@ -93,6 +93,8 @@ type SalesOrderAccountingRow = {
   // a pre-migration row, which can only be matched by deriving from the stamp.
   revenueDeferredBatchRef?: string | null
   unearnedRevenueAmount: DecimalLike
+  // The gift card flags of its lines: an order that sold only gift cards defers nothing and has no journal. Absent = unknown.
+  lines?: ReadonlyArray<{ giftCard?: boolean | null }>
   inventoryAllocatedDate: Date | string | null
   // o3d-0qoo: the exact A2 batch referenceId (pairs with inventoryAllocatedDate).
   inventoryAllocatedBatchRef?: string | null
@@ -1093,7 +1095,9 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       }
     }
 
-    if (hasA1) {
+    // An order that sold only gift cards is stamped with nothing to defer: no journal and no amount is missing.
+    const giftCardsOnly = (order.lines?.length ?? 0) > 0 && order.lines!.every((line) => line.giftCard === true) && decimalToNumber(order.unearnedRevenueAmount) === 0
+    if (hasA1 && !giftCardsOnly) {
       const { expectedReferenceId, referenceSource, hasSyncEvidence } = dailyBatchSyncEvidence(
         syncLogIndex,
         'A1',
@@ -1182,7 +1186,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       })
     }
 
-    if (hasA1 && decimalToNumber(order.unearnedRevenueAmount) <= 0) {
+    if (hasA1 && !giftCardsOnly && decimalToNumber(order.unearnedRevenueAmount) <= 0) {
       findings.push({
         severity: 'warning',
         code: 'sales_order_revenue_deferral_missing_amount',
@@ -1978,6 +1982,7 @@ export async function collectAccountingInvariantRows(
         // omitting them silently demotes every row to the derive-from-stamp fallback.
         revenueDeferredBatchRef: true,
         unearnedRevenueAmount: true,
+        lines: { select: { giftCard: true } },
         inventoryAllocatedDate: true,
         inventoryAllocatedBatchRef: true,
         allocationBatchPasses: true,

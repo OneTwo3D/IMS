@@ -129,6 +129,10 @@ export type PostedInvoiceTaxCodes = {
   noVatFeeLines: ReadonlyArray<{ accountCode: string; amount: string }>
   /** True when the posted invoice carried at least one gift card line as No VAT (`gift-card-no-tax` on NONE). */
   giftCardsOnNoVat: boolean
+  /** The accounts those gift card lines were posted to: a refunded card goes back to the account the invoice used, whatever the setting says now. */
+  giftCardAccounts?: ReadonlyArray<string>
+  /** The invoice's lines as recorded: a refunded card the invoice did not mark as one is credited on the account its line has here. */
+  recordedLines?: ReadonlyArray<unknown>
   /** The order lines that invoice carried that way (`withGiftCardLines`, filled by the reader only): credited as No VAT. */
   giftCardLineIds?: ReadonlySet<string>
   /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
@@ -180,6 +184,16 @@ function noVatFeeLinesOf(lines: readonly unknown[]): Array<{ accountCode: string
     if (line.noTaxKind !== 'fee-no-tax' || line.taxType !== NO_VAT || !accountCode || !Number.isFinite(quantity) || !Number.isFinite(unit)) return []
     return [{ accountCode, amount: toDecimal(quantity).times(unit).minus(Number(line.discountAmount ?? 0)).toFixed(2) }]
   })
+}
+
+/** The accounts of a sent payload's gift card lines (`gift-card-no-tax` on NONE). */
+export function giftCardAccountsOf(lines: unknown): string[] {
+  if (!Array.isArray(lines)) return []
+  return [...new Set(lines.flatMap((item) => {
+    const line = item as { noTaxKind?: unknown; taxType?: unknown; accountCode?: unknown } | null
+    const accountCode = line?.noTaxKind === 'gift-card-no-tax' && line.taxType === NO_VAT ? text(line.accountCode) : null
+    return accountCode ? [accountCode] : []
+  }))]
 }
 
 /** What the matching of fee lines reads of an order line. */
@@ -256,6 +270,8 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
     ratesByCode: new Map(),
     ambiguousRateIds,
     noVatFeeLines: noVatFeeLinesOf(record.lines),
+    giftCardAccounts: giftCardAccountsOf(record.lines),
+    recordedLines: record.lines,
     giftCardsOnNoVat: record.lines.some((line) => {
       const l = line as { noTaxKind?: unknown; taxType?: unknown } | null
       return l?.noTaxKind === 'gift-card-no-tax' && l.taxType === NO_VAT

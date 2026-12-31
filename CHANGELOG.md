@@ -10,6 +10,459 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.14.0 - 2026-12-31
+
+### Operator actions
+
+- Run the migrations: eleven, all expand-only.
+- Leave `return_cases_enabled` off.
+- Before rolling back to an older version, set every Component product back to Draft. An older version fails when it reads that status.
+- Run `scripts/rederive-variation-statuses.ts`, first as the dry run it is by default, and apply it once the list is right.
+- Run `npm run refunds:shop-date:backfill` and `npm run sales:gift-card-lines:backfill`, first as a dry run, then with `--apply`. Until then earlier refunds and gift card sales are reported as before.
+- Optional, each list-only unless applied: `scripts/refresh-shop-text.ts`, `scripts/backfill-order-language.ts` and `scripts/cleanup-translated-wc-categories.ts`.
+- Add a write-off reason under Settings > Inventory before closing missing units as written off.
+- Set the gift card liability account in the Xero settings before posting is switched on. An invoice with a gift card is refused while it is blank.
+- On an existing nginx site, add the two `proxy_buffer` lines from the shipped configuration.
+
+### Return cases: confirm the stop and refund from the case page (switched off) (sales)
+
+- The case page shows the units still to be stopped and confirms some or all of them.
+- A refund can be requested from the case, with proposed rows and editable amounts, paid before goods arrive with a reason, marked as paid with a reference, and withdrawn. A request moves no money.
+- The order and customer cards mark late cases; a requested refund that is not paid in time counts as late.
+- A closed case on an order with VAT now shows the sum refunded, to staff and in the customer text.
+- Requesting, paying and withdrawing need a recent sign-in.
+- `return_cases_enabled` stays off.
+
+### The database test tier runs in three parallel parts (CI)
+
+- The `tests/db` tier no longer fits one job's time limit. It now runs as three parallel `db-backed-regressions-part` jobs, each with its own database; `db-backed-regressions` passes only if all three did.
+- `DB_TIER_SHARD=k/n` runs one part (`npm run test:db`); the skip census holds each part to its own files.
+- Tests: the `tests/db` files that drain the Xero queue first clear jobs that earlier files left behind without a sync row (`tests/helpers/xero-orphan-jobs.ts`). They now need a database stamped disposable and declared in `IMS_CONCURRENCY_SCRATCH_DB`, as CI's already is.
+
+### Added
+
+- **Close missing units** on a purchase order line (part-received orders): close some or all of the units that will not arrive as a supplier refund or as written off, see beforehand what will happen, and undo it. A supplier refund drafts a credit note per bill; a write-off posts the goods value of billed units to the account of a new **write-off reason** under Settings > Inventory.
+
+### Changed
+
+- A draft supplier credit note made for closed units has no Discard button (undo the closing instead), and recording a credit note by hand on an order with closed units that still wait for a refund, or were written off, names the bill and asks for confirmation.
+- **Record credit note** asks which bill the credit is for when the order has more than one.
+- The close dialog of a part-received order with billed units that have not arrived says to close the missing units per line first.
+
+### Fixed
+
+- A supplier credit note recorded on an order with more than one bill was silently put against the bill entered last. The bill must now be chosen.
+
+### A WooCommerce refund finds the refund its return case asked for (returns, switched off)
+
+- Only for orders with a requested refund of a return case, and only with `return_cases_enabled` on. Every other shop refund behaves as before.
+- IMS records the payment by itself when exactly one requested refund of the order waits, and the WooCommerce refund has the same currency and the same amount including VAT. Otherwise the case asks: the shop amount is right, the rest follows, or this is a separate refund.
+- "Mark as paid" on a shop order asks whether it was refunded in WooCommerce or paid by bank. Paid by bank closes the "Refund in WooCommerce" task.
+- The amount paid including VAT is kept on the refund (new column `sales_order_refunds.paid_gross_foreign`) and shown to staff and customer. A payment day before the request is refused.
+- A case that releases its hold now judges the age of the order confirmation from the release, sends none when everything was refunded, and a withdrawal follow-up that keeps failing no longer holds up newer ones.
+- While a shop refund waits for an answer on a case, "Mark as paid" is refused (a payment in the shop of exactly the parked amount stays allowed), so the money cannot be booked twice. The question stays on the case after a withdrawal.
+- A requested refund on a foreign-currency order now takes the base-currency share with the base currency's decimals, so a refund in a currency without decimals (yen) waits to be paid as others do.
+
+### Held credit notes on foreign-currency orders now appear on the Sync page (accounting)
+
+- Some credit notes on EU IOSS, VOEC and duty-paid orders are held for you to post by hand in Xero. For an order in another currency (for example EUR or NOK), IMS failed to create that held entry: the refund stayed marked for retry and said the credit note was not queued. The entry is now created, so you can record the outcome on it as usual.
+- A held credit note is still never sent to Xero.
+- If a refund was left like this, use "Retry Accounting" on it.
+
+Docs: none — the documented behaviour is unchanged; this makes held credit notes work for foreign currency.
+
+### The concurrency test tier runs in five parallel parts (CI)
+
+- `tests/concurrency` was by far the slowest check, at the end of `fresh-db-drift`. It now runs as five parallel `concurrency-regressions-part` jobs, each with its own database; `concurrency-regressions` passes only if all five did. `fresh-db-drift` keeps the schema checks.
+- A branch rule that requires `fresh-db-drift` no longer covers these tests: require `concurrency-regressions` as well.
+- `DB_TIER_SHARD=k/n` runs one part (`npm run test:concurrency`), as for `npm run test:db`.
+- Tests: the Xero queue cleanup used by `tests/db` now waits the drain's own 15 minutes before it treats a claim as abandoned.
+- Tests: concurrency files that left a tax-rate list stamp or list behind now remove it, and the reverse-charge sales type save test clears the stored account mapping before it saves, so each file stands on its own in any part.
+
+### Added
+
+- A supplier credit note entered by hand can be linked to units closed as missing: tick them in **Record credit note**, choose an existing note when closing or with **Link or draft credit note** on the closed line. The amount must match the units to within 0.05. A linked note is kept, not deleted, when the closing is undone, and may be discarded on its own (the units then wait for a credit note again).
+
+### Changed
+
+- **Record credit note** asks for "This credit note is for something else" (in place of a confirmation window) when closed units wait and none is ticked.
+
+### Return cases: guards needed before they can be switched on (switched off) (sales)
+
+Nothing differs while `return_cases_enabled` is off.
+
+- A unit and its money are claimed once: a refund made on the order page is refused where an open case holds the units or the money, and all cases of an order together cannot claim more than the order has left.
+- Approval can split a line into "do not send" and "comes back"; a kit of which only part was sent can only be returned part by part; a case approved "do not send" after its order was closed without a refund holds nothing and owes nothing.
+- WooCommerce refunds: a refund of 0.00 asks nothing on the return case (it can still be held under Sync > Exceptions while a refund asked for is waiting to be made in WooCommerce); a refund for an amount already paid from the bank asks instead of being booked twice; where less was paid than recorded, "only this was paid" links it and says what to correct.
+- Pennies and VAT: rows shown add up to the total, two half pennies do not ask for more than the order, spread goodwill adds up to the agreed amount, and the VAT-inclusive figure is part of what a person agrees to.
+- A paid-short refund no longer releases the revenue of goods the nightly batch has not recorded yet; the customer timeline no longer shows a waiting refund as a credit note.
+- Return cases: a claim on a part of a half sent kit leaves the complete kits claimable whole; goods booked in before the decision no longer switch off the money check for the rest of the approval.
+
+### Added
+
+- The scanner can close the missing units of a short purchase order line as **supplier refund** or **written off**, as the order page does, after a PIN sign-in by someone who may receive and create purchase orders. If the order has a supplier credit note entered by hand and not linked to closed units, a refund is saved without a draft and writing off billed units is refused. Undo stays on the order page.
+
+### Stock adjustments on the cost of goods sold account no longer upset the nightly COGS check
+
+- A stock adjustment, scrap or priced return restock whose reason uses the COGS account now records the amount in the COGS sub-ledger. Before, the nightly check reported each such journal as a difference between IMS and Xero.
+- The independent check against the queued journals now covers these journals. Journals queued before this change are not read, and nothing is backfilled.
+
+### A duty or handling fee without VAT can be refunded (accounting)
+
+- A refund of an order with a fee line that carries no VAT, such as the duty or handling fee of an EU duty-paid order, was refused with "carries no VAT rate of its own". The fee is now credited with No VAT on the account the invoice posted it to, in a full or a partial refund.
+- A line without a VAT rate that the invoice did not post as such a fee is refused as before.
+
+### Supplier return warnings that are written late
+
+- If the server stopped right after a supplier return was booked and the request was never repeated, the return's warnings and notices for Finance stayed unwritten. The accounting sync run now writes them a few minutes later (no new scheduled job).
+- A warning written late no longer calls a supplier credit note a draft to post or discard once it has been posted or deleted.
+- A warning written late no longer states an out-of-date "could not be auto-created" return credit figure after a newer return, or a change to a credit, on the same order.
+- The "returned" activity entries of a return booked on the order page are now saved together with the return.
+- A return journal marked handled while its warning is being written is no longer at risk of being listed again, and a warning that fails part-way is not written twice on the retry.
+
+### Editing an imported IOSS, VOEC or DDP order keeps its EU VAT treatment
+
+- An order edit or an exchange on an imported order whose invoice IMS posted with the EU VAT treatment now updates that invoice with the same treatment (scheme posting type and one VAT line on the stamped account). Before, the update went out on the ordinary VAT codes.
+- Such an edit or exchange is refused, with nothing saved, when it would change the VAT collected at checkout or the delivery country, or when IMS has no reliable record of how the invoice was posted.
+- The Xero poster refuses a sales invoice or update that should carry the treatment and does not.
+
+### Fixed
+
+- Closed missing units on a supplier bill with more than one VAT rate: the expected and drafted credit, and the posting of that credit, now take the VAT of the units' own bill line instead of the bill's average.
+- Supplier credits for closed missing units on a bill with more than one tax treatment are posted line by line on the units' own treatments, also where the rates are equal (reverse charge and no VAT, zero rated and no VAT). One credit note over units at two different VAT rates is refused when it is linked, and repeating "draft now" after an undo says the draft is gone.
+- Closed missing units: repeating a credit note request whose note was discarded says so; a closing with a draft IMS made can be given a hand-entered credit note instead; the preview respects a held write-off journal and the confirmation checks whether the order becomes Received; clearer messages when credit notes cover all or part of the units, on a closed order and for an incomplete confirmation; on the scanner only credit notes on the closed line's bills, or on no bill, hold a draft back.
+
+### Return cases: money rules to settle before they can be switched on (switched off) (sales)
+
+Nothing differs while `return_cases_enabled` is off.
+
+- Goodwill, fees and units of all cases of an order stay within what was paid for the items, and shipping claims within the shipping; goodwill for no particular item is taken from money no other case claims, and units claimed after goodwill or an agreed amount are paid as approved.
+- A case's own units are paid their price, but never more than what is left of the money paid for their line and for the items (never another line's or the shipping's money), and are no longer refused because goodwill or another refund has given back part of the money; goodwill on a line, given earlier or in the same refund, is deducted from what its units still bring; goodwill beside them leaves their money for them.
+- A single part of a kit is never priced as a whole kit: approval asks for the amount to pay for it, and claimed or refunded parts no longer count as a kit each.
+- "The rest follows" on an order with a discount carries the rest of the discount, so the second credit note reverses sales, discount and VAT as one refund would have.
+- The refund cron tries every recorded shop payment and every second request still owed; ones that keep failing no longer hide the others.
+- A requested refund can be withdrawn after the order's first nightly batch: the revenue the batch took out of the deferral is deferred again with its own entry, also when a lost batch journal is rebuilt, and also after an ordinary refund of the rest had completed the order.
+- Smaller faults: a shop refund whose amount cannot be read is asked about on the case instead of being retried; a case refund of 0 raises no "Refund in WooCommerce" task; an amount typed a penny under the proposed one is used as typed; the previewed figure of an order without VAT is rounded as the recorded one; an old refund stored with VAT no longer makes an order look refunded in full too early.
+
+### Gift card lines on credit notes of IOSS, VOEC and duty-paid orders
+
+- A credit note on an IOSS, VOEC or duty-paid order now keeps a gift card line on No VAT, as the invoice did, instead of moving it to the zero-rated type. IMS reads which lines were gift cards from the posted invoice; where it cannot tell for certain, the credit note is left to post by hand.
+
+### Refunds of gift card lines
+
+- A refund of a gift card line can now be recorded, by hand, from the shop and in a whole-order reversal, when the posted invoice carried that line on No VAT; the credit note goes out on No VAT. It was refused before because the line has no VAT rate. With no posted invoice to read, or no certain match, it is still refused.
+
+### Refunding a cancelled order saves nothing (accounting)
+
+- A refund of a cancelled order was refused but partly saved: the refund, its lines and a credit note number stayed, and the accounting retry could later post a credit note for it. It is now refused before anything is written.
+- A WooCommerce refund of a cancelled order is held once on Sync > Exceptions. Record it manually (posted invoice only, after confirming the invoice was not already credited) or mark it settled outside IMS. The two cannot both succeed, a named credit note must cover the refund, and the order's task counts what is already credited, each credit note once.
+- A payment taken back on a cancelled order is reported once, to be credited by hand.
+
+### Return cases: the remaining money and rest faults (switched off) (sales)
+
+Nothing differs while `return_cases_enabled` is off. No migration.
+
+- A second request for the rest of a payment that is still to be made keeps the case at "Refund to pay", and a person with the refund right can decide that it is not paid.
+- After "only this was paid", a later shop refund of no more than what was short is asked about instead of being credited again; a person can record it as that rest, and nothing is booked.
+- Goodwill, fees and agreed amounts stay within what the items were paid, never the shipping's money: goodwill nobody typed is lowered to fit, the others are refused.
+- A refund that would pay back more than the customer paid, VAT included, is refused and the form says by how much. An earlier refund that cannot be priced counts at least at what is known of it.
+- Claiming shipping is no longer refused because units of a used-up line are listed at their full price.
+- The case list and page take the order discount off item amounts, so they show what the request comes to.
+- The request form says when an item or goodwill comes to less because money was already paid back or claimed, and units whose money has gone back are no longer said to be waiting for goods.
+- The "Refund in WooCommerce" task of a case refund asks for the same figure as the case page.
+- Withdrawing a request on an order marked as shipped warns that its units are not reserved again.
+- A case on a cancelled order says what to do instead of sending the person to a refund the order refuses too.
+
+### Fixed
+
+- Supplier returns on a bill with more than one VAT rate: the draft supplier credit note now takes the VAT of the returned units' own bill line instead of the bill's average, which made it too low for goods billed with freight without VAT. Such a draft can be posted when the returned units share one VAT treatment. Drafts saved earlier keep their amount.
+- Closed missing units: while writes to the accounting system are on hold, the warning says so instead of saying posting is off, and undoing a closing is no longer advised where it would be refused.
+
+### The secret scan reads every commit of a pull request (CI)
+
+- The required `Gitleaks` check read only the first 30 commits of a pull request, because the action it used fetches one page of the commit list. Later commits passed unscanned. It now runs gitleaks directly over the whole range from base to head, and fails if either end is missing.
+- The scanner is a pinned release with a checked checksum, and matches are never printed in the public log.
+- The full history of `development` and of the 16 longer pull requests merged so far was scanned once: no real secret was found.
+
+### Editing an order no longer reads coupon codes as a discount (sales, purchasing)
+
+- **Sales order edit:** the order discount and line discount fields show the stored text only when it works out to the stored discount; otherwise they show the amount. A WooCommerce coupon code that starts with a digit no longer becomes a discount, and an order-level amount beside a letter code is no longer dropped on save. Saving an untouched field keeps the codes.
+- **Discount text is no longer guessed at:** text that is not a number or a percentage is marked on the sales order form and saving is refused. A comma (`10,50`) is refused as well; it was read as 10.
+- **Editing a WooCommerce order:** prices open ex-VAT with Incl. VAT unticked, as they are stored; net prices were read as VAT-inclusive when the shop displays prices with VAT.
+- **Purchase order edit:** a line discount amount with no readable discount text (CSV import) is no longer dropped on save.
+
+### Refund an unshipped order without a shop link, so it can be cancelled (sales)
+
+- An order without a shop link whose invoice is posted, with nothing shipped, can now be refunded from the order page (shipping charge included) and then cancelled. Before, Cancel asked for a refund that the page did not offer.
+
+### Return cases: never charged, cancelled orders, money across order types (switched off) (sales)
+
+Nothing differs while `return_cases_enabled` is off. No migration.
+
+- A case on an order that was never paid or invoiced says to cancel the order, and closes as "Cancelled, not charged" when the order is cancelled, by a person or by the shop. A case on only part of the order does not.
+- A case closed that way opens again when a payment, a paid date or an invoice is recorded on the order afterwards, and closes again when the payment is removed.
+- An operator's cancellation is refused while an approved case on a paid order still has money to pay back and no refund was requested; the message names what to do first. The shop's own cancellation is never refused.
+- A case on a cancelled order says to pay back and correct the accounts by hand instead of offering a refund. Where no payment or store credit is recorded on the order, it says to check before paying anything back.
+- The proposal of a case warns when a discount over the whole order meets a gift card, as the refund itself would.
+- Tests refund a case in two parts across VAT rates, reverse charge, one-stop-shop and delivered-duty-paid orders, fee lines, order discounts and other currencies.
+
+### Linked posted credit notes: warn from the real difference (purchasing)
+- Linking an already posted supplier credit note to units closed as missing now warns from what the note really posted: the net and VAT its lines should have (in the note's currency), how far Stock in Transit is out and any price difference to journal. Nothing is said when neither the VAT nor the price is out. Bills mixing reverse-charge and VAT-charging lines used to give no warning, and per-event exchange rates a wrong figure.
+- With credit note posting off, a credit on a fully reverse-charge bill no longer shows a false GR/IR price variance.
+
+### Editing an imported order no longer puts VAT on its gift card (sales)
+
+- A gift card line that the posted invoice carried on No VAT stays without VAT when the order is edited or a replacement is added with a return: no rate is chosen for the line, and the invoice update keeps it on No VAT with its gift card marker. Before, the edit added VAT to the card on the order and on the invoice, and the card's credit note was refused afterwards.
+- With a discount over the whole order taxed per line rate, the card's share of the discount is posted and credited on No VAT too; before, the edit was refused.
+- An edit or return exchange is refused, with the reason, when a line that may or may not be the card would be sent with no tax code (an order with no default VAT rate).
+- This also puts a card back after an earlier update that sent it on a tax code, as long as the order line itself holds no VAT.
+
+### The VAT-inclusive refund checks allow for rounding (sales)
+
+- A refund entered in IMS is no longer refused because its credit note including VAT comes to a rounding penny more than was paid: a line stored as 20.83 net and 4.16 VAT was refused with "would be 25.00 including VAT, more than the 24.99 it was paid". Only the two VAT-inclusive checks changed. The limits on the net amount did not, and with many lines or many separate refunds the credit notes can add up to more than a few pence over what was paid, because each rounds its own VAT.
+
+### An order is fully refunded when the money left is rounding only (sales)
+
+- "Fully refunded" was 99.9% of the net total, so on a large order a shipping charge or other amount still owed was counted as refunded: the page offered no refund of it, **Cancel** was accepted, and the credit note for an invoice rounded to the order total could be refused. It is now: no more than 0.1% of the net total left, at least 0.011 and at most 0.05 in the base currency.
+- Such an order now reads **Partially refunded** until the rest is refunded. Orders already marked fully refunded with more left are reported by the daily refund check as money still to refund; nothing is changed by itself.
+- The warehouse push does not create an order with no items when every unit has been refunded but the order is not fully refunded.
+- Money refunded without items that covers the goods still to be sent: a new warehouse order is not created (send by hand with Create Shipments, or refund the rest and cancel); an order already at the warehouse gets a task asking to cancel it if the goods must not go. Smaller amounts change nothing.
+- Store credit used on an order counts as payment when judging whether such amounts cover the goods.
+- A parked order that never reached the warehouse no longer shows under Sync > Exceptions once it is cancelled, fully refunded, shipped, delivered or completed.
+- No migration.
+
+### Return cases: cancel with refund in one step, and store credit (switched off) (sales)
+
+Nothing differs while `return_cases_enabled` is off. No migration. Nothing calls the new step yet: no button and no route.
+
+- A new library step for the webshop opens a case, approves it and makes the refund in one database transaction. If anything is refused, nothing is left. Units that may be at the warehouse leave the case waiting for the confirmation, with no refund.
+- A case refund can be given as store credit, in whole or in part. The store credit part is its own settled refund with an ordinary credit note number and raises no shop task; the money part waits to be paid. Store credit is refused for WooCommerce orders.
+- The money part of a split refund is requested right after the store credit part. If it cannot be made, the case keeps it as owed, IMS tries again by itself, and a person can drop it.
+- A case the webshop refunds is not refunded from the page without its steps unless a person confirms that; the confirmation is recorded.
+- A refund request a person withdrew is not made again by the webshop: it is told so, and its steps do not run a second time for the case.
+- An automated cancellation of an order with a money part still owed is not refused; it raises an operator task with the amount.
+- Money still owed by a case counts as claimed by it.
+- The work that follows a refund (accounting, stock sync, notices) is now one function, used by the refund action and by the case steps.
+
+### Fixed
+
+- Refunding the shipping charge of a WooCommerce order whose lines were edited in IMS, with its discount split by VAT rate: IMS read the shipping VAT as too low by the discount's VAT and refused the refund (or, when the figure came out at zero or below, did not check it properly). It now adds the split's VAT back, so the refund is accepted with the right VAT and a tax code with another rate is still refused. The refund screen, the accounting retry and Sync > Exceptions give the same answer, and an amount-only shop refund of such an order can again be converted from gross to net.
+- A WooCommerce order edited in IMS with a discount and no stored split no longer has its shipping VAT read as if the order had never been edited: as on an order made in IMS, the VAT cannot be separated, so Sync > Exceptions asks for the refund to be allocated to the order lines.
+
+### Cancelling an order whose invoice an operator recorded as posted (sales)
+
+- Cancelling an order whose sales invoice an operator had recorded as posted (by typing its document id) went through with no refusal and no task, leaving the invoice in the accounting system uncredited. A manual cancel is now refused until the order is refunded in full, and a store cancellation or approved withdrawal raises the "Cancelled order with a posted invoice" task. Both name the document (the task does not once part of the order has been credited) and say what to do when it does not stand in the accounting system; IMS cannot correct a recorded id yet, and does not allocate the credit note to it. The order page offers Refund for such an order, "Record manually" accepts its held shop refund, and that refund can no longer be settled as needing no credit note.
+- The sales help page no longer says that an invoice raised by the old invoicing plugin blocks a manual cancel: IMS cannot see one, so check the accounting system before cancelling.
+
+### Changed
+
+- The refund dialog offers the shipping charge whenever some of it is still left to refund, shipped orders included, and warns when every unit is being refunded without it. It is never ticked for you.
+- An order marked Fully refunded with an amount still left beyond the rounding allowance shows Refund again and states what is left. No stored data is changed.
+
+### Store credit counts in what can be refunded (sales)
+
+No migration.
+
+- An order paid partly with store credit can be credited for its whole value, the money paid plus the store credit. Before, the credit was left out of the limit. It is fully refunded only when all of it is credited.
+- Refunds go back as money first, up to the money paid, then as store credit. The refund dialog, the Refund in WooCommerce task and the return case state the two apart.
+- A WooCommerce refund is matched to the money share of a refund. A larger one is not linked by itself.
+- A payment recorded against a refund of such an order is refused when the money paid back would be more than was paid in money.
+- A WooCommerce refund that would pay back more money than was paid for such an order is parked for a person, who can record it manually. Recording by hand a refund that was parked for another reason shows these figures first.
+- "The rest follows" states what the second request asks for, in money and store credit.
+- Store credit that the import has not assessed keeps the lower limit, and a refused refund says why.
+- The shipping charge and the amount still left that the order page offers include counted store credit. An order marked fully refunded at the old lower limit shows what is left, and it can be refunded.
+
+### EU commodity codes: the 2027 list takes over on 1 January 2027 (customs)
+
+- IMS now holds the EU CN8 list for both 2026 and 2027 and uses the one for the calendar year in UK time. It changes by itself at 00:00 on 1 January 2027; no action or restart is needed on the day.
+- Codes that end in 2026 are refused from then, for example neodymium magnets `85051110`, replaced by `85051120`. Products still on an ended code are pushed to the warehouse without a commodity code and raise an **INVALID_HS_CODE** discrepancy until the code is changed. The warehouse keeps the code it already holds until then, and the discrepancy now says which one that is.
+- The `not_in_2026` flag is now shown as **not in CN list**.
+
+### A fully refunded order that stops being fully refunded is not deferred twice (accounting)
+
+- A full refund clears the order's "revenue deferred" mark. If a later refund left something on the order, or the full refund was deleted, the nightly batch deferred its revenue a second time, and on an order already shipped nothing ever released it. The batch now defers an order only once.
+- Goods such an order still has to send are costed when they ship (DR COGS / CR Inventory), and goods returned later have their cost reversed. A payment reversed on it still raises the chargeback (an order still refunded in full raises none), and it cannot take a return exchange. A chargeback of shipped goods that no batch will cost is not left waiting: it is reported as needing manual work.
+- Where the full refund could not prove the order's Allocated Inventory amount, later shipments are not costed and the order is named in the activity log.
+- New accounting check: `sales_order_deferred_revenue_stranded` names an amount left in Unearned Revenue that no batch will release.
+- This does not correct journals already posted. An order affected before this change has a second revenue deferral journal; check Unearned Revenue and reverse it by hand.
+
+### The last refund of an order takes what is left of its total (sales)
+
+- An order stores each line's net and VAT rounded separately, so refunds worked out line by line could add up to a few pennies more or less than the order (four single refunds of 25.00 on an order of 99.96). The refund that takes the last of the order now shows, in the refund dialog and in the server's own figure, the VAT-inclusive total less the earlier refunds, where the difference is rounding only. Shop orders, exchanges, return cases and EU one-stop-shop refunds keep the figure of their own lines. The credit note posted to the accounting system is unchanged.
+- A full refund is no longer refused where an imported order's total is a penny less than its parts.
+- Shipping refunded in several steps no longer gains a further rounding allowance each time the VAT rate it posts under changes.
+
+### The credit note that closes an order totals what is left of the invoice (accounting)
+
+- The last of several refunds, and a chargeback, now send Xero the invoice's total less the earlier credit notes, so the invoice is not left a few pennies open. The difference is one "Rounding adjustment" line, on the Rounding Difference account.
+- Where IMS cannot establish every figure behind it (an earlier credit note that failed or was never queued, an invoice not confirmed as posted, no Rounding account, store credit, EU scheme documents), the credit note posts exactly as before.
+- The credit note PDF plans its rounding line with the same total as Xero. A full-refund or chargeback credit note queued earlier with an order total now prints its rounding line too.
+
+### Variations follow their parent's lifecycle status
+
+- While a variable product is Draft, EOL or Archived, its variations show and behave as that status. Their own status is kept and applies again when the parent is Active. The variation edit form shows and edits the own status, with a note while it is overridden.
+- Applies to the product editor, deactivate and bulk deactivate, CSV import and bulk edit, the WooCommerce import and the automatic archive. CSV import and export carry a variation's own status, and the shop is sent the own status.
+- The automatic archive no longer archives a variation on its own while its parent is not Active.
+- A WooCommerce import no longer makes a product that is EOL or Archived in IMS Active again when it is published in the shop.
+- Migration (expand-only): new column `products.ownLifecycleStatus`, filled from the current status. Shown statuses are not changed by the migration.
+- Data saved before this change is corrected by `scripts/rederive-variation-statuses.ts` (dry run by default; not run by a deploy). A later shop import of a product also applies the rule to its variations.
+
+### Margin on orders not shipped yet uses an estimated cost
+
+- The dashboard, Sales Statistics, Product Profitability and Customer Mix no longer show orders that have not shipped as 100% margin. Units still to ship are costed at the current unit cost when the page is opened; after despatch the booked cost is used.
+- Nothing is stored or posted. An order with a unit whose cost is not known is left out of COGS, profit and margin, and each page says how many orders are estimated and how many are left out.
+- The COGS, Gross Margin and Inventory Turnover reports, the order screens and accounting are unchanged.
+
+### A second tax rate on a WooCommerce line is no longer reported as unmapped
+
+- An invoice was refused with "WooCommerce tax rate N has no mapping to an IMS tax rate" although the rate was mapped, when it was only the second tax rate on an item or fee line and neither the order's tax summary nor the shipping named it (for example a 0% "Taxes & Duties" rate on an order with free shipping). Every rate the check reads is now looked up.
+- A rate that moved money and is unmapped or mapped to an inactive IMS rate is still refused. Which rate the order, its shipping and each line post on is unchanged.
+- A held invoice refused for this reason is judged again, and released, when its order is next delivered from WooCommerce. An invoice that was queued and then refused (a failed row on /sync) keeps its recorded reason: Retry sends the same document.
+
+### Archiving a product switches it off in the shop
+
+- A product set to Archived (product editor, CSV import or bulk edit, automatic archive) is set to draft in WooCommerce; a variation archived itself under an Active parent is set to private. Only the status is written, whatever the product sync direction. Product sync must be switched on, and the outbound-write and producer holds apply.
+- Back to Active publishes it again only where IMS had switched it off. A status changed in the shop afterwards stands.
+- Queued in the integration outbox (`woocommerce/product.status`): retried, parked on Sync > Exceptions after 8 attempts, kept without spending attempts while held, or while product sync or the WooCommerce integration is off. With the producer hold enforced and the switch-over step not live, it is recorded as a shadow and not sent.
+- A WooCommerce import does not read the draft IMS set as a Draft status, and ignores a delivery older than IMS's last status write.
+- New writer-ownership row `woocommerce / product.status` (switch-over step M).
+- Migration (expand-only): new columns `products.shopHiddenByImsAt` and `products.shopStatusWrittenAt`.
+- The IMS to WooCommerce product push no longer sends a status, in any direction. Changing Draft/Active in IMS is not sent to the shop; only archiving (and coming back from it) writes a shop status.
+- One status write per product at a time. After a write whose answer was lost, IMS waits up to 15 minutes before trusting a shop reading that needs no write (new column `products.shopWriteUnconfirmedAt`, in the same expand-only migration).
+- A stored shop ID the store answers "no such product" for is looked up by SKU.
+
+### Qoblex pack units (purchasing)
+
+- The first load and the daily copy from Qoblex now turn a purchase order line and its receipts, which Qoblex states per pack, into pieces, and keep the pack and number of packs on the line. A unit that cannot be matched to an IMS purchase unit of the same name and size is refused, not booked as pieces.
+- Purchase units are listed by stock unit and pack size, and two active units can no longer share a name.
+- The purchase order page shows the price per pack on a line ordered in packs.
+- The purchase order CSV import and export have `purchaseUnit` and `purchaseUnitFactor` columns.
+
+### Return cases ask for and book what is left of the order (switched off) (sales)
+
+Nothing differs while `return_cases_enabled` is off.
+
+- A case refund that takes the last of an order comes to the order's total less every refund made before it: the same figure in the preview, on the case page, in the "Refund in WooCommerce" task, on the recorded payment and on the credit note. Four items at 24.99 paid 99.96 ask for 99.96, not 99.98.
+- A case on an order a rounding penny below its parts can refund the parts, as the order page can.
+- The check that refunds never pay back more than was paid uses the same rounding allowance as the order page, so a full refund of many lines is no longer refused over pennies.
+
+### Shop categories are imported in the source language only (WooCommerce)
+
+- On a shop with translations (Polylang) IMS no longer makes a category for every language. Only the source language (English unless the `wc_source_language` setting says otherwise) becomes IMS categories; the other languages lead to them.
+- The product pull and product webhooks no longer create an IMS product from a shop product in another language. Existing products are updated as before.
+- Categories made from translations before stay until removed with `scripts/cleanup-translated-wc-categories.ts` (dry run unless `--apply <code>`, with the code of the dry run whose list was read; keeps anything in use or touched by a person).
+- Shops without translations are not affected.
+
+### Clearer help texts for return and write-off reasons
+
+- Settings > Inventory explains in plainer words what the reasons for returns and for missing purchase order units do. Nothing else changes.
+
+### Report CSV exports no longer refused by the web server (reports)
+
+- **Fixed: a CSV export with long metadata or many notices (the Reorder Planning export, for one) could answer 502 or 503.** The `X-IMS-Export-Metadata` and `X-IMS-Export-Notices` response headers were each allowed about 5.5 KB, more than the 4 KB a reverse proxy takes by default for all headers together. Each is now at most 1200 characters and is flagged as truncated past that; the `#` rows in the file (`?metadata=1`) always carry the complete metadata and notices.
+- **Changed for API consumers:** the two headers are truncated sooner. A truncated metadata header keeps the essential keys and whatever other short keys still fit.
+- The shipped nginx configurations now use 16 KB response header buffers. An nginx site installed earlier needs the two `proxy_buffer` lines added (or the host bootstrap run again).
+
+### Bundles show what can be built, and reorder planning orders their parts (Inventory, Reorder Planning)
+
+- The product list, variant table, product page, order form and sales order show for a bundle (Kit) the whole bundles that can be built from its parts, warehouse by warehouse, over the warehouses that are available for sale. They showed 0 before. Such a figure is marked "from parts" and is not added to stock totals.
+- The product CSV export has a new column, `bundleAvailable`, after `category`. Files read by column position need the new column taken into account.
+- Reorder Planning no longer lists bundles or drafts orders for them. Past sales recorded on a bundle count as demand for its parts, split with the bundle's current recipe, and the part's "Needed for" names the bundle. A notice names bundles that cannot be split.
+- The demand chart and the stock forecast follow the same rule. The forecast no longer has rows for bundles.
+
+### Clearer messages: Needs attention links, the tax banner and the nightly check (dashboard, accounting)
+
+- A **Needs attention** link now opens the active connector's page at the section that lists what was counted. Failed accounting entries are shown on their own, including older ones, and open stock discrepancies are all counted, with up to 200 listed.
+- The tax banner on Integrations names each rate that differs and shows the IMS value beside the Xero value. Shop tax rates that are only linked wrongly are described separately, with what to do. An EU tax set-up that is not switched on yet is one line.
+- The nightly check's notification says in plain words what is wrong, with figures and dates for comparisons with Xero, and links to a new list at the top of **Sync > Exceptions**.
+- While IMS is not yet sending entries to Xero, differences with Xero are listed as expected and are not notified. They count again by themselves once it is.
+- A part of the nightly check that could not run is now notified and listed as not checked.
+
+### New product status: Component
+
+- A part that is never sold on its own. It cannot be sold or used as an exchange item; it can be bought, reordered, counted, moved and used in kits and assemblies, and its stock is pushed to the shop as for a Draft.
+- A shop import never changes it. Setting it sets the shop product to draft (a variation under an Active parent: private); if the shop later shows it as published, IMS switches it off again and writes an activity log line. Back to Active publishes it only where IMS had switched it off.
+- Included in the dashboard's low-stock and out-of-stock counts, not in active products. Never archived automatically.
+- `scripts/list-component-suggestions.ts` lists likely Component products. Read only.
+- Migration (expand-only): adds the `COMPONENT` value to the product status. An older version of the app fails when it reads a product with that status, so set such products back to Draft before rolling back.
+
+### Shop text is imported cleanly, and order lines read in English with the customer's wording kept
+
+- Product names, options, descriptions and order line text from WooCommerce are stored without HTML codes or tags; descriptions keep their lines. A name that differs from the shop's only by this cleaning is not pushed back.
+- An order stores the language it was placed in. A line of an order not in English that is linked to a product is named in English, with the shop's wording kept beside it (shown on the order page by a language button).
+- Customer e-mails and the sales order, quote, invoice and credit note documents use the customer's wording. Accounting, warehouse, returns, exports and reports use the English text.
+- Migration (expand-only): new columns `sales_orders.language` and `sales_order_lines.customer_description`.
+- Two one-off scripts, both list-only unless `--apply` is given: `scripts/refresh-shop-text.ts` and `scripts/backfill-order-language.ts`.
+
+### Fixed
+
+- **The nightly check now says when a comparison with Xero could not run.** If the stock value, cost of goods sold or stock in transit cannot be compared (for example no account is mapped or there is no Xero balance yet), the check lists it under "Could not be checked" with the reason and what to do, and notifies once. It stays silent while no accounting connector is connected, sync is off or Xero writes are held.
+
+### Sales, margin and returns reports state the shop's period and goods revenue
+
+- The dashboard and the sales, customer, margin, profitability and returns reports count an order on the day the shop took it and a refund on the day the shop made it, so an old order imported today no longer appears in this week.
+- Revenue is goods excluding VAT, after discounts, without shipping. Net revenue deducts goods refunds on the same basis. A figure that cannot be exact says so.
+- Duty and fees charged to customers are no longer counted as sales and are shown as one separate amount. Deleted shop products show as "Deleted product: <name>".
+- Returns report: **Refunded** and **Returned** quantities are separate; the return rate uses goods that actually came back, out of the units shipped in the period; refunded shipping, duty and fees are one separate amount.
+- Migration (expand-only): new column for the shop's refund time on a refund, filled by the import, and an index on the shop's order date. `npm run refunds:shop-date:backfill` fills it for refunds already imported (dry run unless `--apply` is given).
+- Figures will move compared with the previous release. `scripts/sql/sales-report-before-after.sql` prints old and new side by side for a period (read only).
+- Store credit counts towards an order's value only where the import assessed it, as in the refund limits.
+- Selling a gift card is no longer counted as a sale: card lines are left out of revenue, quantities, margin, best sellers, customer sales and refunds of goods, an order of cards only is not counted, and gift cards sold and refunded are shown on their own. The order paid with a card counts in full.
+- Migration (expand-only): new column on a sales order line saying whether it sold a gift card, filled from the shop's own flag on import. `npm run sales:gift-card-lines:backfill` fills it for existing lines (dry run unless `--apply` is given).
+
+### Archived products stop coming back in the nightly shop conflict re-attempt (WooCommerce)
+
+- A stored product conflict is no longer re-imported when the product is Archived in IMS and not published in the shop. It leaves Sync Exceptions and the re-attempt list, and the activity log names it.
+- If the shop product is published again, the normal product sync imports it and reports the conflict again. Nothing is dropped when the shop cannot be read, and conflicts of products that are not archived are handled as before.
+
+### Return refunds: VAT rounding with a discount over several rates, and no empty margin correction (Sales)
+
+- A return case refund within a penny or two of what the customer paid is no longer refused as overpaid on an order whose discount spans several VAT rates: the VAT rounding allowance counts each discount rate, as the refund itself does.
+- A refund that adopts returned stock raises no manual margin correction where every adopted arrival was taken whole and had been journalled to the cost of goods sold account.
+
+### Confirm shop tax rate matches on screen (WooCommerce, tax rates)
+
+- Sync > Tax Rates has a new **Confirm matches** card. It lists the shop tax rates that are matched to an IMS rate but not yet confirmed, shows percentage, country, state and class on both sides, and says what is unclear or in conflict. Confirm a row on its own, or all clear rows at once.
+- Confirming is recorded in IMS only, with an activity log entry. Nothing is sent to the shop. Only an administrator can confirm; the sync permission shows the list.
+- The tax warning on the Sync page leads to this screen.
+
+### Archiving a product marks it discontinued in Mintsoft
+
+- A product that becomes Archived (product editor, CSV import or bulk edit, automatic archive) is marked discontinued in Mintsoft, each variation on its own. End of life, Draft and Component send nothing.
+- Only a product Mintsoft holds no stock of is marked. With stock on hand or no stock record the change waits and is looked at again every 6 hours, with a warning on the product.
+- Back from Archived removes the mark only where IMS set it. Bundles and products without a Mintsoft link are left alone.
+- Archiving by someone without the sync permission queues nothing for Mintsoft, and nothing catches the product up later.
+- Queued in the integration outbox (`mintsoft/product.discontinue`), sent by the `mintsoft-webhook-sweeper` cron, retried, and parked on Sync > Exceptions after 8 attempts. With the producer hold enforced and step M not live it is recorded as a shadow and not sent.
+- The writer-ownership row `mintsoft / product.discontinue` now covers the application as well as the first-load command.
+- Migration (expand-only): new columns `wms_product_links.discontinuedByImsExternalId` and `discontinueUnconfirmedAt`.
+
+### Supplier, landed cost and COGS reports state real dates and real costs (reports)
+
+- Orders and receipts copied from Qoblex are reported under the day they were ordered and the day the goods arrived, not the night they were copied. Receipts already copied are dated by the database migration. Accounting, stock costing and exchange rates are unchanged.
+- Goods arriving on the expected delivery day are on time. Average delivery time also counts orders closed after a delivery.
+- Landed Cost Analysis shows received units at their stock cost and units still to come at the expected landed cost, marked as expected, and takes orders by their order date. Its CSV has `orderDate` (was `createdDate`) and a new `basis` column. Open Purchase Orders, Purchase Price Variance and the purchase statistics use the same costs, so landed values no longer read zero.
+- The COGS report splits a bundle's sales value and refunds over its components by share of cost, and names the bundle on each such row (new CSV columns `bundleSku` and `bundleName`).
+
+### Fixed
+
+- **The nightly check no longer warns that Allocated Inventory was not checked while IMS is not posting to Xero.** It lists and notifies this only where the other comparisons with Xero are expected: a connector is connected, Xero sync is on and Xero writes are not held. The go-live checks see the warning as before.
+- **The order language backfill writes an order whole or not at all.** If a line changed between planning and writing, nothing of that order is written, the script lists it as skipped, and the next run plans it again.
+
+### A sold gift card posts to its liability account (accounting)
+
+- A sold gift card now posts to the gift card liability account (Gift Card Sales, `xero_store_credit_sold_account`) with No VAT, not to Sales, on imported invoices, invoices built in IMS and credit notes; revenue deferral leaves gift card lines out. The invoice is refused while that account is blank or is the Sales account.
+
+### Confirm shop tax rate matches: rates with components
+
+- A tax rate made of components is compared with the shop at its effective percentage. Before, the rate column was used, so a shop rate equal to the effective percentage could be listed as "The percentage differs" and left out of the bulk confirmation.
+
+### A variation's stricter own status wins over its parent's
+
+- A variation set to Archived is Archived whatever its parent is. Under an End of life parent, a variation set to Draft or Component stays Draft or Component. Before, all of these showed the parent's status, so an Archived or Component variation of an End of life product could be sold again.
+- The shop is told to switch off a variation whose own Archived or Component status applies (made private), also while its parent is not Active. A variation is still only published again under an Active parent.
+- The automatic archive leaves a sold-out End of life product alone while one of its variations is set to Component.
+- Data already saved is corrected by `scripts/rederive-variation-statuses.ts --apply` (dry run by default; not run by a deploy).
+
 ## 10.13.0 - 2026-12-26
 
 ### Operator actions

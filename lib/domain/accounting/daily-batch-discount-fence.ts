@@ -86,11 +86,11 @@ const DEFERRAL_INPUT_SELECT = {
   pricesIncludeVat: true,
   taxRatePercent: true,
   shoppingLinks: { select: { connector: true, handLinked: true } },
-  lines: { select: { totalBase: true, taxRate: { select: { rate: true } } } },
+  lines: { select: { totalBase: true, giftCard: true, taxRate: { select: { rate: true } } } },
   // o3d-hqvrp.35 (ACC-H13): the refunds already on the order. Group A1 only ever selects an order that
   // has NOT been deferred, so any refund it carries predates the deferral and took no Unearned
   // Revenue reversal (the refund service stages those only once `revenueDeferredDate` is set).
-  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
+  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true, lines: { select: { totalBase: true, lineKind: true, salesOrderLine: { select: { giftCard: true } } } } } },
 } as const
 
 type DeferralInputs = {
@@ -102,13 +102,36 @@ type DeferralInputs = {
   pricesIncludeVat: boolean
   taxRatePercent: Prisma.Decimal | number | null
   shoppingLinks: Array<ShoppingLinkBasis>
-  lines: Array<{ totalBase: Prisma.Decimal | number | null; taxRate?: { rate: Prisma.Decimal | number | null } | null }>
+  lines: Array<{ totalBase: Prisma.Decimal | number | null; giftCard?: boolean | null; taxRate?: { rate: Prisma.Decimal | number | null } | null }>
   /**
    * REQUIRED: the order's live refunds, `[]` when there are none. An absent value must never read as "no
    * refunds" - the deferral would post at gross for an order that was refunded before the batch ran - so the
    * deferral helpers below refuse (`requirePreBatchRefunds`) when it arrives undefined from untyped data.
    */
-  refunds: Array<{ id?: string; totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; refundedAt?: Date | null }>
+  refunds: Array<{ id?: string; totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; refundedAt?: Date | null; lines?: RefundedLine[] }>
+}
+
+type RefundedLine = { totalBase: Prisma.Decimal | number | null; lineKind?: string | null; salesOrderLine?: { giftCard: boolean | null } | null }
+
+/**
+ * THE REFUNDS AS THEY BEAR ON REVENUE: without what they paid back on gift cards. A gift card sale is money owed, never revenue
+ * (gift-card-sold-account.ts): it is not deferred, so refunding it takes nothing out of the deferral. A sale amount with no order line is a
+ * card's where every line of the order is one. Orders that sold no card come back unchanged.
+ */
+export function goodsRefundsOf<R extends { totalBase: Prisma.Decimal | number | null; lines?: RefundedLine[] }>(order: {
+  lines?: Array<{ giftCard?: boolean | null }>
+  refunds?: R[]
+}): R[] {
+  const refunds = order.refunds as R[]
+  const orderLines = order.lines ?? []
+  if (!orderLines.some((line) => line.giftCard === true)) return refunds
+  const onlyCards = orderLines.every((line) => line.giftCard === true)
+  return refunds?.map((refund) => {
+    const onCards = (refund.lines ?? [])
+      .filter((line) => line.salesOrderLine ? line.salesOrderLine.giftCard === true : onlyCards && (line.lineKind ?? 'sale') === 'sale')
+      .reduce((sum, line) => sum + Number(line.totalBase ?? 0), 0)
+    return onCards === 0 ? refund : { ...refund, totalBase: roundToGlPrecisionNumber(Math.max(0, Number(refund.totalBase ?? 0) - onCards)) }
+  })
 }
 
 /**
@@ -138,7 +161,7 @@ export function chunkOrderIds(ids: readonly string[], size = DEFERRAL_ID_CHUNK_S
  * there, and misses drift that is.
  */
 export function revenueDeferralAmount(order: DeferralInputs): number {
-  return roundToGlPrecisionNumber(revenueDeferralGrossAmount(order) - preBatchRefundedNetBase(order.refunds))
+  return roundToGlPrecisionNumber(revenueDeferralGrossAmount(order) - preBatchRefundedNetBase(goodsRefundsOf(order)))
 }
 
 /**
@@ -148,9 +171,18 @@ export function revenueDeferralAmount(order: DeferralInputs): number {
  * changes a journal dated in an earlier one.
  */
 export function revenueDeferralGrossAmount(order: DeferralInputs): number {
-  return roundToGlPrecisionNumber(
-    Number(order.subtotalBase) + Number(order.shippingBase ?? 0) - normalizeOrderDiscountBase(order, order.lines),
-  )
+  const gross = Number(order.subtotalBase) + Number(order.shippingBase ?? 0) - normalizeOrderDiscountBase(order, order.lines)
+  // Gift card lines never reached Sales (they post to the liability account), so there is nothing of theirs to defer. The order discount
+  // is posted whole on the discount account, the cards' share included, so it stays netted as before.
+  const cards = order.lines.filter((line) => line.giftCard === true)
+  if (cards.length === 0) return roundToGlPrecisionNumber(gross)
+  return roundToGlPrecisionNumber(Math.max(0, gross - cards.reduce((sum, line) => sum + Number(line.totalBase ?? 0), 0)))
+}
+
+/** The lines a shipment's revenue share is apportioned over: the goods. An order with no goods value keeps every line (a deferral stored before cards were left out is still released). */
+export function revenueBearingLines<L extends { giftCard?: boolean | null; totalBase: unknown }>(lines: ReadonlyArray<L>): ReadonlyArray<L> {
+  const goods = lines.filter((line) => line.giftCard !== true)
+  return goods.reduce((sum, line) => sum + Number(line.totalBase ?? 0), 0) > 0 ? goods : lines
 }
 
 /**
@@ -380,9 +412,10 @@ export function liveDailyBatchDeferralWhere(batchRefs: readonly string[]): {
  * existed stored the GROSS deferral, its refunds carry no ref, and it must be rebuilt at the stored amount.
  */
 export function preBatchRefundsNettedIntoStoredDeferral(order: {
-  refunds?: Array<{ totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; deferralAdjustmentRef?: string | null }>
+  lines?: Array<{ giftCard?: boolean | null }>
+  refunds?: Array<{ totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; deferralAdjustmentRef?: string | null; lines?: RefundedLine[] }>
 }): number {
-  return (order.refunds ?? [])
+  return (goodsRefundsOf(order) ?? [])
     .filter((refund) => refund.totalsBasis === 'NET' && !!refund.deferralAdjustmentRef)
     .reduce((sum, refund) => sum + Number(refund.totalBase ?? 0), 0)
 }

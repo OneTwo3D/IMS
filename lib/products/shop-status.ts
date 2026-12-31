@@ -2,14 +2,17 @@
  * A product that is Archived or a Component in IMS is switched off in the shop, and switched on again when it becomes Active
  * ONLY if IMS had switched it off. A Component that the shop later shows as published is switched off again. Status only: never name, price, barcode or content, and independent of the product sync direction.
  *
- * A product without a parent is judged by the status it shows; a variation by its OWN status and only under an Active parent
- * (under any other parent the shop product is already handled through the parent, and the variation's own status in the shop
- * is left alone). End of life and Draft send nothing. A product the shop does not have is never created there.
+ * A product without a parent is judged by the status it shows. A variation is switched off when its OWN Archived or Component
+ * status is the one it shows (effectiveStatus): own Archived under any parent, own Component under an Active, End of life or
+ * Component parent. A status that shows only because of the parent sends nothing (the shop product is handled through the
+ * parent), and a variation is switched on again only under an Active parent. End of life and Draft send nothing. A product
+ * the shop does not have is never created there.
  *
  * Every writer of a status calls {@link queueShopStatusSync} on its transaction, and {@link kickShopStatusSync} after the
  * commit. The connector's job (WooCommerce: sync/product-status-jobs.ts) re-reads all of this before it sends.
  */
 import type { Prisma, ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { effectiveStatus } from '@/lib/products/effective-status'
 import { deriveLifecycleStatusFromWooStatus } from '@/lib/products/lifecycle'
 import { ownStatusOf } from '@/lib/products/status-inheritance'
 
@@ -22,9 +25,11 @@ export function wantedShopStatus(product: {
   parentShown: ProductLifecycleStatus | null
   hiddenByIms: boolean
 }): ShopStatusAction | null {
-  if (product.isVariation && product.parentShown !== 'ACTIVE') return null
   const status = product.isVariation ? product.own : product.shown
-  if (status === 'ARCHIVED' || status === 'COMPONENT') return 'hide'
+  if (status === 'ARCHIVED' || status === 'COMPONENT') {
+    return !product.isVariation || effectiveStatus(status, product.parentShown) === status ? 'hide' : null
+  }
+  if (product.isVariation && product.parentShown !== 'ACTIVE') return null
   return status === 'ACTIVE' && product.hiddenByIms ? 'show' : null
 }
 

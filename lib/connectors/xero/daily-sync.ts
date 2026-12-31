@@ -32,6 +32,8 @@ import {
   assertRevenueDeferralsUnchanged,
   preBatchRefundDeferredParts,
   preBatchRefundsNettedIntoStoredDeferral,
+  goodsRefundsOf,
+  revenueBearingLines,
   revenueDeferralGrossAmount,
   logStaleDailyBatchDeferral,
   revenueDeferralAmount,
@@ -931,7 +933,7 @@ export const A1_ORDER_SELECT = {
   taxRatePercent: true,
   paidAt: true,
   // o3d-hqvrp.35: refunds entered before this first run, netted out of the deferral.
-  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
+  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true, lines: { select: { totalBase: true, lineKind: true, salesOrderLine: { select: { giftCard: true } } } } } },
   // ACC-H12: revenue already recorded by shipments whose COGS the batch posted before payment. The invoice
   // put it in Sales and nothing moved it to Unearned Revenue, so the deferral below leaves it out.
   // It also names a shipment that left while the order was unpaid and that the direct pass of Group B has not
@@ -946,6 +948,7 @@ export const A1_ORDER_SELECT = {
   lines: {
     select: {
       totalBase: true,
+      giftCard: true,
       taxRate: { select: { rate: true } },
     },
   },
@@ -984,7 +987,7 @@ export function a1DeferralFor(order: A1Order): { orderId: string; amount: number
   // still in Sales and the credit note reverses it), so the order stores the net figure PLUS that part. Group B's
   // true-up and the refund service then see exactly what the ledger holds in Unearned Revenue. The fence still
   // compares `amount`, the net figure.
-  const parts = preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount(order), shippedRevenue)
+  const parts = preBatchRefundDeferredParts(goodsRefundsOf(order), revenueDeferralGrossAmount(order), shippedRevenue)
   const undeferredRefunds = parts.reduce((sum, part) => sum + part.amount - part.deferredPart, 0)
   return {
     orderId: order.id,
@@ -1528,7 +1531,7 @@ export async function recreateMissingDailyBatchLogs(
       unearnedRevenueAmount: true,
       // ACC-H13: the paid-day journal carries the GROSS deferral; pre-batch refunds are separate adjustment
       // journals. The stored amount is net, so the refunds that were netted are added back here.
-      refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true, deferralAdjustmentRef: true } },
+      refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true, deferralAdjustmentRef: true, lines: { select: { totalBase: true, lineKind: true, salesOrderLine: { select: { giftCard: true } } } } } },
       // ACC-H12: the revenue shipments recognised before the deferral, which the paid-day journal leaves out. Such an
       // order is rebuilt from its gross figure (see below), so the inputs of that figure ride along.
       shipments: { where: { cogsRelievedFromInventoryAt: { not: null } }, select: { revenueRecognizedAmount: true } },
@@ -1539,7 +1542,7 @@ export async function recreateMissingDailyBatchLogs(
       taxRatePercent: true,
       fxRateToBase: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { totalBase: true, taxRate: { select: { rate: true } } } },
+      lines: { select: { totalBase: true, giftCard: true, taxRate: { select: { rate: true } } } },
     },
   })
   const orphanA2Orders = await db.salesOrder.findMany({
@@ -1602,7 +1605,7 @@ export async function recreateMissingDailyBatchLogs(
     // ACC-H12: with revenue shipped before payment only the deferred part of a refund was adjusted against Unearned.
     const shippedBeforeDeferral = (order.shipments ?? []).reduce((sum, shipment) => sum + Number(shipment.revenueRecognizedAmount ?? 0), 0)
     const deferredPartByRefundId = shippedBeforeDeferral > 0
-      ? new Map(preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount(order), shippedBeforeDeferral).map((part) => [part.refundId, part.deferredPart]))
+      ? new Map(preBatchRefundDeferredParts(goodsRefundsOf(order), revenueDeferralGrossAmount(order), shippedBeforeDeferral).map((part) => [part.refundId, part.deferredPart]))
       : null
     for (const refund of order.refunds ?? []) {
       if (!refund.deferralAdjustmentRef) continue
@@ -2745,13 +2748,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               pricesIncludeVat: true,
               taxRatePercent: true,
               shoppingLinks: { select: { connector: true, handLinked: true } },
-              refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
+              refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true, lines: { select: { totalBase: true, lineKind: true, salesOrderLine: { select: { giftCard: true } } } } } },
               lines: {
                 select: {
                   id: true,
                   productId: true,
                   qty: true,
                   totalBase: true,
+                  giftCard: true,
                   taxRate: { select: { rate: true } },
                   // o3d-kouj: the recipe this line was allocated from. Group B's per-line component
                   // requirements decide which shipped component units belong to which sales line, and
@@ -2967,7 +2971,10 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         const deferredBase = costedOnShipment
           ? (isDeferralMarkCleared(firstShipment.order) ? 0 : revenueDeferralAmount({ id: orderId, ...firstShipment.order }))
           : Number(firstShipment.order.unearnedRevenueAmount ?? firstShipment.order.totalBase)
-        const orderLineTotal = firstShipment.order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)
+        // Gift card lines take no share of the deferral (none of it is theirs).
+        const bearingLines = revenueBearingLines(firstShipment.order.lines)
+        const bearingLineIds = new Set(bearingLines.map((line) => line.id))
+        const orderLineTotal = bearingLines.reduce((sum, line) => sum + Number(line.totalBase), 0)
         const requirementsByLine = new Map(
           firstShipment.order.lines
             .filter((line) => !!line.productId)
@@ -3126,7 +3133,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           const shipmentLineValue = [...shippedCoverageByLine.entries()].reduce((sum, [lineId, coveredQty]) => {
             const line = orderLineById.get(lineId)
             const lineQty = Number(line?.qty ?? 0)
-            if (!line || lineQty <= 0 || coveredQty <= 0) return sum
+            if (!line || lineQty <= 0 || coveredQty <= 0 || !bearingLineIds.has(lineId)) return sum
             return sum + (Number(line.totalBase) * Math.min(coveredQty, lineQty)) / lineQty
           }, 0)
 
@@ -3749,7 +3756,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       const adjustmentRows: RefundAdjustmentRow[] = []
       for (const order of orders) {
         const paidDay = a1AnchorDay(order)
-        for (const adjustment of preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount(order), shippedRevenueOf(order))) {
+        for (const adjustment of preBatchRefundDeferredParts(goodsRefundsOf(order), revenueDeferralGrossAmount(order), shippedRevenueOf(order))) {
           // ACC-H12: only the part of a refund that came out of deferred revenue is adjusted against Unearned.
           if (!(adjustment.deferredPart > 0)) continue
           adjustmentRows.push({

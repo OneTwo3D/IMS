@@ -105,6 +105,8 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `POST /parcel/dispatch` | `{ requestId, parcelId, lines: [{ productId, qty }], carrier?, trackingNumber? }` | `{ requestId, reference, notice, message }` |
 | `POST /parcel/:id/notice` | `{ requestId }` | `{ requestId, notice, message }` |
 
+A kit holds no stock. Its `stock` lists each warehouse that counts towards sales (active, available for sale) where its parts allow at least one whole kit, with `qty` `"0"` (on hand) and `available` the number of whole kits. Never read a kit's `available` as units on a shelf.
+
 `lookup` searches barcode, then SKU, then MPN, and returns the first kind that matches. A 12-digit UPC-A code and its 13-digit EAN-13 form are the same barcode.
 
 `products/changes` without `since` returns the whole catalogue, archived products included (`active: false`). Keep the `syncedAt` of the first page and send it as the next `since`; a product may come twice. Deleted products are not reported.

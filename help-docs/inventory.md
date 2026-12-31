@@ -19,7 +19,7 @@ The main inventory page displays all products in a searchable, filterable table.
 
 Select multiple products using the checkboxes, then choose a bulk action from the bar that appears:
 
-- **Deactivate** -- Marks the selected products as **EOL** (end of life) so they stop being re-ordered and are sold down. See [Lifecycle Status](#lifecycle-status). A selected variable product takes its variations with it: they show as EOL until the parent is Active again (see [Variations follow their parent](#variations-follow-their-parent)). A selected variation gets EOL as its own status. To set any other status, change it on the product page.
+- **Deactivate** -- Marks the selected products as **EOL** (end of life) so they stop being re-ordered and are sold down. See [Lifecycle Status](#lifecycle-status). A selected variable product takes its variations with it: those set to Active or EOL show as EOL until the parent is Active again, while Draft, Component and Archived variations stay as they are (see [Variations follow their parent](#variations-follow-their-parent)). A selected variation gets EOL as its own status. To set any other status, change it on the product page.
 - **Delete** -- Permanently remove the selected products. Products with order, stock or other activity, with variants, or linked to WooCommerce are skipped, and so is a product that other records still use, such as a kit component, a bill of materials, a production order, a warehouse delivery note or an inventory snapshot (**in use**). A product that is skipped is left exactly as it was; one that fails for another reason is listed as **could not be deleted**. The rest are deleted, each with its own activity log entry, and the bar says how many were skipped and lists their SKUs by reason. A product is linked to WooCommerce if it holds a WooCommerce product id or link, has been synced with the store successfully, has had stock pushed to it, or carries a description, picture or inherited customs detail imported from the store. The same applies to **Delete Variant**: a linked or in-use variant cannot be deleted, so set its status to **End of life** instead.
 - **Clear** -- Clear the selection.
 
@@ -234,6 +234,8 @@ A bundle of component products sold as a single unit. Kit stock is not held inde
 - it is worked out warehouse by warehouse from each part's stock less what is reserved, and then added up. Parts in two different warehouses never combine into one bundle;
 - only warehouses that are active and **available for sale** count (a quarantine warehouse never does while the return condition check is on). The **Calculated Stock (Kit)** card lists the other active warehouses too and marks them as not in the total;
 - an archived part, a bundle with no recipe or a recipe that loops back on itself gives 0.
+
+The same figure is used for the dashboard's low-stock and out-of-stock counts, the **Stock** column and **Hide out of stock** on Product Profitability, **Qty Available** on Sales Statistics (On Hand and Allocated stay the bundle's own, normally 0) and, per warehouse, the free figure on the scanner's product card. Inventory Statistics and its CSV exports list stock actually held, so a bundle with no stock of its own has no row there.
 
 The list and the variant table mark such a figure **from parts**. A bundle holds no stock of its own, so its figure is never added to stock totals or stock value, which would count the parts twice; a parent whose variants are all bundles shows a dash for its total. The product CSV export has the figure in its own **bundleAvailable** column, with the stock column left at 0. The shop stock push applies its own rules on top (the warehouses that sync to the shop, location buffers, orders not yet reserved in IMS), so the quantity in the shop can be lower.
 
@@ -518,18 +520,30 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 ### Automatic transitions
 
 - **EOL → Archived (auto)** — when an EOL product has zero stock across every warehouse AND no incoming supply (no open PO lines with quantity still outstanding, no in-transit transfers, no in-progress manufacturing for it, no WMS ASN evidence), a daily cron job auto-archives it. A purchase order line counts by what has not yet landed, so a fully received line no longer holds the product back. The activity log records the transition with the incoming-stock breakdown at archive time.
-- **Variations under a parent that is not Active** are never archived on their own, even though they show as EOL. A parent set to EOL is archived when neither it nor any variation has stock or incoming supply, and its variations then show as Archived through it, keeping their own status.
+- **Variations under a parent that is not Active** are never archived on their own, even where they show as EOL. A parent set to EOL is archived when neither it nor any variation has stock or incoming supply, and its variations then show as Archived through it, keeping their own status.
+- **A family with a variation set to Component is not archived automatically**, because archiving the parent would archive that variation too. A Draft variation does not stop it. Set the variation to another status, or archive the parent yourself.
 - A variation that is EOL itself, under an Active parent, is archived like any other product.
 
 ### Variations follow their parent
 
-While a variable product is **Active**, each of its variations (including Kit and BOM variations) shows its own status. While the parent is **Draft**, **EOL**, **Archived** or **Component**, every variation shows the parent's status and behaves as that status: in lists, filters, stock sync, sales, purchasing and forecasts.
+While a variable product is **Active**, each of its variations (including Kit and BOM variations) shows its own status. While the parent is not Active, the parent's status applies, except where the variation's own status is the stricter one. A variation behaves as the status it shows: in lists, filters, stock sync, sales, purchasing and forecasts.
 
-- A variation's own status is kept. It applies again when the parent is set back to **Active**.
-- The edit form of a variation shows and changes its **own** status, also while the parent overrides it. A note under the field says which status is shown at the moment and why.
+| Variation's own status | Parent Active | Parent Draft | Parent EOL | Parent Archived | Parent Component |
+|---|---|---|---|---|---|
+| Active | Active | Draft | EOL | Archived | Component |
+| Draft | Draft | Draft | **Draft** | Archived | Component |
+| EOL | EOL | Draft | EOL | Archived | Component |
+| Archived | Archived | **Archived** | **Archived** | Archived | **Archived** |
+| Component | Component | Draft | **Component** | Archived | Component |
+
+- A variation set to **Archived** is Archived whatever the parent is.
+- A variation set to **Draft** or **Component** is not put back on sale by an **EOL** parent: it stays Draft or Component.
+
+- A variation's own status is kept while the parent's applies instead. It applies again when the parent is set back to **Active**.
+- The edit form of a variation shows and changes its **own** status, also while the parent overrides it. Where the status shown differs, a note under the field says which it is and why.
 - Moving a variation to another parent, or detaching it, applies the new parent's status (or its own, without a parent) at once.
 - The parent's activity log records how many variations changed. Changing a variation's own status is recorded on the variation.
-- A parent's status never changes a variation's status in the shop. WooCommerce hides the variations of a draft product by itself.
+- A status a variation shows only because of its parent is never written to the variation in the shop. WooCommerce hides the variations of a draft product by itself. A variation whose own Archived or Component status applies is switched off there (see [below](#archiving-and-component-switch-the-product-off-in-the-shop)).
 - Changing the parent queues a shop stock sync for its variations (forced on the way into and out of Archived). The warehouse (Mintsoft) products are queued too when a warehouse connector is on and, for a change made by a person, that person holds the sync permission.
 - Orders that already exist are not affected. Saving changes to a sales order in IMS that has a line for a variation now shown as Draft or Archived is refused, as for any product in that status.
 
@@ -570,14 +584,16 @@ This is the only way IMS changes a status in the shop. The **IMS to WooCommerce*
 | In IMS | In the shop |
 |---|---|
 | A product without a parent, or a variable product, set to **Archived** or **Component** | the product becomes a **draft**; its variations are left as they are |
-| A variation set to **Archived** or **Component** under an **Active** parent | the variation becomes **private** |
+| A variation set to **Archived**, under any parent | the variation becomes **private** |
+| A variation set to **Component** under an **Active**, **EOL** or **Component** parent | the variation becomes **private** |
 | A variation that shows Archived or Component only because its parent does | nothing |
 | **End of life** or **Draft** | nothing |
 | Back to **Active** | **published** again, but only if IMS itself had switched it off |
 
 - A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on (except that a published Component is switched off again).
 - A **Component** that the shop shows as published again is switched off again. (An archived product you publish in the shop by hand stays published.)
-- A variation set to Archived or Component while its parent is not Active becomes private when the parent is Active again.
+- A variation set to Component while its parent is Draft or Archived becomes private when the parent is set to Active or EOL.
+- A variation is **published** again only while its parent is Active.
 - A product that is already not published in the shop is left as it is.
 - If the shop no longer has the product under its stored ID, IMS finds it by SKU. If it is not there either, nothing is changed and the activity log says so.
 - The language copies of the product are followed by the shop's own translation plugins; IMS writes the original only. A translation that was edited while it was off is not published again automatically: check the languages after bringing a product back.

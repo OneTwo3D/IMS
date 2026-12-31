@@ -129,6 +129,7 @@ export async function computeDailyBatchA1A2Preview(): Promise<DailyBatchA1A2Prev
       externalOrderNumber: true,
       totalBase: true,
       taxBase: true,
+      lines: { where: { giftCard: true }, select: { totalBase: true } },
     },
     orderBy: { paidAt: 'asc' },
   })
@@ -145,7 +146,8 @@ export async function computeDailyBatchA1A2Preview(): Promise<DailyBatchA1A2Prev
 
   const groupA1 = {
     orderCount: a1Orders.length,
-    totalRevenue: round2(a1Orders.reduce((s, o) => s + (Number(o.totalBase) - Number(o.taxBase)), 0)),
+    // Gift cards sold are money owed, not revenue to defer.
+    totalRevenue: round2(a1Orders.reduce((s, o) => s + (Number(o.totalBase) - Number(o.taxBase)) - (o.lines ?? []).reduce((cards, line) => cards + Number(line.totalBase), 0), 0)),
     // Set only when the unpaid-invoice deferrals could not be read; the paid orders listed are unaffected.
     invoiceBasisError,
     orders: a1Orders.slice(0, 200).map((o) => ({

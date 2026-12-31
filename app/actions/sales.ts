@@ -188,7 +188,9 @@ import { readRefundClosingFacts } from '@/lib/domain/sales/refund-closing-facts'
 import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { giftCardLinesProblem, giftCardSoldAccountCode, refundedGiftCardAccount } from '@/lib/domain/accounting/gift-card-sold-account'
+import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, SalesInvoiceGiftCardError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
   STORED_INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -198,7 +200,7 @@ import {
 import { coversDocumentTotal } from '@/lib/domain/accounting/paid-coverage'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/tax/retired-tax-code-guard'
-import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, updateLineTaxType, postedShippingTaxType, postedNoVatFeeAccounts, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, giftCardAccountsOf, updateLineTaxType, postedShippingTaxType, postedNoVatFeeAccounts, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib/domain/accounting/posted-order-discount'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
@@ -2243,7 +2245,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (e instanceof SalesInvoiceOriginalDateUnknownError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
-    if (e instanceof SalesInvoiceUncertainGiftCardError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
+    if (e instanceof SalesInvoiceUncertainGiftCardError || e instanceof SalesInvoiceGiftCardError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceExtraWithoutTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
@@ -2481,6 +2483,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
           productId: true,
           taxRateId: true,
           wclcFeeKind: true,
+          giftCard: true,
           taxRate: {
             select: {
               accountingTaxType: true,
@@ -2667,27 +2670,30 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
       // A FEE the shop charged no tax on is stored as a line with no product, no tax rate and no VAT (the WooCommerce importer's forced no-tax fee).
       // It is sent on the explicit no-tax code, naming why, as the importer's own invoice sends it: left to the fall-through it takes the order's TAXABLE
       // default code and the ledger adds VAT to a fee nobody charged VAT on. Derived from the stored line, so a clone carries it with the line.
-      const isNoTaxFee = isStoredUntaxedFee(l)
+      // A gift card is money owed, not a sale: the liability account on No VAT, never Sales (lib/domain/accounting/gift-card-sold-account.ts). One that carries VAT is refused below.
+      const isCard = l.giftCard === true
+      const isNoVatCard = isCard && Number(l.taxForeign ?? 0) <= 0.000001
+      const isNoTaxFee = !isCard && isStoredUntaxedFee(l)
       const currentLineTaxType = resolveSalesLineTaxType({
         baseTaxType: l.taxRate?.accountingTaxType ?? orderDefaultTaxType,
         reverseCharge: l.taxRate?.reverseCharge,
         reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType,
       })
-      const taxType = isNoTaxFee ? NO_TAX_TYPE : updateLineTaxType(posted, l.taxRateId, currentLineTaxType)
+      const taxType = isNoTaxFee || isNoVatCard ? NO_TAX_TYPE : updateLineTaxType(posted, l.taxRateId, currentLineTaxType)
       // A POSTED code that is no longer the rate's current code is bound under the `posted…` key the retired-code guard never reads: the guard reads a binding as "the code this rate carries now" and would refuse a re-sent
       // posted code for a rate a re-key cleared, for ever. The reader (postedTaxCodesFromPayload) reads either key, so the next refund or update still finds the rate.
-      const keptPostedCode = !isNoTaxFee && taxType !== currentLineTaxType
+      const keptPostedCode = !isNoTaxFee && !isNoVatCard && taxType !== currentLineTaxType
       return {
         itemCode: l.sku ?? undefined,
         description: l.description ?? l.sku ?? 'Item',
         quantity: qty,
         unitAmount: Number(l.unitPriceForeign),
-        accountCode: settings.salesAccount,
+        accountCode: isCard ? (isNoVatCard ? giftCardSoldAccountCode(settings) : '') : settings.salesAccount,
         taxType,
         // The rate this line's code was read from (never sent), bound whenever the line has one, with the basis the code was derived on (a sales goods line): the enqueue guard checks a retired code is
         // still that rate's code and, for a rate a re-key cleared, that the type sent is the one this same derivation gives now. lib/tax/retired-tax-code-guard.ts.
-        ...(keptPostedCode && l.taxRateId ? { postedFromRateId: l.taxRateId, postedFromRateBasis: 'sales_line' } : rateBinding(l.taxRateId, 'sales_line')),
-        ...(isNoTaxFee ? { noTaxKind: 'fee-no-tax' as const } : {}),
+        ...(isNoVatCard ? {} : keptPostedCode && l.taxRateId ? { postedFromRateId: l.taxRateId, postedFromRateBasis: 'sales_line' } : rateBinding(l.taxRateId, 'sales_line')),
+        ...(isNoTaxFee ? { noTaxKind: 'fee-no-tax' as const } : isNoVatCard ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
         discountAmount: discForeign > 0 ? discForeign : undefined,
         // Only on a coupon-shaped update: the part of the discount that is the coupon's, so a discount added by hand after import stays netted. A line that never recorded one is absent (its whole discount is the coupon's).
         ...(updateCouponShape?.shape === 'new' && l.couponDiscountAmount !== null && l.couponDiscountAmount !== undefined ? { couponDiscountAmount: Number(l.couponDiscountAmount) } : {}),
@@ -2751,6 +2757,12 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     discountAmount: connectorEmitsDiscount(payload) ? payload.discountAmount : undefined,
   }, Number(so.totalForeign))
   if (reconciliation) throw new SalesInvoiceDoesNotReconcileError(reconciliation, so.currency)
+  // A gift card line that cannot be posted refuses the document wherever it would really be queued (a switched-off or shadowed posting blocks nothing).
+  const giftCardProblem = giftCardLinesProblem(so.lines.map((l) => ({ giftCard: l.giftCard, name: l.description ?? l.sku ?? 'Item', tax: Number(l.taxForeign ?? 0) })), settings)
+  const giftCardRefusal = giftCardProblem === null ? null : new SalesInvoiceGiftCardError(giftCardProblem, so.currency)
+  if (options?.checkOnly || (!options?.updateInTx && !options?.enqueueInTx)) {
+    if (giftCardRefusal && settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw giftCardRefusal
+  }
   if (options?.checkOnly) return
 
   // An UPDATE of a posted invoice built on the rates' CURRENT codes because IMS has no usable record of the posted ones (none, an unconfirmed update behind none, an unreadable one, a posted code the tenant archived, a record that
@@ -2810,6 +2822,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
         // Thrown inside the transaction: the row just written goes with the edit.
         if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
         if (outcome.queued && uncodedMaybeCards.length > 0) throw new SalesInvoiceUncertainGiftCardError(uncodedMaybeCards, so.currency)
+        if (outcome.queued && giftCardRefusal) throw giftCardRefusal
         if (outcome.queued && euUpdate?.kind === 'refused') throw new SalesInvoiceEuTreatmentError(euUpdate.reason, so.currency)
         options.onUpdateOutcome?.(outcome)
         return outcome
@@ -2838,6 +2851,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     })
     // A refusal (the chart was retired, the connector moved, ...) rolls the whole transaction back; a shadow recorded by the producer-side hold, and a
     // type that is not configured to post, owe the ledger nothing and are not refusals.
+    if (outcome.queued && giftCardRefusal) throw giftCardRefusal
     assertInvoiceQueuedOrNotOwed(outcome)
     return
   }
@@ -3647,6 +3661,35 @@ async function queueMissingRefundCreditNote(refundId: string, accountingSettings
   }
 }
 
+/** The account a refunded gift card is credited back to: from the posted invoice's record, else the invoice queued for the order, else the setting. */
+async function readRefundedGiftCardAccount(
+  orderId: string,
+  accountingInvoiceId: string | null,
+  posted: Awaited<ReturnType<typeof readPostedInvoiceTaxCodes>>,
+  refundedLines: Parameters<typeof refundedGiftCardAccount>[0]['refundedLines'],
+  settings: AccountingSettings,
+) {
+  const recordPending = accountingInvoiceId && !posted
+    ? (await readPostedInvoiceRecord(db, orderId, accountingInvoiceId)).reason === 'in-flight'
+    : false
+  const queued = accountingInvoiceId
+    ? null
+    : await db.accountingSyncLog.findFirst({
+        where: { referenceType: 'SalesOrder', referenceId: orderId, type: 'SALES_INVOICE', status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { payload: true },
+      })
+  const queuedLines = (queued?.payload as { lines?: unknown } | null | undefined)?.lines
+  return refundedGiftCardAccount({
+    invoicePosted: accountingInvoiceId !== null,
+    posted,
+    recordPending,
+    queued: queued ? { giftCardAccounts: giftCardAccountsOf(queuedLines), recordedLines: Array.isArray(queuedLines) ? queuedLines : [] } : null,
+    refundedLines,
+    accounts: settings,
+  })
+}
+
 async function queueRefundAccountingActions(input: {
   orderId: string
   refundId: string
@@ -3681,6 +3724,11 @@ async function queueRefundAccountingActions(input: {
             taxRateId: true,
             taxForeign: true,
             totalForeign: true,
+            giftCard: true,
+            sku: true,
+            description: true,
+            qty: true,
+            unitPriceForeign: true,
             taxRate: { select: { accountingTaxType: true, reverseCharge: true } },
           },
         },
@@ -3738,6 +3786,32 @@ async function queueRefundAccountingActions(input: {
     creditNoteTaxTypeOf(line) === 'NONE' && (line.lineKind === 'discount'
       ? postedCnCodes?.orderDefaultDiscountCode === 'NONE' && Boolean(postedCnCodes.giftCardLineIds?.size)
       : (line.lineKind ?? 'sale') === 'sale' && (line.lineId ? Boolean(postedCnCodes?.giftCardLineIds?.has(line.lineId)) : everyLineIsGiftCard))
+
+  // A REFUNDED GIFT CARD goes back to the account the invoice put it on (lib/domain/accounting/gift-card-sold-account.ts). A sale amount with no line is a card's where every line of the order is one.
+  const orderLineById = new Map((orderForCN?.lines ?? []).map((line) => [line.id, line]))
+  const onlyGiftCards = (orderForCN?.lines.length ?? 0) > 0 && orderForCN!.lines.every((line) => line.giftCard === true)
+  const isCardRefund = (line: { lineId?: string | null; lineKind?: string | null }): boolean =>
+    (line.lineKind ?? 'sale') === 'sale' && (line.lineId ? orderLineById.get(line.lineId)?.giftCard === true : onlyGiftCards)
+  // The order lines refunded as cards; an amount with no line stands for every line of an order that is all cards.
+  const refundedCardLines = input.lines.filter(isCardRefund).flatMap((line) => line.lineId ? orderLineById.get(line.lineId) ?? [] : orderForCN?.lines ?? [])
+  const cardAccount = input.lines.some(isCardRefund) ? await readRefundedGiftCardAccount(input.orderId, orderForCN?.accountingInvoiceId ?? null, postedCnCodes, refundedCardLines, settings) : null
+  const cardVatProblem = input.lines.some((line) => isCardRefund(line) && Number(orderLineById.get(line.lineId ?? '')?.taxForeign ?? 0) > 0.000001)
+  // Cards booked as an ordinary sale (an invoice from before the liability treatment) are reversed exactly as that invoice was, on the account it used, so only the others are rebuilt here.
+  const soldAsGoods = Boolean(cardAccount && 'account' in cardAccount && (cardAccount.ordinarySale || cardAccount.account === settings.salesAccount))
+  const cardSaleAccountOf = (line: { lineId?: string | null; lineKind?: string | null }): string | undefined =>
+    soldAsGoods && cardAccount && 'account' in cardAccount && isCardRefund(line) ? cardAccount.account : undefined
+  const liabilityCardAccountOf = (line: { lineId?: string | null; lineKind?: string | null }): string | null => {
+    if (!cardAccount || !isCardRefund(line)) return null
+    if ('problem' in cardAccount) return ''
+    return soldAsGoods ? null : cardAccount.account
+  }
+  const cardRefusal: { reason: string; handPost: boolean } | null = !cardAccount
+    ? null
+    : 'problem' in cardAccount
+      ? { reason: cardAccount.problem, handPost: cardAccount.handPost === true }
+      : cardVatProblem && !soldAsGoods
+        ? { reason: withHandPostSafety('This refunds a gift card line that carries VAT, so IMS cannot credit it on the liability account. Settle this credit note by hand.'), handPost: true }
+        : null
 
   // THE RECORDED OBLIGATIONS OF THIS HAND-OFF: the credit note, plus every sync staging recorded.
   // Opened before the first enqueue so the configuration it checks against is the one that held when
@@ -3829,6 +3903,7 @@ async function queueRefundAccountingActions(input: {
         refundLineId: line.id,
         // Never sent: the rate of the tax code this line posts under (the ledger's own calculation), frozen here so the PDF prints exactly the VAT the posting produces. Absent when the code maps to no single rate: the PDF is then refused, not guessed.
         ...((): { taxRatePosted?: number } => {
+          if (liabilityCardAccountOf(line) !== null) return { taxRatePosted: 0 }
           const code = creditNoteTaxTypeOf(line)
           const priced = code ? priceSnapshottedTaxIdentity({ accountingTaxType: code, rateByTaxType: salesRateByTaxType, label: 'credit note line' }) : null
           return priced?.ok ? { taxRatePosted: priced.rate.toNumber() } : {}
@@ -3838,22 +3913,22 @@ async function queueRefundAccountingActions(input: {
         unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
         // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
         ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
-        accountCode: noVatFeeAccountOf(line) ?? (line.lineKind === 'shipping'
+        accountCode: liabilityCardAccountOf(line) ?? cardSaleAccountOf(line) ?? noVatFeeAccountOf(line) ?? (line.lineKind === 'shipping'
           ? (settings.shippingAccount || settings.salesAccount)
           : line.lineKind === 'discount'
             ? (settings.discountAccount || settings.salesAccount)
             : settings.salesAccount),
-        ...(noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : isNoVatGiftCard(line) ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
+        ...(liabilityCardAccountOf(line) !== null ? { noTaxKind: 'gift-card-no-tax' as const } : noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : isNoVatGiftCard(line) ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
         // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
         // actually validated — instead of re-predicting it from the order default here, which mis-taxed
         // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for
         // legacy rows with no snapshot (created before the column existed).
-        taxType: creditNoteTaxTypeOf(line) ?? undefined,
+        taxType: liabilityCardAccountOf(line) !== null ? NO_TAX_TYPE : creditNoteTaxTypeOf(line) ?? undefined,
         // The rate this code can be traced to (never sent): the order line's own rate when the code is its code, else the order-default rate when it is that code's. Checked by the enqueue guard
         // (lib/tax/retired-tax-code-guard.ts); absent for a swapped or snapshot-only code, which the guard refuses only if a re-key retired it.
         ...((): Record<string, string> => {
           const code = creditNoteTaxTypeOf(line) ?? undefined
-          if (code === 'NONE') return {}
+          if (code === 'NONE' || liabilityCardAccountOf(line) !== null) return {}
           const own = orderForCN?.lines.find((ol) => ol.id === line.lineId)
           // The order line's own rate when the code is its derivation (a sales goods line), else the order-default rate when the code is that rate's own code (plain); never a rate the code cannot be traced to.
           if (own?.taxRateId && (code === undefined || own.taxRate?.accountingTaxType == null || code === taxTypeForBasis('sales_line', { baseTaxType: own.taxRate.accountingTaxType, reverseCharge: own.taxRate.reverseCharge, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }))) return rateBinding(own.taxRateId, 'sales_line')
@@ -3877,6 +3952,9 @@ async function queueRefundAccountingActions(input: {
     // The accounts are the ones read ONCE above for this very payload.
     const treatedOutcome: TreatedCreditNoteOutcome = switchedOnAfterFenceSkipped
       ? { kind: 'refused', reason: uncheckedVatReason }
+      // A gift card with no account to go back to: never Sales by default. Only where a credit note would really post.
+      : cardRefusal && ledger.willPost('CREDIT_NOTE')
+      ? (cardRefusal.handPost ? { kind: 'refused', code: 'hand_post', reason: cardRefusal.reason } : { kind: 'refused', reason: cardRefusal.reason })
       : couponShape.shape === 'unresolved'
       // Nothing is read or queued: the obligation stays unmet and a retry after the invoice rows are settled rebuilds the credit note.
       ? { kind: 'refused', reason: couponShapeUnresolvedRefusal('The credit note', couponShape.reason) }
@@ -4656,7 +4734,7 @@ export async function createRefund(
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
-    if (e instanceof SalesInvoiceUncertainGiftCardError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceUncertainGiftCardError || e instanceof SalesInvoiceGiftCardError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
     if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {

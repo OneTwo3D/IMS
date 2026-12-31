@@ -666,7 +666,8 @@ export function reviewAdoption(input: WooTaxPlanInput): AdoptionReview {
     if (rate !== undefined) {
       if (desired === null) concerns.add('PERCENT_UNREADABLE')
       if (isUkZeroRatedRate(rate)) notes.add('SHARED_ZERO_RATE')
-      const mismatch = rate.isCompound ? null : storeRateMismatch({ ...rate, replacedById: null }, { ratePct: Number(shop.rate), country: shop.country === '' ? null : shop.country })
+      // Judged on the percentage IMS computes tax at (`desired`, the components' effective rate), not the rate column.
+      const mismatch = rate.isCompound || desired === null ? null : storeRateMismatch({ ...rate, rate: desired.percent.div(100).toString(), replacedById: null }, { ratePct: Number(shop.rate), country: shop.country === '' ? null : shop.country })
       if (mismatch === 'percentage') concerns.add('PERCENT_DIFFERS')
     }
     const ims = {

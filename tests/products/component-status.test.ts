@@ -65,7 +65,8 @@ test('Component switches the shop product off, and Active switches it on only wh
   const variation = (parentShown: ProductLifecycleStatus) =>
     wantedShopStatus({ isVariation: true, own: C, shown: effectiveStatus(C, parentShown), parentShown, hiddenByIms: false })
   assert.equal(variation('ACTIVE'), 'hide')
-  for (const parent of ['DRAFT', 'EOL', 'ARCHIVED', 'COMPONENT'] as const) assert.equal(variation(parent), null, parent)
+  assert.equal(variation('EOL'), 'hide')
+  for (const parent of ['DRAFT', 'ARCHIVED'] as const) assert.equal(variation(parent), null, parent)
 })
 
 test('variations follow a Component parent and keep their own status', () => {
