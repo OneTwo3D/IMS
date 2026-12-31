@@ -478,8 +478,6 @@ export async function getDashboardData(
       const discount = lineDisc + Number(split.orderDiscount)
       gross += Number(split.goods) + discount
       discounts += discount
-      // A deleted product with no cost booked would count as profit at zero cost: the profit figures leave its sales out.
-      if (costedOnly) gross -= o.lines.reduce((sum, line, i) => (isDeletedProductLine(line) && line.cogsBase == null ? sum + Number(split.lineGoods[i]) : sum), 0)
       shipping += Number(split.shipping)
       dutyAndFees += Number(split.fees)
       giftCards += Number(split.giftCards)
@@ -700,7 +698,6 @@ export async function getDashboardData(
     for (const [lineIndex, l] of o.lines.entries()) {
       const key = lineKey(l)
       if (!key || isGiftCardLine(l)) continue
-      if (costedOnly && !l.productId && l.cogsBase == null) continue
       const label = lineLabel(l)
       const row = topProductRow(key, label.sku, label.name)
       row.netRevenue += Number(split.lineGoods[lineIndex])

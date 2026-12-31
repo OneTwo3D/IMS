@@ -9,6 +9,11 @@ export type FakeLine = {
   totalBase: number
   cogsBase: number | null
   shipped?: Array<{ productId: string; qty: number }>
+  /** A line with no product is a fee line (no SKU, no shop line id) unless these say it is goods. */
+  sku?: string
+  externalLineItemId?: number | null
+  wclcFeeKind?: string
+  giftCard?: boolean
 }
 export type FakeOrder = {
   id: string
@@ -16,7 +21,7 @@ export type FakeOrder = {
   createdAt: Date
   currency?: { fxRateToBase: number; totalForeign: number }
   outsideImsFulfilmentAt?: Date | null
-  refunds?: Array<{ lineId: string; productId: string; qty: number; totalBase: number }>
+  refunds?: Array<{ lineId: string; productId: string | null; qty: number; totalBase: number }>
   refundStatus?: 'NONE' | 'PARTIAL' | 'FULL'
 }
 export type FakeProduct = { type?: string; components?: Array<{ id: string; qty: number }> }
@@ -33,9 +38,9 @@ function orderRow(order: FakeOrder) {
     shipments: order.lines.some((l) => l.shipped?.length) ? [{ id: `${order.id}-s` }] : [],
     totalBase: order.lines.reduce((s, l) => s + l.totalBase, 0), subtotalBase: 0, shippingBase: 0, discountAmount: 0,
     fxRateToBase: order.currency?.fxRateToBase ?? 1, pricesIncludeVat: false, taxRatePercent: 0, shoppingLinks: [],
-    lines: order.lines.map((l) => ({ id: l.id, productId: l.productId, sku: l.productId, description: l.productId ?? 'fee', qty: l.qty, totalBase: l.totalBase, discountAmount: 0, cogsBase: l.cogsBase, taxRate: null })),
+    lines: order.lines.map((l) => ({ id: l.id, productId: l.productId, sku: l.sku ?? l.productId ?? '', description: l.productId ?? l.sku ?? 'fee', externalLineItemId: l.externalLineItemId !== undefined ? l.externalLineItemId : l.productId ? 1 : null, wclcFeeKind: l.wclcFeeKind ?? null, giftCard: l.giftCard ?? null, qty: l.qty, totalBase: l.totalBase, discountAmount: 0, cogsBase: l.cogsBase, taxRate: null })),
     refunds: order.refunds?.length
-      ? [{ totalsBasis: 'NET', totalBase: order.refunds.reduce((s, r) => s + r.totalBase, 0), lines: order.refunds.map((r) => ({ productId: r.productId, qty: r.qty, totalBase: r.totalBase })) }]
+      ? [{ totalsBasis: 'NET', totalBase: order.refunds.reduce((s, r) => s + r.totalBase, 0), lines: order.refunds.map((r) => ({ salesOrderLineId: r.lineId, productId: r.productId, qty: r.qty, totalBase: r.totalBase })) }]
       : [],
   }
 }

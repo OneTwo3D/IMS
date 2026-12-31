@@ -271,8 +271,6 @@ export async function getProductProfitability(): Promise<{
         if (!key) continue
         keyByLineId.set(line.id, key)
         if (deleted) deletedProducts.set(key, lineLabel(line).name)
-        // A deleted product with no cost booked would count as profit at zero cost.
-        if (costedOnly && deleted && line.cogsBase == null) continue
         const agg = map.get(key) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
         const goods = split.lineGoods[lineIndex]!
         const estimate = estimatedLineCost(estimates, order.id, line.id)

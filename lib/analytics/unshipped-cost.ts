@@ -10,7 +10,8 @@
  * The estimate is the current unit cost (lib/domain/inventory/reorder-forecast-money.ts), for a kit the sum of its components as
  * despatch expands them. It is worked out when a page is read and is NEVER stored, so after despatch the booked cost is used with
  * nothing to clean up. A product with no cost history gives no estimate: never a zero cost, the whole order is left out of COGS,
- * profit and margin instead (revenue, counts and units keep it). Services and lines with no product hold no stock and cost nothing.
+ * profit and margin instead (revenue, counts and units keep it). The same for goods on a line with no linked product (a deleted
+ * shop product) that has no booked cost. Services, and duty and fee lines, hold no stock and cost nothing.
  *
  * Reports that measure by despatch date (COGS, Gross Margin, Inventory Turnover), the order screens and accounting do not use it.
  */

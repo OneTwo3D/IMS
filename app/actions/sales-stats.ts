@@ -224,8 +224,6 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     for (const [lineIndex, line] of order.lines.entries()) {
       const pid = rowKey(line)
       if (!pid || isGiftCardLine(line)) continue
-      // A deleted product with no cost booked would count as profit at zero cost.
-      if (costedOnly && !line.productId && line.cogsBase == null) continue
       const info = productInfo.get(pid)
       const label = lineLabel(line)
       if (!productMap.has(pid)) {
