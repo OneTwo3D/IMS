@@ -116,6 +116,12 @@ export const MINT_SEAM_FUNCTIONS: readonly MintSeamFunction[] = [
     why: 'The order-push sweep: the passes that only re-open creates stand down while the warehouse is held, and every create, amendment, cancellation and hold asks first (it writes no note: the warehouse does not read them, so it raises an operator task).',
   },
   {
+    file: 'lib/connectors/mintsoft/sync/product-discontinue-jobs.ts', decl: 'processMintsoftProductDiscontinueJobs', role: 'sweep',
+    mustCall: ['mintsoftDrainHold'], beforeCalls: ['parkStaleMintsoftDiscontinueClaims', 'claimIntegrationOutboxWork'],
+    operations: [],
+    why: 'The discontinued-mark drain: it claims nothing while the warehouse is held, so the queued rows wait with every attempt unspent.',
+  },
+  {
     file: 'app/actions/wms-order-push.ts', decl: 'replayWmsOrderPush', role: 'operator-rearm',
     mustCall: ['wmsOrderCreateReArmShadow'], beforeCalls: ['probeOrderPresence', 'updateMany'],
     operations: ['order.create'],
@@ -176,8 +182,8 @@ export const MINT_SEAM_FUNCTIONS: readonly MintSeamFunction[] = [
  * the reason; an entry that no longer matches a map row is red.
  */
 export const MINT_OPERATIONS_GOVERNED_ELSEWHERE: Readonly<Record<string, string>> = {
+  'product.discontinue': 'The discontinued mark is queued through the integration outbox with a producer subject, so the enqueue itself consults the producer hold and records a shadow instead of a row; the drain stands down under mintsoftDrainHold (its MINT_SEAM_FUNCTIONS row) and every request goes through mintsoftRequest, the transport barrier. The first-load command\'s write of the same mark is the operator transport below.',
   'auth.login': 'Key minting is not a business write (map owner nobody) and has no seam: requestMintsoftAuthSession refuses it itself (assertMintsoftKeyMintingAllowed) while the producer hold is enforced and the installation is not live; the outbound-write hold\'s login grant governs it as well.',
-  'product.discontinue': 'The first-load archive command (an operator runs it once at the cut-over, never the application): it refuses unless the producer disposition of product.discontinue is LIVE on the TARGET installation\'s environment (step M live), asks the producer hold itself on that environment (mintsoftEgressHold before the POST, targetHoldRefusal on every hop), and the transport\'s outbound-write grant, read from the same environment, governs the POST; its transport site is declared in MINT_OPERATOR_TRANSPORT.',
   'order.comment': 'IMS writes no order comment any more (the warehouse does not read them: owner ruling 2026-11-15; IMS raises an operator task instead). Nothing calls the connector\'s addOrderComment, and tests/wms-no-order-comment-writes.test.ts is red if a call is reintroduced; were one added, MINT-5 still requires it to pass a clearance.',
 }
 

@@ -871,7 +871,7 @@ These are keys of the credentials file, not environment variables of the applica
 
 ## Mintsoft archive for Archived decisions
 
-Owner requirement (2026-11-21): after the sheet is imported, every product the owner set to **Archived** must also be archived (discontinued, `DisCont`) in Mintsoft. Mintsoft is LIVE and shared, so this is a separate operator command: a dry run (the default) that plans, and an explicit `--execute` that writes the reviewed plan.
+Owner requirement (2026-11-21): after the sheet is imported, every product the owner set to **Archived** must also be archived (discontinued, `DisCont`) in Mintsoft. Mintsoft is LIVE and shared, so this is a separate operator command: a dry run (the default) that plans, and an explicit `--execute` that writes the reviewed plan. (The application also marks a product that is archived in IMS later on, see docs/mintsoft.md "Discontinued Mark On Archive"; the import itself queues nothing. A product this command finds already discontinued is reported as done and is not treated as marked by IMS.)
 
 ```bash
 # 1. the dry run: read only, prints the plan and its token

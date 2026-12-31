@@ -964,6 +964,7 @@ test('every registered outbox operation declares a known replay-safety answer an
       // a guard between the RESUME and the effect, not between the claim and the effect.
       'accounting/posting-refusal.provisional',
       'mintsoft/inbound.booked-in',
+      'mintsoft/product.discontinue',
       'sales/refund.reservation-release',
       'sales/refund.unmatched-warning',
       // o3d-zvec.15: assessed on o3d-8td2's terms. The effect is a customer-visible status PUT behind a
@@ -1030,6 +1031,7 @@ test('the seven verdicts are the round-3 corrected ones', () => {
     // Codex round 3 MEDIUM 1: not one guarded effect but a guarded receipt followed by three
     // unguarded ones, so a crash in the tail strands them BECAUSE the guard commits `processedAt`.
     'mintsoft/inbound.booked-in': 'unsafe-to-replay',
+    'mintsoft/product.discontinue': 'unsafe-to-replay',
     'accounting/landed-cost.adjustment-journal': 'local-only-guarded',
     // o3d-j625 r10 (Codex round 9, HIGH): local only — no connector call at all — and the named guard
     // is the posting key's advisory lock, which the replay re-enters before it may write anything.

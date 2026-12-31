@@ -250,8 +250,8 @@ test('product lifecycle archive paginates past skipped products so later eligibl
     skippedWithIncoming: 0,
   })
   assert.equal(products[2]?.lifecycleStatus, 'ARCHIVED')
-  // Three pages, the empty one, and the read of the archived product for its shop status.
-  assert.equal(findManyCalls.length, 5)
+  // Three pages, the empty one, and the reads of the archived product for its shop status and for its warehouse mark.
+  assert.equal(findManyCalls.length, 6)
   assert.equal(
     ((findManyCalls[1] as { where: { id: { gt: string } } }).where.id.gt),
     'product-1',
