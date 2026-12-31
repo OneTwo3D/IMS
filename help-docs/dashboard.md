@@ -16,9 +16,9 @@ When something has failed and nothing will retry it on its own, a **Needs attent
 | WooCommerce refunds parked | Exception inbox, "WooCommerce refunds - parked" |
 | Warehouse queries to raise | Exception inbox, "Raise a warehouse query" |
 | Other sync exceptions | The exception inbox (everything else it counts) |
-| Failed accounting sync rows | Integrations page (the failed-sync banner) |
-| Paused warehouse receipts | Integrations page, Receipt Reviews (administrators) |
-| Open stock discrepancies | Integrations page, Open Discrepancies |
+| Failed accounting sync rows | The accounting connector's Sync Log, showing failed entries only |
+| Paused warehouse receipts | The warehouse connector's page, at Receipt Reviews (administrators) |
+| Open stock discrepancies | The warehouse connector's page, at Open Discrepancies |
 
 You only see the categories your role may act on, and the total covers only those. Counts are cached for about a minute, so a cleared item can take up to a minute to disappear.
 

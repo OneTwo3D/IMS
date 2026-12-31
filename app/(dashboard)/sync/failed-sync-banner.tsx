@@ -2,6 +2,8 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
+import { SYNC_SECTIONS, syncSectionHref } from '@/lib/domain/needs-attention/sync-sections'
 import { AlertTriangle, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { RetryAllFailedDialog } from './retry-all-failed-dialog'
@@ -45,9 +47,16 @@ export function FailedSyncBanner({ summary }: { summary: FailedAccountingSyncSum
         <div className="space-y-2 min-w-0">
           <p className="font-medium">
             {summary.failedCount} accounting sync row(s) failed after exhausting retries on {connectorLabel}.
-            They will not post to the ledger until re-queued. Review the errors in the sync log below, then
+            They will not post to the ledger until re-queued. Review the errors in the sync log, then
             re-queue them once the cause is resolved.
           </p>
+          {summary.connector && (
+            <p>
+              <Link href={syncSectionHref(summary.connector, SYNC_SECTIONS.failedAccounting)} className="underline">
+                Show the failed entries
+              </Link>
+            </p>
+          )}
           {duplicateCaution && <p className="text-xs">{duplicateCaution}</p>}
           {message && <p className="text-xs" role="alert">{message}</p>}
           <Button variant="outline" size="sm" onClick={() => { setMessage(null); setDialogOpen(true) }}>

@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { logActivity } from '@/lib/activity-log'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { getActiveAccountingConnectorInfo } from '@/lib/accounting'
+import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { INVARIANT_WARNING_BASELINE_LOCK_KEY } from '@/lib/db/advisory-locks'
 import {
   runAccountingInvariantReport,
@@ -19,6 +21,24 @@ import {
   type RefundStatusReconciliationFinding,
   type RefundStatusReconciliationReport,
 } from '@/lib/domain/sales/refund-status-reconciliation'
+import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import {
+  NIGHTLY_CHECK_LIST_LIMIT,
+  NIGHTLY_CHECK_PATH,
+  NIGHTLY_CHECK_RESULT_SETTING,
+  type NightlyCheckResult,
+} from '@/lib/domain/nightly-check/result'
+import {
+  DOMAIN_TEXT,
+  HELD_EXPLANATION,
+  isNotCheckedCode,
+  PROBLEM_TEXT,
+  UNKNOWN_PROBLEM_TEXT,
+  WARNING_TEXT,
+  xeroComparisonOf,
+  xeroComparisonSentence,
+  type XeroComparison,
+} from '@/lib/domain/nightly-check/words'
 import { notify } from '@/lib/notifications'
 
 const CRITICAL_FINDINGS_HASH_SETTING = 'cron_invariant_check_critical_findings_hash'
@@ -171,9 +191,9 @@ export async function commitWarningBaselineInTx(
         data: {
           userId,
           type: 'warning',
-          title: 'Invariant report was truncated',
-          message: `Scheduled invariant check ${input.runId} stopped at its row cap, so the named warnings were not evaluated this run. Fix or accept the existing findings, or raise INVARIANT_CHECK_MAX_FINDINGS.`,
-          actionUrl: null,
+          title: 'Nightly check could not look at everything',
+          message: 'There were too many problems to list them all, so new warnings were not checked. Fix the listed problems first, or ask an administrator to raise the limit on how many are listed.',
+          actionUrl: NIGHTLY_CHECK_PATH,
         },
       })
     }
@@ -189,12 +209,12 @@ export async function commitWarningBaselineInTx(
   // RETAINED, so the rise is still news on the next run that has someone to tell, and the caller logs an ERROR.
   if (admins.length === 0) return { applied: false, undeliverable: true, increases }
   await writeBaseline(tx, { counts: input.counts, checkedAt: input.checkedAt })
-  const message = `Scheduled invariant check ${input.runId}: ${increases
-    .map((entry) => `${entry.code} ${entry.previous} -> ${entry.current}`)
-    .join(', ')}.`
+  const message = increases
+    .map((entry) => `${WARNING_TEXT[entry.code] ?? UNKNOWN_PROBLEM_TEXT}: ${entry.current} (was ${entry.previous}).`)
+    .join(' ')
   for (const userId of admins) {
     await tx.notification.create({
-      data: { userId, type: 'warning', title: 'Invariant warnings need attention', message, actionUrl: null },
+      data: { userId, type: 'warning', title: 'Nightly check: new warnings', message, actionUrl: NIGHTLY_CHECK_PATH },
     })
   }
   return { applied: true, increases }
@@ -286,6 +306,13 @@ type ScheduledInvariantCheckDependencies = {
   recordAllocatedLevel?: boolean
   /** Test seam for the writer above. */
   raiseLostStoreCreditAllocations?: () => Promise<unknown>
+  /** Keep the result for the list on the Sync Exceptions page (a WRITE). Only the cron route passes true. */
+  recordLatestResult?: boolean
+  /** Test seam for the writer above. */
+  writeLatestResult?: (result: NightlyCheckResult) => Promise<void>
+  /** Test seam: are Xero writes held for a comparison of the balance of this date? */
+  xeroComparisonsHeld?: (balanceDate: string | null) => Promise<boolean>
+  getCurrencyCode?: () => Promise<string>
 }
 
 const EMPTY_SUMMARY: InvariantReportSummary = {
@@ -437,6 +464,76 @@ async function notifyActiveAdmins(params: Omit<Parameters<typeof notify>[0], 'us
   })))
 }
 
+/**
+ * Is the old system still posting to Xero? Asked of the producer hold the Xero sync itself obeys (the parallel-run state), for the daily
+ * batches: held today, or held for the day of a balance that is at most one day old (the day the hold ends, last night's balance was still
+ * the old system's). An older balance is not excused, so a balance feed that has stopped cannot keep a comparison quiet after the hold ends.
+ * Anything that cannot be read answers "not held", so the finding is reported as critical.
+ */
+export async function xeroWritesHeldForComparison(balanceDate: string | null, now: Date = new Date()): Promise<boolean> {
+  try {
+    const connector = (await getActiveAccountingConnectorInfo())?.id
+    if (!connector) return false
+    const held = (date: string) => xeroProducerSeamVerdict({ connector, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date }, now }).kind === 'shadow'
+    const today = now.toISOString().slice(0, 10)
+    if (held(today)) return true
+    const yesterday = new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10)
+    return balanceDate !== null && balanceDate >= yesterday && held(balanceDate)
+  } catch {
+    return false
+  }
+}
+
+async function writeNightlyCheckResult(result: NightlyCheckResult): Promise<void> {
+  const value = JSON.stringify(result)
+  await db.setting.upsert({
+    where: { key: NIGHTLY_CHECK_RESULT_SETTING },
+    create: { key: NIGHTLY_CHECK_RESULT_SETTING, value },
+    update: { value },
+  })
+}
+
+/** The hash that decides whether the alert is news: the findings to alert on, and which parts could not run. */
+function alertHash(findings: ScheduledInvariantCriticalFinding[], failed: InvariantDomain[]): string | null {
+  const findingsHash = hashCriticalFindings(findings)
+  if (failed.length === 0) return findingsHash
+  return createHash('sha256').update(JSON.stringify([findingsHash, [...failed].sort()])).digest('hex')
+}
+
+/** How many single comparisons and kinds of problem a notification spells out. The page lists the rest. */
+const NOTIFICATION_PROBLEM_KINDS = 5
+
+export function nightlyAlert(input: {
+  problems: ScheduledInvariantCriticalFinding[]
+  failed: InvariantDomain[]
+  currency: string
+  heldComparisons: number
+}): { title: string; message: string } {
+  const sentences: string[] = []
+  const kinds = new Map<string, number>()
+  for (const finding of input.problems) {
+    const comparison = xeroComparisonOf(finding)
+    if (comparison) {
+      sentences.push(xeroComparisonSentence(comparison, input.currency))
+      continue
+    }
+    const text = PROBLEM_TEXT[finding.code] ?? UNKNOWN_PROBLEM_TEXT
+    kinds.set(text, (kinds.get(text) ?? 0) + 1)
+  }
+  const entries = [...kinds.entries()]
+  for (const [text, count] of entries.slice(0, NOTIFICATION_PROBLEM_KINDS)) sentences.push(`${text} (${count}).`)
+  const more = entries.length - NOTIFICATION_PROBLEM_KINDS
+  if (more > 0) sentences.push(`And ${more} more kind${more === 1 ? '' : 's'} of problem.`)
+  if (input.failed.length > 0) {
+    sentences.push(`Not checked, so not confirmed as fine: ${input.failed.map((domain) => DOMAIN_TEXT[domain]).join(', ')}.`)
+  }
+  if (input.heldComparisons > 0) sentences.push('Differences with Xero are also listed; they are expected for now.')
+  return {
+    title: input.problems.length > 0 ? 'Nightly check found problems' : 'Nightly check did not finish',
+    message: sentences.join(' '),
+  }
+}
+
 export async function runScheduledInvariantCheck(
   dependencies: ScheduledInvariantCheckDependencies = {},
 ): Promise<ScheduledInvariantCheckResult> {
@@ -510,14 +607,32 @@ export async function runScheduledInvariantCheck(
     },
   }
 
+  const failedParts = [...new Set(errors.map((error) => error.domain))]
+  // The Xero comparisons are sorted apart for the alert only. The stored severity and the result are untouched: the readiness gate, the
+  // preflight, the reconciliation pack and the health page read those.
+  const holdAnswers = dependencies.xeroComparisonsHeld ?? ((balanceDate: string | null) => xeroWritesHeldForComparison(balanceDate, new Date(checkedAt)))
+  const comparisons: Array<XeroComparison & { expected: boolean }> = []
+  const expected = new Set<ScheduledInvariantCriticalFinding>()
+  for (const finding of criticalFindings) {
+    const comparison = finding.domain === 'accounting' ? xeroComparisonOf(finding) : null
+    if (!comparison) continue
+    const held = await holdAnswers(comparison.date)
+    comparisons.push({ ...comparison, expected: held })
+    if (held) expected.add(finding)
+  }
+  const alertFindings = criticalFindings.filter((finding) => !expected.has(finding))
+  const currency = comparisons.length > 0
+    ? await (dependencies.getCurrencyCode ?? getBaseCurrencyCode)().catch(() => '')
+    : ''
+
   if (total.total > 0 || errors.length > 0) {
     await writeActivityLog({
       entityType: 'SYSTEM',
       entityId: runId,
       action: 'invariant_check',
       tag: 'system',
-      level: errors.length > 0 ? 'ERROR' : activityLevel(total),
-      description: `Scheduled invariant check ${runId} ${status} with ${total.total} finding(s), including ${total.critical} critical finding(s)`,
+      level: errors.length > 0 ? 'ERROR' : activityLevel({ ...total, warning: total.warning + expected.size, critical: total.critical - expected.size }),
+      description: `Scheduled invariant check ${runId} ${status} with ${total.total} finding(s), including ${total.critical - expected.size} critical finding(s)${expected.size > 0 ? ` and ${expected.size} comparison(s) with Xero that are expected to differ while Xero writes are held` : ''}`,
       metadata: {
         runId,
         checkedAt,
@@ -530,16 +645,40 @@ export async function runScheduledInvariantCheck(
     })
   }
 
-  if (criticalFindings.length > 0) {
-    const hash = hashCriticalFindings(criticalFindings)
+  // What the list on the Sync Exceptions page shows. Written before the alert that links to it.
+  if (dependencies.recordLatestResult === true) {
+    const allFindings = [...(inventory?.findings ?? []), ...(accounting?.findings ?? []), ...(sales?.findings ?? [])]
+    const plain = alertFindings.filter((finding) => !(finding.domain === 'accounting' && xeroComparisonOf(finding)))
+    await (dependencies.writeLatestResult ?? writeNightlyCheckResult)({
+      checkedAt,
+      currency,
+      failed: failedParts,
+      comparisons,
+      problems: plain.slice(0, NIGHTLY_CHECK_LIST_LIMIT).map((finding) => {
+        const sku = (finding.details as { sku?: unknown } | null | undefined)?.sku
+        return {
+          code: finding.code,
+          ...(finding.productId ? { productId: finding.productId } : {}),
+          ...(finding.orderId ? { orderId: finding.orderId } : {}),
+          ...(typeof sku === 'string' ? { sku } : {}),
+        }
+      }),
+      problemCount: plain.length,
+      warnings: Object.entries(countNotifiableWarnings(allFindings)).map(([code, count]) => ({ code, count })),
+      notChecked: [...new Set(allFindings.map((finding) => finding.code).filter(isNotCheckedCode))],
+    })
+  }
+
+  const hash = alertHash(alertFindings, failedParts)
+  if (hash !== null) {
     const previousHash = await readCriticalFindingsHash()
     await writeCriticalFindingsHash(hash)
 
     if (hash !== previousHash) {
       await notifyAdmins({
         type: 'error',
-        title: 'Critical invariant findings',
-        message: `Scheduled invariant check ${runId} found ${criticalFindings.length} critical finding(s).`,
+        ...nightlyAlert({ problems: alertFindings, failed: failedParts, currency, heldComparisons: expected.size }),
+        actionUrl: NIGHTLY_CHECK_PATH,
       })
     }
   } else {
