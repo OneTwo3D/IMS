@@ -28,7 +28,7 @@ test('[db] shipping of an export order whose other untaxed line is a gift card i
       shippingAddress: { country: 'US' }, euVatRegimeBasis: { giftCardProductIds: [card.id] },
       // A penny of VAT that no line carries: an order with no VAT at all is answered before any tax code is read.
       subtotalForeign: 40, subtotalBase: 40, taxForeign: '0.01', taxBase: '0.01', totalForeign: '45.01', totalBase: '45.01', shippingForeign: 5, shippingBase: 5,
-      lines: { create: [line(goods.id, zero.id), line(card.id, null)] },
+      lines: { create: [line(goods.id, zero.id), { ...line(card.id, null), giftCard: true }] },
     },
   })
   t.after(async () => {

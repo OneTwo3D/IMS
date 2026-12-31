@@ -95,7 +95,7 @@ mock.module('@/lib/db', {
           return { ...emptyModel, async findMany() { return [PARK] }, async count() { return 1 } }
         }
         if (property === 'salesOrder') {
-          return { ...emptyModel, async findMany() { return [ORDER] }, async findUnique() { return STAMP ? { euVatRegimeBasis: STAMP, lines: ORDER.lines.map((line) => ({ id: line.id, productId: line.id, taxForeign: line.taxForeign })) } : null } }
+          return { ...emptyModel, async findMany() { return [ORDER] }, async findUnique() { return STAMP ? { euVatRegimeBasis: STAMP, lines: ORDER.lines.map((line) => ({ id: line.id, productId: line.id, taxForeign: line.taxForeign, giftCard: (line as { giftCard?: boolean }).giftCard ?? null })) } : null } }
         }
         if (property === 'salesOrderRefundLine') {
           return {
@@ -299,6 +299,8 @@ test('shipping is unrecordable when the order-default rate is deactivated (o3d-w
 
 test('a gift card line is asked about as a gift card, as when the refund is recorded', async () => {
   STAMP = { giftCardProductIds: ['line-2'] }
+  // The line's own mark, which a line the webshop sold as a card carries with the stamp.
+  Object.assign(ORDER.lines.find((line) => line.id === 'line-2')!, { giftCard: true })
   const { getExceptionInboxData } = await import('@/app/actions/sync-exceptions')
   await getExceptionInboxData()
   assert.deepEqual(IDENTITY_QUESTIONS.filter((q) => q.label !== 'Shipping').map((q) => [q.label, q.giftCard]), [['Widget', false], ['Book', true]])
