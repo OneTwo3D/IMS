@@ -3,6 +3,7 @@ import { loadCurrentUnitCosts } from '@/lib/domain/inventory/reorder-forecast-mo
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { isFeeLine } from '@/lib/domain/sales/order-figures'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
+import type { FeeLineCandidate } from '@/lib/domain/wms/mirrored-fee-line'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 
@@ -11,8 +12,8 @@ const IN_BATCH = 5000
 export type EstimateOrder = {
   id: string
   refundStatus?: string | null
-  /** A line with no product is told apart (fee or goods) by the last three; `cogsBase` is a cost already booked. */
-  lines: ReadonlyArray<{ id?: string; productId: string | null; qty: unknown; cogsBase: unknown; sku: string | null; wclcFeeKind: string | null; externalLineItemId: number | null }>
+  /** `cogsBase` is a cost already booked; a line with no product is told apart (fee or goods) as `isFeeLine` reads it, so select those columns. */
+  lines: ReadonlyArray<FeeLineCandidate & { id?: string; productId: string | null; qty: unknown; cogsBase?: unknown }>
 }
 
 type Line = { id: string; orderId: string; productId: string; qty: unknown }

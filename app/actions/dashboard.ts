@@ -467,7 +467,7 @@ export async function getDashboardData(
     /** Gift cards sold: not sales, in no figure above, shown as one amount. */
     giftCards: number
   }
-  function aggregate(list: typeof orders, costedOnly = false): OrderAgg {
+  function aggregate(list: typeof orders): OrderAgg {
     let gross = 0, discounts = 0, refunds = 0, cogs = 0, shipping = 0, dutyAndFees = 0, giftCards = 0
     let refundsGrossBasis = 0, refundsUnknownBasis = 0, refundBasisComplete = true
     let refundsGrossBasisPositive = 0, refundsUnknownBasisPositive = 0
@@ -521,8 +521,8 @@ export async function getDashboardData(
   // cost booked) would otherwise count as revenue at zero cost, and so would an order with a unit still to ship that has no cost on record.
   // Revenue, counts and units above keep them.
   const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches) && !hasUnknownCost(estimates, o.id))
-  const curCosted = aggregate(costedOf(currentOrders), true)
-  const compCosted = aggregate(costedOf(compOrders), true)
+  const curCosted = aggregate(costedOf(currentOrders))
+  const compCosted = aggregate(costedOf(compOrders))
   const curCostedOrders = new Set(costedOf(currentOrders))
   const curExcluded = aggregate(currentOrders.filter((o) => !curCostedOrders.has(o)))
   const curEstimates = countCostEstimates(estimates, currentOrders)
@@ -615,8 +615,8 @@ export async function getDashboardData(
     const c = aggregate(curOrders)
     const p = aggregate(compOrders)
     // Margin and COGS over the orders whose cost is on record (see curCosted above); sales keep every order.
-    const cc = aggregate(costedOf(curOrders), true)
-    const pc = aggregate(costedOf(compOrders), true)
+    const cc = aggregate(costedOf(curOrders))
+    const pc = aggregate(costedOf(compOrders))
     const netSalesBound = netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplaced: unplacedOf(c) })
     const marginPctBound = marginFigureBound({
       netRevenue: cc.net, cogs: cc.cogs,
@@ -666,7 +666,7 @@ export async function getDashboardData(
    * The per-product accumulation over ONE order list. Run over every order for the ranking, revenue and units, and again over the orders whose cost
    * is on record for the ratio; a historical order carries revenue and no cost, so it must not sit in its denominator.
    */
-  function buildTopProducts(list: typeof currentOrders, costedOnly = false) {
+  function buildTopProducts(list: typeof currentOrders) {
   const productMap = new Map<string, TopProduct & TopProductWorking>()
   function topProductRow(productId: string, sku: string, name: string): TopProduct & TopProductWorking {
     const existing = productMap.get(productId)
@@ -765,7 +765,7 @@ export async function getDashboardData(
       }
     })
   }
-  const topProductsCosted = new Map(buildTopProducts(costedOf(currentOrders), true).map((p) => [p.productId, p]))
+  const topProductsCosted = new Map(buildTopProducts(costedOf(currentOrders)).map((p) => [p.productId, p]))
   const topProducts = buildTopProducts(currentOrders)
     .map((p) => {
       // The margin comes from the cost-on-record set; a product sold ONLY through historical orders has no cost basis, so it shows no margin.
