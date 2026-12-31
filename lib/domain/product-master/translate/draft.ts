@@ -5,9 +5,9 @@ import { getProductMasterMap } from '../settings'
 import { releaseSpend, reserveSpend, settleSpend } from './budget'
 import { inputTokensUpperBound, TranslateFailure, type TranslateClient, type TranslateRequest } from './client'
 import { GLOSSARY_KEEP, systemPrompt, type TargetLocale } from './glossary'
-import { attributeTexts, decodeEntities, maskForTranslation, replaceAttributeTexts, splitAtBlocks, tokenFailures, unmask, type MaskWords, type Token } from './mask'
+import { attributeTexts, decodeEntities, maskForTranslation, nestingDiffers, replaceAttributeTexts, splitAtBlocks, tokenFailures, unmask, type MaskWords, type Token } from './mask'
 import { readMemory, writeMemory } from './memory'
-import { checkText, checkTranslation, type QaCode, type QaField, type QaFinding } from './qa'
+import { checkText, checkTranslation, linksReordered, type QaCode, type QaField, type QaFinding } from './qa'
 import { getTranslationConfig, translationSwitchesOn, type TranslationConfig } from './settings'
 
 /**
@@ -16,17 +16,24 @@ import { getTranslationConfig, translationSwitchesOn, type TranslationConfig } f
  * The product's text is DATA: it is masked, sent as a field of its own, and what comes back is taken only for the parts that were asked for, checked against the tokens that were sent, and
  * sanitised like any description. Every call is paid for in advance out of the day's budget (budget.ts), and what was paid for is remembered (memory.ts) also where the draft cannot be saved.
  */
-export type DraftFailureCode = 'switch_off' | 'locked' | 'no_source' | 'not_master' | 'not_configured' | 'not_found' | 'conflict' | 'budget_spent' | 'model_error'
+export type DraftFailureCode = 'switch_off' | 'locked' | 'no_source' | 'not_approved' | 'not_master' | 'not_configured' | 'not_found' | 'conflict' | 'budget_spent' | 'model_error' | 'stopped'
 export type DraftResult =
   | { ok: true; state: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; unchanged: boolean; fromMemory: number; fromModel: number; findings: QaFinding[] }
-  /** `tooLarge`: of `budget_spent`, one call of this product costs more than the whole day's budget. */
-  | { ok: false; code: DraftFailureCode; message: string; tooLarge?: boolean }
+  /**
+   * `tooLarge`: of `budget_spent`, one call of this product costs more than the whole day's budget. `spent`: of `budget_spent`, this draft had already paid for a call. `why`: of `stopped`,
+   * the deadline, the caller's stop test or the cap of calls; nothing is written, and what was paid for is remembered.
+   */
+  | { ok: false; code: DraftFailureCode; message: string; tooLarge?: boolean; spent?: boolean; why?: 'time' | 'stop' | 'calls' }
 
 /** Masked characters sent together; a longer single part goes alone. */
 const BATCH_CHARS = 6000
+/** The most calls one draft makes, the second asking included. A text that needs more is finished by a later draft, from the memory. */
+export const MAX_CALLS = 24
+/** No call is started with less time than this left. */
+export const MIN_CALL_MS = 5000
 
 type Field = QaField
-type Part = { field: Field; row?: number; source: string; masked: string; tokens: Token[]; html: boolean; max: number }
+type Part = { field: Field; row?: number; where?: string; source: string; masked: string; tokens: Token[]; html: boolean; max: number }
 type Outcome = { masked: string } | { failed: QaCode }
 type Failure = Extract<DraftResult, { ok: false }>
 
@@ -49,35 +56,59 @@ function refusalOf(part: Part, target: string): QaCode | null {
   const [token] = tokenFailures(part.masked, target, part.html)
   if (token) return token
   const back = unmask(target, part.tokens)
-  return back.ok && back.text.length <= part.max ? null : 'too_long'
+  if (!back.ok || back.text.length > part.max) return 'too_long'
+  return part.html && nestingDiffers(part.source, back.text) ? 'html_changed' : null
 }
 
-/** The service, with every call reserved and settled. */
-function paidCaller(client: TranslateClient, config: TranslationConfig, locale: TargetLocale, now: Date) {
+const stopped = (why: 'time' | 'stop' | 'calls'): Failure => ({ ok: false, code: 'stopped', why, message: 'The draft was stopped before it was finished. Nothing was saved.' })
+
+type Limits = { clock: () => Date; deadline?: number; stop?: () => boolean }
+
+/** A failure to book is passed over: the reservation then stands, which is the higher figure, and a paid answer is not lost. */
+async function book(entry: () => Promise<void>): Promise<void> {
+  try {
+    await entry()
+  } catch {
+    // The reservation stays.
+  }
+}
+
+/** The service, with every call reserved and settled, and the draft's limits looked at before each. */
+function paidCaller(client: TranslateClient, config: TranslationConfig, locale: TargetLocale, { clock, deadline, stop }: Limits) {
+  let calls = 0
   return async (parts: readonly Part[]): Promise<{ ok: true; targets: (string | null)[] } | Failure> => {
+    if (stop?.()) return stopped('stop')
+    const left = deadline === undefined ? undefined : deadline - Date.now()
+    if (left !== undefined && left < MIN_CALL_MS) return stopped('time')
+    if (calls >= MAX_CALLS) return stopped('calls')
     const chars = parts.reduce((sum, part) => sum + part.masked.length, 0)
     const request: TranslateRequest = {
       system: systemPrompt(locale),
       segments: parts.map((part, index) => ({ id: `s${index + 1}`, text: part.masked })),
       locale,
       maxOutputTokens: Math.min(32_000, Math.max(8000, 4000 + 2 * chars)),
+      ...(left === undefined ? {} : { timeoutMs: left }),
     }
-    const reserved = await reserveSpend({ now, inputTokens: inputTokensUpperBound(request), outputTokens: request.maxOutputTokens, prices: config, budgetUsd: config.budgetUsd })
+    const reserved = await reserveSpend({ now: clock(), inputTokens: inputTokensUpperBound(request), outputTokens: request.maxOutputTokens, prices: config, budgetUsd: config.budgetUsd })
     if (!reserved.ok) {
-      return { ok: false, code: 'budget_spent', message: 'The translation budget of today does not hold this call.', ...(reserved.why === 'too_large' ? { tooLarge: true } : {}) }
+      return { ok: false, code: 'budget_spent', message: 'The translation budget of today does not hold this call.', spent: calls > 0, ...(reserved.why === 'too_large' ? { tooLarge: true } : {}) }
     }
+    calls += 1
     let answer
     try {
       answer = await client(request)
     } catch (error) {
       // Nothing of the error is passed on: it may hold the key or the request.
       const kind = error instanceof TranslateFailure ? error.kind : 'unknown'
-      if (kind === 'refused' || kind === 'not_configured') await releaseSpend(reserved.reservation)
-      if (kind === 'unusable' && error instanceof TranslateFailure && error.usage) await settleSpend(reserved.reservation, error.usage, config)
+      if (kind === 'refused' || kind === 'not_configured') await book(() => releaseSpend(reserved.reservation))
+      const usage = error instanceof TranslateFailure ? error.usage : undefined
+      if (kind === 'unusable' && usage) await book(() => settleSpend(reserved.reservation, usage, config))
       if (kind === 'not_configured') return failure('not_configured', 'The translation service did not accept the key or the model.')
+      // Cut off by the draft's own deadline, not by a fault of the service.
+      if (kind === 'unknown' && deadline !== undefined && Date.now() >= deadline) return stopped('time')
       return failure('model_error', `The translation service gave no usable answer (${kind}).`)
     }
-    await settleSpend(reserved.reservation, answer, config)
+    await book(() => settleSpend(reserved.reservation, answer, config))
     // Only the ids that were asked for, each once: an id given twice says nothing.
     const targets = request.segments.map(({ id }) => {
       const given = answer.segments.filter((segment) => segment.id === id)
@@ -91,33 +122,52 @@ function paidCaller(client: TranslateClient, config: TranslationConfig, locale: 
 function partsOf(english: CopyFields, wanted: (field: Field) => boolean, words: MaskWords) {
   const parts: Part[] = []
   /** A text as it will be put together again: strings stay as they are, numbers name a part. */
-  const assemble = (field: Field, text: string, html: boolean, max: number, row?: number): (string | number)[] =>
-    (html ? splitAtBlocks(text) : [text]).flatMap((piece) => {
+  const assemble = (field: Field, text: string, html: boolean, max: number, row?: number, where?: string): (string | number)[] =>
+    (html ? splitAtBlocks(text) : [text]).flatMap((piece, index, pieces) => {
+      const place = pieces.length > 1 ? `Part ${index + 1} of ${pieces.length}` : where
       const [, lead, body, trail] = /^(\s*)([\s\S]*?)(\s*)$/u.exec(piece)!
       const { text: masked, tokens } = maskForTranslation(body!, words)
       if (!/\p{L}/u.test(decodeEntities(masked.replace(/⟦\d+⟧/g, ' ')))) return [piece]
-      parts.push({ field, ...(row === undefined ? {} : { row }), source: body!, masked, tokens, html, max })
+      parts.push({ field, ...(row === undefined ? {} : { row }), ...(place ? { where: place } : {}), source: body!, masked, tokens, html, max })
       return [lead!, parts.length - 1, trail!]
     })
   type Text = { plan: (string | number)[]; attributes: Map<string, (string | number)[]> }
-  const text = (field: Field, value: string, html: boolean, max: number, row?: number): Text => ({
-    plan: assemble(field, value, html, max, row),
-    attributes: new Map(html ? attributeTexts(value).map((shown) => [shown, assemble(field, shown, false, 2000)]) : []),
+  const text = (field: Field, value: string, html: boolean, max: number, row?: number, where?: string): Text => ({
+    plan: assemble(field, value, html, max, row, where),
+    attributes: new Map(html ? attributeTexts(value).map((shown) => [shown, assemble(field, shown, false, 2000, undefined, 'Picture text')]) : []),
   })
-  const plain = (field: Field, value: string | null, max: number, row?: number) => (value !== null && wanted(field) ? text(field, value, false, max, row) : null)
+  const plain = (field: Field, value: string | null, max: number, row?: number, where?: string) => (value !== null && wanted(field) ? text(field, value, false, max, row, where) : null)
   const rich = (field: Field, value: string | null) => (value !== null && wanted(field) ? text(field, value, true, 1_000_000) : null)
   const plans = {
     name: plain('name', english.name, 500),
     shortDescription: rich('shortDescription', english.shortDescription),
     description: rich('description', english.description),
-    specs: wanted('specs') ? english.specs.map((row, index) => ({ label: plain('specs', row.label, 200, index + 1)!, value: plain('specs', row.value, 2000, index + 1)! })) : null,
+    specs: wanted('specs') ? english.specs.map((row, index) => ({ label: plain('specs', row.label, 200, index + 1, 'Label')!, value: plain('specs', row.value, 2000, index + 1, 'Value')! })) : null,
     titleOverride: plain('seo.titleOverride', english.seo.titleOverride, 500),
     seoDescription: plain('seo.description', english.seo.description, 2000),
   }
   return { parts, plans }
 }
 
-export async function draftTranslation({ productId, locale, client, now, fresh = false }: { productId: string; locale: TargetLocale; client: TranslateClient; now: Date; fresh?: boolean }): Promise<DraftResult> {
+export type DraftRequest = {
+  productId: string
+  locale: TargetLocale
+  client: TranslateClient
+  /** The time of each reservation; the machine's clock unless a test gives another. */
+  clock?: () => Date
+  /** Everything anew, past the memory. */
+  fresh?: boolean
+  /** The settings to use, where a run has read them; read here otherwise. */
+  config?: TranslationConfig
+  /** Only from an English copy that is approved, also when the draft is saved. The job asks for this; a person's own call may draft from English that is not. */
+  approvedOnly?: boolean
+  /** Milliseconds since the epoch: no call starts close to it and none lasts beyond it. */
+  deadline?: number
+  /** Looked at before every call. */
+  stop?: () => boolean
+}
+
+export async function draftTranslation({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, stop }: DraftRequest): Promise<DraftResult> {
   if (!(await translationSwitchesOn(db))) return failure('switch_off', 'Machine translation is switched off.')
   const product = await db.product.findUnique({ where: { id: productId }, select: { sku: true, variants: { select: { sku: true } } } })
   if (!product) return failure('not_found', 'There is no such product.')
@@ -125,6 +175,7 @@ export async function draftTranslation({ productId, locale, client, now, fresh =
   const copyOf = (language: string) => db.productCopy.findUnique({ where: { productId_locale: { productId, locale: language } } })
   const source = await copyOf(SOURCE_LOCALE)
   if (!source) return failure('no_source', 'There is no English copy to translate.')
+  if (approvedOnly && source.state !== 'APPROVED') return failure('not_approved', 'The English copy is not approved.')
   const english = fieldsOf(source)
   const englishHash = sourceHashOf(english)
   const current = await copyOf(locale)
@@ -132,7 +183,7 @@ export async function draftTranslation({ productId, locale, client, now, fresh =
   if (current && !fresh && current.sourceHash === englishHash) {
     return { ok: true, state: current.state, unchanged: true, fromMemory: 0, fromModel: 0, findings: (current.findings ?? []) as QaFinding[] }
   }
-  const configured = await getTranslationConfig()
+  const configured = config ? { ok: true as const, config } : await getTranslationConfig()
   if (!configured.ok) return failure('not_configured', `Machine translation is not set up: ${configured.missing.join(', ')}.`)
 
   // Which fields' English moved since the copy was drafted (R325); null: all of them are done anew.
@@ -153,42 +204,50 @@ export async function draftTranslation({ productId, locale, client, now, fresh =
     return false
   })
 
-  const call = paidCaller(client, configured.config, locale, now)
-  const batches: Part[][] = []
-  let size = 0
-  for (const part of todo) {
-    if (batches.length === 0 || size + part.masked.length > BATCH_CHARS) {
-      batches.push([])
-      size = 0
+  const call = paidCaller(client, configured.config, locale, { clock, deadline, stop })
+  /** The parts in the calls they are sent in. */
+  const batched = (list: readonly Part[]): Part[][] => {
+    const batches: Part[][] = []
+    let size = 0
+    for (const part of list) {
+      if (batches.length === 0 || size + part.masked.length > BATCH_CHARS) {
+        batches.push([])
+        size = 0
+      }
+      batches.at(-1)!.push(part)
+      size += part.masked.length
     }
-    batches.at(-1)!.push(part)
-    size += part.masked.length
+    return batches
   }
   /** Takes the answer for a part and remembers it where nothing at all was found. */
-  const take = async (part: Part, target: string | null): Promise<boolean> => {
+  const take = async (part: Part, target: string | null): Promise<void> => {
     const refusal = target === null ? 'empty' : refusalOf(part, target)
     if (refusal) {
       outcomes.set(unitKey(part), { failed: refusal })
-      return false
+      return
     }
     outcomes.set(unitKey(part), { masked: target! })
     const back = unmask(target!, part.tokens)
-    if (back.ok && checkText({ source: part.source, target: back.text, locale, glossary: words, max: part.max }).length === 0) await writeMemory(locale, [{ masked: part.masked, target: target! }])
-    return true
-  }
-  for (const batch of batches) {
-    const answered = await call(batch)
-    if (!answered.ok) return answered
-    const again: Part[] = []
-    for (const [index, part] of batch.entries()) if (!(await take(part, answered.targets[index]!))) again.push(part)
-    // Once more, alone; too long is not the token check, and another try would not shorten it.
-    for (const part of again) {
-      if ((outcomes.get(unitKey(part)) as { failed: QaCode }).failed === 'too_long') continue
-      const retried = await call([part])
-      if (!retried.ok) return retried
-      await take(part, retried.targets[0]!)
+    if (back.ok && !(part.html && linksReordered(part.source, back.text)) && checkText({ source: part.source, target: back.text, locale, glossary: words, max: part.max }).length === 0) {
+      await writeMemory(locale, [{ masked: part.masked, target: target! }])
     }
   }
+  const ask = async (list: readonly Part[]): Promise<Failure | null> => {
+    for (const batch of batched(list)) {
+      const answered = await call(batch)
+      if (!answered.ok) return answered
+      for (const [index, part] of batch.entries()) await take(part, answered.targets[index]!)
+    }
+    return null
+  }
+  const first = await ask(todo)
+  if (first) return first
+  // The failed ones once more, together; too long is not the token check, and another try would not shorten it.
+  const second = await ask(todo.filter((part) => {
+    const outcome = outcomes.get(unitKey(part))!
+    return 'failed' in outcome && outcome.failed !== 'too_long'
+  }))
+  if (second) return second
 
   const failed: QaFinding[] = []
   // wms-connector-boundary-ok: 2026-12-31: the translated text of a product put together again
@@ -197,7 +256,7 @@ export async function draftTranslation({ productId, locale, client, now, fresh =
     const part = parts[piece]!
     const outcome = outcomes.get(unitKey(part))!
     if ('failed' in outcome) {
-      failed.push({ field: part.field, ...(part.row === undefined ? {} : { row: part.row }), code: outcome.failed, detail: DETAIL[outcome.failed]! })
+      failed.push({ field: part.field, ...(part.row === undefined ? {} : { row: part.row }), code: outcome.failed, detail: `${part.where ? `${part.where}: ` : ''}${DETAIL[outcome.failed]!}` })
       return part.source
     }
     const back = unmask(outcome.masked, part.tokens)
@@ -228,14 +287,14 @@ export async function draftTranslation({ productId, locale, client, now, fresh =
   const carried = changed === null ? [] : ((current!.findings ?? []) as QaFinding[]).filter((finding) => !wanted(finding.field) && KEPT_CODES.has(finding.code))
   const seen = new Set<string>()
   const findings = [...failed, ...carried, ...checkTranslation(english, made.data, locale, words)].filter((finding) => {
-    const key = `${finding.field} ${finding.row ?? ''} ${finding.code}`
+    const key = JSON.stringify([finding.field, finding.row, finding.code, finding.detail])
     if (seen.has(key)) return false
     seen.add(key)
     return true
   })
   const { name, shortDescription, description, specs, seo } = made.data
   const saved = await saveMachineDraft({
-    productId, locale, sent: english, findings, expectedVersion: current?.version ?? 0,
+    productId, locale, sent: english, findings, approvedOnly, expectedVersion: current?.version ?? 0,
     text: { name, shortDescription, description, specs, titleOverride: seo.titleOverride, seoDescription: seo.description },
   })
   if (!saved.ok) return failure(saved.code === 'invalid' ? 'model_error' : saved.code, saved.message)

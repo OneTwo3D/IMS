@@ -41,7 +41,7 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
     skipState: { skipped: 'switch_off' },
   },
   'product-translate': {
-    consumed: ['errors', 'modelErrors', 'aborted'],
+    consumed: ['errors', 'modelErrors', 'tooLarge', 'aborted'],
     ignored: { conflicts: 'a copy somebody changed during the run: nothing is written and the next run sees it anew' },
     skipState: { skipped: 'switch_off' },
   },

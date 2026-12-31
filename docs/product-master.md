@@ -92,7 +92,7 @@ All are administrator settings with no settings screen.
 | `product_translation_enabled` | The switch. Off by default; only on while `product_editor_enabled` is on |
 | `product_translation_model` | The identifier of the language model. No default |
 | `product_translation_input_usd_per_mtok`, `product_translation_output_usd_per_mtok` | The model's prices in US dollars per million tokens, from the provider's price list. No default; they must be changed together with the model |
-| `product_translation_daily_budget_usd` | The most that is spent in one UTC day. `3` by default; `0` or an unreadable value sends nothing |
+| `product_translation_daily_budget_usd` | The most that is spent in one UTC day. `3` where it is not set; `0`, a value that is not an amount or a failed read sends nothing |
 | `product_translation_api_key` | The provider's key, stored encrypted |
 
 The first five are set with `npm run settings:set -- --key <key> --value <value> --by <name> --reason "<text>" --yes --confirm-admin`, the key with `npm run cart:secret:set -- --key product_translation_api_key --by <name> --reason "<text>"`, piped in on standard input.
@@ -100,17 +100,21 @@ The first five are set with `npm run settings:set -- --key <key> --value <value>
 ### How a draft comes about
 
 - **What is sent:** the name, the two descriptions, the specification labels and values, the search title and description, and the texts of pictures inside a description. Tags, comments, shortcodes, web and mail addresses, `{placeholders}`, the product's SKUs, numbers with units and the names that are never translated are replaced by placeholders first. The text is sent as data, apart from the instruction. Ordered words (nozzle, build plate, and so on) are not replaced, so that they can take a plural or a case. German uses "du", Spanish "tú", French "vous".
-- **What is taken back:** only the parts that were asked for. A part that loses or invents a placeholder, or adds markup or a link, is asked for once more alone; after that it stays English and says so. A part too long for its field stays English. The result is cleaned like any description.
+- **What is taken back:** only the parts that were asked for. A part is refused where it loses or invents a placeholder, adds markup, a shortcode, a web address (also a bare domain name, a mail or IP address), a `{placeholder}`, `%s` or a hidden or text-direction character that the English does not have, or nests or crosses the tags differently. In descriptions, character references (`&#58;`) are decoded before this comparison; in plain texts a new one is refused. The refused parts are asked for once more, together; what is still wrong stays English and says so. A part too long for its field stays English. The result is cleaned like any description.
+- **Limits of one draft:** at most 24 calls, and in the job no call starts or lasts past the run's time. A draft stopped this way writes nothing; the parts that passed are remembered.
+- **Where it goes:** to the provider's public address, with the stored key; no environment variable changes the address or adds a header.
 - **What is written:** one copy, `IN_REVIEW`, origin `machine`. A new copy gets its address from the translated name (`-2`, `-3` where it is taken) and takes `noindex` and the share picture from English. An existing copy keeps its address, `noindex`, canonical address, share picture and keyphrase. Only texts whose English changed since the last draft are translated again. The published page keeps the approved text until the draft is approved and published.
-- **Left alone:** a copy a person has typed, edited in the shop or set to review or draft, and any copy that is imported, of a person or of unknown origin. An approval alone holds nothing. A copy a person set back to draft is drafted again once its English changes. The import from WooCommerce treats a draft as it treats any machine translation.
-- **If English changes while a draft is being made,** the draft is saved and marked out of date. If the translated copy itself changes, nothing is saved; what was paid for is remembered and used next time.
-- **Translation memory:** a part that passed every check is stored and not paid for twice.
+- **Left alone:** a copy a person has typed, edited in the shop or set to review or draft, and any copy that is imported, of a person or of unknown origin. An approval alone holds nothing. A copy a person set back to draft records the English text of that moment and is drafted again only once the English differs from it, also where the copy was already out of date; the record is emptied when the text is next written. A copy set back to draft before this was recorded stays held. The import from WooCommerce treats a draft as it treats any machine translation.
+- **If English changes while a draft is being made,** the draft is saved and marked out of date; in the job, nothing is saved where the English copy is no longer approved by then. If the translated copy itself changes, nothing is saved; what was paid for is remembered and used next time.
+- **Translation memory:** a part that passed every check, with its links in the English order, is stored and not paid for twice.
 
 ### Findings and what the checks cannot see
 
 A draft carries its findings, by field (and specification row), until its text is changed: `placeholder_lost`, `placeholder_invented`, `html_changed`, `too_long`, `empty`, `unchanged_from_source`, `length_ratio`, `number_changed`, `glossary_term`, `address_form`.
 
-The checks **cannot see whether the meaning is right**: a wrong word, a lost "not", or swapped left and right pass. The form of address is judged by a few words and verb forms and is sometimes flagged wrongly or missed. A number with a unit is kept exactly as in English, so "2.5 mm" keeps its decimal point. Ordered words are looked for only as written, with up to three further letters. Read every draft before approving it.
+Links that come in another order than in English are only a finding (`html_changed`), because languages reorder sentences; check that each link goes with its words.
+
+The checks **cannot see whether the meaning is right**: a wrong word, a lost "not", or swapped left and right pass. A text left in English is flagged (`unchanged_from_source`) only where it has 40 characters or more: names and short values that stayed English are not flagged. The form of address is judged by a few words and verb forms and is sometimes flagged wrongly or missed. A number with a unit is kept exactly as in English, so "2.5 mm" keeps its decimal point. Ordered words are looked for only as written, with up to three further letters. Read every draft before approving it.
 
 ### Spending
 
@@ -118,7 +122,7 @@ Before each call its highest possible cost is set aside from the day's budget (`
 
 ### The job
 
-`product-translate` (**Settings > System > Scheduler**, group *Product editor*) is registered switched off, hourly at :41. It drafts out-of-date translations first and then missing ones, oldest first, of products that are not archived and whose English copy is approved, up to 10 a run. A run stops when the budget is spent, the setup is incomplete or the service fails three times. What fails waits an hour, then twice as long each time up to a week, or until its English changes, so that it does not block the rest. The answer holds counts only: `drafted`, `unchanged`, `locked`, `conflicts`, `tooLarge` (one call of the product costs more than a whole day's budget), `modelErrors`, `errors`.
+`product-translate` (**Settings > System > Scheduler**, group *Product editor*) is registered switched off, hourly at :41. It drafts out-of-date translations first and then missing ones, oldest first, of products that are not archived and whose English copy is approved, up to 10 a run. A run stops when the budget is spent, the setup is incomplete, the service fails three times, IMS is no longer the master of translations or the run has had 4 minutes. What fails waits an hour, then twice as long each time up to a week, or until its English changes, so that it does not block the rest. The answer holds counts: `drafted`, `unchanged`, `locked`, `conflicts`, `tooLarge` (one call of the product costs more than a whole day's budget), `modelErrors`, `errors`, `unfinished` (stopped for time or the cap of calls), `gone` (deleted or no longer approved by its turn) and `waiting` (failed before and not due), plus `more` and why the run `stopped`. A model error, another error or `tooLarge` marks the run as failed.
 
 ## The product editor (server side)
 

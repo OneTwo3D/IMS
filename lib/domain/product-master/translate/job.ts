@@ -6,7 +6,7 @@ import { fieldsOf, heldByPerson, sourceHashOf } from '../copy/service'
 import { SOURCE_LOCALE } from '../copy/types'
 import { getProductMasterMap } from '../settings'
 import { createTranslateClient, type TranslateClient } from './client'
-import { draftTranslation } from './draft'
+import { draftTranslation, MIN_CALL_MS } from './draft'
 import { TARGET_LOCALES, type TargetLocale } from './glossary'
 import { getTranslationConfig, translationSwitchesOn } from './settings'
 
@@ -16,7 +16,10 @@ import { getTranslationConfig, translationSwitchesOn } from './settings'
  * those behind it.
  */
 export const DEFAULT_DRAFTS_PER_RUN = 10
-/** Below the time the scheduler gives a route; no further draft is started after it. */
+/**
+ * THE LONGEST A RUN TAKES: every call starts before RUN_MS is over and is cut off at it (draft.ts), so RUN_MS (240 s) plus the saving of one draft and of the failure record (database only,
+ * seconds): below 300 s, and so below the 600 s a proxy in front of the route waits.
+ */
 const RUN_MS = 4 * 60_000
 const CALL_MS = 120_000
 const MODEL_ERRORS = 3
@@ -34,13 +37,19 @@ export type ProductTranslateSummary = {
   tooLarge: number
   modelErrors: number
   errors: number
+  /** Stopped for the run's time or the cap of calls; what was paid for is remembered. */
+  unfinished: number
+  /** Deleted, or without an approved English copy, by the time its turn came. */
+  gone: number
+  /** Failed before and not due again yet. */
+  waiting: number
   /** Work is left. */
   more: boolean
-  stopped: null | 'not_configured' | 'budget_spent' | 'model_error' | 'switch_off' | 'time' | 'lock_lost'
+  stopped: null | 'not_configured' | 'budget_spent' | 'model_error' | 'not_master' | 'switch_off' | 'time' | 'lock_lost'
 }
 export type ProductTranslateJobResult = { skipped: 'switch_off' | 'already_running' | 'not_master' } | ProductTranslateSummary
 
-export type ProductTranslateOptions = { client?: TranslateClient; now?: Date; limit?: number; productIds?: readonly string[] }
+export type ProductTranslateOptions = { client?: TranslateClient; clock?: () => Date; limit?: number; runMs?: number; productIds?: readonly string[] }
 
 type Failures = Record<string, { hash: string; n: number; at: number }>
 type Candidate = { productId: string; locale: TargetLocale; stale: boolean; since: number; failures: number }
@@ -61,9 +70,10 @@ async function candidates(now: Date, productIds: readonly string[] | undefined, 
   })
   const translations = await db.productCopy.findMany({
     where: { locale: { in: [...TARGET_LOCALES] }, productId: { in: sources.map((source) => source.productId) } },
-    select: { productId: true, locale: true, stale: true, lockedByPerson: true, editedHere: true, origin: true, originUnknown: true, state: true, updatedById: true, sourceHash: true },
+    select: { productId: true, locale: true, stale: true, lockedByPerson: true, editedHere: true, origin: true, originUnknown: true, state: true, updatedById: true, sentBackSourceHash: true },
   })
   const stored = new Map(translations.map((copy) => [`${copy.productId}:${copy.locale}`, copy]))
+  const hashes = new Map(sources.map((source) => [source.productId, sourceHashOf(fieldsOf(source))]))
   const found: Candidate[] = []
   const failures: Failures = {}
   let waiting = 0
@@ -71,10 +81,9 @@ async function candidates(now: Date, productIds: readonly string[] | undefined, 
     for (const locale of TARGET_LOCALES) {
       const key = `${source.productId}:${locale}`
       const copy = stored.get(key)
-      // Of an out of date copy the stored hash is not the English one, which is all heldByPerson asks of it.
-      if (copy && (!copy.stale || heldByPerson(copy, ''))) continue
+      if (copy && (!copy.stale || heldByPerson(copy, hashes.get(source.productId)!))) continue
       const before = recorded[key]
-      const failed = before && before.hash === sourceHashOf(fieldsOf(source)) ? before : undefined
+      const failed = before && before.hash === hashes.get(source.productId) ? before : undefined
       if (failed) {
         failures[key] = failed
         if (now.getTime() < failed.at + Math.min(2 ** (failed.n - 1), 168) * HOUR) {
@@ -86,58 +95,78 @@ async function candidates(now: Date, productIds: readonly string[] | undefined, 
     }
   }
   found.sort((a, b) => a.failures - b.failures || Number(b.stale) - Number(a.stale) || a.since - b.since || a.productId.localeCompare(b.productId))
-  const hashes = new Map(sources.map((source) => [source.productId, sourceHashOf(fieldsOf(source))]))
   return { found, failures, hashes, waiting }
 }
 
 async function run(options: ProductTranslateOptions, lockLost: () => boolean): Promise<ProductTranslateJobResult> {
+  const deadline = Date.now() + (options.runMs ?? RUN_MS)
   if ((await getProductMasterMap()).translations !== 'ims') return { skipped: 'not_master' }
-  const summary: ProductTranslateSummary = { drafted: 0, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, more: false, stopped: null }
+  const summary: ProductTranslateSummary = { drafted: 0, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, unfinished: 0, gone: 0, waiting: 0, more: false, stopped: null }
   const configured = await getTranslationConfig()
   if (!configured.ok) return { ...summary, stopped: 'not_configured' }
-  const client = options.client ?? createTranslateClient({ apiKey: configured.config.apiKey, model: configured.config.model, timeoutMs: CALL_MS })
-  const now = options.now ?? new Date()
+  // One configuration for the whole run: the model that is called is the one whose prices are booked.
+  const { config } = configured
+  const client = options.client ?? createTranslateClient({ apiKey: config.apiKey, model: config.model, timeoutMs: CALL_MS })
+  const clock = options.clock ?? (() => new Date())
   const limit = options.limit ?? DEFAULT_DRAFTS_PER_RUN
   const recorded = parsed(await getSettingValue(FAILURES_KEY))
-  const { found, failures, hashes } = await candidates(now, options.productIds, recorded)
-  const keep = () => db.setting.upsert({ where: { key: FAILURES_KEY }, create: { key: FAILURES_KEY, value: JSON.stringify(failures) }, update: { value: JSON.stringify(failures) } })
-  const started = Date.now()
+  const { found, failures, hashes, waiting } = await candidates(clock(), options.productIds, recorded)
+  summary.waiting = waiting
+  let written = JSON.stringify(recorded)
+  const keep = async () => {
+    const value = JSON.stringify(failures)
+    if (value === written) return
+    await db.setting.upsert({ where: { key: FAILURES_KEY }, create: { key: FAILURES_KEY, value }, update: { value } })
+    written = value
+  }
   let taken = 0
   for (const { productId, locale } of found) {
     if (taken >= limit) break
     if (lockLost()) summary.stopped = 'lock_lost'
-    else if (Date.now() - started > RUN_MS) summary.stopped = 'time'
+    else if (deadline - Date.now() < MIN_CALL_MS) summary.stopped = 'time'
     if (summary.stopped) break
     taken += 1
     const key = `${productId}:${locale}`
-    const failed = () => {
-      failures[key] = { hash: hashes.get(productId)!, n: (failures[key]?.n ?? 0) + 1, at: now.getTime() }
+    // Written at once: a run that dies must not pay for the same failures again.
+    const failed = async () => {
+      failures[key] = { hash: hashes.get(productId)!, n: (failures[key]?.n ?? 0) + 1, at: clock().getTime() }
+      await keep()
     }
     try {
-      const result = await draftTranslation({ productId, locale, client, now })
+      const result = await draftTranslation({ productId, locale, client, clock, config, approvedOnly: true, deadline, stop: lockLost })
       if (result.ok) {
         summary[result.unchanged ? 'unchanged' : 'drafted'] += 1
         delete failures[key]
       } else if (result.code === 'locked') summary.locked += 1
       else if (result.code === 'conflict') summary.conflicts += 1
-      else if (result.code === 'budget_spent' && result.tooLarge) {
-        summary.tooLarge += 1
-        failed()
-      } else if (result.code === 'budget_spent' || result.code === 'not_configured' || result.code === 'switch_off') summary.stopped = result.code
-      else if (result.code === 'model_error') {
+      else if (result.code === 'not_found' || result.code === 'no_source' || result.code === 'not_approved') summary.gone += 1
+      else if (result.code === 'budget_spent') {
+        if (result.tooLarge) summary.tooLarge += 1
+        else summary.stopped = 'budget_spent'
+        // Recorded also where it had already paid for something: it would be begun and paid again each day, ahead of those behind it.
+        if (result.tooLarge || result.spent) await failed()
+      } else if (result.code === 'stopped') {
+        if (result.why === 'stop') summary.stopped = 'lock_lost'
+        else {
+          summary.unfinished += 1
+          if (result.why === 'time') summary.stopped = 'time'
+          // One that had the whole run, or all the calls a draft may make, waits its turn behind the others.
+          if (result.why === 'calls' || taken === 1) await failed()
+        }
+      } else if (result.code === 'model_error') {
         summary.modelErrors += 1
-        failed()
+        await failed()
         if (summary.modelErrors >= MODEL_ERRORS) summary.stopped = 'model_error'
-      }
+      } else summary.stopped = result.code
     } catch {
       // Nothing of the error is kept: it may hold the key or product text.
       summary.errors += 1
-      failed()
+      await failed()
     }
     if (summary.stopped) break
   }
-  summary.more = found.length > summary.drafted + summary.unchanged
-  if (JSON.stringify(failures) !== JSON.stringify(recorded)) await keep()
+  summary.more = found.length > taken || summary.unfinished > 0 || summary.stopped === 'budget_spent'
+  await keep()
   return summary
 }
 

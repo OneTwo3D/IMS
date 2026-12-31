@@ -11,7 +11,7 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} 
 mock.module('@/lib/db', { namedExports: { db: {} } })
 mock.module('@/lib/settings-store', { namedExports: { getSettingValue: async () => null } })
 mock.module('@/lib/domain/product-master/translate/settings', { namedExports: { translationSwitchesOn: async () => state.on, getTranslationConfig: async () => ({ ok: false, missing: [] }) } })
-mock.module('@/lib/domain/product-master/translate/draft', { namedExports: { draftTranslation: async () => { throw new Error('not expected') } } })
+mock.module('@/lib/domain/product-master/translate/draft', { namedExports: { MIN_CALL_MS: 5000, draftTranslation: async () => { throw new Error('not expected') } } })
 mock.module('@/lib/domain/product-master/settings', {
   namedExports: {
     getProductMasterMap: async () => {
@@ -85,13 +85,16 @@ test('in maintenance mode the route runs nothing', async () => {
 test('the outcome: an aborted run, no setup and errors fail; a skip is skipped; a spent budget is ok', async () => {
   const { cronOutcome } = await import('@/lib/ops/cron-outcomes')
   const of = (result: object) => cronOutcome('product-translate', result as never)
-  const summary = { drafted: 1, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, more: false, stopped: null }
+  const summary = { drafted: 1, unchanged: 0, locked: 0, conflicts: 0, tooLarge: 0, modelErrors: 0, errors: 0, unfinished: 0, gone: 0, waiting: 0, more: false, stopped: null }
   assert.equal(of(summary), 'ok')
   assert.equal(of({ ...summary, stopped: 'budget_spent' }), 'ok')
   assert.equal(of({ ...summary, stopped: 'not_configured' }), 'failed')
   assert.equal(of({ ...summary, stopped: 'model_error', modelErrors: 3 }), 'failed')
   assert.equal(of({ ...summary, modelErrors: 1 }), 'failed')
   assert.equal(of({ ...summary, errors: 1 }), 'failed')
+  assert.equal(of({ ...summary, tooLarge: 1 }), 'failed', 'a product that can never be translated is not silent')
+  assert.equal(of({ ...summary, stopped: 'time', unfinished: 1 }), 'ok')
+  assert.equal(of({ ...summary, stopped: 'not_master' }), 'ok')
   assert.equal(of({ aborted: 'run_failed' }), 'failed')
   assert.equal(of({ skipped: 'switch_off' }), 'skipped')
 })

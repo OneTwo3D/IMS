@@ -236,4 +236,4 @@
 ### Machine translation drafts of products (switched off)
 
 - IMS can draft German, French and Spanish product texts from the approved English copy, hourly, within a daily spending limit. Every draft waits in review; a person approves it. Placeholders protect markup, names, SKUs and measurements, and each draft lists what its checks found.
-- New settings (`product_translation_*`), an encrypted API key, the job `product-translate` (off by default) and a migration (findings on a copy, translation memory, daily spend).
+- New settings (`product_translation_*`), an encrypted API key, the job `product-translate` (off by default) and two migrations (findings on a copy, translation memory, daily spend; the English text at which a translation was set back to draft).
