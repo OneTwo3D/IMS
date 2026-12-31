@@ -19,7 +19,7 @@ import { loadAllocatedInventoryGlReconciliation, loadStoredAllocatedOpenItem, sc
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
 import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-reconciliation'
-import { ledgerComparisonNotRunFindings } from '@/lib/domain/accounting/ledger-comparison-not-run'
+import { dropUnexpectedAllocatedUnavailable, ledgerComparisonNotRunFindings } from '@/lib/domain/accounting/ledger-comparison-not-run'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
@@ -2439,7 +2439,7 @@ export async function runAccountingInvariantReport(options: {
   }
   // The check failed outright: the stored open item is still read on its own, so a failed night cannot hide an open difference.
   if (!allocatedReconciliation) storedAllocatedItem = await loadStoredAllocatedOpenItem().catch(() => null)
-  if (allocatedReconciliation) findings.push(...allocatedInventoryReconciliationFindings(allocatedReconciliation, allocatedResidue))
+  if (allocatedReconciliation) findings.push(...await dropUnexpectedAllocatedUnavailable(allocatedInventoryReconciliationFindings(allocatedReconciliation, allocatedResidue)))
   else if (allocatedResidue || storedAllocatedItem) findings.push(...allocatedInventoryReconciliationFindings({ available: false, reason: 'no_account_configured' }, allocatedResidue, storedAllocatedItem))
   // ACC-M12: a transfer with an unvalued dispatch or receipt movement is left out of the comparison (and the date is not swept), and
   // named on its own finding, so one legacy transfer cannot switch the whole reconciliation off.

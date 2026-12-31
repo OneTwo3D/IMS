@@ -1,5 +1,5 @@
 /**
- * WHEN A STOCK VALUE, COST OF GOODS OR STOCK IN TRANSIT COMPARISON COULD NOT RUN, SAY SO (silence reads as "in order"), but only where the
+ * WHEN A STOCK VALUE, COST OF GOODS, STOCK IN TRANSIT OR ALLOCATED INVENTORY COMPARISON COULD NOT RUN, SAY SO (silence reads as "in order"), but only where the
  * comparison is expected: IMS has a connected accounting connector and is posting to it.
  */
 import { getAccountingSettingsFor, getActiveAccountingConnectorInfo, isAccountingConnectorConnected } from '@/lib/accounting'
@@ -27,4 +27,14 @@ export async function ledgerComparisonNotRunFindings(
   const notRun = results.flatMap(([name, result]) => (result.available ? [] : [{ code: LEDGER_NOT_COMPARED_CODES[name], reason: result.reason }]))
   if (notRun.length === 0 || !(await isLedgerComparisonExpected())) return []
   return notRun.map(({ code, reason }) => ({ severity: 'info', code, message: ledgerNotComparedSentence(code, reason), details: { reason } }))
+}
+
+/**
+ * The Allocated Inventory check has its own finding for "could not run" (`allocated_inventory_check_unavailable`, a warning). It follows the
+ * same rule: raised only where a comparison is expected. Every other finding passes through, an open difference among them.
+ */
+export async function dropUnexpectedAllocatedUnavailable(findings: AccountingInvariantFinding[]): Promise<AccountingInvariantFinding[]> {
+  const unavailable = (finding: AccountingInvariantFinding) => finding.code === 'allocated_inventory_check_unavailable'
+  if (!findings.some(unavailable) || (await isLedgerComparisonExpected())) return findings
+  return findings.filter((finding) => !unavailable(finding))
 }

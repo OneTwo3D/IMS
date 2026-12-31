@@ -10,11 +10,13 @@ const PERIOD_REASONS = ['no_account_configured', 'no_gl_snapshot', 'no_opening_s
 
 type Result = { available: false; reason: string } | { available: true; action: 'balanced'; balanceDate: string }
 const RAN: Result = { available: true, action: 'balanced', balanceDate: '2026-12-28' }
-const state: { inventory: Result; cogs: Result; transit: Result; connector: 'xero' | null; connected: boolean; syncEnabled: boolean; held: boolean } = {
-  inventory: RAN, cogs: RAN, transit: RAN, connector: 'xero', connected: true, syncEnabled: true, held: false,
+/** The Allocated Inventory check says nothing when no account is mapped, so it stays out of the other tests. */
+const NO_ACCOUNT: Result = { available: false, reason: 'no_account_configured' }
+const state: { allocated: Result; inventory: Result; cogs: Result; transit: Result; connector: 'xero' | null; connected: boolean; syncEnabled: boolean; held: boolean } = {
+  allocated: NO_ACCOUNT, inventory: RAN, cogs: RAN, transit: RAN, connector: 'xero', connected: true, syncEnabled: true, held: false,
 }
 function reset() {
-  Object.assign(state, { inventory: RAN, cogs: RAN, transit: RAN, connector: 'xero', connected: true, syncEnabled: true, held: false })
+  Object.assign(state, { allocated: NO_ACCOUNT, inventory: RAN, cogs: RAN, transit: RAN, connector: 'xero', connected: true, syncEnabled: true, held: false })
 }
 
 /** A database that holds nothing. */
@@ -43,7 +45,7 @@ async function load() {
   mock.module('@/lib/domain/accounting/transit-gl-reconciliation', { namedExports: { loadTransitGlReconciliation: async () => state.transit } })
   mock.module('@/lib/domain/accounting/allocated-inventory-gl-reconciliation', {
     namedExports: {
-      loadAllocatedInventoryGlReconciliation: async () => ({ available: false, reason: 'no_account_configured' }),
+      loadAllocatedInventoryGlReconciliation: async () => state.allocated,
       loadStoredAllocatedOpenItem: async () => null,
       scanShippedOrderAllocatedResidue: async () => null,
     },
@@ -98,6 +100,21 @@ test('nothing is said where no comparison is expected', async () => {
     reset()
     Object.assign(state, { inventory: { available: false, reason: 'no_account_configured' }, cogs: { available: false, reason: 'no_gl_snapshot' }, transit: { available: false, reason: 'no_gl_snapshot' } }, change)
     assert.deepEqual((await report()).findings, [], label)
+  }
+})
+
+test('the Allocated Inventory check says it could not run only where a comparison is expected', async () => {
+  const states: Array<[string, Partial<typeof state>, string[]]> = [
+    ['sync on', {}, ['allocated_inventory_check_unavailable']],
+    ['sync switched off', { syncEnabled: false }, []],
+    ['Xero writes held', { held: true }, []],
+    ['connector not connected', { connected: false }, []],
+    ['no accounting connector', { connector: null }, []],
+  ]
+  for (const [label, change, expected] of states) {
+    reset()
+    Object.assign(state, { allocated: { available: false, reason: 'no_gl_snapshot' } }, change)
+    assert.deepEqual((await report()).findings.map((finding) => finding.code), expected, label)
   }
 })
 
