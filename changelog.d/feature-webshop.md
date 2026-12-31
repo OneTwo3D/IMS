@@ -241,3 +241,4 @@
 ### Component products in the webshop (switched off)
 
 - A product with the lifecycle status **Component** is not shown by the webshop and gets no publication; the cart refuses it as a line of its own (`component`) and still sells a kit that holds it. It is left out of translation drafting.
+- The product import cleans names, labels and values the way the product sync does, with the same function.

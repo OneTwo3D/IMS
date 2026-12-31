@@ -176,3 +176,19 @@ test('plain text is read without its HTML entities wherever it comes; HTML stays
   const terms = value(await port({ terms: [term('1', { seo: { ...seo, title: encoded } })], attributes: [{ taxonomy: 'pa_colour', label: encoded, type: 'select', order_by: 'name' }] }).terms(1))
   assert.deepEqual([terms.terms[0]!.name, terms.terms[0]!.seo.title, terms.attributes![0]!.label], [plain, plain, plain])
 })
+
+test('names are cleaned as the product sync cleans them: one line, no markup', async () => {
+  const marked = '<strong>Nuts</strong>&nbsp; &amp;\n bolts &lt;5 mm'
+  const read = value(await port({
+    products: {
+      '7': product('7', {
+        name: marked, attributes: [{ key: 'thread', taxonomy: null, name: marked, term_ids: [], values: [marked], position: 0, visible: true, variation: true }],
+        variation_values: [{ key: 'thread', taxonomy: null, term_id: null, value: marked }],
+      }),
+    },
+  }).product('7'))
+  const clean = 'Nuts & bolts <5 mm'
+  assert.deepEqual([read.name, read.attributes[0]!.name, read.attributes[0]!.values[0], read.variationValues[0]!.value], [clean, clean, clean, clean])
+  const terms = value(await port({ terms: [term('1', { name: marked })], attributes: [{ taxonomy: 'pa_colour', label: marked, type: 'select', order_by: 'name' }] }).terms(1))
+  assert.deepEqual([terms.terms[0]!.name, terms.attributes![0]!.label], [clean, clean])
+})

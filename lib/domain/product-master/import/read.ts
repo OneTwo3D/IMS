@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { decodeHtmlEntities } from '@/lib/products/category-name'
+import { cleanShopName } from '@/lib/products/shop-name'
 import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '../copy/types'
 
 /**
@@ -217,7 +218,7 @@ const idOf = (value: unknown, pick: (record: Record<string, unknown>) => unknown
   return externalId.safeParse(found).success ? (found as string) : 'unknown'
 }
 
-// WordPress stores some characters of plain text (names, labels, values) as HTML entities. HTML fields, slugs and addresses stay as they are.
+// WordPress stores some characters of plain text as HTML entities. Names, labels and values are cleaned as the product sync cleans them (cleanShopName); other plain text loses its entities only. HTML fields, slugs and addresses stay as they are.
 const plain = (value: string | null) => (value === null ? null : decodeHtmlEntities(value))
 
 const camelSeo = (value: z.output<typeof seo>): WooSeo => ({ title: plain(value.title), description: plain(value.description), focusKeyphrase: plain(value.focus_keyphrase), noindex: value.noindex, canonical: value.canonical })
@@ -290,7 +291,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           menuOrder: p.menu_order,
           sku: p.sku,
           gtin: p.gtin,
-          name: decodeHtmlEntities(p.name),
+          name: cleanShopName(p.name),
           slug: p.slug,
           shortDescriptionHtml: p.short_description,
           descriptionHtml: p.description,
@@ -300,9 +301,9 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           brandExternalIds: p.brand_ids,
           primaryBrandExternalId: p.primary_brand_id,
           tagExternalIds: p.tag_ids,
-          attributes: p.attributes.map(({ term_ids, ...attribute }) => ({ ...attribute, name: decodeHtmlEntities(attribute.name), values: attribute.values.map(decodeHtmlEntities), termExternalIds: term_ids })),
+          attributes: p.attributes.map(({ term_ids, ...attribute }) => ({ ...attribute, name: cleanShopName(attribute.name), values: attribute.values.map((each) => cleanShopName(each)), termExternalIds: term_ids })),
           // A taxonomy attribute's value is a slug; another's is the text the product lists.
-          variationValues: p.variation_values.map(({ term_id, ...value }) => ({ ...value, value: value.taxonomy === null ? decodeHtmlEntities(value.value) : value.value, termExternalId: term_id })),
+          variationValues: p.variation_values.map(({ term_id, ...value }) => ({ ...value, value: value.taxonomy === null ? cleanShopName(value.value) : value.value, termExternalId: term_id })),
           variationExternalIds: p.variation_ids,
           swatches: p.swatches ?? null,
           seo: camelSeo(p.seo),
@@ -336,7 +337,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           groupExternalId: t.group,
           parentExternalId: t.parent_id,
           slug: t.slug,
-          name: decodeHtmlEntities(t.name),
+          name: cleanShopName(t.name),
           description: t.description,
           order: t.order,
           swatch: t.swatch,
@@ -351,7 +352,7 @@ export function productMasterReadPort(transport: ProductMasterTransport): Produc
           total: data.total,
           terms,
           refused,
-          attributes: data.attributes?.map(({ order_by, ...attribute }) => ({ ...attribute, label: decodeHtmlEntities(attribute.label), orderBy: order_by })) ?? null,
+          attributes: data.attributes?.map(({ order_by, ...attribute }) => ({ ...attribute, label: cleanShopName(attribute.label), orderBy: order_by })) ?? null,
           shortcodes: data.shortcodes ?? null,
         },
       }
