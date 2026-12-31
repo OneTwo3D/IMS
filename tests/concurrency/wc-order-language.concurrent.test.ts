@@ -255,3 +255,40 @@ test('the dispatch e-mail of a German order lists the customer\'s wording', { sk
   assert.match(email!.html, /1 × Werkzeugkopfplatine/)
   assert.doesNotMatch(email!.html, /Toolhead board/)
 })
+
+/**
+ * What an English order sends out, pinned to the bytes: the two strings below were written down from the code as it was BEFORE the order language
+ * and the cleaning of shop text, for this same shop order. Only the run's own ids are replaced by names.
+ */
+const ENGLISH_ACCOUNTING = String.raw`{"date":"2026-11-02","lines":[{"itemCode":"<sku>","quantity":2,"unitAmount":10,"accountCode":"200","description":"Toolhead board - 2-pin, Black"},{"quantity":1,"unitAmount":10,"accountCode":"200","description":"Maker's \"spare\" part, 2 × 5 mm"},{"taxType":"NONE","quantity":1,"noTaxKind":"fee-no-tax","unitAmount":5,"accountCode":"200","description":"Handling and packing"}],"currency":"GBP","reference":"<shop order>","contactName":"A B","_postingMode":"submitted","contactEmail":"a@b.c","invoiceNumber":"INV-<shop order>","_paymentMethod":"bacs","shippingAmount":4,"_registerPayment":false,"currencyRateToBase":1,"discountAccountCode":"270","shippingAccountCode":"260","shippingDescription":"Shipping","lineAmountsIncludeTax":false}`
+const ENGLISH_WAREHOUSE = String.raw`{"OrderNumber":"<shop order>","ExternalOrderReference":"<order>","FirstName":"A","LastName":"B","CompanyName":"","Address1":"1 St","Address2":"","Town":"Leeds","County":"","PostCode":"LS1 1AA","Country":"GB","Email":"a@b.c","Phone":"","Currency":"GBP","TotalVat":0,"ShippingTotalExVat":4,"ShippingTotalVat":0,"DiscountTotalExVat":0,"DiscountTotalVat":0,"Comments":"","OrderItems":[{"SKU":"<sku>","Quantity":2,"UnitPrice":10,"UnitPriceVat":0,"Details":"Toolhead board - 2-pin, Black"},{"SKU":"<unlinked sku>","Quantity":1,"UnitPrice":10,"UnitPriceVat":0,"Details":"Maker's \"spare\" part, 2 × 5 mm"}],"WarehouseId":301,"CourierService":"flat_rate:Royal Mail Tracked 24"}`
+
+test('an English order is sent to accounting and to the warehouse byte for byte as before', { skip }, async (t) => {
+  const db = await loadDb()
+  await mockAccounting()
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { buildPushInput, ORDER_PUSH_SELECT } = await import('@/lib/domain/wms/order-push-sweep')
+  const { buildPushPayload } = await import('@/lib/connectors/mintsoft/api/order-push')
+  const w = await world(t, db)
+  const externalId = newExternalId()
+  w.externalIds.push(externalId)
+  const items: Item[] = [{ ...w.english[0]!, quantity: 2 }, { ...w.english[1]!, name: 'Maker\'s "spare" part, 2 × 5 mm' }]
+  const wc = payload(externalId, { lang: 'en', items })
+  const address = { ...ADDRESS, city: 'Leeds', postcode: 'LS1 1AA', country: 'GB' }
+  // Names without markup or HTML codes: those are cleaned on import now, which is meant to change what is sent for them.
+  const order = { ...wc, fee_lines: [{ ...wc.fee_lines[0]!, name: 'Handling and packing' }], billing: address, shipping: address, shipping_total: '4.00', total: '39.00', shipping_lines: [{ id: 21, method_title: 'Royal Mail Tracked 24', method_id: 'flat_rate', total: '4.00', total_tax: '0.00', taxes: [], meta_data: [] }] }
+  const result = await importWcOrder(order as never)
+  assert.equal(result.success, true, JSON.stringify(result))
+
+  const stored = await orderOf(db, externalId)
+  const sent = await db.salesOrder.findUniqueOrThrow({ where: { id: stored.id }, select: ORDER_PUSH_SELECT })
+  sent.lines.sort((a, b) => Number(a.externalLineItemId ?? Number.MAX_SAFE_INTEGER) - Number(b.externalLineItemId ?? Number.MAX_SAFE_INTEGER))
+  const named = (value: unknown) => [
+    [stored.id, '<order>'], [w.product.id, '<product>'], [w.product.sku, '<sku>'], [items[1]!.sku, '<unlinked sku>'], [String(externalId), '<shop order>'],
+    ...stored.lines.map((line, index) => [line.id, `<line ${index}>`]),
+  ].reduce((text, [from, to]) => text.replaceAll(from!, to!), JSON.stringify(value))
+
+  const invoice = await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'SALES_INVOICE', referenceId: stored.id } })
+  assert.equal(named(invoice.payload), ENGLISH_ACCOUNTING)
+  assert.equal(named(buildPushPayload(buildPushInput(sent as never, '301'), { kind: 'name' })), ENGLISH_WAREHOUSE)
+})
