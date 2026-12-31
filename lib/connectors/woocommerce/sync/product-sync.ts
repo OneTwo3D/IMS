@@ -3,7 +3,7 @@
  */
 
 import { cleanShopDescription } from '@/lib/products/shop-description'
-import { cleanShopName, sameShopName } from '@/lib/products/shop-name'
+import { cleanShopName, encodeShopName, sameShopName } from '@/lib/products/shop-name'
 import { readWcHsCodeMirror } from './hs-code-mirror'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
 import { walkWcModifiedKeyset } from './modified-keyset-walk'
@@ -2478,7 +2478,8 @@ export function buildImsToWcProductPayload(product: {
   /** Ignored here: the MPN is written only by the identifier split, in pushImsProductToWc, behind its flag. */
   mpn?: string | null
 }): Record<string, unknown> {
-  const updateData: Record<string, unknown> = { name: product.name }
+  // IMS holds plain text; WooCommerce reads the name as HTML.
+  const updateData: Record<string, unknown> = { name: encodeShopName(product.name) }
   if (product.salesPriceBase) updateData.regular_price = String(Number(product.salesPriceBase))
   updateData.sale_price = product.salePriceBase ? String(Number(product.salePriceBase)) : ''
 
@@ -2816,8 +2817,9 @@ async function pushImsProductToWcOnce(
       ].filter(Boolean).join('; ') || undefined
     }
 
-    // IMS holds the shop's name cleaned of markup and HTML codes. Where the two differ only in that writing, the name is not sent: the shop keeps its own.
-    if (currentWcName !== undefined && currentWcName !== product.name && sameShopName(currentWcName, product.name)) delete updateData.name
+    // IMS holds the shop's name cleaned of markup and HTML codes. Where the shop's name, cleaned, already reads as the IMS name, it is not
+    // sent: the shop keeps its own writing. The comparison is with the ENCODED name, so the IMS text is decoded back, never cleaned of markup.
+    if (currentWcName !== undefined && sameShopName(currentWcName, encodeShopName(product.name))) delete updateData.name
 
     const { data: putData, error: putError } = await wcPut(putPath, updateData, creds)
     if (putError) return { success: false, ...(isPermanentWcPutRejection(putError) ? { permanent: true } : {}), error: putError }
@@ -3019,6 +3021,8 @@ export async function syncAllWcProducts(
   // empty or absent `x-wp-totalpages` used to end this walk after page one with NO error, and the
   // cursor below advanced past every product it never asked for (o3d-xnwu). The walk ends on an EMPTY PAGE.
   let latestPageVersion: Awaited<ReturnType<typeof snapshotProductSyncContext>>['syncVersion'] | undefined
+  /** When the current page was asked for: a conflict recorded after this is not one an archived skip may drop. */
+  let latestPageReadAt = new Date()
   const startPositionMs = modifiedAfter ? Date.parse(modifiedAfter) : NaN
   const fetchProductsPage = async (params: Record<string, string>) => {
     // Snapshot BEFORE the page fetch, so the version travels with the payload it describes
@@ -3026,6 +3030,7 @@ export async function syncAllWcProducts(
     // landed between the two.
     const { creds: pageCreds, syncVersion: pageVersion } = await snapshotProductSyncContext()
     latestPageVersion = pageVersion
+    latestPageReadAt = new Date()
     const { data, totalPages: tp, totalItems, error } = await wcFetch('/products', params, pageCreds)
     if (error) return { rows: null, error }
     totalPages = tp
@@ -3047,6 +3052,8 @@ export async function syncAllWcProducts(
   let excludedSkipped = 0
   /** Products the pull declined to create because they are translations (another language than the source). */
   let otherLanguageSkipped = 0
+  /** Products the walk did not import because they are Archived in IMS and not published in the shop. */
+  const archivedWalkSkus: string[] = []
   const importProduct = async (product: WcFullProduct) => {
     if (!product.sku) {
       processedProducts++
@@ -3060,6 +3067,21 @@ export async function syncAllWcProducts(
     }
     // Rows are handled right after the page they came with, so this is the version that page was fetched at (o3d-mlc7).
     const pageVersion = latestPageVersion
+    // The same decision as for a re-attempted conflict: without it, any draft edit in the shop records the conflict again.
+    let archived = false
+    try {
+      archived = pageVersion !== undefined && await dropArchivedConflict(product, product.id, latestPageReadAt, pageVersion)
+    } catch (error) {
+      processedProducts++
+      result.errors.push(`SKU ${product.sku}: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    if (archived) {
+      processedProducts++
+      result.skipped++
+      archivedWalkSkus.push(product.sku)
+      return
+    }
     const r = await syncWcProductToIms(product, pageVersion, skippedSkus)
     processedProducts++
     if (r.success && r.excluded) {
@@ -3307,6 +3329,15 @@ export async function syncAllWcProducts(
       entityType: 'SYNC', action: 'wc_product_conflict_dropped_archived', tag: 'sync', level: 'INFO',
       description: `${archivedSkus.length} WooCommerce product(s) with a stored conflict are Archived in IMS and not published in the shop, so they were not imported and the conflict was removed: ${archivedSkus.slice(0, 20).join(', ')}.`,
       metadata: { mode, skus: archivedSkus },
+      resolveUser: false,
+    })
+  }
+
+  if (archivedWalkSkus.length > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_pull_archived_skipped', tag: 'sync', level: 'INFO',
+      description: `WooCommerce product pull: ${archivedWalkSkus.length} product(s) not imported because they are Archived in IMS and not published in the shop: ${archivedWalkSkus.slice(0, 20).join(', ')}.`,
+      metadata: { mode, skus: archivedWalkSkus.slice(0, 200) },
       resolveUser: false,
     })
   }

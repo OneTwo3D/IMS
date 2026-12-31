@@ -15,6 +15,11 @@ export function cleanShopName(value: string | null | undefined): string {
     .trim()
 }
 
+/** An IMS name (plain text) as the shop's name field, which is HTML, reads it: `cleanShopName` gives the text back. */
+export function encodeShopName(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
 /** Two names that differ only in how the shop writes them. */
 export function sameShopName(a: string | null | undefined, b: string | null | undefined): boolean {
   return a === b || cleanShopName(a) === cleanShopName(b)
