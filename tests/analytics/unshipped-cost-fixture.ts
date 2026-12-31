@@ -96,4 +96,7 @@ export const fakeDb = {
   returnCaseReceipt: { findMany: async () => [] },
   shoppingSyncLog: { findMany: async () => [] },
   organisation: { findFirst: async () => null },
+  // The kit's stock figure on the dashboard and in Product Profitability is worked out from its parts.
+  warehouse: { findMany: async () => [] },
+  stockLevel: { findMany: async () => [] },
 }

@@ -50,7 +50,11 @@ export async function getStockOnHand(): Promise<StockOnHandRow[]> {
     valueMap.set(key, (valueMap.get(key) ?? 0) + Number(cl.remainingQty) * Number(cl.unitCostBase))
   }
 
-  return levels.map((l) => ({
+  // This lists (and totals) stock actually held. A bundle (KIT) holds none, and what could be built from its parts is already
+  // counted on their rows, so an empty row left on a bundle is not listed. A quantity still booked on one stays visible.
+  const held = levels.filter((l) => l.product.type !== 'KIT' || Number(l.quantity) !== 0 || Number(l.reservedQty) !== 0)
+
+  return held.map((l) => ({
     productId: l.product.id,
     sku: l.product.sku,
     name: l.product.name,
