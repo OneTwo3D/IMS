@@ -274,8 +274,8 @@ export async function archiveExhaustedEolProducts(
         // Under a parent that is not Active the EOL is the parent's: the variation is never archived on its own. The
         // parent is archived once the whole family is empty, and the variations show Archived through it.
         if (product.parent && product.parent.lifecycleStatus !== 'ACTIVE') return 'changed'
-        // An archived parent would show its Draft and Component variations as Archived: a family with one is left alone.
-        if (product.variants.some((variant) => ['DRAFT', 'COMPONENT'].includes(ownStatusOf(variant)))) return 'changed'
+        // An archived parent would show its Component variations, which may still be in use, as Archived: a family with one is left alone.
+        if (product.variants.some((variant) => ownStatusOf(variant) === 'COMPONENT')) return 'changed'
 
         const ownStockQty = product.stockLevels.reduce(
           (sum, level) => sum.add(level.quantity),

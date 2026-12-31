@@ -290,7 +290,7 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
     assert.deepEqual(await readAll(hidden.children), ['ARCHIVED/EOL/off', 'ARCHIVED/ACTIVE/off'])
   })
 
-  await t.test('auto-archive leaves a family with a Draft or Component variation alone', async () => {
+  await t.test('auto-archive leaves a family with a Component variation alone, and a Draft one does not hold it', async () => {
     const draft = await family('ACTIVE', 'DRAFT')
     await edit(draft.parent, 'EOL')
     const component = await family('ACTIVE', 'COMPONENT')
@@ -304,7 +304,7 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
         product: { findMany: (args: { where: object }) => db.product.findMany({ ...args, where: { AND: [args.where, { id: { in: all.map((p) => p.id) } }] } }) },
       } as never,
     })
-    assert.deepEqual(await readAll([draft.parent, ...draft.children]), ['EOL/EOL/on', 'EOL/ACTIVE/on', 'DRAFT/DRAFT/on'])
+    assert.deepEqual(await readAll([draft.parent, ...draft.children]), ['ARCHIVED/ARCHIVED/off', 'ARCHIVED/ACTIVE/off', 'ARCHIVED/DRAFT/off'])
     assert.deepEqual(await readAll([component.parent, ...component.children]), ['EOL/EOL/on', 'EOL/ACTIVE/on', 'COMPONENT/COMPONENT/on'])
     assert.deepEqual(await readAll([sold.parent, ...sold.children]), ['ARCHIVED/ARCHIVED/off', 'ARCHIVED/ACTIVE/off', 'ARCHIVED/ARCHIVED/off'])
   })

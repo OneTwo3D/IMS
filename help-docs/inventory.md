@@ -517,7 +517,7 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 
 - **EOL → Archived (auto)** — when an EOL product has zero stock across every warehouse AND no incoming supply (no open PO lines with quantity still outstanding, no in-transit transfers, no in-progress manufacturing for it, no WMS ASN evidence), a daily cron job auto-archives it. A purchase order line counts by what has not yet landed, so a fully received line no longer holds the product back. The activity log records the transition with the incoming-stock breakdown at archive time.
 - **Variations under a parent that is not Active** are never archived on their own, even where they show as EOL. A parent set to EOL is archived when neither it nor any variation has stock or incoming supply, and its variations then show as Archived through it, keeping their own status.
-- **A family with a variation set to Draft or Component is not archived automatically**, because archiving the parent would archive that variation too. Set the variation to another status, or archive the parent yourself.
+- **A family with a variation set to Component is not archived automatically**, because archiving the parent would archive that variation too. A Draft variation does not stop it. Set the variation to another status, or archive the parent yourself.
 - A variation that is EOL itself, under an Active parent, is archived like any other product.
 
 ### Variations follow their parent

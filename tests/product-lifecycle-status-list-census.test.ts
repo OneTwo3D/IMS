@@ -32,7 +32,6 @@ const SHORT_LISTS: Record<string, Exemption> = {
   'lib/connectors/xero/tax-rate-list.ts | ACTIVE,ARCHIVED': { count: 1, why: 'the status of a tax rate in the accounting system, not of a product' },
   'lib/connectors/xero/tax-rates.ts | ACTIVE,ARCHIVED': { count: 3, why: 'the status of a tax rate in the accounting system, not of a product' },
   'lib/domain/inventory/product-lifecycle-archive.ts | ACTIVE,EOL': { count: 1, why: 'the automatic archive takes End of life only, under an Active parent' },
-  'lib/domain/inventory/product-lifecycle-archive.ts | COMPONENT,DRAFT': { count: 1, why: 'own statuses of variations that keep a sold-out family from the automatic archive' },
   'lib/domain/inventory/product-lifecycle-archive.ts | ARCHIVED,EOL': { count: 1, why: 'the old and new status the automatic archive records' },
   'lib/domain/sales/return-exchange.ts | ACTIVE,EOL': { count: 1, why: 'exchange items must be sellable; a Component is never sold' },
   'lib/first-load/qoblex-api/native-maps.ts | ACTIVE,DRAFT,EOL': { count: 1, why: 'maps the states of the old system, which has no Component' },

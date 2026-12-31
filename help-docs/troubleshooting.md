@@ -68,7 +68,7 @@ When something goes wrong, three places hold the information you need:
 - "Incoming supply" includes WMS ASN states `CREATE_PENDING` and `CREATE_IN_FLIGHT` — stuck or dead-lettered ASNs can defer archive indefinitely. Check the WMS ASN list for the product.
 - A **retired** transfer reservation does not defer it. When a retry finds that the WMS stock-sync alignment has already brought units in, the old reservation is closed and its expected quantity is reduced to exactly what it was credited, so it counts as nothing still to come. Such a row stays visible in the transfer's ASN list as a closed `CREATE_PENDING` entry.
 - A variation under a parent that is not Active is not archived on its own: the parent is archived once the whole family has no stock and no incoming supply.
-- A parent with a variation set to Draft or Component is not archived automatically.
+- A parent with a variation set to Component is not archived automatically.
 - Manually archive from the product page if needed.
 
 ### A variation shows Draft, EOL, Archived or Component although I set it to Active
