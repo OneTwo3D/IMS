@@ -93,19 +93,41 @@ function order(id: string, lines: Array<{ productId: string; totalBase: string }
   }
 }
 
+/** Each credit fixture is a refund of its own, of exactly that line. */
+let refundSequence = 0
+
 /** A credit line against a named sales line. `totalsBasis` is the parent refund's persisted marker. */
 function creditAgainstLine(lineId: string, orderId: string, productId: string, totalBase: string, totalsBasis: string | null) {
   return {
+    refundId: `R${++refundSequence}`,
     totalBase: D(totalBase),
     productId,
+    lineKind: 'sale',
+    salesOrderLineId: lineId,
     salesOrderLine: { id: lineId, orderId, productId },
-    refund: { orderId, totalsBasis },
+    refund: { orderId, totalsBasis, totalBase: D(totalBase) },
   }
+}
+
+type FixtureOrder = ReturnType<typeof order>
+
+/** The order as stored: its total is its lines (no VAT), and each line has the id the dispatch links to. */
+function storedOrder(fixture: FixtureOrder) {
+  const links = (COGS_ROWS as ReturnType<typeof cogsEntry>[])
+    .filter((row) => row.movement.referenceId === fixture.id && row.movement.shipmentLine)
+    .map((row) => row.movement.shipmentLine!)
+  const used = new Set<string>()
+  const lines = fixture.lines.map((line, index) => {
+    const link = links.find((candidate) => !used.has(candidate.lineId) && candidate.line.productId === line.productId)
+    if (link) used.add(link.lineId)
+    return { ...line, id: link?.lineId ?? `${fixture.id}-${index}`, giftCard: null }
+  })
+  return { ...fixture, taxBase: D('0'), totalBase: lines.reduce((sum, line) => sum.add(line.totalBase), D('0')), storeCreditForeign: D('0'), storeCreditAssessment: null, fxRateToBase: D('1'), lines }
 }
 
 /** A credit line that names nothing keyable — a shipping or monetary-only credit. */
 function creditNamingNothing(orderId: string, totalBase: string, totalsBasis: string | null) {
-  return { totalBase: D(totalBase), productId: null, salesOrderLine: null, refund: { orderId, totalsBasis } }
+  return { refundId: `R${++refundSequence}`, totalBase: D(totalBase), productId: null, lineKind: 'sale', salesOrderLine: null, refund: { orderId, totalsBasis, totalBase: D(totalBase) } }
 }
 
 /** The organisation's base currency as the page reads it. Tests that change it restore GBP in `finally`. */
@@ -133,7 +155,7 @@ mock.module('@/lib/db', {
         // cohort query (select id only) returns just the invoiced ones, as Postgres would.
         findMany: async (args?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
           const cohort = args?.where && 'OR' in args.where
-          return cohort ? (ORDERS as Array<{ uninvoiced?: boolean }>).filter((o) => !o.uninvoiced) : ORDERS
+          return cohort ? (ORDERS as Array<{ uninvoiced?: boolean }>).filter((o) => !o.uninvoiced) : (ORDERS as FixtureOrder[]).map(storedOrder)
         },
       },
       salesOrderRefundLine: {
