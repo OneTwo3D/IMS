@@ -51,12 +51,12 @@ export function splitBundleRevenue(
   return out
 }
 
-/** The notice naming the bundles whose sales fall on an archived part, which is not planned; null when there is none. */
+/** The notice naming the sold bundles with an archived part or nested bundle in the recipe; null when there is none. */
 export function archivedBundlePartNotice(bundles: ReadonlyMap<string, ReadonlySet<string>>): string | null {
   if (bundles.size === 0) return null
   const named = [...bundles].sort(([a], [b]) => a.localeCompare(b))
   const shown = named.slice(0, 10).map(([sku, parts]) => `${sku} (archived: ${[...parts].sort().join(', ')})`).join(', ')
-  return `Past sales of ${named.length} bundle(s) fall partly on an archived part, and that part's share is not counted: ${shown}${named.length > 10 ? ', ...' : ''}. Correct the recipe on the bundle's product page, or restore the part.`
+  return `Past sales of ${named.length} bundle(s) involve an archived part or nested bundle. An archived part's share is not counted; the parts of an archived nested bundle still are: ${shown}${named.length > 10 ? ', ...' : ''}. Correct the recipe on the bundle's product page, or restore the part.`
 }
 
 const PROBLEM_TEXT: Record<BundleRecipeProblem, string> = {
