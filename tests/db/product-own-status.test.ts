@@ -7,6 +7,7 @@ import type { CopyFields, CopyResult } from '@/lib/domain/product-master/copy/ty
 import { PRODUCT_MASTER_GROUPS } from '@/lib/domain/product-master/groups'
 import type { TranslateClient } from '@/lib/domain/product-master/translate/client'
 import { checkoutShop } from '../helpers/cart-checkout-fixtures'
+import { type Cell, PARENTS, TABLE } from '../helpers/webshop-status-table'
 
 /**
  * A VARIATION'S OWN STATUS COUNTS AS WELL AS THE EFFECTIVE ONE in the webshop, for every own status under every parent: sold, shown, publishable and
@@ -20,18 +21,6 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 
-/** null: a product of its own, with no parent. */
-const PARENTS = [null, 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] as const
-// sell: sold, shown, publishable, drafted. show: not sold. hide: publishable by hand only. part (Component): nothing.
-const TABLE = {
-  //          none    DRAFT   ACTIVE  EOL     ARCHIVED COMPONENT
-  DRAFT: ['show', 'show', 'show', 'show', 'hide', 'part'],
-  ACTIVE: ['sell', 'show', 'sell', 'sell', 'hide', 'part'],
-  EOL: ['sell', 'show', 'sell', 'sell', 'hide', 'part'],
-  ARCHIVED: ['hide', 'hide', 'hide', 'hide', 'hide', 'part'],
-  COMPONENT: ['part', 'part', 'part', 'part', 'part', 'part'],
-} as const
-type Cell = 'sell' | 'show' | 'hide' | 'part'
 const OWN = Object.keys(TABLE) as ProductLifecycleStatus[]
 const CASES = OWN.flatMap((own) => PARENTS.map((parent, index) => ({
   own, parent, cell: TABLE[own as keyof typeof TABLE][index] as Cell,

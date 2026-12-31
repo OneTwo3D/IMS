@@ -31,6 +31,7 @@ export function editor(over: Over = {}): ProductEditor {
     changesWaiting: null,
     notShown: [],
     notSold: null,
+    component: false,
     hidden: null,
     discontinued: { rule: null, successorProductId: null },
     successor: null,

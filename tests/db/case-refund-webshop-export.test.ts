@@ -16,7 +16,7 @@ test('[db] shipping of an export order whose other untaxed line is a gift card i
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
   const { db } = await import('../../lib/db')
-  const { readProposalGross } = await import('../../lib/domain/returns/proposal-gross')
+  const { overpaidWithVat, readProposalGross } = await import('../../lib/domain/returns/proposal-gross')
   const sfx = randomUUID().slice(0, 8)
   const zero = await db.taxRate.create({ data: { name: `EX-${sfx}`, rate: '0', usedFor: 'SALES', accountingTaxType: 'ZERORATEDOUTPUT', countryCode: 'ZZ', active: true } })
   const goods = await db.product.create({ data: { sku: `EX-G-${sfx}`, name: 'Goods' } })
@@ -32,14 +32,22 @@ test('[db] shipping of an export order whose other untaxed line is a gift card i
     },
   })
   t.after(async () => {
+    await db.salesOrderRefund.deleteMany({ where: { orderId: order.id } })
     await db.salesOrderLine.deleteMany({ where: { orderId: order.id } })
     await db.salesOrder.delete({ where: { id: order.id } })
     await db.product.deleteMany({ where: { id: { in: [goods.id, card.id] } } })
     await db.taxRate.delete({ where: { id: zero.id } })
   })
-  const gross = await db.$transaction((tx) => readProposalGross(tx, {
+  const shipping = {
     orderId: order.id, currency: 'GBP', totalForeign: 5, totalBase: 5, discountForeign: 0,
     rows: [{ salesOrderLineId: null, kind: 'shipping', qty: 1, amountForeign: 5, amountBase: 5 }] as never, discountParts: [],
-  }, null, { takeUpRest: false }))
+  }
+  const gross = await db.$transaction((tx) => readProposalGross(tx, shipping, null, { takeUpRest: false }))
   assert.equal(gross, '5.00')
+
+  // The same proposal against what is left to pay back, before and after a refund that has taken nearly all of it.
+  const overpaid = () => db.$transaction((tx) => overpaidWithVat(tx, shipping, null))
+  assert.equal(await overpaid(), null)
+  await db.salesOrderRefund.create({ data: { orderId: order.id, creditNoteNumber: `EX-CN-${sfx}`, totalForeign: 45, totalBase: 45, totalsBasis: 'NET', reason: 'money', statedGrossForeign: 45 } })
+  assert.match(String(await overpaid()), /pay back 4\.99 more/)
 })

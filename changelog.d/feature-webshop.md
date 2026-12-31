@@ -246,3 +246,5 @@
 - The product import cleans category names with the function the category mirror uses, so that both arrive at the same path.
 - Cart checkout notices open the checkout card of the sync exceptions page.
 - A gift card sold by the webshop is marked as one on its order line, so the sales reports leave it out of sales as they do for a shop order's.
+- A phone notification whose page address ends in a part of the page (`#...`) opens the page; before, it opened nothing.
+- The Webshop tab of a Component says **Not shown** for a page it already has and offers no changes to publish.

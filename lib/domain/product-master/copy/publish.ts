@@ -452,7 +452,7 @@ async function publish(args: { productIds: readonly string[]; userId: string | n
       const { product, latest } = input
       if (without && !latest?.snapshot.locales[without]) return { ok: true, value: [{ productId, version: latest?.version ?? 0, changed: false }] }
       if (onlyFirstIn) {
-        if (webshopStatus(product).hidden || (product.parent && webshopStatus(product.parent).hidden)) return refuse('invalid', 'The product is archived.')
+        if (webshopStatus(product).hidden || (product.parent && webshopStatus(product.parent).hidden)) return refuse('invalid', 'The product is archived or is a Component.')
         const masters = await mastersIn(tx)
         if (PUBLISHED_GROUPS.some((group) => masters[group] !== 'woo')) return refuse('not_master', 'The IMS is the master of part of what would be published.')
         if (latest) return { ok: true, value: [{ productId, version: latest.version, changed: false }] }

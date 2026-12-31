@@ -14,7 +14,7 @@ import type { ProductFact, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTr
  * - A sale price counts only when it is below the list price, as in WooCommerce's `is_on_sale`; otherwise the line is at the list price and not on sale.
  * - The importer does not read the sale's start and end dates, so A SCHEDULED SALE IS NOT CLEARED AT IMPORT: a stored sale price is taken as active. An
  *   ended sale goes when the shop empties `sale_price` and the product is imported again; a sale scheduled for later is priced here before it starts.
- * - `sellable` is `isSellableProductStatus` (lib/products/lifecycle.ts, the rule of the sales order actions): ACTIVE or EOL.
+ * - `sellable` is `webshopStatus(...).sold` (lib/products/lifecycle.ts: the shown status and the product's own are both ACTIVE or EOL) and active.
  *
  * A line that cannot be priced is left out of the quote, with its reason and a trace entry naming the product. It is never priced at zero.
  *

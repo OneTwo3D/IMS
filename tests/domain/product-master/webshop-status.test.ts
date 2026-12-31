@@ -1,27 +1,11 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
+import { PARENTS, TABLE } from '../../helpers/webshop-status-table'
+
 mock.module('@/lib/db', { namedExports: { db: {} } })
 
-/**
- * THE ONE ANSWER FOR BOTH STATUSES of a product (the effective one and its own) as the webshop reads them: sold only if both may be sold, hidden if
- * either is hidden. Written out as a table: the rows are the own status, the columns what the parent is (none: no parent). The effective status of a
- * cell is the own one, unless the parent is not Active: then the parent's (lib/products/status-inheritance.ts).
- *   sell  sold, shown, publishable, drafted
- *   show  not sold; shown, publishable, drafted
- *   hide  not sold, not shown, not drafted; publishable by hand
- *   part  nothing: a Component
- */
-export const PARENTS = [null, 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] as const
-export const TABLE = {
-  //          none    DRAFT   ACTIVE  EOL     ARCHIVED COMPONENT
-  DRAFT: ['show', 'show', 'show', 'show', 'hide', 'part'],
-  ACTIVE: ['sell', 'show', 'sell', 'sell', 'hide', 'part'],
-  EOL: ['sell', 'show', 'sell', 'sell', 'hide', 'part'],
-  ARCHIVED: ['hide', 'hide', 'hide', 'hide', 'hide', 'part'],
-  COMPONENT: ['part', 'part', 'part', 'part', 'part', 'part'],
-} as const
-
+/** THE ONE ANSWER for both statuses (tests/helpers/webshop-status-table.ts). The effective status of a cell is the own one, unless the parent is not Active: then the parent's (lib/products/status-inheritance.ts). */
 test('own status x parent status: sold, hidden and Component', async () => {
   const { webshopStatus } = await import('@/lib/products/lifecycle')
   const { effectiveStatus } = await import('@/lib/products/status-inheritance')

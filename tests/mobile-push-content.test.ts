@@ -19,6 +19,12 @@ test('only a path with one leading slash is passed on', () => {
   for (const bad of [null, '', 'sales', '//evil.example', '/\\evil.example', 'https://evil.example', '/a b']) assert.equal(safePath(bad), null, String(bad))
 })
 
+test('a fragment is dropped before the path is checked, and lets nothing else through', () => {
+  assert.equal(safePath('/sync/exceptions#cart-checkouts'), '/sync/exceptions')
+  assert.equal(safePath('/sync?connector=mintsoft#a b'), '/sync?connector=mintsoft')
+  for (const bad of ['#cart-checkouts', '//evil.example#x', '/a b#x', '/<x>#y']) assert.equal(safePath(bad), null, bad)
+})
+
 test('a hand-made order is never named by its free-text external number', () => {
   const order = { id: 'abcdefgh1234', orderNumber: null, externalOrderNumber: 'Mrs Smith, phone order' }
   assert.equal(orderLabel(order, false), 'abcdefgh')

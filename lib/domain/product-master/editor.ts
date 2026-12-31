@@ -71,6 +71,8 @@ export type ProductEditor = {
   notShown: NotShown[]
   /** Why the webshop does not sell it although the status above would allow it: its own status. Null otherwise. */
   notSold: string | null
+  /** A Component: publishing is refused and a page it has is not shown, so no change is offered to publish. */
+  component: boolean
   hidden: { since: string; byUserId: string | null } | null
   discontinued: { rule: DiscontinuedRule | null; successorProductId: string | null }
   /** The successor, so that the screen can name it; null where there is none. */
@@ -167,6 +169,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       changesWaiting: differences.get(productId) ?? null,
       notShown: (await whyNotShown(productId, tx)) ?? [],
       notSold: notSoldFor(product),
+      component: webshopStatus(product).component,
       hidden: product.hiddenByPersonAt ? { since: product.hiddenByPersonAt.toISOString(), byUserId: product.hiddenByPersonId } : null,
       discontinued: { rule: product.discontinuedRule as DiscontinuedRule | null, successorProductId: product.successorProductId },
       successor,

@@ -67,6 +67,7 @@ export function PublishBar(props: PublishBarProps) {
   const language = LANGUAGE_NAMES[locale]
   const waiting = waitingChanges(editor.changesWaiting)
   const publication = editor.publication
+  const publishable = waiting.publishable && !editor.component
   const warning = approveWarning(editor, locale)
   const readOnly = editor.readOnly[locale]
   const [confirm, setConfirm] = useState<'hide' | 'unlock' | 'approve' | null>(null)
@@ -95,7 +96,7 @@ export function PublishBar(props: PublishBarProps) {
 
         <dl className="space-y-1 text-sm">
           <div className={row}><dt>State</dt><dd><ToneBadge tone={state.tone}>{state.text}</ToneBadge></dd></div>
-          <div className={row}><dt>Webshop page</dt><dd>{publication ? <ToneBadge tone="success">{`Published, version ${publication.version}`}</ToneBadge> : <ToneBadge tone="neutral">Not published</ToneBadge>}</dd></div>
+          <div className={row}><dt>Webshop page</dt><dd>{publication ? <ToneBadge tone={editor.component ? 'neutral' : 'success'}>{`${editor.component ? 'Not shown' : 'Published'}, version ${publication.version}`}</ToneBadge> : <ToneBadge tone="neutral">Not published</ToneBadge>}</dd></div>
           {publication ? (
             <>
               <div className={row}><dt>Last published</dt><dd className="font-semibold">{formatDateTime(publication.publishedAt, { day: 'numeric', month: 'short', year: 'numeric' })}</dd></div>
@@ -125,14 +126,14 @@ export function PublishBar(props: PublishBarProps) {
         </dl>
         <p role="status" className="text-sm text-warning-ink empty:sr-only">{ignored}</p>
         <div className="flex flex-wrap gap-2 empty:hidden">
-          {waiting.publishable ? <ToneBadge tone="warning">Changes waiting</ToneBadge> : null}
+          {publishable ? <ToneBadge tone="warning">Changes waiting</ToneBadge> : null}
           {editor.hidden ? <ToneBadge tone="warning">Hidden by a person</ToneBadge> : null}
         </div>
 
         {copyNotes(copy).map((note) => (
           <p key={note.text} className="text-sm"><ToneBadge tone={note.tone}>Note</ToneBadge> {note.text}</p>
         ))}
-        {waiting.publishable ? (
+        {publishable ? (
           <div className="text-sm">
             <p>Publishing would change:</p>
             <ul className="list-disc pl-5">{waiting.lines.map((line) => <li key={line}>{line}</li>)}</ul>

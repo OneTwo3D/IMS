@@ -81,6 +81,15 @@ test('a language that is only no longer approved is not offered as a change to p
   assert.match(texts, /Changes waiting/)
 })
 
+test('a published Component is not offered changes to publish: its page is not shown', async () => {
+  const changesWaiting = { version: 1, texts: ['en' as const], removed: [], media: false, slugOnly: [], notApproved: [], taxonomy: false, product: false }
+  const published = { copies: { en: copy('en') }, publication: { version: 1, publishedAt: '2026-12-01T00:00:00.000Z', languages: ['en' as const] }, changesWaiting }
+  assert.match(await bar({ editor: editor(published) }), /Changes waiting[\s\S]*Publishing would change/)
+  const component = await bar({ editor: editor({ ...published, component: true }) })
+  assert.doesNotMatch(component, /Changes waiting|Publishing would change/)
+  assert.match(component, />Not shown, version 1</)
+})
+
 test('the reasons a product is not shown, a hidden product and the warning at the approve button', async () => {
   const markup = await bar({
     editor: editor({
