@@ -17,6 +17,9 @@ const state = {
   settingsReadFails: false,
   /** Runs on every wire call, to change a setting while a push is in flight. */
   onWire: null as null | (() => void),
+  /** The IMS name and the shop's name of the same product. */
+  imsName: 'Widget',
+  shopName: undefined as string | undefined,
 }
 
 function setSettings(rows: Row[]) {
@@ -54,7 +57,7 @@ const dbMock = {
         ? {
             id: 'ims-1',
             sku: 'SKU-1',
-            name: 'Widget',
+            name: state.imsName,
             description: '',
             salesPriceBase: null,
             salePriceBase: null,
@@ -88,7 +91,7 @@ mock.module('@/lib/security/connector-fetch', {
     connectorFetch: async (url: URL | string, init?: { method?: string; body?: string }) => {
       state.wireCalls.push({ url: String(url), method: init?.method ?? 'GET', body: String(init?.body ?? '') })
       state.onWire?.()
-      return new Response(JSON.stringify({ id: 4242, sku: 'SKU-1' }), {
+      return new Response(JSON.stringify({ id: 4242, sku: 'SKU-1', name: state.shopName }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       })
@@ -202,4 +205,22 @@ test('decideWcProductPush names the reason: disabled, from_wc/unset/blank, or an
   assert.equal(reason('true', 'sideways'), 'direction_unreadable')
   assert.equal(reason('true', 'to_wc'), 'allowed')
   assert.equal(reason('true', 'both'), 'allowed')
+})
+
+test('a name that differs from the shop only by the shop\'s encoding is not written back; a renamed one is', async () => {
+  const on = [{ key: 'wc_sync_product_enabled', value: 'true' }, { key: 'wc_sync_product_direction', value: 'to_wc' }]
+  const sentName = async (imsName: string, shopName: string) => {
+    state.imsName = imsName
+    state.shopName = shopName
+    try {
+      const result = await push(on)
+      assert.equal(result.success, true, result.error)
+      return (JSON.parse(writes()[0].body) as { name?: string }).name
+    } finally {
+      state.imsName = 'Widget'
+      state.shopName = undefined
+    }
+  }
+  assert.equal(await sentName('Kit – A & B', 'Kit &#8211; A &amp; <em>B</em>'), undefined)
+  assert.equal(await sentName('Kit – C', 'Kit &#8211; A'), 'Kit – C')
 })

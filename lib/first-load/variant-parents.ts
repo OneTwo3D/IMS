@@ -12,6 +12,7 @@
  * A variant that matches no variation stays `VARIANT_WITHOUT_PARENT` (the caller rejects it): it is never loaded as a simple product, because that
  * would lose the parent link without a trace.
  */
+import { cleanShopName } from '@/lib/products/shop-name'
 import type { CanonRow } from './ingest'
 import { VARIANT_PARENT_STATUS_LIFECYCLE } from './spec'
 import { parseSku, skuKey, type Outcome } from './validate'
@@ -132,7 +133,7 @@ export function joinVariantParents(input: VariantJoinInput): VariantJoinResult {
     const badId = (['wooVariationId', 'wooParentId'] as const).find((column) => v[column] !== '' && !/^[0-9]{1,18}$/.test(v[column]))
     if (badId) { add(row, variant.sku, 'REJECTED', 'BAD_ID', `${badId} ${JSON.stringify(v[badId])} is not a whole number`); continue }
     valid.push({
-      row, variantSku: variant.sku, variantKey: variant.key, parentSku: parent.sku, parentKey: parent.key, parentName: v.parentName,
+      row, variantSku: variant.sku, variantKey: variant.key, parentSku: parent.sku, parentKey: parent.key, parentName: cleanShopName(v.parentName),
       status, lifecycle, wooVariationId: v.wooVariationId, wooParentId: v.wooParentId, ownStatus, ownLifecycle,
     })
   }

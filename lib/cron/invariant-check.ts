@@ -39,6 +39,7 @@ import {
   xeroComparisonSentence,
   type XeroComparison,
 } from '@/lib/domain/nightly-check/words'
+import { isLedgerNotComparedCode, ledgerNotComparedSentence } from '@/lib/domain/nightly-check/ledger-not-compared'
 import { notify } from '@/lib/notifications'
 
 const CRITICAL_FINDINGS_HASH_SETTING = 'cron_invariant_check_critical_findings_hash'
@@ -58,6 +59,9 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *  - return_in_transit_overdue / return_in_transit_check_failed: a refund's returned goods still in transit past the alert age (30 days by default), or the check itself failed.
  *  - allocated_inventory_*: the Allocated Inventory cost spread on shipped orders, a comparison that could not be made, or a check that failed.
  *    A level difference (and a foreign posting while the producer hold stands) is a warning until the operator UI lands, then critical; it notifies here meanwhile.
+ *
+ * A comparison with the ledger that could not run (isLedgerNotComparedCode) is counted here too, although it is INFO (see
+ * ledger-comparison-not-run.ts), and is told in its own sentence instead of a count.
  *
  * Notification is on CHANGE only: a code that newly appears or whose count rises. See notifiableWarningIncreases.
  */
@@ -97,10 +101,22 @@ export function countNotifiableWarnings(
 ): NotifiableWarningCounts {
   const counts: NotifiableWarningCounts = {}
   for (const finding of findings) {
-    if (finding.severity !== 'warning' || !NOTIFIABLE_WARNING_CODES.includes(finding.code)) continue
+    const notCompared = finding.severity === 'info' && isLedgerNotComparedCode(finding.code)
+    if (!notCompared && (finding.severity !== 'warning' || !NOTIFIABLE_WARNING_CODES.includes(finding.code))) continue
     counts[finding.code] = (counts[finding.code] ?? 0) + 1
   }
   return counts
+}
+
+/** Why each comparison with the ledger did not run, by finding code. */
+export function ledgerNotComparedReasons(findings: ReadonlyArray<{ code: string; details?: unknown }>): Record<string, string> {
+  const reasons: Record<string, string> = {}
+  for (const finding of findings) {
+    if (!isLedgerNotComparedCode(finding.code)) continue
+    const reason = (finding.details as { reason?: unknown } | null | undefined)?.reason
+    reasons[finding.code] = typeof reason === 'string' ? reason : ''
+  }
+  return reasons
 }
 
 /** The codes whose count is above the previous run's (a code absent before counts as zero). Falling counts are not news. */
@@ -166,7 +182,7 @@ async function writeBaseline(tx: WarningBaselineTx, baseline: WarningBaseline): 
 
 export async function commitWarningBaselineInTx(
   tx: WarningBaselineTx,
-  input: { counts: NotifiableWarningCounts; checkedAt: string; runId: string; truncated?: boolean },
+  input: { counts: NotifiableWarningCounts; checkedAt: string; runId: string; truncated?: boolean; notComparedReasons?: Record<string, string> },
 ): Promise<WarningBaselineOutcome> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(${INVARIANT_WARNING_BASELINE_LOCK_KEY})`
   const row = await tx.setting.findUnique({ where: { key: NOTIFIABLE_WARNING_COUNTS_SETTING }, select: { value: true } })
@@ -210,17 +226,20 @@ export async function commitWarningBaselineInTx(
   if (admins.length === 0) return { applied: false, undeliverable: true, increases }
   await writeBaseline(tx, { counts: input.counts, checkedAt: input.checkedAt })
   const message = increases
-    .map((entry) => `${WARNING_TEXT[entry.code] ?? UNKNOWN_PROBLEM_TEXT}: ${entry.current} (was ${entry.previous}).`)
+    .map((entry) => (isLedgerNotComparedCode(entry.code)
+      ? ledgerNotComparedSentence(entry.code, input.notComparedReasons?.[entry.code] ?? '')
+      : `${WARNING_TEXT[entry.code] ?? UNKNOWN_PROBLEM_TEXT}: ${entry.current} (was ${entry.previous}).`))
     .join(' ')
+  const title = increases.every((entry) => isLedgerNotComparedCode(entry.code)) ? 'Nightly check: not compared with Xero' : 'Nightly check: new warnings'
   for (const userId of admins) {
     await tx.notification.create({
-      data: { userId, type: 'warning', title: 'Nightly check: new warnings', message, actionUrl: NIGHTLY_CHECK_PATH },
+      data: { userId, type: 'warning', title, message, actionUrl: NIGHTLY_CHECK_PATH },
     })
   }
   return { applied: true, increases }
 }
 
-async function commitWarningBaseline(input: { counts: NotifiableWarningCounts; checkedAt: string; runId: string; truncated?: boolean }): Promise<WarningBaselineOutcome> {
+async function commitWarningBaseline(input: Parameters<typeof commitWarningBaselineInTx>[1]): Promise<WarningBaselineOutcome> {
   return db.$transaction((tx) => commitWarningBaselineInTx(tx, input))
 }
 
@@ -664,8 +683,10 @@ export async function runScheduledInvariantCheck(
         }
       }),
       problemCount: plain.length,
-      warnings: Object.entries(countNotifiableWarnings(allFindings)).map(([code, count]) => ({ code, count })),
+      // A comparison that did not run is listed under "Could not be checked", not a second time as a warning.
+      warnings: Object.entries(countNotifiableWarnings(allFindings)).filter(([code]) => !isLedgerNotComparedCode(code)).map(([code, count]) => ({ code, count })),
       notChecked: [...new Set(allFindings.map((finding) => finding.code).filter(isNotCheckedCode))],
+      notCheckedReasons: ledgerNotComparedReasons(allFindings),
     })
   }
 
@@ -694,6 +715,7 @@ export async function runScheduledInvariantCheck(
       checkedAt,
       runId,
       truncated: reportsWereTruncated(allFindings),
+      notComparedReasons: ledgerNotComparedReasons(allFindings),
     })
     if (outcome.undeliverable) {
       await writeActivityLog({

@@ -1,3 +1,4 @@
+import { inCustomerWording } from '@/lib/domain/sales/line-wording'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { NextResponse } from 'next/server'
 import { Prisma } from '@/app/generated/prisma/client'
@@ -44,7 +45,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         include: {
           lines: {
             select: {
-              id: true, productId: true, qty: true, unitPriceForeign: true, discountAmount: true, totalForeign: true, taxForeign: true, taxRateId: true,
+              id: true, productId: true, description: true, customerDescription: true, qty: true, unitPriceForeign: true, discountAmount: true, totalForeign: true, taxForeign: true, taxRateId: true,
               taxRate: { select: { id: true, rate: true, accountingTaxType: true } },
             },
           },
@@ -85,6 +86,10 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const payloadLines = schemePostedPayloadLines(payload, rawPayloadLines)
   const posted = payload !== null && payloadLines.length > 0 && refusedCreditNoteError(payload) === null
 
+  // The customer's copy reads in the customer's wording where the order line keeps one; what was posted stays as it is.
+  const forCustomer = (text: string, refundLine: { salesOrderLineId: string | null } | undefined): string =>
+    inCustomerWording(text, so.lines.find((l) => l.id === refundLine?.salesOrderLineId))
+
   const orderRate = so.taxRatePercent != null ? Number(so.taxRatePercent) : null
   let model: CreditNoteDocumentModel
   if (posted) {
@@ -93,7 +98,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     try {
     model = postedCreditNoteModel({
       currency: so.currency,
-      payloadLines,
+      payloadLines: payloadLines.map((l) => (typeof l.description === 'string'
+        ? { ...l, description: forCustomer(l.description, refund.lines.find((r) => r.id === l.refundLineId)) }
+        : l)),
       lineAmountsIncludeTax: payload?.lineAmountsIncludeTax === true,
       vatIsOwnLine: payload?.[EU_VAT_TREATMENT_PAYLOAD_KEY] != null,
       rateOf,
@@ -125,7 +132,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         totalForeign: Number(l.totalForeign), taxForeign: Number(l.taxForeign ?? 0),
         taxRatePercent: l.taxRate?.rate != null ? Number(l.taxRate.rate) : null,
       })),
-      refundLines: refund.lines.map((l, i) => ({ ...facts[i], description: l.description, qty: Number(l.qty) })),
+      refundLines: refund.lines.map((l, i) => ({ ...facts[i], description: forCustomer(l.description, l), qty: Number(l.qty) })),
     })
   }
 
