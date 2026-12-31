@@ -62,9 +62,9 @@ export const WARNING_TEXT: Record<string, string> = {
   allocated_inventory_residue_check_failed: 'The check of shipped orders for leftover stock value did not run',
 }
 
-/** Findings that say a part of the check did not run (whatever their severity). Never shown as fine. */
+/** Findings that say a part of the check did not run, or stopped at its row limit (whatever their severity). Never shown as fine. */
 export function isNotCheckedCode(code: string): boolean {
-  return /(_check_failed|_check_unavailable|_unavailable|_inconclusive)$/.test(code)
+  return /(_row_cap_reached|_report_truncated|_check_failed|_check_unavailable|_unavailable|_inconclusive)$/.test(code)
 }
 
 export const NOT_CHECKED_TEXT: Record<string, string> = {
@@ -72,6 +72,8 @@ export const NOT_CHECKED_TEXT: Record<string, string> = {
   allocated_inventory_check_unavailable: 'Stock value set aside for orders',
   allocated_inventory_residue_check_failed: 'Leftover stock value on shipped orders',
   return_in_transit_check_failed: 'Returns on their way back',
+  invariant_report_truncated: 'Everything beyond the first records found: there were more than one run can list',
+  refund_status_reconciliation_row_cap_reached: 'Some refunds: there were more than one run can check',
   store_credit_allocation_check_failed: 'Store credit used on orders',
   cogs_subledger_queued_journal_mismatch_unavailable: 'Cost of goods against the journals waiting to be sent',
   cogs_subledger_queued_journal_mismatch_inconclusive: 'Cost of goods against the journals waiting to be sent',

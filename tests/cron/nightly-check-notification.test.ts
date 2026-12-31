@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { NOTIFIABLE_WARNING_CODES, runScheduledInvariantCheck } from '@/lib/cron/invariant-check'
+import { NOTIFIABLE_WARNING_CODES, REPORT_TRUNCATION_CODES, runScheduledInvariantCheck } from '@/lib/cron/invariant-check'
 import type { AccountingInvariantFinding, AccountingInvariantReport } from '@/lib/domain/accounting/invariants'
 import type { InventoryInvariantReport } from '@/lib/domain/inventory/invariants'
 import type { RefundStatusReconciliationReport } from '@/lib/domain/sales/refund-status-reconciliation'
 import { parseNightlyCheckResult, type NightlyCheckResult } from '@/lib/domain/nightly-check/result'
-import { PROBLEM_TEXT, WARNING_TEXT, XERO_COMPARISON_TEXT } from '@/lib/domain/nightly-check/words'
+import { NOT_CHECKED_TEXT, PROBLEM_TEXT, WARNING_TEXT, XERO_COMPARISON_TEXT } from '@/lib/domain/nightly-check/words'
 
 const NOW = new Date('2026-12-29T02:00:00.000Z')
 
@@ -36,15 +36,15 @@ function harness() {
   let hash: string | null = null
   const notifications: Array<{ title: string; message: string; actionUrl?: string | null }> = []
   const stored: NightlyCheckResult[] = []
-  const run = (input: { accounting?: AccountingInvariantFinding[]; held?: boolean; inventoryFails?: boolean }) => runScheduledInvariantCheck({
+  const run = (input: { accounting?: AccountingInvariantFinding[]; held?: boolean; inventoryFails?: boolean; inventory?: Array<{ severity: string }>; sales?: Array<{ severity: string }> }) => runScheduledInvariantCheck({
     createRunId: () => 'run-7c1e',
     now: () => NOW,
     runInventoryReport: async () => {
       if (input.inventoryFails) throw new Error('boom')
-      return report<InventoryInvariantReport>([])
+      return report<InventoryInvariantReport>(input.inventory ?? [])
     },
     runAccountingReport: async () => report<AccountingInvariantReport>(input.accounting ?? []),
-    runSalesReport: async () => report<RefundStatusReconciliationReport>([]),
+    runSalesReport: async () => report<RefundStatusReconciliationReport>(input.sales ?? []),
     writeActivityLog: async () => undefined,
     notifyAdmins: async (params) => { notifications.push(params) },
     getPreviousCriticalFindingsHash: async () => hash,
@@ -119,6 +119,14 @@ test('a single check that could not run is kept for the list', async () => {
   assert.deepEqual(h.stored[0].notChecked, ['allocated_inventory_check_failed'])
   assert.deepEqual(parseNightlyCheckResult(JSON.stringify(h.stored[0])), h.stored[0])
   assert.equal(parseNightlyCheckResult('{'), null)
+})
+
+test('a check that stopped at its row limit is listed as not checked, in plain words', async () => {
+  const h = harness()
+  const capped = (code: string) => ({ severity: 'warning', code, message: 'x', details: {} })
+  await h.run({ sales: [capped('refund_status_reconciliation_row_cap_reached')], inventory: [capped('invariant_report_truncated')] })
+  assert.deepEqual([...h.stored[0].notChecked].sort(), [...REPORT_TRUNCATION_CODES].sort())
+  for (const code of REPORT_TRUNCATION_CODES) assert.ok(NOT_CHECKED_TEXT[code], `${code} has a plain text`)
 })
 
 test('only the cron route stores the result for the list', async () => {
