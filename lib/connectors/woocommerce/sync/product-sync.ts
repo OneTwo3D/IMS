@@ -442,7 +442,9 @@ async function dropArchivedConflict(wcProduct: WcFullProduct, wcProductId: numbe
         status: WC_PRODUCT_STRUCTURE_CONFLICT_STATUS, externalId: String(wcProductId), createdAt: { lt: readAt },
       },
     })
-    await recordPermanentConflictDeltaIn(tx, { add: [], remove: [{ id: wcProductId, at: readAt.toISOString() }], attempted: [], failed: [] })
+    const { rejected } = await recordPermanentConflictDeltaIn(tx, { add: [], remove: [{ id: wcProductId, at: readAt.toISOString() }], attempted: [], failed: [] })
+    // Only an addition can be refused, and this adds nothing; if one ever is, nothing of this is stored.
+    if (rejected.length > 0) throw new Error('The list of product conflicts could not be updated.')
     return true
   })
 }
