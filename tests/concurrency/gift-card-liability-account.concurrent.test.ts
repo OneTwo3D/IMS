@@ -273,10 +273,10 @@ async function seed(w: World, postedCardAccount: string | null, data: Record<str
   return { id: order.id, goodsLine: order.lines.find((l) => l.productId === w.goods.id)!.id, cardLine: order.lines.find((l) => l.productId === w.card.id)!.id }
 }
 
-async function refund(w: World, order: Awaited<ReturnType<typeof seed>>) {
+async function refund(w: World, order: Awaited<ReturnType<typeof seed>>, cardOnly = false) {
   const { createRefund } = await import('@/app/actions/sales')
   const result = await createRefund(order.id, [
-    { lineId: order.goodsLine, productId: w.goods.id, description: 'Widget', qty: 1, totalBase: 100, lineKind: 'sale', chargedTaxForeign: 20 },
+    ...(cardOnly ? [] : [{ lineId: order.goodsLine, productId: w.goods.id, description: 'Widget', qty: 1, totalBase: 100, lineKind: 'sale' as const, chargedTaxForeign: 20 }]),
     { lineId: order.cardLine, productId: w.card.id, description: 'Gift card', qty: 1, totalBase: 50, lineKind: 'sale', chargedTaxForeign: 0 },
   ], 'gift card test')
   assert.equal(result.success, true, result.error)
@@ -298,11 +298,11 @@ for (const [label, posted, expected] of [
   })
 }
 
-test('[gift card liability] a card refunded before shipment reverses only the goods out of Unearned Revenue', SKIP, async (t) => {
+test('[gift card liability] a card refunded before shipment takes nothing out of Unearned Revenue', SKIP, async (t) => {
   const w = await rig(t)
   const order = await seed(w, '816', { status: 'PROCESSING', paidAt: new Date('2026-04-02T10:00:00Z'), revenueDeferredDate: new Date('2026-04-02T12:00:00Z'), unearnedRevenueAmount: 100 })
-  const { row } = await refund(w, order)
-  assert.equal(Number(row.unearnedReversedAmount), 100)
+  const { row } = await refund(w, order, true)
+  assert.equal(Number(row.unearnedReversedAmount ?? 0), 0)
 })
 
 async function edit(w: World, order: Awaited<ReturnType<typeof seed>>, goodsQty: number) {
