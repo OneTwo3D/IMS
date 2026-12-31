@@ -193,7 +193,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
    * is on record for COGS, profit and margin. A historical order (completed before the opening stock count, no cost booked) would otherwise
    * count as revenue at zero cost.
    */
-  function buildStats(orders: typeof allOrders, costedOnly = false): { rows: SalesStatRow[]; summary: SalesStatSummary } {
+  function buildStats(orders: typeof allOrders): { rows: SalesStatRow[]; summary: SalesStatSummary } {
   const productMap = new Map<string, SalesStatRow>()
   /**
    * o3d-7jfq: `Σ max(entry, 0)` for the two buckets a NET figure cannot place, recorded HERE
@@ -224,8 +224,6 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     for (const [lineIndex, line] of order.lines.entries()) {
       const pid = rowKey(line)
       if (!pid || isGiftCardLine(line)) continue
-      // A deleted product with no cost booked would count as profit at zero cost.
-      if (costedOnly && !line.productId && line.cogsBase == null) continue
       const info = productInfo.get(pid)
       const label = lineLabel(line)
       if (!productMap.has(pid)) {
@@ -398,7 +396,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   }
   const full = buildStats(allOrders)
   const costedOrders = withCost.filter((order) => !hasUnknownCost(estimates, order.id))
-  const costed = buildStats(costedOrders, true)
+  const costed = buildStats(costedOrders)
   const costedByProduct = new Map(costed.rows.map((r) => [r.productId, r]))
   for (const row of full.rows) {
     const c = costedByProduct.get(row.productId)

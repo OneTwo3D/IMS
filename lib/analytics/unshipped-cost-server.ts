@@ -1,7 +1,9 @@
 import { componentsStillToShip, estimateOrderCost, type OrderCostEstimate, type UnshippedCostLine } from '@/lib/analytics/unshipped-cost'
 import { loadCurrentUnitCosts } from '@/lib/domain/inventory/reorder-forecast-money-loader'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { isFeeLine } from '@/lib/domain/sales/order-figures'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
+import type { FeeLineCandidate } from '@/lib/domain/wms/mirrored-fee-line'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 
@@ -10,7 +12,8 @@ const IN_BATCH = 5000
 export type EstimateOrder = {
   id: string
   refundStatus?: string | null
-  lines: ReadonlyArray<{ id?: string; productId: string | null; qty: unknown }>
+  /** `cogsBase` is a cost already booked; a line with no product is told apart (fee or goods) as `isFeeLine` reads it, so select those columns. */
+  lines: ReadonlyArray<FeeLineCandidate & { id?: string; productId: string | null; qty: unknown; cogsBase?: unknown }>
 }
 
 type Line = { id: string; orderId: string; productId: string; qty: unknown }
@@ -26,9 +29,10 @@ function chunks<T>(values: T[]): T[][] {
 
 /**
  * The estimated cost of what the given orders still have to ship (see lib/analytics/unshipped-cost.ts). Orders with nothing left
- * to send are absent from the result. Pass only orders whose figures are shown, historical ones excluded. Read-only, and read in
- * batches: one read of what shipped, then, for unshipped lines only, refunds, recipes and cost layers. No query per order or
- * product. A client that cannot read shipments (a report fixture) means no estimates.
+ * to send are absent from the result. An order owing goods on a line with no product and no booked cost is `unknown`. Pass only
+ * orders whose figures are shown, historical ones excluded, gift card lines removed. Read-only, and read in batches: one read of
+ * what shipped, then, for unshipped and unlinked lines only, refunds, recipes and cost layers. No query per order or product. A
+ * client that cannot read shipments (a report fixture) means no estimates.
  */
 export async function loadUnshippedCostEstimates(orders: ReadonlyArray<EstimateOrder>, client?: unknown): Promise<Map<string, OrderCostEstimate>> {
   const estimates = new Map<string, OrderCostEstimate>()
@@ -40,7 +44,11 @@ export async function loadUnshippedCostEstimates(orders: ReadonlyArray<EstimateO
   const lines: Line[] = open.flatMap((order) => order.lines.flatMap((line) => (line.id && line.productId
     ? [{ id: line.id, orderId: order.id, productId: line.productId, qty: line.qty }]
     : [])))
-  if (lines.length === 0) return estimates
+  // Goods with no linked product (a shop product since deleted): nothing says what they cost. Duty and fee lines are not goods.
+  const unlinked = open.flatMap((order) => order.lines.flatMap((line) => (line.id && !line.productId && line.cogsBase == null && !isFeeLine(line)
+    ? [{ id: line.id, orderId: order.id, productId: null, qty: line.qty }]
+    : [])))
+  if (lines.length === 0 && unlinked.length === 0) return estimates
 
   const shipped = new Map<string, Map<string, Decimal>>()
   for (const orderIds of chunks([...new Set(lines.map((line) => line.orderId))])) {
@@ -55,9 +63,12 @@ export async function loadUnshippedCostEstimates(orders: ReadonlyArray<EstimateO
   }
   // Dispatched in full as its own product: nothing to work out.
   const unshipped = lines.filter((line) => !shipped.get(line.id)?.get(line.productId)?.gte(toDecimal(line.qty as never)))
-  if (unshipped.length === 0) return estimates
+  if (unshipped.length === 0 && unlinked.length === 0) return estimates
 
-  const refunded = await loadRefundedUnitsByOrderLine(reader, unshipped)
+  const refunded = await loadRefundedUnitsByOrderLine(reader, [...unshipped, ...unlinked])
+  for (const line of unlinked) {
+    if (toDecimal(line.qty as never).gt(refunded.get(line.id) ?? 0)) estimates.set(line.orderId, { kind: 'unknown' })
+  }
   // Nothing owed on any of them: no recipes or costs to read.
   if (unshipped.every((line) => toDecimal(line.qty as never).lte(refunded.get(line.id) ?? 0))) return estimates
 
@@ -87,7 +98,8 @@ export async function loadUnshippedCostEstimates(orders: ReadonlyArray<EstimateO
   const unitCosts = await loadCurrentUnitCosts(productIds, reader)
   for (const [orderId, orderLines] of byOrder) {
     const estimate = estimateOrderCost(orderLines, unitCosts)
-    if (estimate) estimates.set(orderId, estimate)
+    // Already unknown for an unlinked line: an estimate of the other lines does not change that.
+    if (estimate && !estimates.has(orderId)) estimates.set(orderId, estimate)
   }
   return estimates
 }

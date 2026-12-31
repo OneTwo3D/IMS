@@ -305,9 +305,10 @@ The **Returns** report shows each credit on its own recorded basis. Where a row 
 A line gets its cost only when it is despatched, so a new order would otherwise look like 100% margin. The pages that count a sale on its **order date** (the dashboard, Sales Statistics, Product Profitability and Customer Mix) therefore use an **estimated** cost until the order ships.
 
 - **What is estimated.** For each line: the booked cost of the units already shipped, plus an estimate for the units still to ship (ordered, less shipped, less units refunded before shipping). A fully refunded order has nothing still to ship.
-- **The estimate.** Today's unit cost: the average of the stock on hand, weighted by quantity, or the latest cost if none is on hand. A kit is the sum of its components. Services and lines with no product carry no cost.
+- **The estimate.** Today's unit cost: the average of the stock on hand, weighted by quantity, or the latest cost if none is on hand. A kit is the sum of its components. Services, and duty and fee lines, carry no cost.
 - **It is never stored.** It is worked out when the page is opened, so it can change from day to day as stock costs change. Once the order ships, the real cost is used instead. Nothing is written to the order or to Xero.
 - **No cost known.** If a unit still to ship has no cost on record (no cost layers, or only zero cost), the whole order is left out of COGS, profit and margin. Revenue, order counts and units still include it.
+- **Goods with no linked product.** A line for goods that IMS has no product for (for example a product since deleted in the shop) has no cost that could be known, so its order is left out in the same way and counted in the same note, unless a cost is already booked on the line or all its units were refunded. Duty, fee and gift card lines are not goods and do not cause this.
 - **The note.** For example *Includes estimated cost for 29 orders not shipped yet. 3 orders left out: no cost known.* In Customer Mix it is one of the report notices.
 - **Customer Mix** still withholds a customer's profit where a unit that *has* shipped shows no despatch or posted cost inside the period.
 - **Not affected:** the COGS, Gross Margin and Inventory Turnover reports (they count by despatch date), the sales order screens, and accounting.
