@@ -60,6 +60,7 @@ import {
 } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { kickShopStatusSync, ownStatusFromShop, queueShopStatusSync } from '@/lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import {
   connectorVariationAdoptionChangesStructure,
   decideConnectorParentWrite,
@@ -1489,6 +1490,8 @@ export async function syncWcProductToIms(
         if (childrenBefore.length > 0) {
           await rederiveChildren(tx, productId)
           followedParent = await changesSince(tx, childrenBefore)
+          // A variation the import moved under, or out from under, an Archived parent.
+          await queueWmsDiscontinueSync(tx, followedParent.filter((change) => change.from === 'ARCHIVED' || change.to === 'ARCHIVED').map((change) => change.id))
         }
 
         // --- Product options (variation attributes) ---

@@ -4,6 +4,7 @@ import type { runPostMaintenanceBookedInRecheck } from '@/lib/domain/wms/post-ma
 import { counts, enumResult, from, structural } from '@/lib/ops/cron-outcome-helpers'
 import type { MintsoftBundleVerifyResult } from './sync/bundle-sync'
 import type { MintsoftProductSyncResult } from './sync/product-sync'
+import type { MintsoftDiscontinueRunSummary } from './sync/product-discontinue-jobs'
 import type { MintsoftReturnsSyncResult } from './sync/returns-sync'
 import type { MintsoftStockSyncResult } from './sync/stock-sync'
 
@@ -17,7 +18,10 @@ type MintsoftStockSyncCronResult = {
   due: number
   details: Array<Pick<MintsoftStockSyncResult, 'bindingId' | 'warehouseCode' | 'status' | 'totalChecked' | 'mismatched' | 'errors' | 'jobId' | 'stockEnqueueFailures' | 'stockEnqueueHeld'> & { skippedReason: string | null }>
 }
-type MintsoftWebhookSweeperCronResult = ProcessMintsoftBookedInEventsResult & { postMaintenanceRecheck: Awaited<ReturnType<typeof runPostMaintenanceBookedInRecheck>> }
+type MintsoftWebhookSweeperCronResult = ProcessMintsoftBookedInEventsResult & {
+  postMaintenanceRecheck: Awaited<ReturnType<typeof runPostMaintenanceBookedInRecheck>>
+  discontinuePushes: Partial<MintsoftDiscontinueRunSummary> & { error?: string }
+}
 
 export const mintsoftCronOutcomes = {
   // status: SKIPPED | SUCCEEDED | PARTIAL | FAILED; errors: number
@@ -31,5 +35,6 @@ export const mintsoftCronOutcomes = {
   // one result per binding: status enum and errors: number; stockEnqueueFailures: storefront stock enqueues that failed after an applied alignment (the store keeps the old quantity: an oversell window after an align-down)
   'mintsoft-stock-sync': (r: MintsoftStockSyncCronResult) => from(r, ...r.details.map((detail) => enumResult(detail, ['errors', 'stockEnqueueFailures']))),
   // failed: number (booked-in events that failed to process); stockEnqueueFailures: processed receipts whose storefront stock enqueue failed; error texts in the recheck
+  // and in the discontinued-mark drain (discontinuePushes: errors, deadLettered, error)
   'mintsoft-webhook-sweeper': (r: MintsoftWebhookSweeperCronResult) => from(r, counts(r, ['failed', 'stockEnqueueFailures']), structural(r)),
 }

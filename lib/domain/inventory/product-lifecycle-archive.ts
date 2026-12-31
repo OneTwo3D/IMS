@@ -7,6 +7,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { lifecycleFields, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
@@ -305,6 +306,7 @@ export async function archiveExhaustedEolProducts(
         })
         if (product.variants.length > 0) followedParent = await rederiveChildren(tx, candidate.id)
         shopQueued = await queueShopStatusSync(tx, [candidate.id])
+        await queueWmsDiscontinueSync(tx, [candidate.id])
         await tx.activityLog.create({
           data: {
             entityType: 'PRODUCT',

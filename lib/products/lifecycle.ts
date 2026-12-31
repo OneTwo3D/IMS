@@ -4,8 +4,8 @@ import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
  * COMPONENT is a part that is never sold on its own. It is a Draft for selling, buying, reordering, counting, moving, kits,
  * assemblies and the shop stock push. It differs in three ways: the shop import never changes it, it is switched off in the
  * shop as an archived product is (lib/products/shop-status.ts), and the dashboard's stock alerts include it.
- * It is never archived automatically. Anything that later marks a warehouse product as archived must unmark it when a
- * product goes from Archived to Component.
+ * It is never archived automatically. The warehouse system's discontinued mark of an archived product is removed when it
+ * goes from Archived to Component (lib/domain/wms/product-discontinue.ts).
  */
 
 export const SELLABLE_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ACTIVE', 'EOL']

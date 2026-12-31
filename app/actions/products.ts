@@ -23,6 +23,7 @@ import {
 import { lifecycleFields, lifecycleFieldsFor, lockProductStatus, ownStatusOf, rederiveChildren, setOwnStatus } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import {
   validateProductStructureChange,
 } from '@/lib/products/type-transforms'
@@ -1181,6 +1182,7 @@ export async function updateProduct(
     const followed = statusBefore.lifecycleStatus === status.lifecycleStatus ? [] : await rederiveChildren(tx, id)
     if (statusBefore.lifecycleStatus !== status.lifecycleStatus || ownStatusOf(statusBefore) !== status.ownLifecycleStatus) {
       shopQueued = await queueShopStatusSync(tx, [id])
+      await queueWmsDiscontinueSync(tx, [id])
     }
 
     if (revalidated.clearComponents) {
@@ -2193,7 +2195,11 @@ export async function deleteOrDeactivateVariant(
     revalidatePath('/inventory')
     return { action: 'deleted' }
   } else {
-    const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, [id], 'EOL'), PARENT_LOCK_TX)
+    const { inherited } = await db.$transaction(async (tx) => {
+      const result = await setOwnStatus(tx, [id], 'EOL')
+      await queueWmsDiscontinueSync(tx, [id])
+      return result
+    }, PARENT_LOCK_TX)
     await runStatusChangeSideEffects(inherited, { warehouse: hasPermission(session.user.role, 'sync') })
 
     await logActivity({
@@ -2280,7 +2286,11 @@ export async function bulkDeactivateProducts(
   ids: string[]
 ): Promise<{ deactivated: number }> {
   const session = await requirePermission('inventory.edit')
-  const { inherited } = await db.$transaction((tx) => setOwnStatus(tx, ids, 'EOL'), PARENT_LOCK_TX)
+  const { inherited } = await db.$transaction(async (tx) => {
+    const result = await setOwnStatus(tx, ids, 'EOL')
+    await queueWmsDiscontinueSync(tx, ids)
+    return result
+  }, PARENT_LOCK_TX)
   await logActivity({
     entityType: 'PRODUCT',
     entityId: null,

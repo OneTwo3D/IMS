@@ -177,7 +177,6 @@ export const MINT_SEAM_FUNCTIONS: readonly MintSeamFunction[] = [
  */
 export const MINT_OPERATIONS_GOVERNED_ELSEWHERE: Readonly<Record<string, string>> = {
   'auth.login': 'Key minting is not a business write (map owner nobody) and has no seam: requestMintsoftAuthSession refuses it itself (assertMintsoftKeyMintingAllowed) while the producer hold is enforced and the installation is not live; the outbound-write hold\'s login grant governs it as well.',
-  'product.discontinue': 'The first-load archive command (an operator runs it once at the cut-over, never the application): it refuses unless the producer disposition of product.discontinue is LIVE on the TARGET installation\'s environment (step M live), asks the producer hold itself on that environment (mintsoftEgressHold before the POST, targetHoldRefusal on every hop), and the transport\'s outbound-write grant, read from the same environment, governs the POST; its transport site is declared in MINT_OPERATOR_TRANSPORT.',
   'order.comment': 'IMS writes no order comment any more (the warehouse does not read them: owner ruling 2026-11-15; IMS raises an operator task instead). Nothing calls the connector\'s addOrderComment, and tests/wms-no-order-comment-writes.test.ts is red if a call is reintroduced; were one added, MINT-5 still requires it to pass a clearance.',
 }
 

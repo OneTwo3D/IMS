@@ -227,12 +227,14 @@ export const WRITER_OWNERSHIP_MAP = [
     obligationTime: 'not-applicable',
     note: 'Owner answer 3: product content is authored in WooCommerce and flows Woo -> IMS -> Mintsoft; the plugin\'s Python product sync is retired at P2.',
   }),
-  // A ONE-OFF OPERATOR-RUN WRITE AT THE CUT-OVER, not an application writer: the first-load archive command (scripts/first-load-mintsoft-archive.ts
-  // --execute) sets DisCont on the products the owner set to Archived. It runs at step M, by an operator, behind its own switch.
+  // Two writers, the same verified request. The first-load archive command (scripts/first-load-mintsoft-archive.ts --execute), run ONCE by an
+  // operator at the cut-over behind its own switch, and the application afterwards: a product archived in IMS is marked discontinued once the
+  // warehouse holds none of it, and unmarked on return only where the application set the mark (sync/product-discontinue-jobs.ts).
   row('mintsoft', 'product.discontinue', { P1: 'operator-manual', P2: 'IMS' }, {
     step: 'mintsoft',
     obligationTime: 'not-applicable',
-    note: 'Owner addition 2026-11-21 (lifecycle review): every product the owner sets to Archived is also discontinued (DisCont) in Mintsoft. P1: the owner sets DisCont by hand in Mintsoft. P2 (step M, cut-over): the IMS operator command first-load:mintsoft-archive --execute, run ONCE by an operator. It REFUSES unless, in the target installation, step M is live (grant set and MINTSOFT_WRITES_LIVE_FROM reached), a fresh bridge-units-masked attestation passes as writers:check judges it, and the installation\'s own scheduled writers:check passed within 6 hours (re-checked before every write): the env file alone does not prove the woo-mintsoft plugin product sync, which may reset DisCont, is retired (stage carries the step-M variables; a rollback resumes the bridge). Behind the switch first_load_mintsoft_archive_enabled (default off), which M rollback step 1 turns off. No application path writes it.',
+    outboxOperations: ['mintsoft/product.discontinue'],
+    note: 'Owner addition 2026-11-21 (lifecycle review): every product the owner sets to Archived is also discontinued (DisCont) in Mintsoft. P1: the owner sets DisCont by hand in Mintsoft. P2 (step M, cut-over): the IMS operator command first-load:mintsoft-archive --execute, run ONCE by an operator. It REFUSES unless, in the target installation, step M is live (grant set and MINTSOFT_WRITES_LIVE_FROM reached), a fresh bridge-units-masked attestation passes as writers:check judges it, and the installation\'s own scheduled writers:check passed within 6 hours (re-checked before every write): the env file alone does not prove the woo-mintsoft plugin product sync, which may reset DisCont, is retired (stage carries the step-M variables; a rollback resumes the bridge). Behind the switch first_load_mintsoft_archive_enabled (default off), which M rollback step 1 turns off. Owner ok 2026-12-29: afterwards the application writes it too (outbox mintsoft/product.discontinue): it marks a product archived in IMS (only with no warehouse stock) and unmarks it on return only where it set the mark. An absolute state write, so no obligation time.',
   }),
   row('mintsoft', 'product.content', { P1: 'woo-mintsoft-plugin', P2: 'IMS' }, {
     step: 'mintsoft',

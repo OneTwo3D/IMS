@@ -12,6 +12,7 @@
 import { Prisma } from '../app/generated/prisma/client'
 import { db } from '../lib/db/index'
 import { rederiveChildren } from '../lib/products/status-inheritance'
+import { queueWmsDiscontinueSync } from '../lib/domain/wms/product-discontinue'
 import { runStatusChangeSideEffects } from '../lib/products/status-change-effects'
 
 const APPLY = process.argv.includes('--apply')
@@ -42,7 +43,11 @@ async function main() {
   }
   let changed = 0
   for (const parentId of new Set(rows.map((row) => row.parentId))) {
-    const changes = await db.$transaction((tx) => rederiveChildren(tx, parentId), { maxWait: 15_000, timeout: 75_000 })
+    const changes = await db.$transaction(async (tx) => {
+      const changed = await rederiveChildren(tx, parentId)
+      await queueWmsDiscontinueSync(tx, changed.map((change) => change.id))
+      return changed
+    }, { maxWait: 15_000, timeout: 75_000 })
     await runStatusChangeSideEffects(changes, { warehouse: true })
     changed += changes.length
   }
