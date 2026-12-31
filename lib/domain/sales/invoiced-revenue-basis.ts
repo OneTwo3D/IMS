@@ -24,6 +24,7 @@
  */
 
 import type { Prisma, SalesOrderStatus } from '@/app/generated/prisma/client'
+import { orderDate } from '@/lib/domain/sales/order-period'
 import { nonHandLinkedConnectors, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { EXTERNAL_INVOICE_NUMBER_CONNECTORS, invoiceNumberIsExternallySupplied } from '@/lib/domain/accounting/sales-invoice-number'
 
@@ -77,7 +78,7 @@ export function isInvoicedOrder(order: {
 /**
  * THE ONE PERIOD DATE FOR INVOICED-REVENUE REPORTS THAT ARE BOUNDED BY INVOICE DATE.
  *
- * In order: `invoicedAt`; else `paidAt`; else the order date (`createdAt`).
+ * In order: `invoicedAt`; else `paidAt`; else the order date (the shop's, `externalCreatedAt`, else `createdAt`; see order-period.ts).
  *  - Xeroom-era orders carry an invoice number but no `invoicedAt`, and IMS does not store the
  *    WooCommerce PDF invoice date (`_wcpdf_invoice_date` is never imported; the import stores only
  *    the order's own created, modified and paid instants).
@@ -87,10 +88,10 @@ export function isInvoicedOrder(order: {
  *    APPROXIMATION: `invoicedPeriodDateIsApproximate` says so, and reports flag those rows.
  * This is a REPORTING date only: nothing writes `invoicedAt` for these orders, because it is the
  * tax point the VAT report reads. Reports bounded by order date (dashboard, Sales Stats products,
- * Sales Analytics, Customer Mix) already use `createdAt` and are unaffected.
+ * Sales Analytics, Customer Mix) use the order date itself.
  */
-export function invoicedPeriodDate(order: { invoicedAt?: Date | null; paidAt?: Date | null; createdAt: Date }): Date {
-  return order.invoicedAt ?? order.paidAt ?? order.createdAt
+export function invoicedPeriodDate(order: { invoicedAt?: Date | null; paidAt?: Date | null; externalCreatedAt: Date | null; createdAt: Date }): Date {
+  return order.invoicedAt ?? order.paidAt ?? orderDate(order)
 }
 
 /** True when the period date is the order date because neither an invoice date nor a paid date exists. */
@@ -100,7 +101,7 @@ export function invoicedPeriodDateIsApproximate(order: { invoicedAt?: Date | nul
 
 /**
  * Prisma `where` for "invoiced AND dated inside the window" using `invoicedPeriodDate`: `invoicedAt`
- * is in the window; or there is none and `paidAt` is; or there is neither and `createdAt` is. Safe
+ * is in the window; or there is none and `paidAt` is; or there is neither and the order date is. Safe
  * to spread: the result owns only `AND`, so put other conditions beside it, and put other `AND`
  * entries through it, not over it.
  */
@@ -112,7 +113,8 @@ export function invoicedInPeriodWhere(window: { gte?: Date; lt?: Date; lte?: Dat
         OR: [
           { invoicedAt: window },
           { invoicedAt: null, paidAt: window },
-          { invoicedAt: null, paidAt: null, createdAt: window },
+          { invoicedAt: null, paidAt: null, externalCreatedAt: window },
+          { invoicedAt: null, paidAt: null, externalCreatedAt: null, createdAt: window },
         ],
       },
     ],

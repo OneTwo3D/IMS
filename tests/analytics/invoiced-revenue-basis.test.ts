@@ -59,7 +59,7 @@ function row(id: string, total: number, over: Row): Row {
   return {
     id, orderNumber: id, externalOrderNumber: null, status: SalesOrderStatus.SHIPPED,
     invoiceNumber: null, accountingInvoiceId: null, refundStatus: 'NONE',
-    createdAt: TODAY_NOON, invoicedAt: TODAY_NOON, archived: false, paidAt: null, paymentDueAt: null,
+    createdAt: TODAY_NOON, externalCreatedAt: null, invoicedAt: TODAY_NOON, archived: false, paidAt: null, paymentDueAt: null,
     customerId: 'cust-1', customerName: 'Acme', customerEmail: 'buyer@example.test', salesRep: null,
     currency: 'GBP', expectedDelivery: null,
     totalBase: D(total), totalForeign: D(total), taxBase: D(0), taxForeign: D(0), subtotalBase: D(total),

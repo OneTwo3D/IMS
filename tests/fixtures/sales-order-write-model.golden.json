@@ -114,7 +114,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -123,6 +124,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc RED",
         "sku": "WM-RED",
         "qty": "2",
@@ -139,7 +141,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD1",
@@ -147,6 +150,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD1",
         "sku": "WM-STD1",
         "qty": "3",
@@ -163,7 +167,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD2",
@@ -171,6 +176,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD2",
         "sku": "WM-STD2",
         "qty": "1.5",
@@ -187,7 +193,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -306,7 +313,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -315,6 +323,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc RED",
         "sku": "WM-RED",
         "qty": "1",
@@ -331,7 +340,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD1",
@@ -339,6 +349,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD1",
         "sku": "WM-STD1",
         "qty": "4",
@@ -355,7 +366,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -474,7 +486,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -483,6 +496,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD1",
         "sku": "WM-STD1",
         "qty": "7",
@@ -499,7 +513,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD2",
@@ -507,6 +522,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD2",
         "sku": "WM-STD2",
         "qty": "2",
@@ -523,7 +539,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -642,7 +659,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -651,6 +669,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc RED",
         "sku": "WM-RED",
         "qty": "1",
@@ -667,7 +686,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD1",
@@ -675,6 +695,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD1",
         "sku": "WM-STD1",
         "qty": "2",
@@ -691,7 +712,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       },
       {
         "productId": "STD2",
@@ -699,6 +721,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD2",
         "sku": "WM-STD2",
         "qty": "10",
@@ -715,7 +738,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   },
@@ -834,7 +858,8 @@
       "erasedAt": null,
       "externalCreatedAt": null,
       "externalUpdatedAt": null,
-      "archived": false
+      "archived": false,
+      "language": null
     },
     "lines": [
       {
@@ -843,6 +868,7 @@
         "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
+        "giftCard": null,
         "description": "Desc STD1",
         "sku": "WM-STD1",
         "qty": "5",
@@ -859,7 +885,8 @@
         "couponDiscountAmount": "0",
         "warrantyReplacement": false,
         "fulfillmentRequirements": null,
-        "exchangeForRefundId": null
+        "exchangeForRefundId": null,
+        "customerDescription": null
       }
     ]
   }

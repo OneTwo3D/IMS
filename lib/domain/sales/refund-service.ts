@@ -5307,6 +5307,8 @@ export async function createSalesOrderRefund(
     externalRefundId?: number
     /** WooCommerce `refunded_payment` of a storefront refund: stored on the refund (SalesOrderRefund.refundedViaGateway). */
     refundedViaGateway?: boolean
+    /** When the storefront made the refund. Stored for reports only; `refundedAt` stays the time IMS recorded it. */
+    shopRefundedAt?: Date
     /**
      * o3d-k26m.17 (switch `wc_refund_credit_note_parity_enabled`, read by the storefront refund sync): what the storefront plugins established about this refund.
      * Honoured only for a storefront refund (an `externalRefundId`). `storeCreditRefund` numbers the credit note SC-<externalRefundId> instead of minting one and
@@ -7015,6 +7017,7 @@ export async function createSalesOrderRefund(
         orderId: input.orderId,
         creditNoteNumber,
         externalRefundId: input.externalRefundId ?? null,
+        ...(input.externalRefundId != null && input.shopRefundedAt ? { shopRefundedAt: input.shopRefundedAt } : {}),
         refundedViaGateway: input.externalRefundId != null && typeof input.refundedViaGateway === 'boolean' ? input.refundedViaGateway : null,
         // o3d-k26m.17: written only from a storefront refund the parity switch examined; every other refund keeps the defaults.
         ...(parity?.storeCreditRefund === true || input.paidByStoreCredit ? { storeCreditRefund: true } : {}),

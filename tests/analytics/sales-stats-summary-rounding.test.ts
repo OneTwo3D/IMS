@@ -52,14 +52,14 @@ mock.module('@/lib/db', {
 function order(lineTotalBase: number, cogsBase: number, totalsBasis: string | null, credit: number) {
   const lines: RefundLine[] = [{ productId: 'p1', qty: 1, totalBase: credit }]
   return {
-    id: 'A', totalBase: lineTotalBase, discountAmount: 0, fxRateToBase: 1,
+    id: 'A', totalBase: lineTotalBase + 10, taxBase: 10, discountAmount: 0, fxRateToBase: 1,
     pricesIncludeVat: false, taxRatePercent: 0.2,
     customerName: 'Acme', salesRep: null, shoppingLinks: [],
     lines: [{
       productId: 'p1', sku: 'SKU-1', description: 'Widget',
       qty: 1, totalBase: lineTotalBase, discountAmount: 0, cogsBase, taxRate: { rate: 0.2 },
     }],
-    refunds: [{ totalsBasis, lines }],
+    refunds: [{ totalsBasis, totalBase: credit, lines }],
   }
 }
 

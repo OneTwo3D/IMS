@@ -226,6 +226,11 @@ function returnsClient(pin: unknown): SalesFulfillmentAnalyticsClient {
   return {
     ...unusedDelegates(),
     product: RECOMPOSED_GRAPH,
+    salesOrder: { findMany: async () => [{ id: 'order-1', customerName: 'Customer A' }] },
+    // The goods that physically came back: four of COMP-A and one of COMP-B, which is one whole kit on either recipe.
+    returnCaseReceipt: {
+      findMany: async () => [['comp-a', '4'], ['comp-b', '1']].map(([productId, qty]) => ({ productId, qty: decimal(qty!), caseLine: { returnCase: { orderId: 'order-1' } } })),
+    },
     salesOrderRefundLine: {
       findMany: async () => [{
         id: 'refund-line-1',
@@ -246,20 +251,22 @@ function returnsClient(pin: unknown): SalesFulfillmentAnalyticsClient {
     },
     stockMovement: selecting(() => [
       {
+        referenceId: 'order-1',
         productId: 'comp-a',
         qty: decimal('4'),
-        shipmentLine: { lineId: 'sl-1', line: { id: 'line-1', productId: 'kit-1', fulfillmentRequirements: pin } },
+        shipmentLine: { lineId: 'line-1', line: { id: 'line-1', orderId: 'order-1', productId: 'kit-1', fulfillmentRequirements: pin } },
       },
       {
+        referenceId: 'order-1',
         productId: 'comp-b',
         qty: decimal('2'),
-        shipmentLine: { lineId: 'sl-1', line: { id: 'line-1', productId: 'kit-1', fulfillmentRequirements: pin } },
+        shipmentLine: { lineId: 'line-1', line: { id: 'line-1', orderId: 'order-1', productId: 'kit-1', fulfillmentRequirements: pin } },
       },
     ]),
   }
 }
 
-async function returnsShippedQty(pin: unknown): Promise<{ shippedQty?: string; returnRatePct?: string }> {
+async function returnsShippedQty(pin: unknown): Promise<{ shippedQty?: string; returnRatePct?: string | null }> {
   const report = await getReturnsAnalyticsReport(
     { dateFrom: '2026-06-01', dateTo: '2026-06-01' },
     { client: returnsClient(pin), now: () => new Date('2026-06-01T15:00:00.000Z') },

@@ -86,6 +86,17 @@ WooCommerce orders always enter the IMS as **Processing**. When WooCommerce mark
 
 WooCommerce works out duty, import VAT and the delivery terms; IMS **never recalculates them**. For a WooCommerce order the order page shows a read-only **Duty and tax** panel, labelled "from WooCommerce", with what the store reported: the **IOSS number** and **delivery term** (IOSS_DDP or DDP) IMS recorded from the order's EU VAT treatment, the **duty**, **import VAT** and (when there is one) **handling fee** the store recorded, and any **customs value per unit** set on an order line in WooCommerce. A value the store did not report is simply not shown, and the panel does not appear when there is nothing to show. These values cannot be edited in IMS. When the order is edited in WooCommerce they follow on the next order update; if the store removes one, it disappears here too. Orders imported before this feature show nothing until WooCommerce next updates them.
 
+### Orders placed in another language
+
+Staff always read order lines in English. What goes to the customer uses the language of the order.
+
+- The order's language comes from the shop. An order that is not in English shows **Order language** in its header.
+- A line linked to a product carries the product's English name. The customer's own wording is kept beside it: the small button with the language code (for example **DE**) shows it. A line with no product keeps the shop's wording.
+- Order and dispatch e-mails, and the order, quote, invoice and credit note documents IMS makes, print the customer's wording. The accounting system, the warehouse, picking, returns, exports and reports use the English text. The fixed texts of e-mails and documents are not translated.
+- Editing a line's text or product removes the stored wording for that line.
+
+Orders imported earlier can be given their language once with `tsx scripts/backfill-order-language.ts` (lists what would change; `--apply` writes). It reads the shop and never writes to it, and skips any order with an accounting invoice, a queued or held posting, or a refund.
+
 ## Quotations
 
 A **quote** is an offer you send a customer before they order. In IMS a quote is a **Draft** order with a quote flag, a validity date and (once sent) the time it was queued for sending. It is not a new status, so every rule that applies to a Draft applies to it unchanged:
@@ -1126,7 +1137,7 @@ With **returns in transit** switched on, a refund normally books its returned go
 
 With returns in transit switched **off**, a refund made in IMS adopts nothing when it is recorded (see the known limit under *A refund whose returned stock could not be booked*). A WooCommerce refund adopts an arrival in either setting. In either setting, a refund whose stock is booked after it was saved can still adopt units restocked since it was recorded, including when only some of its returned units have arrived.
 
-**Accounting.** IMS posts **no journal** for an adopting refund. The warehouse's restock may already have booked *Dr Inventory / Cr the stock-gain reason account*, and the refund books no COGS reversal of its own, so the margin needs a manual reclass. The refund raises **one owed-posting record** (exception inbox, *refund_adoption_reclass_journal*) naming the refund, the inbox rows and the quantities adopted, and the original shipped cost IMS can compute. Where the restock journalled a row that the refund adopted whole, post *Dr the restock's reason account / Cr COGS* at the original shipped cost. A row adopted only in part, or a mix of journalled and unjournalled rows, is marked **ADVISORY**: IMS cannot tell which units were journalled, so check the ledger first. Where IMS found no restock journal, the restock's own owed record carries the Inventory debit. **Never post Dr Inventory for this record.** Deleting the refund closes the record.
+**Accounting.** IMS posts **no journal** for an adopting refund. **No record is raised** where every adopted arrival was taken whole and its restock journal credited your **COGS account** (the stock-gain reason used at restock points at it): the correction would be COGS to COGS. Any difference between the average cost booked at restock and the original shipped cost stays in COGS. In every other case, including where IMS cannot tell which account was credited, it works as follows. The warehouse's restock may already have booked *Dr Inventory / Cr the stock-gain reason account*, and the refund books no COGS reversal of its own, so the margin needs a manual reclass. The refund raises **one owed-posting record** (exception inbox, *refund_adoption_reclass_journal*) naming the refund, the inbox rows and the quantities adopted, and the original shipped cost IMS can compute. Where the restock journalled a row that the refund adopted whole, post *Dr the restock's reason account / Cr COGS* at the original shipped cost. A row adopted only in part, or a mix of journalled and unjournalled rows, is marked **ADVISORY**: IMS cannot tell which units were journalled, so check the ledger first. Where IMS found no restock journal, the restock's own owed record carries the Inventory debit. **Never post Dr Inventory for this record.** Deleting the refund closes the record.
 
 ### Asserting a retired payment registration never existed (administrators)
 

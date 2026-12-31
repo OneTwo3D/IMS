@@ -104,3 +104,17 @@ test('NONE without a named kind is still refused by the connector', async () => 
   const { noTaxKind: _k, ...bare } = lines[0]!
   await assert.rejects(() => invoice([bare as never]))
 })
+
+test('the flag stored on the order line: yes, no or not recorded, whatever the tax', async () => {
+  const { mapWcLineItems } = await fieldMapping()
+  const mapped = await mapWcLineItems([
+    line(1, 'card', '25.00', '0.00', { voucher: ['yes'] }),
+    line(2, 'taxed card', '25.00', '5.00', { voucher: ['1'], rateId: 9 }),
+    line(3, 'goods', '10.00', '0.00', { voucher: ['no', 'no'] }),
+    line(4, 'disagreeing', '10.00', '0.00', { voucher: ['yes', 'no'] }),
+    line(5, 'silent', '10.00', '0.00'),
+    line(6, 'unknown', '10.00', '0.00', { voucher: ['unknown'] }),
+    line(7, 'empty', '10.00', '0.00', { voucher: [''] }),
+  ], 1)
+  assert.deepEqual(mapped.map((l) => l.giftCard ?? null), [true, true, false, null, null, null, null])
+})

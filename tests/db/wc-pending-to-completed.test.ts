@@ -124,6 +124,13 @@ test('[db] a gift-card-only order held unpaid and reported completed is released
   assert.equal(first.so.shipments.length, 0, 'nothing physical, so no shipment')
   assert.equal(first.so.payments.length, 1)
   assert.equal(first.refusals.length, 0)
+  // The gift-card flag is on the line: true on the card, nothing on the fee. A later delivery fills a line that has none.
+  const flags = async () => (await env.db.salesOrderLine.findMany({ where: { orderId: first.so.id }, select: { giftCard: true, externalFeeItemId: true }, orderBy: { id: 'asc' } }))
+    .map((line: Any) => [line.externalFeeItemId === null ? 'goods' : 'fee', line.giftCard]).sort()
+  assert.deepEqual(await flags(), [['fee', null], ['goods', true]])
+  await env.db.salesOrderLine.updateMany({ where: { orderId: first.so.id }, data: { giftCard: null } })
+  assert.equal((await fx.deliver(fx.order('completed', PAID, '2026-11-10T10:06:00'))).success, true)
+  assert.deepEqual(await flags(), [['fee', null], ['goods', true]])
 
   // The same delivery again, and twice at once: nothing moves and nothing is recorded twice.
   const completed = fx.order('completed', PAID, PAID)

@@ -2,6 +2,8 @@
  * WooCommerce → IMS field mapping helpers.
  */
 
+import { isEnglishOrderLanguage, staffLineName } from '@/lib/domain/sales/line-wording'
+import { cleanShopName } from '@/lib/products/shop-name'
 import { recordAutoMergeAudit } from '@/lib/domain/crm/merge-service'
 import { lockCrmIdentityShared } from '@/lib/domain/crm/identity-lock'
 import { db } from '@/lib/db'
@@ -228,7 +230,12 @@ export async function upsertCustomer(order: WcFullOrder, client?: Prisma.Transac
 export type MappedLine = {
   productId: string | null
   sku: string
+  /** The staff text: English. */
   description: string
+  /** The customer's own wording where it differs from `description` (an order not in English, on a line linked to an IMS product). */
+  customerDescription?: string | null
+  /** The line's name exactly as the shop sent it, only where `description` differs from it (a record parked before names were cleaned carries it). */
+  shopName?: string
   qty: number
   unitPriceForeign: number
   discountAmount: number
@@ -240,6 +247,8 @@ export type MappedLine = {
    * A multi-purpose voucher is not a supply for VAT when it is issued (owner ruling: vouchers = No VAT), so such a line posts on the explicit no-tax code, never on the order default.
    */
   giftCardNoTax?: boolean
+  /** readWcGiftCardFlag, for `SalesOrderLine.giftCard`; absent where the shop does not say. */
+  giftCard?: boolean
   /**
    * WC's own tax rate id for this line (from `line_items[].taxes[0].id`).
    * Null when the WC payload doesn't include a per-line tax entry — in that
@@ -365,9 +374,22 @@ export function isWcVoucherLine(item: Pick<WcLineItem, 'meta_data'>): boolean {
   return entries.length > 0 && entries.every((entry) => wcMetaFlag(entry.value))
 }
 
+/**
+ * WHETHER THE LINE SOLD A GIFT CARD, as the shop says it (`_o3d_is_voucher`), to store on the order line: true when every entry reads yes, false when every entry reads no, null when the flag is
+ * missing, unreadable or disagrees. Not about tax: `giftCardNoTax` below decides the tax code and also asks for no tax.
+ */
+export function readWcGiftCardFlag(item: Pick<WcLineItem, 'meta_data'>): boolean | null {
+  if (isWcVoucherLine(item)) return true
+  const entries = (item.meta_data ?? []).filter((entry) => entry.key === '_o3d_is_voucher')
+  const no = (value: unknown) => value === false || value === 0 || (typeof value === 'string' && ['no', '0', 'false'].includes(value.trim().toLowerCase()))
+  return entries.length > 0 && entries.every((entry) => no(entry.value)) ? false : null
+}
+
 export async function mapWcLineItems(
   lineItems: WcLineItem[],
   _fxRate: number,
+  /** The order's language (readShopOrderLanguage). Not English: a line linked to a product is named in English and keeps the shop's wording beside it. */
+  language: string | null = null,
 ): Promise<MappedLine[]> {
   // Build the SKU→product lookup. WooCommerce SKUs are matched trimmed (product sync stores them
   // trimmed) and, failing an exact hit, case-insensitively. products_sku_key is a case-sensitive
@@ -383,8 +405,9 @@ export async function mapWcLineItems(
     ...skus.map((sku) => ({ sku: { equals: sku, mode: 'insensitive' as const } })),
     ...(wcIds.length > 0 ? [{ externalProductId: { in: wcIds.map((id) => BigInt(id)) } }] : []),
   ]
+  const inEnglish = isEnglishOrderLanguage(language)
   const products = or.length > 0
-    ? await db.product.findMany({ where: { OR: or }, select: { id: true, sku: true, externalProductId: true } })
+    ? await db.product.findMany({ where: { OR: or }, select: { id: true, sku: true, externalProductId: true, ...(inEnglish ? {} : { name: true, parent: { select: { name: true } } }) } })
     : []
   const exactSku = new Map<string, string>()
   const foldedSku = new Map<string, string[]>()
@@ -426,10 +449,18 @@ export async function mapWcLineItems(
     const externalTaxRateId = item.taxes?.[0]?.id ?? null
     const hasTaxRateId = typeof externalTaxRateId === 'number' && externalTaxRateId > 0
 
+    const giftCard = readWcGiftCardFlag(item)
+    const productId = resolveProductId(item)
+    const shopWording = cleanShopName(item.name) || item.name
+    const linked = inEnglish || productId === null ? undefined : products.find((p) => p.id === productId) as { name?: string; parent?: { name: string } | null } | undefined
+    const staffWording = linked?.name ? staffLineName({ name: linked.name, parent: linked.parent }) : shopWording
+
     return {
-      productId: resolveProductId(item),
+      productId,
       sku: (item.sku ?? '').trim() || `wc-${item.product_id}`,
-      description: item.name,
+      description: staffWording,
+      customerDescription: staffWording === shopWording ? null : shopWording,
+      ...(item.name === staffWording ? {} : { shopName: item.name }),
       qty,
       unitPriceForeign: roundDecimalNumber(unitPrice, 6),
       discountAmount: roundDecimalNumber(lineDiscount, 4),
@@ -438,6 +469,7 @@ export async function mapWcLineItems(
       externalTaxRateId: hasTaxRateId ? externalTaxRateId : null,
       externalLineItemId: item.id,
       ...(!hasTaxRateId && tax <= 0.000001 && isWcVoucherLine(item) ? { giftCardNoTax: true } : {}),
+      ...(giftCard === null ? {} : { giftCard }),
       wcCustomsUnitValue: readWcLineCustomsUnitValue(item),
     }
   })
@@ -454,10 +486,12 @@ export function mapWcFeeLines(feeLines: WcFeeLine[]): MappedLine[] {
       const externalTaxRateId = feeLine.taxes?.[0]?.id ?? null
       if (Math.abs(total) <= 0.000001 && Math.abs(tax) <= 0.000001) return null
 
+      const description = cleanShopName(feeLine.name) || 'Fee'
       return {
         productId: null,
         sku: '',
-        description: feeLine.name || 'Fee',
+        description,
+        ...(feeLine.name && feeLine.name !== description ? { shopName: feeLine.name } : {}),
         qty: 1,
         unitPriceForeign: roundDecimalNumber(total, 6),
         discountAmount: 0,

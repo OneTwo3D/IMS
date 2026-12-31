@@ -2,6 +2,8 @@
  * Bidirectional product sync between WooCommerce and IMS.
  */
 
+import { cleanShopDescription } from '@/lib/products/shop-description'
+import { cleanShopName, sameShopName } from '@/lib/products/shop-name'
 import { readWcHsCodeMirror } from './hs-code-mirror'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
 import { walkWcModifiedKeyset } from './modified-keyset-walk'
@@ -19,6 +21,7 @@ import {
   MAX_STORED_PERMANENT_CONFLICTS,
   readPermanentConflicts,
   recordPermanentConflictDelta,
+  recordPermanentConflictDeltaIn,
   selectPermanentConflictReattempts,
   PERMANENT_CONFLICT_ATTEMPT_WARNING_THRESHOLD,
   type PermanentConflictDelta,
@@ -420,6 +423,35 @@ async function recordStructureConflicts(
   })
 }
 
+/**
+ * Drops a stored conflict that no longer needs an import: the shop says the product is not published, and the IMS row the import
+ * would write (found by SKU, as the import finds it) is Archived. False, with nothing changed, whenever that is not plainly so.
+ * Decided and stored in one transaction: the row lock holds off a status change until the conflict is gone, and an answer read
+ * under earlier shop settings drops nothing (the import then refuses it by the same version).
+ */
+async function dropArchivedConflict(wcProduct: WcFullProduct, wcProductId: number, readAt: Date, expectedVersion: string): Promise<boolean> {
+  if (wcProduct.id !== wcProductId || !wcProduct.status || wcProduct.status === 'publish') return false
+  const sku = asTrimmedString(wcProduct.sku)
+  if (!sku) return false
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${WC_SYNC_ADVISORY_LOCK_KEY})`
+    const version = await tx.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY } })
+    if ((version?.value ?? '0') !== expectedVersion) return false
+    const [row] = await tx.$queryRaw<Array<{ lifecycleStatus: string }>>`SELECT "lifecycleStatus"::text AS "lifecycleStatus" FROM products WHERE sku = ${sku} FOR SHARE`
+    if (row?.lifecycleStatus !== 'ARCHIVED') return false
+    await tx.shoppingSyncLog.deleteMany({
+      where: {
+        connector: 'woocommerce', direction: 'FROM_CONNECTOR', entityType: 'Product',
+        status: WC_PRODUCT_STRUCTURE_CONFLICT_STATUS, externalId: String(wcProductId), createdAt: { lt: readAt },
+      },
+    })
+    const { rejected } = await recordPermanentConflictDeltaIn(tx, { add: [], remove: [{ id: wcProductId, at: readAt.toISOString() }], attempted: [], failed: [] })
+    // Only an addition can be refused, and this adds nothing; if one ever is, nothing of this is stored.
+    if (rejected.length > 0) throw new Error('The list of product conflicts could not be updated.')
+    return true
+  })
+}
+
 export type ManualProductSyncProgress = {
   status: 'idle' | 'running' | 'done' | 'error'
   message: string
@@ -570,19 +602,6 @@ async function runManualWcProductSync(progress: ManualProductSyncProgress) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/** Strip HTML tags and decode common entities. */
-function stripHtml(html: string): string {
-  return html
-    .replace(/<[^>]*>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#039;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim()
-}
 
 function asTrimmedString(value: unknown): string | null {
   if (typeof value === 'string') {
@@ -971,7 +990,8 @@ export async function syncWcProductToIms(
     const otherLanguage = language !== null && language !== await getWcSourceLanguage()
 
     // --- Shared field extraction ---
-    const description = stripHtml(wcProduct.short_description || wcProduct.description || '')
+    const description = cleanShopDescription(wcProduct.short_description || wcProduct.description)
+    const name = cleanShopName(wcProduct.name)
     const salesPriceBase = parseNum(wcProduct.regular_price)
     const salePriceBase = parseNum(wcProduct.sale_price)
     const salePriceUpdate = resolveWcSalePriceUpdate(wcProduct.sale_price)
@@ -1206,7 +1226,7 @@ export async function syncWcProductToIms(
            */
           const buildParentUpdateData = (decision: ConnectorParentWriteDecision): Record<string, unknown> => {
             const updateData: Record<string, unknown> = {
-              name: wcProduct.name,
+              name,
               description: description || existing.description,
               imageUrl: imageRemoved ? null : imageUrl ?? existing.imageUrl,
               weight: weight ?? existing.weight,
@@ -1385,7 +1405,7 @@ export async function syncWcProductToIms(
           const created = await tx.product.create({
             data: {
               sku,
-              name: wcProduct.name,
+              name,
               description: description || null,
               imageUrl,
               barcode: gtin ? await storableGtin(gtin, null, sku) : gtin,
@@ -1472,7 +1492,7 @@ export async function syncWcProductToIms(
         } else if (isVariable) {
           structureConflicts.push(
             ...await applyVariations(
-              tx, variations, productId, wcProduct.name, imsCategoryId, structurallyTransformed, customs,
+              tx, variations, productId, name, imsCategoryId, structurallyTransformed, customs,
               customsWarnings,
               existing
                 ? { hsCode: existing.hsCode ?? null, countryOfOrigin: existing.countryOfOrigin ?? null, customsDescription: existing.customsDescription ?? null }
@@ -2147,13 +2167,13 @@ async function applyVariations(
     // Build variant name: parent name + attribute values
     const attrSuffix = Array.isArray(v.attributes)
       ? v.attributes
-        .map((a) => asTrimmedString(a.option))
-        .filter((option): option is string => Boolean(option))
+        .map((a) => cleanShopName(a.option))
+        .filter(Boolean)
         .join(' / ')
       : ''
     const variantName = attrSuffix ? `${parentName} — ${attrSuffix}` : parentName
 
-    const description = stripHtml(v.description || '')
+    const description = cleanShopDescription(v.description)
     const salesPriceBase = parseNum(v.regular_price)
     const salePriceBase = parseNum(v.sale_price)
     const salePriceUpdate = resolveWcSalePriceUpdate(v.sale_price)
@@ -2405,9 +2425,16 @@ async function applyProductOptions(
   variationAttrs: NonNullable<WcFullProduct['attributes']>,
 ) {
   for (const attr of variationAttrs) {
-    const attrName = asTrimmedString(attr.name)
-    const optionValues = normalizeAttributeOptions(attr.options)
-    if (!attrName || optionValues.length === 0) continue
+    const shopName = asTrimmedString(attr.name)
+    const attrName = cleanShopName(shopName)
+    const optionValues = normalizeAttributeOptions(attr.options).map(cleanShopName).filter(Boolean)
+    if (!shopName || !attrName || optionValues.length === 0) continue
+    // The option's name is its key: a row stored under the shop's encoded spelling is renamed (or dropped where both exist), never doubled.
+    if (shopName !== attrName) {
+      const clean = await tx.productOption.findUnique({ where: { productId_name: { productId, name: attrName } }, select: { id: true } })
+      if (clean) await tx.productOption.deleteMany({ where: { productId, name: shopName } })
+      else await tx.productOption.updateMany({ where: { productId, name: shopName }, data: { name: attrName } })
+    }
     await tx.productOption.upsert({
       where: {
         productId_name: { productId, name: attrName },
@@ -2647,6 +2674,7 @@ async function pushImsProductToWcOnce(
     // The meta_data of the WooCommerce object about to be written, as just fetched (the identifier split merges into it).
     let currentWcMeta: unknown = undefined
     let currentWcGuid: unknown = undefined
+    let currentWcName: string | undefined
 
     if (product.parent?.sku) {
       const parentWcId = product.parent?.externalProductId != null ? Number(product.parent.externalProductId) : null
@@ -2702,6 +2730,7 @@ async function pushImsProductToWcOnce(
         }
         currentWcMeta = wcProduct.meta_data
         currentWcGuid = wcProduct.global_unique_id
+        currentWcName = wcProduct.name
       } else {
         const { data, error } = await wcFetch('/products', { sku: product.sku, per_page: '2' }, creds)
         if (error) return { success: false, error }
@@ -2718,6 +2747,7 @@ async function pushImsProductToWcOnce(
         resolvedId = wcProducts[0].id
         currentWcMeta = wcProducts[0].meta_data
         currentWcGuid = wcProducts[0].global_unique_id
+        currentWcName = wcProducts[0].name
         const persisted = await persistMappingIfVersionMatches(product.id, resolvedId, syncVersion)
         if (!persisted.ok) {
           return { success: false, error: describeMappingFailure(persisted, product.sku) }
@@ -2785,6 +2815,9 @@ async function pushImsProductToWcOnce(
         plan.leftover ? `Identifier ${plan.leftover} could not be placed (the product holds two codes for one slot) and was not written` : undefined,
       ].filter(Boolean).join('; ') || undefined
     }
+
+    // IMS holds the shop's name cleaned of markup and HTML codes. Where the two differ only in that writing, the name is not sent: the shop keeps its own.
+    if (currentWcName !== undefined && currentWcName !== product.name && sameShopName(currentWcName, product.name)) delete updateData.name
 
     const { data: putData, error: putError } = await wcPut(putPath, updateData, creds)
     if (putError) return { success: false, ...(isPermanentWcPutRejection(putError) ? { permanent: true } : {}), error: putError }
@@ -2917,12 +2950,15 @@ export async function syncAllWcProducts(
     if ((entry.attempts ?? 0) + 1 >= PERMANENT_CONFLICT_ATTEMPT_WARNING_THRESHOLD) stuckRetries.push(`${entry.sku || `id ${entry.id}`} (${(entry.attempts ?? 0) + 1} attempts: ${error.slice(0, 100)})`)
   }
   const recoveredSkus: string[] = []
+  const archivedSkus: string[] = []
   const storedConflicts = await readPermanentConflicts()
   const storedConflictIds = new Set(storedConflicts.map((item) => item.id))
   if (modifiedAfter && storedConflicts.length > 0) {
     const { chosen, notAttempted } = selectPermanentConflictReattempts(storedConflicts)
     for (const entry of chosen) {
       const { creds: retryCreds, syncVersion: retryVersion } = await snapshotProductSyncContext()
+      // A conflict recorded after this read (a webhook for the product just published) is not the one dropped below.
+      const readAt = new Date()
       const { data: fetched, error: fetchError } = await wcFetch(`/products/${entry.id}`, {}, retryCreds)
       if (fetchError) {
         if (/^WC API error: 404\b/.test(fetchError)) {
@@ -2937,6 +2973,17 @@ export async function syncAllWcProducts(
       if (!fetchedProduct || !fetchedProduct.sku) {
         // A product with no SKU is skipped by the main loop too: it cannot be imported, so stop carrying it.
         conflictDelta.remove.push({ id: entry.id, at: new Date().toISOString() })
+        continue
+      }
+      // Archived in IMS and not on sale in the shop: there is nothing to import, and nothing for an operator to resolve.
+      // Publishing it moves its modified date, so the walk below picks it up again and reports any conflict it still has.
+      try {
+        if (await dropArchivedConflict(fetchedProduct, entry.id, readAt, retryVersion)) {
+          archivedSkus.push(fetchedProduct.sku)
+          continue
+        }
+      } catch (error) {
+        noteRetryFailure(entry, error instanceof Error ? error.message : String(error))
         continue
       }
       const retried = await syncWcProductToIms(fetchedProduct, retryVersion, skippedSkus)
@@ -3251,6 +3298,15 @@ export async function syncAllWcProducts(
     await logActivity({
       entityType: 'SYNC', action: 'wc_product_conflict_recovered', tag: 'sync', level: 'INFO',
       description: `Imported ${recoveredSkus.length} previously buried WooCommerce product(s) on re-attempt: ${recoveredSkus.slice(0, 20).join(', ')}.`,
+      resolveUser: false,
+    })
+  }
+
+  if (archivedSkus.length > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_conflict_dropped_archived', tag: 'sync', level: 'INFO',
+      description: `${archivedSkus.length} WooCommerce product(s) with a stored conflict are Archived in IMS and not published in the shop, so they were not imported and the conflict was removed: ${archivedSkus.slice(0, 20).join(', ')}.`,
+      metadata: { mode, skus: archivedSkus },
       resolveUser: false,
     })
   }
