@@ -113,7 +113,7 @@ type World = Awaited<ReturnType<typeof rig>>
 // ── the import ──────────────────────────────────────────────────────────────
 
 const ADDRESS = { first_name: 'A', last_name: 'B', company: '', address_1: '1 St', address_2: '', city: 'Leeds', state: '', postcode: 'LS1 1AA', country: 'GB', email: 'a@b.c', phone: '' }
-type ImportShape = { goodsNet?: number; cardGross?: number; cardDiscount?: number; storeCredit?: boolean }
+type ImportShape = { goodsNet?: number; cardGross?: number; cardDiscount?: number; storeCredit?: boolean; unnumbered?: boolean; onDeliver?: (deliver: (numbered: boolean) => Promise<void>) => void }
 
 /** A paid WooCommerce order: goods at 20% and/or a gift card (no tax), optionally a coupon on the card or wholly paid with store credit. */
 async function importOrder(w: World, shape: ImportShape) {
@@ -133,19 +133,25 @@ async function importOrder(w: World, shape: ImportShape) {
     : credit
       ? [{ id: 41, code: 'sc', discount: money(goodsNet), discount_tax: money(vat), meta_data: [{ id: 9, key: 'coupon_info', value: JSON.stringify([1, 'sc', 'smart_coupon', String(credit)]) }] }]
       : []
-  const result = await (await import('@/lib/connectors/woocommerce/sync/order-import')).importWcOrder({
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const payload = (numbered: boolean) => ({
     id: externalId, number: String(externalId), order_key: `wc_order_${externalId}`, status: 'processing', currency: 'GBP',
     prices_include_tax: false, customer_note: '', customer_id: 0, payment_method: 'bacs', payment_method_title: 'Bank', transaction_id: '',
     date_paid_gmt: null, date_created: '2026-11-02T09:00:00', date_created_gmt: '2026-11-02T09:00:00',
     date_modified: '2026-11-02T09:00:00', date_modified_gmt: '2026-11-02T09:00:00',
     billing: ADDRESS, shipping: ADDRESS,
-    meta_data: [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...(credit ? [{ id: 5, key: 'smart_coupons_contribution', value: JSON.stringify({ sc: money(credit) }) }] : [])],
+    meta_data: [...(numbered ? [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }] : []), ...(credit ? [{ id: 5, key: 'smart_coupons_contribution', value: JSON.stringify({ sc: money(credit) }) }] : [])],
     line_items: lines, coupon_lines: coupon, fee_lines: [], shipping_lines: [], refunds: [],
     tax_lines: vat ? [{ id: 21, rate_code: 'GB-VAT-1', rate_id: w.wcRateId, label: 'VAT', compound: false, tax_total: money(vat), shipping_tax_total: '0.00', meta_data: [] }] : [],
     total: money(goodsNet + vat + cardSubtotal - off - credit), total_tax: money(vat),
     discount_total: money(off || (credit ? goodsNet : 0)), discount_tax: money(credit ? vat : 0), shipping_total: '0.00', shipping_tax: '0.00',
   } as never)
-  assert.equal(result.success, true, JSON.stringify(result))
+  const deliver = async (numbered: boolean) => {
+    const result = await importWcOrder(payload(numbered))
+    assert.equal(result.success, true, JSON.stringify(result))
+  }
+  await deliver(!shape.unnumbered)
+  shape.onDeliver?.(deliver)
   const orderId = (await w.db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
   w.orderIds.push(orderId)
   return orderId
@@ -235,6 +241,21 @@ for (const [label, value] of [['not set', null], ['the Sales account', '200']] a
     const entry = await w.db.activityLog.findFirstOrThrow({ where: { entityId: orderId, action: 'wc_invoice_gift_card_not_postable' } })
     assert.equal(entry.level, 'ERROR')
     assert.match(entry.description, new RegExp(SOLD))
+  })
+}
+
+for (const [label, first] of [['waiting for its invoice number', '816'], ['held because no liability account was set', null]] as const) {
+  test(`[gift card liability] an invoice ${label} is released with the card on the account set now`, SKIP, async (t) => {
+    const w = await rig(t)
+    await setSetting(w.db, SOLD, first)
+    let redeliver: (numbered: boolean) => Promise<void> = async () => {}
+    const orderId = await importOrder(w, { goodsNet: 100, cardGross: 50, unnumbered: first !== null, onDeliver: (deliver) => { redeliver = deliver } })
+    assert.equal(await w.db.accountingSyncLog.count({ where: { referenceId: orderId, type: 'SALES_INVOICE' } }), 0)
+    await setSetting(w.db, SOLD, '817')
+    await redeliver(true)
+    const invoice = await sent(w, orderId, 'SALES_INVOICE')
+    assert.equal(invoice.status, 'PENDING')
+    assert.deepEqual(accounts(invoice.lines), [['Gift card', '817', 'NONE', 'gift-card-no-tax'], GOODS_200])
   })
 }
 

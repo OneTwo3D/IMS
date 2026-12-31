@@ -2695,7 +2695,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
   const { isAccountingSyncTypeEnabledFor } = await import('@/lib/accounting')
   if (!(await isAccountingSyncTypeEnabledFor(chart, 'SALES_INVOICE'))) return { outcome: 'not-needed' }
   const refuse = async (reason: string): Promise<{ outcome: 'refused' }> => {
-    await noteHeldReleaseFailure(row.id, `This held invoice was not released: ${reason}. NOTHING was queued.`)
+    await noteHeldReleaseFailure(row.id, `This held invoice was not released: ${reason.replace(/\.$/, '')}. NOTHING was queued.`)
     return { outcome: 'refused' }
   }
   const refuseChanged = async (what: string): Promise<{ outcome: 'refused' }> => {
