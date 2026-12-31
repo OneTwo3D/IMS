@@ -43,6 +43,7 @@ import { ReservedStockDialog, confirmedReleasesOf } from '@/components/inventory
 import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 
 
@@ -167,8 +168,7 @@ function EditDraftForm({
               <button key={p.id} type="button"
                 className="w-full text-left px-3 py-1.5 text-sm hover:bg-muted flex items-center gap-3 border-b border-border/50 last:border-0"
                 onMouseDown={() => addProduct(p)}>
-                <span className="font-mono text-xs w-24 shrink-0 truncate">{p.sku}</span>
-                <span className="text-muted-foreground truncate text-xs flex-1">{p.name}</span>
+                <ProductIdentity name={p.name} sku={p.sku} className="flex-1" />
                 {(() => { const s = stockAt(stockLevels, p.id, fromId); return <span className="text-xs font-mono text-muted-foreground shrink-0">{s.total === s.available ? s.total : `${s.total} (${s.available})`}</span> })()}
               </button>
             ))}
@@ -193,7 +193,7 @@ function EditDraftForm({
             return (
               <div key={line.key} className="grid grid-cols-[2fr_auto_auto_auto_auto] gap-2 px-3 py-1.5 items-center border-b border-border/40 last:border-0">
                 <div className="min-w-0">
-                  <ProductLink productId={line.productId} sku={line.sku} name={line.productName} skuClassName="font-mono text-xs font-medium" />
+                  <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
                 </div>
                 <div className="w-24 text-right"><StockCell entry={from} /></div>
                 <div className="w-24 text-right"><StockCell entry={to} dim /></div>
@@ -554,7 +554,7 @@ function PartialReceiveDialog({
                 const remaining = line.outstandingQty
                 return (
                   <TableRow key={line.id}>
-                    <TableCell className="text-xs">{line.sku} — {line.productName}</TableCell>
+                    <TableCell><ProductIdentity name={line.productName} sku={line.sku} className="min-w-40" /></TableCell>
                     <TableCell className="text-xs text-right tabular-nums">{remaining}</TableCell>
                     <TableCell className="text-right">
                       <Input
@@ -802,7 +802,7 @@ function TransferCard({
                     <TableRow key={line.id}>
                       <TableCell className="w-9 p-1.5 pl-3"><ProductThumb productId={line.productId} imageUrl={imageMap.get(line.productId) ?? null} name={line.productName} /></TableCell>
                       <TableCell className="p-1.5">
-                        <ProductLink productId={line.productId} sku={line.sku} name={line.productName} skuClassName="font-mono text-xs font-medium" />
+                        <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
                       </TableCell>
                       <TableCell className="font-mono text-xs text-right w-16 p-1.5">{line.qty}</TableCell>
                       <TableCell className={`font-mono text-xs text-right w-16 p-1.5 ${line.qtyReceived >= line.qty ? 'text-green-600' : 'text-muted-foreground'}`}>
@@ -1137,7 +1137,7 @@ function MobileTransferCard({
             <div key={line.id} className="flex items-center gap-3 rounded-md bg-muted/40 px-2.5 py-2">
               <ProductThumb productId={line.productId} imageUrl={imageMap.get(line.productId) ?? null} name={line.productName} />
               <div className="min-w-0 flex-1">
-                <ProductLink productId={line.productId} sku={line.sku} name={line.productName} skuClassName="font-mono text-xs font-medium" />
+                <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
               </div>
               <div className="text-right text-xs font-mono">
                 <div>{line.qty}</div>

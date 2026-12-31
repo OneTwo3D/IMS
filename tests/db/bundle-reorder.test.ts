@@ -166,4 +166,17 @@ test('bundles in reorder planning on a real database', { skip }, async (t) => {
     assert.equal(forecasts.has(kit), false)
     assert.ok((forecasts.get(lane)?.avgDailyDemand ?? 0) > 0)
   })
+
+  await t.test('a bundle whose sales fall on an archived part is named, whatever the report is filtered to', async () => {
+    const gone = await product('GONE', 'SIMPLE', { lifecycleStatus: 'ARCHIVED', active: false })
+    const old = await product('OLD', 'KIT')
+    await recipe(old, [[holder, '1'], [gone, '1']])
+    const notice = async (filters: Parameters<typeof getReorderReport>[0]) => (await rowsById(filters)).report.notices.join('\n')
+    const named = new RegExp(`${sku('OLD')} \\(archived: ${sku('GONE')}\\)`)
+    assert.doesNotMatch(await notice({}), named, 'no sale of it yet')
+    await sell(old, 1)
+    assert.match(await notice({}), named)
+    assert.match(await notice({ supplierId: supplier.id }), named)
+    assert.equal((await rowsById({ includeZero: true })).rows.has(gone), false, 'still not planned')
+  })
 })

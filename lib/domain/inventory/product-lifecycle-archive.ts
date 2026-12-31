@@ -4,7 +4,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { db } from '@/lib/db'
 import { wmsAsnAwaitingUnitsWhere } from '@/lib/domain/wms/asn-awaiting-units'
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { lifecycleFields, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
+import { lifecycleFields, ownStatusOf, rederiveChildren, type StatusChange } from '@/lib/products/status-inheritance'
 import { runStatusChangeSideEffects } from '@/lib/products/status-change-effects'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
@@ -264,6 +264,8 @@ export async function archiveExhaustedEolProducts(
             variants: {
               select: {
                 id: true,
+                lifecycleStatus: true,
+                ownLifecycleStatus: true,
                 stockLevels: { select: { quantity: true } },
               },
             },
@@ -273,6 +275,8 @@ export async function archiveExhaustedEolProducts(
         // Under a parent that is not Active the EOL is the parent's: the variation is never archived on its own. The
         // parent is archived once the whole family is empty, and the variations show Archived through it.
         if (product.parent && product.parent.lifecycleStatus !== 'ACTIVE') return 'changed'
+        // An archived parent would show its Component variations, which may still be in use, as Archived: a family with one is left alone.
+        if (product.variants.some((variant) => ownStatusOf(variant) === 'COMPONENT')) return 'changed'
 
         const ownStockQty = product.stockLevels.reduce(
           (sum, level) => sum.add(level.quantity),

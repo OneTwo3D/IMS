@@ -203,7 +203,7 @@ export async function listProducts(params: {
   const canSeePrices = hasPermission(session.user.role, 'inventory.prices')
   const page = Math.max(1, params.page ?? 1)
   const pageSize = params.pageSize ?? 50
-  const sortField = params.sort ?? 'sku'
+  const sortField = params.sort ?? 'name'
   const sortDir = params.dir ?? 'asc'
   const isComputedSort = !DB_SORT_FIELDS.has(sortField)
 
@@ -238,7 +238,10 @@ export async function listProducts(params: {
           select: { remainingQty: true, unitCostBase: true },
         } } : {}),
       },
-      orderBy: isComputedSort ? { sku: 'asc' } : { [sortField]: sortDir },
+      // Screen list only (no export reads it). SKU then id break ties, so that paging is stable.
+      orderBy: isComputedSort || sortField === 'name'
+        ? [{ name: isComputedSort ? 'asc' : sortDir }, { sku: 'asc' }, { id: 'asc' }]
+        : [{ [sortField]: sortDir }, { sku: 'asc' }, { id: 'asc' }],
       // For computed sorts, fetch all rows so we can sort in memory then paginate
       ...(isComputedSort ? {} : { skip: (page - 1) * pageSize, take: pageSize }),
     }),
@@ -416,7 +419,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
             preferredSupplier: { select: { id: true, name: true } },
             stockLevels: { select: { quantity: true, reservedQty: true } },
           },
-          orderBy: { sku: 'asc' },
+          orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }],
         },
         stockLevels: {
           include: { warehouse: { select: { id: true, code: true, name: true, type: true } } },
@@ -2315,10 +2318,11 @@ export async function bulkDeactivateProducts(
   ids: string[]
 ): Promise<{ deactivated: number }> {
   const session = await requirePermission('inventory.edit')
-  const { inherited } = await db.$transaction(async (tx) => {
-    const result = await setOwnStatus(tx, ids, 'EOL')
+  // A variation with its own Component status shows it under an End of life parent, and then owes the shop a switch-off.
+  const { inherited, shopQueued } = await db.$transaction(async (tx) => {
+    const changes = await setOwnStatus(tx, ids, 'EOL')
     await queueWmsDiscontinueSync(tx, ids, { warehouse: hasPermission(session.user.role, 'sync') })
-    return result
+    return { ...changes, shopQueued: await queueShopStatusSync(tx, changes.inherited.map((change) => change.id)) }
   }, PARENT_LOCK_TX)
   await logActivity({
     entityType: 'PRODUCT',
@@ -2330,6 +2334,7 @@ export async function bulkDeactivateProducts(
     metadata: { count: ids.length },
   })
   await runStatusChangeSideEffects(inherited.filter((change) => !ids.includes(change.id)), { warehouse: hasPermission(session.user.role, 'sync') })
+  await kickShopStatusSync(shopQueued)
 
   const syncTargets = [...new Set(ids)]
   const productSyncResults = await Promise.allSettled(syncTargets.map(async (id) => pushProductMetadata(id)))

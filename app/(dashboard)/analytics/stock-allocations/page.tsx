@@ -52,7 +52,7 @@ export default async function StockAllocationsPage({ searchParams }: { searchPar
   const resolvedSearchParams = await searchParams
   const filters = filtersFromSearch(resolvedSearchParams)
   const [report, filterOptions] = await Promise.all([
-    getStockAllocationReport(filters),
+    getStockAllocationReport(filters, { sortBy: 'name' }),
     getStockPositionFilterOptions(stockPositionSelectedFilterOptionInputs(filters)),
   ])
   const filtersForUi: StockPositionFilterValues = {

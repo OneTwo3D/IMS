@@ -23,6 +23,7 @@ import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney } from '@/lib/utils'
 import { ProductStockFigure } from '@/components/inventory/bundle-stock'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 const dateFormatter = new Intl.DateTimeFormat('en-GB')
 
@@ -178,7 +179,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
   const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key] && (canSeeStockValue || c.key !== 'inventoryValue'))
   const totalPages = Math.ceil(total / pageSize)
 
-  const currentSort = searchParams.sort
+  const currentSort = searchParams.sort ?? 'name' // the list's default order
   const currentDir = searchParams.dir ?? 'asc'
 
   function buildBaseParams() {
@@ -220,7 +221,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
         return (
           <Link
             href={`/inventory/${p.id}`}
-            className="font-mono text-sm font-medium text-primary hover:underline"
+            className="font-mono text-xs text-muted-foreground hover:underline"
           >
             {p.sku}
           </Link>
@@ -228,7 +229,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
       case 'name':
         return (
           <>
-            <span className="font-medium">{p.name}</span>
+            <Link href={`/inventory/${p.id}`} className="text-sm font-semibold break-words text-foreground hover:underline">{p.name}</Link>
             {p.parentSku && (
               <span className="ml-1 text-xs text-muted-foreground">↳ {p.parentSku}</span>
             )}
@@ -418,12 +419,9 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <Link href={`/inventory/${p.id}`} className="font-mono text-sm font-medium text-primary hover:underline break-all">
-                        {p.sku}
+                      <Link href={`/inventory/${p.id}`} className="hover:underline">
+                        <ProductIdentity name={p.name} sku={p.sku} />
                       </Link>
-                      <p className="mt-1 text-sm font-medium leading-tight text-foreground">
-                        {p.name}
-                      </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <Badge variant={TYPE_COLOURS[p.type]}>{productTypeLabel(p)}</Badge>
@@ -558,7 +556,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                   {visibleCols.map((c) => (
                     <TableCell
                       key={c.key}
-                      className={numericCols.has(c.key) ? 'text-right font-mono text-sm' : undefined}
+                      className={numericCols.has(c.key) ? 'text-right font-mono text-sm whitespace-nowrap' : c.key === 'name' ? 'min-w-56 max-w-md' : undefined}
                     >
                       {renderCell(p, c.key)}
                     </TableCell>

@@ -115,7 +115,7 @@ export default async function CogsPage({ searchParams }: { searchParams: Promise
         ? (
           <>
             <ProductLink productId={row.productId} sku={row.sku} name={row.productName ?? row.groupLabel} />
-            {row.bundleSku != null && <span className="block text-xs text-muted-foreground">In bundle: {row.bundleSku} {row.bundleName}</span>}
+            {row.bundleSku != null && <span className="block text-xs text-muted-foreground">In bundle: {row.bundleName} ({row.bundleSku})</span>}
           </>
         )
         : <span className="font-medium">{row.groupLabel}</span>,

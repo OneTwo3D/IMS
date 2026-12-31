@@ -319,6 +319,40 @@ for (const [label, posted, expected] of [
   })
 }
 
+/** The seeded invoice as one posted before cards were marked: its card line booked as zero-rated goods on `account` (null: no card line at all). */
+async function bookedAsGoods(t: T, w: World, orderId: string, account: string | null) {
+  const zero = await w.db.taxRate.create({ data: { name: `GB Zero ${uid()}`, rate: '0', usedFor: 'SALES', taxCategory: 'STANDARD', accountingTaxType: 'ZERORATEDOUTPUT', countryCode: 'GB', active: true } })
+  t.after(async () => { await w.db.taxRate.deleteMany({ where: { id: zero.id } }) })
+  await w.db.salesOrderLine.updateMany({ where: { orderId, productId: w.card.id }, data: { taxRateId: zero.id } })
+  const row = await w.db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: orderId, type: 'SALES_INVOICE' } })
+  const payload = row.payload as { lines: Array<Record<string, unknown>> }
+  const [goods, card] = payload.lines
+  const { noTaxKind: _marker, ...unmarked } = card!
+  void _marker
+  const asGoods = { ...unmarked, accountCode: account, taxType: 'ZERORATEDOUTPUT', taxRateId: zero.id }
+  await w.db.accountingSyncLog.update({ where: { id: row.id }, data: { payload: { ...payload, lines: account === null ? [goods!] : [goods!, asGoods] } as never } })
+}
+
+test('[gift card liability] a card an older invoice booked as goods is credited on that invoice\u2019s account, not the Sales account set now', SKIP, async (t) => {
+  const w = await rig(t)
+  const order = await seed(w, '816')
+  await bookedAsGoods(t, w, order.id, '190')
+  const { note } = await refund(w, order)
+  assert.equal(note.status, 'PENDING')
+  assert.deepEqual(accounts(note.lines), [['Gift card', '190', 'ZERORATEDOUTPUT', null], ['Widget', '200', 'OUTPUT2', null]])
+})
+
+test('[gift card liability] a card the recorded invoice does not show is not guessed: the credit note is refused', SKIP, async (t) => {
+  const w = await rig(t)
+  const order = await seed(w, '816')
+  await bookedAsGoods(t, w, order.id, null)
+  const { note, row } = await refund(w, order)
+  assert.deepEqual(note.lines, [], 'a hand-post row, which sends nothing')
+  const queued = await w.db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: row.id } })
+  const refused = (queued.payload as unknown as { _euVatCreditNoteRefused: { reason: string } })._euVatCreditNoteRefused
+  assert.match(refused.reason, /cannot tell from its record of the posted invoice/)
+})
+
 test('[gift card liability] a card refunded before shipment takes nothing out of Unearned Revenue', SKIP, async (t) => {
   const w = await rig(t)
   const order = await seed(w, '816', { status: 'PROCESSING', paidAt: new Date('2026-04-02T10:00:00Z'), revenueDeferredDate: new Date('2026-04-02T12:00:00Z'), unearnedRevenueAmount: 100 })

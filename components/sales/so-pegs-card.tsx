@@ -12,6 +12,7 @@ import {
   createPeg, getPegCandidatesForSalesLine, removePeg,
   type PegCandidate, type SalesOrderPegRow,
 } from '@/app/actions/pegging'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 /** The "pegged" badge shown on a sales-order line that stock received on a purchase order is allocated to first. */
 export function PeggedBadge({ title }: { title?: string }) {
@@ -80,7 +81,8 @@ export function SoPegsCard({ lines, pegs, canPeg, pegOpen }: { lines: PegLine[];
         {pegLines.map((line) => (
           <div key={line.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
             <div>
-              <span className="font-mono text-xs">{line.sku}</span> <span>{line.description}</span> <span className="text-muted-foreground">x {line.qty}</span>
+              <ProductIdentity name={line.description} sku={line.sku} />
+              <span className="text-muted-foreground">x {line.qty}</span>
               {(pegged.get(line.id) ?? []).map((peg) => (
                 <div key={peg.id} className="mt-1 flex items-center gap-2 text-xs">
                   <PeggedBadge />

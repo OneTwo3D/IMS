@@ -20,6 +20,7 @@ import { COUNTRY_LIST, defaultCountryOfOriginLabel, toIsoCountryCode } from '@/l
 import { fieldErrorText, focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
+import { effectiveStatus } from '@/lib/products/effective-status'
 
 type VariableProduct = { id: string; sku: string; name: string }
 type ProductCategoryOption = { id: string; name: string; parentId: string | null; path: string }
@@ -62,7 +63,7 @@ type Props = {
     leadTimeDays?: number | null
     observedLeadTimeDays?: number | null
   }
-  /** Set when the parent is not Active: the field below holds the variation's own status, and the parent's is shown. */
+  /** Set when the parent is not Active: the field below holds the variation's own status, which the parent's may override. */
   statusOverride?: { parentSku: string; parentStatus: 'DRAFT' | 'EOL' | 'ARCHIVED' | 'COMPONENT' }
   stockUnitOptions?: string[]
   onClose?: () => void
@@ -258,7 +259,8 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <option value="ARCHIVED">Archived</option>
           <option value="COMPONENT">Component</option>
         </Select>
-        {statusOverride && fields.parentId === defaultValues?.parentId && (
+        {statusOverride && fields.parentId === defaultValues?.parentId
+          && effectiveStatus(fields.lifecycleStatus, statusOverride.parentStatus) !== fields.lifecycleStatus && (
           <p role="note" className="text-xs font-medium">
             Shown as {STATUS_NAMES[statusOverride.parentStatus]} at the moment, because the parent product {statusOverride.parentSku} is {STATUS_NAMES[statusOverride.parentStatus]}. This status applies again when the parent is Active.
           </p>

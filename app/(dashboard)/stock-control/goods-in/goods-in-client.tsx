@@ -15,6 +15,8 @@ import {
   type GoodsInTarget,
 } from '@/app/actions/goods-in'
 import { runKeyedAction, UnresolvedActions, type UnresolvedAction } from '@/lib/domain/inventory/keyed-action'
+import { ProductIdentity } from '@/components/inventory/product-identity'
+import { compareNameSkuId } from '@/lib/ui/by-product-name'
 
 type Contents = Awaited<ReturnType<typeof getGoodsInContents>>
 type Reason = { id: string; name: string }
@@ -60,7 +62,9 @@ export function GoodsInClient({ initialContents, targets, reasons }: Props) {
   const scanRef = useRef<HTMLInputElement>(null)
   useEffect(() => { scanRef.current?.focus() }, [])
 
-  const { warehouse, items, problem } = contents
+  const { warehouse, problem } = contents
+  // By name on this screen. The action's own SKU order is also the scanner API's, so it is not changed there.
+  const items = [...contents.items].sort((a, b) => compareNameSkuId({ ...a, id: a.productId }, { ...b, id: b.productId }))
   const selected = items.find((i) => i.productId === selectedId) ?? null
   const selectedBlocked = selected !== null && unresolved.some((u) => u.itemId === selected.productId)
 
@@ -210,8 +214,7 @@ export function GoodsInClient({ initialContents, targets, reasons }: Props) {
               className={`flex w-full items-center justify-between gap-3 px-3 py-3 text-left text-sm ${item.productId === selectedId ? 'bg-muted' : ''}`}
             >
               <span className="min-w-0">
-                <span className="block font-mono text-xs">{item.sku}</span>
-                <span className="block truncate">{item.name}</span>
+                <ProductIdentity name={item.name} sku={item.sku} />
               </span>
               <span className="shrink-0 text-right">
                 <span className="block font-medium">{item.qty}</span>
@@ -224,7 +227,7 @@ export function GoodsInClient({ initialContents, targets, reasons }: Props) {
 
       {selected ? (
         <Card className="space-y-3 p-4">
-          <p className="text-sm font-medium"><span className="font-mono">{selected.sku}</span> — {selected.name}</p>
+          <p><ProductIdentity name={selected.name} sku={selected.sku} /></p>
           <div className="max-w-[10rem] space-y-1">
             <Label htmlFor="goods-in-qty" className="text-xs">Quantity</Label>
             <Input id="goods-in-qty" type="number" inputMode="decimal" min="0" step="any" value={qty} onChange={(e) => setQty(e.target.value)} />

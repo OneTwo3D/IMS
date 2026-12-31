@@ -25,7 +25,7 @@ mock.module('@/lib/auth/server', {
     requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
   },
 })
-mock.module('@/lib/base-currency', { namedExports: { DEFAULT_BASE_CURRENCY: 'GBP', getBaseCurrencyCode: async () => 'GBP' } })
+mock.module('@/lib/base-currency', { namedExports: { DEFAULT_BASE_CURRENCY: 'GBP', getBaseCurrencyCode: async () => 'GBP', getBaseCurrencyDisplay: async () => ({ code: 'GBP', symbol: '£', symbolPosition: 'PREFIX' }) } })
 mock.module('@/lib/security/finance-analytics-page-access', { namedExports: { requireFinanceAnalyticsAccess: async () => {} } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {}, logActivityPersisted: async () => true } })
 mock.module('@/lib/db', {

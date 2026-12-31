@@ -1,0 +1,1 @@
+- fix: the nightly check now says so (once, under Could not be checked and as a notification) when Xero sync is on and writes are not held but IMS holds no Xero connection; the help text adds the checks to make around the Xero switch.

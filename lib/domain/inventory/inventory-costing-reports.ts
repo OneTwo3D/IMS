@@ -38,6 +38,7 @@ import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-serv
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 import { UNCOMMITTED_SHIPMENT_STATUS } from '@/lib/domain/inventory/reservation-residual'
 import { refundLinesRaisedInPeriodWhere } from '@/lib/domain/sales/refund-credit-buckets'
+import { compareProductName } from '@/lib/ui/by-product-name'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -467,6 +468,8 @@ export type LandedCostAggregationInput = {
 type ProductWhere = Prisma.ProductWhereInput
 type InventoryTurnoverReportClient = Pick<typeof db, 'cogsEntry' | 'inventorySnapshot'>
 type ReportOptions = {
+  /** Screen order. Left out = SKU order, which the export keeps. */
+  sortBy?: 'name'
   paginate?: boolean
   /** false: the figures as before bundles were split, for the before-and-after comparison script only. */
   bundleSplit?: boolean
@@ -1654,6 +1657,7 @@ export async function getInventoryValuationReport(filters: InventoryCostingFilte
     })
     .filter((row): row is InventoryValuationReportRow => row !== null)
     .sort((a, b) => a.sku.localeCompare(b.sku) || a.warehouseCode.localeCompare(b.warehouseCode))
+  if (options.sortBy === 'name') allRows.sort(compareProductName) // stable: SKU and warehouse break ties
 
   const totals = allRows.reduce(
     (sum, row) => ({

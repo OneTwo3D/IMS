@@ -84,8 +84,8 @@ export function SupplierReturnsClient({ list }: { list: SupplierReturnList }) {
           <tbody>
             {item.lines.map((line) => (
               <tr key={line.id}>
+                <td className="py-0.5 pr-3 break-words"><span className="text-sm font-semibold">{line.name}</span>{line.asked && <span className="text-muted-foreground"> ({line.asked})</span>}</td>
                 <td className="w-40 py-0.5 pr-3 font-mono">{line.sku}</td>
-                <td className="py-0.5 pr-3">{line.name}{line.asked && <span className="text-muted-foreground"> ({line.asked})</span>}</td>
                 <td className="w-16 py-0.5 pr-3 text-right tabular-nums">{line.qty}</td>
                 <td className="w-48 py-0.5 text-muted-foreground">{line.warehouse ?? '—'}</td>
               </tr>

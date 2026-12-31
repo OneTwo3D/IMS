@@ -226,6 +226,8 @@ export type BillRow = {
   productId: string
   invoiceDate: string
   qtyBilled: number
+  /** The purchase order's currency: what `totalForeign` is in. */
+  currency: string
   totalForeign: number
   totalBase: number
   supplierInvoiceUrl: string | null
@@ -242,7 +244,7 @@ export async function getPurchaseBills(dateFrom?: string, dateTo?: string): Prom
     where: Object.keys(dateFilter).length ? { invoiceDate: dateFilter } : undefined,
     select: {
       id: true, invoiceNumber: true, invoiceDate: true, supplierInvoiceUrl: true,
-      po: { select: { id: true, reference: true, status: true, supplier: { select: { name: true } } } },
+      po: { select: { id: true, reference: true, status: true, currency: true, supplier: { select: { name: true } } } },
       lines: {
         select: {
           id: true,
@@ -272,6 +274,7 @@ export async function getPurchaseBills(dateFrom?: string, dateTo?: string): Prom
         productId: isProduct ? l.poLine!.product.id : '',
         invoiceDate: inv.invoiceDate.toISOString(),
         qtyBilled: Number(l.qtyBilled),
+        currency: inv.po.currency,
         totalForeign: Number(l.totalForeign), totalBase: Number(l.totalBase),
         supplierInvoiceUrl: inv.supplierInvoiceUrl, status: inv.po.status,
       })

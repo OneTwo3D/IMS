@@ -15,6 +15,7 @@ import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import type { NewCaseOrder, ReturnOrderHit } from '@/lib/domain/returns/new-case'
 import { KIND_LABELS, STAGE_LABELS } from '@/lib/domain/returns/next-step'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Kind = 'RETURN' | 'WITHDRAWAL' | 'REFUND_ONLY'
 
@@ -126,12 +127,11 @@ function CaseForm({ order }: { order: NewCaseOrder }) {
           <CardContent>
             <ul className="divide-y">
               {order.lines.map((line) => {
-                const name = line.sku ? `${line.sku} - ${line.description}` : line.description
                 const typed = picked[line.salesOrderLineId]
                 return (
                   <li key={line.salesOrderLineId} className="grid items-end gap-2 py-3 sm:grid-cols-[1fr_8rem_14rem]">
                     <div className="min-w-0 text-sm">
-                      <p className="break-words font-medium">{name}</p>
+                      <ProductIdentity name={line.description} sku={line.sku} />
                       {line.unreadable
                         ? <p className="text-destructive">The stock records of this line cannot be read. Nothing can be returned on it here until that is put right.</p>
                         : <p className="text-muted-foreground">{line.available} can still be taken: {Number(line.unshipped)} not sent yet, {Number(line.shipped)} sent</p>}

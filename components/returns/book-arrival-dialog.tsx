@@ -7,6 +7,7 @@ import { Select } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { bookReturnArrival, getBookArrivalContext, type BookArrivalContext } from '@/app/actions/returns-in-transit'
 import { searchPickerProducts } from '@/app/actions/product-picker'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 /**
  * BOOK ARRIVAL: a customer return has reached a returns warehouse (or goods-in) and nothing else books it. Opened from an order or from the
@@ -141,7 +142,7 @@ export function BookArrivalDialog({ order, prefillInTransit = false, prefillProd
                 <tbody>
                   {lines.map((line) => (
                     <tr key={line.key} className="border-t align-top">
-                      <td className="py-1 pr-3">{line.sku}<span className="block text-xs text-muted-foreground">{line.onOrder ? line.name : `${line.name} (not on the order)`}</span></td>
+                      <td className="py-1 pr-3 min-w-40"><ProductIdentity name={line.onOrder ? line.name : `${line.name} (not on the order)`} sku={line.sku} /></td>
                       <td className="py-1 pr-3 text-right">{line.shipped}</td>
                       <td className="py-1 pr-3 text-right">{line.returned}</td>
                       <td className="py-1 pr-3 text-right">{line.inTransit}</td>
@@ -166,7 +167,7 @@ export function BookArrivalDialog({ order, prefillInTransit = false, prefillProd
                 <Button type="button" size="sm" variant="outline" onClick={search} disabled={pending || query.trim() === ''}>Find</Button>
               </div>
               {matches.map((product) => (
-                <button key={product.id} type="button" className="block text-left text-sm underline underline-offset-2" onClick={() => add(product)}>{`${product.sku} ${product.name}`}</button>
+                <button key={product.id} type="button" className="block text-left text-sm underline underline-offset-2" onClick={() => add(product)}><ProductIdentity name={product.name} sku={product.sku} /></button>
               ))}
             </div>
           </div>

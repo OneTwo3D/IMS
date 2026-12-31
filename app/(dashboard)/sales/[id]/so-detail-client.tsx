@@ -82,6 +82,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { AwaitingPaymentBadge, AWAITING_PAYMENT_HINT } from '@/components/sales/awaiting-payment-badge'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type WarehouseInfo = { id: string; code: string; name: string; type?: string; isDefault?: boolean }
 
@@ -439,7 +440,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                     <div className="absolute z-10 mt-1 w-full rounded-md border bg-background shadow">
                       {exchangeMatches.map((p) => (
                         <button type="button" key={p.id} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-muted" onClick={() => { setExchangeLines((prev) => [...prev, { productId: p.id, sku: p.sku, name: p.name, qty: 1, unitPrice: p.defaultUnitPrice }]); setExchangeSearch('') }}>
-                          <span className="font-mono text-xs text-muted-foreground">{p.sku}</span> {p.name}
+                          <ProductIdentity name={p.name} sku={p.sku} />
                         </button>
                       ))}
                     </div>
@@ -455,7 +456,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                   </TableRow></TableHeader><TableBody>
                     {exchangeLines.map((l, index) => (
                       <TableRow key={l.productId}>
-                        <TableCell className="text-sm"><span className="font-mono text-xs text-muted-foreground">{l.sku}</span> {l.name}</TableCell>
+                        <TableCell><ProductIdentity name={l.name} sku={l.sku} className="min-w-40" /></TableCell>
                         <TableCell><Input type="number" min={0} step={1} value={l.qty} onChange={(e) => { const q = Number(e.target.value) || 0; setExchangeLines((prev) => prev.map((x) => x.productId === l.productId ? { ...x, qty: q } : x)) }} className="h-7 text-sm text-right w-20 ml-auto font-mono" /></TableCell>
                         <TableCell><Input type="number" min={0} step={0.01} value={l.unitPrice} onChange={(e) => { const price = Number(e.target.value) || 0; setExchangeLines((prev) => prev.map((x) => x.productId === l.productId ? { ...x, unitPrice: price } : x)) }} className="h-7 text-sm text-right w-28 ml-auto font-mono" /></TableCell>
                         <TableCell className="text-right font-mono text-xs">{exchangePreview?.success && exchangePreview.lines?.[index] ? formatMoney(exchangePreview.lines[index].gross, sym) : '…'}</TableCell>
@@ -723,9 +724,6 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
   )
 }
 
-/** The allocation rows' product link wraps (SKU, then name) instead of running under the right-hand block on a phone. */
-const WRAPPING_SKU_CLASS = 'font-mono text-sm font-medium break-all'
-const WRAPPING_NAME_CLASS = 'text-xs text-muted-foreground min-w-0 break-words'
 /** The status actions that start fulfilment: disabled while an imported shop order is unpaid. */
 const AWAITING_PAYMENT_BLOCKED_TARGETS: readonly string[] = ['PICKING', 'PACKING', 'SHIPPED']
 
@@ -945,7 +943,7 @@ function AllocationPanel({
                     <div className="w-8 h-8 rounded bg-muted shrink-0" />
                   )}
                   <div className="flex-1 min-w-[10rem] break-words [overflow-wrap:anywhere]">
-                    <ProductLink productId={a.productId} sku={a.productSku} name={a.productName} skuClassName={WRAPPING_SKU_CLASS} nameClassName={WRAPPING_NAME_CLASS} />
+                    <ProductLink productId={a.productId} sku={a.productSku} name={a.productName} />
                     {a.lineSku && a.lineSku !== a.productSku && (
                       <p className="text-xs text-muted-foreground">For sales line {a.lineSku}</p>
                     )}
@@ -1005,7 +1003,7 @@ function AllocationPanel({
                     <div className="w-8 h-8 rounded bg-muted shrink-0" />
                   )}
                   <div className="flex-1 min-w-[10rem] break-words [overflow-wrap:anywhere]">
-                    {l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} skuClassName={WRAPPING_SKU_CLASS} nameClassName={WRAPPING_NAME_CLASS} /> : <span className="text-sm">{l.description}</span>}
+                    {l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} /> : <span className="text-sm">{l.description}</span>}
                   </div>
                   {isAdding ? (
                     <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:pl-0">
@@ -2832,9 +2830,9 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                   <TableRow key={line.id}>
                     <TableCell>
                       {line.productId ? (
-                        <ProductLink productId={line.productId} sku={line.sku} name={line.description} skuClassName="font-mono text-xs text-muted-foreground" />
+                        <ProductLink productId={line.productId} sku={line.sku} name={line.description} />
                       ) : (
-                        <>{line.description}{line.sku ? ` (${line.sku})` : ''}</>
+                        <ProductIdentity name={line.description} sku={line.sku} />
                       )}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">{line.qty}</TableCell>

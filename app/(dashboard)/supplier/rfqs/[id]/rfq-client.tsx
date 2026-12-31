@@ -112,7 +112,7 @@ export function SupplierRfqClient({ po, lines }: Props) {
               const lineTotal = (ql?.qty ?? 0) * (ql?.freeOfCharge ? 0 : Number(ql?.unitPrice || 0))
               return (
                 <TableRow key={l.id}>
-                  <TableCell className="px-4">{l.productName}</TableCell>
+                  <TableCell className="px-4 min-w-40 font-semibold break-words">{l.productName}</TableCell>
                   <TableCell className="px-4 font-mono text-xs text-muted-foreground">{l.productSku}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums">{l.qty}</TableCell>
                   {canQuote && <>

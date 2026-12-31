@@ -26,7 +26,7 @@ export default async function InventoryValuationPage({ searchParams }: { searchP
   const resolvedSearchParams = await searchParams
   const filters = inventoryCostingFiltersFromSearch(resolvedSearchParams)
   const [report, filterOptions, organisation] = await Promise.all([
-    getInventoryValuationReport(filters),
+    getInventoryValuationReport(filters, { sortBy: 'name' }),
     getStockPositionFilterOptions(stockPositionSelectedFilterOptionInputs(filters)),
     getOrganisation(),
   ])
@@ -45,7 +45,7 @@ export default async function InventoryValuationPage({ searchParams }: { searchP
       key: 'unitCost',
       label: `Unit cost (${currency})`,
       align: 'right',
-      render: (row) => row.unitCostBase == null ? 'Unvalued' : formatMoneyCode(Number(row.unitCostBase), currency, { minimumFractionDigits: 6, maximumFractionDigits: 6 }),
+      render: (row) => row.unitCostBase == null ? 'Unvalued' : formatMoneyCode(Number(row.unitCostBase), currency, { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
     },
     {
       key: 'value',

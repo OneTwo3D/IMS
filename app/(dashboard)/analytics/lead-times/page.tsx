@@ -2,6 +2,7 @@ import type { LeadTimeReportRow } from '@/lib/domain/purchasing/purchasing-analy
 import { requirePurchasingAnalyticsAccess } from '@/lib/security/purchasing-analytics-page-access'
 import { PurchasingAnalyticsReportPage, type PurchasingAnalyticsColumn } from '../_components/purchasing-analytics-report'
 import { loadLeadTimeReportForPage, purchasingAnalyticsFiltersForUi, purchasingAnalyticsFiltersFromSearch, type PurchasingAnalyticsSearchParams } from '../_components/purchasing-analytics-page-utils'
+import { ProductLink } from '@/components/inventory/product-link'
 
 type Props = {
   searchParams: Promise<PurchasingAnalyticsSearchParams>
@@ -9,8 +10,7 @@ type Props = {
 
 const columns: Array<PurchasingAnalyticsColumn<LeadTimeReportRow>> = [
   { key: 'supplier', label: 'Supplier', render: (row) => row.supplierName },
-  { key: 'sku', label: 'SKU', render: (row) => row.sku },
-  { key: 'product', label: 'Product', render: (row) => row.productName },
+  { key: 'product', label: 'Product', render: (row) => <ProductLink productId={row.productId} sku={row.sku} name={row.productName} /> },
   { key: 'receipts', label: 'Receipts', align: 'right', render: (row) => row.receiptCount },
   { key: 'avg', label: 'Avg days', align: 'right', render: (row) => row.averageLeadTimeDays },
   { key: 'p50', label: 'P50 days', align: 'right', render: (row) => row.p50LeadTimeDays },

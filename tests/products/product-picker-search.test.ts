@@ -30,8 +30,9 @@ function matches(row: Record<string, unknown>, where: Record<string, unknown>): 
 
 const dbDouble = {
   product: {
-    findMany: async (args: { where: Record<string, unknown>; take?: number; orderBy?: { sku: 'asc' } }) => {
-      const rows = catalogue.filter((r) => matches(r, args.where)).sort((a, b) => a.sku.localeCompare(b.sku))
+    findMany: async (args: { where: Record<string, unknown>; take?: number; orderBy?: Array<Partial<Record<'name' | 'sku' | 'id', 'asc'>>> }) => {
+      const order = (Array.isArray(args.orderBy) ? args.orderBy : []).map((o) => Object.keys(o)[0] as 'name' | 'sku' | 'id')
+      const rows = catalogue.filter((r) => matches(r, args.where)).sort((a, b) => order.reduce((found, key) => found || a[key].localeCompare(b[key]), 0))
       return rows.slice(0, args.take ?? rows.length).map((r) => ({
         ...r, taxCategory: 'STANDARD', salesPriceBase: '12.50', salePriceBase: '9.99', salesPriceTaxInclusive: false, imageUrl: null, parent: null,
       }))
@@ -85,6 +86,13 @@ test('a SKU that starts with the query is listed before a name match', async () 
   const { searchPickerProducts } = await import('../../app/actions/product-picker.ts')
   const found = await searchPickerProducts({ query: 'bolt', profile: 'stock-transfer' })
   assert.deepEqual(found.products.map((p) => p.sku), ['BOLT-9', 'AAA-1'])
+})
+
+test('matches are listed by name, then SKU', async () => {
+  catalogue = [row('NUT-1', { name: 'Zinc nut' }), row('NUT-3', { name: 'Brass nut' }), row('NUT-2', { name: 'Brass nut' })]
+  const { searchPickerProducts } = await import('../../app/actions/product-picker.ts')
+  const found = await searchPickerProducts({ query: 'nut', profile: 'stock-transfer' })
+  assert.deepEqual(found.products.map((p) => p.sku), ['NUT-2', 'NUT-3', 'NUT-1'])
 })
 
 test('each profile keeps its own type rules', async () => {

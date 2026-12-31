@@ -32,6 +32,7 @@ import { SHOP_DESYNC_WARNING } from '@/lib/domain/sales/order-edit-affordance'
 import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored, fxBlocksSubmit, isFxRateChangedError, usableRate, type MoneyAnchor } from '@/lib/currencies/form-fx-rate'
 import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
 import { discountTextAmount, openedAfterConversion, readDiscountText, savedDiscountText, storedDiscountField, unreadableDiscountMessage, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -900,10 +901,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                     const stock = stockAt(p.id)
                     return (
                       <button key={p.id} type="button" className="w-full flex items-center justify-between px-3 py-2 hover:bg-accent text-sm text-left" onMouseDown={() => addProduct(p)}>
-                        <span>
-                          <span className="font-mono text-xs font-medium">{p.sku}</span>
-                          <span className="ml-2 text-muted-foreground">{p.name}</span>
-                        </span>
+                        <ProductIdentity name={p.name} sku={p.sku} />
                         <span className="text-xs text-muted-foreground ml-2 shrink-0">
                           {warehouseId ? `${stock.available} avail` : ''}
                           {p.salesPriceBase ? ` · ${formatMoney(Number(p.salesPriceBase), baseCurrency.symbol, baseCurrency.symbolPosition)}` : ''}

@@ -368,7 +368,8 @@ test('inventory stats: a retired key is not rendered as its own heading on the m
   assertAligned(table, 'inventory movements')
   assert.ok(!table.headings.includes('retiredKey'), table.headings.join(' | '))
   assert.equal(table.headings.length, 3)
-  assert.ok(under(table, 'SKU').startsWith('SKU-1'), under(table, 'SKU'))
+  // The product column names the product first, so it is headed "Product".
+  assert.ok(under(table, 'Product').includes('SKU-1'), under(table, 'Product'))
 })
 
 test('inventory stats: a filter on a retired field does not empty the report (o3d-8u4h round 2)', async () => {

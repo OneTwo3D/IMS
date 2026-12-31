@@ -1,6 +1,7 @@
 'use server'
 
 import { countsForStockAlerts } from '@/lib/products/lifecycle'
+import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { db } from '@/lib/db'
 import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
 import { loadPurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -394,7 +395,7 @@ export async function getDashboardData(
     db.product.findMany({
       // o3d-iigc round 5: sku/name are read by the Best Sellers list so a product that appears there
       // ONLY through a refund line still has a label. Without them such a row rendered blank.
-      select: { id: true, sku: true, name: true, lifecycleStatus: true, stockLevels: { where: sellableLevels, select: { quantity: true, reservedQty: true } } },
+      select: { id: true, sku: true, name: true, type: true, lifecycleStatus: true, stockLevels: { where: sellableLevels, select: { quantity: true, reservedQty: true } } },
     }),
     // Open POs KPI (o3d-1di): the canonical COMMITTED-incoming set (includes SHIPPED, excludes the
     // RFQ_SENT/QUOTE_RECEIVED quote pipeline) so this agrees with the incoming card and the
@@ -595,10 +596,14 @@ export async function getDashboardData(
     outOfStockCount: 0,
   }
 
+  // A bundle (KIT) holds no stock of its own: it is out or low by the whole bundles its parts allow. These are counts of
+  // products, never of units, so the parts are not counted twice.
+  const bundleStock = await loadBundleAvailability(db, products.filter((p) => p.type === 'KIT' && countsForStockAlerts(p.lifecycleStatus)).map((p) => p.id))
   for (const p of products) {
     if (!countsForStockAlerts(p.lifecycleStatus)) continue
-    const totalStock = p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0)
-    const available = p.stockLevels.reduce((s, sl) => s + Number(sl.quantity) - Number(sl.reservedQty), 0)
+    const buildable = p.type === 'KIT' ? bundleStock.get(p.id)?.available ?? 0 : null
+    const totalStock = buildable ?? p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0)
+    const available = buildable ?? p.stockLevels.reduce((s, sl) => s + Number(sl.quantity) - Number(sl.reservedQty), 0)
     if (totalStock <= 0) kpi.outOfStockCount++
     else if (available > 0 && available <= 5) kpi.lowStockCount++
   }

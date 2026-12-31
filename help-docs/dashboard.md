@@ -141,7 +141,7 @@ A row of six small tiles under the charts:
 | **Open Orders** | Sales orders still being worked (draft, pending payment, processing, allocated, picking or packing) and their value. |
 | **Open POs** | Purchase orders with stock still to arrive, and the value of what is outstanding on them. Units the warehouse stock sync has already booked in are not valued as outstanding. |
 | **Inventory Value** | Value of stock on hand from FIFO cost layers, and the number of active products. |
-| **Low Stock** | Products with 1 to 5 units available, and beneath it how many are out of stock. |
+| **Low Stock** | Products with 1 to 5 units available, and beneath it how many are out of stock. A bundle (kit) holds no stock of its own: it counts by the whole bundles that can be built from its parts, so it is low at 1 to 5 and out of stock at 0. |
 | **Shipping** | Shipping charged in the selected period. |
 | **Comp. Orders** | The number of orders in the comparison period, with its net sales beneath (marked when a return could not be subtracted). |
 

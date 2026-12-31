@@ -1,1 +1,0 @@
-- A sold gift card now posts to the gift card liability account (Gift Card Sales, `xero_store_credit_sold_account`) with No VAT, not to Sales, on imported invoices, invoices built in IMS and credit notes; revenue deferral leaves gift card lines out. The invoice is refused while that account is blank or is the Sales account.

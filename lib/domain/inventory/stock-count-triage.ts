@@ -131,7 +131,7 @@ function absOf(n: number | null): number {
 }
 
 /**
- * Sort by absolute variance magnitude, largest first. DEFAULT keeps the order given (SKU order today).
+ * Sort by absolute variance magnitude, largest first. DEFAULT keeps the order given (name, then SKU).
  *   - QTY:   |variance| descending
  *   - VALUE: |variance value| descending, lines with no cost after the costed ones (ordered by quantity among themselves)
  * Ties fall back to the SKU so the order is stable. Uncounted lines sort last.

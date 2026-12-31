@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 import type { CaseRun } from '@/components/returns/run'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Line = ReturnCaseDetail['toStop'][number]
 
@@ -63,7 +64,10 @@ export function StopCard({ caseId, lines, canConfirm, pending, run, errorOf, cle
             const where = `stop:${line.caseLineId}`
             return (
               <li key={line.caseLineId} className="space-y-2 py-3 first:pt-0">
-                <p className="break-words text-sm font-medium">{line.sku ? `${line.sku} - ` : ''}{line.description}: {line.units} of {line.of} still to be stopped</p>
+                <div className="min-w-0">
+                  <ProductIdentity name={line.description} sku={line.sku} />
+                  <p className="text-sm font-medium">{line.units} of {line.of} still to be stopped</p>
+                </div>
                 {canConfirm && (
                   <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); clearProblem(where); setAsking({ line, units: units.trim() }) }}>
                     <div className="w-32">

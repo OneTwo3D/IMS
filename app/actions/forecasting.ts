@@ -22,7 +22,8 @@ import {
   type ReorderPoSkip,
 } from '@/lib/domain/purchasing/reorder-po-planning'
 import { growthForCarry } from '@/lib/domain/inventory/forecast-growth'
-import { splitBundleSales } from '@/lib/domain/inventory/bundle-demand'
+import { splitBundleRevenue, splitBundleSales } from '@/lib/domain/inventory/bundle-demand'
+import { loadCurrentUnitCosts } from '@/lib/domain/inventory/reorder-forecast-money-loader'
 import { loadBundleRecipes } from '@/lib/products/bundle-availability'
 import type { StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
 import { ProductType } from '@/app/generated/prisma/client'
@@ -294,10 +295,24 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
     if (!sl.productId) continue
     revenueByProduct.set(sl.productId, (revenueByProduct.get(sl.productId) ?? 0) + Number(sl.totalBase))
   }
-  const totalRevenue = Array.from(revenueByProduct.values()).reduce((s, v) => s + v, 0)
+  // Rank the products this forecast plans (whatever the supplier filter): a bundle is not one of them, so its revenue
+  // counts for its parts.
+  const soldBundles = await db.product.findMany({ where: { type: 'KIT', id: { in: [...revenueByProduct.keys()] } }, select: { id: true, type: true } })
+  const { recipes: revenueRecipes } = await loadBundleRecipes(db, soldBundles.filter((p) => p.type === 'KIT').map((p) => p.id))
+  const revenuePartIds = [...new Set([...revenueRecipes.values()].flatMap((recipe) => recipe.parts.map((part) => part.productId)))]
+  const planned = options.supplierId
+    ? await db.product.findMany({
+        where: { lifecycleStatus: { in: REORDER_ELIGIBLE_PRODUCT_STATUSES }, type: { notIn: ['VARIABLE', 'NON_INVENTORY', 'KIT'] } },
+        select: { id: true },
+      })
+    : products
+  const plannedIds = new Set(planned.map((p) => p.id))
+  const rankedRevenue = [...splitBundleRevenue(revenueByProduct, revenueRecipes, await loadCurrentUnitCosts(revenuePartIds))]
+    .filter(([productId]) => plannedIds.has(productId))
+  const totalRevenue = rankedRevenue.reduce((s, [, v]) => s + v, 0)
 
   // Sort products by revenue descending for ABC
-  const productsByRevenue = Array.from(revenueByProduct.entries()).sort((a, b) => b[1] - a[1])
+  const productsByRevenue = rankedRevenue.sort((a, b) => b[1] - a[1])
   const abcMap = new Map<string, AbcClass>()
   let cumulative = 0
   for (const [pid, rev] of productsByRevenue) {

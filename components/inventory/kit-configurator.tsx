@@ -14,6 +14,7 @@ import {
 } from '@/app/actions/products'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { BOM_UNSAVED_MESSAGE, bomLinesDirty } from '@/lib/inventory/product-page-mode'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type SimpleProduct = { id: string; sku: string; name: string }
 
@@ -173,9 +174,9 @@ export function KitConfigurator({ productId, productType, initialComponents }: P
             <ul className="mt-2 list-disc pl-5">
               {duplicateWarnings.map((match) => (
                 <li key={match.productId}>
-                  <span className="font-medium">{match.sku}</span>
-                  {' — '}
-                  {match.name}
+                  <span className="font-semibold">{match.name}</span>
+                  {' '}
+                  <span className="font-mono text-xs">{match.sku}</span>
                   {' '}
                   <span className="text-xs uppercase tracking-wide">({match.type})</span>
                   {match.parentSku ? ` under ${match.parentSku}` : ''}
@@ -289,9 +290,8 @@ function ComponentSearch({
 
   if (selected && !open) {
     return (
-      <div className="flex items-center h-8 rounded-md border px-2 text-sm gap-1">
-        <span className="font-mono text-xs text-muted-foreground">{selected.sku}</span>
-        <span className="truncate flex-1">{selected.name}</span>
+      <div className="flex items-center min-h-8 rounded-md border px-2 py-1 text-sm gap-1">
+        <ProductIdentity name={selected.name} sku={selected.sku} className="flex-1" />
         <button
           type="button"
           onClick={() => { onChange(''); setQuery(''); setOpen(true) }}
@@ -326,8 +326,7 @@ function ComponentSearch({
                 onClick={() => { onPick({ id: p.id, sku: p.sku, name: p.name }); onChange(p.id); setQuery(''); setOpen(false) }}
                 className="flex items-center w-full px-3 py-1.5 text-left hover:bg-muted/50 text-sm gap-2"
               >
-                <span className="font-mono text-xs text-muted-foreground w-24 shrink-0">{p.sku}</span>
-                <span className="truncate">{p.name}</span>
+                <ProductIdentity name={p.name} sku={p.sku} />
               </button>
             ))
           )}

@@ -44,7 +44,7 @@ export default async function NegativeStockPage({ searchParams }: { searchParams
   const resolvedSearchParams = await searchParams
   const filters = filtersFromSearch(resolvedSearchParams)
   const [report, filterOptions] = await Promise.all([
-    getNegativeStockReport(filters),
+    getNegativeStockReport(filters, { sortBy: 'name' }),
     getStockPositionFilterOptions(stockPositionSelectedFilterOptionInputs(filters)),
   ])
   const filtersForUi: StockPositionFilterValues = {

@@ -39,7 +39,7 @@ import {
   type DecimalFulfillmentRequirement,
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
-import { BUNDLE_SPLIT_NOTICE, splitBundleSales, unplannedBundleNotice } from '@/lib/domain/inventory/bundle-demand'
+import { BUNDLE_SPLIT_NOTICE, splitBundleSales, archivedBundlePartNotice, unplannedBundleNotice } from '@/lib/domain/inventory/bundle-demand'
 import { loadBundleRecipes, type BundleRecipeProblem } from '@/lib/products/bundle-availability'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
@@ -851,6 +851,8 @@ type VelocitySources = {
   bundleSkusByPart: Map<string, Set<string>>
   /** Bundles that sold in the window but have no usable recipe, by id. */
   unsplitBundles: Map<string, { sku: string; problem: BundleRecipeProblem }>
+  /** Bundle SKU to the SKUs of its archived parts that sales in the window fell on: those shares are not counted. */
+  archivedBundleParts: Map<string, Set<string>>
 }
 
 function bundleClient(client: ReplenishmentReportClient): Parameters<typeof loadBundleRecipes>[0] {
@@ -943,6 +945,7 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
     directProductIds: new Set(sales.map((sale) => sale.productId)),
     bundleSkusByPart: new Map(),
     unsplitBundles: new Map(),
+    archivedBundleParts: new Map(),
   }
   if (bundleSales.length === 0) return sources
 
@@ -967,7 +970,18 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
     },
   }) as Array<SaleMovementRow['product'] & { id: string }>
   const partById = new Map(partProducts.map((product) => [product.id, product]))
+  // Named whatever the report is filtered to, like the bundles that cannot be split.
+  const archived = await client.product.findMany({
+    where: { id: { in: partIds }, lifecycleStatus: 'ARCHIVED' },
+    select: { id: true, sku: true, lifecycleStatus: true },
+  }) as Array<{ id: string; sku: string; lifecycleStatus: string }>
+  const archivedSkuById = new Map(archived.filter((product) => product.lifecycleStatus === 'ARCHIVED').map((product) => [product.id, product.sku]))
   for (const part of parts) {
+    const archivedSku = archivedSkuById.get(part.partId)
+    if (archivedSku) {
+      const bundleSku = part.sale.product.sku
+      sources.archivedBundleParts.set(bundleSku, (sources.archivedBundleParts.get(bundleSku) ?? new Set()).add(archivedSku))
+    }
     const product = partById.get(part.partId)
     if (!product) continue
     sales.push({
@@ -1715,7 +1729,7 @@ export async function getReorderReport(
     notices: [
       `Demand velocity uses SALE_DISPATCH movements from ${dateOnly(window.dateFrom)} to ${dateOnly(window.dateTo)}; returns are not netted.`,
       ...(velocity.bundleSkusByPart.size > 0 ? [BUNDLE_SPLIT_NOTICE] : []),
-      ...[unplannedBundleNotice([...unplannedBundles.values()])].filter((notice) => notice !== null),
+      ...[unplannedBundleNotice([...unplannedBundles.values()]), archivedBundlePartNotice(velocity.archivedBundleParts)].filter((notice) => notice !== null),
       'Lead time uses the product manual override first, the auto P95 derived from PO receipts (Product.observedLeadTimeDays) second, then for products with no history the median observed lead time of their supplier (then category), and the flat 14-day default only when none of those exist.',
       'Suggested reorder quantity only applies the configured reorder quantity when projected available stock is below the reorder point; a configured reorderQty of 0 opts the SKU out of auto-reorder suggestions.',
       'ABC class is computed by demand volume over the window above (Pareto: top 80% of units = A, next 15% = B, remainder including no-movement = C), not the stored product field.',

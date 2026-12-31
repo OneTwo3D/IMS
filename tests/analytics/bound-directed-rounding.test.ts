@@ -21,6 +21,7 @@ mock.module('@/lib/auth/server', {
 })
 mock.module('@/app/actions/settings', { namedExports: { getSetting: async () => '04-06' } })
 mock.module('@/lib/display-timezone', { namedExports: { getDisplayTimeZone: async () => 'UTC' } })
+mock.module('@/lib/base-currency', { namedExports: { getBaseCurrencyDisplay: async () => ({ code: 'GBP', symbol: '£', symbolPosition: 'PREFIX' }), getBaseCurrencyCode: async () => 'GBP', DEFAULT_BASE_CURRENCY: 'GBP' } })
 mock.module('@/lib/db', {
   namedExports: {
     db: {

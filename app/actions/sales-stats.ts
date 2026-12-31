@@ -2,6 +2,7 @@
 
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { logActivity } from '@/lib/activity-log'
@@ -181,6 +182,8 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   const productInfo = new Map(products.map((p) => [p.id, p]))
   // Switch return_condition_check_enabled: quarantine stock is on hand but not available (an empty map with the switch off).
   const quarantineByProduct = await loadQuarantineQtyByProduct(db, await readReturnConditionCheckEnabled(db), null)
+  // A bundle (KIT) holds no stock of its own: Qty Available is the whole bundles its parts allow. On Hand and Allocated stay its own.
+  const bundleStock = await loadBundleAvailability(db, products.filter((p) => p.type === 'KIT').map((p) => p.id))
   const owedDespatches = await loadOwedDespatchOrderIds()
   const withCost = ordersWithCostOnRecord(allOrders, owedDespatches)
   // Units not shipped yet are costed at today's unit cost (lib/analytics/unshipped-cost.ts).
@@ -233,7 +236,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
           lifecycleStatus: info?.lifecycleStatus ?? 'ACTIVE',
           currentStock: info?.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0) ?? 0,
           reservedQty: info?.stockLevels.reduce((s, sl) => s + Number(sl.reservedQty), 0) ?? 0,
-          availableStock: info ? info.stockLevels.reduce((s, sl) => s + Number(sl.quantity) - Number(sl.reservedQty), 0) - (quarantineByProduct.get(pid)?.toNumber() ?? 0) : 0,
+          availableStock: info?.type === 'KIT' ? bundleStock.get(pid)?.available ?? 0 : info ? info.stockLevels.reduce((s, sl) => s + Number(sl.quantity) - Number(sl.reservedQty), 0) - (quarantineByProduct.get(pid)?.toNumber() ?? 0) : 0,
           customerName: order.customerName, salesRep: order.salesRep,
           salesPrice: info?.salesPriceBase ? Number(info.salesPriceBase) : null,
           weight: info?.weight ? Number(info.weight) : null,

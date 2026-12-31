@@ -3166,6 +3166,7 @@ async function readRefundedGiftCardAccount(
   orderId: string,
   accountingInvoiceId: string | null,
   posted: Awaited<ReturnType<typeof readPostedInvoiceTaxCodes>>,
+  refundedLines: Parameters<typeof refundedGiftCardAccount>[0]['refundedLines'],
   settings: AccountingSettings,
 ) {
   const recordPending = accountingInvoiceId && !posted
@@ -3178,11 +3179,13 @@ async function readRefundedGiftCardAccount(
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         select: { payload: true },
       })
+  const queuedLines = (queued?.payload as { lines?: unknown } | null | undefined)?.lines
   return refundedGiftCardAccount({
     invoicePosted: accountingInvoiceId !== null,
     posted,
     recordPending,
-    queuedAccounts: queued ? giftCardAccountsOf((queued.payload as { lines?: unknown } | null)?.lines) : null,
+    queued: queued ? { giftCardAccounts: giftCardAccountsOf(queuedLines), recordedLines: Array.isArray(queuedLines) ? queuedLines : [] } : null,
+    refundedLines,
     accounts: settings,
   })
 }
@@ -3227,6 +3230,10 @@ async function queueRefundAccountingActions(input: {
             taxForeign: true,
             totalForeign: true,
             giftCard: true,
+            sku: true,
+            description: true,
+            qty: true,
+            unitPriceForeign: true,
             taxRate: { select: { accountingTaxType: true, reverseCharge: true } },
           },
         },
@@ -3290,19 +3297,24 @@ async function queueRefundAccountingActions(input: {
   const onlyGiftCards = (orderForCN?.lines.length ?? 0) > 0 && orderForCN!.lines.every((line) => line.giftCard === true)
   const isCardRefund = (line: { lineId?: string | null; lineKind?: string | null }): boolean =>
     (line.lineKind ?? 'sale') === 'sale' && (line.lineId ? orderLineById.get(line.lineId)?.giftCard === true : onlyGiftCards)
-  const cardAccount = input.lines.some(isCardRefund) ? await readRefundedGiftCardAccount(input.orderId, orderForCN?.accountingInvoiceId ?? null, postedCnCodes, settings) : null
+  // The order lines refunded as cards; an amount with no line stands for every line of an order that is all cards.
+  const refundedCardLines = input.lines.filter(isCardRefund).flatMap((line) => line.lineId ? orderLineById.get(line.lineId) ?? [] : orderForCN?.lines ?? [])
+  const cardAccount = input.lines.some(isCardRefund) ? await readRefundedGiftCardAccount(input.orderId, orderForCN?.accountingInvoiceId ?? null, postedCnCodes, refundedCardLines, settings) : null
   const cardVatProblem = input.lines.some((line) => isCardRefund(line) && Number(orderLineById.get(line.lineId ?? '')?.taxForeign ?? 0) > 0.000001)
-  // Cards booked as an ordinary sale (the account is Sales: an invoice from before the liability treatment) are reversed exactly as that invoice was, so only the others are rebuilt here.
+  // Cards booked as an ordinary sale (an invoice from before the liability treatment) are reversed exactly as that invoice was, on the account it used, so only the others are rebuilt here.
+  const soldAsGoods = Boolean(cardAccount && 'account' in cardAccount && (cardAccount.ordinarySale || cardAccount.account === settings.salesAccount))
+  const cardSaleAccountOf = (line: { lineId?: string | null; lineKind?: string | null }): string | undefined =>
+    soldAsGoods && cardAccount && 'account' in cardAccount && isCardRefund(line) ? cardAccount.account : undefined
   const liabilityCardAccountOf = (line: { lineId?: string | null; lineKind?: string | null }): string | null => {
     if (!cardAccount || !isCardRefund(line)) return null
     if ('problem' in cardAccount) return ''
-    return cardAccount.account === settings.salesAccount ? null : cardAccount.account
+    return soldAsGoods ? null : cardAccount.account
   }
   const cardRefusal: { reason: string; handPost: boolean } | null = !cardAccount
     ? null
     : 'problem' in cardAccount
       ? { reason: cardAccount.problem, handPost: cardAccount.handPost === true }
-      : cardVatProblem && cardAccount.account !== settings.salesAccount
+      : cardVatProblem && !soldAsGoods
         ? { reason: withHandPostSafety('This refunds a gift card line that carries VAT, so IMS cannot credit it on the liability account. Settle this credit note by hand.'), handPost: true }
         : null
 
@@ -3409,7 +3421,7 @@ async function queueRefundAccountingActions(input: {
         unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
         // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
         ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
-        accountCode: liabilityCardAccountOf(line) ?? noVatFeeAccountOf(line) ?? (line.lineKind === 'shipping'
+        accountCode: liabilityCardAccountOf(line) ?? cardSaleAccountOf(line) ?? noVatFeeAccountOf(line) ?? (line.lineKind === 'shipping'
           ? (settings.shippingAccount || settings.salesAccount)
           : line.lineKind === 'discount'
             ? (settings.discountAccount || settings.salesAccount)

@@ -132,6 +132,8 @@ export type PostedInvoiceTaxCodes = {
   giftCardsOnNoVat: boolean
   /** The accounts those gift card lines were posted to: a refunded card goes back to the account the invoice used, whatever the setting says now. */
   giftCardAccounts?: ReadonlyArray<string>
+  /** The invoice's lines as recorded: a refunded card the invoice did not mark as one is credited on the account its line has here. */
+  recordedLines?: ReadonlyArray<unknown>
   /** The order lines that invoice carried that way (`withGiftCardLines`, filled by the reader only), or a webshop order's stamped gift card lines (`withStampedGiftCardLines`): credited as No VAT. */
   giftCardLineIds?: ReadonlySet<string>
   /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
@@ -270,6 +272,7 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
     ambiguousRateIds,
     noVatFeeLines: noVatFeeLinesOf(record.lines),
     giftCardAccounts: giftCardAccountsOf(record.lines),
+    recordedLines: record.lines,
     giftCardsOnNoVat: record.lines.some((line) => {
       const l = line as { noTaxKind?: unknown; taxType?: unknown } | null
       return l?.noTaxKind === 'gift-card-no-tax' && l.taxType === NO_VAT
