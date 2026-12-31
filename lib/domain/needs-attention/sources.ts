@@ -1,6 +1,7 @@
 import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
 import { WMS_PUSH_INBOX_WHERE } from '@/lib/domain/wms/push-recovery-affordance'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
+import type { SyncConnectors } from './sync-sections'
 
 /**
  * The WHERE clauses behind the categories the bell announces, stated once so the dashboard count and
@@ -65,6 +66,7 @@ export async function countNonInboxCategories(deps: SourceDeps): Promise<{
   failedAccounting: number
   receiptReviews: number
   stockDiscrepancies: number
+  connectors: SyncConnectors
 }> {
   const [connector, wms] = await Promise.all([deps.activeAccountingConnector(), deps.activeWmsConnector()])
   const [failedAccounting, receiptReviews, stockDiscrepancies] = await Promise.all([
@@ -72,7 +74,7 @@ export async function countNonInboxCategories(deps: SourceDeps): Promise<{
     wms ? deps.db.wmsInboundReceiptEvent.count({ where: receiptReviewWhere(wms) }) : Promise.resolve(0),
     wms ? deps.db.wmsStockDiscrepancy.count({ where: stockDiscrepancyWhere(wms) }) : Promise.resolve(0),
   ])
-  return { failedAccounting, receiptReviews, stockDiscrepancies }
+  return { failedAccounting, receiptReviews, stockDiscrepancies, connectors: { accounting: connector, wms } }
 }
 
 export type AnnouncedCategoryKey = 'wmsPushBlocked' | 'refundParks' | 'failedAccounting' | 'receiptReviews' | 'stockDiscrepancies'
