@@ -32,7 +32,7 @@ lines AS (
 order_figures AS (
   SELECT o.id, o."createdAt" AS old_at, coalesce(o."externalCreatedAt", o."createdAt") AS new_at,
          o."totalBase" AS total, o."taxBase" AS vat, o."shippingBase" AS shipping,
-         o."totalBase" + CASE WHEN o."fxRateToBase" > 0 THEN round(o."storeCreditForeign" / o."fxRateToBase", 4) ELSE 0 END AS total_with_credit,
+         o."totalBase" + CASE WHEN o."storeCreditAssessment" = 'ASSESSED' AND o."storeCreditForeign" > 0 AND o."fxRateToBase" > 0 THEN round(o."storeCreditForeign" / o."fxRateToBase", 4) ELSE 0 END AS total_with_credit,
          coalesce(sum(l."totalBase") FILTER (WHERE l.is_fee), 0) AS fees,
          coalesce(sum(l."totalBase") FILTER (WHERE NOT l.is_fee), 0) AS stored_goods,
          coalesce(sum(l."totalBase"), 0) AS all_lines,
@@ -40,7 +40,7 @@ order_figures AS (
          coalesce(sum(l."totalBase") FILTER (WHERE l."productId" IS NOT NULL OR l.is_deleted), 0) AS goods_lines,
          coalesce(sum(l."cogsBase"), 0) AS cost
   FROM invoiced o LEFT JOIN lines l ON l."orderId" = o.id
-  GROUP BY o.id, o."createdAt", o."externalCreatedAt", o."totalBase", o."taxBase", o."shippingBase", o."storeCreditForeign", o."fxRateToBase"
+  GROUP BY o.id, o."createdAt", o."externalCreatedAt", o."totalBase", o."taxBase", o."shippingBase", o."storeCreditForeign", o."storeCreditAssessment", o."fxRateToBase"
 ),
 orders AS (
   SELECT *, total_with_credit - vat - shipping - fees AS goods FROM order_figures

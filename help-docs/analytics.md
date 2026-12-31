@@ -220,6 +220,7 @@ These rules hold for the dashboard, Sales Analytics, Customer Mix, Gross Margin,
 - **Duty and fees charged to customers** (import duty, EU duty, EU customs fees) are not sales. They are left out of revenue, profit and margin and shown as one separate amount.
 - **Net revenue** is revenue less the goods refunded, excluding VAT. Refunded shipping, duty and fees are not taken from it. A refund recorded including VAT is converted with the VAT stored on the order; where the stored figures do not allow that, it is not subtracted and the net figure reads "at most ...".
 - **Reconciling to the orders.** On Sales Analytics, revenue + shipping + duty and fees + VAT equals the order totals.
+- **Store credit.** An order paid partly with store credit counts at its full value only where the shop import assessed the credit. Credit that is held for review, or was never assessed, is not counted, so such an order counts at what was left to pay.
 - **Deleted shop products** appear as "Deleted product: <name>", with no SKU. A shop line that IMS could not match to any product reads the same way. They are sales.
 
 `scripts/sql/sales-report-before-after.sql` prints the old and new figures for a period side by side. It only reads. A technical administrator runs it on the server.

@@ -9,7 +9,7 @@ const goods = { productId: 'p1', sku: 'A', externalLineItemId: 1, wclcFeeKind: n
 const deleted = { productId: null, sku: 'wc-42', externalLineItemId: 2, wclcFeeKind: null, totalBase: 50 }
 const fee = { productId: null, sku: null, externalLineItemId: null, wclcFeeKind: null, totalBase: 15 }
 /** Goods 150 less a 15 order discount, 15 duty, 8 shipping, 20 % VAT on goods and shipping. */
-const order = { totalBase: '186.6', taxBase: '28.6', shippingBase: 8, lines: [goods, deleted, fee] }
+const order = { totalBase: '186.6', taxBase: '28.6', shippingBase: 8, lines: [goods, deleted, fee], storeCreditForeign: 0, storeCreditAssessment: null }
 
 test('a fee line is not a sale; a deleted shop product is', () => {
   assert.equal(isFeeLine(fee), true)
@@ -26,6 +26,23 @@ test('an order splits into goods, shipping, duty and fees and VAT, which add bac
   assert.equal(split.goods.add(split.shipping).add(split.fees).add(split.vat).toString(), '186.6')
   assert.equal(split.lineGoods.reduce((sum, value) => sum.add(value)).toString(), '135')
   assert.equal(split.lineGoods[2]!.toString(), '0')
+})
+
+test('store credit is a payment of the order only where the import assessed it', () => {
+  // 120 of goods: 70 left to pay, 50 of credit in an order currency at 2 to the base, so 25 in base.
+  const paid = { totalBase: 95, taxBase: 0, lines: [{ ...goods, totalBase: 120 }], storeCreditForeign: 50, fxRateToBase: 2 }
+  assert.equal(orderSplit({ ...paid, storeCreditAssessment: 'ASSESSED' }).total.toString(), '120')
+  for (const storeCreditAssessment of ['REVIEW_REQUIRED', null]) {
+    const split = orderSplit({ ...paid, storeCreditAssessment })
+    assert.equal(split.total.toString(), '95')
+    assert.equal(split.goods.toString(), '95')
+  }
+  // Never run: a query that leaves the assessment out must not type-check.
+  const unselected = () => {
+    // @ts-expect-error -- `storeCreditAssessment` is required
+    orderSplit(paid)
+  }
+  assert.ok(unselected)
 })
 
 test('refunds are taken to the basis asked for from stored figures only', () => {

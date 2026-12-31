@@ -391,7 +391,8 @@ type SalesOrderRow = {
   customerEmail: string | null
   createdAt: Date
   externalCreatedAt?: Date | null
-  storeCreditForeign?: DecimalInput | null
+  storeCreditForeign: DecimalInput | null
+  storeCreditAssessment: string | null
   fxRateToBase?: DecimalInput | null
   expectedDelivery: Date | null
   paidAt: Date | null
@@ -705,6 +706,7 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
       createdAt: true,
       externalCreatedAt: true,
       storeCreditForeign: true,
+      storeCreditAssessment: true,
       fxRateToBase: true,
       expectedDelivery: true,
       paidAt: true,
@@ -764,6 +766,7 @@ async function loadSalesOrdersByIds(client: SalesFulfillmentAnalyticsClient, ord
       createdAt: true,
       externalCreatedAt: true,
       storeCreditForeign: true,
+      storeCreditAssessment: true,
       fxRateToBase: true,
       expectedDelivery: true,
       paidAt: true,

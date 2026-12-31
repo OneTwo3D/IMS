@@ -50,7 +50,7 @@ test('sales, returns and front page reports use the shop dates and state goods e
   const orderIds: string[] = []
 
   type Line = { productId?: string | null; sku?: string | null; description: string; qty?: number; total: number; externalLineItemId?: number | null }
-  const order = async (input: { shopAt: string | null; createdAt?: string; total: number; vat?: number; shipping?: number; currency?: string; rate?: number; customer: string; lines: Line[] }) => {
+  const order = async (input: { shopAt: string | null; createdAt?: string; total: number; vat?: number; shipping?: number; currency?: string; rate?: number; customer: string; lines: Line[]; credit?: number; assessment?: 'ASSESSED' | 'REVIEW_REQUIRED' }) => {
     const rate = input.rate ?? 1
     const row = await db.salesOrder.create({
       data: {
@@ -60,6 +60,8 @@ test('sales, returns and front page reports use the shop dates and state goods e
         status: 'COMPLETED',
         customerName: `${input.customer} ${run}`,
         currency: input.currency ?? 'GBP',
+        storeCreditForeign: (input.credit ?? 0) * rate,
+        storeCreditAssessment: input.assessment,
         fxRateToBase: rate,
         subtotalForeign: (input.total - (input.vat ?? 0) - (input.shipping ?? 0)) * rate,
         shippingForeign: (input.shipping ?? 0) * rate,
@@ -220,6 +222,24 @@ test('sales, returns and front page reports use the shop dates and state goods e
     near(front.kpi.netSalesCurrent, 315, 'front page net sales')
     near(front.kpi.dutyAndFeesCurrent, 15, 'front page duty and fees')
     near(front.kpi.shippingCurrent, 8, 'front page shipping')
+
+    // ---- Store credit counts only where the import assessed it. Three orders of March 2011, each goods 100, 60 left to pay, 40 of credit:
+    // assessed = 100 sold; held for review and never assessed = 60 each. 220 in all.
+    const credit = { total: 60, credit: 40, customer: 'Credit' }
+    const paid = await order({ ...credit, shopAt: '2011-03-10T10:00:00Z', assessment: 'ASSESSED', lines: [{ productId: productB.id, description: 'assessed', total: 100 }] })
+    await order({ ...credit, shopAt: '2011-03-11T10:00:00Z', assessment: 'REVIEW_REQUIRED', lines: [{ productId: productB.id, description: 'held', total: 100 }] })
+    await order({ ...credit, shopAt: '2011-03-12T10:00:00Z', lines: [{ productId: productB.id, description: 'never assessed', total: 100 }] })
+    const March = { dateFrom: '2011-03-01', dateTo: '2011-03-31', pageSize: 500 }
+    near((await reports.getSalesAnalyticsReport(March)).totals.revenue, 220, 'sales analytics, store credit')
+    near((await reports.getCustomerAnalyticsReport(March)).totals.revenueBase, 220, 'customer mix, store credit')
+    near((await salesStats.getProductSalesStats('2011-03-01', '2011-03-31')).summary.totalNetRevenue, 220, 'sales statistics, store credit')
+    near((await dashboard.getDashboardData('custom', 'previous_year', '2011-03-01', '2011-03-31')).kpi.netSalesCurrent, 220, 'front page, store credit')
+    // Gross Margin loads its orders by their cost entries.
+    await db.$transaction(async (tx) => {
+      const layer = await tx.costLayer.create({ data: { productId: productB.id, warehouseId: warehouse.id, receivedQty: 1, remainingQty: 0, unitCostBase: 2 } })
+      await tx.stockMovement.create({ data: { type: 'SALE_DISPATCH', productId: productB.id, qty: 1, fromWarehouseId: warehouse.id, referenceType: 'SalesOrder', referenceId: paid.id, createdAt: at('2011-03-13T10:00:00Z'), cogsEntries: { create: { costLayerId: layer.id, qty: 1, unitCostBase: 2, totalCostBase: 2, createdAt: at('2011-03-13T10:00:00Z') } } } })
+    })
+    near((await reports.getMarginAnalyticsReport(March)).totals.revenueBase, 100, 'gross margin, store credit')
 
     // ---- The backfill: dry run writes nothing; with apply it writes the shop's date and nothing else.
     await db.salesOrderRefund.update({ where: { id: r4.id }, data: { shopRefundedAt: null, externalRefundId: 990001 } })

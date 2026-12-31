@@ -4,13 +4,14 @@
  * NET REVENUE is goods sales, excluding VAT, after discounts, less refunds of goods excluding VAT. Shipping is not in it. Customer-paid duty and
  * fees are not sales and are not in it. So, for an order:
  *
- *   goods + shipping + duty and fees + VAT = order total (plus any store credit, which is a payment of it)
+ *   goods + shipping + duty and fees + VAT = order total (plus the store credit that counts as a payment of it, `countedStoreCredit`)
  *
  * Every figure comes from what is stored. A refund whose basis cannot be converted with stored figures is returned as unconverted, never converted
  * by a guessed rate, and the report says in words that its figure is "at most" the one shown.
  */
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { countedStoreCredit, type StoreCreditFacts } from '@/lib/domain/sales/refund-remaining'
 import { isMirroredFeeLine, type FeeLineCandidate } from '@/lib/domain/wms/mirrored-fee-line'
 
 const ZERO = () => new Prisma.Decimal(0)
@@ -43,17 +44,17 @@ export function lineLabel(line: { productId?: string | null; sku?: string | null
 
 export type FigureOrderLine = FeeLineCandidate & { totalBase: DecimalInput }
 
-export type FigureOrder = {
+/** `storeCreditForeign` and `storeCreditAssessment` are both required: a query that does not select them does not type-check. */
+export type FigureOrder = StoreCreditFacts & {
   totalBase: DecimalInput
   taxBase: DecimalInput
   shippingBase?: DecimalInput | null
-  storeCreditForeign?: DecimalInput | null
   fxRateToBase?: DecimalInput | null
   lines: FigureOrderLine[]
 }
 
 export type OrderSplit = {
-  /** Order total plus store credit, VAT included. */
+  /** Order total plus counted store credit, VAT included. */
   total: Decimal
   vat: Decimal
   shipping: Decimal
@@ -67,7 +68,8 @@ export type OrderSplit = {
 }
 
 function storeCreditBase(order: FigureOrder): Decimal {
-  const credit = toDecimal(order.storeCreditForeign ?? 0)
+  // The same rule as what can be refunded: credit held for review or never assessed is not an established payment.
+  const credit = countedStoreCredit(order)
   const rate = toDecimal(order.fxRateToBase ?? 1)
   return credit.isZero() || rate.lte(0) ? ZERO() : credit.div(rate).toDecimalPlaces(4)
 }

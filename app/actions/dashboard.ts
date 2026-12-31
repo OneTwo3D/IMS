@@ -378,7 +378,7 @@ export async function getDashboardData(
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true, externalCreatedAt: true,
         ...HISTORICAL_ORDER_MARKER_SELECT,
         refundStatus: true,
-        totalBase: true, subtotalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
+        totalBase: true, subtotalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { id: true, cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, taxRate: { select: { rate: true } } } },
         // o3d-iigc round 5: the refund LINES are what Best Sellers needs — the header total says

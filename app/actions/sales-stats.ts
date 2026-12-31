@@ -158,7 +158,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       ...(dateFilter ? { AND: [orderDateClause(dateFilter)] } : {}),
     },
     select: {
-      id: true, refundStatus: true, totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
+      id: true, refundStatus: true, totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
       ...HISTORICAL_ORDER_MARKER_SELECT,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },

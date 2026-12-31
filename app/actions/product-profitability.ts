@@ -216,7 +216,7 @@ export async function getProductProfitability(): Promise<{
     where: { ...INVOICED_ORDER_WHERE, AND: [orderDateClause({ gte: from, lt: to })] },
     select: {
       id: true, refundStatus: true, ...HISTORICAL_ORDER_MARKER_SELECT,
-      totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, fxRateToBase: true,
+      totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, qty: true, totalBase: true, cogsBase: true } },
       refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
