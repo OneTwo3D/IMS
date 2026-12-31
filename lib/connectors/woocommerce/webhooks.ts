@@ -443,6 +443,10 @@ async function handleOrderWebhook(payload: unknown, topic: string | null) {
       // independent reconciliation, so fail the delivery and let WC redeliver.
       failures.push('withdrawal compensation failed for a raced import — the order is live and withdrawn')
     }
+    // Unpaid with no lines: handled, no order. Acknowledged, and nothing of status or refunds runs for an order IMS does not hold.
+    if (guarded.result.leftOut) {
+      return NextResponse.json({ ok: true, skipped: 'unpaid_order_without_lines' })
+    }
     if (guarded.result.skipped) {
       await logWcOrderWebhookNotAdmitted(wcOrder, topic, guarded.result.skipped, guarded.result.configured ?? [])
       // ACK 200. WooCommerce's retries are finite and a redelivery re-hits the identical rule, so a

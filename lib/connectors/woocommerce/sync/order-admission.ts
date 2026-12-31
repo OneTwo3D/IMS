@@ -576,6 +576,11 @@ export async function drainWcOrderAdmissionRefusals(limit = 50): Promise<WcAdmis
         result.stillRefused++
         continue
       }
+      if (guarded.result.leftOut) {
+        // Admissible now, but unpaid with no lines yet: the row stays, so the order is read again (and expires like any other status refusal).
+        result.stillRefused++
+        continue
+      }
       if (guarded.result.success && guarded.result.orderId) {
         // THE REFUNDS COME WITH THE ORDER. While the order was refused (or blocked by a guard) the
         // sweeps skipped its refund read and advanced past it, and a refund webhook for an order IMS

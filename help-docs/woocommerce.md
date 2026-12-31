@@ -289,6 +289,8 @@ IMS will refuse one, and they are handled differently because only one of them c
 Previously both took the same route and neither reached the caller at all: the store showed the order
 as completed, IMS never created the shipment, the webhook was acknowledged, and nothing retried.
 
+**An order still being built in the shop.** IMS does not create an order that is unpaid (or cancelled without ever being paid) and has no lines yet, for example one a member of staff is still typing into the WooCommerce admin. It is imported, with its lines, when WooCommerce next sends or lists it with lines on it or as paid.
+
 ### Webhooks (Recommended)
 
 Webhooks deliver order changes to One Two Inventory in real-time, rather than waiting for the next poll. To set up:

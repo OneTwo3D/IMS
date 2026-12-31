@@ -107,6 +107,7 @@ import { parsePositiveIntegerEnv } from '@/lib/env'
 import { startWcIncumbentEvidence } from '@/lib/domain/incumbent-evidence/record'
 import { isWcStatus, readWcOrderStatus } from './status-mapping'
 import { readOpeningStockCutoff } from './opening-stock-cutoff'
+import { isUnpaidWcOrderWithoutLines } from './unpaid-empty-order'
 import { bookOutsideImsDespatchIfOwed, firstSeenOutsideIms, readOpeningStockCutoffIfNeeded } from './outside-ims-despatch'
 import type { WcAdmissionRefusalReason, WcManualImportNote } from './order-admission'
 import {
@@ -1216,12 +1217,16 @@ async function markPendingFxRetryLogSynced(logId: string, orderId: string): Prom
   })
 }
 
-/** A pending-FX retry row for an order an operator linked by hand: retired WITHOUT the receipt redrive `markPendingFxRetryLogSynced` runs (nothing is recorded for a hand-linked order). */
-async function retireHandLinkedFxRetryRow(logId: string): Promise<void> {
+/** A pending-FX retry row for an order IMS is not creating or updating (hand-linked, or left out): retired WITHOUT the receipt redrive `markPendingFxRetryLogSynced` runs (nothing is recorded for such an order). */
+async function retireUnimportedFxRetryRow(logId: string, note: string): Promise<void> {
   await db.shoppingSyncLog.updateMany({
     where: { id: logId, status: 'PENDING' },
-    data: { status: 'SYNCED', errorMessage: 'Linked to a sales order by hand; handled outside import', syncedAt: new Date() },
+    data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date() },
   })
+}
+
+async function retireHandLinkedFxRetryRow(logId: string): Promise<void> {
+  await retireUnimportedFxRetryRow(logId, 'Linked to a sales order by hand; handled outside import')
 }
 
 async function markPendingFxRetryLogFailed(logId: string, error: unknown): Promise<void> {
@@ -3607,6 +3612,11 @@ export type ImportWcOrderResult = {
    */
   skipped?: WcAdmissionRefusalReason
   /**
+   * HANDLED, and no order was created: an unpaid payload with no lines (unpaid-empty-order.ts). `success` is true with no `orderId`; nothing is
+   * queued, and a later delivery of the order is judged afresh.
+   */
+  leftOut?: 'unpaid_without_lines'
+  /**
    * THE OTHER HALF OF THAT SENTENCE, SAID STRUCTURALLY (o3d-batch-ret r15, Codex HIGH).
    *
    * Set when the boundary DECIDED to refuse this order and the durable by-id queue row could not
@@ -3894,6 +3904,13 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       return refuseWcOrderCreate(wcOrder, 'status_not_mapped', configured, options)
     }
     const imsStatus = statusReading.imsStatus
+    // Before anything is written (no customer, no refusal row, no FX queue entry): an unpaid order still being built in the shop.
+    if (isUnpaidWcOrderWithoutLines(wcOrder, imsStatus)) {
+      // A console note only: every save of such an order delivers it again.
+      console.info(`[wc-import] WooCommerce order ${wcOrder.id} is unpaid and has no lines; not imported yet`)
+      if (options.pendingFxRetryLogId) await retireUnimportedFxRetryRow(options.pendingFxRetryLogId, 'Unpaid order with no lines; a later delivery imports it')
+      return { success: true, leftOut: 'unpaid_without_lines' }
+    }
     // Refund state is orthogonal to the lifecycle status: never store
     // REFUNDED/PARTIALLY_REFUNDED as `status`. A refunded-at-import order keeps a base
     // lifecycle status plus a refundStatus; the allocation/invoice gates below still
@@ -5189,6 +5206,8 @@ export async function retryPendingWcOrdersWaitingForFx(
         continue
       }
       const importResult = guarded.result
+      // Left out on purpose (row already retired): counted in `attempted` only, like a hand-linked order.
+      if (importResult.leftOut) continue
       if (importResult.skipped) {
         // The FX rate arrived but the order is no longer one IMS takes on. `refuseWcOrderCreate`
         // has already retired this queue row and moved the order to the by-id admission-refusal
@@ -6005,7 +6024,7 @@ export async function syncNewWcOrders(
           }
         }
         // An order recorded as blocked or refused is NOT in IMS, so there is nothing for its refunds to attach to; the by-id drain imports it later.
-        if (mode !== 'poll' && !importResult.skipped) {
+        if (mode !== 'poll' && !importResult.skipped && !importResult.leftOut) {
           // The cursor below only advances on a clean run, and a refund list read only in part is
           // not clean: advancing past this order is what makes the missing refunds permanent, since
           // nothing here is re-driven by anything else. Recorded as an error so the cursor is HELD
