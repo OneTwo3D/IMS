@@ -972,7 +972,8 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
   const partById = new Map(partProducts.map((product) => [product.id, product]))
   // Named whatever the report is filtered to, like the bundles that cannot be split. The whole recipe is checked: a nested
   // bundle is expanded into its parts, so it is never among the parts themselves.
-  const recipeIdsBySku = new Map(parts.map((part) => [part.sale.product.sku, recipeComponentIds(part.sale.productId, graph)]))
+  const soldBundles = new Map(parts.map((part) => [part.sale.product.sku, part.sale.productId]))
+  const recipeIdsBySku = new Map([...soldBundles].map(([sku, bundleId]) => [sku, recipeComponentIds(bundleId, graph)]))
   const archived = await client.product.findMany({
     where: { id: { in: [...new Set([...recipeIdsBySku.values()].flatMap((ids) => [...ids]))] }, lifecycleStatus: 'ARCHIVED' },
     select: { id: true, sku: true, lifecycleStatus: true },
