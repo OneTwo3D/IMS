@@ -45,6 +45,8 @@ export default async function LandedCostPage({ searchParams }: { searchParams: P
       render: (row) => <ProductLink productId={row.productId} sku={row.sku} name={row.productName} />,
     },
     { key: 'supplier', label: 'Supplier', render: (row) => row.supplierName },
+    { key: 'orderDate', label: 'Order date', render: (row) => row.orderDate },
+    { key: 'basis', label: 'Cost', render: (row) => row.basis === 'received' ? 'Received' : <span className="text-muted-foreground">Expected</span> },
     { key: 'method', label: 'Method', render: (row) => row.landedCostMethod },
     { key: 'qty', label: 'Qty', align: 'right', render: (row) => row.qty, footer: report.totals.qty },
     {
@@ -75,7 +77,7 @@ export default async function LandedCostPage({ searchParams }: { searchParams: P
   return (
     <InventoryCostingReportPage
       title="Landed Cost Analysis"
-      description="Purchase-order landed cost uplift by SKU, supplier, and allocation method, including retrospective revaluation evidence."
+      description="Purchase-order landed cost uplift by SKU, supplier, and allocation method: the stock cost of what has been received and the expected cost of what is still to come."
       reportKey="landed-cost"
       filters={inventoryCostingFiltersForUi(filters)}
       filterOptions={filterOptions}

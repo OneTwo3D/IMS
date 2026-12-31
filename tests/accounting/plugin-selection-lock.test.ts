@@ -1357,6 +1357,8 @@ const DATABASE_EXECUTION_PATHS: Record<string,
   // For THIS test's property: it takes no plugin selection lock and writes no plugin key. It does take
   // COMPONENT_GRAPH_WRITE_LOCK_KEY, the same advisory lock every other writer of that graph takes, so
   // unlike most of this group it is safe beside a running app.
+  // Reads orders, receipts, cost layers, cost entries and refunds to print the supplier, landed cost and COGS reports before and after, inside one READ ONLY transaction it rolls back. It writes nothing.
+  'scripts/compare-purchase-and-cogs-reports.ts': 'operator-run-read',
   'scripts/deactivate-duplicate-bom.ts': 'operator-run-write',
   'scripts/find-aliased-purchase-bills.ts': 'operator-run-read',
   'scripts/generate-xero-demo-template.ts': 'operator-run-read',

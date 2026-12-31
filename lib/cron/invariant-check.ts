@@ -28,6 +28,7 @@ import {
   NIGHTLY_CHECK_RESULT_SETTING,
   type NightlyCheckResult,
 } from '@/lib/domain/nightly-check/result'
+import { findingsForNightlyCheck } from '@/lib/domain/accounting/ledger-comparison-not-run'
 import {
   DOMAIN_TEXT,
   HELD_EXPLANATION,
@@ -61,7 +62,8 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *    A level difference (and a foreign posting while the producer hold stands) is a warning until the operator UI lands, then critical; it notifies here meanwhile.
  *
  * A comparison with the ledger that could not run (isLedgerNotComparedCode) is counted here too, although it is INFO (see
- * ledger-comparison-not-run.ts), and is told in its own sentence instead of a count.
+ * ledger-comparison-not-run.ts), and is told in its own sentence instead of a count. allocated_inventory_check_unavailable is listed and
+ * notified only where a comparison is expected, although the report always carries it.
  *
  * Notification is on CHANGE only: a code that newly appears or whose count rises. See notifiableWarningIncreases.
  */
@@ -664,9 +666,11 @@ export async function runScheduledInvariantCheck(
     })
   }
 
+  // What the nightly check lists and notifies, which is not all the report holds (see findingsForNightlyCheck). `result` is not touched.
+  const nightlyFindings = await findingsForNightlyCheck([...(inventory?.findings ?? []), ...(accounting?.findings ?? []), ...(sales?.findings ?? [])], new Date(checkedAt))
+
   // What the list on the Sync Exceptions page shows. Written before the alert that links to it.
   if (dependencies.recordLatestResult === true) {
-    const allFindings = [...(inventory?.findings ?? []), ...(accounting?.findings ?? []), ...(sales?.findings ?? [])]
     const plain = alertFindings.filter((finding) => !(finding.domain === 'accounting' && xeroComparisonOf(finding)))
     await (dependencies.writeLatestResult ?? writeNightlyCheckResult)({
       checkedAt,
@@ -684,9 +688,9 @@ export async function runScheduledInvariantCheck(
       }),
       problemCount: plain.length,
       // A comparison that did not run is listed under "Could not be checked", not a second time as a warning.
-      warnings: Object.entries(countNotifiableWarnings(allFindings)).filter(([code]) => !isLedgerNotComparedCode(code)).map(([code, count]) => ({ code, count })),
-      notChecked: [...new Set(allFindings.map((finding) => finding.code).filter(isNotCheckedCode))],
-      notCheckedReasons: ledgerNotComparedReasons(allFindings),
+      warnings: Object.entries(countNotifiableWarnings(nightlyFindings)).filter(([code]) => !isLedgerNotComparedCode(code)).map(([code, count]) => ({ code, count })),
+      notChecked: [...new Set(nightlyFindings.map((finding) => finding.code).filter(isNotCheckedCode))],
+      notCheckedReasons: ledgerNotComparedReasons(nightlyFindings),
     })
   }
 
@@ -709,13 +713,12 @@ export async function runScheduledInvariantCheck(
   // A report that failed to run says nothing about its findings, so the baseline is only moved when all three ran:
   // otherwise a failed domain would read as "cleared" and its next successful run as "newly appeared".
   if (errors.length === 0 && inventory && accounting && sales) {
-    const allFindings = [...inventory.findings, ...accounting.findings, ...sales.findings]
     const outcome = await advanceWarningBaseline({
-      counts: countNotifiableWarnings(allFindings),
+      counts: countNotifiableWarnings(nightlyFindings),
       checkedAt,
       runId,
-      truncated: reportsWereTruncated(allFindings),
-      notComparedReasons: ledgerNotComparedReasons(allFindings),
+      truncated: reportsWereTruncated(nightlyFindings),
+      notComparedReasons: ledgerNotComparedReasons(nightlyFindings),
     })
     if (outcome.undeliverable) {
       await writeActivityLog({
@@ -725,7 +728,7 @@ export async function runScheduledInvariantCheck(
         tag: 'system',
         level: 'ERROR',
         description: `Scheduled invariant check ${runId}: named warning alert undeliverable, no active admin. The baseline was kept, so the alert is still due.`,
-        metadata: { runId, checkedAt, increases: outcome.increases, truncated: reportsWereTruncated(allFindings) },
+        metadata: { runId, checkedAt, increases: outcome.increases, truncated: reportsWereTruncated(nightlyFindings) },
         resolveUser: false,
       })
     }

@@ -2604,6 +2604,8 @@ export async function advancePoStatus(
   targetStatus: 'PO_SENT' | 'RFQ_SENT' | 'QUOTE_RECEIVED' | 'SHIPPED' | 'CLOSED',
   payload?: { trackingNumber?: string; shippingProvider?: string; marginOverrideNote?: string },
   system?: SystemImportContext,
+  /** System actor only: when the order was really placed with the supplier (a copied order). Ignored for a signed-in caller. */
+  sentAt?: Date,
 ): Promise<{ success: boolean; error?: string; notice?: string; warnings?: string[]; closedShort?: boolean }> {
   try {
     // A system-actor context (the Qoblex delta sync) replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
@@ -2642,7 +2644,7 @@ export async function advancePoStatus(
       const now = new Date()
       const data: Record<string, unknown> = { status: targetStatus }
       if (targetStatus === 'RFQ_SENT') data.rfqSentAt = now
-      if (targetStatus === 'PO_SENT') data.poSentAt = now
+      if (targetStatus === 'PO_SENT') data.poSentAt = system?.systemImportToken === SYSTEM_IMPORT && sentAt && !Number.isNaN(sentAt.getTime()) ? sentAt : now
       if (targetStatus === 'SHIPPED') {
         if (payload?.trackingNumber) data.trackingNumber = payload.trackingNumber
         if (payload?.shippingProvider) data.shippingProvider = payload.shippingProvider
@@ -3470,6 +3472,8 @@ export async function receivePurchaseOrder(
           poId: id,
           reference: receiptRef,
           notes: notes || null,
+          // A copied receipt is booked after the goods arrived: the arrival instant is kept beside the booking date, for reports.
+          ...(system?.systemImportToken === SYSTEM_IMPORT && options?.receiptAt && receiptInstant === options.receiptAt ? { arrivedAt: receiptInstant } : {}),
           // Ties the receipt to the request that booked it, so a repeat is matched against this receipt and no other.
           ...(idempotencyToken ? { externalKey: manualReceiptKey(idempotencyToken) } : {}),
           ...(fxValuation ? { fxRateToBase: fxValuation.storedRateToBase, fxRateSource: fxValuation.source } : {}),

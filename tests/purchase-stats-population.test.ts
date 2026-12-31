@@ -75,8 +75,11 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       wmsAsnLineMap: { findMany: async (args: unknown) => { asnReads.push(args); return asnRows } },
+      costLayer: { findMany: async () => [] },
       purchaseOrder: {
-        findMany: async ({ where }: { where: WhereShape }) => {
+        findMany: async ({ where }: { where: WhereShape & { id?: { in: string[] } } }) => {
+          // The second read, for the orders' landed costs, asks by id.
+          if (where.id) return ALL_POS.filter((p) => where.id!.in.includes(p.id))
           lastWhere = where
           return ALL_POS.filter((p) => matchesWhere(where, p))
         },
@@ -137,7 +140,7 @@ test('Incoming leaves out units the warehouse stock sync already booked in, with
     assert.equal(bySku.get('SHIPPED')!.incomingQty, 10, 'a credit already folded into qtyReceived counts once, through qtyReceived')
     assert.equal(bySku.get('PARTIAL')!.incomingQty, 0, 'more booked in than ordered floors at 0')
     assert.equal(bySku.get('CLOSED-SENT')!.incomingQty, 0)
-    assert.equal(asnReads.length, 1, 'batched')
+    assert.equal(asnReads.length, 2, 'batched: one read for the quantities and one for the landed costs, never one per line')
   } finally {
     asnRows = []
   }
@@ -152,13 +155,16 @@ test('COMMITTED_PURCHASE_ORDER_WHERE excludes CANCELLED and CLOSED-without-order
 test('units closed as missing are left out of the ordered quantity, the goods value and the landed total', async () => {
   const getPurchaseProductStats = await loadStats()
   // 10 at 10, 2 closed, freight 16 on the 8 that arrive: landed 12 each.
-  const line = ALL_POS.find((p) => p.id === 'po-SENT')!.lines[0]!
+  const order = ALL_POS.find((p) => p.id === 'po-SENT')! as ReturnType<typeof po> & { freightCostLines?: unknown[] }
+  const line = order.lines[0]!
   const before = { ...line }
-  Object.assign(line, { qtyClosedShort: 2, landedUnitCostBase: 12 })
+  Object.assign(line, { qtyClosedShort: 2, unitCostBase: 10 })
+  order.freightCostLines = [{ id: 'freight', amountBase: 16, distributionMethod: 'BY_VALUE' }]
   try {
     const row = (await getPurchaseProductStats()).find((r) => r.sku === 'SENT')!
     assert.deepEqual([row.qtyOrdered, row.totalBase, row.landedCostBase, row.avgUnitCostBase, row.incomingQty], [8, 80, 96, 10, 8])
   } finally {
     Object.assign(line, before)
+    delete order.freightCostLines
   }
 })

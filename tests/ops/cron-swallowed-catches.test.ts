@@ -19,6 +19,7 @@ const FAILURE_LIKE = /fail|error|dead|conflict|park|unresolved|reject|quarantin|
 
 /** "<file>::<innermost named function>" -> how many flagged catch clauses it holds and why each is safe. */
 const JUSTIFIED: Record<string, { count: number; reason: string }> = {
+  "lib/connectors/mintsoft/sync/product-discontinue-jobs.ts::processMintsoftProductDiscontinueJobs": { count: 1, reason: "the failure IS the result: a thrown attempt becomes a retry verdict, recorded on the job's row, counted in retried, added to errors (which fails the run) and written as a WARNING activity entry" },
   "lib/domain/product-master/settings.ts::getOnceImsGroups": { count: 1, reason: "not a failure of a run: a stored value that cannot be read counts as every group, the careful answer, and only the product import (no cron route) asks for it; the module is in the graph for its master map" },
   "lib/domain/product-master/translate/draft.ts::book": { count: 1, reason: "not a lost failure: where a spend entry cannot be booked the reservation stands, which is the higher figure, so the budget is never understated; the paid answer is kept and the failure is counted in the run's summary as unbooked" },
   "lib/products/status-change-effects.ts::attempt": { count: 1, reason: "runs AFTER the status change has committed: a follow-up that could not be queued is written as a WARNING activity entry on the parent, and throwing would report a saved status as failed and stop the archive run or shop import halfway" },

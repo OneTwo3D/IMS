@@ -182,11 +182,11 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     })) > 0
   }
 
-  async function ensureSent(poId: string, status: string): Promise<string | null> {
+  async function ensureSent(poId: string, status: string, orderedAt?: Date): Promise<string | null> {
     if (status === 'PO_SENT' || status === 'SHIPPED' || status === 'PARTIALLY_RECEIVED') return null
     if (status !== 'DRAFT' && status !== 'RFQ_SENT' && status !== 'QUOTE_RECEIVED') return `the IMS purchase order is ${status}, so it cannot be sent or received against`
     const { advancePoStatus } = await import('@/app/actions/purchase-orders')
-    const sent = await advancePoStatus(poId, 'PO_SENT', undefined, system)
+    const sent = await advancePoStatus(poId, 'PO_SENT', undefined, system, orderedAt)
     return sent.success ? null : `could not send the IMS purchase order: ${sent.error ?? 'refused'}`
   }
 
@@ -342,7 +342,8 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       // An order that matches and has been received (or closed, billed, returned) since is past being sent: it is only recorded.
       const movedOn = ['RECEIVED', 'CLOSED', 'INVOICED', 'PARTIALLY_RETURNED', 'RETURNED'].includes(po.status)
       if (!movedOn) {
-        const blocked = await ensureSent(po.id, po.status)
+        // The order's date is the Qoblex order's, not the time of this copy.
+        const blocked = await ensureSent(po.id, po.status, typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined)
         if (blocked) return fail(blocked)
       }
       const totalNote = await orderTotalNote(po.id, rec)

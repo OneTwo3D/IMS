@@ -469,6 +469,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'The status job drain pushes the cancelled, on-hold or processing (hold release) status.'),
   d('lib/connectors/woocommerce/sync/order-status.ts::pushImsStatusToWc::wcPut#1', 'woocommerce', 'order.status', 'direct-write', 'required',
     'PUTs the order status onto the WooCommerce order.'),
+  d('lib/connectors/mintsoft/sync/product-discontinue-jobs.ts::scheduleMintsoftProductDiscontinue::enqueueIntegrationOutbox#1', 'mintsoft', 'product.discontinue', 'queue-producer', 'not-applicable',
+    'Enqueues mintsoft/product.discontinue inside the transaction that changes a product status (archived, or back from it).'),
   d('lib/connectors/woocommerce/sync/product-status-jobs.ts::scheduleWcProductStatus::enqueueIntegrationOutbox#1', 'woocommerce', 'product.status', 'queue-producer', 'not-applicable',
     'Enqueues woocommerce/product.status inside the transaction that changes a product status (archived, or back from it).'),
   d('lib/connectors/woocommerce/sync/product-status-jobs.ts::write::wcPut#1', 'woocommerce', 'product.status', 'direct-write', 'not-applicable',

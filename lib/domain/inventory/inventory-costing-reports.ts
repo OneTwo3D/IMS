@@ -15,7 +15,10 @@ import { getOnHandAsOf, type OnHandAsOfRow } from '@/lib/domain/inventory/get-on
 import { businessDayWindow } from '@/lib/domain/inventory/inventory-snapshot'
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
 import { calculateInventoryTurnover, normalizeVelocityWindow } from '@/lib/domain/inventory/velocity'
-import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { currencyMinorUnit, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { bundleLineRevenue, bundleUnitKey, loadBundleLines, type BundleLine } from '@/lib/domain/inventory/cogs-bundle-loader'
+import { splitByCost, type BundleSplitUnit } from '@/lib/domain/inventory/cogs-bundle-split'
+import { loadPoLineReportCosts } from '@/lib/domain/purchasing/po-line-report-costs'
 import { dateOnly as utcDateOnly, parseDateOnly as parseUtcDateOnly, subtractUtcDays } from '@/lib/domain/math/date-window'
 import { londonPeriod } from '@/lib/domain/math/london-period'
 import { assertSourceLimit, SourceScanTooLargeError, sourceLimitNotice } from '@/lib/security/source-scan-error'
@@ -143,6 +146,9 @@ export type CogsReportRow = {
   warehouseCode: string | null
   customerName: string | null
   channel: string | null
+  /** Set on a product row whose units were dispatched as components of this bundle; its revenue is its share of the bundle's. */
+  bundleSku: string | null
+  bundleName: string | null
   /**
    * EVERY FIGURE ON THIS ROW IS AN `ExactFigure`, UNROUNDED (o3d-rv4a r5, Codex round 5 HIGH). The page
    * rounds each one once to the base currency's digits and the CSV rounds each one once to its own
@@ -288,10 +294,12 @@ export type LandedCostReportRow = {
   poReference: string
   supplierName: string
   status: string
-  /** The UTC instant the PO was created. Operators read `createdDate`: a UTC instant near midnight reads as the wrong day in BST. */
-  createdAt: string
-  /** The LONDON business day the PO was created (YYYY-MM-DD): the day the Landed Cost window filtered on. */
-  createdDate: string
+  /** The UTC instant the order was placed (entered, if never placed). Operators read `orderDate`. */
+  orderedAt: string
+  /** The LONDON business day of `orderedAt` (YYYY-MM-DD): the day the Landed Cost window filtered on. */
+  orderDate: string
+  /** `received`: cost from the stock cost layers. `expected`: not yet received, costed as a receipt would cost it. */
+  basis: 'received' | 'expected'
   productId: string
   sku: string
   productName: string
@@ -366,15 +374,13 @@ type SalesOrderRevenueRow = {
 
 type LandedCostLineRow = {
   id: string
-  qty: DecimalInput
-  unitCostBase: DecimalInput
-  landedUnitCostBase: DecimalInput
   product: ProductMeta
   po: {
     id: string
     reference: string
     status: string
     createdAt: Date
+    poSentAt: Date | null
     landedCostMethod: LandedCostMethod
     supplier: { name: string }
   }
@@ -445,6 +451,10 @@ export type CogsAggregationInput = {
    * back to the quantity dispatched inside the window, which books the WHOLE line in every window.
    */
   revenueQty?: DecimalInput | null
+  /** The bundle this unit was dispatched for (its component), if any. */
+  bundle?: { productId: string; sku: string; name: string } | null
+  /** A bundle component's share of the bundle line's revenue and credit, already split (cogs-bundle-split.ts). Takes the place of `revenueBase`. */
+  bundleShare?: { revenue: ExactFigure; credit: ExactCredit | null } | null
 }
 
 export type LandedCostAggregationInput = {
@@ -458,6 +468,10 @@ type ProductWhere = Prisma.ProductWhereInput
 type InventoryTurnoverReportClient = Pick<typeof db, 'cogsEntry' | 'inventorySnapshot'>
 type ReportOptions = {
   paginate?: boolean
+  /** false: the figures as before bundles were split, for the before-and-after comparison script only. */
+  bundleSplit?: boolean
+  /** false: leave the COGS ledger comparison out (it can ask the accounting system for a balance), for the same script. */
+  glComparison?: boolean
   client?: InventoryTurnoverReportClient
 }
 
@@ -853,6 +867,8 @@ function missingCogsGlMovementResult(
 }
 
 function cogsGroupKey(input: CogsAggregationInput, groupBy: CogsGroupBy): string {
+  // A component sold inside a bundle is never mixed with the same product sold on its own.
+  if (groupBy === 'product' && input.bundle) return `${input.productId}|bundle:${input.bundle.productId}`
   switch (groupBy) {
     case 'category': return input.categoryName ?? 'Uncategorised'
     case 'warehouse': return input.warehouseId ?? 'unknown-warehouse'
@@ -1180,6 +1196,8 @@ export function aggregateCogsReport(
     unkeyedRevenue: ExactFigure
     qtyByRevenueKey: Map<string, ExactFigure>
     movementIds: Set<string>
+    bundleRevenue: ExactFigure[]
+    bundleCredit: ExactCredit[]
   }>()
 
   for (const input of inputs) {
@@ -1192,10 +1210,15 @@ export function aggregateCogsReport(
       unkeyedRevenue: ExactFigure.zero(),
       qtyByRevenueKey: new Map<string, ExactFigure>(),
       movementIds: new Set<string>(),
+      bundleRevenue: [] as ExactFigure[],
+      bundleCredit: [] as ExactCredit[],
     }
     existing.qty = existing.qty.add(ExactFigure.of(input.qty))
     existing.cogsBase = existing.cogsBase.add(ExactFigure.of(input.cogsBase))
-    if (input.revenueBase == null) {
+    if (input.bundleShare) {
+      existing.bundleRevenue.push(input.bundleShare.revenue)
+      if (input.bundleShare.credit) existing.bundleCredit.push(input.bundleShare.credit)
+    } else if (input.revenueBase == null) {
       existing.revenueCaptured = false
     } else if (input.revenueKey) {
       existing.qtyByRevenueKey.set(input.revenueKey, (existing.qtyByRevenueKey.get(input.revenueKey) ?? ExactFigure.zero()).add(ExactFigure.of(input.qty)))
@@ -1234,8 +1257,8 @@ export function aggregateCogsReport(
       // split. Two halves of one subtraction have to be on one denominator: allocating revenue by
       // quantity share while charging every group the whole credit would understate margin by the
       // credit once per extra group — the mirror of the double-count scjz.50 fixed for revenue.
-      const shares: ExactFigure[] = [group.unkeyedRevenue]
-      const creditShares: ExactCredit[] = []
+      const shares: ExactFigure[] = [group.unkeyedRevenue, ...group.bundleRevenue]
+      const creditShares: ExactCredit[] = [...group.bundleCredit]
       for (const [revKey, groupQty] of group.qtyByRevenueKey) {
         const line = lineRevenueByKey.get(revKey)
         if (!line) continue
@@ -1303,6 +1326,8 @@ export function aggregateCogsReport(
         warehouseCode: groupBy === 'warehouse' ? group.first.warehouseCode : null,
         customerName: groupBy === 'customer' ? group.first.customerName : null,
         channel: groupBy === 'channel' ? group.first.channel : null,
+        bundleSku: groupBy === 'product' ? group.first.bundle?.sku ?? null : null,
+        bundleName: groupBy === 'product' ? group.first.bundle?.name ?? null : null,
         qty: group.qty,
         cogsBase: group.cogsBase,
         // Unrounded. Each figure is rounded once, where it is shown, toward ITS OWN bound — and the
@@ -1693,6 +1718,8 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
   /** The same denominator per sales line, for the line-level revenue key (`L:<lineId>`). */
   qtyByLineId: Map<string, Decimal>
   orderMetaById: Map<string, { customerName: string | null; channel: string | null }>
+  /** Units refunded per sales line. */
+  refundedByLine: Map<string, Decimal>
 }> {
   const rows: SalesOrderRevenueRow[] = orderIds.length === 0
     ? []
@@ -1768,7 +1795,7 @@ async function loadRevenueByOrderProduct(orderIds: string[]): Promise<{
   for (const [key, sum] of exactQtyByOrderProduct) qtyByOrderProduct.set(key, toDecimal(sum.exactString()))
   const qtyByLineId = new Map<string, Decimal>()
   for (const [id, qty] of qtyByLineExact) qtyByLineId.set(id, toDecimal(qty.exactString()))
-  return { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById }
+  return { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById, refundedByLine }
 }
 
 /**
@@ -2033,6 +2060,66 @@ export function emptyCogsReportForSourceLimit(filters: InventoryCostingFilters, 
 }
 
 /**
+ * Give each bundle component row its share of its bundle line's revenue and credit. A credit that names the bundle's product but no line goes to the
+ * first line of that product in the order. The amounts are split by (component, warehouse), and the first row of each takes its share.
+ */
+async function shareBundleLines(
+  inputs: CogsAggregationInput[],
+  bundleLineIdByRow: Array<string | null>,
+  lines: BundleLine[],
+  refundedByLine: Map<string, Decimal>,
+  credits: CogsCreditInput,
+): Promise<void> {
+  if (lines.length === 0) return
+  const places = currencyMinorUnit(await getBaseCurrencyCode()).decimalPlaces()
+  for (const line of lines) {
+    const revenue = bundleLineRevenue(line, cogsRevenueDenominatorQty({ ordered: line.orderedQty, refunded: refundedByLine.get(line.lineId), shipped: line.shippedQty }))
+    const keys = [`L:${line.lineId}`, revenueKey({ orderId: line.orderId, productId: line.productId })]
+    const found = keys.flatMap((key) => {
+      const credit = credits.byRevenueKey.get(key)
+      credits.byRevenueKey.delete(key)
+      return credit ? [credit] : []
+    })
+    const credit = found.length > 0 ? sumExactCredits(found) : null
+    const revenueShares = splitByCost(line.units, revenue, places)
+    const creditShares = credit ? splitExactCredit(credit, line.units, places) : null
+    const given = new Set<string>()
+    inputs.forEach((input, index) => {
+      if (bundleLineIdByRow[index] !== line.lineId) return
+      const key = bundleUnitKey(input.productId, input.warehouseId)
+      const first = !given.has(key)
+      given.add(key)
+      input.bundleShare = {
+        revenue: (first ? revenueShares.get(key) : undefined) ?? ExactFigure.zero(),
+        credit: (first ? creditShares?.get(key) : undefined) ?? null,
+      }
+    })
+  }
+}
+
+/** Each basis of a credit split the same way as the revenue; its positive and negative entries separately, so no bound changes sign. */
+function splitExactCredit(credit: ExactCredit, units: BundleSplitUnit[], places: number): Map<string, ExactCredit> {
+  const part = (total: ExactFigure, positive: ExactFigure) => {
+    const positives = splitByCost(units, positive, places)
+    const negatives = splitByCost(units, total.sub(positive), places)
+    return new Map(units.map((unit) => [unit.key, { total: positives.get(unit.key)!.add(negatives.get(unit.key)!), positive: positives.get(unit.key)! }]))
+  }
+  const net = part(credit.net, credit.netPositive)
+  const gross = part(credit.gross, credit.grossPositive)
+  const unknown = part(credit.unknown, credit.unknownPositive)
+  return new Map(units.map((unit) => [unit.key, {
+    net: net.get(unit.key)!.total,
+    netPositive: net.get(unit.key)!.positive,
+    gross: gross.get(unit.key)!.total,
+    grossPositive: gross.get(unit.key)!.positive,
+    unknown: unknown.get(unit.key)!.total,
+    unknownPositive: unknown.get(unit.key)!.positive,
+    netBasisComplete: credit.netBasisComplete,
+    grossBasisComplete: credit.grossBasisComplete,
+  }]))
+}
+
+/**
  * The COGS period, resolved by the SAME function the Gross Margin (sales analytics) report uses, so the two agree for every input: the default is the 30 London days
  * ending London today (not 31), a From after the To collapses to the To day, and a To-only request whose default From is later than the To collapses the same way.
  */
@@ -2114,11 +2201,20 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   const sourceOrderIds = rows
     .map((row) => row.movement.referenceType === 'SalesOrder' ? row.movement.referenceId : null)
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
-  const { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById } = await loadRevenueByOrderProduct(sourceOrderIds)
+  const { invoicedOrderIds, revenueByOrderProduct, qtyByOrderProduct, qtyByLineId, orderMetaById, refundedByLine } = await loadRevenueByOrderProduct(sourceOrderIds)
+  // A dispatch of a product other than its sales line's is a bundle component: the line's value is split over the components (below), and these
+  // rows take no part in the matching of the other rows, so a component also sold on its own line is not mixed with it.
+  const bundleLineIdByRow = rows.map((row) => {
+    const link = row.movement.shipmentLine
+    if (options.bundleSplit === false || !link?.line.productId || link.line.productId === row.movement.product.id) return null
+    return link.lineId
+  })
+  const bundleLines = new Map((await loadBundleLines([...new Set(bundleLineIdByRow.filter((id): id is string => id != null))], from, toExclusive))
+    .map((line) => [line.lineId, line]))
   const resolvedRevenue = resolveCogsRevenueKeys(
-    rows.map((row) => ({
+    rows.map((row, index) => ({
       // Revenue (including the shipment-line link, which carries its own line total) only for invoiced orders.
-      orderId: row.movement.referenceType === 'SalesOrder' && row.movement.referenceId != null && invoicedOrderIds.has(row.movement.referenceId) ? row.movement.referenceId : null,
+      orderId: !bundleLineIdByRow[index] && row.movement.referenceType === 'SalesOrder' && row.movement.referenceId != null && invoicedOrderIds.has(row.movement.referenceId) ? row.movement.referenceId : null,
       productId: row.movement.product.id,
       shipmentLine: row.movement.shipmentLine
         ? {
@@ -2139,7 +2235,9 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
     const orderId = row.movement.referenceType === 'SalesOrder' ? row.movement.referenceId : null
     const meta = orderId ? orderMetaById.get(orderId) : undefined
     const { revenueKey: key, revenueBase, revenueQty } = resolvedRevenue[index]!
+    const bundleLine = bundleLineIdByRow[index] ? bundleLines.get(bundleLineIdByRow[index]!) : undefined
     return {
+      bundle: bundleLine ? { productId: bundleLine.productId, sku: bundleLine.sku, name: bundleLine.name } : null,
       id: row.movement.id,
       qty: row.qty,
       cogsBase: row.totalCostBase,
@@ -2164,6 +2262,10 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
     loadCogsRefundLines(creditFrom, creditToExclusive),
     cogsRefundProductScope(filters),
   ])
+  // The bundle lines that have revenue in this view, and the keys their refunds arrive under.
+  const sharedLines = [...bundleLines.values()]
+    .filter((line) => invoicedOrderIds.has(line.orderId))
+    .sort((a, b) => (a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0))
   // ONLY the keys that actually carry revenue. A key whose revenue could not be resolved holds no
   // figure for a credit to reduce, so credit naming it belongs in the off-report buckets, not on a
   // row that would then publish a bounded number it never computed.
@@ -2172,7 +2274,11 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       .filter((resolved) => resolved.revenueKey != null && resolved.revenueBase != null)
       .map((resolved) => resolved.revenueKey!),
   )
-  const credits = resolveCogsRefundCreditKeys(refundLines, reportRevenueKeys, productScope)
+  for (const line of sharedLines) reportRevenueKeys.add(`L:${line.lineId}`).add(revenueKey({ orderId: line.orderId, productId: line.productId }))
+  // A view filtered to a component still takes that component's share of the bundle's refunds.
+  const scope = productScope ? new Set([...productScope, ...sharedLines.map((line) => line.productId)]) : null
+  const credits = resolveCogsRefundCreditKeys(refundLines, reportRevenueKeys, scope)
+  await shareBundleLines(inputs, bundleLineIdByRow, sharedLines, refundedByLine, credits)
   // THE TOTALS COME UP UNROUNDED (Codex round 2 HIGH 2). They used to be rebuilt here by parsing the
   // rows' own six-decimal strings back into Decimals, so the amount was a sum of 300 roundings while
   // the `≤` beside it was derived from the unrounded credit interval — and the advertised ceiling came
@@ -2189,7 +2295,9 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   // The credit footers: every row's credit PLUS the credit that reached no row. That second part is
   // why a credit footer can differ from its column by more than rounding (Codex r5 MEDIUM 1).
   const reportCredits = sumExactCredits([creditSummary.attributed, creditSummary.unattributed, creditSummary.outsideReport])
-  const gl = await cogsGlMovementForPeriod(dateFrom, dateTo, totals.cogsBase, filters)
+  const gl = options.glComparison === false
+    ? { glBalanceBase: null, glVarianceBase: null, notices: [] as string[] }
+    : await cogsGlMovementForPeriod(dateFrom, dateTo, totals.cogsBase, filters)
   const paged = paginate(allRows, filters, options)
   return {
     dateFrom,
@@ -2233,6 +2341,9 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       // revenue LESS the net-basis credit raised in the period; the gross-basis and unproven-basis
       // credit is published beside it and bounds the figures rather than being converted or guessed.
       REFUND_BASIS_NOTICE_COGS_MARGIN,
+      bundleLines.size > 0
+        ? 'A bundle is sold as one product and dispatched as its components: its net sales value and its refunds are split over the components by their share of cost (by quantity where all cost nothing), and each such row names the bundle.'
+        : '',
       // o3d-rv4a r3/r4: rows and totals are each rounded for display on their own, and the totals cover
       // every page, so the visible column may not add up to the footer. Shown always, because the
       // sentence claims nothing that depends on the currency, the bounds or the page (Codex r4 MEDIUM 1).
@@ -2458,7 +2569,8 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
   const { from, toExclusive } = businessWindow(dateFrom, dateTo, daysAgo(90), today())
   const landedCostWhere: Prisma.PurchaseOrderLineWhereInput = {
     po: {
-      createdAt: { gte: from, lt: toExclusive },
+      // The order's date: when it was placed with the supplier; an order not yet placed, when it was entered.
+      OR: [{ poSentAt: { gte: from, lt: toExclusive } }, { poSentAt: null, createdAt: { gte: from, lt: toExclusive } }],
       ...(filters.landedCostMethod ? { landedCostMethod: filters.landedCostMethod } : {}),
       ...(filters.supplierId ? { supplierId: filters.supplierId } : {}),
       ...(filters.warehouseId ? { destinationWarehouseId: filters.warehouseId } : {}),
@@ -2472,9 +2584,6 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
       where: landedCostWhere,
       select: {
         id: true,
-        qty: true,
-        unitCostBase: true,
-        landedUnitCostBase: true,
         product: {
           select: {
             id: true,
@@ -2491,6 +2600,7 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
             reference: true,
             status: true,
             createdAt: true,
+            poSentAt: true,
             landedCostMethod: true,
             supplier: { select: { name: true } },
           },
@@ -2504,7 +2614,10 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
     if (chunk.length < SOURCE_SCAN_PAGE_SIZE) break
     cursor = { id: chunk[chunk.length - 1]!.id }
   }
+  const orderedAt = (row: LandedCostLineRow) => row.po.poSentAt ?? row.po.createdAt
+  rows.sort((a, b) => orderedAt(b).getTime() - orderedAt(a).getTime())
   const poIds = [...new Set(rows.map((row) => row.po.id))]
+  const costs = await loadPoLineReportCosts(db, poIds)
   const revaluationRows = poIds.length === 0
     ? []
     : await db.landedCostRevaluationRun.findMany({
@@ -2517,54 +2630,67 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
     revaluationCountByPo.set(run.primaryPoId, (revaluationCountByPo.get(run.primaryPoId) ?? 0) + 1)
   }
   let nearZeroGoodsUnitCostRows = 0
+  let uncostedReceivedRows = 0
   const methodInputs: LandedCostAggregationInput[] = []
-  const allRows: LandedCostReportRow[] = rows.map((row) => {
-    const qty = toDecimal(row.qty)
-    const goodsUnit = toDecimal(row.unitCostBase)
-    const landedUnit = toDecimal(row.landedUnitCostBase)
-    const goodsValue = qty.mul(goodsUnit)
-    const landedValue = qty.mul(landedUnit)
-    const upliftUnit = landedUnit.sub(goodsUnit)
-    const upliftPct = goodsUnit.abs().lt(NEAR_ZERO_LANDED_GOODS_UNIT_COST_BASE)
-      ? null
-      : upliftUnit.div(goodsUnit).mul(100)
-    if (goodsUnit.abs().lt(NEAR_ZERO_LANDED_GOODS_UNIT_COST_BASE)) nearZeroGoodsUnitCostRows += 1
+  // A line gives one row for what has been received (at its stock cost) and one for what is still to come (at the expected cost).
+  const allRows: LandedCostReportRow[] = rows.flatMap((row) => {
+    const cost = costs.get(row.id)
+    if (!cost) return []
+    const parts = [
+      { basis: cost.costedQty.gt(0) ? 'received' as const : 'expected' as const, qty: cost.receivedQty, goodsUnit: cost.actualGoodsUnit, landedUnit: cost.actualLandedUnit },
+      { basis: 'expected' as const, qty: cost.outstandingQty, goodsUnit: cost.expectedGoodsUnit, landedUnit: cost.expectedLandedUnit },
+    ].filter((part) => part.qty.gt(0))
+    if (parts.length === 0) return []
+    if (cost.receivedQty.gt(0) && !cost.costedQty.gt(0)) uncostedReceivedRows += 1
+    let lineGoods = decimalZero()
+    let lineLanded = decimalZero()
+    const lineRows = parts.map((part) => {
+      const goodsValue = part.qty.mul(part.goodsUnit)
+      const landedValue = part.qty.mul(part.landedUnit)
+      const upliftUnit = part.landedUnit.sub(part.goodsUnit)
+      const nearZero = part.goodsUnit.abs().lt(NEAR_ZERO_LANDED_GOODS_UNIT_COST_BASE)
+      const upliftPct = nearZero ? null : upliftUnit.div(part.goodsUnit).mul(100)
+      if (nearZero) nearZeroGoodsUnitCostRows += 1
+      lineGoods = lineGoods.add(goodsValue)
+      lineLanded = lineLanded.add(landedValue)
+      return {
+        poId: row.po.id,
+        poReference: row.po.reference,
+        supplierName: row.po.supplier.name,
+        status: row.po.status,
+        orderedAt: formatDateTime(orderedAt(row)),
+        orderDate: businessDateYmd(orderedAt(row)),
+        basis: part.basis,
+        productId: row.product.id,
+        sku: row.product.sku,
+        productName: row.product.name,
+        categoryName: row.product.category?.name ?? null,
+        qty: decimalString(part.qty, 4),
+        goodsUnitCostBase: moneyString(part.goodsUnit),
+        landedUnitCostBase: moneyString(part.landedUnit),
+        landedUpliftUnitBase: moneyString(upliftUnit),
+        landedUpliftPct: upliftPct ? decimalString(upliftPct, 2) : null,
+        goodsValueBase: moneyString(goodsValue),
+        landedValueBase: moneyString(landedValue),
+        landedCostMethod: row.po.landedCostMethod,
+        revaluationCount: revaluationCountByPo.get(row.po.id) ?? 0,
+      }
+    })
     methodInputs.push({
       method: row.po.landedCostMethod,
-      qty,
-      goodsValueBase: goodsValue,
-      landedValueBase: landedValue,
+      qty: parts.reduce((sum, part) => sum.add(part.qty), decimalZero()),
+      goodsValueBase: lineGoods,
+      landedValueBase: lineLanded,
     })
-    return {
-      poId: row.po.id,
-      poReference: row.po.reference,
-      supplierName: row.po.supplier.name,
-      status: row.po.status,
-      createdAt: formatDateTime(row.po.createdAt),
-      createdDate: businessDateYmd(row.po.createdAt),
-      productId: row.product.id,
-      sku: row.product.sku,
-      productName: row.product.name,
-      categoryName: row.product.category?.name ?? null,
-      qty: decimalString(qty, 4),
-      goodsUnitCostBase: moneyString(goodsUnit),
-      landedUnitCostBase: moneyString(landedUnit),
-      landedUpliftUnitBase: moneyString(upliftUnit),
-      landedUpliftPct: upliftPct ? decimalString(upliftPct, 2) : null,
-      goodsValueBase: moneyString(goodsValue),
-      landedValueBase: moneyString(landedValue),
-      landedCostMethod: row.po.landedCostMethod,
-      revaluationCount: revaluationCountByPo.get(row.po.id) ?? 0,
-    }
+    return lineRows
   })
   const totals = allRows.reduce(
     (sum, row) => ({
       qty: sum.qty.add(toDecimal(row.qty)),
       goodsValueBase: sum.goodsValueBase.add(toDecimal(row.goodsValueBase)),
       landedValueBase: sum.landedValueBase.add(toDecimal(row.landedValueBase)),
-      revaluationRuns: sum.revaluationRuns + row.revaluationCount,
     }),
-    { qty: decimalZero(), goodsValueBase: decimalZero(), landedValueBase: decimalZero(), revaluationRuns: 0 },
+    { qty: decimalZero(), goodsValueBase: decimalZero(), landedValueBase: decimalZero() },
   )
   const methodSummary = aggregateLandedCostMethods(methodInputs)
   const paged = paginate(allRows, filters, options)
@@ -2579,10 +2705,15 @@ export async function getLandedCostReport(filters: InventoryCostingFilters = {},
       goodsValueBase: moneyString(totals.goodsValueBase),
       landedValueBase: moneyString(totals.landedValueBase),
       upliftBase: moneyString(totals.landedValueBase.sub(totals.goodsValueBase)),
-      revaluationRuns: totals.revaluationRuns,
+      // Per order line, however many rows the line shows.
+      revaluationRuns: rows.reduce((sum, row) => sum + (costs.has(row.id) ? revaluationCountByPo.get(row.po.id) ?? 0 : 0), 0),
     },
     methodSummary,
     notices: [
+      'Received units show what they cost in stock (their cost layers); units still to come show the expected landed cost, at the order\u2019s exchange rate. Goods cost is after the order discount. The period is by order date.',
+      uncostedReceivedRows > 0
+        ? `${uncostedReceivedRows.toLocaleString()} order lines were received with no stock cost on record, so the expected cost is shown for them.`
+        : '',
       nearZeroGoodsUnitCostRows > 0
         ? `${nearZeroGoodsUnitCostRows.toLocaleString()} landed-cost rows have near-zero goods unit cost, so uplift percentage is left blank.`
         : '',

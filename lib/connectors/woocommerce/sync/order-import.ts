@@ -10,6 +10,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { salesInvoiceDocumentDay } from '@/lib/domain/accounting/document-date'
 import { readWcLineCustomsUnitValue } from './duty-tax-mirror'
 import { currentGiftCardStoreIdentity, loadGiftCardLineResolutions } from './gift-card-line-resolution'
+import { GIFT_CARD_SOLD_ACCOUNT_SETTING, giftCardLinesProblem, giftCardSoldAccountCode } from '@/lib/domain/accounting/gift-card-sold-account'
 import { mirrorIossFromRegime } from './duty-tax-regime-mirror'
 import { heldOrderInvoiceObligation } from './held-order-invoice-obligation'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, laterCursor, statusListCovers, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
@@ -988,6 +989,8 @@ export async function resolveWcInvoiceTaxTypes(params: {
 
 /** The reason a held invoice carries when it was parked because a line needs the reverse-charge swap and the reverse-charge sales tax type setting is empty. */
 export const WC_RC_SWAP_HOLD_REASON = 'reverse_charge_swap_not_set'
+/** A held invoice whose gift card lines have no usable liability account (or carry VAT). */
+export const WC_GIFT_CARD_HOLD_REASON = 'gift_card_not_postable'
 /** The verdict of a treated hold's check when its reverse-charge swap was cleared while it waited: the hold stays pending (a settings gap), it is not an order change. */
 const SWAP_CLEARED_PENDING = 'the reverse-charge sales tax type was cleared while the invoice was held'
 /** Where the operator sets the reverse-charge sales tax type (the field label and the screen), named by the hold's message, the release sweep's note and the help docs. */
@@ -2379,6 +2382,41 @@ export function wcPinnedLedgerTotal(orderTotalForeign: Decimal, storeCreditForei
   return orderTotalForeign.add(storeCreditForeign).toNumber()
 }
 
+/**
+ * The gift card lines of a mapped order: the shop's flag, or an operator's answer where the shop does not say (gift-card-line-resolution.ts). Such a line with no VAT is marked for No VAT
+ * (`giftCardNoTax`) whatever zero rate WooCommerce named on it. Marked IN PLACE: the mapped objects carry identity other code keys on (the ambiguous-SKU set).
+ */
+async function markWcGiftCardLines(wcOrderId: number | string, mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>): Promise<void> {
+  const answers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrderId))
+  for (const line of mappedLines) {
+    const giftCard = line.giftCard ?? (line.externalLineItemId != null ? answers.get(line.externalLineItemId) : undefined)
+    if (giftCard !== true) continue
+    line.giftCard = true
+    if (line.taxForeign <= 0.000001) line.giftCardNoTax = true
+  }
+}
+
+/** Why the mapped order's gift card lines cannot be posted, or null. */
+function wcGiftCardProblem(mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>, settings: { salesAccount: string; storeCreditSoldAccount?: string | null }): string | null {
+  return giftCardLinesProblem(mappedLines.map((l) => ({ giftCard: l.giftCard, name: l.description ?? l.sku, tax: l.taxForeign })), settings)
+}
+
+/**
+ * A PARKED INVOICE'S GIFT CARD LINES, AS THEY ARE BUILT NOW: on the liability account, No VAT, bound to no rate. Like the reverse-charge swap, the account is a setting and not a fact about
+ * the order, so setting or changing it while a hold waits is never an order change. Lines are index-aligned with the mapped order lines.
+ */
+function adaptParkedGiftCardLines(payload: Record<string, unknown>, mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>, soldAccount: string): Record<string, unknown> {
+  if (!Array.isArray(payload.lines) || !mappedLines.some((l) => l.giftCard === true)) return payload
+  const lines = (payload.lines as Array<Record<string, unknown>>).map((line, idx) => {
+    if (mappedLines[idx]?.giftCard !== true) return line
+    const { taxRateId: _rate, taxRateBasis: _basis, ...rest } = line
+    void _rate
+    void _basis
+    return { ...rest, accountCode: soldAccount, taxType: 'NONE', noTaxKind: 'gift-card-no-tax' }
+  })
+  return { ...payload, lines }
+}
+
 export function buildWcInvoiceCore(p: {
   wcOrder: WcFullOrder
   mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>
@@ -2387,7 +2425,7 @@ export function buildWcInvoiceCore(p: {
   invoiceTaxTypes: WcInvoiceTaxTypes
   shippingRateId: string | null | undefined
   orderDefaultTaxRateId: string | null | undefined
-  settings: { salesAccount: string; shippingAccount?: string | null; discountAccount?: string | null }
+  settings: { salesAccount: string; shippingAccount?: string | null; discountAccount?: string | null; storeCreditSoldAccount?: string | null }
   amounts: { lineAmountsIncludeTax: boolean; shippingAmount: number | undefined; orderLevelDiscountAmount: number | undefined }
   documentTotalsToTheOrder: boolean
   hasStoreCredit: boolean
@@ -2425,7 +2463,8 @@ export function buildWcInvoiceCore(p: {
       description: l.description ?? l.sku ?? 'Item',
       quantity: l.qty,
       unitAmount: l.unitPriceForeign,
-      accountCode: settings.salesAccount,
+      // A gift card is money owed, not a sale: the liability account, or none at all (lib/domain/accounting/gift-card-sold-account.ts).
+      accountCode: l.giftCard === true ? (l.giftCardNoTax ? giftCardSoldAccountCode(settings) : '') : settings.salesAccount,
       // audit-H1b: swap reverse-charge LINE items to the RC tax code, same
       // as the native invoice push (resolveSalesLineTaxType), so a WC
       // reverse-charge order's goods lines post on the RC VAT boxes — not
@@ -2546,6 +2585,7 @@ async function readFreshWcInvoiceInputs(wcOrder: WcFullOrder): Promise<{ ok: tru
   const currency = readWcOrderCurrency(wcOrder)
   if (currency === null) return { ok: false, code: 'currency' }
   const mappedLines = [...(await mapWcLineItems(wcOrder.line_items, 1, readShopOrderLanguage(wcOrder.lang))), ...mapWcFeeLines(wcOrder.fee_lines)]
+  await markWcGiftCardLines(wcOrder.id, mappedLines)
   const lineDiscountTotal = mappedLines.reduce((sum, line) => addMoney(sum, toDecimal(line.discountAmount)), toDecimal(0))
   const coupons = planWcOrderCoupons({
     couponLines: wcOrder.coupon_lines, orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency, baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode(),
@@ -2658,7 +2698,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
   const { isAccountingSyncTypeEnabledFor } = await import('@/lib/accounting')
   if (!(await isAccountingSyncTypeEnabledFor(chart, 'SALES_INVOICE'))) return { outcome: 'not-needed' }
   const refuse = async (reason: string): Promise<{ outcome: 'refused' }> => {
-    await noteHeldReleaseFailure(row.id, `This held invoice was not released: ${reason}. NOTHING was queued.`)
+    await noteHeldReleaseFailure(row.id, `This held invoice was not released: ${reason.replace(/\.$/, '')}. NOTHING was queued.`)
     return { outcome: 'refused' }
   }
   const refuseChanged = async (what: string): Promise<{ outcome: 'refused' }> => {
@@ -2737,7 +2777,10 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
   const verifyTreated = async (client: Prisma.TransactionClient, heldAsParked: HeldSalesInvoicePayload, markerAsParked: Marker): Promise<string | null> => {
     if (swapClearedWhileHeld(markerAsParked)) return SWAP_CLEARED_PENDING
     const bindingNow = await computeBinding()
-    const adapted = adaptTreatedToSwap(heldAsParked, markerAsParked, bindingNow.invoiceTypes)
+    const swapped = adaptTreatedToSwap(heldAsParked, markerAsParked, bindingNow.invoiceTypes)
+    const cardProblem = wcGiftCardProblem(mappedLines, settings)
+    if (cardProblem !== null) return cardProblem
+    const adapted = { ...swapped, parked: { ...swapped.parked, accountingPayload: adaptParkedGiftCardLines(swapped.parked.accountingPayload, mappedLines, giftCardSoldAccountCode(settings)) } }
     const parked = adapted.parked
     const parkedMarker = adapted.marker
     // Zero-tax routes (scheme, B2B) sum to the order's total; an ordinary taxed invoice (route none) does not, so its total is compared as the order total recorded when it was parked.
@@ -2796,6 +2839,9 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     const now = reconcileWcDocumentWithOrder(wcOrder, mappedLines, await resolveWcOrderTaxResolution(wcOrder, mappedLines), mapWcShipping(wcOrder).shippingForeign, currency)
     return now.unreconciledReason !== null ? await refuse(`the document still does not total the order: ${now.unreconciledReason}`) : await refuseChanged('it was held and treated while its tax did not reconcile, and now does')
   }
+  // A gift card line that still cannot be posted keeps the hold PENDING with the reason: it is a setting to fill in, not an order change.
+  const giftCardProblem = wcGiftCardProblem(mappedLines, settings)
+  if (giftCardProblem !== null) return await refuse(giftCardProblem)
   if (marker?.applied === true) {
     const verdict = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
@@ -2832,6 +2878,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
       return await refuse(wcReverseChargeSwapUnsetMessage(wcOrder.number))
     }
   }
+  parkedPayload = adaptParkedGiftCardLines(parkedPayload, mappedLines, giftCardSoldAccountCode(settings))
   // An UNTREATED hold: the parked lines must be the order's lines before the treatment is put on them.
   const difference = heldInvoiceDifference(parkedPayload, expected, false)
   if (difference !== null) return await refuseChanged(difference)
@@ -3014,6 +3061,8 @@ async function releaseHeldWcSalesInvoice(
       row.id,
       refusedMarker?.reason === WC_RC_SWAP_HOLD_REASON
         ? `This held invoice was not released: ${String((refusedMarker as { refusal?: unknown }).refusal ?? wcReverseChargeSwapUnsetMessage(wcOrder.externalOrderNumber))}`
+        : refusedMarker?.reason === WC_GIFT_CARD_HOLD_REASON
+        ? `This held invoice was not released: ${String(refusedMarker.refusal ?? 'its gift card line cannot be posted')} Then re-import the order from WooCommerce to release it.`
         : refusedMarker?.reason === 'treatment_refused'
         // A refused hold keeps its refusal's reason (the sweep must not replace it with the generic note).
         ? `This held invoice was not released: the EU IOSS/VOEC/DDP treatment refused it: ${String(refusedMarker.refusal ?? 'no reason recorded')}. NOTHING was queued. Fix that, then re-import the order from WooCommerce to try again.`
@@ -3032,6 +3081,15 @@ async function releaseHeldWcSalesInvoice(
         ? `WooCommerce numbered this invoice ${invoiceNumber}, but the EU VAT account setting(s) changed since it was parked (${change.accountsChanged.join(', ')}), so the sweep did not release it. NOTHING was queued. The regime stamped on the order still applies and the held invoice carries the old accounts, so re-importing the order alone will not release it: restore the previous account setting(s) in Settings > Accounting, then re-import the order from WooCommerce.`
         : `WooCommerce numbered this invoice ${invoiceNumber}, but ${change.problem}, so the sweep did not release it. NOTHING was queued. Re-import the order from WooCommerce: the re-import checks the held invoice against the order under the current settings and releases it if it still holds.`)
       return 'not-queued'
+    }
+    // A treated hold's gift card lines must be on the liability account set now: one parked before cards had their own account, or before the setting changed, is checked again by a re-import.
+    const parkedCards = (Array.isArray(held.accountingPayload.lines) ? (held.accountingPayload.lines as Array<Record<string, unknown>>) : []).filter((line) => line.noTaxKind === 'gift-card-no-tax')
+    if (parkedCards.length > 0) {
+      const soldAccount = giftCardSoldAccountCode(await (await import('@/lib/accounting')).getAccountingSettings())
+      if (soldAccount === '' || parkedCards.some((line) => line.accountCode !== soldAccount)) {
+        await noteHeldReleaseFailure(row.id, `WooCommerce numbered this invoice ${invoiceNumber}, but its gift card line is not on the gift card liability account set now (${GIFT_CARD_SOLD_ACCOUNT_SETTING}), so the sweep did not release it. NOTHING was queued. Set the account, then re-import the order from WooCommerce: the re-import moves the line to it and releases the invoice.`)
+        return 'not-queued'
+      }
     }
     const swapProblem = await sweepSwapProblem(held.accountingPayload)
     if (swapProblem !== null) {
@@ -3908,6 +3966,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       ...(await mapWcLineItems(wcOrder.line_items, fxRate, readShopOrderLanguage(wcOrder.lang))),
       ...mapWcFeeLines(wcOrder.fee_lines),
     ]
+    await markWcGiftCardLines(wcOrder.id, mappedLines)
 
     // --- Per-line tax resolution --------------------------------------
     // 1. Where WC sent a per-line tax rate id, trust it (WC computed it
@@ -4137,8 +4196,6 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // Both settings empty (the default) stamps nothing.
     const warrantySettings = await readWarrantySettings(db)
     const orderHasWarrantyCoupon = orderHasWarrantyCoupon_((wcOrder.coupon_lines ?? []).map((c) => String(c.code ?? '')), warrantySettings.codes)
-    // An operator's gift-card answer fills a line whose flag the shop does not give (gift-card-line-resolution.ts).
-    const giftCardAnswers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrder.id))
     const lineData = mappedLines.map((l, idx) => {
       const resolved = lineTaxResolved[idx]
       const netForeign = toDecimal(l.qty).mul(l.unitPriceForeign).sub(l.discountAmount)
@@ -4154,7 +4211,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         externalFeeItemId: l.externalFeeItemId ?? null,
         wclcFeeKind: l.wclcFeeKind ?? null,
         wcCustomsUnitValue: l.wcCustomsUnitValue ?? null,
-        giftCard: l.giftCard ?? (l.externalLineItemId != null ? giftCardAnswers.get(l.externalLineItemId) ?? null : null),
+        // Filled from an operator's answer where the shop does not say (markWcGiftCardLines).
+        giftCard: l.giftCard ?? null,
         sku: l.sku,
         description: l.description,
         customerDescription: l.customerDescription ?? null,
@@ -4787,6 +4845,11 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         && (euVatOutcome.kind === 'treated' || (euVatOutcome.kind === 'skipped' && euVatOutcome.why === 'switch_off'))
         && settings.connector !== null
         && (await (await import('@/lib/accounting')).isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))
+      // A GIFT CARD LINE THAT CANNOT BE POSTED (no liability account, the Sales account set as one, or VAT on the card). Held like the swap: never queued, no payment, released by a re-import once corrected.
+      const giftCardProblem = wcGiftCardProblem(mappedLines, settings)
+      const giftCardHold = giftCardProblem !== null
+        && settings.connector !== null
+        && (await (await import('@/lib/accounting')).isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))
       // What is queued, or parked, from here on: `accountingPayload` as built, or the treated copy of it (or the refused one).
       let invoicePayload: Record<string, unknown> = accountingPayload
       if (euVatOutcome.kind === 'treated') {
@@ -4813,7 +4876,9 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       }
 
       // The payload as it is PARKED when the invoice is held (below), built once: a failed enqueue parks the same bytes, so the release sweep posts what this import would have.
-      const parkedPayload: Record<string, unknown> = withRegimePolicy(reverseChargeSwapHold
+      const parkedPayload: Record<string, unknown> = withRegimePolicy(giftCardHold
+      ? { ...accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: WC_GIFT_CARD_HOLD_REASON, refusal: giftCardProblem, ...(reverseChargeSwapUnset ? { reverseChargeSwapUnset: true } : {}) } }
+      : reverseChargeSwapHold
       ? { ...accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: WC_RC_SWAP_HOLD_REASON, refusal: wcReverseChargeSwapUnsetMessage(wcOrder.number), reverseChargeSwapUnset: true } }
       : euVatOutcome.kind === 'refused'
       ? { ...accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: 'treatment_refused', refusal: euVatOutcome.reason, ...(reverseChargeSwapUnset ? { reverseChargeSwapUnset: true } : {}), ...(euVatOutcome.giftCardLineIds && euVatOutcome.giftCardLineIds.length > 0 ? { giftCardLineIds: euVatOutcome.giftCardLineIds, giftCardUnsettled: true } : {}) } }
@@ -4824,7 +4889,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         : { ...invoicePayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: true, route: 'none', regime: null, vatAccount: null, feesRecoded: 0, roundingAdjustment: null, orderTotal: String(wcOrder.total ?? ''), taxBinding: euVatOutcome.kind === 'treated' ? recordWcTaxBinding(euVatOutcome.taxBinding) : null } }, euVatOutcome.kind === 'treated' ? euVatOutcome.regimePolicy : undefined)
       // A TREATMENT REFUSAL IS NEVER QUEUED, NUMBERED OR NOT: the poster always refuses the stamped payload, and a re-import of an existing order only reconciles HELD invoices, so a queued refused invoice would never be rebuilt.
       // It is parked as a hold instead (applied:false, reason treatment_refused, the original payload), which the re-import repair path recovers once the cause is fixed: verify against the order, retry the treatment, release only on success.
-      if (invoiceNumberResolution.ok && euVatOutcome.kind !== 'refused' && !reverseChargeSwapHold) {
+      if (invoiceNumberResolution.ok && euVatOutcome.kind !== 'refused' && !reverseChargeSwapHold && !giftCardHold) {
         parkForRetry = () => holdWcSalesInvoiceForMissingNumber({
           salesOrderId: so.id,
           wcOrder,
@@ -4901,7 +4966,18 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
           chartConnector: settings.connector,
         })
         // Logged only now that the park succeeded: the log says the invoice IS held, which is true only once the hold row exists.
-      if (reverseChargeSwapHold) {
+      if (giftCardHold) {
+        await logActivity({
+          entityType: 'SALES_ORDER',
+          entityId: so.id,
+          action: 'wc_invoice_gift_card_not_postable',
+          tag: 'accounting',
+          level: 'ERROR',
+          description: `WooCommerce order ${wcOrder.number}: ${giftCardProblem} The invoice is held and no payment was registered; re-import the order once that is done.`,
+          metadata: { connector: 'woocommerce', externalOrderId: String(wcOrder.id), externalOrderNumber: wcOrder.number, orderTotal: wcOrder.total, documentPosted: false },
+        })
+      }
+      if (reverseChargeSwapHold && !giftCardHold) {
         await logActivity({
           entityType: 'SALES_ORDER',
           entityId: so.id,

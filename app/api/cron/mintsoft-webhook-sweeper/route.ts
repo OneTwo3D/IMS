@@ -3,6 +3,7 @@ import { verifyCron } from '@/lib/cron-auth'
 import { enforceCronRateLimit } from '@/lib/cron-rate-limit'
 import { enqueueMintsoftBookedInRecheckForAsn, sweepUnprocessedMintsoftBookedInEvents } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
 import { runPostMaintenanceBookedInRecheck } from '@/lib/domain/wms/post-maintenance-recheck'
+import { processMintsoftProductDiscontinueJobs } from '@/lib/connectors/mintsoft/sync/product-discontinue-jobs'
 import { getMaintenanceModeResponse } from '@/lib/maintenance-mode'
 import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { cronResultResponse, cronSkippedResponse } from '@/lib/ops/cron-response'
@@ -32,6 +33,9 @@ export async function GET(request: Request) {
   }))
 
   const result = await withMintsoftNoLogin(() => sweepUnprocessedMintsoftBookedInEvents())
-  const body = { ...result, postMaintenanceRecheck: recheck }
+  // The discontinued marks owed by products archived in IMS, or back from it. Its own failure does not lose the sweep's result.
+  const discontinuePushes = await processMintsoftProductDiscontinueJobs()
+    .catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }))
+  const body = { ...result, postMaintenanceRecheck: recheck, discontinuePushes }
   return cronResultResponse(body, { outcomeClass: cronOutcome('mintsoft-webhook-sweeper', body) })
 }

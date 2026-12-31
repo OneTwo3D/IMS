@@ -2,6 +2,7 @@
  * Push sales invoices (ACCREC) to Xero.
  */
 
+import { GIFT_CARD_SOLD_ACCOUNT_SETTING } from '@/lib/domain/accounting/gift-card-sold-account'
 import { xeroPost } from './api'
 import { assertXeroLineQuantitiesKept, planXeroRoundingLine, xeroUnitDpFields, type XeroRoundingPlanInput, type XeroTaxRateOf, type XeroTotalLine } from './write-path'
 import { resolveUnitDpRoundingAccount } from './unit-dp-rounding'
@@ -359,7 +360,9 @@ async function prepareSalesInvoicePayload(
     if (!line.accountCode) {
       return {
         success: false,
-        error: `Line "${line.description}" is missing a sales account code. Configure Account Mapping → Sales Revenue in the Xero integration settings.`,
+        error: line.noTaxKind === 'gift-card-no-tax'
+          ? `Line "${line.description}" sells a gift card and has no liability account. Set Gift Card Sales (gift cards sold) (${GIFT_CARD_SOLD_ACCOUNT_SETTING}) in the account mapping of the Xero integration settings; a gift card is never posted to Sales.`
+          : `Line "${line.description}" is missing a sales account code. Configure Account Mapping → Sales Revenue in the Xero integration settings.`,
       }
     }
   }

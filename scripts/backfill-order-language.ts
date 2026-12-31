@@ -2,7 +2,8 @@
 //
 // Existing shop orders have no language, and lines of orders placed in another language hold the shop's translated text where staff expect English.
 // This reads each order's language from the shop, lists the lines that would change and, with --apply, writes them in IMS. It never writes to the
-// shop. An order with an accounting invoice, a queued, held or owed posting, or a refund is skipped whole and listed with the reason.
+// shop. An order with an accounting invoice, a queued, held or owed posting, or a refund is skipped whole and listed with the reason. So is one with
+// a line that changed between planning and writing: nothing of it is written, and the next run plans it again.
 //
 //   tsx scripts/backfill-order-language.ts            # dry run
 //   tsx scripts/backfill-order-language.ts --apply    # write
@@ -30,7 +31,7 @@ async function main() {
   }
   const result = await applyOrderLanguageBackfill(plans)
   for (const s of result.skipped) console.log(`  SKIP ${s.reference}: ${s.reason}`)
-  console.log(`Written: ${result.orders} order(s), ${result.lines} line(s).`)
+  console.log(`Written: ${result.orders} order(s), ${result.lines} line(s); ${result.skipped.length} order(s) skipped while writing.`)
 }
 
 main()

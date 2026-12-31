@@ -7,6 +7,7 @@ import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
 import { lockStatusFamilies, ownStatusOf, rederiveProducts, statusFamilyCategoryIds, type StatusChange } from '@/lib/products/status-inheritance'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
+import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import type { ProductCsvColumn } from '@/lib/products/csv-roundtrip/columns'
 import type { FieldChange, PlanLookups, RoundTripProduct } from '@/lib/products/csv-roundtrip/plan'
 
@@ -267,6 +268,7 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
           const before = await tx.product.findMany({ where: { parentId: { in: statusIds } }, select: { id: true, updatedAt: true } })
           inherited = (await rederiveProducts(tx, statusIds)).inherited
           shopQueued = await queueShopStatusSync(tx, statusIds)
+          await queueWmsDiscontinueSync(tx, statusIds, { warehouse: options?.markWarehouse === true })
           const changed = new Set(inherited.map((change) => change.id))
           if (changed.size > 0) {
             const after = await tx.product.findMany({ where: { id: { in: [...changed] } }, select: { id: true, updatedAt: true } })

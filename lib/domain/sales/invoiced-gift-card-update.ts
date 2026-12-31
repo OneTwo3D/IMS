@@ -7,7 +7,6 @@
  * Which lines are cards is invoicedGiftCardVerdict's answer; there is no second matching rule.
  */
 import type { db } from '@/lib/db'
-import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { NO_TAX_TYPE } from '@/lib/domain/accounting/sales-document-tax-types'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { DiscountTaxSplitEntry } from './discount-tax-split'
@@ -74,7 +73,6 @@ export async function invoicedGiftCardsOnUpdate(client: EvidenceReader, order: I
 /**
  * The edited lines (by position) that must stay without VAT: each sends no rate of its own and continues a saved line that is a card on the posted invoice, or may be one ('uncertain': choosing a rate would be a
  * guess, and the update's reconciliation then refuses the edit). A rate the operator picked on the line is respected.
- * On an order that was not imported, the same goes for a continued line that the order's stamp names a gift card and that is stored with no rate (an export or EU business sale at the webshop checkout).
  */
 export async function editedLinesKeptWithoutVat(
   client: Pick<typeof db, 'salesOrder' | 'accountingSyncLog'>,
@@ -84,13 +82,13 @@ export async function editedLinesKeptWithoutVat(
   const order = await client.salesOrder.findUnique({
     where: { id: orderId },
     select: {
-      id: true, accountingInvoiceId: true, euVatRegimeBasis: true, shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { orderBy: { id: 'asc' }, select: { id: true, productId: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true } },
+      id: true, accountingInvoiceId: true, shoppingLinks: { select: { connector: true, handLinked: true } },
+      lines: { orderBy: { id: 'asc' }, select: { id: true, productId: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true, giftCard: true } },
     },
   })
   if (!order) return new Set()
   const verdicts = await invoicedGiftCardUpdateVerdicts(client, order, order.lines)
-  const imported = hasImportedWooLink(order.shoppingLinks)
-  const kept = new Set(order.lines.filter((line, index) => verdicts[index] !== 'other' || (!imported && !line.taxRateId && isStampedGiftCardLine(order.euVatRegimeBasis, line))).map((line) => line.id))
+  // A line stored as a gift card stays without VAT too, whether or not the posted invoice names it.
+  const kept = new Set(order.lines.filter((line, index) => verdicts[index] !== 'other' || line.giftCard === true).map((line) => line.id))
   return new Set(matchContinuedOrderLines(order.lines, edited).flatMap((lineId, index) => (lineId !== null && kept.has(lineId) && !edited[index]!.taxRateId ? [index] : [])))
 }

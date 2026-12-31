@@ -89,7 +89,7 @@ async function mockAccounting() {
     namedExports: {
       ...actual,
       getAccountingSettings: async () => ({
-        connector: 'xero', salesAccount: '200', shippingAccount: '260', discountAccount: '270', reverseChargeSalesTaxType: rcSetting,
+        connector: 'xero', salesAccount: '200', shippingAccount: '260', discountAccount: '270', storeCreditSoldAccount: '816', reverseChargeSalesTaxType: rcSetting,
         euVatIossAccount: acct.ioss ?? '821', euVatDdpAccount: acct.ddp ?? '232', euFeeAccount: acct.fee ?? '232', roundingDifferenceAccount: acct.rounding ?? '860',
       }),
       isAccountingSyncTypeEnabledFor: async () => switchOn,
@@ -1957,20 +1957,23 @@ test('[eu vat] gift-card line with no flag, cut-in BEFORE the order, then an ope
   assert.equal(after.status, 'SYNCED')
 })
 
-test('[eu vat] the same, answered "a gift card": the order is decided and released too (the answer settles the flag; the value rule is the regime\u2019s own)', { skip }, async (t) => {
+test('[eu vat] the same, answered "a gift card": the flag is settled, and the line the shop charged VAT on is not posted as a gift card: the hold stays with that reason', { skip }, async (t) => {
   const { rows, after } = await giftCardHold(t, { atPark: '2026-11-01', atRelease: '2026-11-01' }, { isGiftCard: true })
-  assert.equal(rows.length, 1, 'released')
-  assert.equal(after.status, 'SYNCED')
+  // A gift card is posted with No VAT to its liability account; this line was charged VAT, so nothing is queued (gift-card-sold-account.ts).
+  assert.equal(rows.length, 0)
+  assert.equal(after.status, 'PENDING')
+  assert.match(after.errorMessage ?? '', /sells a gift card but carries VAT/)
 })
 
-test('[eu vat] the answer changes between the regime input\u2019s read and the stamp: nothing is stamped, and the next import decides with the new answer and releases', { skip }, async (t) => {
+test('[eu vat] the answer changes between the regime input\u2019s read and the stamp: nothing is stamped, and the next import decides with the new answer', { skip }, async (t) => {
   const { abortedImport, rows, after } = await giftCardHold(t, { atPark: '2026-11-01', atRelease: '2026-11-01' }, { isGiftCard: false, flipTo: true })
   assert.ok(abortedImport)
   assert.equal(abortedImport.stamp, null, 'the stale decision was not stamped')
   assert.equal(abortedImport.status, 'PENDING')
   assert.match(abortedImport.error ?? '', /gift-card answer .* changed/)
-  assert.equal(rows.length, 1, 'the next import released it')
-  assert.equal(after.status, 'SYNCED')
+  assert.equal(rows.length, 0, 'the new answer makes a taxed line a gift card, which is not posted')
+  assert.equal(after.status, 'PENDING')
+  assert.match(after.errorMessage ?? '', /sells a gift card but carries VAT/)
 })
 
 test('[eu vat] an answer given under another store\u2019s identity is not applied: the order still refuses', { skip }, async (t) => {

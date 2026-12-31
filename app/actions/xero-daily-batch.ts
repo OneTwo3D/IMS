@@ -8,7 +8,7 @@ import {
   NO_SHIPMENT_RELEASE_ORDER_WHERE,
   NO_SHIPMENT_RELEASE_SELECTION_ORDER,
 } from '@/lib/domain/accounting/no-shipment-release'
-import { revenueDeferralAmount } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { revenueBearingLines, revenueDeferralAmount } from '@/lib/domain/accounting/daily-batch-discount-fence'
 import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
@@ -219,6 +219,7 @@ const PREVIEW_B_ORDER_SELECT = {
       productId: true,
       qty: true,
       totalBase: true,
+      giftCard: true,
       // o3d-kouj: the recipe this line was allocated from — see lib/connectors/xero/daily-sync.ts.
       fulfillmentRequirements: true,
       taxRate: { select: { rate: true } },
@@ -234,7 +235,7 @@ const PREVIEW_B_ORDER_SELECT = {
   pricesIncludeVat: true,
   taxRatePercent: true,
   shoppingLinks: { select: { connector: true, handLinked: true } },
-  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
+  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true, lines: { select: { totalBase: true, lineKind: true, salesOrderLine: { select: { giftCard: true } } } } } },
   shipments: {
     select: {
       id: true,
@@ -281,6 +282,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
       externalOrderNumber: true,
       totalBase: true,
       taxBase: true,
+      lines: { where: { giftCard: true }, select: { totalBase: true } },
     },
     orderBy: A1_PAID_ORDER_SELECTION_ORDER,
   })
@@ -301,7 +303,8 @@ async function computePreview(): Promise<DailyBatchPreview> {
 
   const a1 = {
     orderCount: a1Orders.length,
-    totalRevenue: round2(a1Orders.reduce((s, o) => s + (Number(o.totalBase) - Number(o.taxBase)), 0)),
+    // Gift cards sold are money owed, not revenue to defer.
+    totalRevenue: round2(a1Orders.reduce((s, o) => s + (Number(o.totalBase) - Number(o.taxBase)) - (o.lines ?? []).reduce((cards, line) => cards + Number(line.totalBase), 0), 0)),
     // Set only when the unpaid-invoice deferrals could not be read; the paid orders listed are unaffected.
     invoiceBasisError,
     orders: a1Orders.slice(0, 200).map((o) => ({
@@ -765,7 +768,9 @@ async function previewGroupBPass(
     const deferredBase = mode === 'direct'
       ? (isDeferralMarkCleared(order) ? 0 : revenueDeferralAmount({ id: orderId, ...order }))
       : Number(order.unearnedRevenueAmount ?? order.totalBase)
-    const orderLineTotal = order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)
+    const bearingLines = revenueBearingLines(order.lines)
+    const bearingLineIds = new Set(bearingLines.map((line) => line.id))
+    const orderLineTotal = bearingLines.reduce((sum, line) => sum + Number(line.totalBase), 0)
     const requirementsByLine = new Map(
       order.lines
         .filter((line) => !!line.productId)
@@ -871,7 +876,7 @@ async function previewGroupBPass(
       const shipmentLineValue = [...shippedCoverageByLine.entries()].reduce((sum, [lineId, coveredQty]) => {
         const line = orderLineById.get(lineId)
         const lineQty = Number(line?.qty ?? 0)
-        if (!line || lineQty <= 0 || coveredQty <= 0) return sum
+        if (!line || lineQty <= 0 || coveredQty <= 0 || !bearingLineIds.has(lineId)) return sum
         return sum + (Number(line.totalBase) * Math.min(coveredQty, lineQty)) / lineQty
       }, 0)
 

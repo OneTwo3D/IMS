@@ -63,7 +63,7 @@ registerCronJobs([
     module: 'mintsoft',
     moduleLabel: 'Mintsoft',
     label: 'Mintsoft Webhook Sweeper',
-    description: 'Drain unprocessed Mintsoft booked-in webhook events that failed or raced with ASN finalization.',
+    description: 'Drain unprocessed Mintsoft booked-in webhook events that failed or raced with ASN finalization, and send the discontinued marks of products archived in IMS.',
     defaultSchedule: '*/5 * * * *',
     defaultEnabled: true,
   },

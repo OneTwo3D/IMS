@@ -96,7 +96,7 @@ FRS 102 section 13.4 values stock at the lower of cost and net realisable value 
 | **Stock Counts** | One row per SKU on each count: book qty, counted qty (an uncounted line reads **Open**), variance, and the value of the linked adjustment (**No evidence** where no adjustment movement is linked back to the count). The summary shows total variance, linked value, the number of rows missing adjustment evidence (also named in a notice) and repeat-offender SKUs. The adjustment value column, the linked-value tile and the CSV column are for `inventory.prices` roles only (Admin, Manager, Finance). |
 | **Inventory Valuation** | IMS stock value by product, category, warehouse, and as-of date. When accounting balance snapshots exist, the report shows GL variance. |
 | **COGS Report** | COGS from `CogsEntry` rows, with revenue net of the period's net-basis credit and gross margin where sales-order-line links are available. |
-| **Landed Cost Analysis** | Purchase-order landed cost uplift, allocation method, revaluation run evidence, and effective unit cost impact. |
+| **Landed Cost Analysis** | What purchase-order goods cost landed, by [order date](#landed-cost-analysis): received units at their stock cost, units still to come at the expected cost, with uplift, allocation method and revaluation run evidence. |
 | **Inventory Turnover** | Sales-dispatch COGS divided by observed average inventory value from daily snapshots. |
 
 The Inventory Valuation GL variance compares the valuation with the Inventory and Allocated Inventory accounts together. If the Allocated Inventory account is configured and has no balance dated the same day, the variance is blank rather than comparing Inventory alone.
@@ -118,6 +118,19 @@ A sales line shipped across two periods books only the share of its revenue that
 A sales line whose dispatched quantity in the window is zero or less (for example a fully reversed dispatch) has no quantity to share by: if it appears in more than one group of the COGS Report, its revenue and its credit are split equally between those groups, so the totals count the line once.
 
 A row reads **Unmatched** for revenue and margin when any of its dispatches cannot be matched to a sales order line for the same product. Credit against a line that row *did* match still appears in the row's credit columns — there is no revenue for it to come off — and still marks the period totals; only credit naming a line or product that has no revenue row in this window (its dispatch is in another period or could not be matched) is shown under the off-report credit lines.
+
+### Landed Cost Analysis
+
+- **Period.** An order belongs to the period by its **order date**: the day it was placed with the supplier (the day it was entered, if it has not been placed).
+- **Received units** (marked **Received**) show what they cost in stock: the figures of their stock cost layers, including shipping and other landed costs.
+- **Units still to come** (marked **Expected**) show the expected landed cost, worked out the way a receipt would cost them today, at the order's exchange rate. A part-received line shows one row of each. Cancelled orders and orders closed short expect nothing more.
+- **Goods** cost is after the order discount. With no landed costs, the landed cost equals the goods cost and the uplift is 0.
+
+### Bundles in the COGS Report
+
+A bundle (kit) is sold as one product but dispatched as its components. Its net sales value, and the refunds against it, are split over the components dispatched by each one's **share of their cost** (by quantity if all of them cost nothing). The shares always add up exactly to the bundle's value; the component with the largest cost takes the left-over pennies. A component that cost nothing gets no value, which is not an error.
+
+Each such row says which bundle it belongs to (**In bundle** on screen, `bundleSku` and `bundleName` in the CSV). The same product sold on its own line is shown in its own row. A bundle whose components were dispatched only in part counts the whole bundles dispatched, as the Gross Margin report does.
 
 ## Inventory Health and Demand Planning
 
@@ -303,10 +316,20 @@ These reports, **Purchase Statistics** (page, data and the `po_*` CSV exports) a
 | Report | What it shows |
 |---|---|
 | **Open POs** | Purchase orders not fully received, including expected dates, overdue flag, outstanding quantity/value, supplier, and days since sent. Outstanding is ordered less arrived (received, or booked in by the warehouse stock sync); a supplier return does not change it. |
-| **Supplier Performance** | On-time delivery, received-versus-ordered quantity variance, actual lead time, and supplier-level performance. |
+| **Supplier Performance** | On-time delivery, received-versus-ordered quantity variance, actual lead time, and supplier-level performance. See [arrival dates](#order-dates-and-arrival-dates). |
 | **Purchase Price Variance** | Actual received cost compared with the prior received PO line for the same supplier/SKU. |
 | **Spend** | Received purchase-order spend by supplier, category, and month. Each order's total is shared between categories by each line's value including VAT. |
 | **Lead Times** | Actual receipt lead-time distribution and P50/P95 metrics that feed reorder planning when supplier lead time is missing. |
+
+### Order dates and arrival dates
+
+Supplier Performance, Lead Times, the received-goods list and the average delivery time on suppliers and in Reorder Planning measure from the **order date** to the day the goods **arrived**.
+
+- An order copied from Qoblex has its Qoblex order date, and a copied receipt has the day Qoblex received it, not the night it was copied. A receipt entered in IMS counts as arriving when it was entered.
+- **On time** means arrived on or before the expected delivery day.
+- Average delivery time also counts an order closed short after a delivery, up to its last delivery.
+
+**Landed unit cost** in **Open POs**, **Purchase Price Variance** and the purchase statistics is the stock cost of received units, and the expected landed cost (goods after the order discount plus its share of landed costs) of units still to come.
 
 **Orders waiting for a supplier replacement.** An order that had all its ordered units and now shows **Partially Received** only because a [replacement](purchasing.md#asking-the-supplier-for-a-replacement) is awaited stays in **Spend** and **Purchase Price Variance**, with the same figures as before the return. An order with ordered units still to come is not in either report.
 

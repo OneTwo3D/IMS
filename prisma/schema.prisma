@@ -2312,6 +2312,8 @@ model PurchaseReceipt {
   reference   String?
   externalKey String?   @unique
   receivedAt  DateTime  @default(now())
+  /// When the goods arrived, where that is earlier than the booking (`receivedAt`): a receipt copied from another system. READ BY REPORTS ONLY.
+  arrivedAt   DateTime? @map("arrived_at")
   notes       String?
   /// Per-event FX (switch `purchase_event_fx_rates_enabled`), kept for audit: the rate that valued this receipt's goods (1 base = rate foreign).
   /// 8dp; written with `fxRateSource` while the switch is on, for a foreign order. NULL = valued at the PO rate.
@@ -6408,6 +6410,11 @@ model WmsProductLink {
   /// which covers only the product meta. `{ pushed: { <field>: <hash> }, shadowed: { <field>: <hash> } }`:
   /// `pushed` is what the connector last accepted, `shadowed` what was last recorded without sending.
   contentSyncState  Json?
+  /// The warehouse product IMS itself marked discontinued because it was archived in IMS (lib/domain/wms/product-discontinue.ts).
+  /// Only while this equals externalProductId does IMS remove the mark again.
+  discontinuedByImsExternalId String?
+  /// Set just before a discontinued-mark write and cleared once its outcome is known. While it is recent, that write may still arrive.
+  discontinueUnconfirmedAt    DateTime?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 

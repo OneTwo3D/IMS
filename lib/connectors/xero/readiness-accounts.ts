@@ -31,6 +31,8 @@ export const REPORT_ONLY_ACCOUNTS: Array<{ key: keyof XeroSettings; label: strin
   { key: 'xero_accounts_receivable_account', label: 'Accounts Receivable' },
   { key: 'xero_accounts_payable_account', label: 'Accounts Payable' },
   { key: 'xero_realised_fx_gain_loss_account', label: 'Realised FX Gain/Loss' },
+  // Needed only by a shop that sells gift cards: an invoice with a gift card line is refused while it is blank (lib/domain/accounting/gift-card-sold-account.ts).
+  { key: 'xero_store_credit_sold_account', label: 'Gift Card Sales (needed to sell gift cards)' },
 ]
 
 /**
