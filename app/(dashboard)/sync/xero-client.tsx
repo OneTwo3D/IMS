@@ -1078,7 +1078,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
           {(readiness.reportOnlyMissingAccounts?.length ?? 0) > 0 && (
             <p className="text-xs text-muted-foreground">
               Not mapped (report only, does not block sync): {readiness.reportOnlyMissingAccounts!.map(a => a.label).join(', ')}. IMS posts no
-              FX journal to these; they label the control and gain/loss sides on the FX Gain/Loss report.
+              FX journal to the control and FX accounts; they label the FX Gain/Loss report. The gift card account is needed only to sell gift cards.
             </p>
           )}
 

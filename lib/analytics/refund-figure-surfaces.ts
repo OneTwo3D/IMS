@@ -602,10 +602,10 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/accounting/daily-batch-discount-fence.ts',
-    figures: ['shippedRevenue', 'assertRevenueDeferralsUnchanged', 'revenueDeferralAmount', 'revenueDeferralGrossAmount', 'revenueDeferredBatchRef', 'unearnedRevenueAmount'],
+    figures: ['shippedRevenue', 'assertRevenueDeferralsUnchanged', 'revenueBearingLines', 'revenueDeferralAmount', 'revenueDeferralGrossAmount', 'revenueDeferredBatchRef', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
-      'o3d-y14 Group A1 fence. It re-derives each order’s deferral under the batch’s own row locks purely to COMPARE it with the figure the unlocked read produced, and refuses the group on a disagreement — the amount is never published, and the only thing it can cause is that no journal is staged at all. The deferral figure it re-derives is the ledger posting already declared under xero/daily-sync.ts. revenueDeferralGrossAmount is the same arithmetic before refunds: the paid-day journal amount, deliberately refund-blind because each pre-batch refund is posted as its own dated adjustment.',
+      'o3d-y14 Group A1 fence. It re-derives each order’s deferral under the batch’s own row locks purely to COMPARE it with the figure the unlocked read produced, and refuses the group on a disagreement — the amount is never published, and the only thing it can cause is that no journal is staged at all. The deferral figure it re-derives is the ledger posting already declared under xero/daily-sync.ts. revenueDeferralGrossAmount is the same arithmetic before refunds: the paid-day journal amount, deliberately refund-blind because each pre-batch refund is posted as its own dated adjustment. revenueBearingLines picks the lines a shipment\'s deferred share is apportioned over (gift card lines are money owed, not revenue); it reads no refund.',
   },
   {
     file: 'lib/domain/accounting/no-shipment-release.ts',

@@ -2377,7 +2377,6 @@ async function stageRefundAccountingReversals(
   const accountingSyncs: RefundAccountingSyncRequest[] = []
   const settings = params.accountingSettings
   const toNetRevenue = (amountBase: number): number => Math.round(amountBase * 100) / 100
-  const refundRevenue = Math.round(params.refundLines.reduce((sum, line) => sum + toNetRevenue(line.totalBase), 0) * 100) / 100
 
   const reversalAmounts = await runInTransaction(client, async (tx) => {
     // The order row lock Group B takes on every order it journals (lockSalesOrders in daily-sync). Staging reads
@@ -2424,6 +2423,8 @@ async function stageRefundAccountingReversals(
             totalBase: true,
             // The warranty replacement stamp: the cost this line's return reverses goes to the warranty account.
             warrantyReplacement: true,
+            // A gift card line's refund takes nothing out of the deferral (gift-card-sold-account.ts).
+            giftCard: true,
             // o3d-kouj: the recipe this line was ALLOCATED from. The component factors below convert
             // a refund expressed in kit units into the component units its cost basis is denominated
             // in, so they must be the same factors dispatch and A2 used — not whatever the catalogue
@@ -3851,6 +3852,13 @@ async function stageRefundAccountingReversals(
     // chargeback. A reversal would debit Inventory (or Stock in Transit) for units no cost layer backs. The
     // shipped cost is therefore not consumed either, so a later refund that does return those units still has
     // it. Unshipped allocation is still released below: those units never left stock.
+    // A GIFT CARD WAS NEVER REVENUE (it posted to the liability account and was never deferred), so what a refund pays back on one reverses no Unearned Revenue. Its quantities and stock are booked as any line's.
+    const orderedLines = orderAccounting?.lines ?? []
+    const giftCardLineIds = new Set(orderedLines.filter((line) => line.giftCard === true).map((line) => line.id))
+    const onlyGiftCards = orderedLines.length > 0 && giftCardLineIds.size === orderedLines.length
+    const isGiftCardRefund = (line: CreatedRefundLine): boolean =>
+      line.lineId ? giftCardLineIds.has(line.lineId) : onlyGiftCards && line.lineKind === 'sale'
+    const refundRevenue = Math.round(params.refundLines.reduce((sum, line) => sum + (isGiftCardRefund(line) ? 0 : toNetRevenue(line.totalBase)), 0) * 100) / 100
     const stockReturned = Boolean(params.returnWarehouseId)
     // How this refund was recorded when it was created: what decides which units it is booked against.
     const bookedRefund = await tx.salesOrderRefund.findUnique({
@@ -3866,7 +3874,8 @@ async function stageRefundAccountingReversals(
     const recordedByLine = new Map((bookedRefund?.lines ?? []).map((line) => [line.id, line.bookedUnshippedQty]))
     const bookedUnshippedByLine = new Map<string, number>()
     for (const refundLine of params.refundLines) {
-      const refundLineNet = toNetRevenue(refundLine.totalBase)
+      const isCard = isGiftCardRefund(refundLine)
+      const refundLineNet = isCard ? 0 : toNetRevenue(refundLine.totalBase)
       if (!refundLine.productId || refundLine.qty <= 0) {
         nonQtyRevenue += refundLineNet
         continue
@@ -3886,8 +3895,8 @@ async function stageRefundAccountingReversals(
         unshippedFirst,
       )
       bookedUnshippedByLine.set(refundLine.id, allocation.lineAllocations.reduce((sum, taken) => sum + taken.unshippedQty, 0))
-      shippedQtyRevenue += allocation.shippedRevenue
-      unshippedQtyRevenue += allocation.unshippedRevenue
+      shippedQtyRevenue += isCard ? 0 : allocation.shippedRevenue
+      unshippedQtyRevenue += isCard ? 0 : allocation.unshippedRevenue
       consumeRefundLineQuantity(
         lineContexts,
         toShipShippedQtyByLine,
@@ -3932,7 +3941,7 @@ async function stageRefundAccountingReversals(
         }
       }
       refundLayerSnapshots.set(refundLine.id, costSnapshot)
-      nonQtyRevenue += Math.max(0, refundLineNet - allocation.assignedRevenue)
+      nonQtyRevenue += isCard ? 0 : Math.max(0, refundLineNet - allocation.assignedRevenue)
     }
 
     const componentTotal = shippedQtyRevenue + unshippedQtyRevenue + nonQtyRevenue
