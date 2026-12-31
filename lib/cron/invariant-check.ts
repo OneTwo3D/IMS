@@ -28,7 +28,7 @@ import {
   NIGHTLY_CHECK_RESULT_SETTING,
   type NightlyCheckResult,
 } from '@/lib/domain/nightly-check/result'
-import { findingsForNightlyCheck } from '@/lib/domain/accounting/ledger-comparison-not-run'
+import { findingsForNightlyCheck, xeroConnectionMissingFindings } from '@/lib/domain/accounting/ledger-comparison-not-run'
 import {
   DOMAIN_TEXT,
   HELD_EXPLANATION,
@@ -40,7 +40,7 @@ import {
   xeroComparisonSentence,
   type XeroComparison,
 } from '@/lib/domain/nightly-check/words'
-import { isLedgerNotComparedCode, ledgerNotComparedSentence } from '@/lib/domain/nightly-check/ledger-not-compared'
+import { isLedgerNotComparedCode, ledgerNotComparedSentence, XERO_CONNECTION_MISSING_CODE, XERO_CONNECTION_MISSING_SENTENCE } from '@/lib/domain/nightly-check/ledger-not-compared'
 import { notify } from '@/lib/notifications'
 
 const CRITICAL_FINDINGS_HASH_SETTING = 'cron_invariant_check_critical_findings_hash'
@@ -62,7 +62,7 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *    A level difference (and a foreign posting while the producer hold stands) is a warning until the operator UI lands, then critical; it notifies here meanwhile.
  *
  * A comparison with the ledger that could not run (isLedgerNotComparedCode) is counted here too, although it is INFO (see
- * ledger-comparison-not-run.ts), and is told in its own sentence instead of a count. allocated_inventory_check_unavailable is listed and
+ * ledger-comparison-not-run.ts), and is told in its own sentence instead of a count. So is a missing Xero connection (XERO_CONNECTION_MISSING_CODE). allocated_inventory_check_unavailable is listed and
  * notified only where a comparison is expected, although the report always carries it.
  *
  * Notification is on CHANGE only: a code that newly appears or whose count rises. See notifiableWarningIncreases.
@@ -98,12 +98,17 @@ export function reportsWereTruncated(findings: ReadonlyArray<{ code: string }>):
   return findings.some((finding) => REPORT_TRUNCATION_CODES.includes(finding.code))
 }
 
+/** The INFO findings that are notified, each in its own sentence instead of a count. */
+function hasOwnSentence(code: string): boolean {
+  return isLedgerNotComparedCode(code) || code === XERO_CONNECTION_MISSING_CODE
+}
+
 export function countNotifiableWarnings(
   findings: ReadonlyArray<{ severity: string; code: string }>,
 ): NotifiableWarningCounts {
   const counts: NotifiableWarningCounts = {}
   for (const finding of findings) {
-    const notCompared = finding.severity === 'info' && isLedgerNotComparedCode(finding.code)
+    const notCompared = finding.severity === 'info' && hasOwnSentence(finding.code)
     if (!notCompared && (finding.severity !== 'warning' || !NOTIFIABLE_WARNING_CODES.includes(finding.code))) continue
     counts[finding.code] = (counts[finding.code] ?? 0) + 1
   }
@@ -228,11 +233,15 @@ export async function commitWarningBaselineInTx(
   if (admins.length === 0) return { applied: false, undeliverable: true, increases }
   await writeBaseline(tx, { counts: input.counts, checkedAt: input.checkedAt })
   const message = increases
-    .map((entry) => (isLedgerNotComparedCode(entry.code)
+    .map((entry) => (entry.code === XERO_CONNECTION_MISSING_CODE
+      ? XERO_CONNECTION_MISSING_SENTENCE
+      : isLedgerNotComparedCode(entry.code)
       ? ledgerNotComparedSentence(entry.code, input.notComparedReasons?.[entry.code] ?? '')
       : `${WARNING_TEXT[entry.code] ?? UNKNOWN_PROBLEM_TEXT}: ${entry.current} (was ${entry.previous}).`))
     .join(' ')
-  const title = increases.every((entry) => isLedgerNotComparedCode(entry.code)) ? 'Nightly check: not compared with Xero' : 'Nightly check: new warnings'
+  const title = increases.every((entry) => entry.code === XERO_CONNECTION_MISSING_CODE)
+    ? 'Nightly check: Xero is not connected'
+    : increases.every((entry) => hasOwnSentence(entry.code)) ? 'Nightly check: not compared with Xero' : 'Nightly check: new warnings'
   for (const userId of admins) {
     await tx.notification.create({
       data: { userId, type: 'warning', title, message, actionUrl: NIGHTLY_CHECK_PATH },
@@ -667,7 +676,11 @@ export async function runScheduledInvariantCheck(
   }
 
   // What the nightly check lists and notifies, which is not all the report holds (see findingsForNightlyCheck). `result` is not touched.
-  const nightlyFindings = await findingsForNightlyCheck([...(inventory?.findings ?? []), ...(accounting?.findings ?? []), ...(sales?.findings ?? [])], new Date(checkedAt))
+  const nightlyFindings: Array<{ severity: string; code: string; details?: unknown }> = [
+    ...await findingsForNightlyCheck([...(inventory?.findings ?? []), ...(accounting?.findings ?? []), ...(sales?.findings ?? [])], new Date(checkedAt)),
+    // No report carries this one. A question that cannot be answered adds nothing: it must not stop the check.
+    ...await xeroConnectionMissingFindings(new Date(checkedAt)).catch(() => []),
+  ]
 
   // What the list on the Sync Exceptions page shows. Written before the alert that links to it.
   if (dependencies.recordLatestResult === true) {
@@ -688,7 +701,7 @@ export async function runScheduledInvariantCheck(
       }),
       problemCount: plain.length,
       // A comparison that did not run is listed under "Could not be checked", not a second time as a warning.
-      warnings: Object.entries(countNotifiableWarnings(nightlyFindings)).filter(([code]) => !isLedgerNotComparedCode(code)).map(([code, count]) => ({ code, count })),
+      warnings: Object.entries(countNotifiableWarnings(nightlyFindings)).filter(([code]) => !hasOwnSentence(code)).map(([code, count]) => ({ code, count })),
       notChecked: [...new Set(nightlyFindings.map((finding) => finding.code).filter(isNotCheckedCode))],
       notCheckedReasons: ledgerNotComparedReasons(nightlyFindings),
     })

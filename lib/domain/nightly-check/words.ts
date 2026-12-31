@@ -4,6 +4,8 @@
  * words and sorts the findings for the notification and for the list on the Sync Exceptions page.
  */
 
+import { XERO_CONNECTION_MISSING_CODE, XERO_CONNECTION_MISSING_SENTENCE } from './ledger-not-compared'
+
 /** One plain sentence per finding code that can be critical. tests/cron/nightly-check-notification.test.ts fails when a report gains a code without one. */
 export const PROBLEM_TEXT: Record<string, string> = {
   invariant_report_truncated: 'There were too many problems to list them all',
@@ -78,6 +80,7 @@ export const NOT_CHECKED_TEXT: Record<string, string> = {
   inventory_gl_comparison_unavailable: 'Stock value against Xero',
   cogs_gl_comparison_unavailable: 'Cost of goods sold against Xero',
   transit_gl_comparison_unavailable: 'Stock in transit against Xero',
+  [XERO_CONNECTION_MISSING_CODE]: XERO_CONNECTION_MISSING_SENTENCE,
   cogs_subledger_queued_journal_mismatch_unavailable: 'Cost of goods against the journals waiting to be sent',
   cogs_subledger_queued_journal_mismatch_inconclusive: 'Cost of goods against the journals waiting to be sent',
   transit_subledger_queued_journal_mismatch_unavailable: 'Stock in transit against the journals waiting to be sent',

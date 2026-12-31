@@ -143,7 +143,6 @@ test('the Allocated Inventory warning stays in the report, and the nightly check
     ['sync on', {}, true],
     ['sync switched off', { syncEnabled: false }, false],
     ['Xero writes held', { held: true }, false],
-    ['connector not connected', { connected: false }, false],
   ]
   for (const [label, change, told] of states) {
     reset()
@@ -189,6 +188,46 @@ test('the nightly check notifies it once, lists it with its reason, and leaves t
   await run()
   assert.deepEqual(stored.at(-1)!.notChecked, [])
   assert.equal(notifications.length, 2)
+})
+
+test('Xero meant to be posting with no stored connection is listed and notified once, and no report changes', async () => {
+  const { XERO_CONNECTION_MISSING_CODE: code, XERO_CONNECTION_MISSING_SENTENCE: sentence, NOT_CHECKED_TEXT } = await api()
+  reset()
+  // Every comparison says it could not run: with no connection none of them is expected, so only the connection is named.
+  Object.assign(state, { connected: false, allocated: { available: false, reason: 'no_gl_snapshot' }, transit: { available: false, reason: 'no_gl_snapshot' } })
+  const { run, notifications, critical, stored } = await nightly()
+  const result = await run()
+  // What the go-live gate, the preflight and the reconciliation pack read: the Allocated Inventory warning as before, and nothing of the connection.
+  assert.deepEqual(result.reports.accounting?.findings.map((finding) => [finding.code, finding.severity]), [['allocated_inventory_check_unavailable', 'warning']])
+  assert.deepEqual(result.summary.total, { total: 1, info: 0, warning: 1, critical: 0 })
+  assert.equal(result.status, 'completed')
+  assert.equal(critical.length, 0)
+  assert.deepEqual(stored[0].notChecked, [code])
+  assert.deepEqual(stored[0].warnings, [])
+  assert.equal(NOT_CHECKED_TEXT[code], sentence)
+  assert.match(sentence, /Reconnect it under Integrations → Xero/)
+  assert.deepEqual(notifications.map((n) => [n.title, n.message]), [['Nightly check: Xero is not connected', sentence]])
+  await run()
+  assert.equal(notifications.length, 1, 'the same state is not told again')
+})
+
+test('nothing is said about the connection in any other state', async () => {
+  const code = (await api()).XERO_CONNECTION_MISSING_CODE
+  const states: Array<[string, Partial<typeof state>]> = [
+    ['no accounting connector', { connector: null, connected: false }],
+    // A failed refresh and a connection the allow-list blocks keep their stored row, so both read as connected here and keep their own alerts.
+    ['a stored connection', { connected: true }],
+    ['sync switched off', { connected: false, syncEnabled: false }],
+    ['Xero writes held', { connected: false, held: true }],
+  ]
+  for (const [label, change] of states) {
+    reset()
+    Object.assign(state, change)
+    const { run, notifications, stored } = await nightly()
+    await run()
+    assert.ok(!stored[0].notChecked.includes(code), label)
+    assert.deepEqual(notifications, [], label)
+  }
 })
 
 test('only the not-compared codes are notified at info level', async () => {

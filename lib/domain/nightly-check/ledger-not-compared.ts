@@ -30,6 +30,10 @@ const WHY: Record<string, (accounts: string) => string> = {
   unreliable_subledger_snapshot: () => 'IMS’s stock snapshot for the date of the Xero balance cannot be relied on. Wait for a later date; if it stays, tell an administrator.',
 }
 
+/** Xero is meant to be posting and IMS holds no connection to it. The `_unavailable` ending lists it under "Could not be checked". */
+export const XERO_CONNECTION_MISSING_CODE = 'xero_connection_unavailable'
+export const XERO_CONNECTION_MISSING_SENTENCE = 'Xero is not connected, although Xero sync is on: IMS holds no connection to it, so nothing is being sent to Xero or compared with it. Reconnect it under Integrations → Xero, Connection tab, Connect to Xero.'
+
 export function isLedgerNotComparedCode(code: string): boolean {
   return Object.prototype.hasOwnProperty.call(FIGURES, code)
 }
