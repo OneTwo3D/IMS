@@ -50,6 +50,7 @@ import { MergeCandidatesSection } from './merge-candidates-section'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import { initialRestockWarehouseId, restockWarehouseOptions, resolveRestockWarehouseId } from '@/lib/domain/inventory/restock-warehouse-options'
 import { wmsUnsellableWriteOffAdvice } from '@/lib/domain/inventory/wms-unsellable-advice'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Props = {
   data: MintsoftDashboardData
@@ -1056,8 +1057,8 @@ export function MintsoftClient({ data, configured }: Props) {
                       <ProductLink productId={discrepancy.productId} sku={discrepancy.sku} name={discrepancy.productName ?? ''} />
                     ) : (
                       <div>
-                        <div className="font-mono text-sm font-medium">{discrepancy.sku}</div>
-                        <div className="text-xs text-muted-foreground">{discrepancy.productName ?? 'Unmapped SKU'}</div>
+                        <ProductIdentity name={discrepancy.productName} sku={discrepancy.sku} />
+                        {discrepancy.productName ? null : <div className="text-xs text-muted-foreground">Unmapped SKU</div>}
                       </div>
                     )}
                   </TableCell>

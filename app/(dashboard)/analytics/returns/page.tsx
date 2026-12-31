@@ -5,6 +5,7 @@ import { getReturnsByReasonReport, type ReturnsByReasonRow, type ReturnsReportRo
 import { RETURNS_MIXED_BASIS_MARKER } from '@/lib/analytics/refund-figure-surfaces'
 import { SalesAnalyticsReportPage, type SalesAnalyticsColumn } from '../_components/sales-analytics-report'
 import { loadReturnsAnalyticsReportForPage, salesAnalyticsFiltersForUi, salesAnalyticsFiltersFromSearch, type SalesAnalyticsSearchParams } from '../_components/sales-analytics-page-utils'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 export const metadata: Metadata = { title: 'Returns' }
 
@@ -15,7 +16,7 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
   // Nothing shipped has no rate: a dash, not 0 %.
   const percent = (value: string | null | undefined) => (value == null || value === '—' ? '—' : `${value}%`)
   const columns: Array<SalesAnalyticsColumn<ReturnsReportRow>> = [
-    { key: 'product', label: 'Product', render: (row) => row.productId ? <ProductLink productId={row.productId} sku={row.sku} name={row.productName} /> : `${row.sku} ${row.productName}`, footer: 'Totals' },
+    { key: 'product', label: 'Product', render: (row) => row.productId ? <ProductLink productId={row.productId} sku={row.sku} name={row.productName} /> : <ProductIdentity name={row.productName} sku={row.sku} />, footer: 'Totals' },
     { key: 'customer', label: 'Customer', render: (row) => row.customerName },
     { key: 'reason', label: 'Reason', render: (row) => row.reason },
     { key: 'refunds', label: 'Refunds', align: 'right', render: (row) => row.refundCount.toLocaleString() },

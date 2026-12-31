@@ -20,6 +20,7 @@ import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView
 import { boundSuffix, boundDisclosureSentence, receivableBoundPrefix, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
 type FilterRule = { id: string; field: string; operator: string; value: string }
@@ -292,7 +293,7 @@ const TAB_KEYS = Object.keys(TAB_FIELDS) as Tab[]
 const SAVED_VIEW_TAB_PREFIX = ''
 
 const DEFAULT_COLS: Record<Tab, string[]> = {
-  products: ['sku', 'name', 'barcode', 'mpn', 'qtySold', 'netQty', 'grossRevenue', 'discounts', 'netRevenue', 'cogs', 'grossProfit', 'marginPct', 'orderCount'],
+  products: ['name', 'sku', 'barcode', 'mpn', 'qtySold', 'netQty', 'grossRevenue', 'discounts', 'netRevenue', 'cogs', 'grossProfit', 'marginPct', 'orderCount'],
   shipments: ['productName', 'orderNumber', 'trackingNumber', 'sku', 'barcode', 'mpn', 'customerName', 'salesRep', 'qty', 'shippingService', 'shippedAt'],
   details: ['productName', 'sku', 'barcode', 'mpn', 'customerName', 'salesRep', 'status', 'qty', 'totalBase', 'createdAt'],
   invoices: ['productName', 'orderNumber', 'invoiceNumber', 'invoicedAt', 'sku', 'customerName', 'salesRep', 'status', 'totalBase'],
@@ -584,7 +585,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
   // Product tab column renderers (special formatting)
   const productColRenderers: Record<string, { label: string; align: 'left' | 'right'; render: (r: SalesStatRow) => React.ReactNode; footer?: () => React.ReactNode }> = {
     sku: { label: 'SKU', align: 'left', render: (r) => r.productId.startsWith('deleted:') ? <span className="text-xs text-muted-foreground">—</span> : <ProductLink productId={r.productId} sku={r.sku} name="" />, footer: () => <span>Totals</span> },
-    name: { label: 'Name', align: 'left', render: (r) => <span className="text-xs truncate max-w-40 block">{r.name}</span> },
+    name: { label: 'Name', align: 'left', render: (r) => <ProductIdentity name={r.name} className="min-w-40" /> },
     type: { label: 'Type', align: 'left', render: (r) => <span className="text-xs">{r.type}</span> },
     stockUnit: { label: 'Unit', align: 'left', render: (r) => <span className="text-xs">{r.stockUnit}</span> },
     barcode: { label: 'Barcode', align: 'left', render: (r) => <span className="text-xs font-mono">{r.barcode ?? '—'}</span> },
@@ -626,14 +627,14 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
 
     // Special renderers by tab + key
     if (tabKey === 'shipments') {
-      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <span className="truncate max-w-40 block text-xs">{row.productName}</span>
+      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <ProductIdentity name={row.productName} className="min-w-40" />
       if (key === 'orderNumber') return <Link href={`/sales/${row.orderId}`} className="hover:underline font-mono text-xs">{row.orderNumber}</Link>
       if (key === 'shippedAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'qty') return <span className="tabular-nums text-xs">{v}</span>
     }
     if (tabKey === 'details') {
-      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <span className="truncate max-w-40 block text-xs">{row.productName}</span>
+      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <ProductIdentity name={row.productName} className="min-w-40" />
       if (key === 'orderNumber') return <Link href={`/sales/${row.orderId}`} className="hover:underline font-mono text-xs">{row.orderNumber}</Link>
       if (key === 'status') return <StatusBadge status={v} />
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
@@ -641,7 +642,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       if (key === 'createdAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
     }
     if (tabKey === 'invoices') {
-      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <span className="truncate max-w-40 block text-xs">{row.productName}</span>
+      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <ProductIdentity name={row.productName} className="min-w-40" />
       if (key === 'orderNumber') return <Link href={`/sales/${row.orderId}`} className="hover:underline font-mono text-xs">{row.orderNumber}</Link>
       if (key === 'invoicedAt') return <span className="text-xs text-muted-foreground" title={row.invoicedAtApproximate ? 'Approximate: no invoice or paid date is stored, so this is the order date' : undefined}>{row.invoicedAtApproximate ? '≈ ' : ''}{fmtDate(v)}</span>
       if (key === 'status') return row.paidAt ? <StatusBadge status="Paid" /> : <StatusBadge status="Unpaid" />
@@ -650,7 +651,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       if (key === 'qty') return <span className="tabular-nums text-xs">{v}</span>
     }
     if (tabKey === 'refunds') {
-      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <span className="truncate max-w-40 block text-xs">{row.productName}</span>
+      if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <ProductIdentity name={row.productName} className="min-w-40" />
       if (key === 'orderNumber') return <Link href={`/sales/${row.orderId}`} className="hover:underline font-mono text-xs">{row.orderNumber}</Link>
       if (key === 'refundedAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono text-destructive">{fmtBase(v)}</span>

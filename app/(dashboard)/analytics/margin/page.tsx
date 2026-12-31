@@ -5,6 +5,7 @@ import { boundSuffix, type DerivedFigureBound } from '@/lib/domain/sales/derived
 import type { MarginReportRow } from '@/lib/domain/sales/sales-fulfillment-analytics'
 import { SalesAnalyticsReportPage, type SalesAnalyticsColumn } from '../_components/sales-analytics-report'
 import { loadMarginAnalyticsReportForPage, salesAnalyticsFiltersForUi, salesAnalyticsFiltersFromSearch, type SalesAnalyticsSearchParams } from '../_components/sales-analytics-page-utils'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 export const metadata: Metadata = { title: 'Gross Margin' }
 
@@ -16,7 +17,7 @@ export default async function MarginAnalyticsPage({ searchParams }: { searchPara
   // established (a ratio moves its numerator and denominator together). See derived-figure-bound.ts.
   const bound = (value: string | undefined) => boundSuffix((value ?? 'exact') as DerivedFigureBound)
   const columns: Array<SalesAnalyticsColumn<MarginReportRow>> = [
-    { key: 'product', label: 'Product', render: (row) => row.productId ? <ProductLink productId={row.productId} sku={row.sku} name={row.productName} /> : `${row.sku} ${row.productName}`, footer: 'Totals' },
+    { key: 'product', label: 'Product', render: (row) => row.productId ? <ProductLink productId={row.productId} sku={row.sku} name={row.productName} /> : <ProductIdentity name={row.productName} sku={row.sku} />, footer: 'Totals' },
     { key: 'category', label: 'Category', render: (row) => row.categoryName ?? 'Uncategorised' },
     { key: 'lines', label: 'Lines', align: 'right', render: (row) => row.lineCount.toLocaleString() },
     { key: 'revenue', label: 'Revenue (net of credit)', align: 'right', render: (row) => `${row.revenueBase}${boundSuffix(row.revenueBaseBound)}`, footer: `${report.totals.revenueBase}${bound(report.totals.revenueBaseBound)}` },

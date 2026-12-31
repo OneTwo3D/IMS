@@ -39,6 +39,7 @@ import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eli
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { LineNotesField } from './po-line-note'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Warehouse = { id: string; code: string; name: string; country?: string | null; contactName?: string | null; email?: string | null; phone?: string | null; addressLine1?: string | null; addressLine2?: string | null; city?: string | null; postcode?: string | null; availableForPurchaseOrders?: boolean; isDefault?: boolean }
 
@@ -1285,10 +1286,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                     className="w-full flex items-center justify-between px-3 py-2 hover:bg-accent text-sm text-left"
                     onMouseDown={() => addProduct(p)}
                   >
-                    <span>
-                      <span className="font-mono text-xs font-medium">{p.sku}</span>
-                      <span className="ml-2 text-muted-foreground">{p.name}</span>
-                    </span>
+                    <ProductIdentity name={p.name} sku={p.sku} />
                     {lastPrice && (
                       <span className="text-xs text-muted-foreground ml-2 shrink-0">
                         Last: {money(lastPrice.lastUnitCost)}

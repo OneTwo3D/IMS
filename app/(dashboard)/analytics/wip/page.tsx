@@ -17,6 +17,7 @@ import {
   manufacturingAnalyticsFiltersFromSearch,
   type ManufacturingAnalyticsSearchParams,
 } from '../_components/manufacturing-analytics-page-utils'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 export const metadata: Metadata = { title: 'WIP' }
 
@@ -30,7 +31,7 @@ const columns: Array<ManufacturingAnalyticsColumn<WipReportRow>> = [
     footer: 'Totals',
   },
   { key: 'warehouse', label: 'Warehouse', render: (row) => row.warehouseCode },
-  { key: 'output', label: 'Output', render: (row) => <span title={row.outputProductName}>{row.outputSku}</span> },
+  { key: 'output', label: 'Output', render: (row) => <ProductIdentity name={row.outputProductName} sku={row.outputSku} className="min-w-40" /> },
   { key: 'started', label: 'Started', render: (row) => row.startedAt?.slice(0, 10) ?? 'Not started' },
   { key: 'days', label: 'Days', align: 'right', render: (row) => row.daysSinceStart },
   { key: 'planned', label: 'Planned', align: 'right', render: (row) => row.plannedOutputQty },

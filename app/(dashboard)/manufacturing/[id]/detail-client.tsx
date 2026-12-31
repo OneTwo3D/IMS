@@ -23,6 +23,7 @@ import { ManufacturingCostLinesEditor } from '@/components/manufacturing/cost-li
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 
 const NEXT_STATUS: Record<string, { label: string; status: 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'; icon: typeof Play; variant: 'default' | 'destructive' }[]> = {
@@ -206,7 +207,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
               <dt className="text-muted-foreground">Product</dt>
               <dd>
                 <Link href={`/inventory/${order.productId}`} className="hover:underline" target="_blank">
-                  <span className="font-mono text-xs">{order.productSku}</span> — {order.productName}
+                  <ProductIdentity name={order.productName} sku={order.productSku} className="inline-flex align-top" />
                   <ExternalLink className="h-3 w-3 inline ml-1" />
                 </Link>
               </dd>
@@ -324,8 +325,8 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
             <TableRow className="bg-muted/50">
               <TableHead>#</TableHead>
               <TableHead className="w-12"></TableHead>
-              <TableHead>SKU</TableHead>
               <TableHead>Component</TableHead>
+              <TableHead>SKU</TableHead>
               <TableHead>Barcode</TableHead>
               <TableHead>MPN</TableHead>
               <TableHead className="text-right">Per Unit</TableHead>
@@ -347,12 +348,12 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
                   <TableCell>
                     <ProductThumb productId={c.componentId} imageUrl={c.componentImageUrl} name={c.componentName} />
                   </TableCell>
-                  <TableCell className="font-mono text-xs">{c.componentSku}</TableCell>
                   <TableCell>
-                    <Link href={`/inventory/${c.componentId}`} className="hover:underline" target="_blank">
+                    <Link href={`/inventory/${c.componentId}`} className="text-sm font-semibold break-words hover:underline" target="_blank">
                       {c.componentName}
                     </Link>
                   </TableCell>
+                  <TableCell className="font-mono text-xs">{c.componentSku}</TableCell>
                   <TableCell className="text-muted-foreground font-mono text-xs">{c.componentBarcode ?? '—'}</TableCell>
                   <TableCell className="text-muted-foreground font-mono text-xs">{c.componentMpn ?? '—'}</TableCell>
                   <TableCell className="text-right">{fmtQty(c.qtyPerUnit)}</TableCell>

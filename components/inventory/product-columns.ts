@@ -8,8 +8,8 @@ export type ColKey =
   | 'active' | 'createdAt' | 'updatedAt'
 
 export const ALL_COLUMNS: { key: ColKey; label: string; defaultVisible: boolean }[] = [
-  { key: 'sku',                  label: 'SKU',                defaultVisible: true  },
   { key: 'name',                 label: 'Name',               defaultVisible: true  },
+  { key: 'sku',                  label: 'SKU',                defaultVisible: true  },
   { key: 'type',                 label: 'Type',               defaultVisible: true  },
   { key: 'category',             label: 'Category',           defaultVisible: false },
   { key: 'preferredSupplier',    label: 'Preferred Supplier', defaultVisible: false },

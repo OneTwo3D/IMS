@@ -46,6 +46,7 @@ import { formatMoney } from '@/lib/utils'
 import { ProductPickerDialog } from './product-picker-dialog'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -643,8 +644,7 @@ function StockCountRowView({
                           <div className="flex items-center gap-2 min-w-0">
                             <ProductThumb productId={l.productId} imageUrl={l.imageUrl} name={l.productName ?? l.sku} />
                             <div className="min-w-0">
-                              {l.productName && <div className="text-xs font-medium break-words">{l.productName}</div>}
-                              <div className="font-mono text-xs text-muted-foreground break-all">{l.sku}</div>
+                              <ProductIdentity name={l.productName} sku={l.sku} />
                             </div>
                           </div>
                         </td>

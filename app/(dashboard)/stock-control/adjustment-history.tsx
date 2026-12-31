@@ -101,7 +101,7 @@ export function AdjustmentHistory({ initialRows }: Props) {
                   <div className="flex items-start gap-3">
                     <ProductThumb productId={row.productId} imageUrl={row.imageUrl} name={row.productName} />
                     <div className="min-w-0 flex-1">
-                      <ProductLink productId={row.productId} sku={row.productSku} name={row.productName} skuClassName="font-mono text-sm font-medium shrink-0" nameClassName="text-xs text-muted-foreground truncate" />
+                      <ProductLink productId={row.productId} sku={row.productSku} name={row.productName} />
                     </div>
                     {isEditing ? (
                       <div className="flex items-center gap-1">
@@ -203,7 +203,7 @@ export function AdjustmentHistory({ initialRows }: Props) {
                     </TableCell>
                     <TableCell className="py-1.5">
                       <div className="min-w-0 overflow-hidden">
-                        <ProductLink productId={row.productId} sku={row.productSku} name={row.productName} skuClassName="font-mono text-xs font-medium shrink-0" nameClassName="text-xs text-muted-foreground truncate" />
+                        <ProductLink productId={row.productId} sku={row.productSku} name={row.productName} />
                       </div>
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground whitespace-nowrap py-1.5">

@@ -279,7 +279,8 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
   // supplier with NO established average lead time is not ordered as if it were the fastest
   // (o3d-iigc round 2).
   function filterAndSort<T extends object>(data: T[]): T[] {
-    return filterAndSortRows(data, filterRules, sortCol, sortDir)
+    // The Product column (key 'sku', as saved views store it) shows the name first, so it sorts by name.
+    return filterAndSortRows(data, filterRules, tab === 'products' && sortCol === 'sku' ? 'name' : sortCol, sortDir)
   }
 
   const fp = filterAndSort(products)

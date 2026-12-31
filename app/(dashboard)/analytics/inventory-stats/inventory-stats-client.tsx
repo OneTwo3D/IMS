@@ -268,7 +268,10 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
   // Generic filter + sort for any tab data — shared with the sales and purchase stat pages
   // (o3d-iigc round 2), so an absent figure keeps its distance from a real zero here too.
   function filterAndSort<T extends object>(data: T[]): T[] {
-    return filterAndSortRows(data, filterRules, sortCol, sortDir)
+    // The Product column (key 'sku', as saved views store it) shows the name first, so it sorts by name.
+    // Stock on hand and reorder rows call it `name`; movement and allocation rows `productName`.
+    const nameKey = tab === 'movements' || tab === 'allocations' ? 'productName' : 'name'
+    return filterAndSortRows(data, filterRules, sortCol === 'sku' ? nameKey : sortCol, sortDir)
   }
 
   // Filtered data per tab
@@ -347,6 +350,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
 
   // Field label lookup
   function fieldLabel(key: string): string {
+    if (key === 'sku') return 'Product' // shows the name first, then the SKU
     return fields.find((fd) => fd.key === key)?.label ?? key
   }
 

@@ -40,6 +40,7 @@ import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field
 import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 
 const STATUS_OPTIONS = ['ALL', 'DRAFT', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] as const
@@ -200,7 +201,7 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
                   <ProductThumb productId={r.productId} imageUrl={r.productImageUrl} name={r.productName} />
                 </TableCell>
                 <TableCell>
-                  <ProductLink productId={r.productId} sku={r.productSku} name={r.productName} skuClassName="font-mono text-xs text-muted-foreground mr-1" />
+                  <ProductLink productId={r.productId} sku={r.productSku} name={r.productName} />
                 </TableCell>
                 <TableCell>{r.warehouseName}</TableCell>
                 <TableCell className="text-muted-foreground">{r.manufacturerName ?? '—'}</TableCell>
@@ -480,8 +481,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
               {selectedProduct ? (
                 <div className="flex items-center justify-between rounded-md border px-3 py-2">
                   <div>
-                    <span className="font-mono text-xs text-muted-foreground mr-2">{selectedProduct.sku}</span>
-                    <span className="text-sm">{selectedProduct.name}</span>
+                    <ProductIdentity name={selectedProduct.name} sku={selectedProduct.sku} />
                     <span className="text-xs text-muted-foreground ml-2">({selectedProduct.components.length} components)</span>
                   </div>
                   <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => { setSelectedProduct(null); setProductSearch(''); setMaxUnits(null) }}>
@@ -512,8 +512,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                             onClick={() => { setSelectedProduct(p); setProductSearch('') }}
                             className="flex items-center w-full px-3 py-1.5 text-left hover:bg-muted/50 text-sm"
                           >
-                            <span className="font-mono text-xs text-muted-foreground w-28 shrink-0">{p.sku}</span>
-                            <span>{p.name}</span>
+                            <ProductIdentity name={p.name} sku={p.sku} />
                             <span className="ml-auto text-xs text-muted-foreground">{p.components.length} parts</span>
                           </button>
                         ))
@@ -578,8 +577,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                         return (
                           <div key={c.componentId} className="flex items-center text-xs gap-2">
                             <span className={`w-3 h-3 rounded-full ${sufficient ? 'bg-green-500' : 'bg-red-500'}`} />
-                            <span className="font-mono text-muted-foreground w-24">{c.componentSku}</span>
-                            <span className="flex-1">{c.componentName}</span>
+                            <ProductIdentity name={c.componentName} sku={c.componentSku} className="flex-1" />
                             <span className="text-muted-foreground">{avail} avail / {needed} per unit</span>
                           </div>
                         )
@@ -600,8 +598,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                     <p className="text-xs font-medium text-muted-foreground">Components generated per unit:</p>
                     {selectedProduct.components.map((c) => (
                       <div key={c.componentId} className="flex items-center text-xs gap-2">
-                        <span className="font-mono text-muted-foreground w-24">{c.componentSku}</span>
-                        <span className="flex-1">{c.componentName}</span>
+                        <ProductIdentity name={c.componentName} sku={c.componentSku} className="flex-1" />
                         <span className="text-muted-foreground">{c.qty} per unit</span>
                       </div>
                     ))}

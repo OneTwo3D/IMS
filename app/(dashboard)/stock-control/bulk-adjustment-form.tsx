@@ -22,6 +22,7 @@ import { getAdjustmentDefaultUnitCosts, type AdjustmentDefaultUnitCost } from '@
 import { describeDefaultUnitCost } from '@/components/inventory/adjustment-default-cost'
 import { ProductLink } from '@/components/inventory/product-link'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -212,8 +213,7 @@ export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostR
                       onMouseDown={() => addProduct(p)}
                       onMouseEnter={() => setActiveIndex(i)}
                     >
-                      <span className="font-mono font-medium text-xs w-28 shrink-0 truncate">{p.sku}</span>
-                      <span className="text-muted-foreground truncate">{p.name}</span>
+                      <ProductIdentity name={p.name} sku={p.sku} className="flex-1" />
                     </button>
                   ))}
                 </div>

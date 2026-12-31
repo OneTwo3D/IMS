@@ -18,6 +18,7 @@ import {
   manufacturingAnalyticsFiltersFromSearch,
   type ManufacturingAnalyticsSearchParams,
 } from '../_components/manufacturing-analytics-page-utils'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 export const metadata: Metadata = { title: 'Production Variance' }
 
@@ -32,7 +33,7 @@ const columns: Array<ManufacturingAnalyticsColumn<ProductionVarianceReportRow>> 
   },
   { key: 'status', label: 'Status', render: (row) => row.status },
   { key: 'warehouse', label: 'Warehouse', render: (row) => row.warehouseCode },
-  { key: 'output', label: 'Output', render: (row) => <span title={row.outputProductName}>{row.outputSku}</span> },
+  { key: 'output', label: 'Output', render: (row) => <ProductIdentity name={row.outputProductName} sku={row.outputSku} className="min-w-40" /> },
   {
     key: 'component',
     label: 'Component',

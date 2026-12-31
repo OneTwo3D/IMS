@@ -27,6 +27,7 @@ import {
   type DerivedFigureBound,
   type LinearFigureBoundInterval,
 } from '@/lib/domain/sales/derived-figure-bound'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Props = {
   /** This browser's saved column choice, read from its cookie by the page. */
@@ -164,8 +165,8 @@ type ColKey = 'sku' | 'name' | 'type' | 'lifecycleStatus' | 'totalStock'
 type ColDef = { key: ColKey; label: string; shortLabel?: string; align?: 'right'; group?: string }
 
 const ALL_COLUMNS: ColDef[] = [
-  { key: 'sku', label: 'SKU' },
   { key: 'name', label: 'Product' },
+  { key: 'sku', label: 'SKU' },
   { key: 'type', label: 'Type' },
   { key: 'lifecycleStatus', label: 'Status' },
   { key: 'totalStock', label: 'Stock', align: 'right' },
@@ -190,7 +191,7 @@ const ALL_COLUMNS: ColDef[] = [
 ]
 
 const DEFAULT_VISIBLE: ColKey[] = [
-  'sku', 'name', 'lifecycleStatus', 'totalStock', 'unitMarginPct',
+  'name', 'sku', 'lifecycleStatus', 'totalStock', 'unitMarginPct',
   'currentFyRevenue', 'currentFyProfit', 'currentFyQtySold',
 ]
 const COLUMN_KEYS = ALL_COLUMNS.map((c) => c.key)
@@ -439,7 +440,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
   function renderCell(r: ProfitabilityRow, key: ColKey) {
     switch (key) {
       case 'sku': return r.productId.startsWith('deleted:') ? <span className="text-muted-foreground">—</span> : <ProductLink productId={r.productId} sku={r.sku} name="" />
-      case 'name': return <span className="text-xs truncate max-w-48 block">{r.name}</span>
+      case 'name': return <ProductIdentity name={r.name} className="min-w-40" />
       case 'type': return <span className="text-xs">{r.type}</span>
       case 'lifecycleStatus': return (
         <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${

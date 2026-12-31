@@ -27,8 +27,8 @@ export default async function SupplierProductsPage() {
           <TableHeader className="bg-muted/50">
             <TableRow>
               <TableHead className="px-4 w-10" />
-              <TableHead className="px-4 text-xs">SKU</TableHead>
               <TableHead className="px-4 text-xs">Name</TableHead>
+              <TableHead className="px-4 text-xs">SKU</TableHead>
               <TableHead className="px-4 text-xs">Your SKU</TableHead>
               <TableHead className="px-4 text-xs">Status</TableHead>
             </TableRow>
@@ -44,8 +44,8 @@ export default async function SupplierProductsPage() {
                     <div className="w-8 h-8 rounded bg-muted" />
                   )}
                 </TableCell>
+                <TableCell className="px-4 min-w-40 font-semibold break-words">{p.name}</TableCell>
                 <TableCell className="px-4 font-mono text-xs">{p.sku}</TableCell>
-                <TableCell className="px-4">{p.name}</TableCell>
                 <TableCell className="px-4 font-mono text-xs text-muted-foreground">{p.supplierSku ?? '—'}</TableCell>
                 <TableCell className="px-4">
                   <StatusBadge domain="productLifecycle" status={p.lifecycleStatus} size="sm" />

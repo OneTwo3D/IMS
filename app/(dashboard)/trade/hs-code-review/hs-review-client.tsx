@@ -29,6 +29,7 @@ import {
   type HsProposalRow,
 } from '@/app/actions/hs-proposals'
 import { hsFlagLabel } from '@/lib/trade/hs-flag-label'
+import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type Props = { initialProposals: HsProposalRow[] }
 
@@ -121,8 +122,7 @@ export function HsReviewClient({ initialProposals }: Props) {
           {initialProposals.map((row) => (
             <TableRow key={row.id}>
               <TableCell>
-                <div className="font-medium">{row.sku}</div>
-                <div className="text-xs text-muted-foreground">{row.productName}</div>
+                <ProductIdentity name={row.productName} sku={row.sku} />
               </TableCell>
               <TableCell>
                 <span className="font-mono">{row.proposedHsCode ?? '—'}</span>
