@@ -1105,6 +1105,8 @@ model ProductCopy {
   /// Of a translation: the English text has changed since.
   stale            Boolean   @default(false)
   lockedByPerson   Boolean   @default(false)
+  /// Of a machine draft: what the checks found (translate/qa.ts). Emptied by any later write that changes the text.
+  findings         Json?
   version          Int       @default(1)
   approvedById     String?
   approvedAt       DateTime?
@@ -1116,6 +1118,31 @@ model ProductCopy {
   @@unique([productId, locale])
   @@unique([locale, slug])
   @@map("product_copies")
+}
+
+/// Translations already paid for, by the hash of the MASKED English segment and of the language's style version (translate/memory.ts). Product text only.
+model TranslationMemoryEntry {
+  id                 String   @id @default(cuid())
+  sourceLocale       String
+  targetLocale       String
+  maskedSourceSha256 String
+  maskedTarget       String
+  createdAt          DateTime @default(now())
+
+  @@unique([sourceLocale, targetLocale, maskedSourceSha256])
+  @@map("translation_memory_entries")
+}
+
+/// What machine translation has used on one UTC day, one row per day (translate/budget.ts). `costMicros` is in millionths of a US dollar and holds the reservations of calls not yet settled.
+model ProductTranslationSpend {
+  day          String   @id
+  calls        Int      @default(0)
+  inputTokens  BigInt   @default(0)
+  outputTokens BigInt   @default(0)
+  costMicros   BigInt   @default(0)
+  updatedAt    DateTime @default(now()) @updatedAt
+
+  @@map("product_translation_spend")
 }
 
 /// What the webshop shows of a product: an immutable snapshot, one more for each publish that changes something.

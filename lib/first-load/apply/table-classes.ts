@@ -108,6 +108,8 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   product_contents: { kind: 'MUST_BE_EMPTY', reason: 'product web content' },
   product_media: { kind: 'MUST_BE_EMPTY', reason: 'the media store\'s pictures and downloads; a first load writes none' },
   product_copies: { kind: 'MUST_BE_EMPTY', reason: 'the product editor\'s working copies; a first load writes none' },
+  translation_memory_entries: { kind: 'MUST_BE_EMPTY', reason: 'machine translations already paid for; a first load translates nothing' },
+  product_translation_spend: { kind: 'MUST_BE_EMPTY', reason: 'what machine translation has used per day; a first load translates nothing' },
   product_options: { kind: 'MUST_BE_EMPTY', reason: 'variant options' },
   product_publications: { kind: 'MUST_BE_EMPTY', reason: 'what was published to the webshop; a first load publishes nothing' },
   brands: { kind: 'MUST_BE_EMPTY', reason: 'the product editor\'s taxonomy; a first load writes none' },

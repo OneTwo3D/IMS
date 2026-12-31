@@ -399,9 +399,12 @@ ERASURE_CLASSIFICATION.PurchaseOrderLineShortNote = {
 // The product editor's working copy and publications: product text written about goods, and staff ids. No customer is linked to either.
 ERASURE_CLASSIFICATION.ProductCopy = {
   erased: [],
-  notPersonal: ['id', 'locale', 'name', 'slug', 'shortDescription', 'description', 'specs', 'seo', 'origin', 'sourceHash', 'sourceParts', 'approvedById', 'updatedById'],
+  notPersonal: ['id', 'locale', 'name', 'slug', 'shortDescription', 'description', 'specs', 'seo', 'origin', 'sourceHash', 'sourceParts', 'findings', 'approvedById', 'updatedById'],
   retained: {},
 }
+// Machine translation: masked product text already translated, and the day's token and money counts. Product text only; the draft test holds that nothing else is sent.
+ERASURE_CLASSIFICATION.TranslationMemoryEntry = { erased: [], notPersonal: ['id', 'sourceLocale', 'targetLocale', 'maskedSourceSha256', 'maskedTarget'], retained: {} }
+ERASURE_CLASSIFICATION.ProductTranslationSpend = { erased: [], notPersonal: ['day'], retained: {} }
 ERASURE_CLASSIFICATION.ProductPublication = { erased: [], notPersonal: ['id', 'snapshot', 'snapshotHash', 'publishedById'], retained: {} }
 // Product pictures and downloads, their texts in the shop's languages and where the shop had them: nothing about a person.
 ERASURE_CLASSIFICATION.ProductMedia = {

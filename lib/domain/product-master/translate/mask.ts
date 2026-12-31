@@ -123,3 +123,26 @@ export function splitAtBlocks(text: string, max: number = SEGMENT_CHARS): string
   if (start < text.length) parts.push(text.slice(start))
   return parts
 }
+
+const count = (text: string, found: RegExp): number => text.match(found)?.length ?? 0
+/** What a model can add and a page would read as markup, a shortcode or a link. */
+const MARKUP: readonly RegExp[] = [/</g, />/g, /\[/g, /(?:https?:\/\/|www\.)/gi]
+const REFERENCE = /&(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#x[0-9a-fA-F]+);/g
+/** Never storable: NUL and halves of surrogate pairs. In a one-line value also control characters and those that turn the direction of the text. */
+const UNSTORABLE = /[\u0000\p{Cs}]/u
+const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cs}\u202a-\u202e\u2066-\u2069]/u
+
+/**
+ * THE TOKEN CHECK of one translated segment, against its masked English: every token back exactly once, none invented, and no markup, shortcode, link or (in a plain value) character
+ * reference that the English does not have. A translation that fails is never stored or remembered.
+ */
+export function tokenFailures(maskedSource: string, maskedTarget: string, html: boolean): ('placeholder_lost' | 'placeholder_invented' | 'html_changed')[] {
+  const tokens = (maskedSource.match(/⟦\d+⟧/g) ?? []).map((placeholder) => ({ placeholder, original: '' }))
+  const back = unmask(maskedTarget, tokens)
+  const failures: ('placeholder_lost' | 'placeholder_invented' | 'html_changed')[] = []
+  if (!back.ok && back.missing.length > 0) failures.push('placeholder_lost')
+  if (!back.ok && back.extra.length > 0) failures.push('placeholder_invented')
+  const added = [...MARKUP, ...(html ? [] : [REFERENCE])].some((found) => count(maskedTarget, found) > count(maskedSource, found))
+  if (added || (html ? UNSTORABLE : HIDDEN).test(maskedTarget)) failures.push('html_changed')
+  return failures
+}

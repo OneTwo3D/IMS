@@ -98,6 +98,7 @@ const roleSlugs = (raw: string) => {
   return roles.every((role) => /^[a-z0-9_-]{1,64}$/i.test(role)) ? roles.join(',') : null
 }
 const wholeBetween = (min: number, max: number) => (raw: string) => (/^\d{1,9}$/.test(raw) && Number(raw) >= min && Number(raw) <= max ? raw : null)
+const dollars = (zero: boolean) => (raw: string) => (/^\d{1,6}(\.\d{1,6})?$/.test(raw) && (zero || Number(raw) > 0) || (!zero && raw === '') ? raw : null)
 const callCount = (key: string, defaultValue: string) => valueSetting(key, defaultValue, 'a whole number from 0 to 999999999', wholeBetween(0, 999_999_999))
 const timeLimit = (key: string, defaultValue: string, min: number, max: number) =>
   valueSetting(key, defaultValue, `a whole number of milliseconds from ${min} to ${max}`, wholeBetween(min, max))
@@ -210,6 +211,12 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch('mobile_api_enabled', undefined, true),
   // The product editor inside the IMS (lib/domain/product-master/settings.ts). ADMIN: it opens the way to the IMS being the master of product data.
   booleanSwitch('product_editor_enabled', undefined, true),
+  // Machine translation of product texts (lib/domain/product-master/translate/settings.ts; literals, held equal by a test). ADMIN: it sends product text to a paid outside service.
+  booleanSwitch('product_translation_enabled', [{ key: 'product_editor_enabled', value: 'true', why: 'a translation is a draft of the product editor' }], true),
+  valueSetting('product_translation_model', '', 'the model identifier of the translation service (lower-case letters, digits, dots, hyphens, colons), or empty for none', (raw) => (/^[a-z0-9][a-z0-9._:-]{0,99}$/.test(raw) || raw === '' ? raw : null)),
+  valueSetting('product_translation_input_usd_per_mtok', '', 'US dollars per million input tokens, above 0 with at most 6 decimals, or empty for none', dollars(false)),
+  valueSetting('product_translation_output_usd_per_mtok', '', 'US dollars per million output tokens, above 0 with at most 6 decimals, or empty for none', dollars(false)),
+  valueSetting('product_translation_daily_budget_usd', '3', 'US dollars a day with at most 6 decimals; 0 sends nothing', dollars(true)),
   // Hosts besides the shop's own from which the product import may fetch pictures (lib/domain/product-master/settings.ts). ADMIN: the server then downloads from them.
   valueSetting('product_import_picture_hosts', '', 'host names separated by commas, or empty for none', hostNames),
   // The cart engine and the comparison of its quotes with shop orders; the readers are in lib/domain/cart/settings.ts. ADMIN: they switch on a second way of pricing a sale.
