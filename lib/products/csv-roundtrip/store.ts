@@ -248,7 +248,7 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
           const before = await tx.product.findMany({ where: { parentId: { in: statusIds } }, select: { id: true, updatedAt: true } })
           inherited = (await rederiveProducts(tx, statusIds)).inherited
           shopQueued = await queueShopStatusSync(tx, statusIds)
-          await queueWmsDiscontinueSync(tx, statusIds)
+          await queueWmsDiscontinueSync(tx, statusIds, { warehouse: options?.markWarehouse === true })
           const changed = new Set(inherited.map((change) => change.id))
           if (changed.size > 0) {
             const after = await tx.product.findMany({ where: { id: { in: [...changed] } }, select: { id: true, updatedAt: true } })

@@ -45,7 +45,7 @@ async function main() {
   for (const parentId of new Set(rows.map((row) => row.parentId))) {
     const changes = await db.$transaction(async (tx) => {
       const changed = await rederiveChildren(tx, parentId)
-      await queueWmsDiscontinueSync(tx, changed.map((change) => change.id))
+      await queueWmsDiscontinueSync(tx, changed.map((change) => change.id), { warehouse: true })
       return changed
     }, { maxWait: 15_000, timeout: 75_000 })
     await runStatusChangeSideEffects(changes, { warehouse: true })

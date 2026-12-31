@@ -306,7 +306,7 @@ export async function archiveExhaustedEolProducts(
         })
         if (product.variants.length > 0) followedParent = await rederiveChildren(tx, candidate.id)
         shopQueued = await queueShopStatusSync(tx, [candidate.id])
-        await queueWmsDiscontinueSync(tx, [candidate.id])
+        await queueWmsDiscontinueSync(tx, [candidate.id], { warehouse: true })
         await tx.activityLog.create({
           data: {
             entityType: 'PRODUCT',

@@ -1491,7 +1491,7 @@ export async function syncWcProductToIms(
           await rederiveChildren(tx, productId)
           followedParent = await changesSince(tx, childrenBefore)
           // A variation the import moved under, or out from under, an Archived parent.
-          await queueWmsDiscontinueSync(tx, followedParent.filter((change) => change.from === 'ARCHIVED' || change.to === 'ARCHIVED').map((change) => change.id))
+          await queueWmsDiscontinueSync(tx, followedParent.filter((change) => change.from === 'ARCHIVED' || change.to === 'ARCHIVED').map((change) => change.id), { warehouse: true })
         }
 
         // --- Product options (variation attributes) ---

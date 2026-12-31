@@ -778,7 +778,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             const followed = status && status.lifecycleStatus !== shownBefore ? await rederiveChildren(tx, existingProduct.id) : []
             if (queuesShop && status && (status.lifecycleStatus !== shownBefore || status.ownLifecycleStatus !== ownBefore)) {
               shopQueued.push(...await queueShopStatusSync(tx, [existingProduct.id]))
-              await queueWmsDiscontinueSync(tx, [existingProduct.id])
+              await queueWmsDiscontinueSync(tx, [existingProduct.id], { warehouse: warehouseSync })
             }
             return {
               conflict: null,

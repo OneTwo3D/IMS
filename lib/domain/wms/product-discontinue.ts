@@ -8,6 +8,10 @@
  *
  * Every writer of a status calls {@link queueWmsDiscontinueSync} on its transaction (tests/product-lifecycle-writer-census.test.ts). There is
  * no attempt from inside the save: the connector's drain sends the job, and re-reads all of this before it does.
+ *
+ * A person without the `sync` permission never queues a warehouse push (as in lib/products/status-change-effects.ts): the writer passes
+ * `warehouse: false`, the status is saved and nothing is queued. Nothing looks for that product later; only its next status change by someone
+ * with the permission (or by the system) queues the mark. A job already queued is sent and retried without a permission of its own.
  */
 import type { Prisma, ProductLifecycleStatus } from '@/app/generated/prisma/client'
 
@@ -27,8 +31,8 @@ export function isMarkedByIms(link: { externalProductId: string; discontinuedByI
  * Queue the warehouse write owed by the named products, whose status has just been written on `tx`, and by their variations. Call only for a
  * product whose own or shown status changed. A connector without a discontinued mark queues nothing.
  */
-export async function queueWmsDiscontinueSync(tx: Prisma.TransactionClient, productIds: readonly string[]): Promise<void> {
-  if (productIds.length === 0) return
+export async function queueWmsDiscontinueSync(tx: Prisma.TransactionClient, productIds: readonly string[], options: { warehouse: boolean }): Promise<void> {
+  if (!options.warehouse || productIds.length === 0) return
   const rows = await tx.product.findMany({
     where: { OR: [{ id: { in: [...productIds] } }, { parentId: { in: [...productIds] } }] },
     select: {
