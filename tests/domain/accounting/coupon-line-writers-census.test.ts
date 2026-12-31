@@ -50,7 +50,7 @@ test('manual create, edit-created, exchange and clone lines write couponDiscount
   const sales = sources.find((s) => s.path === 'app/actions/sales.ts')!.text
   assert.ok(sales.includes('const lines = lineData.map((l) => ({ ...l, couponDiscountAmount: 0 }))'), 'createSalesOrder')
   assert.match(sales, /createSalesOrderInTx\(tx, \{[^}]*?data: \{[\s\S]*?\},\s*lines,\n/, 'createSalesOrder hands those lines to the create')
-  assert.ok(sales.includes('.filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 }))'), 'edit-created lines')
+  assert.ok(sales.includes('lineData.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0, giftCard: giftCardOf(index) }] : []))'), 'edit-created lines')
   assert.ok(sales.includes('data: { orderId, ...line, couponDiscountAmount: 0, exchangeForRefundId: context.refundId }'), 'exchange lines')
   assert.match(sales, /discountAmount: l\.discountAmount,\s*couponDiscountAmount: 0,\s*taxRateId: l\.taxRateId \? \(cloneRates/, 'clone lines')
 })

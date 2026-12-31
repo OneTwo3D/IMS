@@ -83,13 +83,14 @@ export function orderWriteFromQuote(args: {
   const taxes = allocateTax([...quote.lines, ...quote.fees, ...(quote.shipping ? [quote.shipping] : [])], quote.totals.taxTotal)
 
   const line = (values: {
-    productId: string | null; sku: string; description: string; wclcFeeKind?: string
+    productId: string | null; sku: string; description: string; wclcFeeKind?: string; giftCard?: boolean
     quantity: number; unitPrice: Decimal; discount: Decimal; couponDiscount: string; net: string; tax: string; taxRateId: string | null
   }): NewOrderLine => ({
     productId: values.productId,
     sku: values.sku,
     description: values.description,
     ...(values.wclcFeeKind ? { wclcFeeKind: values.wclcFeeKind } : {}),
+    ...(values.giftCard === undefined ? {} : { giftCard: values.giftCard }),
     qty: values.quantity,
     unitPriceForeign: values.unitPrice.toFixed(),
     unitPriceBase: base(values.unitPrice, RATE_SCALE),
@@ -110,6 +111,8 @@ export function orderWriteFromQuote(args: {
     productId: quoted.productId, sku: quoted.sku, description: quoted.description, quantity: quoted.quantity,
     ...priceOf(quoted, requireDecimal(nets[i]!)),
     couponDiscount: quoted.couponDiscount, net: nets[i]!, tax: taxes[i]!, taxRateId: quoted.taxRateId,
+    // The quote's one mark of a gift card, stored as the shop import stores the shop's: the reports leave such a line out of sales.
+    giftCard: quoted.voucher === true,
   }))
   const fees = quote.fees.map((fee, i) => line({
     productId: null, sku: '', description: fee.label, wclcFeeKind: fee.kind, quantity: 1, unitPrice: requireDecimal(fee.net), discount: toDecimal(0),

@@ -41,7 +41,7 @@ import type { ProducerDecisionContext } from '@/lib/security/producer-dispositio
 import { producerSeamVerdict } from '@/lib/security/producer-seam'
 import type { TaxComponentRateRow, TaxRateRow } from '@/lib/reconciliation-pack/ims-readers'
 import type { WooTaxRateDetail } from '@/lib/reconciliation-pack/woo-source'
-import { keeperFieldDifferences, planAdoption, planWooTaxRates, ownedWooIdsFromRecords, revalidateWooTaxChange, REVALIDATION_FAILURES, type AdoptionPlan, type FieldChange, type WooTaxChange, type WooTaxMappingRow, type WooTaxPlan, type WooTaxRateFields } from './tax-rate-plan'
+import { keeperFieldDifferences, planAdoption, planWooTaxRates, reviewAdoption, type AdoptionReview, type AdoptionReviewRow, type AdoptionRow, ownedWooIdsFromRecords, revalidateWooTaxChange, REVALIDATION_FAILURES, type AdoptionPlan, type FieldChange, type WooTaxChange, type WooTaxMappingRow, type WooTaxPlan, type WooTaxRateFields } from './tax-rate-plan'
 import { wooProducerSeam } from './producer-seam'
 
 const DIGEST_RE = /^[0-9a-f]{64}$/
@@ -176,7 +176,7 @@ async function readImsState(client: ReadClient, storeIdentity: string): Promise<
 type PlanRead = { ok: true; plan: WooTaxPlan; storeIdentity: string } | { ok: false; code: 'IMS_UNREADABLE' | 'WOO_UNREADABLE' | 'STORE_UNIDENTIFIED' }
 
 /** IMS in one repeatable-read read-only transaction, then the store (a paced walk must not hold a transaction open), then the pure plan. Writes nothing. */
-async function readState(deps: WooTaxWriterDeps): Promise<{ ok: true; ims: ImsState; woo: WooTaxRateDetail[]; storeIdentity: string } | { ok: false; code: 'IMS_UNREADABLE' | 'WOO_UNREADABLE' | 'STORE_UNIDENTIFIED' }> {
+async function readState(deps: Pick<WooTaxWriterDeps, 'readWoo' | 'storeIdentity'>): Promise<{ ok: true; ims: ImsState; woo: WooTaxRateDetail[]; storeIdentity: string } | { ok: false; code: 'IMS_UNREADABLE' | 'WOO_UNREADABLE' | 'STORE_UNIDENTIFIED' }> {
   const storeIdentity = await deps.storeIdentity().catch(() => null)
   if (storeIdentity === null) return { ok: false, code: 'STORE_UNIDENTIFIED' }
   let ims: ImsState
@@ -404,6 +404,23 @@ export type WooAdoptionResult =
   | { outcome: 'NOTHING_TO_DO'; plan: AdoptionPlan }
   | { outcome: 'ADOPTED'; plan: AdoptionPlan; adopted: number }
 
+/** Stamps each row (store identity, snapshot from the live rate) and records one ADOPT row each, in the caller's transaction. A row not hit exactly once throws, which rolls everything back. */
+async function stampAdoptionRows(tx: Prisma.TransactionClient, rows: readonly AdoptionRow[], plan: { digest: string; storeIdentity: string }): Promise<void> {
+  for (const row of rows) {
+    const hit = await tx.shoppingTaxRateMapping.updateMany({
+      where: { connector: 'woocommerce', externalTaxRateId: row.wooId, taxRateId: row.imsRateId },
+      data: { storeIdentity: plan.storeIdentity, externalName: row.live.name, externalCountry: row.live.country === '' ? null : row.live.country, externalRatePct: row.live.rate, externalClass: row.live.class },
+    })
+    if (hit.count !== 1) throw new UnrecordedSendError(row.wooId)
+    await tx.wooTaxRateWrite.create({
+      data: {
+        planDigest: plan.digest, kind: 'ADOPT', changeKey: `adopt:${row.wooId}`, wooTaxRateId: row.wooId, imsTaxRateId: row.imsRateId, status: 'APPLIED', storeIdentity: plan.storeIdentity,
+        change: JSON.parse(JSON.stringify({ wooId: row.wooId, imsRateId: row.imsRateId, imsRateName: row.imsRateName, reason: row.reason, snapshot: row.snapshot, live: row.live })) as Prisma.InputJsonValue,
+      },
+    })
+  }
+}
+
 /**
  * Stamps the rows of an adoption plan the operator confirmed by its digest: store identity and a snapshot rewritten from the live rate, one ADOPT record each, all in ONE transaction under the
  * same single-runner lock (a row that is not hit exactly once rolls everything back). It is IMS bookkeeping: nothing is sent to WooCommerce, so the producer hold does not govern it.
@@ -427,21 +444,7 @@ export async function applyWooAdoption(deps: WooTaxWriterDeps, options: { confir
     if (plan.rows.length === 0) return { outcome: 'NOTHING_TO_DO', plan }
     if (plan.digest !== options.confirm) return refuse('DIGEST_MISMATCH', plan)
     try {
-      await db.$transaction(async (tx) => {
-        for (const row of plan.rows) {
-          const hit = await tx.shoppingTaxRateMapping.updateMany({
-            where: { connector: 'woocommerce', externalTaxRateId: row.wooId, taxRateId: row.imsRateId },
-            data: { storeIdentity: plan.storeIdentity, externalName: row.live.name, externalCountry: row.live.country === '' ? null : row.live.country, externalRatePct: row.live.rate, externalClass: row.live.class },
-          })
-          if (hit.count !== 1) throw new UnrecordedSendError(row.wooId)
-          await tx.wooTaxRateWrite.create({
-            data: {
-              planDigest: plan.digest, kind: 'ADOPT', changeKey: `adopt:${row.wooId}`, wooTaxRateId: row.wooId, imsTaxRateId: row.imsRateId, status: 'APPLIED', storeIdentity: plan.storeIdentity,
-              change: JSON.parse(JSON.stringify(row)) as Prisma.InputJsonValue,
-            },
-          })
-        }
-      }, { timeout: 60_000, maxWait: 20_000 })
+      await db.$transaction(async (tx) => stampAdoptionRows(tx, plan.rows, plan), { timeout: 60_000, maxWait: 20_000 })
     } catch (error) {
       if (error instanceof UnrecordedSendError) return refuse('ADOPTION_FAILED', plan)
       throw error
@@ -449,6 +452,91 @@ export async function applyWooAdoption(deps: WooTaxWriterDeps, options: { confir
     return { outcome: 'ADOPTED', plan, adopted: plan.rows.length }
   } catch (error) {
     if (error instanceof AdvisoryLockLostError) return refuse('LOCK_LOST')
+    throw error
+  } finally {
+    await lock.release().catch(() => undefined)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The adoption step, row by row (the screen): the same plan, the same stamp, the same lock. It takes no write port and sends nothing.
+// ---------------------------------------------------------------------------
+
+/** What the adoption needs of the dependencies: reads only. There is no port here, so it cannot send. */
+export type WooAdoptionReadDeps = Pick<WooTaxWriterDeps, 'readWoo' | 'storeIdentity' | 'configuredStoreIdentity'>
+
+export type WooAdoptionReviewResult = { refused: null; review: AdoptionReview } | { refused: 'IMS_UNREADABLE' | 'WOO_UNREADABLE' | 'STORE_UNIDENTIFIED'; review: null }
+
+const reviewOf = (ims: ImsState, woo: WooTaxRateDetail[], storeIdentity: string): AdoptionReview =>
+  reviewAdoption({ woo, rates: ims.rates, mappings: ims.mappings, componentRates: ims.componentRates, recordedOwnedWooIds: ims.recordedOwnedWooIds, storeIdentity })
+
+/** The rows waiting to be confirmed, with what is unclear about each. Writes nothing. */
+export async function readWooAdoptionReview(deps: WooAdoptionReadDeps): Promise<WooAdoptionReviewResult> {
+  const state = await readState(deps)
+  if (!state.ok) return { refused: state.code, review: null }
+  return { refused: null, review: reviewOf(state.ims, state.woo, state.storeIdentity) }
+}
+
+/** What the person was shown of a row they confirm. */
+export type WooAdoptionSelection = { wooId: string; imsRateId: string; fingerprint: string }
+export type WooAdoptionRowStatus = 'CONFIRMED' | 'ALREADY_CONFIRMED' | 'CHANGED' | 'NEEDS_OWN_CONFIRM'
+export type WooAdoptionConfirmResult =
+  | { outcome: 'REFUSED'; code: WooTaxRefusalCode }
+  | { outcome: 'DONE'; rows: Array<{ wooId: string; status: WooAdoptionRowStatus }> }
+
+/**
+ * Confirms the named rows. Under the tax-rate writer's single-runner lock (which keeps every mapping writer out) the store is read again, the IMS rate rows are locked and the plan is rebuilt in
+ * the transaction that stamps: a row whose shop or IMS side is not what was shown is refused (CHANGED), and more than one row at once never includes an unclear one (NEEDS_OWN_CONFIRM).
+ * Refused rows are left alone; the others are stamped together or not at all. `record` runs in the same transaction (the audit entry commits with the stamps).
+ */
+export async function confirmWooAdoptionRows(
+  deps: WooAdoptionReadDeps,
+  input: { selection: readonly WooAdoptionSelection[]; record: (tx: Prisma.TransactionClient, rows: AdoptionReviewRow[]) => Promise<void> },
+): Promise<WooAdoptionConfirmResult> {
+  const refuse = (code: WooTaxRefusalCode): WooAdoptionConfirmResult => ({ outcome: 'REFUSED', code })
+  const selection = [...new Map(input.selection.map((s) => [s.wooId, s])).values()]
+  const bulk = selection.length > 1
+  let lock
+  try {
+    lock = await acquirePinnedAdvisoryLockWaiting(WOO_TAX_RATE_WRITE_LOCK_KEY, { timeoutMs: APPLY_WAIT_MS })
+  } catch (error) {
+    if (error instanceof AdvisoryLockWaitTimeoutError) return refuse('BUSY')
+    throw error
+  }
+  try {
+    const storeIdentity = await deps.storeIdentity().catch(() => null)
+    if (storeIdentity === null) return refuse('STORE_UNIDENTIFIED')
+    const woo = await deps.readWoo().catch(() => ({ ok: false as const }))
+    if (!woo.ok) return refuse('WOO_UNREADABLE')
+    if (deps.configuredStoreIdentity !== undefined && (await deps.configuredStoreIdentity().catch(() => null)) !== storeIdentity) return refuse('STORE_CHANGED')
+    return await db.$transaction(async (tx): Promise<WooAdoptionConfirmResult> => {
+      const rateIds = [...new Set(selection.map((s) => s.imsRateId))].sort()
+      if (rateIds.length > 0) await tx.$queryRaw`SELECT id FROM tax_rates WHERE id IN (${Prisma.join(rateIds)}) ORDER BY id FOR SHARE`
+      const ims = await readImsState(tx, storeIdentity)
+      const review = reviewOf(ims, woo.rates, storeIdentity)
+      const current = new Map(review.rows.map((row) => [row.wooId, row]))
+      const inStore = new Set(woo.rates.map((r) => r.id))
+      const accepted: AdoptionReviewRow[] = []
+      const rows = selection.map(({ wooId, imsRateId, fingerprint }): { wooId: string; status: WooAdoptionRowStatus } => {
+        const row = current.get(wooId)
+        if (row === undefined) {
+          const stamped = inStore.has(wooId) && ims.mappings.some((m) => m.externalTaxRateId === wooId && m.taxRateId === imsRateId && m.storeIdentity === storeIdentity)
+          return { wooId, status: stamped ? 'ALREADY_CONFIRMED' : 'CHANGED' }
+        }
+        if (row.fingerprint !== fingerprint || row.imsRateId !== imsRateId) return { wooId, status: 'CHANGED' }
+        if (bulk && row.concerns.length > 0) return { wooId, status: 'NEEDS_OWN_CONFIRM' }
+        accepted.push(row)
+        return { wooId, status: 'CONFIRMED' }
+      })
+      if (accepted.length > 0) {
+        await stampAdoptionRows(tx, accepted, review.plan)
+        await input.record(tx, accepted)
+      }
+      return { outcome: 'DONE', rows }
+    }, { timeout: 60_000, maxWait: 20_000 })
+  } catch (error) {
+    if (error instanceof AdvisoryLockLostError) return refuse('LOCK_LOST')
+    if (error instanceof UnrecordedSendError) return refuse('ADOPTION_FAILED')
     throw error
   } finally {
     await lock.release().catch(() => undefined)

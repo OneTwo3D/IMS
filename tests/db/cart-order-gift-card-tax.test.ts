@@ -222,6 +222,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const made = await ordered({ country: 'GB', patch: { codes: ['TEN'] }, deps: { coupons: [couponFact(0, 'percent', '10')] } })
     assert.ok(Number(made.goods.couponDiscountAmount) + Number(made.card.couponDiscountAmount) > 0, 'the coupon took something off')
     assert.equal(Number(made.order.discountAmount), 0, 'it sits on the lines, not on the order')
+    assert.deepEqual([made.goods.giftCard, made.card.giftCard], [false, true], 'the stored mark the reports read')
     await post(made)
     await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
     t.after(() => db.user.deleteMany({ where: { id: STAFF } }))

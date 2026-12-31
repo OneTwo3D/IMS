@@ -450,7 +450,7 @@ test('an internal caller cannot record an exchange', SKIP, async (t) => {
   assert.equal(await orderState(id), state)
 })
 
-test('the returns analytics show the exchange as returned and replaced, not as a lost sale; a refund that came with an exchange cannot be deleted', SKIP, async (t) => {
+test('the returns analytics show the exchange as refunded and replaced, not as a lost sale; a refund that came with an exchange cannot be deleted', SKIP, async (t) => {
   const w = await seedWorld()
   t.after(() => w.teardown())
   const { db, actions, analytics, deletion } = await loadDeps()
@@ -464,8 +464,9 @@ test('the returns analytics show the exchange as returned and replaced, not as a
   const day = new Date().toISOString().slice(0, 10)
   const report = await analytics.getReturnsAnalyticsReport({ dateFrom: day, dateTo: day })
   const rows = report.rows.filter((r) => r.productId === w.p1.id)
-  const sum = (key: 'returnedQty' | 'exchangedQty') => rows.reduce((total, r) => total + Number(r[key]), 0)
-  assert.equal(sum('returnedQty'), 3, 'one swapped unit and two lost units were returned')
+  const sum = (key: 'refundedQty' | 'returnedQty' | 'exchangedQty') => rows.reduce((total, r) => total + Number(r[key]), 0)
+  assert.equal(sum('refundedQty'), 3, 'one swapped unit and two lost units were refunded')
+  assert.equal(sum('returnedQty'), 0, 'nothing was booked back, so nothing counts as returned')
   assert.equal(sum('exchangedQty'), 1, 'only the swapped unit is exchanged')
   const exchangedRow = rows.find((r) => Number(r.exchangedQty) === 1)!
   assert.equal(Number(exchangedRow.lostRefundValueBase), 0, 'the swap is not a lost sale')

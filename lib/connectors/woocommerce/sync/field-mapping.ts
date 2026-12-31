@@ -253,6 +253,8 @@ export type MappedLine = {
    * A multi-purpose voucher is not a supply for VAT when it is issued (owner ruling: vouchers = No VAT), so such a line posts on the explicit no-tax code, never on the order default.
    */
   giftCardNoTax?: boolean
+  /** readWcGiftCardFlag, for `SalesOrderLine.giftCard`; absent where the shop does not say. */
+  giftCard?: boolean
   /**
    * WC's own tax rate id for this line (from `line_items[].taxes[0].id`).
    * Null when the WC payload doesn't include a per-line tax entry — in that
@@ -378,6 +380,17 @@ export function isWcVoucherLine(item: Pick<WcLineItem, 'meta_data'>): boolean {
   return entries.length > 0 && entries.every((entry) => wcMetaFlag(entry.value))
 }
 
+/**
+ * WHETHER THE LINE SOLD A GIFT CARD, as the shop says it (`_o3d_is_voucher`), to store on the order line: true when every entry reads yes, false when every entry reads no, null when the flag is
+ * missing, unreadable or disagrees. Not about tax: `giftCardNoTax` below decides the tax code and also asks for no tax.
+ */
+export function readWcGiftCardFlag(item: Pick<WcLineItem, 'meta_data'>): boolean | null {
+  if (isWcVoucherLine(item)) return true
+  const entries = (item.meta_data ?? []).filter((entry) => entry.key === '_o3d_is_voucher')
+  const no = (value: unknown) => value === false || value === 0 || (typeof value === 'string' && ['no', '0', 'false'].includes(value.trim().toLowerCase()))
+  return entries.length > 0 && entries.every((entry) => no(entry.value)) ? false : null
+}
+
 export async function mapWcLineItems(
   lineItems: WcLineItem[],
   _fxRate: number,
@@ -442,6 +455,7 @@ export async function mapWcLineItems(
     const externalTaxRateId = item.taxes?.[0]?.id ?? null
     const hasTaxRateId = typeof externalTaxRateId === 'number' && externalTaxRateId > 0
 
+    const giftCard = readWcGiftCardFlag(item)
     const productId = resolveProductId(item)
     const shopWording = cleanShopName(item.name) || item.name
     const linked = inEnglish || productId === null ? undefined : products.find((p) => p.id === productId) as { name?: string; parent?: { name: string } | null } | undefined
@@ -461,6 +475,7 @@ export async function mapWcLineItems(
       externalTaxRateId: hasTaxRateId ? externalTaxRateId : null,
       externalLineItemId: item.id,
       ...(!hasTaxRateId && tax <= 0.000001 && isWcVoucherLine(item) ? { giftCardNoTax: true } : {}),
+      ...(giftCard === null ? {} : { giftCard }),
       wcCustomsUnitValue: readWcLineCustomsUnitValue(item),
     }
   })

@@ -50,6 +50,8 @@ export type RewriteLineData = {
   externalLineItemId: number
   wclcFeeKind: null
   wcCustomsUnitValue: string | null
+  /** Absent where the shop does not say, so that a rewrite keeps what the line holds. */
+  giftCard?: boolean | null
   sku: string
   description: string
   customerDescription: string | null
@@ -187,6 +189,7 @@ export function planUnpaidRewrite(input: RewriteInput): RewritePlan | RewriteRef
       externalLineItemId: item.id,
       wclcFeeKind: null,
       wcCustomsUnitValue: m.wcCustomsUnitValue ?? null,
+      ...(m.giftCard === undefined ? {} : { giftCard: m.giftCard }),
       sku: m.sku,
       description: m.description,
       customerDescription: m.customerDescription ?? null,
@@ -443,7 +446,7 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
       const productChangedIds = plan.lines.update.filter((l) => l.productChanged).map((l) => l.lineId)
       if (productChangedIds.length > 0) await recordPegsRemovedWithLines(tx, { salesOrderLineIds: productChangedIds }, null, { labelOverride: 'the product on the sales order line was changed in WooCommerce (the line stays, its pegs were for the old product)' })
       for (const { lineId, productChanged, data } of plan.lines.update) {
-        await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...data, ...(productChanged ? { fulfillmentRequirements: Prisma.DbNull } : {}) } })
+        await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...data, ...(productChanged ? { fulfillmentRequirements: Prisma.DbNull, giftCard: data.giftCard ?? null } : {}) } })
       }
       // An ordinary Prisma update: `updatedAt` moves, which is what makes the order an amend candidate of the warehouse push sweep.
       await tx.salesOrder.update({

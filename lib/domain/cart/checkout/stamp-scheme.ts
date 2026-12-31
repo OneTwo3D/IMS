@@ -41,7 +41,7 @@ export async function stampScheme(tx: Prisma.TransactionClient, orderId: string,
   await tx.salesOrder.update({ where: { id: orderId }, data: { iossNumber: fields.iossNumber, deliveryTerm } })
 }
 
-/** Which products of the order were sold as gift cards, kept in the stamp's basis: order lines carry no mark of it, and the invoice keeps those lines on No VAT. */
+/** Which products of the order were sold as gift cards, kept in the stamp's basis (the order line's own mark, `giftCard`, is what the reports read), and the invoice keeps those lines on No VAT. */
 async function recordGiftCards(tx: Prisma.TransactionClient, orderId: string, quote: CompleteQuote) {
   const giftCardProductIds = [...new Set(quote.lines.flatMap((line) => (line.voucher ? [line.productId] : [])))]
   if (giftCardProductIds.length === 0) return

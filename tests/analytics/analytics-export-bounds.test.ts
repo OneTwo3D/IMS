@@ -39,14 +39,14 @@ mock.module('@/components/providers/base-currency-provider', {
 
 function order(id: string, productId: string, cogsBase: number, refunds: unknown[]) {
   return {
-    id, totalBase: 120, discountAmount: 0, fxRateToBase: 1,
+    id, totalBase: 110, taxBase: 10, discountAmount: 0, fxRateToBase: 1,
     pricesIncludeVat: false, taxRatePercent: 0.2,
     customerName: 'Acme', salesRep: null, shoppingLinks: [],
     lines: [{
       productId, sku: `SKU-${productId}`, description: 'Widget',
       qty: 1, totalBase: 100, discountAmount: 0, cogsBase, taxRate: { rate: 0.2 },
     }],
-    refunds,
+    refunds: (refunds as Array<{ lines: Array<{ totalBase: number }> }>).map((r) => ({ totalBase: r.lines.reduce((s, l) => s + l.totalBase, 0), ...r })),
   }
 }
 

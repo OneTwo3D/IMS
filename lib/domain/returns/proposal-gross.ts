@@ -15,41 +15,20 @@ import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import { refundAllowancePart, refundRoundingAllowance } from '@/lib/domain/sales/refund-target-balances'
 import { discountSplitEntryTaxType } from '@/lib/domain/sales/discount-tax-split'
 import { postedAwareRateIndex, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
-import { creditNoteLineTaxTypeResolver } from '@/lib/domain/sales/refund-posted-tax-identity'
+import { creditNoteLineTaxTypeResolver, priceSnapshottedTaxIdentity } from '@/lib/domain/sales/refund-posted-tax-identity'
 import { closedCaseGross, readCaseRefundsGrossExact, readCaseRefundsPaidAtLeast, readStandingRefunds, refundGrossForeign, refundGrossFromStoredRates } from '@/lib/domain/sales/shop-refund-tasks'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 
-export async function readProposalGross(
-  tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined,
-  options: {
-    /** Whether refunds are written under the EU scheme (`euVatSchemeSnapshotOn`): a scheme refund states its own figure and takes nothing up. */
-    euVatScheme?: boolean
-    /** False: the figure of the refund's own lines, also where it takes the last of the order. For cutting a refund in two. */
-    takeUpRest?: boolean
-  } = {},
-): Promise<string | null> {
-  const order = await tx.salesOrder.findUniqueOrThrow({
-    where: { id: proposal.orderId },
-    select: {
-      ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true, accountingInvoiceId: true, taxRateName: true, shippingAddress: true, billingAddress: true, euVatRegimeBasis: true,
-      lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
-    },
-  })
-  const digits = currencyMinorUnits(proposal.currency)
-  // Rounded cumulatively with the case refunds already on the order, as the request will be (shop-refund-tasks.ts).
-  /** `lines`: the refund's lines as the writer will make them, with their rates. */
-  const rounded = async (own: ReturnType<typeof toDecimal>, lines: ReadonlyArray<{ net: number; rate: number }>) => {
-    const before = await readCaseRefundsGrossExact(tx, proposal.orderId)
-    const cumulative = before.plus(own).toDecimalPlaces(digits).minus(before.toDecimalPlaces(digits))
-    if (options.takeUpRest === false || (await resolveRefundScheme(tx, proposal.orderId, options.euVatScheme === true)).treated) return cumulative.toFixed(digits)
-    return closedCaseGross(order, await readStandingRefunds(tx, proposal.orderId), { net: proposal.totalForeign, gross: cumulative, lines }).toFixed(digits)
-  }
-  // An order without VAT: the figure is the net.
-  if (toDecimal(order.taxForeign).isZero()) {
-    const nets = [...proposal.rows.map((row) => row.amountForeign), ...proposal.discountParts.map((part) => -part.foreign)]
-    return rounded(toDecimal(proposal.totalForeign), nets.map((net) => ({ net, rate: 0 })))
-  }
+const POSTING_ORDER_SELECT = {
+  ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true, accountingInvoiceId: true, taxRateName: true, shippingAddress: true, billingAddress: true, euVatRegimeBasis: true,
+  lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
+} satisfies Prisma.SalesOrderSelect
 
+/** The rows and discount parts of a proposal, each with the tax code the refund service will post it on, and the rates to price them. */
+async function readPostingLines(
+  tx: Prisma.TransactionClient, proposal: CaseRefundProposal,
+  order: Prisma.SalesOrderGetPayload<{ select: typeof POSTING_ORDER_SELECT }>, reverseChargeSalesTaxType: string | null | undefined,
+) {
   const orderDefaultTaxType = order.taxRateName
     ? (await tx.taxRate.findFirst({ where: { name: order.taxRateName, active: true }, select: { accountingTaxType: true } }))?.accountingTaxType ?? null
     : null
@@ -68,11 +47,15 @@ export async function readProposalGross(
 
   const lines = [
     ...proposal.rows.map((row) => ({
+      lineId: row.salesOrderLineId,
+      lineKind: row.kind === 'shipping' ? 'shipping' : 'sale',
       totalForeign: row.amountForeign,
       accountingTaxType: codeOf({ lineId: row.salesOrderLineId, lineKind: row.kind === 'shipping' ? 'shipping' : 'sale' }),
       reverseCharge: row.salesOrderLineId ? reverseCharged.get(row.salesOrderLineId) ?? null : null,
     })),
     ...proposal.discountParts.map((part) => ({
+      lineId: null,
+      lineKind: 'discount',
       totalForeign: -part.foreign,
       accountingTaxType: part.entry
         ? postedDiscountTaxType(posted, part.entry) ?? discountSplitEntryTaxType(part.entry, { orderDefaultTaxType, reverseChargeSalesTaxType })
@@ -81,6 +64,38 @@ export async function readProposalGross(
     })),
   ]
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), posted)
+  return { lines, rates, codeOf }
+}
+
+export async function readProposalGross(
+  tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined,
+  options: {
+    /** Whether refunds are written under the EU scheme (`euVatSchemeSnapshotOn`): a scheme refund states its own figure and takes nothing up. */
+    euVatScheme?: boolean
+    /** False: the figure of the refund's own lines, also where it takes the last of the order. For cutting a refund in two. */
+    takeUpRest?: boolean
+  } = {},
+): Promise<string | null> {
+  const order = await tx.salesOrder.findUniqueOrThrow({
+    where: { id: proposal.orderId },
+    select: POSTING_ORDER_SELECT,
+  })
+  const digits = currencyMinorUnits(proposal.currency)
+  // Rounded cumulatively with the case refunds already on the order, as the request will be (shop-refund-tasks.ts).
+  /** `lines`: the refund's lines as the writer will make them, with their rates. */
+  const rounded = async (own: ReturnType<typeof toDecimal>, lines: ReadonlyArray<{ net: number; rate: number }>) => {
+    const before = await readCaseRefundsGrossExact(tx, proposal.orderId)
+    const cumulative = before.plus(own).toDecimalPlaces(digits).minus(before.toDecimalPlaces(digits))
+    if (options.takeUpRest === false || (await resolveRefundScheme(tx, proposal.orderId, options.euVatScheme === true)).treated) return cumulative.toFixed(digits)
+    return closedCaseGross(order, await readStandingRefunds(tx, proposal.orderId), { net: proposal.totalForeign, gross: cumulative, lines }).toFixed(digits)
+  }
+  // An order without VAT: the figure is the net.
+  if (toDecimal(order.taxForeign).isZero()) {
+    const nets = [...proposal.rows.map((row) => row.amountForeign), ...proposal.discountParts.map((part) => -part.foreign)]
+    return rounded(toDecimal(proposal.totalForeign), nets.map((net) => ({ net, rate: 0 })))
+  }
+
+  const { lines, rates } = await readPostingLines(tx, proposal, order, reverseChargeSalesTaxType)
   // Units cancelled for 0 carry no money and need no rate.
   const own = refundGrossForeign(lines.filter((line) => Number(line.totalForeign) !== 0), rates, proposal.currency, 8)
   if (!own) return null
@@ -141,39 +156,51 @@ export async function overpaidWithVat(
   // The order's total adds up VAT rounded part by part: what that can make is not money the customer never paid. The writer's own allowance
   // (`refundRoundingAllowance`) over the parts refunded so far and now; an order without VAT has no VAT to round.
   const allowance = noVat ? toDecimal(1).div(10 ** digits)
-    : toDecimal(refundRoundingAllowance(await partRates(tx, proposal, order), digits)).plus(grossRoundingShortfall(order))
+    : toDecimal(refundRoundingAllowance(await partRates(tx, proposal, reverseChargeSalesTaxType), digits)).plus(grossRoundingShortfall(order))
   if (over.lte(allowance.plus('0.000001'))) return null
   return `With VAT this would pay back ${over.toFixed(digits)} more than the customer paid. Lower one of the amounts.`
 }
 
-/** The distinct parts of an order refunded so far and by this proposal, each with its VAT rate. */
+/**
+ * The distinct parts of an order refunded so far and by this proposal, each with its VAT rate, counted as the refund writer counts them in its
+ * own VAT-inclusive check (`createSalesOrderRefund`): each row at the rate of the tax code it posts under, the discount once per rate. So the
+ * allowance made of them is never more than the writer's own.
+ */
 async function partRates(
-  tx: Prisma.TransactionClient,
-  proposal: CaseRefundProposal,
-  order: { taxRatePercent: unknown; lines: ReadonlyArray<{ id: string; totalForeign: unknown; taxForeign: unknown }> },
+  tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined,
 ): Promise<Iterable<number>> {
-  const orderRate = toDecimal((order.taxRatePercent ?? 0) as never).toNumber()
-  const lineRates = new Map(order.lines.map((line) => {
-    const net = toDecimal(line.totalForeign as never).toNumber()
-    return [line.id, net > 0 ? toDecimal(line.taxForeign as never).toNumber() / net : orderRate]
-  }))
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: proposal.orderId }, select: POSTING_ORDER_SELECT })
+  const { lines, rates, codeOf } = await readPostingLines(tx, proposal, order, reverseChargeSalesTaxType)
+  const orderRate = Number(order.taxRatePercent ?? 0)
+  const chargedRate = (lineId: string) => {
+    const line = order.lines.find((entry) => entry.id === lineId)
+    const net = Number(line?.totalForeign ?? 0)
+    return net > 0 ? Number(line!.taxForeign) / net : 0
+  }
+  const rateOf = (code: string | null) => {
+    const priced = code ? priceSnapshottedTaxIdentity({ accountingTaxType: code, rateByTaxType: rates, label: 'refund line' }) : null
+    return priced?.ok ? priced.rate.toNumber() : null
+  }
   const parts = new Map<string, number>()
-  const add = (lineId: string | null, kind: string | null, rate: number) => {
+  const add = (lineId: string | null, kind: string | null, net: number, rate: number) => {
+    if (net === 0) return
     const part = refundAllowancePart(lineId, kind, rate)
     parts.set(part, Math.max(rate, parts.get(part) ?? 0))
   }
   const prior = await tx.salesOrderRefundLine.findMany({
     where: { refund: { orderId: proposal.orderId, deletedAt: null } },
-    select: { salesOrderLineId: true, lineKind: true, totalForeign: true, reverseCharge: true, postedTaxRate: true },
+    select: { salesOrderLineId: true, lineKind: true, totalForeign: true, accountingTaxType: true },
   })
+  // A row whose code cannot be priced stands in at the rate the writer stands in: a credit at the highest rate, a reversal at none.
+  const netPaid = orderRefundTotals({ total: order.totalForeign, tax: order.taxForeign, storeCredit: countedStoreCredit(order) }).net.toNumber()
+  const highestRate = order.lines.reduce((highest, line) => Math.max(highest, chargedRate(line.id)), Math.max(orderRate, netPaid > 0 ? Number(order.taxForeign) / netPaid : 0))
   for (const line of prior) {
-    if (toDecimal(line.totalForeign).isZero()) continue
-    add(line.salesOrderLineId, line.lineKind, line.reverseCharge === true ? 0 : line.postedTaxRate === null ? orderRate : toDecimal(line.postedTaxRate).toNumber())
+    const net = Number(line.totalForeign)
+    add(line.salesOrderLineId, line.lineKind, net, rateOf(codeOf({ accountingTaxType: line.accountingTaxType, lineId: line.salesOrderLineId })) ?? (net >= 0 ? highestRate : 0))
   }
-  for (const row of proposal.rows) {
-    if (row.amountForeign === 0) continue
-    add(row.salesOrderLineId, row.kind === 'shipping' ? 'shipping' : 'sale', (row.salesOrderLineId ? lineRates.get(row.salesOrderLineId) : undefined) ?? orderRate)
+  for (const line of lines) {
+    const net = Number(line.totalForeign)
+    add(line.lineId, line.lineKind, net, rateOf(line.accountingTaxType) ?? (net < 0 ? 0 : line.lineId ? Math.max(chargedRate(line.lineId), orderRate) : orderRate))
   }
-  if (proposal.discountParts.length > 0) add(null, 'discount', orderRate)
   return parts.values()
 }
