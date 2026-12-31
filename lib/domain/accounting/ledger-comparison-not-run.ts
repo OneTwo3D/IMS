@@ -1,5 +1,5 @@
 /**
- * WHEN A STOCK VALUE, COST OF GOODS, STOCK IN TRANSIT OR ALLOCATED INVENTORY COMPARISON COULD NOT RUN, SAY SO (silence reads as "in order"), but only where the
+ * WHEN A STOCK VALUE, COST OF GOODS OR STOCK IN TRANSIT COMPARISON COULD NOT RUN, SAY SO (silence reads as "in order"), but only where the
  * comparison is expected: IMS has a connected accounting connector and is posting to it.
  */
 import { getAccountingSettingsFor, getActiveAccountingConnectorInfo, isAccountingConnectorConnected } from '@/lib/accounting'
@@ -30,11 +30,12 @@ export async function ledgerComparisonNotRunFindings(
 }
 
 /**
- * The Allocated Inventory check has its own finding for "could not run" (`allocated_inventory_check_unavailable`, a warning). It follows the
- * same rule: raised only where a comparison is expected. Every other finding passes through, an open difference among them.
+ * The Allocated Inventory check has its own "could not run" finding, a WARNING that the report always carries: the go-live gate, the preflight and
+ * the reconciliation pack read the report. Only the NIGHTLY CHECK leaves it off its list and its notification where no comparison is expected.
+ * If that question cannot be answered, the finding stays.
  */
-export async function dropUnexpectedAllocatedUnavailable(findings: AccountingInvariantFinding[]): Promise<AccountingInvariantFinding[]> {
-  const unavailable = (finding: AccountingInvariantFinding) => finding.code === 'allocated_inventory_check_unavailable'
-  if (!findings.some(unavailable) || (await isLedgerComparisonExpected())) return findings
+export async function findingsForNightlyCheck<T extends { code: string }>(findings: T[], now: Date): Promise<T[]> {
+  const unavailable = (finding: T) => finding.code === 'allocated_inventory_check_unavailable'
+  if (!findings.some(unavailable) || (await isLedgerComparisonExpected(now).catch(() => true))) return findings
   return findings.filter((finding) => !unavailable(finding))
 }

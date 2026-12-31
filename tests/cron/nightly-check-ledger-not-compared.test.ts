@@ -103,23 +103,8 @@ test('nothing is said where no comparison is expected', async () => {
   }
 })
 
-test('the Allocated Inventory check says it could not run only where a comparison is expected', async () => {
-  const states: Array<[string, Partial<typeof state>, string[]]> = [
-    ['sync on', {}, ['allocated_inventory_check_unavailable']],
-    ['sync switched off', { syncEnabled: false }, []],
-    ['Xero writes held', { held: true }, []],
-    ['connector not connected', { connected: false }, []],
-    ['no accounting connector', { connector: null }, []],
-  ]
-  for (const [label, change, expected] of states) {
-    reset()
-    Object.assign(state, { allocated: { available: false, reason: 'no_gl_snapshot' } }, change)
-    assert.deepEqual((await report()).findings.map((finding) => finding.code), expected, label)
-  }
-})
-
-test('the nightly check notifies it once, lists it with its reason, and leaves the run passing', async () => {
-  reset()
+/** The real nightly check over the real report, with its writes collected. */
+async function nightly() {
   const settings = new Map<string, string>()
   const notifications: Array<{ title: string; message: string }> = []
   const tx = {
@@ -149,6 +134,34 @@ test('the nightly check notifies it once, lists it with its reason, and leaves t
     recordLatestResult: true,
     writeLatestResult: async (result) => { stored.push(result) },
   })
+  return { run, notifications, critical, stored }
+}
+
+test('the Allocated Inventory warning stays in the report, and the nightly check tells it only where a comparison is expected', async () => {
+  const code = 'allocated_inventory_check_unavailable'
+  const states: Array<[string, Partial<typeof state>, boolean]> = [
+    ['sync on', {}, true],
+    ['sync switched off', { syncEnabled: false }, false],
+    ['Xero writes held', { held: true }, false],
+    ['connector not connected', { connected: false }, false],
+  ]
+  for (const [label, change, told] of states) {
+    reset()
+    Object.assign(state, { allocated: { available: false, reason: 'no_gl_snapshot' } }, change)
+    const { run, notifications, stored } = await nightly()
+    const result = await run()
+    // What the go-live gate, the preflight and the reconciliation pack read.
+    assert.deepEqual(result.reports.accounting?.findings.map((finding) => [finding.code, finding.severity]), [[code, 'warning']], label)
+    assert.equal(result.summary.total.warning, 1, label)
+    assert.deepEqual(stored[0].notChecked, told ? [code] : [], label)
+    assert.deepEqual(stored[0].warnings, told ? [{ code, count: 1 }] : [], label)
+    assert.equal(notifications.length, told ? 1 : 0, label)
+  }
+})
+
+test('the nightly check notifies it once, lists it with its reason, and leaves the run passing', async () => {
+  reset()
+  const { run, notifications, critical, stored } = await nightly()
 
   state.transit = { available: false, reason: 'no_account_configured' }
   const first = await run()
