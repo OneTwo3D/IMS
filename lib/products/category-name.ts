@@ -42,7 +42,7 @@ const NAMED_HTML_ENTITIES = new Map<string, string>([
   ...LATIN1_ENTITY_NAMES.map((name, index): [string, string] => [name, String.fromCodePoint(0xa0 + index)]),
   ...Object.entries({
     ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', sbquo: '‚', ldquo: '“', rdquo: '”', bdquo: '„', lsaquo: '‹', rsaquo: '›',
-    hellip: '…', bull: '•', dagger: '†', permil: '‰', prime: '′', Prime: '″', minus: '−', euro: '€', trade: '™',
+    hellip: '…', bull: '•', permil: '‰', prime: '′', Prime: '″', minus: '−', euro: '€', trade: '™',
     larr: '←', rarr: '→', harr: '↔', le: '≤', ge: '≥', ne: '≠', asymp: '≈', infin: '∞', Delta: 'Δ', Omega: 'Ω', mu: 'μ',
     OElig: 'Œ', oelig: 'œ', Scaron: 'Š', scaron: 'š', Yuml: 'Ÿ', ensp: ' ', emsp: ' ', thinsp: ' ',
   }),

@@ -21,10 +21,10 @@ export async function loadRefreshProducts(): Promise<RefreshProduct[]> {
 export async function applyShopTextRefresh(changes: TextChange[]): Promise<number> {
   let written = 0
   for (const change of changes) {
-    const { count } = await db.product.updateMany({
-      where: { id: change.productId, [change.field]: change.from },
-      data: { [change.field]: change.to },
-    })
+    // The two fields are written out so that the product writer census can read what is written.
+    const { count } = change.field === 'name'
+      ? await db.product.updateMany({ where: { id: change.productId, name: change.from }, data: { name: change.to } })
+      : await db.product.updateMany({ where: { id: change.productId, description: change.from }, data: { description: change.to } })
     written += count
   }
   return written

@@ -234,7 +234,7 @@ export type MappedLine = {
   description: string
   /** The customer's own wording where it differs from `description` (an order not in English, on a line linked to an IMS product). */
   customerDescription?: string | null
-  /** The line's name exactly as the shop sent it (a record parked before names were cleaned carries it). */
+  /** The line's name exactly as the shop sent it, only where `description` differs from it (a record parked before names were cleaned carries it). */
   shopName?: string
   qty: number
   unitPriceForeign: number
@@ -446,7 +446,7 @@ export async function mapWcLineItems(
       sku: (item.sku ?? '').trim() || `wc-${item.product_id}`,
       description: staffWording,
       customerDescription: staffWording === shopWording ? null : shopWording,
-      shopName: item.name,
+      ...(item.name === staffWording ? {} : { shopName: item.name }),
       qty,
       unitPriceForeign: roundDecimalNumber(unitPrice, 6),
       discountAmount: roundDecimalNumber(lineDiscount, 4),
@@ -471,11 +471,12 @@ export function mapWcFeeLines(feeLines: WcFeeLine[]): MappedLine[] {
       const externalTaxRateId = feeLine.taxes?.[0]?.id ?? null
       if (Math.abs(total) <= 0.000001 && Math.abs(tax) <= 0.000001) return null
 
+      const description = cleanShopName(feeLine.name) || 'Fee'
       return {
         productId: null,
         sku: '',
-        description: cleanShopName(feeLine.name) || 'Fee',
-        shopName: feeLine.name || 'Fee',
+        description,
+        ...(feeLine.name && feeLine.name !== description ? { shopName: feeLine.name } : {}),
         qty: 1,
         unitPriceForeign: roundDecimalNumber(total, 6),
         discountAmount: 0,

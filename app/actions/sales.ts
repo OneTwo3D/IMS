@@ -1,6 +1,6 @@
 'use server'
 
-import { carriedCustomerWording } from '@/lib/domain/sales/line-wording'
+import { carriedCustomerWording, withCarriedWording } from '@/lib/domain/sales/line-wording'
 import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
 import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 import { readOrderStoreCredit, readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
@@ -2127,12 +2127,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           ...(current._count.shoppingLinks > 0 && !isDraft && current.wcLineBaseline === null
             ? { wcLineBaseline: { totalForeign: Number(current.totalForeign), lines: existingLines.filter((l) => l.externalLineItemId !== null).map((l) => ({ externalLineItemId: l.externalLineItemId, qty: Number(l.qty), sku: l.sku })), wcLines: wcLinesAtEdit(current.wcSeenLines, existingLines) } as Prisma.InputJsonValue }
             : {}),
-          lines: {
-            create: lineData.filter((_, index) => continued[index] === null).map((l) => {
-              const customerDescription = carriedCustomerWording(existingLines, l)
-              return { ...l, ...(customerDescription ? { customerDescription } : {}), couponDiscountAmount: 0 }
-            }),
-          },
+          lines: { create: lineData.map((l) => withCarriedWording(existingLines, l)).filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 })) },
         },
       })
 

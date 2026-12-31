@@ -48,3 +48,9 @@ type WordedLine = { productId: string | null; description: string; customerDescr
 export function carriedCustomerWording(before: readonly WordedLine[], line: { productId?: string | null; description: string }): string | null {
   return before.find((l) => l.customerDescription && l.productId === (line.productId ?? null) && l.description === line.description)?.customerDescription ?? null
 }
+
+/** A new line of an edited order, with the customer's wording it keeps (none: nothing is added). */
+export function withCarriedWording<T extends { productId?: string | null; description: string }>(before: readonly WordedLine[], line: T): T & { customerDescription?: string } {
+  const customerDescription = carriedCustomerWording(before, line)
+  return customerDescription ? { ...line, customerDescription } : line
+}
