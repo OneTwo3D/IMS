@@ -212,6 +212,7 @@ export type WcFullProduct = {
   customs_commodity_code?: string  // WC 11.3 native customs fields
   customs_country_of_origin?: string  // ISO 3166-1 alpha-2
   customs_description?: string  // <= 35 chars, plain text
+  lang?: unknown  // Polylang: the language of this product ("en"); absent on a shop without translations
 }
 
 export type WcVariation = {

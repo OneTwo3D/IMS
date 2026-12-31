@@ -20,6 +20,7 @@ import type { ProductRow } from '@/app/actions/products'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney } from '@/lib/utils'
+import { ProductStockFigure } from '@/components/inventory/bundle-stock'
 
 const dateFormatter = new Intl.DateTimeFormat('en-GB')
 
@@ -263,13 +264,13 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
         return p.salesPriceTaxInclusive ? 'Yes' : 'No'
       case 'totalStock':
         if (p.type === 'NON_INVENTORY') return '∞'
-        return `${Number(p.totalStock).toLocaleString()} ${p.stockUnit}`
+        return <ProductStockFigure row={p} value={p.totalStock} unit={p.stockUnit} />
       case 'allocatedStock':
         if (p.type === 'NON_INVENTORY') return '—'
         { const val = Number(p.allocatedStock); return val > 0 ? <span className="text-amber-600">{val.toLocaleString()}</span> : '—' }
       case 'availableStock':
         if (p.type === 'NON_INVENTORY') return '∞'
-        { const val = Number(p.availableStock); return <span className={val < 0 ? 'text-destructive' : ''}>{val.toLocaleString()}</span> }
+        return <ProductStockFigure row={p} value={p.availableStock} />
       case 'incomingStock':
         if (p.type === 'NON_INVENTORY') return '—'
         { const val = Number(p.incomingStock); return val > 0 ? <span className="text-blue-600">+{val.toLocaleString()}</span> : '—' }

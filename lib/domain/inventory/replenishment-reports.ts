@@ -39,6 +39,8 @@ import {
   type DecimalFulfillmentRequirement,
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import { BUNDLE_SPLIT_NOTICE, splitBundleSales, unplannedBundleNotice } from '@/lib/domain/inventory/bundle-demand'
+import { loadBundleRecipes, type BundleRecipeProblem } from '@/lib/products/bundle-availability'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -71,6 +73,9 @@ const REPLENISHMENT_PRODUCT_TYPES: ProductType[] = [
   ProductType.KIT,
   ProductType.BOM,
 ]
+// Reorder Planning plans what is bought or made. A bundle (KIT) is neither: its demand goes to its parts. Open sales
+// orders (backorder demand) do list bundles, so that report keeps the list above.
+const REORDER_PRODUCT_TYPES: ProductType[] = REPLENISHMENT_PRODUCT_TYPES.filter((type) => type !== ProductType.KIT)
 // The canonical committed-incoming-supply set (o3d-s8n.8) — shared so it can't drift from the product
 // page / drill-down / lifecycle-archive.
 const OPEN_PO_STATUSES = INCOMING_PO_STATUSES
@@ -155,7 +160,7 @@ async function countProductsWithThresholdOverrides(client: ReplenishmentReportCl
   return client.product.count({
     where: {
       AND: [
-        productWhere(filters),
+        productWhere(filters, REORDER_PRODUCT_TYPES),
         { reorderThresholdOverrides: { some: { OR: [{ reorderPoint: { not: null } }, { safetyStockQty: { not: null } }, { reorderQty: { not: null } }] } } },
       ],
     },
@@ -623,13 +628,13 @@ function ceilInteger(value: DecimalInput): Prisma.Decimal {
   return toDecimal(value).ceil()
 }
 
-function productWhere(filters: StockPositionFilters) {
-  const filteredType = filters.productType && REPLENISHMENT_PRODUCT_TYPES.includes(filters.productType)
+function productWhere(filters: StockPositionFilters, types: ProductType[] = REPLENISHMENT_PRODUCT_TYPES) {
+  const filteredType = filters.productType && types.includes(filters.productType)
     ? filters.productType
     : undefined
   return {
     lifecycleStatus: { in: REORDER_ELIGIBLE_PRODUCT_STATUSES },
-    type: filteredType ?? { in: REPLENISHMENT_PRODUCT_TYPES },
+    type: filteredType ?? { in: types },
     ...(filters.categoryId ? { categoryId: filters.categoryId } : {}),
     ...(filters.supplierId
       ? {
@@ -837,13 +842,32 @@ function demandWindow(now: Date, days: number): { dateFrom: Date; dateTo: Date; 
   return { ...window, dateToExclusive: exclusiveEndOfUtcDay(window.dateTo) }
 }
 
-async function loadVelocityRows(client: ReplenishmentReportClient, filters: StockPositionFilters, window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }, productId?: string): Promise<VelocitySaleInput[]> {
+type BundleSaleMovementRow = { productId: string; qty: DecimalInput; createdAt: Date; product: { sku: string; type: ProductType } }
+
+type VelocitySources = {
+  /** Demand rows of planned products: their own sales, then their share of bundle sales. */
+  sales: VelocitySaleInput[]
+  directProductIds: Set<string>
+  bundleSkusByPart: Map<string, Set<string>>
+  /** Bundles that sold in the window but have no usable recipe, by id. */
+  unsplitBundles: Map<string, { sku: string; problem: BundleRecipeProblem }>
+}
+
+function bundleClient(client: ReplenishmentReportClient): Parameters<typeof loadBundleRecipes>[0] {
+  return client as unknown as Parameters<typeof loadBundleRecipes>[0]
+}
+
+async function loadVelocityRows(client: ReplenishmentReportClient, filters: StockPositionFilters, window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }, productId?: string): Promise<VelocitySources> {
+  // The same sales are read twice with one scope: booked on a planned product, and booked on a bundle.
+  const saleScope = {
+    type: StockMovementType.SALE_DISPATCH,
+    createdAt: { gte: window.dateFrom, lt: window.dateToExclusive },
+  }
   const movements = await client.stockMovement.findMany({
     where: {
       ...(productId ? { productId } : {}),
-      type: StockMovementType.SALE_DISPATCH,
-      createdAt: { gte: window.dateFrom, lt: window.dateToExclusive },
-      product: productWhere(filters),
+      ...saleScope,
+      product: productWhere(filters, REORDER_PRODUCT_TYPES),
       // Scope demand to the SAME warehouse as the stock it is compared against (o3d-s8n.1). Its siblings
       // already do — loadStockLevels filters warehouseId, loadOpenPoLines filters
       // po.destinationWarehouseId — but productWhere carries no warehouse clause, so under a warehouse
@@ -887,7 +911,7 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
   }) as SaleMovementRow[]
   assertSourceLimit(movements.length, SOURCE_ROW_LIMIT, 'Replenishment velocity source rows')
 
-  return movements.map((movement) => ({
+  const sales: VelocitySaleInput[] = movements.map((movement) => ({
     productId: movement.productId,
     sku: movement.product.sku,
     productName: movement.product.name,
@@ -897,6 +921,70 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
     cogsBase: saleMovementCogsBase(movement),
     occurredAt: movement.createdAt,
   }))
+
+  // Sales booked on a bundle (the historical shop import does that) are split into parts BEFORE the product filters: a part
+  // may match them when its bundle does not, and the other way round. Sales booked on parts are only read above.
+  const bundleRows = await client.stockMovement.findMany({
+    where: {
+      ...saleScope,
+      product: { type: ProductType.KIT },
+      ...(filters.warehouseId
+        ? { OR: [{ fromWarehouseId: filters.warehouseId }, { fromWarehouseId: null }] }
+        : {}),
+    },
+    select: { productId: true, qty: true, createdAt: true, product: { select: { sku: true, type: true } } },
+    take: SOURCE_ROW_LIMIT + 1,
+  }) as BundleSaleMovementRow[]
+  assertSourceLimit(bundleRows.length, SOURCE_ROW_LIMIT, 'Replenishment velocity source rows')
+  const bundleSales = bundleRows.filter((row) => row.product?.type === ProductType.KIT)
+
+  const sources: VelocitySources = {
+    sales,
+    directProductIds: new Set(sales.map((sale) => sale.productId)),
+    bundleSkusByPart: new Map(),
+    unsplitBundles: new Map(),
+  }
+  if (bundleSales.length === 0) return sources
+
+  const { recipes } = await loadBundleRecipes(bundleClient(client), bundleSales.map((row) => row.productId))
+  const { parts, unsplit } = splitBundleSales(bundleSales, recipes)
+  for (const row of unsplit) {
+    sources.unsplitBundles.set(row.productId, { sku: row.product.sku, problem: recipes.get(row.productId)?.problem ?? 'unreadable' })
+  }
+  const partIds = [...new Set(parts.map((part) => part.partId))].filter((id) => !productId || id === productId)
+  if (partIds.length === 0) return sources
+  const partProducts = await client.product.findMany({
+    where: { ...productWhere(filters, REORDER_PRODUCT_TYPES), id: { in: partIds } },
+    select: {
+      id: true,
+      sku: true,
+      name: true,
+      category: { select: { id: true, name: true } },
+      supplierProducts: {
+        ...(filters.supplierId ? { where: { supplierId: filters.supplierId } } : {}),
+        select: { supplier: { select: { name: true } } },
+      },
+    },
+  }) as Array<SaleMovementRow['product'] & { id: string }>
+  const partById = new Map(partProducts.map((product) => [product.id, product]))
+  for (const part of parts) {
+    const product = partById.get(part.partId)
+    if (!product) continue
+    sales.push({
+      productId: part.partId,
+      sku: product.sku,
+      productName: product.name,
+      categoryName: product.category?.name ?? null,
+      supplierNames: supplierNames(product),
+      qty: part.qty,
+      occurredAt: part.sale.createdAt,
+    })
+    const bundles = sources.bundleSkusByPart.get(part.partId) ?? new Set<string>()
+    bundles.add(part.sale.product.sku)
+    sources.bundleSkusByPart.set(part.partId, bundles)
+  }
+  assertSourceLimit(sales.length, SOURCE_ROW_LIMIT, 'Replenishment velocity source rows')
+  return sources
 }
 
 async function loadStockLevels(client: ReplenishmentReportClient, filters: StockPositionFilters, productId?: string): Promise<StockLevelRow[]> {
@@ -943,7 +1031,7 @@ export async function loadReorderChartSources(
 }> {
   const client = clientFromDeps(options.deps)
   const window = demandWindow(nowFromDeps(options.deps), windowDays)
-  const [sales, stockLevels, openPoLines] = await Promise.all([
+  const [{ sales }, stockLevels, openPoLines] = await Promise.all([
     loadVelocityRows(client, filters, window, productId),
     loadStockLevels(client, filters, productId),
     loadOpenPoLines(client, filters, productId),
@@ -1045,9 +1133,9 @@ export async function getReorderReport(
   // sent; 0 (the default) leaves every figure exactly as it was.
   const growth = resolveGrowthPercent(filters.growthPercent)
   const window = demandWindow(generatedAt, demandDays)
-  const [products, stockLevels, velocityInputs, openPoLines, latestMoRows, bomItemRows] = await Promise.all([
+  const [products, stockLevels, velocity, openPoLines, latestMoRows, bomItemRows] = await Promise.all([
     client.product.findMany({
-      where: productWhere(filters),
+      where: productWhere(filters, REORDER_PRODUCT_TYPES),
       select: {
         id: true,
         sku: true,
@@ -1125,6 +1213,26 @@ export async function getReorderReport(
     }>>,
   ])
   assertSourceLimit(products.length, SOURCE_ROW_LIMIT, 'Replenishment product source rows')
+  const velocityInputs = velocity.sales
+
+  // Bundles that are on sale, and those a BOM recipe lists as a component. None gets a row; the first are named when their
+  // recipe cannot be used, the second are replaced by their parts in that recipe.
+  const bomComponentIds = [...new Set(claimedBomItems(bomItemRows).map((item) => item.componentProductId))]
+  const bundles = (await client.product.findMany({
+    where: {
+      type: ProductType.KIT,
+      AND: [{ OR: [{ lifecycleStatus: { in: REORDER_ELIGIBLE_PRODUCT_STATUSES } }, { id: { in: bomComponentIds } }] }],
+    },
+    select: { id: true, sku: true, type: true },
+    take: SOURCE_ROW_LIMIT + 1,
+  }) as Array<{ id: string; sku: string; type: ProductType }>).filter((bundle) => bundle.type === ProductType.KIT)
+  assertSourceLimit(bundles.length, SOURCE_ROW_LIMIT, 'Replenishment bundle source rows')
+  const { recipes: bundleRecipes } = await loadBundleRecipes(bundleClient(client), bundles.map((bundle) => bundle.id))
+  const unplannedBundles = new Map(velocity.unsplitBundles)
+  for (const bundle of bundles) {
+    const problem = bundleRecipes.get(bundle.id)?.problem
+    if (problem) unplannedBundles.set(bundle.id, { sku: bundle.sku, problem })
+  }
 
   const availableByProduct = new Map<string, Prisma.Decimal>()
   for (const level of stockLevels) {
@@ -1209,9 +1317,22 @@ export async function getReorderReport(
   // BOM-item rows keyed by parent (the BOM-typed finished good). When that
   // parent needs replenishment we walk its items to add component demand.
   const bomItemsByParent = new Map<string, Array<{ componentProductId: string; qty: Prisma.Decimal }>>()
+  // A bundle listed as a component stands for its parts (a bundle with no usable recipe stands for none, and is named).
+  const bundlesByBomPart = new Map<string, Set<string>>()
+  const bundleSkuById = new Map(bundles.map((bundle) => [bundle.id, bundle.sku]))
   for (const item of claimedBomItems(bomItemRows)) {
     const list = bomItemsByParent.get(item.parentProductId) ?? []
-    list.push({ componentProductId: item.componentProductId, qty: toDecimal(item.qty) })
+    const bundle = bundleRecipes.get(item.componentProductId)
+    if (bundle) {
+      const bundleSku = bundleSkuById.get(item.componentProductId) ?? item.componentProductId
+      for (const part of bundle.parts) {
+        list.push({ componentProductId: part.productId, qty: toDecimal(item.qty).mul(part.qty) })
+        const key = `${item.parentProductId}|${part.productId}`
+        bundlesByBomPart.set(key, (bundlesByBomPart.get(key) ?? new Set()).add(bundleSku))
+      }
+    } else {
+      list.push({ componentProductId: item.componentProductId, qty: toDecimal(item.qty) })
+    }
     bomItemsByParent.set(item.parentProductId, list)
   }
 
@@ -1386,13 +1507,14 @@ export async function getReorderReport(
     const bomItems = bomItemsByParent.get(productId) ?? []
     // A BOM product that needs building but has no CLAIMED active recipe (its only Bom may be a legacy
     // unclaimed one) contributes no component demand. Say so instead of dropping it silently.
-    if (bomItems.length === 0) unplannedBomSkus.push(candidate.product.sku)
+    if (!bomItemsByParent.has(productId)) unplannedBomSkus.push(candidate.product.sku)
     for (const item of bomItems) {
       const extra = ownSuggested.mul(item.qty)
       const existing = componentDemand.get(item.componentProductId) ?? new Prisma.Decimal(0)
       componentDemand.set(item.componentProductId, existing.add(extra))
       const tags = componentNeededFor.get(item.componentProductId) ?? []
       tags.push(`BOM ${candidate.product.sku}`)
+      for (const bundleSku of bundlesByBomPart.get(`${productId}|${item.componentProductId}`) ?? []) tags.push(`Bundle ${bundleSku}`)
       componentNeededFor.set(item.componentProductId, tags)
     }
   }
@@ -1470,11 +1592,13 @@ export async function getReorderReport(
     // appears when there is any sales-driven daily demand; BOM tags come
     // from componentNeededFor (built above, may be empty for finished goods).
     const neededFor: string[] = []
-    if (candidate.averageDailyDemand.gt(0)) neededFor.push('Direct sales')
+    const soldInBundles = velocity.bundleSkusByPart.get(candidate.product.id)
+    if (candidate.averageDailyDemand.gt(0) && (velocity.directProductIds.has(candidate.product.id) || !soldInBundles)) neededFor.push('Direct sales')
+    if (candidate.averageDailyDemand.gt(0) && soldInBundles) neededFor.push(...[...soldInBundles].sort().map((sku) => `Bundle ${sku}`))
     const bomTags = componentNeededFor.get(candidate.product.id)
     if (bomTags) {
       // Stable-sort + dedupe so the column is deterministic across runs.
-      const uniqueBoms = [...new Set(bomTags)].sort()
+      const uniqueBoms = [...new Set(bomTags)].sort().filter((tag) => !neededFor.includes(tag))
       neededFor.push(...uniqueBoms)
     }
     // If neither direct sales nor BOM demand drives this row we still tag it
@@ -1590,6 +1714,8 @@ export async function getReorderReport(
     },
     notices: [
       `Demand velocity uses SALE_DISPATCH movements from ${dateOnly(window.dateFrom)} to ${dateOnly(window.dateTo)}; returns are not netted.`,
+      ...(velocity.bundleSkusByPart.size > 0 ? [BUNDLE_SPLIT_NOTICE] : []),
+      ...[unplannedBundleNotice([...unplannedBundles.values()])].filter((notice) => notice !== null),
       'Lead time uses the product manual override first, the auto P95 derived from PO receipts (Product.observedLeadTimeDays) second, then for products with no history the median observed lead time of their supplier (then category), and the flat 14-day default only when none of those exist.',
       'Suggested reorder quantity only applies the configured reorder quantity when projected available stock is below the reorder point; a configured reorderQty of 0 opts the SKU out of auto-reorder suggestions.',
       'ABC class is computed by demand volume over the window above (Pareto: top 80% of units = A, next 15% = B, remainder including no-movement = C), not the stored product field.',

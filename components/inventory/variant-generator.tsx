@@ -18,6 +18,7 @@ import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { MAX_VARIANT_COMBINATIONS, countVariantCombinations, parseOptionValues, variantCombinationLimitMessage } from '@/lib/products/variant-combinations'
 import { formatMoney } from '@/lib/utils'
+import { ProductStockFigure } from '@/components/inventory/bundle-stock'
 
 type Option = { name: string; values: string }
 
@@ -274,7 +275,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                   </TableCell>
                   <TableCell className="text-sm">{v.name}</TableCell>
                   <TableCell className="text-right font-mono text-sm">
-                    {Number(v.totalStock).toLocaleString()}
+                    <ProductStockFigure row={v} value={v.totalStock} />
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
                     {Number(v.allocatedStock) > 0
@@ -282,9 +283,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                       : '—'}
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
-                    <span className={Number(v.availableStock) < 0 ? 'text-destructive' : ''}>
-                      {Number(v.availableStock).toLocaleString()}
-                    </span>
+                    <ProductStockFigure row={v} value={v.availableStock} />
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
                     {Number(v.incomingStock) > 0

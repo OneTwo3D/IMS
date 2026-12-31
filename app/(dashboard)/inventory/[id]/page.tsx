@@ -514,9 +514,11 @@ export default async function ProductDetailPage({
                     <span className="font-mono">{product.variants.filter((v) => v.lifecycleStatus === 'ACTIVE').length}</span>
                   </div>
                   <div className="flex justify-between border-t border-border pt-1.5 mt-1">
-                    <span className="text-muted-foreground">Total stock</span>
+                    <span className="text-muted-foreground">Total stock{product.bundleVariantCount ? ' (excl. bundles)' : ''}</span>
                     <span className="font-mono font-semibold">
-                      {product.variants.reduce((s, v) => s + Number(v.totalStock), 0).toLocaleString()}
+                      {product.bundleVariantCount === product.variants.length
+                        ? '—'
+                        : product.variants.reduce((s, v) => s + Number(v.totalStock), 0).toLocaleString()}
                     </span>
                   </div>
                 </div>
@@ -554,6 +556,7 @@ export default async function ProductDetailPage({
                     <div key={w.warehouseId} className="grid grid-cols-[1fr_auto] gap-2 py-1.5 text-sm border-b border-border/50 last:border-0">
                       <span className="text-muted-foreground">
                         <span className="font-mono font-medium text-foreground">{w.warehouseCode}</span>
+                        {!w.counted && <span className="text-xs ml-2">not for sale: not in the total</span>}
                         {w.calculatedQty === 0 && w.limitingComponent && (
                           <span className="text-xs text-destructive ml-2">limited by {w.limitingComponent}</span>
                         )}
@@ -564,9 +567,9 @@ export default async function ProductDetailPage({
                     </div>
                   ))}
                   <div className="grid grid-cols-[1fr_auto] gap-2 pt-2 text-sm font-semibold border-t border-border">
-                    <span>Total</span>
+                    <span>Total for sale</span>
                     <span className="font-mono text-right">
-                      {kitStock.reduce((s, w) => s + w.calculatedQty, 0).toLocaleString()}
+                      {Number(product.availableStock).toLocaleString()}
                     </span>
                   </div>
                 </div>
@@ -578,7 +581,8 @@ export default async function ProductDetailPage({
                 </div>
               )}
               <p className="text-xs text-muted-foreground mt-2">
-                Based on available (unallocated) component stock per warehouse.
+                Whole bundles buildable from the free (unreserved) stock of the parts in each warehouse; parts in different
+                warehouses are not combined.
               </p>
             </Card>
           )}
