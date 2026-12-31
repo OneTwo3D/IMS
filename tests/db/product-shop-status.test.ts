@@ -112,7 +112,7 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     namedExports: { ...dispatch, isAnyWmsConnectorEnabled: async () => false, scheduleWmsProductSync: () => undefined, syncWmsProductNow: async () => undefined },
   })
   const { db } = await import('@/lib/db')
-  const { updateProduct } = await import('@/app/actions/products')
+  const { updateProduct, bulkDeactivateProducts } = await import('@/app/actions/products')
   const { syncWcProductToIms } = await import('@/lib/connectors/woocommerce/sync/product-sync')
   const { processWcProductStatusJobs } = await import('@/lib/connectors/woocommerce/sync/product-status-jobs')
   const { archiveExhaustedEolProducts } = await import('@/lib/domain/inventory/product-lifecycle-archive')
@@ -469,16 +469,28 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     assert.deepEqual(putsTo(archived!), [{ status: 'private' }, { status: 'publish' }])
   })
 
-  await t.test('a variation archived under a Draft parent goes private when the parent is Active again', async () => {
+  await t.test('a variation archived under a Draft parent goes private at once, and no parent change publishes it', async () => {
     const { parent, children: [child] } = await family('ACTIVE')
     await setStatus(parent.id, 'DRAFT')
     await setStatus(child!.id, 'ARCHIVED')
     await drain()
+    assert.deepEqual(putsTo(child!), [{ status: 'private' }])
+    for (const status of ['ACTIVE', 'EOL', 'ARCHIVED', 'ACTIVE'] as const) {
+      await setStatus(parent.id, status)
+      await drain()
+    }
+    assert.deepEqual(putsTo(child!), [{ status: 'private' }])
+  })
+
+  await t.test('a Component variation of a Draft parent goes private when the parent is deactivated to End of life', async () => {
+    const { parent, children: [child] } = await family('ACTIVE')
+    await setStatus(parent.id, 'DRAFT')
+    await setStatus(child!.id, 'COMPONENT')
+    await drain()
     assert.deepEqual(putsTo(child!), [])
-    await setStatus(parent.id, 'ACTIVE')
+    await bulkDeactivateProducts([parent.id])
     await drain()
     assert.deepEqual(putsTo(child!), [{ status: 'private' }])
-    assert.deepEqual(putsTo(parent), [])
   })
 
   await t.test('CSV bulk edit sends the same write', async () => {

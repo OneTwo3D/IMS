@@ -574,7 +574,7 @@ to re-run the same dates.
 
 ### Product status
 
-A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL**, **Archived** or **Component** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
+A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL**, **Archived** or **Component** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active, unless its own status is stricter; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
 
 The product push never sends a status, so **Draft** and **Active** changed in IMS do not reach the shop in any direction. The only statuses IMS writes are for archived and Component products (below).
 
