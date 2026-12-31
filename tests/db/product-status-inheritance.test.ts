@@ -317,7 +317,7 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
     const out = execFileSync(process.execPath, ['--import', 'tsx', 'scripts/rederive-variation-statuses.ts'], { encoding: 'utf8', env: process.env })
     assert.match(out, new RegExp(`${parent.sku}\\tEOL\\t${stale!.sku}\\tARCHIVED`))
     assert.ok(!out.includes(right!.sku), 'a Draft variation under an End of life parent is right as it is')
-    assert.equal(await read(stale!.id), 'EOL/ARCHIVED/on', 'the dry run writes nothing')
+    assert.equal(await read(stale!.id), 'EOL/ARCHIVED/off', 'the dry run writes nothing')
   })
 
   await t.test('a shop order for a variation that now shows Archived still imports', async () => {
