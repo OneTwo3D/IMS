@@ -1,6 +1,7 @@
 'use server'
 
 import { db } from '@/lib/db'
+import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { orderDateClause } from '@/lib/domain/sales/order-period'
@@ -391,6 +392,8 @@ export async function getProductProfitability(): Promise<{
   }
 
   const rows: ProfitabilityRow[] = []
+  // A bundle (KIT) holds no stock of its own: its Stock is the whole bundles its parts allow. The column is never totalled.
+  const bundleStock = await loadBundleAvailability(db, products.filter((p) => p.type === 'KIT').map((p) => p.id))
 
   for (const p of products) {
     const latestCogs = latestCostMap.get(p.id) ?? null
@@ -411,7 +414,9 @@ export async function getProductProfitability(): Promise<{
       name: p.name,
       type: p.type,
       lifecycleStatus: p.lifecycleStatus,
-      totalStock: p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0),
+      totalStock: p.type === 'KIT'
+        ? bundleStock.get(p.id)?.available ?? 0
+        : p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0),
       salesPrice,
       salePrice,
       // Unit pricing is not summed by anything and carries no bound, so it is rounded at the source

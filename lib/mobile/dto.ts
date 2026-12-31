@@ -1,5 +1,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import type { PurchaseOrderStatus } from '@/app/generated/prisma/client'
@@ -242,6 +243,7 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
       where: { id: { in: ids } },
       select: {
         ...CATALOGUE_SELECT,
+        type: true,
         hsCode: true,
         stockLevels: {
           select: { quantity: true, reservedQty: true, warehouse: { select: { id: true, code: true, name: true, active: true } } },
@@ -267,6 +269,7 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
   ])
   const outstanding = await outstandingFor(poLines)
   const byId = new Map(products.map((p) => [p.id, p]))
+  const bundleStock = await loadBundleAvailability(db, products.filter((p) => p.type === 'KIT').map((p) => p.id))
 
   return ids.flatMap((id) => {
     const product = byId.get(id)
@@ -287,15 +290,21 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
     return [{
       ...toCatalogueItem(product),
       hsCode: product.hsCode,
-      stock: product.stockLevels
-        .filter((level) => level.warehouse.active && (!level.quantity.isZero() || !level.reservedQty.isZero()))
-        .map((level) => ({
-          warehouseId: level.warehouse.id,
-          code: level.warehouse.code,
-          name: level.warehouse.name,
-          qty: level.quantity.toString(),
-          available: level.quantity.minus(level.reservedQty).toString(),
-        })),
+      // A bundle (KIT) holds no stock: `qty` (on hand, which the scanner's stock change starts from) stays "0", and only
+      // `available` carries the whole bundles that warehouse's parts allow.
+      stock: product.type === 'KIT'
+        ? (bundleStock.get(id)?.warehouses ?? [])
+          .filter((row) => row.counted && row.calculatedQty > 0)
+          .map((row) => ({ warehouseId: row.warehouseId, code: row.warehouseCode, name: row.warehouseName, qty: '0', available: String(row.calculatedQty) }))
+        : product.stockLevels
+          .filter((level) => level.warehouse.active && (!level.quantity.isZero() || !level.reservedQty.isZero()))
+          .map((level) => ({
+            warehouseId: level.warehouse.id,
+            code: level.warehouse.code,
+            name: level.warehouse.name,
+            qty: level.quantity.toString(),
+            available: level.quantity.minus(level.reservedQty).toString(),
+          })),
       openPos: [...openPos.values()]
         .sort((a, b) => (a.po.reference < b.po.reference ? -1 : 1))
         .map(({ po, qty, eta }) => ({

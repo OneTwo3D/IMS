@@ -233,6 +233,8 @@ A bundle of component products sold as a single unit. Kit stock is not held inde
 - only warehouses that are active and **available for sale** count (a quarantine warehouse never does while the return condition check is on). The **Calculated Stock (Kit)** card lists the other active warehouses too and marks them as not in the total;
 - an archived part, a bundle with no recipe or a recipe that loops back on itself gives 0.
 
+The same figure is used for the dashboard's low-stock and out-of-stock counts, the **Stock** column and **Hide out of stock** on Product Profitability, **Qty Available** on Sales Statistics (On Hand and Allocated stay the bundle's own, normally 0) and, per warehouse, the free figure on the scanner's product card. Inventory Statistics and its CSV exports list stock actually held, so a bundle with no stock of its own has no row there.
+
 The list and the variant table mark such a figure **from parts**. A bundle holds no stock of its own, so its figure is never added to stock totals or stock value, which would count the parts twice; a parent whose variants are all bundles shows a dash for its total. The product CSV export has the figure in its own **bundleAvailable** column, with the stock column left at 0. The shop stock push applies its own rules on top (the warehouses that sync to the shop, location buffers, orders not yet reserved in IMS), so the quantity in the shop can be lower.
 
 Bundle handling is component-driven:
