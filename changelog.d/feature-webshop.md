@@ -242,7 +242,7 @@
 
 - A product with the lifecycle status **Component** is not shown by the webshop and gets no publication; the cart refuses it as a line of its own (`component`) and still sells a kit that holds it. It is left out of translation drafting.
 - The product import cleans names, labels and values the way the product sync does, with the same function.
-- A variation's own status counts as well as the effective one: under an End-of-life or Draft parent, one set to Component or Archived is neither sold nor shown, and one set to Draft is not sold. The editor names the own status where it is what stands in the way, the publication preview refuses a Component as the publish does, the product list's Shop column says **Not shown**, and a new successor that the webshop hides is refused.
+- A variation set to Component is neither sold nor shown by the webshop also where its Draft or Archived parent's status is the one it shows; otherwise the webshop goes by the status the IMS shows, read by the same rule also from a row not yet re-derived. The editor names the own status where it is what stands in the way, the publication preview refuses a Component as the publish does, the product list's Shop column says **Not shown**, and a new successor that the webshop hides is refused.
 - The product import cleans category names with the function the category mirror uses, so that both arrive at the same path.
 - Cart checkout notices open the checkout card of the sync exceptions page.
 - A gift card sold by the webshop is marked as one on its order line, so the sales reports leave it out of sales as they do for a shop order's.

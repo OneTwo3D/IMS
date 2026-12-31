@@ -725,6 +725,20 @@ test("a variation's own status keeps it from being published although its effect
   listed(result, 'unpublishedInShop', /P-2.*archived in the IMS/)
 })
 
+test('a variation archived itself is not reported as missing in the shop, also where its row is not re-derived yet', async () => {
+  const shop = world()
+  stored('P', { type: 'VARIABLE', lifecycleStatus: 'EOL' })
+  stored('P-1', { type: 'VARIANT', parentId: 'id-P', lifecycleStatus: 'EOL' })
+  stored('P-2', { type: 'VARIANT', parentId: 'id-P', lifecycleStatus: 'EOL', ownLifecycleStatus: 'ARCHIVED' })
+  stored('P-3', { type: 'VARIANT', parentId: 'id-P', lifecycleStatus: 'EOL', ownLifecycleStatus: 'ACTIVE' })
+  shop.attribute('pa_colour', 'Colour')
+  const red = shop.term('pa_colour', { en: 'Red' }).en!
+  const ids = shop.family({ sku: 'P', attributes: [shop.uses('pa_colour', [red], true)] }, ['en'])
+  shop.variations(ids.en!, [{ sku: 'P-1', variation_values: [{ key: 'pa_colour', taxonomy: 'pa_colour', term_id: red, value: 'x' }] }])
+  const missing = lines(await plan(shop), 'noValues').filter((line) => line.includes('no such variation'))
+  assert.deepEqual(missing.map((line) => line.split(' ')[0]), ['P-3'])
+})
+
 test('a category name is cleaned once, by the one function the category mirror uses', async () => {
   const shop = world()
   const { cleanProductCategoryName, buildProductCategoryPathNormalized } = await import('@/lib/products/categories')

@@ -4,6 +4,7 @@
  *   show  not sold; shown, publishable, drafted
  *   hide  not sold, not shown, not drafted; publishable by hand
  *   part  nothing: a Component
+ * The effective status is `effectiveStatus(own, parent)` (lib/products/effective-status.ts): an own Archived is Archived under any parent.
  */
 export const PARENTS = [null, 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] as const
 export const TABLE = {
@@ -11,7 +12,7 @@ export const TABLE = {
   DRAFT: ['show', 'show', 'show', 'show', 'hide', 'part'],
   ACTIVE: ['sell', 'show', 'sell', 'sell', 'hide', 'part'],
   EOL: ['sell', 'show', 'sell', 'sell', 'hide', 'part'],
-  ARCHIVED: ['hide', 'hide', 'hide', 'hide', 'hide', 'part'],
+  ARCHIVED: ['hide', 'hide', 'hide', 'hide', 'hide', 'hide'],
   COMPONENT: ['part', 'part', 'part', 'part', 'part', 'part'],
 } as const
 export type Cell = 'sell' | 'show' | 'hide' | 'part'

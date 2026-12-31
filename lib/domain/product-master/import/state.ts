@@ -11,10 +11,13 @@ export const CONNECTOR = 'woocommerce'
 
 const PRODUCT = { id: true, sku: true, name: true, type: true, parentId: true, barcode: true, categoryId: true, catalogueVisible: true, brandId: true, lifecycleStatus: true, ownLifecycleStatus: true, shopHiddenSince: true, hiddenByPersonAt: true } as const
 
+/** Not archived, by either status (an own Archived wins; lib/products/effective-status.ts). */
+const NOT_ARCHIVED = { lifecycleStatus: { not: 'ARCHIVED' as const }, AND: [{ OR: [{ ownLifecycleStatus: null }, { ownLifecycleStatus: { not: 'ARCHIVED' as const } }] }] }
+
 export async function readState(skus: readonly string[], gtins: readonly string[]) {
   const options = await db.product.findMany({
     where: { options: { some: {} }, parentId: null, lifecycleStatus: { not: 'ARCHIVED' } },
-    select: { ...PRODUCT, options: { select: { name: true, values: true, sortOrder: true } }, variants: { where: { lifecycleStatus: { not: 'ARCHIVED' } }, select: PRODUCT, orderBy: { sku: 'asc' } } },
+    select: { ...PRODUCT, options: { select: { name: true, values: true, sortOrder: true } }, variants: { where: NOT_ARCHIVED, select: PRODUCT, orderBy: { sku: 'asc' } } },
     orderBy: { sku: 'asc' },
   })
   const named = await db.product.findMany({ where: { sku: { in: [...skus] } }, select: PRODUCT })

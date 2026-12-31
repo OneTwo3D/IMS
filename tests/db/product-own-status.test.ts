@@ -6,6 +6,7 @@ import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import type { CopyFields, CopyResult } from '@/lib/domain/product-master/copy/types'
 import { PRODUCT_MASTER_GROUPS } from '@/lib/domain/product-master/groups'
 import type { TranslateClient } from '@/lib/domain/product-master/translate/client'
+import { effectiveStatus } from '@/lib/products/effective-status'
 import { checkoutShop } from '../helpers/cart-checkout-fixtures'
 import { type Cell, PARENTS, TABLE } from '../helpers/webshop-status-table'
 
@@ -24,7 +25,7 @@ mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}
 const OWN = Object.keys(TABLE) as ProductLifecycleStatus[]
 const CASES = OWN.flatMap((own) => PARENTS.map((parent, index) => ({
   own, parent, cell: TABLE[own as keyof typeof TABLE][index] as Cell,
-  effective: (parent !== null && parent !== 'ACTIVE' ? parent : own) as ProductLifecycleStatus,
+  effective: effectiveStatus(own, parent),
   label: `own ${own}, parent ${parent}`,
 })))
 
@@ -162,14 +163,25 @@ test('own status x parent status in the webshop', { skip }, async (t) => {
   await t.test('the editor shows the status as the IMS does and names the own status where that is what blocks', async () => {
     const view = async (label: string) => ok(await getProductEditor(ids.get(label)!))
     const drafted = await view('own DRAFT, parent EOL')
-    assert.deepEqual([drafted.data.status, drafted.notSold, drafted.notShown], ['EOL', 'its own status in the IMS is Draft', []])
-    const part = await view('own COMPONENT, parent EOL')
-    assert.deepEqual([part.data.status, part.notSold, part.notShown.map((reason) => reason.why)], ['EOL', 'its own status in the IMS is Component', ['its own status in the IMS is Component, a part that is never sold on its own']])
+    assert.deepEqual([drafted.data.status, drafted.notSold, drafted.notShown], ['DRAFT', null, []])
+    const part = await view('own COMPONENT, parent DRAFT')
+    assert.deepEqual([part.data.status, part.notShown.map((reason) => reason.why)], ['DRAFT', ['its own status in the IMS is Component, a part that is never sold on its own']])
     assert.equal((await view('own EOL, parent EOL')).notSold, null)
     assert.equal((await view('own ACTIVE, parent DRAFT')).notSold, null)
     const family = ok(await getProductEditor(parents.get('EOL')!)).data.variants
     const of = (label: string) => family.find((variant) => variant.id === ids.get(label))!
-    assert.deepEqual([of('own DRAFT, parent EOL').status, of('own DRAFT, parent EOL').blockedByOwnStatus, of('own EOL, parent EOL').blockedByOwnStatus], ['EOL', 'DRAFT', null])
+    assert.deepEqual([of('own DRAFT, parent EOL').status, of('own DRAFT, parent EOL').blockedByOwnStatus, of('own EOL, parent EOL').blockedByOwnStatus], ['DRAFT', null, null])
+  })
+
+  await t.test('the import does not count the choices of a variation archived itself, also where its row is not re-derived yet', async () => {
+    const { readState } = await import('@/lib/domain/product-master/import/state')
+    const parent = await shop.product('old-options', { type: 'VARIABLE', salesPriceBase: null })
+    await db.productOption.create({ data: { productId: parent, name: 'Colour', values: 'Red,Blue', sortOrder: 0 } })
+    const kept = await shop.product('old-kept', { type: 'VARIANT', parentId: parent })
+    const gone = await shop.product('old-gone', { type: 'VARIANT', parentId: parent })
+    await setStatuses(gone, 'ARCHIVED', 'DRAFT')
+    const variants = (await readState([], [])).optionParents.find((row) => row.id === parent)!.variants.map((row) => row.id)
+    assert.deepEqual(variants, [kept])
   })
 
   await t.test('a kit that holds such a variation is quoted and holds it: a Component as before, and so the others', async () => {

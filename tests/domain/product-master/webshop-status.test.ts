@@ -5,7 +5,7 @@ import { PARENTS, TABLE } from '../../helpers/webshop-status-table'
 
 mock.module('@/lib/db', { namedExports: { db: {} } })
 
-/** THE ONE ANSWER for both statuses (tests/helpers/webshop-status-table.ts). The effective status of a cell is the own one, unless the parent is not Active: then the parent's (lib/products/status-inheritance.ts). */
+/** THE ONE ANSWER for both statuses (tests/helpers/webshop-status-table.ts). The effective status of a cell is the one the IMS stores (lib/products/effective-status.ts). */
 test('own status x parent status: sold, hidden and Component', async () => {
   const { webshopStatus } = await import('@/lib/products/lifecycle')
   const { effectiveStatus } = await import('@/lib/products/status-inheritance')
@@ -16,6 +16,35 @@ test('own status x parent status: sold, hidden and Component', async () => {
       assert.deepEqual([found.sold, found.hidden !== null, found.component], [cell === 'sell', cell === 'hide' || cell === 'part', cell === 'part'], `own ${own}, parent ${parent}`)
     }
   }
+})
+
+/** WHAT THE WEBSHOP NEEDS BEYOND THE EFFECTIVE STATUS: a variation set to Component under a Draft or Archived parent shows the parent's status, and is still a part. Nothing else differs. */
+test('the answer differs from the effective status alone only for an own Component the parent covers', async () => {
+  const { webshopStatus } = await import('@/lib/products/lifecycle')
+  const { effectiveStatus } = await import('@/lib/products/effective-status')
+  const differs: string[] = []
+  for (const own of Object.keys(TABLE) as (keyof typeof TABLE)[]) {
+    for (const parent of PARENTS) {
+      const lifecycleStatus = effectiveStatus(own, parent)
+      const alone = webshopStatus({ lifecycleStatus })
+      const both = webshopStatus({ lifecycleStatus, ownLifecycleStatus: own })
+      if (JSON.stringify([alone.sold, alone.hidden, alone.component]) !== JSON.stringify([both.sold, both.hidden, both.component])) differs.push(`own ${own}, parent ${parent}: shows ${lifecycleStatus}, hidden ${both.hidden}`)
+    }
+  }
+  assert.deepEqual(differs, ['own COMPONENT, parent DRAFT: shows DRAFT, hidden COMPONENT', 'own COMPONENT, parent ARCHIVED: shows ARCHIVED, hidden ARCHIVED'])
+})
+
+/** Rows saved before the own status could win stay as they are until scripts/rederive-variation-statuses.ts is run. */
+test('a row stored under the old rule is read by the rule of the IMS all the same', async () => {
+  const { webshopStatus } = await import('@/lib/products/lifecycle')
+  const read = (lifecycleStatus: string, ownLifecycleStatus: string) => {
+    const found = webshopStatus({ lifecycleStatus, ownLifecycleStatus })
+    return [found.sold, found.hidden, found.ownBlocks]
+  }
+  assert.deepEqual(read('EOL', 'DRAFT'), [false, null, 'DRAFT'])
+  assert.deepEqual(read('EOL', 'ARCHIVED'), [false, 'ARCHIVED', 'ARCHIVED'])
+  assert.deepEqual(read('DRAFT', 'ARCHIVED'), [false, 'ARCHIVED', 'ARCHIVED'])
+  assert.deepEqual(read('EOL', 'COMPONENT'), [false, 'COMPONENT', 'COMPONENT'])
 })
 
 test('no own status stored means the effective one', async () => {

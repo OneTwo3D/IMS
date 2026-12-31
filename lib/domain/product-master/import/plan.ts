@@ -1224,7 +1224,7 @@ function analyse(snapshot: ShopSnapshot, state: ImportState, options: PlanOption
         holdBack(variant.productId, 'it has the same values as another variant')
       }
     }
-    for (const row of state.products.filter((each) => each.parentId === stored.id && !seen.has(each.sku.trim()) && each.lifecycleStatus !== 'ARCHIVED')) {
+    for (const row of state.products.filter((each) => each.parentId === stored.id && !seen.has(each.sku.trim()) && webshopStatus(each).hidden !== 'ARCHIVED')) {
       note('noValues', named(row.sku, row.name), 'the shop has no such variation')
     }
 
