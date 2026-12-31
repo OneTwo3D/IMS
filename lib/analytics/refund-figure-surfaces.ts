@@ -96,11 +96,11 @@ export type RefundFigureSurface = {
 
 /** Sales report: order totals as invoiced, with a gross-basis net figure beside them. */
 export const REFUND_BASIS_NOTICE_SALES =
-  'Revenue, tax, shipping and discount are order totals AS INVOICED, so they still reconcile to SalesOrder totals; a credited order keeps its full invoiced value in those columns. Net revenue beside them deducts the credit recorded on the same VAT-inclusive basis, and the net/unproven-basis credit columns carry what could not be deducted — net revenue is then marked ≤ (the true figure is at most the one shown), ≥ where all of that credit is negative (at least the one shown), or ? where it is both positive and negative. Rows are ranked on net revenue.'
+  'Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the period; net revenue is that less the refunds of those goods excluding VAT, converted from stored figures only. Shipping is in neither, and duty and fees charged to customers are not sales: revenue plus shipping, duty and fees and VAT is the order total. A refund recorded including VAT or on an unknown basis that the stored figures cannot convert is listed in its credit column and not subtracted, and net revenue is then stated as at most (at least, where that credit is negative; about, where it is both) the figure shown. Rows are ranked on net revenue.'
 
 /** Customer Mix: gross revenue as invoiced, plus a gross-basis net figure and an ex-VAT profit. */
 export const REFUND_BASIS_NOTICE_CUSTOMER_MIX =
-  'Revenue is order totals AS INVOICED (VAT-inclusive). Net revenue deducts the credit recorded on that same gross basis, and share of revenue is measured on it, so a customer who returned everything no longer ranks on what they originally bought. Gross profit is measured on the EX-VAT revenue less the net-basis credit, because COGS is ex-tax — it is NOT revenue minus gross profit. Credit that could not be placed on a figure’s basis is listed beside it and marks that figure ≤ (the true figure is at most the one shown), ≥ where all of that credit is negative (at least the one shown), or ? where it is both positive and negative.'
+  'Revenue is goods sold, excluding VAT, after discounts; net revenue is that less the refunds of those goods excluding VAT, and share of revenue is measured on it, so a customer who returned everything no longer ranks on what they originally bought. Shipping is not in revenue, and duty and fees charged to customers are not sales. AR exposure is what is owed, so it includes VAT and is less the refunds including VAT. A refund whose basis the stored figures cannot convert is listed beside the figure and not subtracted, and the figure is then stated as at most (at least, where that credit is negative; about, where it is both) the one shown.'
 
 /** Gross Margin: ex-VAT dispatched line revenue, net of net-basis credit, against posted COGS. */
 export const REFUND_BASIS_NOTICE_GROSS_MARGIN =
@@ -148,7 +148,7 @@ export const RETURNS_MIXED_BASIS_NOTICE =
  * include them, and the credit note is not a lost sale. The report therefore counts those returns as exchanged and shows the credit that was NOT exchanged as the refund that really left.
  */
 export const RETURNS_EXCHANGE_NOTICE =
-  'A return recorded with an exchange is shown as exchanged: its units count in Returned and in Exchanged, and the replacement items added to the same order are counted in Replacement qty. The credit of an exchanged return is shown in Exchanged refund value, and only the credit that was not exchanged is shown as Lost refund value, so a swap is not read as a lost sale. Return rate excluding exchanges leaves the exchanged units out.'
+  'A return recorded with an exchange is shown as exchanged: its units count in Refunded and in Exchanged, and the replacement items added to the same order are counted in Replacement qty. The credit of an exchanged return is shown in Exchanged refund value, and only the credit that was not exchanged is shown as Lost refund value, so a swap is not read as a lost sale. Return rate excluding exchanges leaves the exchanged units out.'
 
 // ---------------------------------------------------------------------------------------------
 // The inventory. Generated from the field-name sweep, then classified by hand, one file at a time.
@@ -168,6 +168,12 @@ export const RETURNS_EXCHANGE_NOTICE =
  * classify.
  */
 export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
+  {
+    file: 'lib/domain/nightly-check/words.ts',
+    figures: ['revenue_posted_without_payment', 'sales_order_deferred_revenue_stranded', 'sales_order_inventory_allocated_without_revenue_deferral', 'shipment_posted_missing_revenue_amount'],
+    treatment: 'not-refund-sensitive',
+    reason: 'Codes of nightly check findings, each mapped to a plain sentence. No revenue figure is computed or shown.',
+  },
   {
     file: 'lib/domain/sales/refund-before-cancel.ts',
     figures: ['revenueDeferralBasis', 'revenueDeferralUnwindInvoiceId', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwoundAmount', 'revenueDeferredDate'],
@@ -769,7 +775,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/sales/sales-fulfillment-analytics.ts',
-    figures: ['emptyMarginGroup', 'getMarginAnalyticsReport', 'grossProfit', 'grossProfitBase', 'grossProfitBaseBound', 'marginCogsBucket', 'marginPct', 'marginPctBound', 'marginRefundLines', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueByGroup', 'netRevenueByKey', 'netRevenueExVat', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'revenueDecimal', 'revenueExVat', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'totalGrossProfit', 'totalRevenue', 'unitRevenue', 'profitCredits', 'profitExcludedOrderCount', 'profitExcludedOrders', 'profitOrderIds', 'capturedProfitCredits', 'totalMarginPctBound', 'totalNetRevenueBound', 'totalsNetRevenueBound'],
+    figures: ['emptyMarginGroup', 'getMarginAnalyticsReport', 'grossProfit', 'grossProfitBase', 'grossProfitBaseBound', 'marginCogsBucket', 'marginPct', 'marginPctBound', 'marginRefundLines', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'totalNetRevenue', 'netRevenueBound', 'netRevenueByGroup', 'netRevenueByKey', 'netRevenueExVat', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'revenueDecimal', 'revenueExVat', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'totalGrossProfit', 'totalRevenue', 'unitRevenue', 'profitCredits', 'profitExcludedOrderCount', 'profitExcludedOrders', 'profitOrderIds', 'capturedProfitCredits', 'totalMarginPctBound', 'totalNetRevenueBound', 'totalsNetRevenueBound'],
     treatment: 'basis-aware',
     reason:
       'o3d-kyey fixed what round 5 had only declared. Sales, Customer Mix and Gross Margin now load the period’s credit, bucket it by its stamped basis, subtract only the bucket that is the same unit as the figure, publish the rest beside it, and mark each figure exact / ≤ / ? — ratios by their own case analysis, never from the linear flag. Customer Mix’s gross profit also moved onto the EX-VAT revenue (COGS is ex-tax) and is WITHHELD where no cost was posted.',

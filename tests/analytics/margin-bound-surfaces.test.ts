@@ -40,14 +40,14 @@ type OrderRefund = { totalsBasis: string | null; lines: { productId: string | nu
 
 function productOrder(cogsBase: number, refunds: OrderRefund[]) {
   return {
-    id: 'A', totalBase: 120, discountAmount: 0, fxRateToBase: 1,
+    id: 'A', totalBase: 110, taxBase: 10, discountAmount: 0, fxRateToBase: 1,
     pricesIncludeVat: false, taxRatePercent: 0.2,
     customerName: 'Acme', salesRep: null, shoppingLinks: [],
     lines: [{
       productId: 'p1', sku: 'SKU-1', description: 'Widget',
       qty: 1, totalBase: 100, discountAmount: 0, cogsBase, taxRate: { rate: 0.2 },
     }],
-    refunds,
+    refunds: refunds.map((r) => ({ totalBase: r.lines.reduce((s, l) => s + l.totalBase, 0), ...r })),
   }
 }
 
@@ -192,7 +192,7 @@ function dashboardOrder(cogsBase: number, refunds: { totalsBasis: string | null;
   return {
     id: 'A', externalOrderNumber: null, customerName: 'Acme', status: 'COMPLETED',
     createdAt,
-    totalBase: 100, subtotalBase: 100, shippingBase: 0, discountAmount: 0,
+    totalBase: 110, taxBase: 10, subtotalBase: 100, shippingBase: 0, discountAmount: 0,
     fxRateToBase: 1, pricesIncludeVat: false, taxRatePercent: 20, shoppingLinks: [],
     lines: [{
       cogsBase, qty: 1, totalBase: 100, discountAmount: 0,

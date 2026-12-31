@@ -142,7 +142,7 @@ export function analyseProductCsvHeaders(headers: readonly string[], canUse: (pe
 
 const TRUE_WORDS = new Set(['true', 'yes', 'y', '1'])
 const FALSE_WORDS = new Set(['false', 'no', 'n', '0'])
-const LIFECYCLE_VALUES = new Set(['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'])
+const LIFECYCLE_VALUES = new Set(['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'])
 const DECIMAL_LITERAL = /^\d+(?:\.\d+)?$/
 
 type Parsed = { ok: true; value: string | boolean | null; display: string } | { ok: false; message: string }
@@ -181,7 +181,7 @@ function parseValue(column: ProductCsvColumn, raw: string, lookups: PlanLookups)
     }
     case 'lifecycle': {
       const upper = raw.toUpperCase()
-      if (!LIFECYCLE_VALUES.has(upper)) return bad(`${column.key}: "${raw}" is not one of DRAFT, ACTIVE, EOL, ARCHIVED`)
+      if (!LIFECYCLE_VALUES.has(upper)) return bad(`${column.key}: "${raw}" is not one of DRAFT, ACTIVE, EOL, ARCHIVED, COMPONENT`)
       return { ok: true, value: upper, display: upper }
     }
     case 'supplier': {

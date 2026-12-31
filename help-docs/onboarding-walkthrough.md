@@ -126,6 +126,7 @@ Upload your product catalogue.
 > **Beginner tip — lifecycle policy on first import:**
 > - For products that are ready for the storefront, set `lifecycleStatus = ACTIVE`.
 > - For products you want to review before publishing, set `lifecycleStatus = DRAFT`. Draft products can be purchased (POs work) but aren't sellable until you switch them to ACTIVE.
+> - For parts you never sell on their own, set `lifecycleStatus = COMPONENT`.
 > - Don't use EOL or ARCHIVED for fresh imports — those are sell-off states.
 
 ### Manual entry

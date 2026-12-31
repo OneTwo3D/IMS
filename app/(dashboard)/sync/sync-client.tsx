@@ -2,7 +2,7 @@
 
 import { useState, useTransition, useEffect, useCallback, useRef } from 'react'
 import { getFxRateSourceSetting } from '@/app/actions/currencies'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { Loader2, RefreshCw, Check, AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Trash2, Download, CheckCircle2, Eye, EyeOff, KeyRound, Copy } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -635,7 +635,14 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   const now = useNow()
   const orderWebhookActive = s.wc_webhook_secret_set === 'true' && receivedWithin(s.wc_order_webhook_last_received_at, now, 24 * 60 * 60 * 1000)
   const productWebhookActive = s.wc_webhook_secret_set === 'true' && receivedWithin(s.wc_product_webhook_last_received_at, now, 24 * 60 * 60 * 1000)
-  const [tab, setTab] = useState<TabId>('connection')
+  // The tax banner's link (`?show=`) opens the tab holding the shop's tax-rate links.
+  const wantsTaxRates = useSearchParams().get('show') === 'shop-tax-rates'
+  const [tab, setTab] = useState<TabId>(wantsTaxRates ? 'tax' : 'connection')
+  const [wantedTaxRates, setWantedTaxRates] = useState(wantsTaxRates)
+  if (wantsTaxRates !== wantedTaxRates) {
+    setWantedTaxRates(wantsTaxRates)
+    if (wantsTaxRates) setTab('tax')
+  }
 
   // Initial import progress polling
   type InitialImportProgress = {
@@ -1586,7 +1593,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
 
       {/* Tax Rates tab — audit-wrwr: unified WC/accounting/IMS mapper */}
       {tab === 'tax' && (
-        <div className="space-y-4">
+        <div id="shop-tax-rates" className="space-y-4 scroll-mt-4">
           <StoreTaxRateMappingCard />
           <UnifiedTaxRateMapper context="settings" wcConnected={wcConfigured} accountingConnected={accountingConnected} />
         </div>

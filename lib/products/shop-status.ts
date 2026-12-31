@@ -1,10 +1,10 @@
 /**
- * A product archived in IMS is switched off in the shop, and switched on again when it comes back ONLY if IMS had switched
- * it off. Status only: never name, price, barcode or content, and independent of the product sync direction.
+ * A product that is Archived or a Component in IMS is switched off in the shop, and switched on again when it becomes Active
+ * ONLY if IMS had switched it off. A Component that the shop later shows as published is switched off again. Status only: never name, price, barcode or content, and independent of the product sync direction.
  *
  * A product without a parent is judged by the status it shows; a variation by its OWN status and only under an Active parent
  * (under any other parent the shop product is already handled through the parent, and the variation's own status in the shop
- * is left alone). End of life and Draft send nothing.
+ * is left alone). End of life and Draft send nothing. A product the shop does not have is never created there.
  *
  * Every writer of a status calls {@link queueShopStatusSync} on its transaction, and {@link kickShopStatusSync} after the
  * commit. The connector's job (WooCommerce: sync/product-status-jobs.ts) re-reads all of this before it sends.
@@ -24,7 +24,7 @@ export function wantedShopStatus(product: {
 }): ShopStatusAction | null {
   if (product.isVariation && product.parentShown !== 'ACTIVE') return null
   const status = product.isVariation ? product.own : product.shown
-  if (status === 'ARCHIVED') return 'hide'
+  if (status === 'ARCHIVED' || status === 'COMPONENT') return 'hide'
   return status === 'ACTIVE' && product.hiddenByIms ? 'show' : null
 }
 
@@ -105,15 +105,19 @@ export async function kickShopStatusSync(queuedIds: readonly string[]): Promise<
  *
  *  - A delivery not newer than IMS's last status write says nothing about the status (it may be the state before the write).
  *  - A shop product still switched off because IMS switched it off is not a "Draft" set in the shop.
+ *  - A Component read as published is added to `publishedComponents`: the caller queues the switch-off again with
+ *    {@link queueShopStatusSync} on the same transaction. The draft IMS itself sets reads as draft, so it queues nothing.
  */
 export async function ownStatusFromShop(
   tx: Prisma.TransactionClient,
   productId: string,
   shop: { shopStatus: string; modifiedGmt?: string | null; own: ProductLifecycleStatus; isVariation: boolean },
   row: { shopHiddenByImsAt: Date | null; shopStatusWrittenAt: Date | null; shopWriteUnconfirmedAt: Date | null } | undefined,
+  publishedComponents: Set<string>,
 ): Promise<ProductLifecycleStatus> {
   const modified = shopTime(shop.modifiedGmt)
   if (row?.shopStatusWrittenAt && modified && modified.getTime() <= row.shopStatusWrittenAt.getTime()) return shop.own
+  if (shop.own === 'COMPONENT' && shop.shopStatus === 'publish') publishedComponents.add(productId)
   if (row?.shopHiddenByImsAt) {
     if (shop.shopStatus === (shop.isVariation ? 'private' : 'draft')) return shop.own
     // A write that may still arrive keeps the claim, or nothing would undo it.

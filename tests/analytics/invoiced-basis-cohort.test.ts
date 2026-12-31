@@ -62,7 +62,7 @@ const DAY = new Date('2026-06-10T00:00:00.000Z')
 function salesOrder(id: string, over: Row): Row {
   return {
     id, status: SalesOrderStatus.SHIPPED, invoiceNumber: null, accountingInvoiceId: null, archived: false,
-    currency: 'GBP', customerId: 'c1', customerName: 'Acme', customerEmail: null, createdAt: DAY, invoicedAt: null,
+    currency: 'GBP', customerId: 'c1', customerName: 'Acme', customerEmail: null, createdAt: DAY, externalCreatedAt: null, invoicedAt: null,
     expectedDelivery: null, paidAt: null,
     totalForeign: D(100), totalBase: D(100), taxForeign: D(0), taxBase: D(0), shippingForeign: D(0), shippingBase: D(0), discountAmount: D(0),
     shoppingLinks: over.invoiceNumber ? [{ connector: 'woocommerce', handLinked: false }] : [],
@@ -89,7 +89,7 @@ const cogs = (orderId: string, cost: string) => ({
 })
 const refundLine = (orderId: string, total: string) => ({
   productId: 'p1', totalBase: D(total), salesOrderLine: { productId: 'p1' },
-  refund: { totalsBasis: 'NET', refundedAt: DAY, order: MARGIN_ORDERS.find((o) => o.id === orderId) },
+  refund: { totalsBasis: 'NET', refundedAt: DAY, shopRefundedAt: null, deletedAt: null, order: MARGIN_ORDERS.find((o) => o.id === orderId) },
 })
 
 test('margin: a dispatched order that is not invoiced, and its refund, contribute to neither revenue, cost nor credit', async () => {
@@ -345,9 +345,12 @@ test('an IMS-minted invoice number with no posted invoice is not an invoiced ord
 
 test('invoicedPeriodDate prefers invoicedAt and falls back to the order date', () => {
   const created = new Date('2026-01-01T00:00:00.000Z')
-  assert.equal(invoicedPeriodDate({ invoicedAt: null, createdAt: created }), created)
+  assert.equal(invoicedPeriodDate({ invoicedAt: null, externalCreatedAt: null, createdAt: created }), created)
   const paid = new Date('2026-01-15T00:00:00.000Z')
-  assert.equal(invoicedPeriodDate({ invoicedAt: null, paidAt: paid, createdAt: created }), paid)
+  assert.equal(invoicedPeriodDate({ invoicedAt: null, paidAt: paid, externalCreatedAt: null, createdAt: created }), paid)
   const inv = new Date('2026-02-01T00:00:00.000Z')
-  assert.equal(invoicedPeriodDate({ invoicedAt: inv, createdAt: created }), inv)
+  assert.equal(invoicedPeriodDate({ invoicedAt: inv, externalCreatedAt: null, createdAt: created }), inv)
+  // An imported order belongs to the day the shop took it, not the day IMS received it.
+  const shop = new Date('2024-03-01T00:00:00.000Z')
+  assert.equal(invoicedPeriodDate({ invoicedAt: null, externalCreatedAt: shop, createdAt: created }), shop)
 })

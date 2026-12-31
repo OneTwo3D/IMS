@@ -121,6 +121,7 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
           <option value="ACTIVE">Active</option>
           <option value="EOL">End of life</option>
           <option value="ARCHIVED">Archived</option>
+          <option value="COMPONENT">Component</option>
         </Select>
       </div>
 

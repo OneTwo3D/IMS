@@ -23,7 +23,7 @@ function order(id: string, over: { cogsBase: number | null; outsideImsFulfilment
   return {
     id, externalOrderNumber: null, customerName: 'Acme', status: 'COMPLETED', createdAt: TODAY_NOON,
     outsideImsFulfilmentAt: over.outsideImsFulfilmentAt, shipments: over.shipments,
-    totalBase: 100, subtotalBase: 100, shippingBase: 0, discountAmount: 0, fxRateToBase: 1,
+    totalBase: 110, taxBase: 10, subtotalBase: 100, shippingBase: 0, discountAmount: 0, fxRateToBase: 1,
     pricesIncludeVat: false, taxRatePercent: 20, shoppingLinks: [],
     lines: [{ cogsBase: over.cogsBase, qty: 1, totalBase: 100, discountAmount: 0, productId, sku: `SKU-${id}`, description: `P ${id}`, taxRate: { rate: 0.2 } }],
     refunds: [] as unknown[],
@@ -169,6 +169,7 @@ test('dashboard: the excluded historical net sales are rounded toward their own 
   // 10.006 with a negative gross-basis credit of 0.001: a floor, so 10.00 and not the nearest 10.01.
   const historical = order('historical', { cogsBase: null, outsideImsFulfilmentAt: MARKED, shipments: [] })
   historical.lines[0]!.totalBase = 10.006
+  historical.totalBase = 20.006
   historical.refunds = [{ totalsBasis: 'GROSS', totalBase: -0.001, lines: [] }]
   ORDERS = [historical]
   const { kpi } = await run()

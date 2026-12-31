@@ -48,7 +48,7 @@ async function setup() {
 }
 
 test('only paused, unprocessed receipts of the enabled connector are announced; once each', { skip }, async (t) => {
-  const { db, deps, announceNeedsAttention, sent, event, clean } = await setup()
+  const { db, deps, announceNeedsAttention, user, sent, event, clean } = await setup()
   t.after(clean)
   await db.wmsInboundReceiptEvent.createMany({ data: [event('open1'), event('open2'), event('done', 'PROCESSED'), { ...event('other'), connector: 'na-test-other' }] })
   t.after(() => db.wmsInboundReceiptEvent.deleteMany({ where: { connector: 'na-test-other' } }))
@@ -56,6 +56,8 @@ test('only paused, unprocessed receipts of the enabled connector are announced; 
   const rows = await db.needsAttentionAnnouncement.findMany({ where: { category: 'receiptReviews' } })
   assert.equal(rows.length, 2)
   assert.equal(await sent(), 1, 'one notification for two rows')
+  const stored = await db.notification.findFirst({ where: { userId: user.id, title: TITLE }, select: { actionUrl: true } })
+  assert.equal(stored?.actionUrl, `/sync?connector=${WMS}&show=receipt-reviews`, 'the link opens the section of the active connector that lists them')
   await announceNeedsAttention(deps)
   assert.equal(await sent(), 1, 'nothing new, nothing sent')
 })

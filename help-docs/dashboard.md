@@ -16,9 +16,9 @@ When something has failed and nothing will retry it on its own, a **Needs attent
 | WooCommerce refunds parked | Exception inbox, "WooCommerce refunds - parked" |
 | Warehouse queries to raise | Exception inbox, "Raise a warehouse query" |
 | Other sync exceptions | The exception inbox (everything else it counts) |
-| Failed accounting sync rows | Integrations page (the failed-sync banner) |
-| Paused warehouse receipts | Integrations page, Receipt Reviews (administrators) |
-| Open stock discrepancies | Integrations page, Open Discrepancies |
+| Failed accounting sync rows | The accounting connector's Sync Log, showing failed entries only |
+| Paused warehouse receipts | The warehouse connector's page, at Receipt Reviews (administrators) |
+| Open stock discrepancies | The warehouse connector's page, at Open Discrepancies |
 
 You only see the categories your role may act on, and the total covers only those. Counts are cached for about a minute, so a cleared item can take up to a minute to disappear.
 
@@ -31,12 +31,14 @@ Four headline figures appear at the top of the dashboard:
 
 | KPI | What It Measures |
 |---|---|
-| **Invoiced revenue (gross sales)** | Total invoiced revenue before any deductions. Invoiced revenue counts every order that has an invoice, paid or not, excluding cancelled and draft orders: an order has an invoice when IMS has posted a Xero invoice for it or, during the parallel phase while Xeroom raises the Xero invoices, when it is a WooCommerce order carrying the invoice number Xeroom generated (an invoice number IMS generated itself does not count until the invoice has been posted to Xero); after the switchover IMS posts the invoices itself and the same rule applies. |
-| **Net Sales** | Gross sales minus discounts and returns, where the return is recorded excluding VAT. |
+| **Invoiced revenue (gross sales)** | Goods sold on invoiced orders, **excluding VAT and shipping**, before discounts and returns are taken off. Invoiced revenue counts every order that has an invoice, paid or not, excluding cancelled and draft orders: an order has an invoice when IMS has posted a Xero invoice for it or, during the parallel phase while Xeroom raises the Xero invoices, when it is a WooCommerce order carrying the invoice number Xeroom generated (an invoice number IMS generated itself does not count until the invoice has been posted to Xero); after the switchover IMS posts the invoices itself and the same rule applies. |
+| **Net Sales** | Gross sales minus discounts and goods refunds, all excluding VAT. |
 | **COGS** | Cost of goods sold, calculated from FIFO cost layers. |
 | **Margin** | Net sales minus COGS, shown as both a value and a percentage. |
 
 Each card shows the current period value, the comparison period value, and the percentage change between them.
+
+**Which day and which money.** An order counts on the day the shop took it (else the day it was created in IMS), and a refund on the day the shop made it. Shipping, VAT, duty and fees are not sales. Neither is selling a gift card: it is money owed to the customer, shown on the **Gift cards sold** card; an order of gift cards only is not counted as an order, and the order later paid with a card counts in full. An order paid partly with store credit counts at its full value only where the shop import assessed the credit; otherwise it counts at what was left to pay. **Duty and fees charged to customers** (import duty, EU duty, EU customs fees) has a card of its own. Deleted shop products show as "Deleted product: <name>"; where no cost is on record for one, it is left out of profit and margin. See *Which day and which money* in Analytics.
 
 **Orders completed before the opening stock count are left out of COGS, profit and margin.** Old shop orders imported as already completed before the opening stock was counted carry no cost (no shipment, no stock movement), so counting them would overstate profit. Sales, order counts and the Best Sellers revenue and quantity include them; COGS, profit, Margin %, the margin charts, the Cash Bridge margin bar and the margin beside each Best Seller are taken over the orders whose cost is on record. The COGS card says how many orders were left out ("Profit excludes N orders completed before the opening stock count (no cost recorded)"), so the Cash Bridge carries an explicit **Excluded (no cost recorded)** step (their net sales) between Net Sales and COGS and still adds up to the Margin bar. If those orders carry credit that could not be subtracted (VAT-inclusive or with no recorded basis), the step's tooltip marks its amount `≤` (`≥` where all of that credit is negative, `?` where it is both positive and negative). An order created before the count but despatched through IMS afterwards has a cost and stays in. See *Orders completed before the opening stock count* in Analytics for the exact rule.
 
@@ -46,11 +48,10 @@ COGS, profit, margin, the Cash Bridge, the COGS and Margin % charts, the margin 
 
 ### Figures marked with a symbol
 
-Net sales is built from amounts that exclude VAT, so only a return that was also recorded excluding
-VAT can be subtracted from it. Older returns were recorded including VAT, and some cannot be proved
-either way. Those are **not** subtracted and are **not** converted -- converting needs the VAT rate
-that produced the original figure, which a mixed-rate order does not preserve. Instead the amount is
-reported separately, under "Not subtracted", and the figures derived from net sales are marked:
+Net sales is built from amounts that exclude VAT. A return recorded including VAT is converted only
+where the VAT stored on the order and the return allows it. Where it does not, the return is **not**
+subtracted: the amount is reported separately, under "Not subtracted", and the figures derived from
+net sales are marked:
 
 | Mark | Meaning |
 |---|---|

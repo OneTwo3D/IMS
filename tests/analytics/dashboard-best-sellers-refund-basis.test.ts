@@ -69,7 +69,7 @@ function order(id: string, lines: Line[], refunds: Refund[] = []) {
     id, externalOrderNumber: null, customerName: 'Acme', status: 'COMPLETED', createdAt: TODAY_NOON,
     // Ex-VAT contract: no discount, no FX, prices exclusive of VAT — so the line total IS the
     // revenue and the refund basis is the only thing under test.
-    totalBase: total, subtotalBase: total, shippingBase: 0, discountAmount: 0,
+    totalBase: total + 10, taxBase: 10, subtotalBase: total, shippingBase: 0, discountAmount: 0,
     fxRateToBase: 1, pricesIncludeVat: false, taxRatePercent: 20, shoppingLinks: [],
     lines: lines.map((l) => ({ ...l, discountAmount: 0, taxRate: { rate: 0.2 } })),
     refunds,

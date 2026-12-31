@@ -83,12 +83,12 @@ test('the columns carry the SKU in each system, the Woo name (or the marked Qobl
   assert.equal(all.rows.find((x) => x['IMS SKU'] === 'VAR-PARENT')!['SKU check'], '', 'a VARIABLE parent is expected only in WooCommerce and IMS')
 })
 
-test('the New IMS status column carries a drop-down of exactly the four owner statuses over every Review row', async () => {
+test('the New IMS status column carries a drop-down of exactly the five owner statuses over every Review row', async () => {
   const r = await generate(withWms)
   const xml = unzip(readFileSync(path.join(r.out, LIFECYCLE_REVIEW_FILE_NAMES.sheet))).get('xl/worksheets/sheet1.xml')!.toString('utf8')
   const review = table(tabs(r.out)[REVIEW_TAB])
   const col = String.fromCharCode(65 + review.header.indexOf('New IMS status'))
-  assert.match(xml, new RegExp(`<dataValidation type="list"[^>]*showErrorMessage="1"[^>]*sqref="${col}2:${col}${review.rows.length + 1}"><formula1>"Discontinued,Archived,Do not sell yet,Active"</formula1>`))
+  assert.match(xml, new RegExp(`<dataValidation type="list"[^>]*showErrorMessage="1"[^>]*sqref="${col}2:${col}${review.rows.length + 1}"><formula1>"Discontinued,Archived,Do not sell yet,Active,Component"</formula1>`))
   assert.ok(review.rows.every((row) => row['New IMS status'] === '' && row['Override reason'] === ''), 'both decision columns start empty')
 })
 

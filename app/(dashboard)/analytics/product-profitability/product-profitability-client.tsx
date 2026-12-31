@@ -42,6 +42,7 @@ const LIFECYCLE_OPTIONS = [
   { value: 'DRAFT', label: 'Draft' },
   { value: 'EOL', label: 'End of Life' },
   { value: 'ARCHIVED', label: 'Archived' },
+  { value: 'COMPONENT', label: 'Component' },
 ] as const
 
 const PAGE_SIZE = 50
@@ -437,13 +438,14 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
   // Render cell content for a given column key
   function renderCell(r: ProfitabilityRow, key: ColKey) {
     switch (key) {
-      case 'sku': return <ProductLink productId={r.productId} sku={r.sku} name="" />
+      case 'sku': return r.productId.startsWith('deleted:') ? <span className="text-muted-foreground">—</span> : <ProductLink productId={r.productId} sku={r.sku} name="" />
       case 'name': return <span className="text-xs truncate max-w-48 block">{r.name}</span>
       case 'type': return <span className="text-xs">{r.type}</span>
       case 'lifecycleStatus': return (
         <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${
           r.lifecycleStatus === 'ACTIVE' ? 'bg-green-100 text-green-700'
           : r.lifecycleStatus === 'ARCHIVED' ? 'bg-gray-100 text-gray-500'
+          : r.lifecycleStatus === 'COMPONENT' ? 'bg-blue-100 text-blue-700'
           : 'bg-orange-100 text-orange-700'
         }`}>{r.lifecycleStatus}</span>
       )
@@ -615,6 +617,13 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
         />
       </div>
 
+      <p className="text-xs text-muted-foreground">
+        Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the financial year. Shipping is not in it.
+        Duty and fees charged to customers (not sales): {formatMoney(summary.currentFyDutyAndFees, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.fyLabel},{' '}
+        {formatMoney(summary.previousFyDutyAndFees, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.prevFyLabel}.{' '}
+        Gift cards sold (not sales): {formatMoney(summary.currentFyGiftCards, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.fyLabel},{' '}
+        {formatMoney(summary.previousFyGiftCards, baseCurrency.symbol, baseCurrency.symbolPosition)} in {summary.prevFyLabel}. Deleted shop products are listed under the Archived status.
+      </p>
       {(summary.currentFy.profitExcludedOrders > 0 || summary.previousFy.profitExcludedOrders > 0) && (
         <p className="text-xs text-muted-foreground" data-testid="profit-excludes-historical-note">
           {summary.currentFy.profitExcludedOrders > 0 && <>{summary.fyLabel}: {historicalOrdersNote(summary.currentFy.profitExcludedOrders)} </>}

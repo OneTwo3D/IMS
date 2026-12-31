@@ -57,7 +57,7 @@ const PRODUCT_FIELDS: FieldDef[] = [
   { key: 'stockUnit', label: 'Stock Unit', type: 'text' },
   { key: 'barcode', label: 'Barcode', type: 'text' },
   { key: 'mpn', label: 'MPN', type: 'text' },
-  { key: 'lifecycleStatus', label: 'Status', type: 'select', options: ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED'] },
+  { key: 'lifecycleStatus', label: 'Status', type: 'select', options: ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] },
   { key: 'qtySold', label: 'Qty Sold', type: 'number' },
   { key: 'qtyRefunded', label: 'Qty Refunded', type: 'number' },
   { key: 'netQty', label: 'Net Qty', type: 'number' },
@@ -583,7 +583,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
 
   // Product tab column renderers (special formatting)
   const productColRenderers: Record<string, { label: string; align: 'left' | 'right'; render: (r: SalesStatRow) => React.ReactNode; footer?: () => React.ReactNode }> = {
-    sku: { label: 'SKU', align: 'left', render: (r) => <ProductLink productId={r.productId} sku={r.sku} name="" />, footer: () => <span>Totals</span> },
+    sku: { label: 'SKU', align: 'left', render: (r) => r.productId.startsWith('deleted:') ? <span className="text-xs text-muted-foreground">—</span> : <ProductLink productId={r.productId} sku={r.sku} name="" />, footer: () => <span>Totals</span> },
     name: { label: 'Name', align: 'left', render: (r) => <span className="text-xs truncate max-w-40 block">{r.name}</span> },
     type: { label: 'Type', align: 'left', render: (r) => <span className="text-xs">{r.type}</span> },
     stockUnit: { label: 'Unit', align: 'left', render: (r) => <span className="text-xs">{r.stockUnit}</span> },
@@ -754,6 +754,12 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
         <SummaryCard label="Avg Margin" value={`${summary.avgMarginPct}%`} bound={summary.avgMarginPctBound} boundedBy={summaryBoundedBy} widthKnown={summaryWidthKnown} kind="ratio" />
         <SummaryCard label="Orders / Qty" value={`${summary.totalOrders} / ${summary.totalQtySold}`} />
       </div>
+
+      <p className="text-xs text-muted-foreground">
+        Revenue is goods sold, excluding VAT, after discounts, on orders the shop took in the period. Shipping is not in it.
+        Duty and fees charged to customers (not sales): {fmtBase(summary.totalDutyAndFees)}.
+        Gift cards sold (not sales, and not in revenue, quantities or order counts): {fmtBase(summary.totalGiftCards)}.
+      </p>
 
       {summary.profitExcludedOrders > 0 && (
         <p className="text-xs text-muted-foreground" data-testid="profit-excludes-historical-note">

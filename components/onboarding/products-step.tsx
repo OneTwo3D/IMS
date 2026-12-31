@@ -241,6 +241,10 @@ export function ProductsStep({
               <dt className="font-medium text-foreground">ARCHIVED</dt>
               <dd>Withdrawn from sales and reordering. Archived products are forced out of storefront stock sync.</dd>
             </div>
+            <div>
+              <dt className="font-medium text-foreground">COMPONENT</dt>
+              <dd>A part that is never sold on its own. It can be purchased, counted and used in kits, and stays a draft in the shop.</dd>
+            </div>
           </dl>
         </div>
 

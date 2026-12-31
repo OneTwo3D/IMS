@@ -28,6 +28,10 @@ type Props = {
 }
 
 function TaxRateDriftChip({ drift }: { drift: TaxRateDriftStatus }) {
+  const differences = drift.differences ?? []
+  // A rate flagged only because the EU set-up is not switched on yet does not differ from anything.
+  if (differences.length > 0 && differences.every((d) => d.kind === 'eu-off')) return null
+  const setupOnly = differences.length > 0 && differences.every((d) => d.kind !== 'xero')
   return (
     <Tooltip>
       <TooltipTrigger className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300">
@@ -35,7 +39,7 @@ function TaxRateDriftChip({ drift }: { drift: TaxRateDriftStatus }) {
       </TooltipTrigger>
       <TooltipContent className="max-w-xs text-left whitespace-normal">
         <p className="font-medium">
-          {drift.status === 'missing-on-xero' ? 'No matching rate in Xero' : 'Differs from the live Xero rate'}
+          {drift.status === 'missing-on-xero' ? 'No matching rate in Xero' : setupOnly ? 'Does not match the EU tax set-up' : 'Differs from the live Xero rate'}
         </p>
         {drift.lines.length > 0 && (
           <ul className="mt-1 list-disc pl-4 text-xs">

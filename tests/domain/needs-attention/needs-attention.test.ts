@@ -425,6 +425,69 @@ function routeFile(pathname: string): string {
   return path.join(ROOT, 'app/(dashboard)', pathname, 'page.tsx')
 }
 
+const ALL_ONE = Object.fromEntries(NEEDS_ATTENTION_CATEGORIES.map((c) => [c.key, 1]))
+
+function hrefsFor(connectors?: { accounting: string | null; wms: string | null }): Record<string, string> {
+  return Object.fromEntries(buildNeedsAttentionView(ALL_ONE, 'ADMIN', connectors).rows.map((r) => [r.key, r.href]))
+}
+
+const EXCEPTIONS = {
+  wmsPushBlocked: '/sync/exceptions#wms-push-blocked',
+  dispatchDeadLetters: '/sync/exceptions#dispatch-dead-letters',
+  refundParks: '/sync/exceptions#refund-parks',
+  operatorTasks: '/sync/exceptions#wms-operator-tasks',
+  refusedActions: '/sync/exceptions#refused-actions',
+  otherExceptions: '/sync/exceptions',
+}
+
+test('every category links to the section of the active connector that shows what it counts', () => {
+  assert.deepEqual(hrefsFor({ accounting: 'acc', wms: 'wh' }), {
+    ...EXCEPTIONS,
+    failedAccounting: '/sync?connector=acc&show=accounting-failed',
+    receiptReviews: '/sync?connector=wh&show=receipt-reviews',
+    stockDiscrepancies: '/sync?connector=wh&show=stock-discrepancies',
+  })
+})
+
+test('with no active connector the three panel links fall back to the integrations page', () => {
+  const none = { ...EXCEPTIONS, failedAccounting: '/sync', receiptReviews: '/sync', stockDiscrepancies: '/sync' }
+  assert.deepEqual(hrefsFor({ accounting: null, wms: null }), none)
+  assert.deepEqual(hrefsFor(), none)
+})
+
+test('the loaded view builds its links from the enabled connectors', async () => {
+  const fake = makeDb({ ...emptyRows(), failed: ['f'], reviews: ['r'], discrepancies: ['d'] })
+  const loader = createNeedsAttentionLoader({
+    sources: { db: fake.db, activeAccountingConnector: async () => 'xero', activeWmsConnector: async () => 'wms-a' } as unknown as SourceDeps,
+    ttlMs: 1000,
+  })
+  const view = await loader.loadView('ADMIN', async () => ({ total: 0, wmsPushDeadLetters: 0, stuckDispatches: 0, refundSyncParks: 0, wmsOperatorTasksOpen: 0 }))
+  assert.deepEqual(view.rows.map((r) => r.href), [
+    '/sync?connector=xero&show=accounting-failed',
+    '/sync?connector=wms-a&show=receipt-reviews',
+    '/sync?connector=wms-a&show=stock-discrepancies',
+  ])
+})
+
+test('bell notifications link to the same sections', async () => {
+  const { deps, sent } = announceHarness({ ...emptyRows(), failed: ['f'], reviews: ['r'], discrepancies: ['d'] })
+  await announceNeedsAttention(deps)
+  assert.deepEqual([...new Set(sent.map((n) => n.actionUrl))].sort(), [
+    '/sync?connector=wms-a&show=receipt-reviews',
+    '/sync?connector=wms-a&show=stock-discrepancies',
+    '/sync?connector=xero&show=accounting-failed',
+  ])
+})
+
+test('the sections those links name exist on the panels, and the panels react to them', () => {
+  const read = (f: string) => readFileSync(path.join(ROOT, 'app/(dashboard)/sync', f), 'utf8')
+  assert.match(read('xero-client.tsx'), /id=\{SYNC_SECTIONS\.failedAccounting\}/)
+  assert.match(read('xero-client.tsx'), /useState<XeroTabId>\(wantsFailed \? 'sync' : 'connection'\)/)
+  assert.match(read('mintsoft-client.tsx'), /id=\{SYNC_SECTIONS\.receiptReviews\}/)
+  assert.match(read('mintsoft-client.tsx'), /id=\{SYNC_SECTIONS\.stockDiscrepancies\}/)
+  assert.match(read('sync-dashboard.tsx'), /getElementById\(shownSection\)\?\.scrollIntoView/)
+})
+
 test('dashboard card links point at existing routes, and anchors at existing section ids', () => {
   const exceptionsSource = [
     'app/(dashboard)/sync/exceptions/exceptions-client.tsx',

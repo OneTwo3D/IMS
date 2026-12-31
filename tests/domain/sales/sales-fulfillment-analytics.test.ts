@@ -97,9 +97,11 @@ test('sales product grouping allocates order totals so revenue reconciles to Sal
   )
 
   assert.equal(report.rows.length, 2)
-  assert.equal(report.totals.revenue, '132')
-  assert.equal(report.rows[0]?.revenue, '66')
-  assert.equal(report.rows[1]?.revenue, '66')
+  // Revenue is goods excluding VAT: 132 less 22 of VAT and 10 of shipping.
+  assert.equal(report.totals.revenue, '100')
+  assert.equal(report.rows[0]?.revenue, '50')
+  assert.equal(report.rows[1]?.revenue, '50')
+  assert.equal(report.totals.orderTotal, '132')
 })
 
 test('sales analytics formats base amounts with the configured base currency minor units', async () => {
@@ -251,10 +253,10 @@ test('gross margin report uses CogsEntry totals without recalculating FIFO', asy
     { client, now: () => new Date('2026-06-01T15:00:00.000Z') },
   )
 
-  assert.equal(report.rows[0]?.revenueBase, '120')
+  assert.equal(report.rows[0]?.revenueBase, '100')
   assert.equal(report.rows[0]?.cogsBase, '70')
-  assert.equal(report.rows[0]?.grossProfitBase, '50')
-  assert.equal(report.totals.marginPct, '41.67')
+  assert.equal(report.rows[0]?.grossProfitBase, '30')
+  assert.equal(report.totals.marginPct, '30')
 })
 
 test('margin report prorates line revenue to in-window dispatched quantity (scjz.51)', async () => {
@@ -387,6 +389,10 @@ test('margin report distributes legacy unlinked dispatch residual across same-pr
 test('returns report aggregates refund lines and same-period shipped quantity', async () => {
   const client: SalesFulfillmentAnalyticsClient = {
     ...unusedClient(),
+    salesOrder: { findMany: async () => [{ id: 'order-1', customerName: 'Customer A' }] },
+    returnCaseReceipt: {
+      findMany: async () => [['product-1', '2']].map(([productId, qty]) => ({ productId: productId!, qty: decimal(qty!), caseLine: { returnCase: { orderId: 'order-1' } } })),
+    },
     salesOrderRefundLine: {
       findMany: async () => [{
         id: 'refund-line-1',
@@ -406,7 +412,7 @@ test('returns report aggregates refund lines and same-period shipped quantity', 
       }],
     },
     stockMovement: {
-      findMany: async () => [{ productId: 'product-1', qty: decimal('10') }],
+      findMany: async () => [{ productId: 'product-1', qty: decimal('10'), referenceType: 'SalesOrder', referenceId: 'order-1' }],
     },
   }
 
@@ -415,6 +421,7 @@ test('returns report aggregates refund lines and same-period shipped quantity', 
     { client, now: () => new Date('2026-06-01T15:00:00.000Z') },
   )
 
+  assert.equal(report.rows[0]?.refundedQty, '2')
   assert.equal(report.rows[0]?.returnedQty, '2')
   assert.equal(report.rows[0]?.refundValueBase, '24')
   assert.equal(report.rows[0]?.returnRatePct, '20')
@@ -726,6 +733,10 @@ test('o3d-7r6x: returns report states kit dispatched quantity in ordered units, 
   const client: SalesFulfillmentAnalyticsClient = {
     ...unusedClient(),
     product: kitGraphProducts,
+    salesOrder: { findMany: async () => [{ id: 'order-1', customerName: 'Customer A' }] },
+    returnCaseReceipt: {
+      findMany: async () => [['comp-a', '2'], ['comp-b', '1']].map(([productId, qty]) => ({ productId: productId!, qty: decimal(qty!), caseLine: { returnCase: { orderId: 'order-1' } } })),
+    },
     salesOrderRefundLine: {
       findMany: async () => [{
         id: 'refund-line-1',
@@ -746,8 +757,8 @@ test('o3d-7r6x: returns report states kit dispatched quantity in ordered units, 
     },
     stockMovement: {
       findMany: async () => [
-        { productId: 'comp-a', qty: decimal('4'), shipmentLine: { lineId: 'sl-1', line: { productId: 'kit-1' } } },
-        { productId: 'comp-b', qty: decimal('2'), shipmentLine: { lineId: 'sl-1', line: { productId: 'kit-1' } } },
+        { productId: 'comp-a', qty: decimal('4'), shipmentLine: { lineId: 'sl-1', line: { id: 'sl-1', orderId: 'order-1', productId: 'kit-1' } } },
+        { productId: 'comp-b', qty: decimal('2'), shipmentLine: { lineId: 'sl-1', line: { id: 'sl-1', orderId: 'order-1', productId: 'kit-1' } } },
       ],
     },
   }

@@ -953,6 +953,14 @@ export function needsOrderFeeMarkers(items: readonly ParityRefundItem[]): boolea
   return items.some((item) => item.type === 'fee' && item.marked !== true && item.linked === true)
 }
 
+/** When the shop made the refund, from `date_created_gmt` (UTC); null when it gives none. */
+export function shopRefundInstant(refund: Pick<WcRefund, 'date_created_gmt'>): Date | null {
+  const raw = refund.date_created_gmt?.trim()
+  if (!raw) return null
+  const instant = new Date(`${raw.replace(/Z$/, '')}Z`)
+  return Number.isNaN(instant.getTime()) ? null : instant
+}
+
 /**
  * o3d-pnc8p L1: was `other` made BEFORE `self` in the store? By `date_created_gmt`, then by id (order and refund ids share one ascending sequence); by id alone when
  * either date cannot be read. A refund made later is never one this refund repays.
@@ -1880,7 +1888,7 @@ export async function syncWcRefund(
         refundLines.filter((l) => l.qty > 0 || l.totalBase > 0),
         wcRefund.reason || 'WooCommerce refund',
         returnWarehouseId,
-        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
+        { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: wcRefund.id, ...(shopRefundInstant(wcRefund) ? { shopRefundedAt: shopRefundInstant(wcRefund)! } : {}), shopRefundAmountForeign: refundAmountForeign.toNumber(), ...(typeof wcRefund.refunded_payment === 'boolean' ? { refundedViaGateway: wcRefund.refunded_payment } : {}), ...(returnReasonId ? { returnReasonId } : {}), statedGrossForeign: parityStatedGross ?? refundAmountForeign.toNumber(), ...(eas182StatedTaxForeign !== undefined ? { eas182StatedTaxForeign } : {}), ...(refundedFeeLines.length > 0 || mapAmountOnlyGoods ? { enforcePerTargetBalances: true } : {}), ...(parityOn && Object.keys(parityFacts).length > 0 ? { refundParity: parityFacts } : {}) },
       )
     } catch (error) {
       if (!isExternalRefundIdUniqueConflict(error)) throw error
