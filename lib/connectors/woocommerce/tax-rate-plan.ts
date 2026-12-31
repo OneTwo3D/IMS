@@ -65,7 +65,7 @@ import { knownWcTaxClassCategory } from '@/lib/connectors/woocommerce/sync/tax-c
 import type { TaxComponentRateRow, TaxRateRow } from '@/lib/reconciliation-pack/ims-readers'
 import type { WooTaxRateDetail } from '@/lib/reconciliation-pack/woo-source'
 import { imsPercent, normaliseClass } from '@/lib/reconciliation-pack/vat-set-identity'
-import { isUkZeroRatedRate } from '@/lib/tax/storefront-mapping-readiness'
+import { isUkZeroRatedRate, storeRateMismatch } from '@/lib/tax/storefront-mapping-readiness'
 import { comparableName, nameRegion, regionToken } from '@/lib/tax/tax-country'
 import { normaliseCountryCode } from '@/lib/tax/tax-country'
 
@@ -569,4 +569,111 @@ export function planAdoption(input: { woo: readonly WooTaxRateDetail[]; rates: r
   const plan: AdoptionPlan = { v: 1, storeIdentity: input.storeIdentity, rows, digest: '' }
   plan.digest = createHash('sha256').update(JSON.stringify({ v: 1, adopt: true, store: plan.storeIdentity, rows })).digest('hex')
   return plan
+}
+
+// ---------------------------------------------------------------------------
+// The adoption step, reviewed (the screen "Confirm shop tax rate matches")
+// ---------------------------------------------------------------------------
+
+/** Why a proposed match is not clear: it can only be confirmed on its own. Plain words, shown on the screen. */
+export const ADOPTION_CONCERNS = {
+  SHOP_RATE_CHANGED: 'The shop rate has changed since IMS last recorded it (name, country, percentage or class).',
+  OTHER_SHOP: 'This match was made for a different shop address.',
+  MORE_THAN_ONE_SHOP_RATE: 'More than one shop rate is matched to this IMS rate. Only one is expected.',
+  IMS_RATE_INACTIVE: 'The IMS rate is switched off.',
+  IMS_RATE_REVERSE_CHARGE: 'The IMS rate is a reverse-charge rate, which a shop rate should not use.',
+  IMS_RATE_PURCHASE_ONLY: 'The IMS rate is for purchases only.',
+  PERCENT_DIFFERS: 'The percentage differs.',
+  PERCENT_UNREADABLE: 'The IMS percentage cannot be worked out.',
+  COUNTRY_DIFFERS: 'The country differs.',
+  STATE_DIFFERS: 'The state or region differs.',
+  CLASS_DIFFERS: 'The tax class differs.',
+  COMPOUND_DIFFERS: 'The compound setting differs.',
+  SHOP_RATE_LIMITED_BY_AREA: 'The shop rate is limited to some postcodes or cities, which IMS does not record.',
+  REGION_UNCLEAR: 'The IMS rate name may name a region that cannot be read.',
+} as const
+export type AdoptionConcern = keyof typeof ADOPTION_CONCERNS
+
+/** Differences worth stating that do not make a match unclear. */
+export const ADOPTION_NOTES = {
+  NAME_DIFFERS: 'The names differ.',
+  SHIPPING_OFF: 'The shop rate is not applied to shipping.',
+  SHARED_ZERO_RATE: 'Several shop zero rates share this one IMS rate, so a different country or class is expected.',
+} as const
+export type AdoptionNote = keyof typeof ADOPTION_NOTES
+
+export type AdoptionReviewRow = AdoptionRow & {
+  shop: WooTaxKeeperFields
+  ims: { name: string; country: string; state: string; class: string; percent: string | null }
+  concerns: AdoptionConcern[]
+  notes: AdoptionNote[]
+  /** Binds everything shown for the row, on both sides: a confirmation of another state of either side is refused. */
+  fingerprint: string
+}
+export type AdoptionReview = { plan: AdoptionPlan; rows: AdoptionReviewRow[] }
+
+const FIELD_CONCERN: Partial<Record<WooTaxField, AdoptionConcern>> = {
+  rate: 'PERCENT_DIFFERS', country: 'COUNTRY_DIFFERS', state: 'STATE_DIFFERS', class: 'CLASS_DIFFERS', compound: 'COMPOUND_DIFFERS',
+}
+const FINDING_CONCERN: Partial<Record<WooTaxFindingCode, AdoptionConcern>> = {
+  IMS_PERCENT_UNREADABLE: 'PERCENT_UNREADABLE', SCOPE_NOT_RECORDABLE: 'SHOP_RATE_LIMITED_BY_AREA', REGION_NOT_APPLIED_SCOPED: 'STATE_DIFFERS',
+  REGION_NOT_RECORDED: 'STATE_DIFFERS', COUNTRY_NOT_RECORDED: 'COUNTRY_DIFFERS', REGION_NAME_UNREADABLE: 'REGION_UNCLEAR',
+}
+
+/**
+ * THE ADOPTION PLAN WITH WHAT IS UNCLEAR ABOUT EACH ROW. The rows are exactly `planAdoption`'s. What is unclear is NOT judged by a rule of its own: the planner (`planWooTaxRates`) is run as it
+ * would run AFTER every proposed row had been confirmed, and what it then says about a row (a field it would correct, a rate it would delete, a finding) is the row's concern. One addition: the
+ * planner compares only the name for the shared UK zero rate, so the percentage is also judged by the readiness gate's `storeRateMismatch`. Pure.
+ */
+export function reviewAdoption(input: WooTaxPlanInput): AdoptionReview {
+  const plan = planAdoption(input)
+  const wooById = new Map(input.woo.map((w) => [w.id, w]))
+  const ratesById = new Map(input.rates.map((r) => [r.id, r]))
+  const proposed = new Map(plan.rows.map((row) => [row.wooId, row]))
+  const confirmed = input.mappings.map((m) => {
+    const row = proposed.get(m.externalTaxRateId)
+    return row === undefined ? m : { ...m, storeIdentity: input.storeIdentity, externalName: row.live.name, externalCountry: row.live.country === '' ? null : row.live.country, externalRatePct: row.live.rate, externalClass: row.live.class }
+  })
+  const after = planWooTaxRates({ ...input, mappings: confirmed })
+  const duplicated = new Set(after.changes.flatMap((c) => (c.kind === 'DELETE' && c.reason === 'DUPLICATE_COUNTERPART' ? [c.imsRateId] : [])))
+
+  const rows = plan.rows.map((row): AdoptionReviewRow => {
+    const shop = keeperFieldsOfWoo(wooById.get(row.wooId)!)
+    const rate = ratesById.get(row.imsRateId)
+    const desired = rate === undefined ? null : desiredOf(rate, input.componentRates)
+    const concerns = new Set<AdoptionConcern>()
+    const notes = new Set<AdoptionNote>()
+    if (row.reason === 'SNAPSHOT_DIFFERS') concerns.add('SHOP_RATE_CHANGED')
+    if (row.reason === 'OTHER_STORE') concerns.add('OTHER_SHOP')
+    if (duplicated.has(row.imsRateId)) concerns.add('MORE_THAN_ONE_SHOP_RATE')
+    for (const change of after.changes) {
+      if (change.kind === 'CREATE' || change.wooId !== row.wooId) continue
+      if (change.kind === 'DELETE') { if (change.reason !== 'DUPLICATE_COUNTERPART') concerns.add(change.reason) }
+      else {
+        for (const { field } of change.fields) {
+          const concern = FIELD_CONCERN[field]
+          if (concern !== undefined) concerns.add(concern)
+          else if (field === 'name') notes.add('NAME_DIFFERS')
+          else notes.add('SHIPPING_OFF')
+        }
+      }
+    }
+    for (const finding of after.findings) {
+      if (finding.wooId !== row.wooId && !(finding.wooId === undefined && finding.imsRateId === row.imsRateId)) continue
+      const concern = FINDING_CONCERN[finding.code]
+      if (concern !== undefined) concerns.add(concern)
+    }
+    if (rate !== undefined) {
+      if (desired === null) concerns.add('PERCENT_UNREADABLE')
+      if (isUkZeroRatedRate(rate)) notes.add('SHARED_ZERO_RATE')
+      const mismatch = rate.isCompound ? null : storeRateMismatch({ ...rate, replacedById: null }, { ratePct: Number(shop.rate), country: shop.country === '' ? null : shop.country })
+      if (mismatch === 'percentage') concerns.add('PERCENT_DIFFERS')
+    }
+    const ims = {
+      name: rate?.name ?? '', country: desired?.fields.country ?? '', state: desired?.fields.state ?? '', class: desired?.fields.class ?? '', percent: desired?.fields.rate ?? null,
+    }
+    const shown = { ...row, shop, ims, concerns: [...concerns].sort(), notes: [...notes].sort() }
+    return { ...shown, fingerprint: createHash('sha256').update(JSON.stringify({ v: 1, store: plan.storeIdentity, row: shown })).digest('hex') }
+  })
+  return { plan, rows }
 }

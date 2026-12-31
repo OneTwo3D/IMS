@@ -29,6 +29,7 @@ export const orderedOrSingle = (sql: string): boolean => /ORDER BY id FOR /.test
 
 // Every taker, by file. The comment says why the file is consistent.
 const EXPECTED: Readonly<Record<string, number>> = {
+  'lib/connectors/woocommerce/tax-rate-writer.ts': 1, // confirmWooAdoptionRows: every rate of the selected rows in ONE statement, ordered, after the mapping lock
   'lib/tax/writable-tax-rate.ts': 3,       // resolveWritableTaxRateIds (ids, ordered), lockOrderNamedTaxRate (lines + named rate, ordered), shareLockOrderTaxRates (ordered)
   'lib/tax/purchase-tax-import.ts': 2,     // writePurchaseTaxImport (all touched rows, ordered, up front), lockAndRecheck (one row, already held)
   'lib/tax/storefront-mapping-repoint.ts': 1, // applyStorefrontMappingRepoint: every target rate in ONE statement, ordered, after the mapping lock

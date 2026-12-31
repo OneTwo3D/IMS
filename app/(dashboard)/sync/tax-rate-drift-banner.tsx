@@ -78,7 +78,7 @@ export function TaxRateDriftBanner({ drift }: { drift: CurrentTaxRateDrift }) {
             <div className="space-y-2">
               <p>
                 Some of the shop&apos;s tax rates are not linked correctly for the EU tax set-up. No VAT percentage differs here.
-                To fix it, match each shop tax rate to the right IMS tax rate, then ask an administrator to confirm the matches.
+                To fix it, open the shop tax rates, match each one to the right IMS tax rate, then confirm the matches (administrators only).
               </p>
               <Link href="/sync?connector=woocommerce&show=shop-tax-rates" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
                 Open shop tax rates
