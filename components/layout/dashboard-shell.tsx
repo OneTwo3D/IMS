@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { Sidebar } from './sidebar'
 import { Topbar } from './topbar'
+import { NavigationProgress } from './navigation-progress'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { PageTitleProvider } from '@/lib/page-title'
 import type { ShellStatusSummary } from '@/lib/shell/status-summary'
@@ -91,6 +92,7 @@ export function DashboardShell({
       >
         Skip to content
       </a>
+      <NavigationProgress />
       {/* `relative` makes the shell the containing block for absolutely positioned descendants (sr-only inputs and
           labels, skip links). Without it they are placed against the initial containing block at their static
           position inside <main>'s scrolled content, which stretches the *document* past the viewport so the whole
