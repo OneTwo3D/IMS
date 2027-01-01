@@ -276,6 +276,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'ONE order’s margin, on the page that lists that order’s own refunds directly beneath it. The reader can see every credit that would move it, so a period-level bound would add nothing a scroll does not.',
   },
   {
+    file: 'components/sales/order-cost-figures.tsx',
+    figures: ['margin', 'marginPercent'],
+    treatment: 'refund-blind',
+    reason:
+      'The order page’s header margin (so-detail-client.tsx), moved into its own component: same figure and reading. It is withheld while the order is partly shipped.',
+  },
+  {
     file: 'app/(dashboard)/sales/contacts/[id]/customer-detail-client.tsx',
     figures: ['annualTurnoverBase', 'annualTurnoverBound', 'totalTurnoverBase'],
     treatment: 'basis-aware',
@@ -381,8 +388,15 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'The original basis-aware producer; round 5 moved its period totals and margin bound onto unrounded aggregates. o3d-7jfq: it now PUBLISHES netRevenueBound for the three linear figures instead of leaving each consumer to re-derive it from two signed bucket columns.',
   },
   {
+    file: 'lib/domain/sales/order-margin.ts',
+    figures: ['orderMarginPercent', 'revenue'],
+    treatment: 'refund-blind',
+    reason:
+      'The one per-order margin shown on the sales order list and page, on goods sales excluding VAT. Refunds are not taken off; the order page lists that order’s own refunds beneath it, and help-docs/sales.md says so.',
+  },
+  {
     file: 'app/actions/sales.ts',
-    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'unearnedRevenueAmount'],
+    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'unearnedRevenueAmount', 'withholdPartlyShippedMargin'],
     treatment: 'refund-blind',
     reason:
       'Per-order profitMarginPercent plus revenue-deferral ledger fields. Same reading as the order detail page.',

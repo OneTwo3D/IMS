@@ -2,6 +2,9 @@ export const dynamic = 'force-dynamic'
 
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import { redirect } from 'next/navigation'
+import type { Metadata } from 'next'
+import { auth } from '@/lib/auth'
+import { getSupplierPortalBranding } from '@/lib/domain/purchasing/supplier-portal-branding'
 import { db } from '@/lib/db'
 import { requireAuth } from '@/lib/auth/server'
 import { DashboardShell } from '@/components/layout/dashboard-shell'
@@ -15,10 +18,21 @@ import { getNeedsAttentionView } from '@/app/actions/needs-attention'
 import { getShellStatusSummary } from '@/lib/shell/status-summary'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 
+/** A supplier is the buyer's guest: their pages are titled with the buyer's company name, not the product's. */
+export async function generateMetadata(): Promise<Metadata> {
+  const session = await auth()
+  if (session?.user?.role !== 'SUPPLIER') return {}
+  const org = await db.organisation.findFirst({ select: { name: true } })
+  if (!org?.name) return {}
+  return { title: { default: `${org.name} supplier portal`, template: `%s | ${org.name}` } }
+}
+
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   const session = await requireAuth()
 
   if (session.user.totpEnabled && !session.user.totpVerified) redirect('/2fa')
+
+  const supplierPortal = session.user.role === 'SUPPLIER' ? await getSupplierPortalBranding(session.user.supplierId) : undefined
 
   const [org, pluginState, baseCurrency, statusSummary, returnCasesEnabled] = await Promise.all([
     db.organisation.findFirst({ select: { name: true, logoUrl: true, timezone: true } }),
@@ -33,6 +47,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
       <TimeZoneProvider value={org?.timezone ?? DEFAULT_TIMEZONE}>
       <DashboardShell
         companyName={org?.name}
+        supplierPortal={supplierPortal}
         logoUrl={org?.logoUrl}
         userRole={session.user.role}
         userName={session.user.name ?? ''}

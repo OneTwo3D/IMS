@@ -29,6 +29,7 @@ test.describe.serial('supplier returns', () => {
     await page.goto(`/purchase-orders/po${id}`)
     await page.getByRole('button', { name: 'Receive Goods' }).click()
     const receive = page.getByRole('dialog')
+    await receive.getByRole('button', { name: 'Receive all remaining' }).click()
     await receive.getByRole('button', { name: /receive|confirm/i }).last().click()
     await expect(receive).toBeHidden()
 
@@ -85,6 +86,7 @@ test.describe.serial('supplier returns', () => {
     await page.goto(`/purchase-orders/po${id}`)
     await page.getByRole('button', { name: 'Receive Goods' }).click()
     const receive = page.getByRole('dialog')
+    await receive.getByRole('button', { name: 'Receive all remaining' }).click()
     await receive.getByRole('button', { name: /receive|confirm/i }).last().click()
     await expect(receive).toBeHidden()
 
@@ -127,6 +129,7 @@ test.describe.serial('supplier returns', () => {
     await page.goto(`/purchase-orders/po${id}`)
     await page.getByRole('button', { name: 'Receive Goods' }).click()
     const receive = page.getByRole('dialog')
+    await receive.getByRole('button', { name: 'Receive all remaining' }).click()
     await receive.getByRole('button', { name: /receive|confirm/i }).last().click()
     await expect(receive).toBeHidden()
 

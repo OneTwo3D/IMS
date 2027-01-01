@@ -11,6 +11,8 @@ import { formatDateTime } from '@/lib/format-datetime'
 
 export type RfqQuantity = Prisma.Decimal | number | string
 export type RfqPurchaseOrder = {
+  status?: string
+  supplierQuoteSupplierId?: string | null
   reference: string
   currency: string
   notes: string | null
@@ -27,9 +29,11 @@ export type RfqPurchaseOrder = {
     country: string | null
   }
   lines: Array<{
-    qty: RfqQuantity
+    supplierRequestedQty?: RfqQuantity | null
+    /** Null prints a dash: the quantity asked of this supplier is not known. */
+    qty: RfqQuantity | null
     purchaseUnitQty: RfqQuantity | null
-    purchaseUnit: { abbreviation: string; stockUnitName: string } | null
+    purchaseUnit: { abbreviation: string; stockUnitName: string; conversionFactor?: RfqQuantity | null } | null
     product: { sku: string; name: string; barcode: string | null; mpn: string | null }
   }>
 }
@@ -41,6 +45,8 @@ export type RfqDocumentTemplate = {
 }
 
 export const RFQ_PO_SELECT = {
+  status: true,
+  supplierQuoteSupplierId: true,
   reference: true,
   currency: true,
   notes: true,
@@ -49,9 +55,10 @@ export const RFQ_PO_SELECT = {
   supplier: { select: { name: true, contactName: true, email: true, addressLine1: true, addressLine2: true, city: true, postcode: true, country: true } },
   lines: {
     select: {
+      supplierRequestedQty: true,
       qty: true,
       purchaseUnitQty: true,
-      purchaseUnit: { select: { abbreviation: true, stockUnitName: true } },
+      purchaseUnit: { select: { abbreviation: true, stockUnitName: true, conversionFactor: true } },
       product: { select: { sku: true, name: true, barcode: true, mpn: true } },
     },
     orderBy: { sortOrder: 'asc' },
@@ -144,7 +151,7 @@ export async function renderRfqPdfBuffer(po: RfqPurchaseOrder, tpl: RfqDocumentT
     const stockQty = Number(l.qty)
     const stockUnit = l.purchaseUnit?.stockUnitName ?? 'pcs'
     const showConversion = l.purchaseUnit != null && l.purchaseUnitQty != null
-    const qtyStr = showConversion ? `${qty} (${stockQty} ${stockUnit})` : `${qty}`
+    const qtyStr = l.qty == null ? '—' : showConversion ? `${qty} (${stockQty} ${stockUnit})` : `${qty}`
     return [
       String(i + 1),
       l.product.sku,

@@ -47,6 +47,12 @@ import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accou
 import type { ProductType } from '@/app/generated/prisma/client'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
+import { allocationUnitsInShipments, calculateClientCoverageByLine, freeStockByWarehouse, NOTHING_LEFT_TO_SHIP_REASON, nothingLeftToShip, shortLineStatuses, stockShortageChips } from '@/lib/domain/sales/allocation-shortage'
+import { returnedUnitsOfLine, shippedUnitsOfLine } from '@/lib/domain/sales/order-line-units'
+import { refundableUnits, refundedUnitsOfLine, refundQtyProblems } from '@/lib/domain/sales/refund-line-refundable'
+import { taxRateLabel } from '@/lib/tax/tax-rate-label'
+import { ShortLineBadge, SHORT_TONE_CLASS } from '@/components/sales/short-line-badge'
+import { OrderCostFigures } from '@/components/sales/order-cost-figures'
 import { resolveSalesOrderDeleteBlock } from '@/lib/domain/sales/order-delete-affordance'
 import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditScope } from '@/lib/domain/sales/order-edit-affordance'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
@@ -75,7 +81,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { assertPaymentRegistrationNeverExistedAction } from '@/app/actions/payment-registration-assertion'
 import { hasPermission } from '@/lib/permissions'
-import { formatMoney } from '@/lib/utils'
+import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { getTrackingUrl } from '@/lib/tracking'
 import { countryName, formatCountryDisplay } from '@/lib/countries'
 import { businessDateYmd } from '@/lib/business-date'
@@ -86,39 +92,6 @@ import { ProductIdentity } from '@/components/inventory/product-identity'
 
 type WarehouseInfo = { id: string; code: string; name: string; type?: string; isDefault?: boolean }
 
-// Client-side display helper. Server allocation paths use Decimal coverage in
-// lib/products/fulfillment-coverage.ts; this keeps Prisma Decimal out of the
-// browser bundle for already-serialized UI quantities.
-function calculateClientCoverageByLine(
-  requirementsByLine: Map<string, FulfillmentRequirementRow['requirements']>,
-  rows: Array<{ lineId: string; productId: string; qty: number }>,
-): Map<string, number> {
-  const quantitiesByLine = new Map<string, Map<string, number>>()
-  for (const row of rows) {
-    const lineQuantities = quantitiesByLine.get(row.lineId) ?? new Map<string, number>()
-    lineQuantities.set(row.productId, (lineQuantities.get(row.productId) ?? 0) + row.qty)
-    quantitiesByLine.set(row.lineId, lineQuantities)
-  }
-
-  const coverageByLine = new Map<string, number>()
-  for (const [lineId, requirements] of requirementsByLine) {
-    let coverage = Number.POSITIVE_INFINITY
-    let hasRequirement = false
-    const quantities = quantitiesByLine.get(lineId) ?? new Map<string, number>()
-    for (const requirement of requirements) {
-      if (!Number.isFinite(requirement.factor) || requirement.factor <= 0) {
-        coverage = 0
-        hasRequirement = true
-        break
-      }
-      hasRequirement = true
-      coverage = Math.min(coverage, (quantities.get(requirement.productId) ?? 0) / requirement.factor)
-    }
-    coverageByLine.set(lineId, hasRequirement && Number.isFinite(coverage) ? Math.max(0, coverage) : 0)
-  }
-
-  return coverageByLine
-}
 type AllocationPanelLine = {
   id: string
   productId: string | null
@@ -136,6 +109,8 @@ type Props = {
   returnReasons?: ReturnReason[]
   /** Switch return_condition_check_enabled: the refund dialog asks for the returned items' condition, and quarantine warehouses take no allocation. */
   returnConditionCheckEnabled?: boolean
+  /** The warehouses the allocator would use for this order. */
+  allocatableWarehouseIds: string[]
   /** Switch refund_returns_in_transit_enabled: a refund restocks nothing, so the dialog asks no condition and offers no quarantine warehouse. */
   returnsInTransitEnabled?: boolean
   currencies: CurrencyRow[]
@@ -279,9 +254,14 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const exchangePicker = useProductPickerSearch('exchange', exchangeSearch.trim().length < 2 ? '' : exchangeSearch, { limit: 8, excludeIds: exchangeLines.map((l) => l.productId) })
   const exchangeMatches = buildExchangeCatalogue(exchangePicker.results, { pricesIncludeVat: order.pricesIncludeVat, taxRatePercent: order.taxRatePercent, fxRateToBase: order.fxRateToBase })
     .filter((p) => !exchangeLines.some((l) => l.productId === p.id))
+  const refundRoom = new Map(order.lines.map((l) => [l.id, refundableUnits(l.qty, refundedUnitsOfLine(l.id, order.refunds))]))
+  // `warning` is set only after the refund was recorded.
+  const qtyProblems = refundQtyProblems({ recorded: Boolean(warning), lines: refundLines, refunds: order.refunds })
   function handleConfirm() {
     setError('')
     setWarning('')
+    const firstProblem = qtyProblems.values().next().value
+    if (firstProblem) { setError(firstProblem); return }
     const toRefund = refundLines.filter((l) => l.qtyRefund > 0)
     if (!toRefund.length && !(refundShipping && shippingLeft > 0)) { setError('Select at least one line'); return }
     if (!reason.trim()) { setError('Reason is required'); return }
@@ -385,6 +365,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
         <Table className="rounded-md border"><TableHeader className="bg-muted/50"><TableRow>
           <TableHead className="text-xs">Product</TableHead>
           <TableHead className="text-xs text-right w-16">Ordered</TableHead>
+          <TableHead className="text-xs text-right w-24">Refundable</TableHead>
           <TableHead className="text-xs text-right w-24">Refund Qty</TableHead>
           <TableHead className="text-xs text-right w-24">Net ({sym})</TableHead>
           <TableHead className="text-xs text-right w-24">VAT ({sym})</TableHead>
@@ -393,7 +374,11 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
           {refundLines.map((l) => (<TableRow key={l.id}>
             <TableCell>{l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} /> : l.description}</TableCell>
             <TableCell className="text-right tabular-nums">{l.qty}</TableCell>
-            <TableCell><Input type="number" min={0} max={l.qty - order.refunds.flatMap((r) => r.lines).filter((rl) => rl.salesOrderLineId === l.id).reduce((s, rl) => s + (rl.paidUnits ?? 0), 0)} step={1} value={l.qtyRefund} onChange={(e) => { const q = Number(e.target.value) || 0; setRefundLines((p) => p.map((rl) => rl.id === l.id ? { ...rl, qtyRefund: q } : rl)) }} className="h-7 text-sm text-right w-24 ml-auto font-mono" /></TableCell>
+            <TableCell className="text-right tabular-nums">{refundRoom.get(l.id)}</TableCell>
+            <TableCell className="align-top">
+              <Input type="number" min={0} max={refundRoom.get(l.id)} step={1} value={l.qtyRefund} aria-label={`Refund quantity for ${l.sku || l.description}`} aria-invalid={qtyProblems.has(l.id)} aria-describedby={qtyProblems.has(l.id) ? `refund-qty-problem-${l.id}` : undefined} onChange={(e) => { const q = Number(e.target.value) || 0; setRefundLines((p) => p.map((rl) => rl.id === l.id ? { ...rl, qtyRefund: q } : rl)) }} className="h-7 text-sm text-right w-24 ml-auto font-mono" />
+              {qtyProblems.has(l.id) && <p id={`refund-qty-problem-${l.id}`} role="alert" className="mt-1 ml-auto max-w-48 whitespace-normal text-right text-xs text-destructive">{qtyProblems.get(l.id)}</p>}
+            </TableCell>
             <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.net ?? 0, sym)}</TableCell>
             <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.vat ?? 0, sym)}</TableCell>
             <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.gross ?? 0, sym)}</TableCell>
@@ -500,7 +485,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
       <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={isPending}>{warning ? 'Close' : 'Cancel'}</Button>
         {!warning && (
-          <Button type="button" onClick={handleConfirm} disabled={isPending}>{isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Confirm Refund</Button>
+          <Button type="button" onClick={handleConfirm} disabled={isPending || qtyProblems.size > 0}>{isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Confirm Refund</Button>
         )}
       </DialogFooter>
     </DialogContent></Dialog>
@@ -728,11 +713,38 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
 /** The status actions that start fulfilment: disabled while an imported shop order is unpaid. */
 const AWAITING_PAYMENT_BLOCKED_TARGETS: readonly string[] = ['PICKING', 'PACKING', 'SHIPPED']
 
+type ShortLine = AllocationPanelLine & { productId: string; remaining: number; short: number }
+
+/** Stock-tracked lines that still owe units no allocation covers. */
+function findShortLines(
+  lines: ReadonlyArray<AllocationPanelLine>,
+  requirementsByLine: Map<string, FulfillmentRequirementRow['requirements']>,
+  allocations: ReadonlyArray<AllocationRow>,
+  committedByLine: ReadonlyMap<string, number>,
+  refundedByLine: ReadonlyMap<string, number>,
+): ShortLine[] {
+  // o3d-4kfh: an OrderAllocation row covers its committed shipment lines as well as the outstanding demand (dispatch
+  // retains the row, and the allocator rewrites it to cover the commitments again). So the row quantity is netted by the
+  // SAME committed set that `remaining` is, or a line whose allocation is entirely consumed by a picked shipment reads as
+  // fully covered and its genuine shortage is never shown.
+  const rawAllocatedByLine = calculateClientCoverageByLine(requirementsByLine, allocations)
+  return lines.flatMap((l) => {
+    if (!l.productId) return []
+    if (l.productType && !isStockTrackedProductType(l.productType)) return []
+    const committed = committedByLine.get(l.id) ?? 0
+    const remaining = Math.max(0, l.qty - committed - (refundedByLine.get(l.id) ?? 0))
+    if (remaining <= 0) return []
+    const short = remaining - Math.max(0, (rawAllocatedByLine.get(l.id) ?? 0) - committed)
+    if (short <= 0.0001) return []
+    return [{ ...l, productId: l.productId, remaining, short }]
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Allocation Panel
 // ---------------------------------------------------------------------------
 function AllocationPanel({
-  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, refundedByLine, awaitingPayment, nothingOwedNotice, onRefresh,
+  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, shortLines, shortStatuses, stockLevels, awaitingPayment, nothingOwedNotice, onRefresh,
 }: {
   orderId: string
   /** An imported shop order with no payment recorded: stock may be reserved, but shipments cannot be created. */
@@ -743,7 +755,9 @@ function AllocationPanel({
   status: SoStatus
   shipments: ShipmentRow[]
   requirementsByLine: Map<string, FulfillmentRequirementRow['requirements']>
-  refundedByLine: Map<string, number>
+  shortLines: ReadonlyArray<ShortLine>
+  shortStatuses: ReturnType<typeof shortLineStatuses>
+  stockLevels: Record<string, Record<string, StockLevelEntry>>
   /** Set when an allocation can only find nothing to do: said instead of a silent success. */
   nothingOwedNotice?: string
   onRefresh: () => void
@@ -766,48 +780,11 @@ function AllocationPanel({
     byWarehouse.set(a.warehouseId, group)
   }
 
-  // Compute qty already committed in non-PENDING shipments
-  const shipmentCommittedByLine = calculateClientCoverageByLine(
-    requirementsByLine,
-    shipments
-      .filter((shipment) => shipment.status !== 'PENDING')
-      .flatMap((shipment) => shipment.lines.map((line) => ({
-        lineId: line.lineId,
-        productId: line.productId,
-        qty: line.qty,
-      }))),
-  )
+  const inShipments = allocationUnitsInShipments(allocations, shipments)
+  const nothingToShip = nothingLeftToShip(allocations, shipments)
+  const shortBanner = shortLines.some((l) => shortStatuses.get(l.id)?.tone === 'warning') ? 'Backorder' : 'Unallocated'
 
-  // Find backordered lines (not fully allocated for remaining qty).
-  //
-  // o3d-4kfh: an OrderAllocation row covers its committed shipment lines as well as the
-  // outstanding demand — dispatch retains the row, and the allocator rewrites it to cover the
-  // commitments again. So the row quantity has to be netted by the SAME committed set that
-  // `remaining` below is netted by, or a line whose allocation is entirely consumed by a picked
-  // shipment reads as fully covered and its genuine backorder is never shown.
-  const rawAllocatedByLine = calculateClientCoverageByLine(
-    requirementsByLine,
-    allocations.map((allocation) => ({
-      lineId: allocation.lineId,
-      productId: allocation.productId,
-      qty: allocation.qty,
-    })),
-  )
-  const backorderLines = lines.flatMap((l) => {
-    if (!l.productId) return []
-    const requiresStock = !l.productType || isStockTrackedProductType(l.productType)
-    if (!requiresStock) return []
-    const committed = shipmentCommittedByLine.get(l.id) ?? 0
-    const refunded = refundedByLine.get(l.id) ?? 0
-    const remaining = Math.max(0, l.qty - committed - refunded)
-    if (remaining <= 0) return []
-    const allocated = Math.max(0, (rawAllocatedByLine.get(l.id) ?? 0) - committed)
-    const short = remaining - allocated
-    if (short <= 0.0001) return []
-    return [{ ...l, committed, remaining, allocated, short, backorderEligible: l.oversellAllowed }]
-  })
-
-  const visibleNotice = backorderLines.length > 0 || (notice !== '' && notice === nothingOwedNotice) ? notice : ''
+  const visibleNotice = shortLines.length > 0 || (notice !== '' && notice === nothingOwedNotice) ? notice : ''
 
   function handleDeallocate() {
     setError('')
@@ -893,7 +870,7 @@ function AllocationPanel({
                 if (result.success) onRefresh()
                 else setError(result.error ?? 'Failed')
               })
-            }} disabled={isPending || awaitingPayment} title={awaitingPayment ? AWAITING_PAYMENT_HINT : undefined}>
+            }} disabled={isPending || awaitingPayment || nothingToShip} title={awaitingPayment ? AWAITING_PAYMENT_HINT : nothingToShip ? NOTHING_LEFT_TO_SHIP_REASON : undefined} aria-describedby={nothingToShip ? 'create-shipments-blocked-reason' : undefined}>
               {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
               Create Shipments
             </Button>
@@ -906,10 +883,13 @@ function AllocationPanel({
         </div>
       </div>
 
+      {nothingToShip && allocations.length > 0 && ['ALLOCATED', 'PICKING', 'PACKING'].includes(status) && (
+        <p id="create-shipments-blocked-reason" className="px-4 py-2 text-xs text-muted-foreground">Create Shipments is not available: {NOTHING_LEFT_TO_SHIP_REASON}.</p>
+      )}
       {error && <p className="px-4 py-2 text-sm text-destructive">{error}</p>}
       {visibleNotice && <p className="px-4 py-2 text-sm text-muted-foreground">{visibleNotice}</p>}
 
-      {allocations.length === 0 && backorderLines.length === 0 && (
+      {allocations.length === 0 && shortLines.length === 0 && (
         <div className="px-4 py-6 text-center text-sm text-muted-foreground">
           No allocations yet. Click &ldquo;Allocate&rdquo; to auto-assign stock from warehouses.
         </div>
@@ -971,7 +951,10 @@ function AllocationPanel({
                           Use Deallocate/Re-Allocate to rebalance bundle components
                         </span>
                       )}
-                      {['PROCESSING', 'ALLOCATED'].includes(status) && !isComponentDrivenLine && (
+                      {(inShipments.get(a.id) ?? 0) > 0 && (
+                        <span className="text-xs text-muted-foreground">{inShipments.get(a.id)! >= a.qty ? 'Already in a shipment' : `${inShipments.get(a.id)} already in a shipment`}</span>
+                      )}
+                      {['PROCESSING', 'ALLOCATED'].includes(status) && !isComponentDrivenLine && (inShipments.get(a.id) ?? 0) < a.qty && (
                         <button type="button" className="text-xs text-primary hover:underline" onClick={() => { setEditingId(a.id); setEditWhId(a.warehouseId); setEditQty(String(a.qty)) }}>
                           Change
                         </button>
@@ -985,15 +968,15 @@ function AllocationPanel({
         </div>
       ))}
 
-      {/* Backorder items */}
-      {backorderLines.length > 0 && (
+      {/* Units not allocated: held back with stock free, or short of stock */}
+      {shortLines.length > 0 && (
         <div className="border-t">
-          <div className="px-4 py-2 bg-yellow-50 dark:bg-yellow-950/30 flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-yellow-600" />
-            <span className="text-sm font-medium text-yellow-800 dark:text-yellow-200">Backorder</span>
+          <div className={`px-4 py-2 flex items-center gap-2 ${SHORT_TONE_CLASS[shortBanner === 'Backorder' ? 'warning' : 'neutral']}`}>
+            {shortBanner === 'Backorder' && <AlertTriangle aria-hidden="true" className="h-4 w-4" />}
+            <span className="text-sm font-medium">{shortBanner}</span>
           </div>
           <div className="divide-y">
-            {backorderLines.map((l) => {
+            {shortLines.map((l) => {
               const isAdding = showAddLine === l.id
               return (
                 <div key={l.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -1010,7 +993,7 @@ function AllocationPanel({
                     <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:pl-0">
                       <select value={addWhId} onChange={(e) => setAddWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
                         <option value="">Warehouse…</option>
-                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
+                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{l.productType === 'KIT' ? '' : ` (${stockLevels[l.productId]?.[w.id]?.available ?? 0} available)`}</option>))}
                       </select>
                       <Input type="number" min={1} step={1} value={addQty} onChange={(e) => setAddQty(e.target.value)} placeholder={String(l.short)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className="h-7 text-xs" onClick={() => l.productId && handleAddAllocation(l.id, l.productId)} disabled={isPending || !addWhId}>Add</Button>
@@ -1018,12 +1001,7 @@ function AllocationPanel({
                     </div>
                   ) : (
                     <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
-                      <span className="text-xs text-muted-foreground">
-                        Short <span className="font-mono font-medium text-destructive">{l.short}</span> of {l.remaining}
-                      </span>
-                      <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${l.backorderEligible ? 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200' : 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'}`}>
-                        {l.backorderEligible ? (l.productType === 'KIT' ? 'Backorder (component-limited)' : 'Backorder') : 'Unallocated'}
-                      </span>
+                      <ShortLineBadge short={l.short} remaining={l.remaining} status={shortStatuses.get(l.id)!} />
                       {['PROCESSING', 'ALLOCATED'].includes(status) && l.productId && (
                         <button type="button" className="text-xs text-primary hover:underline" onClick={() => { setShowAddLine(l.id); setAddWhId(pickDefaultWarehouseId(warehouses)); setAddQty(String(l.short)) }}>
                           Allocate
@@ -1359,7 +1337,7 @@ function ShipmentsPanel({
 // ---------------------------------------------------------------------------
 // Main detail
 // ---------------------------------------------------------------------------
-export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, pegs = [], invoiceDeleteState }: Props) {
+export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, allocatableWarehouseIds, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, pegs = [], invoiceDeleteState }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -1506,6 +1484,10 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         qty: line.qty,
       }))),
   )
+  const shippedByLine = calculateClientCoverageByLine(
+    requirementsByLine,
+    shipments.filter((shipment) => shipment.status === 'SHIPPED').flatMap((shipment) => shipment.lines),
+  )
   // Refunded quantities are no longer outstanding demand — exclude them from the
   // "unfulfilled" check and the allocation panel's remaining/backorder math so a
   // refunded line isn't offered for allocation.
@@ -1516,6 +1498,13 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
       refundedByLine.set(rl.salesOrderLineId, (refundedByLine.get(rl.salesOrderLineId) ?? 0) + rl.qty)
     }
   }
+  const allocatableWarehouses = returnConditionCheckEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses
+  const shortLines = findShortLines(so.lines, requirementsByLine, allocations, committedByLine, refundedByLine)
+  const shortStatuses = shortLineStatuses(
+    shortLines.map((l) => ({ lineId: l.id, productId: l.productId, short: l.short, oversellAllowed: l.oversellAllowed, isKit: l.productType === 'KIT' })),
+    requirementsByLine,
+    freeStockByWarehouse(stockLevels, allocatableWarehouseIds),
+  )
   const hasUnfulfilledLines = so.lines.some((l) => {
     if (!l.productId) return false
     const committed = committedByLine.get(l.id) ?? 0
@@ -1767,6 +1756,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             </span>
           ) : null
         })()}
+        {showAllocations && stockShortageChips(shortLines.map((l) => ({ lineId: l.id, short: l.short })), shortStatuses).map((chip) => (
+          <span key={chip.text} data-testid="stock-shortage-chip" className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-sm font-medium ${SHORT_TONE_CLASS[chip.tone]}`}>
+            <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5" />{chip.text}
+          </span>
+        ))}
         <span
           data-testid="invoicing-state-badge"
           className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${INVOICING_STATE_CLASS[so.invoicingState]}`}
@@ -2156,16 +2150,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           ) : <p className="font-medium font-mono text-xs">{so.trackingNumber}</p>
         })()}</div>}
         {so.shippedAt && <div><span className="text-muted-foreground">Shipped</span><p className="font-medium">{formatDateTime(so.shippedAt, { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>}
-        {!so.costsHidden && <div>
-          <span className="text-muted-foreground">COGS</span>
-          <p className="font-medium font-mono">{so.cogsBase != null ? baseMoney(so.cogsBase) : '—'}</p>
-        </div>}
-        {!so.costsHidden && <div>
-          <span className="text-muted-foreground">Margin</span>
-          <p className={`font-medium font-mono ${so.profitMarginPercent != null ? (so.profitMarginPercent >= 0 ? 'text-green-600' : 'text-red-600') : ''}`}>
-            {so.profitMarginPercent != null ? `${so.profitMarginPercent.toFixed(1)}%` : '—'}
-          </p>
-        </div>}
+        {!so.costsHidden && <OrderCostFigures cogsText={so.cogsBase != null ? baseMoney(so.cogsBase) : '—'} marginPercent={so.profitMarginPercent} partlyShipped={so.partlyShipped === true} />}
         {so.notes && <div className="col-span-2"><span className="text-muted-foreground">Customer Notes</span><p className="mt-0.5 whitespace-pre-wrap">{so.notes}</p></div>}
         {so.internalNotes && <div className="col-span-2"><span className="text-muted-foreground">Private Notes</span><p className="mt-0.5 whitespace-pre-wrap text-muted-foreground italic">{so.internalNotes}</p></div>}
       </div>
@@ -2178,16 +2163,16 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs sm:grid-cols-3">
             {so.wooDutyTax.iossNumber && <div><dt className="text-muted-foreground">IOSS number</dt><dd className="font-mono">{so.wooDutyTax.iossNumber}</dd></div>}
             {so.wooDutyTax.deliveryTerm && <div><dt className="text-muted-foreground">Delivery term</dt><dd className="font-mono">{so.wooDutyTax.deliveryTerm}</dd></div>}
-            {so.wooDutyTax.dutyComponent && <div><dt className="text-muted-foreground">Duty</dt><dd className="font-mono">{sym}{so.wooDutyTax.dutyComponent}</dd></div>}
-            {so.wooDutyTax.taxComponent && <div><dt className="text-muted-foreground">Import VAT</dt><dd className="font-mono">{sym}{so.wooDutyTax.taxComponent}</dd></div>}
-            {so.wooDutyTax.handlingComponent && <div><dt className="text-muted-foreground">Handling fee (in duty)</dt><dd className="font-mono">{sym}{so.wooDutyTax.handlingComponent}</dd></div>}
+            {so.wooDutyTax.dutyComponent && <div><dt className="text-muted-foreground">Duty</dt><dd className="font-mono">{formatMoneyDecimalString(so.wooDutyTax.dutyComponent, sym)}</dd></div>}
+            {so.wooDutyTax.taxComponent && <div><dt className="text-muted-foreground">Import VAT</dt><dd className="font-mono">{formatMoneyDecimalString(so.wooDutyTax.taxComponent, sym)}</dd></div>}
+            {so.wooDutyTax.handlingComponent && <div><dt className="text-muted-foreground">Handling fee (in duty)</dt><dd className="font-mono">{formatMoneyDecimalString(so.wooDutyTax.handlingComponent, sym)}</dd></div>}
           </dl>
           {so.lines.some((l) => l.wcCustomsUnitValue != null) && (
             <div className="mt-2 text-xs">
               <p className="text-muted-foreground">Customs value per unit (set in WooCommerce)</p>
               <ul className="font-mono">
                 {so.lines.filter((l) => l.wcCustomsUnitValue != null).map((l) => (
-                  <li key={l.id}>{l.sku || l.description}: {sym}{l.wcCustomsUnitValue}</li>
+                  <li key={l.id}>{l.sku || l.description}: {formatMoneyDecimalString(l.wcCustomsUnitValue!, sym)}</li>
                 ))}
               </ul>
             </div>
@@ -2238,11 +2223,13 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             {so.lines.map((line) => {
               const cogs = line.cogsBase ?? 0
               const revenueBase = line.totalBase
+              // A line of a partly shipped order that has units still to send carries the cost of the shipped ones only.
+              const costIncomplete = so.partlyShipped === true && (shippedByLine.get(line.id) ?? 0) < line.qty
               const margin = revenueBase - cogs
               const marginPct = revenueBase > 0 ? (margin / revenueBase) * 100 : 0
-              const shipped = ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) ? line.qty : 0
+              const shipped = shippedUnitsOfLine({ coveredByShipments: shippedByLine.get(line.id) ?? 0, anyShippedShipment: shipments.some((shipment) => shipment.status === 'SHIPPED'), orderStatus: so.status, ordered: line.qty })
               const cancelled = so.status === 'CANCELLED' ? line.qty : 0
-              const returned = so.refunds?.reduce((s, r) => s + r.lines.filter((rl) => rl.productId === line.productId).reduce((s2, rl) => s2 + rl.qty, 0), 0) ?? 0
+              const returned = returnedUnitsOfLine(line, so.lines, so.refunds ?? [])
               const lineView = view.lines[so.lines.indexOf(line)]
               const lineTotalDisplay = lineView.total
               return (
@@ -2275,8 +2262,8 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                   )}
                   <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{formatMoney(lineTotalDisplay, sym)}</TableCell>
                   {visibleCols.has('cogs') && <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-muted-foreground">{cogs > 0 ? baseMoney(cogs) : '—'}</TableCell>}
-                  {visibleCols.has('margin') && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{cogs > 0 ? baseMoney(margin) : '—'}</TableCell>}
-                  {visibleCols.has('marginPct') && <TableCell className="px-4 text-right tabular-nums text-xs">{cogs > 0 ? `${marginPct.toFixed(1)}%` : '—'}</TableCell>}
+                  {visibleCols.has('margin') && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{cogs > 0 && !costIncomplete ? baseMoney(margin) : '—'}</TableCell>}
+                  {visibleCols.has('marginPct') && <TableCell className="px-4 text-right tabular-nums text-xs">{cogs > 0 && !costIncomplete ? `${marginPct.toFixed(1)}%` : '—'}</TableCell>}
                   {visibleCols.has('qtyShipped') && <TableCell className="px-4 text-right tabular-nums text-xs">{shipped > 0 ? shipped : '—'}</TableCell>}
                   {visibleCols.has('qtyReturned') && <TableCell className="px-4 text-right tabular-nums text-xs text-orange-600">{returned > 0 ? returned : '—'}</TableCell>}
                   {visibleCols.has('qtyCancelled') && <TableCell className="px-4 text-right tabular-nums text-xs text-destructive">{cancelled > 0 ? cancelled : '—'}</TableCell>}
@@ -2330,7 +2317,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                 )}
                 {view.vatIsAdditional && view.vat !== 0 && (
                   <tr>
-                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">{so.taxRateName ?? 'VAT'}{so.taxRatePercent != null ? ` (${(so.taxRatePercent * 100).toFixed(0)}%)` : ''}</td>
+                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">{so.taxRatePercent != null ? taxRateLabel(so.taxRateName ?? 'VAT', so.taxRatePercent) : (so.taxRateName ?? 'VAT')}</td>
                     <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(view.vat)}</td>
                   </tr>
                 )}
@@ -2380,11 +2367,13 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           orderId={so.id}
           allocations={allocations}
           lines={so.lines}
-          warehouses={returnConditionCheckEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses}
+          warehouses={allocatableWarehouses}
           status={so.status}
           shipments={shipments}
           requirementsByLine={requirementsByLine}
-          refundedByLine={refundedByLine}
+          shortLines={shortLines}
+          shortStatuses={shortStatuses}
+          stockLevels={stockLevels}
           awaitingPayment={so.awaitingPayment}
           nothingOwedNotice={so.status === 'PROCESSING' && showMarkShipped ? NOTHING_TO_ALLOCATE_NOTICE : undefined}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
@@ -2846,7 +2835,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                 <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Subtotal ({view.basisLabel})</td><td className="px-3 py-1.5 text-right font-mono">{money(view.subtotal)}</td></tr>
                 {view.orderDiscount > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-destructive">Discount ({view.basisLabel})</td><td className="px-3 py-1.5 text-right font-mono text-destructive">-{money(view.orderDiscount)}</td></tr>}
                 {view.shipping > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Shipping ({view.basisLabel})</td><td className="px-3 py-1.5 text-right font-mono">{money(view.shipping)}</td></tr>}
-                {view.vatIsAdditional && view.vat !== 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">{so.taxRateName ?? 'VAT'}{so.taxRatePercent != null ? ` (${(so.taxRatePercent * 100).toFixed(0)}%)` : ''}</td><td className="px-3 py-1.5 text-right font-mono">{money(view.vat)}</td></tr>}
+                {view.vatIsAdditional && view.vat !== 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">{so.taxRatePercent != null ? taxRateLabel(so.taxRateName ?? 'VAT', so.taxRatePercent) : (so.taxRateName ?? 'VAT')}</td><td className="px-3 py-1.5 text-right font-mono">{money(view.vat)}</td></tr>}
                 {view.storeCredit > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Store credit</td><td className="px-3 py-1.5 text-right font-mono">-{money(view.storeCredit)}</td></tr>}
                 <tr className="border-t"><td colSpan={5} className="px-3 py-2 text-right font-medium">Total (incl. VAT)</td><td className="px-3 py-2 text-right font-mono font-semibold">{money(so.totalForeign)}{so.currency !== baseCurrency.code && <span className="text-muted-foreground font-normal text-xs ml-1">({baseMoney(so.totalBase)})</span>}</td></tr>
                 {!view.vatIsAdditional && view.vat !== 0 && <tr><td colSpan={5} className="px-3 py-1 text-right text-xs text-muted-foreground">of which {so.taxRateName ?? 'VAT'}</td><td className="px-3 py-1 text-right font-mono text-xs text-muted-foreground">{money(view.vat)}</td></tr>}

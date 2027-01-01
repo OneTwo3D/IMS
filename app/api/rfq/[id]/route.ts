@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server'
 import { requireApiAuth, type AuthSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { db } from '@/lib/db'
-import { supplierSentPurchaseOrderWhere } from '@/lib/domain/purchasing/supplier-portal-visibility'
+import { packsForStockQty } from '@/lib/domain/purchasing/purchase-unit-packs'
+import { supplierQuoteWithheld, supplierSentPurchaseOrderWhere } from '@/lib/domain/purchasing/supplier-portal-visibility'
 import { renderRfqPdfBuffer, loadRfqDocumentTemplate, RFQ_PO_SELECT, type RfqPurchaseOrder, type RfqDocumentTemplate } from '@/lib/purchase-rfq-pdf'
 
 type RfqSession = AuthSession | NextResponse
@@ -77,7 +78,23 @@ export async function handleRfqGet(
       : NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
   const tpl = await dependencies.findDocumentTemplate()
-  return dependencies.renderPdf(po, tpl)
+  return dependencies.renderPdf(isSupplier ? withoutOtherSuppliersQuote(po, session.user.supplierId!) : po, tpl)
+}
+
+/** A supplier's copy of a reassigned order: no date from the earlier supplier's quote, and the quantities the buyer asked for. */
+function withoutOtherSuppliersQuote(po: RfqPurchaseOrder, supplierId: string): RfqPurchaseOrder {
+  if (!supplierQuoteWithheld({ status: po.status ?? '', supplierQuoteSupplierId: po.supplierQuoteSupplierId }, supplierId)) return po
+  return {
+    ...po,
+    expectedDelivery: null,
+    // The stored pack count belongs to the earlier quote too: count the requested quantity, or print it without packs.
+    lines: po.lines.map((l) => {
+      const qty = l.supplierRequestedQty ?? null
+      const packs = qty != null && l.purchaseUnit?.conversionFactor != null ? packsForStockQty(qty, l.purchaseUnit.conversionFactor) : null
+      const purchaseUnit = packs == null && l.purchaseUnit ? { ...l.purchaseUnit, abbreviation: l.purchaseUnit.stockUnitName } : l.purchaseUnit
+      return { ...l, qty, purchaseUnitQty: packs, purchaseUnit }
+    }),
+  }
 }
 
 async function renderRfqPdf(po: RfqPurchaseOrder, tpl: RfqDocumentTemplate | null) {

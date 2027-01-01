@@ -29,6 +29,7 @@ import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, PurchaseUnitRow } from '@/app/actions/settings'
 import { ProductLink } from '@/components/inventory/product-link'
 import { formatMoney } from '@/lib/utils'
+import { symbolPosition } from '@/lib/money-symbol'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
@@ -1326,13 +1327,14 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                   className="flex-1 min-w-[140px] h-8 text-sm"
                 />
                 <div className="flex items-center gap-2">
+                  {symbolPosition(sym) === 'PREFIX' && <span className="text-xs text-muted-foreground w-8 shrink-0 text-right">{sym}</span>}
                   <Input
                     type="number" min="0" step="0.01"
                     value={ac.amountForeign}
                     onChange={(e) => setAdditionalCosts((prev) => prev.map((c) => c.key === ac.key ? { ...c, amountForeign: Number(e.target.value) || 0 } : c))}
                     className="w-28 h-8 text-sm text-right font-mono"
                   />
-                  <span className="text-xs text-muted-foreground w-8 shrink-0">{sym}</span>
+                  {symbolPosition(sym) === 'POSTFIX' && <span className="text-xs text-muted-foreground w-8 shrink-0">{sym}</span>}
                   <label className="flex items-center gap-1 text-xs whitespace-nowrap cursor-pointer shrink-0">
                     <input
                       type="checkbox"

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useEffect, useMemo, useRef } from 'react'
+import { useState, useTransition, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { X, Plus, Pencil, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Receipt, Upload, Ship, ExternalLink, CreditCard, CheckCircle2, AlertTriangle } from 'lucide-react'
@@ -29,7 +29,6 @@ import {
   sendRfqEmail,
   updatePoTracking,
   cancelPurchaseOrder,
-  receivePurchaseOrder,
   returnPurchaseOrder,
   createInvoice,
   updateInvoice,
@@ -65,7 +64,7 @@ import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatCalendarDate } from '@/lib/format-datetime'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
-import { formatMoney } from '@/lib/utils'
+import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
 import { PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
 import { PoFormDialog } from '../po-form'
@@ -73,6 +72,10 @@ import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/d
 import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
 import { ReplacementCreditButton } from './replacement-credit-button'
+import { ReceiveDialog } from './receive-dialog'
+import { PoTimeline } from './po-timeline'
+import { poActionButtonProps, poNextAction } from './po-next-action'
+import { PoLineOutstanding, PO_LINE_CELL_CLASS, PO_LINE_FOOT_CLASS, PO_LINE_ROW_CLASS } from './po-line-display'
 import { ClosedUnitsNotes, ShortClosingDialog, ShortCreditLinkDialog, ShortClosingLineMenu, ShortClosingUndoDialog, type ShortClosingTarget } from './short-closing-dialog'
 import type { PoShortClosingRow, PoShortClosingView } from '@/app/actions/po-short-closing'
 import { businessDateYmd } from '@/lib/business-date'
@@ -123,6 +126,8 @@ type Props = {
   canCreate?: boolean
   /** purchasing.invoice: the Create Bill and Edit bill buttons. */
   canInvoice?: boolean
+  /** purchasing.receive: whether Receive Goods is this user's next step. */
+  canReceive?: boolean
   /** The administrator-only "close short anyway" is shown only to an administrator. */
   isAdmin?: boolean
   currentUserId?: string
@@ -135,282 +140,6 @@ type Props = {
 const ACCOUNTING_SYNC_TYPE_LABEL: Record<RejectedAccountingDocumentUpdateWarning['type'], string> = {
   SALES_INVOICE_UPDATE: 'sales invoice update',
   PURCHASE_INVOICE_UPDATE: 'purchase bill update',
-}
-
-// ---------------------------------------------------------------------------
-// Receive Goods dialog
-// ---------------------------------------------------------------------------
-
-type ReceiveLineState = {
-  poLineId: string
-  productId: string
-  sku: string
-  productName: string
-  qtyOrdered: number
-  qtyAlreadyReceived: number
-  qtyRemaining: number
-  qtyAwaitingReplacement: number
-  qtyToReceive: number
-  warehouseId: string
-}
-
-function ReceiveDialog({
-  po,
-  warehouses,
-  onClose,
-}: {
-  po: PoDetail
-  warehouses: Warehouse[]
-  onClose: () => void
-}) {
-  const router = useRouter()
-  const [isPending, startTransition] = useTransition()
-  const [receiptNotes, setReceiptNotes] = useState('')
-  const [error, setError] = useState('')
-  // audit-H7: require explicit confirmation when receiving into a non-destination warehouse.
-  const [confirmDivergence, setConfirmDivergence] = useState(false)
-  // The receipt committed, but the zero floor held some units at 0.00 (a negative landed cost larger than the
-  // goods cost). The dialog stays open so the operator reads it; it carries IMS's one shared sentence.
-  const [receivedWarnings, setReceivedWarnings] = useState<string[]>([])
-  // opys: stable idempotency token for this receive submission. Created lazily on
-  // first submit and reused across double-clicks / retries so the server dedups a
-  // double-booked receipt; reset only after a confirmed success.
-  const idempotencyTokenRef = useRef<string | null>(null)
-
-  // Warehouses with "Available in purchase orders" off are not offered, except the order's own destination (kept, with a warning).
-  const receiptWarehouses = selectablePoWarehouses(warehouses, po.destinationWarehouseId)
-  const destinationRestricted = Boolean(po.destinationWarehouseId && warehouses.find((w) => w.id === po.destinationWarehouseId)?.availableForPurchaseOrders === false)
-  const defaultWarehouseId = po.destinationWarehouseId ?? pickDefaultWarehouseId(receiptWarehouses)
-  const destinationWarehouseName = po.destinationWarehouseId
-    ? warehouses.find((w) => w.id === po.destinationWarehouseId)?.name ?? '(unknown warehouse)'
-    : null
-
-  const [receiptLines, setReceiptLines] = useState<ReceiveLineState[]>(
-    po.lines
-      .filter((l) => l.qtyToReceive > 0)
-      .map((l) => ({
-        poLineId: l.id,
-        productId: l.productId,
-        sku: l.sku,
-        productName: l.productName,
-        qtyOrdered: l.qty,
-        qtyAlreadyReceived: l.qtyArrived,
-        qtyRemaining: l.qtyToReceive,
-        qtyAwaitingReplacement: l.qtyAwaitingReplacement,
-        qtyToReceive: l.qtyToReceive,
-        warehouseId: defaultWarehouseId,
-      })),
-  )
-
-  function updateLine(poLineId: string, field: 'qtyToReceive' | 'warehouseId', value: string | number) {
-    // audit-H7: any warehouse/qty edit invalidates a prior divergence confirmation,
-    // so the operator must re-confirm the current state.
-    setConfirmDivergence(false)
-    setReceiptLines((prev) =>
-      prev.map((l) => (l.poLineId === poLineId ? { ...l, [field]: value } : l)),
-    )
-  }
-
-  function lineDiverges(l: ReceiveLineState): boolean {
-    return Boolean(po.destinationWarehouseId && l.warehouseId && l.warehouseId !== po.destinationWarehouseId)
-  }
-
-  function handleConfirm() {
-    setError('')
-    const toReceive = receiptLines.filter((l) => l.qtyToReceive > 0)
-    if (!toReceive.length) { setError('Enter at least one quantity to receive'); return }
-    if (toReceive.some((l) => !l.warehouseId)) { setError('Select a warehouse for each line'); return }
-    if (toReceive.some((l) => l.qtyToReceive > l.qtyRemaining)) {
-      setError('Cannot receive more than remaining quantity')
-      return
-    }
-    const divergentCount = toReceive.filter(lineDiverges).length
-    if (divergentCount > 0 && !confirmDivergence) {
-      setError('Confirm receiving into a non-destination warehouse to proceed.')
-      return
-    }
-
-    if (!idempotencyTokenRef.current) {
-      idempotencyTokenRef.current = crypto.randomUUID()
-    }
-    startTransition(async () => {
-      const result = await receivePurchaseOrder(
-        po.id,
-        toReceive.map((l) => ({
-          poLineId: l.poLineId,
-          qtyReceived: l.qtyToReceive,
-          warehouseId: l.warehouseId,
-        })),
-        receiptNotes || undefined,
-        {
-          confirmWarehouseDivergence: confirmDivergence,
-          idempotencyToken: idempotencyTokenRef.current ?? undefined,
-        },
-      )
-      if (result.success) {
-        idempotencyTokenRef.current = null
-        router.refresh()
-        if (result.warnings && result.warnings.length > 0) setReceivedWarnings(result.warnings)
-        else onClose()
-      } else {
-        setError(result.error ?? 'Failed to receive goods')
-      }
-    })
-  }
-
-  const totalToReceive = receiptLines.reduce((s, l) => s + (l.qtyToReceive > 0 ? l.qtyToReceive : 0), 0)
-
-  function setAllToRemaining() {
-    setConfirmDivergence(false)
-    setReceiptLines((prev) => prev.map((l) => ({ ...l, qtyToReceive: l.qtyRemaining })))
-  }
-
-  return (
-    <Dialog open onOpenChange={() => {}}>
-      <DialogContent
-        showCloseButton={false}
-        className="flex max-h-[85vh] w-full max-w-4xl flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl max-sm:top-0 max-sm:left-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none"
-      >
-        <DialogHeader className="shrink-0 border-b px-5 py-4">
-          <DialogTitle>Receive Goods — {po.reference}</DialogTitle>
-          <p className="text-xs text-muted-foreground">
-            {destinationWarehouseName
-              ? <>Lines default to the PO destination warehouse <span className="font-medium text-foreground">{destinationWarehouseName}</span>. Change any line to receive elsewhere.</>
-              : 'Set the quantity received and destination warehouse for each line.'}
-          </p>
-        </DialogHeader>
-
-        {/* Only this middle region scrolls — the header and footer stay put. */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {destinationRestricted && (
-            <p className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-              {destinationWarehouseName} is marked as not available for purchase orders. This order already points at it, so you can still receive into it; new orders cannot use it.
-            </p>
-          )}
-          <div className="rounded-md border">
-            {/* Phone: each line is a stacked card (the table elements are re-laid out with CSS, one DOM). */}
-            <Table className="w-full table-fixed max-sm:block">
-              <TableHeader className="bg-muted/40 max-sm:hidden">
-                <TableRow>
-                  <TableHead className="px-3 text-xs">Product</TableHead>
-                  <TableHead className="px-3 text-xs text-right w-16">Ordered</TableHead>
-                  <TableHead className="px-3 text-xs text-right w-20">Received</TableHead>
-                  <TableHead className="px-3 text-xs text-right w-24">Remaining</TableHead>
-                  <TableHead className="px-3 text-xs text-right w-24">Receive Now</TableHead>
-                  <TableHead className="px-3 text-xs w-44">Warehouse</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody className="max-sm:block">
-                {receiptLines.map((l) => (
-                  <TableRow key={l.poLineId} className="align-top max-sm:grid max-sm:grid-cols-3 max-sm:gap-x-3 max-sm:gap-y-2 max-sm:p-3">
-                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0">
-                      <div className="flex min-w-0">
-                        <ProductLink productId={l.productId} sku={l.sku} name={l.productName} />
-                      </div>
-                      {l.qtyAwaitingReplacement > 0 && (
-                        <p className="mt-0.5 text-xs text-muted-foreground">{l.qtyAwaitingReplacement} of these {l.qtyAwaitingReplacement === 1 ? 'is a replacement at its' : 'are replacements at their'} original cost</p>
-                      )}
-                    </TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Ordered">{l.qtyOrdered}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Received">{l.qtyAlreadyReceived}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums font-medium max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Remaining">{l.qtyRemaining}</TableCell>
-                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Receive now">
-                      <Input
-                        type="number"
-                        min={0}
-                        max={l.qtyRemaining}
-                        step={1}
-                        value={l.qtyToReceive}
-                        onChange={(e) => updateLine(l.poLineId, 'qtyToReceive', Number(e.target.value))}
-                        className="h-8 text-sm text-right w-full font-mono max-sm:h-11 max-sm:text-base"
-                      />
-                    </TableCell>
-                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Warehouse">
-                      <select
-                        value={l.warehouseId}
-                        onChange={(e) => updateLine(l.poLineId, 'warehouseId', e.target.value)}
-                        className={`h-8 w-full rounded-md border bg-background px-2 text-xs max-sm:h-11 max-sm:text-base ${lineDiverges(l) ? 'border-amber-400 ring-1 ring-amber-300 dark:border-amber-600' : 'border-input'}`}
-                      >
-                        <option value="">Select…</option>
-                        {receiptWarehouses.map((w) => (
-                          <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
-                        ))}
-                      </select>
-                      {lineDiverges(l) && (
-                        <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-400">≠ destination ({destinationWarehouseName})</p>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="receiptNotes">Receipt Notes</Label>
-            <Textarea
-              id="receiptNotes"
-              value={receiptNotes}
-              onChange={(e) => setReceiptNotes(e.target.value)}
-              rows={2}
-              placeholder="Optional — e.g. condition on arrival, partial delivery details…"
-              className="text-sm resize-none"
-            />
-          </div>
-
-          {receiptLines.some((l) => l.qtyToReceive > 0 && lineDiverges(l)) && (
-            <label className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-              <input
-                type="checkbox"
-                checked={confirmDivergence}
-                onChange={(e) => setConfirmDivergence(e.target.checked)}
-                className="mt-0.5"
-              />
-              <span>
-                One or more lines are being received into a warehouse other than the PO destination
-                {destinationWarehouseName ? ` (${destinationWarehouseName})` : ''}. I confirm this is intended.
-              </span>
-            </label>
-          )}
-
-          {receivedWarnings.length > 0 && (
-            <div role="status" className="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-              <p className="font-medium">The goods were received. Some units were valued at 0.00:</p>
-              {receivedWarnings.map((warning) => <p key={warning}>{warning}</p>)}
-            </div>
-          )}
-          {error && <p className="text-sm text-destructive">{error}</p>}
-        </div>
-
-        <DialogFooter className="shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
-          <button
-            type="button"
-            onClick={setAllToRemaining}
-            disabled={isPending}
-            className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:opacity-50"
-          >
-            Receive all remaining
-          </button>
-          <div className="flex items-center gap-2">
-            <span className="mr-1 text-xs text-muted-foreground">
-              {totalToReceive > 0 ? `${totalToReceive} unit${totalToReceive === 1 ? '' : 's'} across ${receiptLines.filter((l) => l.qtyToReceive > 0).length} line(s)` : 'Nothing to receive yet'}
-            </span>
-            {receivedWarnings.length > 0 ? (
-              <Button onClick={onClose}>Close</Button>
-            ) : (
-              <>
-                <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-                <Button onClick={handleConfirm} disabled={isPending || totalToReceive <= 0}>
-                  {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-                  Confirm Receipt
-                </Button>
-              </>
-            )}
-          </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
 }
 
 // ---------------------------------------------------------------------------
@@ -2163,7 +1892,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canListSupplierReturns = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null, shortClosing }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canListSupplierReturns = false, canApprove = false, canCreate = false, canInvoice = false, canReceive: mayReceive = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null, shortClosing }: Props) {
   // The ASN table's action column: the viewer's own actions, or a retire offer on a row of another connector (no ASN support needed).
   const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
   const baseCurrency = useBaseCurrency()
@@ -2250,6 +1979,16 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const closedShort = po.status === 'CLOSED' && arrivedQtyTotal > 0 && po.lines.some((l) => l.qtyNotArrived > 0.0001)
   const hasRemaining = po.lines.some((l) => l.qtyToReceive > 0)
   const hasReturnable = po.lines.some((l) => l.qtyReceived - l.qtyReturned > 0)
+  const next = poNextAction({
+    status: po.status,
+    approvalState: po.approvalState,
+    canApprove: canApprove && !(po.createdById && po.createdById === currentUserId),
+    canCreate,
+    canReceive: mayReceive,
+    canBillNow: canInvoice && accountingAvailable && canBill,
+    billOutstanding: accountingAvailable && canBill,
+    hasRemaining,
+  })
 
   function handleAdvanceToOrdered() {
     setError('')
@@ -2376,7 +2115,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             po.createdById && po.createdById === currentUserId ? (
               <span className="text-xs text-muted-foreground">You created this order, so another approver must approve it.</span>
             ) : (
-              <Button size="sm" onClick={handleApprove} disabled={isPending}>
+              <Button {...poActionButtonProps(next, 'approve')} size="sm" onClick={handleApprove} disabled={isPending}>
                 {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}Approve
               </Button>
             )
@@ -2397,7 +2136,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                 </Button>
               )}
               {po.status === 'DRAFT' && (
-                <Button variant="secondary" size="sm" onClick={handleSendRfq} disabled={isPending}>
+                <Button variant="outline" size="sm" onClick={handleSendRfq} disabled={isPending}>
                   {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <FileText className="h-4 w-4 mr-1" />}
                   Mark RFQ Sent
                 </Button>
@@ -2415,24 +2154,24 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             </Button>
           )}
           {canAdvanceToQuoteReceived && !editing && (
-            <Button variant="secondary" size="sm" onClick={handleAdvanceToQuoteReceived} disabled={isPending}>
+            <Button {...poActionButtonProps(next, 'quoteReceived')} size="sm" onClick={handleAdvanceToQuoteReceived} disabled={isPending}>
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}
               Quote Received
             </Button>
           )}
           {canAdvanceToOrdered && !editing && (
-            <Button size="sm" onClick={handleAdvanceToOrdered} disabled={isPending} title={poEmailEnabled ? undefined : 'Emailing POs to suppliers is switched off (Settings > Documents): this confirms the PO only.'}>
+            <Button {...poActionButtonProps(next, 'confirmSend')} size="sm" onClick={handleAdvanceToOrdered} disabled={isPending} title={poEmailEnabled ? undefined : 'Emailing POs to suppliers is switched off (Settings > Documents): this confirms the PO only.'}>
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Truck className="h-4 w-4 mr-1" />}
               Confirm &amp; Send PO
             </Button>
           )}
           {canShip && !editing && (
-            <Button variant="secondary" size="sm" onClick={() => setShowShip(true)} disabled={isPending}>
+            <Button variant="outline" size="sm" onClick={() => setShowShip(true)} disabled={isPending}>
               <Ship className="h-4 w-4 mr-1" />Mark Shipped
             </Button>
           )}
           {canReceive && hasRemaining && (
-            <Button size="sm" onClick={() => setShowReceive(true)} disabled={isPending}>
+            <Button {...poActionButtonProps(next, 'receive')} size="sm" onClick={() => setShowReceive(true)} disabled={isPending}>
               <PackageCheck className="h-4 w-4 mr-1" />Receive Goods
             </Button>
           )}
@@ -2453,7 +2192,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             </Button>
           )}
           {canInvoice && accountingAvailable && canBill && (
-            <Button variant="outline" size="sm" onClick={() => setShowBill(true)} disabled={isPending}>
+            <Button {...poActionButtonProps(next, 'bill')} size="sm" onClick={() => setShowBill(true)} disabled={isPending}>
               <Receipt className="h-4 w-4 mr-1" />Create Bill
             </Button>
           )}
@@ -2463,7 +2202,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             </Button>
           )}
           {canClose && !editing && (
-            <Button variant="secondary" size="sm" onClick={() => setRetireIntent('close')} disabled={isPending}>
+            <Button {...poActionButtonProps(next, 'close')} size="sm" onClick={() => setRetireIntent('close')} disabled={isPending}>
               <CheckCircle2 className="h-4 w-4 mr-1" />{arrivedQtyTotal > 0 && hasRemaining ? 'Close short' : 'Close PO'}
             </Button>
           )}
@@ -2585,6 +2324,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       )}
 
       {/* Header info */}
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_20rem] xl:items-start">
       <div className="rounded-md border p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-3 text-sm">
           <div>
             <span className="text-muted-foreground">Supplier</span>
@@ -2610,7 +2350,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <span className="text-muted-foreground">Currency</span>
             <p className="font-medium">
               {po.currency} ({sym})
-              {po.currency !== baseCurrency.code && <span className="text-muted-foreground ml-1 text-xs">1 {baseCurrency.code} = {po.fxRateToBase} {sym}</span>}
+              {po.currency !== baseCurrency.code && <span className="text-muted-foreground ml-1 text-xs">1 {baseCurrency.code} = {formatMoneyDecimalString(String(po.fxRateToBase), sym)}</span>}
             </p>
           </div>
           <div>
@@ -2659,6 +2399,17 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
               <p className="mt-0.5 whitespace-pre-wrap">{po.notes}</p>
             </div>
           )}
+          {po.supplierQuote && (
+            <div className="sm:col-span-2 lg:col-span-4" data-testid="po-supplier-quote">
+              <span className="text-muted-foreground">Supplier&apos;s quote</span>
+              {po.supplierQuote.requestedDelivery && (
+                <p className="mt-0.5">Requested delivery {formatCalendarDate(po.supplierQuote.requestedDelivery, { day: 'numeric', month: 'long', year: 'numeric' })}</p>
+              )}
+              {po.supplierQuote.shippingMethod && <p className="mt-0.5">Shipping method: {po.supplierQuote.shippingMethod}</p>}
+              {po.supplierQuote.notes && <p className="mt-0.5 whitespace-pre-wrap break-words">{po.supplierQuote.notes}</p>}
+              {!po.supplierQuote.requestedDelivery && !po.supplierQuote.shippingMethod && !po.supplierQuote.notes && <p className="mt-0.5">Quote received.</p>}
+            </div>
+          )}
           {po.internalNotes && (
             <div className="sm:col-span-2 lg:col-span-4">
               <span className="text-muted-foreground">Internal Notes</span>
@@ -2666,6 +2417,8 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             </div>
           )}
         </div>
+      <PoTimeline po={po} />
+      </div>
 
       {closingTarget && (
         <ShortClosingDialog
@@ -2846,14 +2599,15 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
               </div>
             </details>
           </div>
-          <Table className="min-w-[800px]">
-            <TableHeader className="bg-muted/30">
+          <Table className="sm:min-w-[800px] max-sm:block">
+            <TableHeader className="bg-muted/30 max-sm:hidden">
               <TableRow>
                 <TableHead className="w-12 px-2" />
                 <TableHead className="w-full px-4 text-xs">Product</TableHead>
                 {showBarcodeCol && <TableHead className="px-4 text-xs">Barcode</TableHead>}
                 {showSupplierSkuCol && <TableHead className="px-4 text-xs">Supplier SKU</TableHead>}
                 <TableHead className="px-4 text-xs text-right w-44">Qty</TableHead>
+                <TableHead className="px-4 text-xs text-right w-28">Outstanding</TableHead>
                 {showCosts && <TableHead className="px-4 text-xs text-right w-32">
                   Unit Cost ({sym})
                 </TableHead>}
@@ -2873,15 +2627,15 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                 <TableHead className="px-4 text-xs text-right w-20">Net Received</TableHead>
               </TableRow>
             </TableHeader>
-            <TableBody>
+            <TableBody className="max-sm:block">
               {po.lines.map((line) => (
-                <TableRow key={line.id} className={line.qtyRemaining === 0 && line.qtyReturned === 0 ? 'opacity-60' : ''}>
-                  <TableCell className="w-12 px-2 py-1">
+                <TableRow key={line.id} className={PO_LINE_ROW_CLASS}>
+                  <TableCell className="w-12 px-2 py-1 max-sm:hidden">
                     <ProductThumb productId={line.productId} imageUrl={line.imageUrl} name={line.productName} />
                   </TableCell>
-                  <TableCell className="px-4">
+                  <TableCell className="px-4 max-sm:col-span-3 max-sm:block max-sm:p-0">
                     {/* The name wraps (ProductLink truncates on one line by default), so a long name does not force the table to scroll sideways. */}
-                    <div className="min-w-56">
+                    <div className="min-w-0 sm:min-w-56">
                       <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
                       {line.qtyAwaitingReplacement > 0 && (
                         <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-400">{line.qtyAwaitingReplacement} awaiting replacement</p>
@@ -2899,6 +2653,18 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                         <ShortClosingLineMenu sku={line.sku} onClose={() => setClosingTarget({ lineId: line.id, sku: line.sku, missing: line.qtyToAnnounce, ordered: line.qty })} />
                       )}
                       <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
+                      {po.supplierQuote && line.supplierQuoteLine && (
+                        <>
+                          {line.supplierQuoteLine.requestedQty !== line.supplierQuoteLine.quotedQty && (
+                            <p className="mt-1 w-fit rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900 dark:bg-amber-950 dark:text-amber-200" data-testid="po-line-quote-qty">
+                              Requested {line.supplierQuoteLine.requestedQty} → Quoted {line.supplierQuoteLine.quotedQty}
+                            </p>
+                          )}
+                          {line.supplierQuoteLine.note && (
+                            <p className="mt-0.5 whitespace-pre-wrap break-words text-xs">Supplier: {line.supplierQuoteLine.note}</p>
+                          )}
+                        </>
+                      )}
                       {line.comingLater && (
                         <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-amber-700 dark:text-amber-400" data-testid="po-line-coming-later">
                           Coming later ({Number(line.comingLater.qty)}){line.comingLater.note ? `: ${line.comingLater.note}` : ''}
@@ -2909,9 +2675,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       )}
                     </div>
                   </TableCell>
-                  {showBarcodeCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-barcode">{line.barcode ?? ''}</TableCell>}
-                  {showSupplierSkuCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-supplier-sku">{supplierSkus[line.productId] ?? ''}</TableCell>}
-                  <TableCell className="px-4 text-right tabular-nums whitespace-nowrap">
+                  {showBarcodeCol && <TableCell className={`px-4 font-mono text-xs whitespace-nowrap ${PO_LINE_CELL_CLASS}`} data-label="Barcode" data-testid="po-line-barcode">{line.barcode ?? ''}</TableCell>}
+                  {showSupplierSkuCol && <TableCell className={`px-4 font-mono text-xs whitespace-nowrap ${PO_LINE_CELL_CLASS}`} data-label="Supplier SKU" data-testid="po-line-supplier-sku">{supplierSkus[line.productId] ?? ''}</TableCell>}
+                  <TableCell className={`px-4 text-right tabular-nums whitespace-nowrap ${PO_LINE_CELL_CLASS}`} data-label="Qty">
                     {line.purchaseUnitQty != null ? (
                       <span>
                         <span>{line.purchaseUnitQty} {line.purchaseUnitName}</span>
@@ -2919,7 +2685,10 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       </span>
                     ) : line.qty}
                   </TableCell>
-                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
+                  <TableCell className={`px-4 text-right tabular-nums ${PO_LINE_CELL_CLASS}`} data-label="Outstanding" data-testid="po-line-outstanding">
+                    <PoLineOutstanding ordered={line.qty} arrived={line.qtyArrived} outstanding={line.qtyToReceive} emphasise={canReceive} />
+                  </TableCell>
+                  {showCosts && <TableCell className={`px-4 text-right tabular-nums font-mono text-xs ${PO_LINE_CELL_CLASS}`} data-label={`Unit Cost (${sym})`}>
                     {line.unitCostForeign.toFixed(2)}
                     {line.purchaseUnitQty != null && line.purchaseUnitQty > 0 && (
                       // The net line total over its packs, so a price per piece that does not end (1.55 / 12) still shows the pack price.
@@ -2929,17 +2698,17 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     )}
                   </TableCell>}
                   {showCosts && po.lines.some((l) => l.discountAmount > 0) && (
-                    <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-destructive">
+                    <TableCell className={`px-4 text-right tabular-nums font-mono text-xs text-destructive ${PO_LINE_CELL_CLASS}`} data-label="Discount">
                       {line.discountAmount > 0 ? (line.discountStr ?? formatMoney(-line.discountAmount, sym)) : '—'}
                     </TableCell>
                   )}
                   {showCosts && po.currency !== baseCurrency.code && (
-                    <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-muted-foreground">
+                    <TableCell className={`px-4 text-right tabular-nums font-mono text-xs text-muted-foreground ${PO_LINE_CELL_CLASS}`} data-label="Unit Cost (£)">
                       {baseMoney(line.unitCostBase)}
                     </TableCell>
                   )}
                   {showCosts && (po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
-                    <TableCell className="px-4 text-right tabular-nums font-mono text-xs font-medium">
+                    <TableCell className={`px-4 text-right tabular-nums font-mono text-xs font-medium ${PO_LINE_CELL_CLASS}`} data-label="Gross Cost (£)">
                       {baseMoney(line.grossUnitCostBase)}
                       {po.landedCostFloors.some((floor) => floor.lineId === line.id) && (
                         <span
@@ -2951,7 +2720,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       )}
                     </TableCell>
                   )}
-                  <TableCell className="px-4 text-right tabular-nums text-xs whitespace-nowrap" data-testid="po-line-eta">
+                  <TableCell className={`px-4 text-right tabular-nums text-xs whitespace-nowrap ${PO_LINE_CELL_CLASS}`} data-label="Expected" data-testid="po-line-eta">
                     {line.effectiveDelivery
                       ? formatCalendarDate(line.effectiveDelivery, { day: 'numeric', month: 'short', year: 'numeric' })
                       : '—'}
@@ -2959,7 +2728,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       <span className="ml-1 text-[10px] text-muted-foreground" title="This line has its own date">(line)</span>
                     )}
                   </TableCell>
-                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
+                  {showCosts && <TableCell className={`px-4 text-right tabular-nums font-mono text-xs ${PO_LINE_CELL_CLASS}`} data-label={`Total (${sym})`}>
                     {money(line.totalForeign)}
                     {line.taxRatePercent != null && po.taxRatePercent != null && Math.abs(line.taxRatePercent - po.taxRatePercent) > 0.0001 && (
                       <span className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
@@ -2967,19 +2736,19 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       </span>
                     )}
                   </TableCell>}
-                  <TableCell className="px-4 text-right tabular-nums text-green-700 dark:text-green-400">{line.qtyArrived > 0 ? line.qtyArrived : '—'}</TableCell>
-                  <TableCell className="px-4 text-right tabular-nums text-orange-600 dark:text-orange-400">{line.qtyReturned > 0 ? line.qtyReturned : '—'}</TableCell>
-                  <TableCell className="px-4 text-right tabular-nums">{line.qtyRemaining > 0 ? line.qtyRemaining : '—'}</TableCell>
+                  <TableCell className={`px-4 text-right tabular-nums text-green-700 dark:text-green-400 ${PO_LINE_CELL_CLASS}`} data-label="Received">{line.qtyArrived > 0 ? line.qtyArrived : '—'}</TableCell>
+                  <TableCell className={`px-4 text-right tabular-nums text-orange-600 dark:text-orange-400 ${PO_LINE_CELL_CLASS} ${line.qtyReturned > 0 ? '' : 'max-sm:hidden'}`} data-label="Returned">{line.qtyReturned > 0 ? line.qtyReturned : '—'}</TableCell>
+                  <TableCell className={`px-4 text-right tabular-nums ${PO_LINE_CELL_CLASS} ${line.qtyReturned > 0 ? '' : 'max-sm:hidden'}`} data-label="Net Received">{line.qtyRemaining > 0 ? line.qtyRemaining : '—'}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
-            {showCosts && <tfoot className="border-t bg-muted/30 text-sm">
+            {showCosts && <tfoot className={`border-t bg-muted/30 text-sm ${PO_LINE_FOOT_CLASS}`}>
               {(() => {
                 const hasDiscountCol = po.lines.some((l) => l.discountAmount > 0)
-                // Columns before "Total ({sym})": 5 always present (thumbnail, Product,
-                // Qty, Unit Cost {sym}, Expected) plus each conditional column (Barcode and Supplier SKU when shown). labelSpan must
+                // Columns before "Total ({sym})": 6 always present (thumbnail, Product,
+                // Qty, Outstanding, Unit Cost {sym}, Expected) plus each conditional column (Barcode and Supplier SKU when shown). labelSpan must
                 // equal that count so the amount cell lands under the Total header.
-                const labelSpan = 5 + (showBarcodeCol ? 1 : 0) + (showSupplierSkuCol ? 1 : 0) + (hasDiscountCol ? 1 : 0) + (po.currency !== baseCurrency.code ? 1 : 0) + ((po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) ? 1 : 0)
+                const labelSpan = 6 + (showBarcodeCol ? 1 : 0) + (showSupplierSkuCol ? 1 : 0) + (hasDiscountCol ? 1 : 0) + (po.currency !== baseCurrency.code ? 1 : 0) + ((po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) ? 1 : 0)
                 // Total discount = sum of line discounts + order-level
                 // discount. The stored `subtotalForeign` is already
                 // post-discount; we surface the breakdown for clarity.

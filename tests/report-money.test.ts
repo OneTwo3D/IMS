@@ -35,7 +35,7 @@ test('trailing zeros of a unit cost are trimmed, never below two decimals', () =
 test('a total over several currencies is one line per currency, each with its own symbol', () => {
   const amounts = [{ currency: 'EUR', value: '1200' }, { currency: 'GBP', value: '5' }]
   const html = (node: React.ReactNode) => renderToStaticMarkup(React.createElement('div', null, node))
-  const expected = '<div><span class="block">€1,200.00</span><span class="block">£5.00</span></div>'
+  const expected = '<div><span class="block">1,200.00\u00a0€</span><span class="block">£5.00</span></div>'
   assert.equal(html(reportFooter<unknown>({ kind: 'money', footer: '1205', footerAmounts: amounts }, GBP)), expected)
   assert.equal(html(reportSummaryValue({ kind: 'money', value: '1205', amounts }, GBP)), expected)
 })
@@ -51,7 +51,9 @@ test('bound marks and words stay with their figure, and text without a figure is
 })
 
 test('a foreign amount carries its own currency, never the base symbol', () => {
-  assert.equal(formatReportMoney('1234', reportMoneyCurrency('EUR', GBP)), '€1,234.00')
+  assert.equal(formatReportMoney('1234', reportMoneyCurrency('EUR', GBP)), '1,234.00\u00a0€')
+  assert.equal(formatReportMoney('at most -1200', reportMoneyCurrency('EUR', GBP)), 'at most -1,200.00\u00a0€')
+  assert.equal(formatReportMoney('12 ≥', { symbol: '€' }), '12.00\u00a0€ ≥')
   assert.equal(formatReportMoney('-5', reportMoneyCurrency('USD', GBP)), '-US$5.00')
   assert.equal(formatReportMoney('1000', reportMoneyCurrency('JPY', GBP)), 'JP¥1,000.00')
   assert.equal(formatReportMoney('7', reportMoneyCurrency('GBP', GBP)), '£7.00')

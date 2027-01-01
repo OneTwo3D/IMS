@@ -30,6 +30,8 @@ export type PickerProduct = {
   imageUrl: string | null
   /** The product is a gift card: its order line starts on the No VAT rate. */
   giftCard?: boolean
+  /** The product's "When out of stock" answer: true = "Continue selling". */
+  oversellAllowed?: boolean
 }
 
 export type PickerSearchResult = {
@@ -47,6 +49,7 @@ const PICKER_SELECT = {
   type: true,
   lifecycleStatus: true,
   taxCategory: true,
+  oversellAllowed: true,
   salesPriceBase: true,
   salePriceBase: true,
   salesPriceTaxInclusive: true,
@@ -58,7 +61,7 @@ const PICKER_SELECT = {
 type PickerRow = {
   id: string; sku: string; name: string; type: ProductType; lifecycleStatus: ProductLifecycleStatus; taxCategory: TaxCategory
   salesPriceBase: { toString(): string } | null; salePriceBase: { toString(): string } | null; salesPriceTaxInclusive: boolean
-  giftCard: boolean | null; imageUrl: string | null; parent: { imageUrl: string | null } | null
+  giftCard: boolean | null; oversellAllowed: boolean; imageUrl: string | null; parent: { imageUrl: string | null } | null
 }
 
 /** Prices are the inventory.prices roles' data, exactly as in listProducts: every other role gets null (the price fields are not even selected into the result). */
@@ -75,6 +78,7 @@ function toPickerProduct(row: PickerRow, canSeePrices: boolean): PickerProduct {
     salesPriceTaxInclusive: row.salesPriceTaxInclusive,
     imageUrl: row.imageUrl ?? row.parent?.imageUrl ?? null,
     ...(row.giftCard === true ? { giftCard: true } : {}),
+    oversellAllowed: row.oversellAllowed,
   }
 }
 
