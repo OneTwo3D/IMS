@@ -25,7 +25,7 @@ import {
   type StockCountRow,
 } from '@/app/actions/stock-counts'
 import type { AdjustmentReasonOption } from '@/app/actions/stock'
-import { canAuthorisePost, filterCountsByStatus, RECONCILE_AGAIN_SUFFIX, RECONCILE_FIRST_HINT, type StockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
+import { canAuthorisePost, filterCountsByStatus, parseStockCountListFilter, RECONCILE_AGAIN_SUFFIX, RECONCILE_FIRST_HINT, type StockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
 import {
   VARIANCE_SORTS,
   VARIANCE_TABS,
@@ -56,7 +56,6 @@ const SORT_LABEL: Record<VarianceSort, string> = { DEFAULT: 'Default order', QTY
 
 export function StockCountsClient({
   initialCounts,
-  initialStatusFilter = 'ALL',
   warehouses,
   reasons,
   smallVarianceThreshold,
@@ -68,8 +67,6 @@ export function StockCountsClient({
   rollingSize,
 }: {
   initialCounts: StockCountRow[]
-  /** From the address (`?status=`), so a link can open the list already filtered. */
-  initialStatusFilter?: StockCountListFilter
   warehouses: Warehouse[]
   reasons: AdjustmentReasonOption[]
   smallVarianceThreshold: SmallVarianceThreshold
@@ -107,7 +104,7 @@ export function StockCountsClient({
   const [showNew, setShowNew] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [statusFilter, setStatusFilter] = useState<StockCountListFilter>(initialStatusFilter)
+  const [statusFilter, setStatusFilter] = useResyncedState<StockCountListFilter>(parseStockCountListFilter(searchParams.get('status')))
   const visibleCounts = filterCountsByStatus(counts, statusFilter)
 
   // Called by a row on a successful action (success message, not an error).

@@ -3,6 +3,8 @@ import test, { mock } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
+import { mountClientComponent } from './fixtures/render-client-component'
+
 import { parseDashboardSelection, dashboardSelectionQuery } from '@/lib/domain/dashboard/selection-url'
 import { buildPurchaseOrderListWhere, buildSalesOrderListWhere, normaliseStatuses, SO_STATUSES } from '@/lib/domain/lists/order-list-query'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
@@ -12,6 +14,22 @@ import { OPEN_SALES_STATUSES, salesListHref, WORK_ITEMS, workItemsForRole } from
 import { ROLES } from '@/lib/permissions'
 
 /** The dashboard's "Needs attention" card, the tiles' filters and the period in the address. */
+
+const zeroKpi = {
+  ordersCurrent: 0, ordersComparison: 0, grossSalesCurrent: 0, grossSalesComparison: 0, netSalesCurrent: 0, netSalesComparison: 0,
+  netSalesBoundCurrent: 'exact', netSalesBoundComparison: 'exact', discountsCurrent: 0, refundsCurrent: 0, refundBasisCompleteCurrent: true,
+  refundBasisCompleteComparison: true, avgOrderValue: 0, cogsCurrent: 0, cogsComparison: 0, profitCurrent: 0, profitBoundCurrent: 'exact',
+  marginCurrent: 0, marginComparison: 0, marginBoundCurrent: 'exact', marginBoundComparison: 'exact', profitExcludedOrdersCurrent: 0,
+  profitExcludedOrdersComparison: 0, profitExcludedNetSalesCurrent: 0, profitExcludedNetSalesBoundCurrent: 'exact', shippingCurrent: 0,
+  refundsGrossBasisCurrent: 0, refundsUnknownBasisCurrent: 0, totalProducts: 0, activeProducts: 0, inventoryValue: 0, openPurchaseOrders: 0,
+  openPOValue: 0, pendingSalesOrders: 0, pendingSalesValue: 0, lowStockCount: 0, outOfStockCount: 0, dutyAndFeesCurrent: 0, giftCardsCurrent: 0,
+}
+mock.module('@/components/providers/base-currency-provider', {
+  namedExports: { useBaseCurrency: () => ({ code: 'GBP', symbol: '£', symbolPosition: 'PREFIX' }) },
+})
+mock.module('@/components/providers/timezone-provider', {
+  namedExports: { useFormatDateTime: () => () => '1 Jan 2026', useTimeZone: () => 'UTC' },
+})
 
 const calls: { model: string; method: string; args: { where?: unknown } | undefined }[] = []
 const model = (name: string) => new Proxy({}, {
@@ -112,4 +130,16 @@ test('a chart with no figures in any series is treated as empty', async () => {
   assert.equal(hasSeries([], ['netSales']), false)
   assert.equal(hasSeries([{ netSales: 0, compNetSales: 5 }], ['netSales', 'compNetSales']), true)
   assert.equal(hasSeries([{ value: -2 }], ['value']), true)
+})
+
+test('a period with sales but no margin or cost still draws its charts instead of saying there were no sales', async () => {
+  const { DashboardClient } = await import('@/app/(dashboard)/dashboard/dashboard-client')
+  const point = { label: '1', netSales: 100, compNetSales: 0, cogs: 0, compCogs: 0, marginPct: 0, compMarginPct: 0 }
+  const messages = (orders: number, chartData: object[]) => mountClientComponent(DashboardClient as unknown as (props: unknown) => unknown, {
+    kpi: { ...zeroKpi, ordersCurrent: orders }, chartData, topProducts: [], recentOrders: [], incomingPOs: [],
+    periodLabel: 'P', compLabel: 'C', initialPeriod: 'this_month', initialCompare: 'previous_period', costFiguresVisible: true,
+  }).render().html.split('No sales in this period').length - 1
+  // The Best Sellers list (no rows here) says it once either way; the four charts only with no sales.
+  assert.equal(messages(1, [point]), 1)
+  assert.equal(messages(0, [{ ...point, netSales: 0 }]), 5)
 })

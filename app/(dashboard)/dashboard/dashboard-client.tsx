@@ -237,7 +237,7 @@ function NoSales() {
   return <div className="flex h-56 w-full items-center justify-center text-sm text-muted-foreground">No sales in this period</div>
 }
 
-/** True when any point has a value in one of the series. */
+/** True when any row has a non-zero value under one of the keys. */
 export function hasSeries(rows: readonly object[], keys: readonly string[]): boolean {
   return rows.some((row) => keys.some((key) => Number((row as Record<string, unknown>)[key] ?? 0) !== 0))
 }
@@ -446,6 +446,10 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   }
 
   const bridge = cashBridgeRows(kpi)
+  // "No sales" is about the period's activity, not about what one chart plots: sales at zero margin or zero cost still draw their line.
+  // Refunds alone move net sales without an order. The bridge shows the chosen period only, the other charts the comparison too.
+  const hasSales = kpi.ordersCurrent > 0 || kpi.ordersComparison > 0 || hasSeries(chartData, ['netSales', 'compNetSales'])
+  const hasBridge = kpi.ordersCurrent > 0 || hasSeries(bridge, ['value'])
   const bridgeTooltipFormatter = (value: unknown, _name: unknown, item?: { payload?: { bound?: DerivedFigureBound; deducted?: boolean } }): [string, string] =>
     [cashBridgeTooltipText(Number(value), item?.payload ?? {}, fmtBaseFull), '']
 
@@ -582,7 +586,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {/* Net Sales — bar (current) + line (comparison) */}
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">Net Sales</h2>
-          {!hasSeries(chartData, ['netSales', 'compNetSales']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSales ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <BarChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -611,7 +615,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {costFiguresVisible && (
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">COGS</h2>
-          {!hasSeries(chartData, ['cogs', 'compCogs']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSales ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -643,7 +647,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {costFiguresVisible && (
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">Margin %</h2>
-          {!hasSeries(chartData, ['marginPct', 'compMarginPct']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSales ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -678,7 +682,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {costFiguresVisible && (
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">Cash Bridge</h2>
-          {!hasSeries(bridge, ['value']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasBridge ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <BarChart width={chartWidth} height={224} data={bridge} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
