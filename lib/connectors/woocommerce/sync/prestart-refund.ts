@@ -3,7 +3,8 @@
  *
  * The WooCommerce half of lib/domain/prestart-refunds: it reads the shop and raises one task per refund. NOTHING IS WRITTEN TO THE SHOP, and no stock,
  * cost, invoice, credit note or ledger effect follows. Four places call in, so no single missed delivery hides a refund: the refused order webhook, the
- * two refund webhooks, and a daily read of changed orders that carry refunds. A fifth call warns when a refund is recorded on an order IMS holds as history.
+ * two refund webhooks, and a daily read of changed orders that carry refunds. A fifth call warns when a refund is recorded on an order IMS holds as history;
+ * with `prestart_refund_divert_historical_enabled` also on, the refund sync leaves such a refund to its task instead of recording it.
  *
  * Every function does nothing while the switch is off. The notice functions THROW when the task could not be written, so a caller can keep its error answer.
  */
@@ -12,18 +13,22 @@ import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { wcFetch } from '../api'
 import type { WcFullOrder, WcLineItem, WcRefund } from './types'
 import { mapWcLineItems, readWcGiftCardFlag } from './field-mapping'
+import { refundedOrderLineId } from './refund-line-link'
 import { readOpeningStockCutoff } from './opening-stock-cutoff'
 import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { wcSaleSettledInstant } from './outside-ims-despatch'
 import { WC_KEYSET_OVERLAP_MS, walkWcModifiedKeyset } from './modified-keyset-walk'
 import { wcPartialAdvanceCursor, wcPullCursorCandidate, advancePullCursor } from './read-cursor'
-import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, lockShopRefund, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
-import type { PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, lockShopRefund, prestartRefundTaskIds, retellDivertedPrestartRefundTask, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
+import { fillPrestartRefundLineIds, type PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
 import { readPrestartRefundBookingEnabled } from '@/lib/domain/prestart-refunds/booking'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { openWcCompletionRefusalWhere } from '@/lib/domain/sales/wc-sync-row-families'
 
 export const WC_PRESTART_REFUND_TASKS_SETTING_KEY = 'wc_prestart_refund_tasks_enabled'
+/** OFF (default): a refund of a historical order is recorded as an IMS refund. ON (with the task switch): it gets the task and record, and nothing else. */
+export const PRESTART_REFUND_DIVERT_HISTORICAL_KEY = 'prestart_refund_divert_historical_enabled'
+export const PRESTART_REFUND_DIVERTED_ACTION = 'prestart_refund_diverted'
 /** How far the daily read has read (ISO instant of a shop modification time). Moves only after a read that wrote every task it owed. */
 export const WC_PRESTART_REFUND_CURSOR_KEY = 'wc_prestart_refund_read_cursor'
 export const WC_PRESTART_REFUND_LAST_RUN_KEY = 'wc_prestart_refund_read_last_run_at'
@@ -52,12 +57,17 @@ export async function isWcPrestartRefundTasksEnabled(client: SettingReader = db)
   return row?.value === 'true'
 }
 
+async function isHistoricalRefundDivertEnabled(client: SettingReader): Promise<boolean> {
+  const row = await client.setting.findUnique({ where: { key: PRESTART_REFUND_DIVERT_HISTORICAL_KEY } })
+  return row?.value === 'true' && isWcPrestartRefundTasksEnabled(client)
+}
+
 /** A SKU or order number as the shop gave it, without control characters and bounded. */
 function shopToken(value: unknown): string {
   return typeof value === 'string' || typeof value === 'number' ? String(value).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) : ''
 }
 
-type ShopOrderFacts = Pick<WcFullOrder, 'id' | 'number' | 'currency' | 'date_completed_gmt' | 'date_paid_gmt' | 'date_created_gmt'> & { line_items?: WcLineItem[] }
+export type ShopOrderFacts = Pick<WcFullOrder, 'id' | 'number' | 'currency' | 'date_completed_gmt' | 'date_paid_gmt' | 'date_created_gmt'> & { line_items?: WcLineItem[] }
 
 function refundFacts(order: ShopOrderFacts, refund: WcRefund, salesOrderId?: string): PrestartRefundFacts {
   const amount = String(refund.amount ?? '').trim().replace(/^-/, '')
@@ -76,6 +86,13 @@ function refundFacts(order: ShopOrderFacts, refund: WcRefund, salesOrderId?: str
     neverCompleted: !order.date_completed_gmt,
     ...(salesOrderId ? { salesOrderId } : {}),
   }
+}
+
+/** The order line id the refund line names (`_refunded_item_id`, read as the refund sync reads it); null when it names none (older or hand-made). */
+function namedOrderLineId(line: WcRefund['line_items'][number]): number | null {
+  // Without the meta entry the reader answers the refund line's own id, which is no order line.
+  const id = refundedOrderLineId({ ...line, meta_data: line.meta_data ?? [] })
+  return id !== line.id && Number.isInteger(id) && id <= 2_147_483_647 ? id : null
 }
 
 /** The order line a refund line gives back: WooCommerce names it in `_refunded_item_id`; else the order's lines of the same product. */
@@ -120,6 +137,7 @@ async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<Pre
         orderedQuantity: ordered.length === 1 ? Number(ordered[0]!.quantity) : null,
         orderQuantityLimit: orderedOfProduct(order, shopToken(line.sku), ordered),
         productId: product?.id ?? null,
+        externalLineItemId: namedOrderLineId(line),
         isGiftCard: said ?? product?.giftCard === true,
         isKit: product?.type === 'KIT',
       }
@@ -236,6 +254,80 @@ async function writeTasks(order: ShopOrderFacts, refunds: readonly WcRefund[], o
   return created
 }
 
+/** The IMS order of a shop order, when it is held only as history (lib/analytics/historical-orders.ts: marked, never shipped, no cost, no despatch owed). */
+async function findHistoricalOrder(client: typeof db, externalOrderId: number | string): Promise<{ id: string } | null> {
+  const order = await client.salesOrder.findFirst({
+    where: { shoppingLinks: { some: { connector: CONNECTOR, externalOrderId: String(externalOrderId) } } },
+    select: { id: true, ...HISTORICAL_ORDER_MARKER_SELECT, lines: { select: { cogsBase: true } } },
+  })
+  if (!order?.outsideImsFulfilmentAt) return null
+  const owed = await client.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: order.id }, select: { id: true } })
+  return isHistoricalOrder(order, new Set(owed ? [order.id] : [])) ? { id: order.id } : null
+}
+
+/**
+ * LEAVE A REFUND OF A HISTORICAL ORDER TO ITS TASK (switch `prestart_refund_divert_historical_enabled`, off by default). True: the task and record are
+ * written and the caller must record NOTHING, so no credit note is asked for and no stock or money moves. The record keeps the mark, so a later delivery
+ * answers the same even with the switch off again: a person may already have booked the goods from the task. False: the refund is handled as always (the
+ * switch is off, the order is not held as history, or it was not sent before IMS started). THROWS when it cannot tell or cannot write: the caller must
+ * then record nothing either, and try again.
+ */
+export async function divertHistoricalShopRefund(externalOrderId: number, shopRefund: WcRefund, client: typeof db = db, listedOrder?: ShopOrderFacts): Promise<boolean> {
+  const shopRefundId = String(shopRefund.id)
+  const key = { connector_externalRefundId: { connector: CONNECTOR, externalRefundId: shopRefundId } }
+  if ((await client.prestartRefund.findUnique({ where: key, select: { divertedAt: true } }))?.divertedAt) return true
+  if (!(await isHistoricalRefundDivertEnabled(client))) return false
+  const order = await findHistoricalOrder(client, externalOrderId)
+  if (!order) return false
+  const shopOrder = listedOrder ?? await readShopOrder(externalOrderId)
+  if (gateFor(shopOrder, shopRefund, await readOpeningStockCutoff()) !== 'ORDER_BEFORE_START') return false
+  const facts: PrestartRefundFacts = { ...refundFacts(shopOrder, shopRefund, order.id), diverted: true }
+  const input = await recordInput(shopOrder, shopRefund)
+  await insertPrestartRefundTask(client, 'ORDER_BEFORE_START', facts, input)
+  await client.$transaction(async (tx) => {
+    await lockShopRefund(tx, shopRefundId)
+    const { count } = await tx.prestartRefund.updateMany({ where: { connector: CONNECTOR, externalRefundId: shopRefundId, divertedAt: null }, data: { divertedAt: new Date() } })
+    if (count === 0) return
+    await fillPrestartRefundLineIds(tx, shopRefundId, input)
+    await retellDivertedPrestartRefundTask(tx, shopRefundId, order.id)
+    await logActivityInTransaction(tx, {
+      userId: null,
+      entityType: 'SALES_ORDER',
+      entityId: order.id,
+      action: PRESTART_REFUND_DIVERTED_ACTION,
+      tag: 'sync',
+      description: `Shop refund ${shopRefundId}${facts.amount ? ` (${facts.currency ? `${facts.currency} ` : ''}${facts.amount})` : ''} of order ${facts.orderNumber} is not recorded as an IMS refund: the order was sent before IMS started. IMS booked no stock and asks for no credit note. Answer its task under Sync > Exceptions.`,
+      metadata: { externalRefundId: shopRefund.id, externalOrderId },
+    })
+  })
+  return true
+}
+
+/**
+ * The daily read's second try for an order IMS holds as history: a refund the delivery could not leave to its task (it could not be written, or no delivery
+ * came) goes through the refund sync again. Only refunds of orders sent before IMS started, neither recorded nor left to a task yet. Throws on a failure that
+ * a later run can clear, which holds the read's cursor.
+ */
+async function retryHeldHistoricalRefunds(order: ShopOrderFacts & Pick<WcFullOrder, 'refunds'>, openingStockCutoff: Date, signal: AbortSignal): Promise<void> {
+  const ids = (order.refunds ?? []).map((refund) => refund.id)
+  const settled = wcSaleSettledInstant(order)
+  if (ids.length === 0 || !settled || settled.getTime() >= openingStockCutoff.getTime()) return
+  if (!(await isHistoricalRefundDivertEnabled(db)) || !(await findHistoricalOrder(db, order.id))) return
+  // soft-delete exception (identity check): a deleted refund was recorded once and must never be applied again.
+  const recorded = await db.salesOrderRefund.findMany({ where: { externalRefundId: { in: ids } }, select: { externalRefundId: true } })
+  const diverted = await db.prestartRefund.findMany({ where: { connector: CONNECTOR, externalRefundId: { in: ids.map(String) }, divertedAt: { not: null } }, select: { externalRefundId: true } })
+  const done = new Set([...recorded.map((row) => String(row.externalRefundId)), ...diverted.map((row) => row.externalRefundId)])
+  const owed = ids.filter((id) => !done.has(String(id)))
+  if (owed.length === 0) return
+  const { syncWcRefund } = await import('./refund-sync')
+  for (const refund of await readNamedShopRefunds(order.id, owed, signal)) {
+    // Made before the opening stock was counted: not this route's, and left as it always was.
+    if (gateFor(order, refund, openingStockCutoff) !== 'ORDER_BEFORE_START') continue
+    const result = await syncWcRefund(order.id, refund, { prestartShopOrder: order })
+    if (result.outcome === 'retryable-failure') throw new Error(result.error ?? `Refund ${refund.id} could not be left to its task`)
+  }
+}
+
 /**
  * A refund was recorded on an order IMS holds as history: every unit is counted as cancelled before sending, so no stock comes back and nothing else says so.
  * Raise its task when one is owed. Returns whether this call made it; throws when it cannot tell or cannot write. The database is asked first, so a refund
@@ -249,13 +341,8 @@ async function raiseHistoricalRefundTask(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if ((await prestartRefundTaskIds(client, [String(shopRefundId)])).size > 0) return false
-  const order = await client.salesOrder.findFirst({
-    where: { shoppingLinks: { some: { connector: CONNECTOR, externalOrderId: String(externalOrderId) } } },
-    select: { id: true, ...HISTORICAL_ORDER_MARKER_SELECT, lines: { select: { cogsBase: true } } },
-  })
-  if (!order?.outsideImsFulfilmentAt) return false
-  const owed = await client.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: order.id }, select: { id: true } })
-  if (!isHistoricalOrder(order, new Set(owed ? [order.id] : []))) return false
+  const order = await findHistoricalOrder(client, externalOrderId)
+  if (!order) return false
   const cancelled = await client.salesOrderRefundLine.findFirst({
     where: { bookedUnshippedQty: { gt: 0 }, refund: { orderId: order.id, externalRefundId: shopRefundId, deletedAt: null } },
     select: { id: true },
@@ -378,7 +465,7 @@ async function writeMissingRecords(sweep: Sweep): Promise<boolean> {
       }
       await insertPrestartRefundTask(db, gate, facts, {
         connector: CONNECTOR, saleSettledOn: null,
-        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, orderQuantityLimit: null, productId: null, isGiftCard: false, isKit: false })),
+        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, orderQuantityLimit: null, productId: null, externalLineItemId: null, isGiftCard: false, isKit: false })),
       })
     })
     if (!done) return false
@@ -584,6 +671,7 @@ async function readOrdersWithRefunds(
       try {
         const notice = await noticeUnheldShopOrderRefunds(order.id, { order, signal, refundIds: order.refunds?.length ? order.refunds.map((refund) => refund.id) : undefined })
         result.created += notice.created
+        if (!notice.applies) await retryHeldHistoricalRefunds(order, openingStockCutoff, signal)
       } catch (error) {
         if (signal.aborted) { stopped = true; return skip(order) }
         result.errors.push(`order ${order.id}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 240))

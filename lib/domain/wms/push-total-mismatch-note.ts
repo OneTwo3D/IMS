@@ -1,5 +1,7 @@
+import { formatIntlMoney } from '@/lib/money-symbol'
+
 /**
- * The text the exceptions page shows above the mismatch list. Single-sourced here (a dependency-free file, so the
+ * The text the exceptions page shows above the mismatch list. Single-sourced here (it imports only the import-free symbol rule, so the
  * client page can import it without pulling in the Decimal/Prisma runtime) so the page and the guard
  * cannot drift apart. It states only what the flag proves: the order WAS pushed (the
  * flag is written after a successful push) and that one of the two checks found figures that disagree. It does not say which side is
@@ -25,9 +27,9 @@ export function formatMismatchAmount(minorUnitsAmount: number, currency: string,
 function formatExact(minorUnitsAmount: number, currency: string, decimals: number): string {
   const scaled = minorUnitsAmount / 10 ** decimals
   try {
-    return scaled.toLocaleString('en-GB', {
+    return formatIntlMoney(new Intl.NumberFormat('en-GB', {
       style: 'currency', currency, minimumFractionDigits: decimals, maximumFractionDigits: decimals,
-    })
+    }), scaled)
   } catch {
     // An order row with no usable currency code must not break the whole exceptions page.
     return `${scaled.toFixed(decimals)} (currency unknown)`

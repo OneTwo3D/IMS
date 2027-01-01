@@ -27,8 +27,10 @@ mock.module('@/lib/auth/server', {
     freshAuthFailureResult: () => null,
   },
 })
-mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => undefined, pushProductMetadata: async () => ({ success: true }) } })
-mock.module('@/lib/fulfillment/backorder-allocator', { namedExports: { allocateBackordersForProducts: async () => undefined } })
+/** What the follow-ups of a stock adjustment asked for. */
+const followUps = { pushed: [] as string[], allocated: [] as string[] }
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async (ids: string[]) => { followUps.pushed.push(...ids) }, pushProductMetadata: async () => ({ success: true }) } })
+mock.module('@/lib/fulfillment/backorder-allocator', { namedExports: { allocateBackordersForProducts: async (ids: string[]) => { followUps.allocated.push(...ids) } } })
 
 const BOOKING = 'prestart_refund_booking_enabled'
 const MASTER = 'prestart_refund_ims_is_master'
@@ -145,7 +147,7 @@ async function world(t: { after: (fn: () => Promise<void>) => void }, options: {
           sku: line.sku ?? '', name: 'thing', refundedQuantity: line.qty ?? 1, orderedQuantity: line.ordered === undefined ? null : line.ordered,
           // A record with its order read: the limit is the order's total of the product. `limit: null` is a record made without the order.
           orderQuantityLimit: line.limit === undefined ? (line.ordered ?? 100) : line.limit,
-          productId: line.productId ?? null, isGiftCard: line.giftCard === true, isKit: false,
+          productId: line.productId ?? null, externalLineItemId: null, isGiftCard: line.giftCard === true, isKit: false,
         })),
       },
     )
@@ -456,6 +458,72 @@ test('[db] a kit books its components by today\'s recipe and never itself; a war
   assert.deepEqual([done.success, done.success && done.closed], [true, true], JSON.stringify(done))
   assert.deepEqual([await w.onHand(bolt.id, thirdParty.id), await w.onHand(nut.id, quarantine.id)], [8, 3])
   assert.equal((await w.movements(kit.id)).length, 0)
+})
+
+test('[db] a gift card inside a refunded kit is neither offered nor booked; a kit of only gift cards books nothing', { skip }, async (t) => {
+  const w = await world(t)
+  const place = await w.warehouse()
+  const bolt = await w.product('BOLT')
+  const card = await w.product('CARD', { giftCard: true })
+  const kit = await w.product('KIT', { type: 'KIT' })
+  const cardsOnly = await w.product('CARDKIT', { type: 'KIT' })
+  await w.db.productComponent.createMany({ data: [{ productId: kit.id, componentId: bolt.id, qty: 4 }, { productId: kit.id, componentId: card.id, qty: 1 }, { productId: cardsOnly.id, componentId: card.id, qty: 1 }] })
+  await w.layer(bolt.id, place.id, 1, '1')
+  await w.layer(card.id, place.id, 1, '1')
+  const rec = await w.record([{ productId: kit.id, sku: kit.sku, ordered: 1 }, { productId: cardsOnly.id, sku: cardsOnly.sku, ordered: 1 }])
+  const [kitLine, cardLine] = rec.lines.map((line) => line.id)
+  const form = await w.booking.loadPrestartRefundBookingForm(w.db, rec.id, { showCosts: false })
+  assert.deepEqual(form!.lines.map((line) => [line.kind, line.items.map((item) => item.productId)]), [['kit', [bolt.id]], ['no_stock', []]])
+
+  const later = { lineId: cardLine, answer: 'LATER' }
+  const asPart = await w.book(rec.id, [{ lineId: kitLine, answer: 'CAME_BACK', items: [{ productId: card.id, warehouseId: place.id, quantity: '1' }] }, later])
+  assert.match(asPart.success ? 'booked' : asPart.error, /not part of this line/)
+  const booked = await w.book(rec.id, [{ lineId: kitLine, answer: 'CAME_BACK', items: [{ productId: bolt.id, warehouseId: place.id, quantity: '4' }] }, later])
+  assert.ok(booked.success, JSON.stringify(booked))
+  assert.deepEqual([(await w.movements(bolt.id)).length, (await w.movements(card.id)).length], [1, 0])
+})
+
+test('[db] a kit line shows which parts are booked, never a sum of them', { skip }, async (t) => {
+  const w = await world(t, { master: true })
+  const place = await w.warehouse()
+  const bolt = await w.product('BOLT')
+  const nut = await w.product('NUT')
+  const kit = await w.product('KIT', { type: 'KIT' })
+  const other = await w.product('A')
+  await w.db.productComponent.createMany({ data: [{ productId: kit.id, componentId: bolt.id, qty: 4 }, { productId: kit.id, componentId: nut.id, qty: 2 }] })
+  for (const item of [bolt, nut, other]) await w.layer(item.id, place.id, 1, '1')
+  // A second line left for later keeps the task open, so the form is still shown.
+  const rec = await w.record([{ productId: kit.id, sku: kit.sku, qty: 2, ordered: 2 }, { productId: other.id, sku: other.sku, qty: 2 }])
+  const [kitLine, otherLine] = rec.lines.map((line) => line.id)
+  const shown = async () => (await w.actions.getPrestartRefundBookingForm(rec.id))!.lines.map((line) => [line.progress, line.done])
+  assert.deepEqual(await shown(), [['no parts booked', false], ['booked 0', false]])
+  const done = await w.book(rec.id, [
+    { lineId: kitLine, answer: 'CAME_BACK', items: [{ productId: bolt.id, warehouseId: place.id, quantity: '8' }, { productId: nut.id, warehouseId: place.id, quantity: '4' }] },
+    { lineId: otherLine, answer: 'LATER' },
+  ])
+  assert.ok(done.success, JSON.stringify(done))
+  assert.deepEqual(await shown(), [[`parts booked: 8 x ${bolt.sku}, 4 x ${nut.sku}`, true], ['booked 0', false]])
+})
+
+test('[db] a submission repeated after a stop right after its commit still runs the follow-ups, books nothing more, and may run them twice', { skip }, async (t) => {
+  const w = await world(t)
+  const place = await w.warehouse()
+  const item = await w.product('A')
+  await w.layer(item.id, place.id, 1, '1')
+  const rec = await w.record([{ productId: item.id, sku: item.sku }])
+  const token = randomUUID()
+  const input = { recordId: rec.id, token, externalReturnNumber: 'R1', returnDate: '2026-12-29', lines: [{ lineId: rec.lines[0]!.id, answer: 'CAME_BACK' as const, items: [{ productId: item.id, warehouseId: place.id, quantity: '1' }] }] }
+  // The first attempt commits and stops there: nothing after it ran.
+  const first = await w.booking.bookPrestartRefund(w.db, input, { userId: w.user.id, openingStockCutoff: new Date('2026-12-19T00:00:00Z') })
+  assert.ok(first.success && !first.replayed, JSON.stringify(first))
+  for (let attempt = 0; attempt < 2; attempt++) {
+    followUps.pushed.length = 0
+    followUps.allocated.length = 0
+    assert.deepEqual(await w.actions.bookPrestartRefundAction(input), { success: true })
+    assert.deepEqual([followUps.pushed, followUps.allocated], [[item.id], [item.id]])
+  }
+  assert.equal((await w.movements(item.id)).length, 1)
+  assert.equal(await w.onHand(item.id, place.id), 1)
 })
 
 test('[db] gift card, unmatched and non-stock lines; answers that book nothing close the task with the right outcome', { skip }, async (t) => {

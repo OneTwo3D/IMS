@@ -64,6 +64,6 @@ test('the dashboard page redirects a SUPPLIER to the portal without reading dash
   role = 'SUPPLIER'
   dashboardCalls = 0
   const { default: DashboardPage } = await import('@/app/(dashboard)/dashboard/page')
-  assert.equal(await redirectTarget(() => DashboardPage()), '/supplier/rfqs')
+  assert.equal(await redirectTarget(() => DashboardPage({ searchParams: Promise.resolve({}) })), '/supplier/rfqs')
   assert.equal(dashboardCalls, 0, 'the dashboard query must not run for a supplier')
 })

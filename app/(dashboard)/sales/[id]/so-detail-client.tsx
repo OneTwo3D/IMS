@@ -86,7 +86,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { assertPaymentRegistrationNeverExistedAction } from '@/app/actions/payment-registration-assertion'
 import { hasPermission } from '@/lib/permissions'
-import { formatMoney } from '@/lib/utils'
+import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { getTrackingUrl } from '@/lib/tracking'
 import { countryName, formatCountryDisplay } from '@/lib/countries'
 import { businessDateYmd } from '@/lib/business-date'
@@ -2212,16 +2212,16 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs sm:grid-cols-3">
             {so.wooDutyTax.iossNumber && <div><dt className="text-muted-foreground">IOSS number</dt><dd className="font-mono">{so.wooDutyTax.iossNumber}</dd></div>}
             {so.wooDutyTax.deliveryTerm && <div><dt className="text-muted-foreground">Delivery term</dt><dd className="font-mono">{so.wooDutyTax.deliveryTerm}</dd></div>}
-            {so.wooDutyTax.dutyComponent && <div><dt className="text-muted-foreground">Duty</dt><dd className="font-mono">{sym}{so.wooDutyTax.dutyComponent}</dd></div>}
-            {so.wooDutyTax.taxComponent && <div><dt className="text-muted-foreground">Import VAT</dt><dd className="font-mono">{sym}{so.wooDutyTax.taxComponent}</dd></div>}
-            {so.wooDutyTax.handlingComponent && <div><dt className="text-muted-foreground">Handling fee (in duty)</dt><dd className="font-mono">{sym}{so.wooDutyTax.handlingComponent}</dd></div>}
+            {so.wooDutyTax.dutyComponent && <div><dt className="text-muted-foreground">Duty</dt><dd className="font-mono">{formatMoneyDecimalString(so.wooDutyTax.dutyComponent, sym)}</dd></div>}
+            {so.wooDutyTax.taxComponent && <div><dt className="text-muted-foreground">Import VAT</dt><dd className="font-mono">{formatMoneyDecimalString(so.wooDutyTax.taxComponent, sym)}</dd></div>}
+            {so.wooDutyTax.handlingComponent && <div><dt className="text-muted-foreground">Handling fee (in duty)</dt><dd className="font-mono">{formatMoneyDecimalString(so.wooDutyTax.handlingComponent, sym)}</dd></div>}
           </dl>
           {so.lines.some((l) => l.wcCustomsUnitValue != null) && (
             <div className="mt-2 text-xs">
               <p className="text-muted-foreground">Customs value per unit (set in WooCommerce)</p>
               <ul className="font-mono">
                 {so.lines.filter((l) => l.wcCustomsUnitValue != null).map((l) => (
-                  <li key={l.id}>{l.sku || l.description}: {sym}{l.wcCustomsUnitValue}</li>
+                  <li key={l.id}>{l.sku || l.description}: {formatMoneyDecimalString(l.wcCustomsUnitValue!, sym)}</li>
                 ))}
               </ul>
             </div>

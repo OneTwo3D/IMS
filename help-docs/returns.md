@@ -45,13 +45,30 @@ Open **Show the refund record** on the task. Under **Book what came back**, choo
 - For a kit, booking more of a part than today's recipe gives for the kits refunded also needs that tick: the recipe may have changed since the sale, so IMS cannot refuse it outright.
 - **Kits** are booked as their components, by today's recipe, which may have changed since the sale: correct the quantities (0 leaves a part out). A kit line is booked once.
 - **A line IMS could not match to a product:** enter the SKU of the product that came back.
-- **Gift cards** and non-stock items are never booked.
-- **While Qoblex holds the stock** (the default), Qoblex books the return first. Enter its return number, its date and the warehouse it went into. The stock journal takes that date: a return dated before IMS took over the Xero journals is not sent to Xero, because Qoblex posted it. A return dated before the opening stock was counted is already in IMS and cannot be booked. A return dated on the counting day itself cannot be booked from the task either, because IMS cannot tell whether the count included it: compare with the count, then close the task with **Already corrected** if it was included, or add it with a stock adjustment and close with **Goods booked in by hand**.
+- **Gift cards** and non-stock items are never booked. A gift card that is part of a kit is not offered with the kit's other parts; check that the card was cancelled.
+- **While Qoblex holds the stock** (the default), Qoblex books the return first. Enter its return number, its date and the warehouse it went into. The stock journal takes that date: a return dated before IMS took over the Xero journals is not sent to Xero, because Qoblex posted it. A return dated before the opening stock was counted is already in IMS and cannot be booked. A return dated on the counting day itself cannot be booked from the task either, because IMS cannot tell whether the count included it: compare with the count, then close the task with **Already corrected** if it was included, or add it with a stock adjustment and close with **Goods booked in by hand**. That hand adjustment posts its own journal, dated today: **first check that Qoblex has not already posted one for the same return**, or Xero has it twice.
 - **Once IMS is the stock master** (`prestart_refund_ims_is_master`, same command), the Qoblex fields are gone, the warehouse starts at the default return warehouse, and the journal is dated today.
 - **Credit note:** IMS makes none for these refunds. Xeroom makes it while it is installed; after that finance makes it by hand in Xero.
 - **A booking that was wrong** is corrected with an opposite stock adjustment; the movement itself cannot be edited.
 - **A refund deleted in the shop:** the daily check closes an open task as **Refund deleted in the shop**. If goods are already booked from it, the task stays open and no more can be booked from it: check what was booked, correct it with a stock adjustment if it is wrong (IMS reverses nothing), then close the task with its buttons. If the shop has the refund again at a later check, booking is possible again. A deletion after the task was closed is not noticed.
 - Booking needs the sync permission, the stock adjust permission and a recent sign-in. Tasks for orders that should be imported, or raised while the opening-stock date was missing, cannot be booked from.
+
+### Partial refunds of orders held as history (off by default)
+
+A partial refund can make IMS take an old order in as **history** (no stock, no cost). By default the refund is then recorded on the order like any refund: no stock comes back, and IMS asks for a credit note for an invoice it did not make.
+
+> An administrator changes that with `npm run settings:set -- --key prestart_refund_divert_historical_enabled --value true --by "<name>" --reason "<why>" --yes --confirm-admin`. It needs the task switch above.
+
+With it on, a shop refund of such an order (sent before IMS started, refunded after the opening stock was counted) is **not recorded on the order**. It gets the same task and refund record, IMS asks for no credit note, and the order page lists it under **Shop refunds not recorded in IMS**. So the order does not show as refunded in IMS and IMS reports do not deduct the refund. Refunds already recorded on such orders stay as they are. An order IMS itself despatched (a shipped shipment or a booked cost) is not affected. A refund left to its task is never recorded later, also when the switch is turned off again.
+
+### Turning the switches on
+
+Turn them on in this order. All are off by default.
+
+1. `wc_prestart_refund_tasks_enabled`: refunds are listed as tasks. Nothing is booked.
+2. Add the adjustment reason (see below), then `prestart_refund_booking_enabled`: the goods can be booked from a task.
+3. `prestart_refund_divert_historical_enabled`: refunds of historical orders get a task and no credit note. It must be on before IMS ever makes sales credit notes itself.
+4. `prestart_refund_ims_is_master`: only when Qoblex is made read-only, after every open task is closed.
 
 ## What is not built yet
 

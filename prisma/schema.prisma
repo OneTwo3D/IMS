@@ -7976,6 +7976,8 @@ model PrestartRefund {
   closedAt            DateTime?           @map("closed_at")
   /// Set when the shop no longer has the refund after goods were booked from it: nothing more is booked. Cleared if the shop has it again.
   shopDeletedAt       DateTime?           @map("shop_deleted_at")
+  /// Set when the refund of an order held only as history was left to the task instead of being recorded as an IMS refund. It stays so.
+  divertedAt          DateTime?           @map("diverted_at")
   createdAt           DateTime            @default(now()) @map("created_at")
 
   lines PrestartRefundLine[]
@@ -7997,6 +7999,8 @@ model PrestartRefundLine {
   orderQuantityLimit Decimal? @map("order_quantity_limit") @db.Decimal(12, 4)
   /// The IMS product the line matched when the record was written. Null: not matched.
   productId        String?  @map("product_id")
+  /// The shop's id of the order line this refunds, when the refund names it (matches `SalesOrderLine.externalLineItemId`). Null: not named.
+  externalLineItemId Int?   @map("external_line_item_id")
   isGiftCard       Boolean  @default(false) @map("is_gift_card")
   isKit            Boolean  @default(false) @map("is_kit")
 

@@ -4,12 +4,13 @@ Sales orders track customer purchases from creation through to allocation, multi
 
 ## Sales Order List
 
-The sales order list is a paged overview of all orders (50 per page). Search, the status filter and the page number are in the address, so a filtered view can be bookmarked or shared, and the line above the table says "Showing 1-50 of N sales orders".
+The sales order list is a paged overview of all orders (50 per page). Search, the filters, the sort and the page number are in the address, so a view survives reload and Back and can be bookmarked or shared, and the line above the table says "Showing 1-50 of N sales orders".
 
 - **Search** looks across **every** order in the database, not just the newest ones: order number, the storefront's order number, customer name, customer email, tracking number (on the order or any shipment) and the SKU of any line. Press nothing; the list updates a moment after you stop typing.
 - **A search always includes Completed, Delivered and archived orders.** An archived order carries an **Archived** badge.
 - **Hide completed** (ticked by default) keeps finished work out of the everyday list, and the line above the table says how many Completed and Delivered orders that hides. Untick it to see them. Choosing **Completed** or **Delivered** in the status filter shows them too.
 - **Include archived** shows orders that data retention has archived (old Completed and Delivered orders). Archiving only hides an order from the default list; it is still searchable, and it changes nothing a report counts.
+- **Sort** by clicking a column heading: **Order**, **Customer**, **Status**, **Total** (compared in your base currency), **Warehouse**, **Created**, **Items**, **Shipped**, **Payment** or **Shipping**. Click the same heading again to reverse it; the arrow shows which column and direction is in use. The sort covers the whole list, not only the page shown, and starts again at page 1. The list opens newest first. On a phone, use the **Sort** list above the orders. Other columns cannot be sorted.
 - **Filter by status** to focus on orders at a specific stage
 - **Filter by invoicing** — the **Invoicing** filter shows orders that are **Not invoiced**, **Partially invoiced** or **Fully invoiced** (pick one or several). It is separate from the status filter and combines with it. Picking an invoicing state includes Completed and Delivered orders, because a shipped order that was never invoiced is exactly what it is for; archived orders stay hidden unless you tick **Include archived**. See [Invoicing state](#invoicing-state).
 - **Quotes tab** — the **Quotes** button above the search shows only quotations (see [Quotations](#quotations)); **All orders** goes back. A quote carries a **Quote** badge, and an **Expired** badge once its validity date has passed.

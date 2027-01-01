@@ -168,6 +168,16 @@ export function normaliseProductSearchFilters(input: {
 
 export type StockCountListFilter = 'ALL' | 'DRAFT' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
 
+/** The database side of the list's status filter, used by the dashboard's count and by the list's read. */
+export function stockCountStatusWhere(status: Exclude<StockCountListFilter, 'ALL'>): { status: Exclude<StockCountListFilter, 'ALL'> } {
+  return { status }
+}
+
+/** The list address's `status` value; anything unknown shows everything. */
+export function parseStockCountListFilter(value: string | null | undefined): StockCountListFilter {
+  return value === 'DRAFT' || value === 'IN_PROGRESS' || value === 'COMPLETED' || value === 'CANCELLED' ? value : 'ALL'
+}
+
 export function filterCountsByStatus<T extends { status: StockCountStatusValue }>(counts: T[], filter: StockCountListFilter): T[] {
   return filter === 'ALL' ? counts : counts.filter((c) => c.status === filter)
 }

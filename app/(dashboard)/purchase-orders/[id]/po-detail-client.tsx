@@ -64,7 +64,7 @@ import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatCalendarDate } from '@/lib/format-datetime'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
-import { formatMoney } from '@/lib/utils'
+import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
 import { PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
 import { PoFormDialog } from '../po-form'
@@ -2350,7 +2350,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <span className="text-muted-foreground">Currency</span>
             <p className="font-medium">
               {po.currency} ({sym})
-              {po.currency !== baseCurrency.code && <span className="text-muted-foreground ml-1 text-xs">1 {baseCurrency.code} = {po.fxRateToBase} {sym}</span>}
+              {po.currency !== baseCurrency.code && <span className="text-muted-foreground ml-1 text-xs">1 {baseCurrency.code} = {formatMoneyDecimalString(String(po.fxRateToBase), sym)}</span>}
             </p>
           </div>
           <div>

@@ -138,3 +138,21 @@ test('a 1-character search runs no substring scan and tells the page the text is
   assert.equal(po.queryTooShort, true)
   for (const q of queries) assert.ok(!JSON.stringify(q.args).includes('contains'), `${q.model}.${q.op} has no substring scan`)
 })
+
+test('getSalesOrders sorts in the database from an allow-list, breaking ties by id', async () => {
+  currentRole = 'ADMIN'
+  countResult = 120
+  const { getSalesOrders } = await import('@/app/actions/sales')
+  const orderBy = async (params: Record<string, unknown>) => {
+    queries.length = 0
+    await getSalesOrders(params)
+    return argOf(find('salesOrder', 'findMany')[0]).orderBy
+  }
+  const newest = [{ createdAt: 'desc' }, { id: 'desc' }]
+  assert.deepEqual(await orderBy({}), newest)
+  assert.deepEqual(await orderBy({ sort: 'total', dir: 'asc', page: 2 }), [{ totalBase: 'asc' }, ...newest])
+  assert.deepEqual(await orderBy({ sort: 'customer' }), [{ customerName: { sort: 'asc', nulls: 'last' } }, ...newest])
+  // Anything not on the list, whatever it looks like, is newest first.
+  assert.deepEqual(await orderBy({ sort: 'internalNotes', dir: 'asc' }), [{ createdAt: 'asc' }, { id: 'asc' }])
+  assert.deepEqual(await orderBy({ sort: '__proto__', dir: 'sideways' }), newest)
+})

@@ -4,6 +4,7 @@
  * words and sorts the findings for the notification and for the list on the Sync Exceptions page.
  */
 
+import { formatIntlMoney } from '@/lib/money-symbol'
 import { XERO_CONNECTION_MISSING_CODE, XERO_CONNECTION_MISSING_SENTENCE } from './ledger-not-compared'
 
 /** One plain sentence per finding code that can be critical. tests/cron/nightly-check-notification.test.ts fails when a report gains a code without one. */
@@ -123,7 +124,7 @@ export function xeroComparisonOf(finding: { code: string; details: unknown }): X
 
 export function moneyText(value: number, currency: string): string {
   const number = { minimumFractionDigits: 2, maximumFractionDigits: 2 }
-  if (/^[A-Z]{3}$/.test(currency)) return new Intl.NumberFormat('en-GB', { style: 'currency', currency, ...number }).format(value)
+  if (/^[A-Z]{3}$/.test(currency)) return formatIntlMoney(new Intl.NumberFormat('en-GB', { style: 'currency', currency, ...number }), value)
   return new Intl.NumberFormat('en-GB', number).format(value)
 }
 

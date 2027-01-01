@@ -18,6 +18,8 @@ export type PrestartRefundRecordLine = {
   /** All the order's units of this product, over however many lines: the booking ceiling. Null when the order was not read. */
   orderQuantityLimit: number | null
   productId: string | null
+  /** The shop's id of the refunded order line, when the refund names it. Null: not named, never guessed here. */
+  externalLineItemId: number | null
   isGiftCard: boolean
   isKit: boolean
 }
@@ -46,6 +48,20 @@ const dateOnly = (value: string | null): Date | null => {
 }
 /** A quantity the column (12,4) can hold; anything else is not a quantity of goods. */
 const fits = (value: number | null): value is number => value !== null && Number.isFinite(value) && value > 0 && value < 1e8
+
+/** The input lines the record holds, in line-number order. */
+const storedLines = (input: PrestartRefundRecordInput) => input.lines.filter((line) => fits(line.refundedQuantity))
+
+/** Give a record made before line ids were stored the ids its refund names. Only a line that is the same as the refund's line, and has none yet. */
+export async function fillPrestartRefundLineIds(tx: Prisma.TransactionClient, shopRefundId: string, input: PrestartRefundRecordInput): Promise<void> {
+  for (const [index, line] of storedLines(input).entries()) {
+    if (line.externalLineItemId === null) continue
+    await tx.prestartRefundLine.updateMany({
+      where: { record: { connector: input.connector, externalRefundId: shopRefundId }, lineNo: index + 1, sku: line.sku, refundedQuantity: line.refundedQuantity, externalLineItemId: null },
+      data: { externalLineItemId: line.externalLineItemId },
+    })
+  }
+}
 
 /** The outcome and person of a close made before the refund had a record (the activity log is the only note of it). */
 async function closeFromActivity(tx: Prisma.TransactionClient, shopRefundId: string): Promise<{ closeOutcome: string | null; closedByUserId: string | null }> {
@@ -79,7 +95,7 @@ export async function ensurePrestartRefundRecord(
       amount: header.amount,
       ...(task.resolvedAt ? { state: 'CLOSED' as const, closedAt: task.resolvedAt, ...(await closeFromActivity(tx, header.shopRefundId)) } : {}),
       lines: {
-        create: input.lines.filter((line) => fits(line.refundedQuantity)).map((line, index) => ({
+        create: storedLines(input).map((line, index) => ({
           lineNo: index + 1,
           sku: line.sku,
           name: line.name,
@@ -87,6 +103,7 @@ export async function ensurePrestartRefundRecord(
           orderedQuantity: fits(line.orderedQuantity) ? line.orderedQuantity : null,
           orderQuantityLimit: fits(line.orderQuantityLimit) ? line.orderQuantityLimit : null,
           productId: line.productId,
+          externalLineItemId: line.externalLineItemId,
           isGiftCard: line.isGiftCard,
           isKit: line.isKit,
         })),

@@ -18,7 +18,8 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuCheckboxItem } from '@/components/ui/dropdown-menu'
 import { MobileRecordCard, MobileRecordField, MobileRecordList, ResponsiveTableLayout } from '@/components/ui/mobile-records'
-import { ChevronRight, Search, Settings2, Filter } from 'lucide-react'
+import { ChevronRight, Search, Settings2, Filter, ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react'
+import { DEFAULT_SO_SORT, normaliseSoSort, type SoSortField } from '@/lib/domain/lists/order-list-query'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
@@ -100,6 +101,12 @@ const WMS_PUSH_LABEL: Record<string, string> = {
   SYNCED: 'Pushed', PENDING_CREATE: 'Queued', PENDING_CANCEL: 'Cancelling', HELD: 'Held', CANCELLED: 'Cancelled', DEAD_LETTER: 'Failed', PRE_CUTOVER: 'Pre-cutover (bridge)',
   // o3d-92fu: the payload could not be built from this order's own data — no push was attempted.
   VALIDATION_FAILED: 'Payload invalid',
+}
+
+/** Columns the server can sort by (the sort runs in the database, across every order). */
+const SORT_FIELD_BY_COL: Partial<Record<ColKey, SoSortField>> = {
+  order: 'order', customer: 'customer', status: 'status', total: 'total', warehouse: 'warehouse',
+  created: 'created', items: 'items', shippedDate: 'shippedDate', payment: 'payment', shipping: 'shipping',
 }
 
 const DEFAULT_VISIBLE: ColKey[] = ['order', 'customer', 'status', 'total', 'warehouse', 'created', 'items']
@@ -194,7 +201,11 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
     quotes: searchParams.get('quotes') === '1',
     customFieldKey: list.appliedCustomField?.key,
     customFieldValue: list.appliedCustomField?.value,
+    // Only a sort the user chose goes back into the address; the default stays out of it.
+    sort: searchParams.get('sort') ?? undefined,
+    dir: searchParams.get('dir') ?? undefined,
   }
+  const activeSort = normaliseSoSort(urlState.sort, urlState.dir)
   const statusFilters = new Set(urlState.statuses as SoStatus[])
   const invoicingFilters = new Set((urlState.invoicing ?? []) as InvoicingState[])
   const [search, setSearch] = useState(urlState.q)
@@ -252,6 +263,11 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
       if (n.has(key)) n.delete(key); else n.add(key)
       return n
     })
+  }
+
+  function toggleSort(field: SoSortField) {
+    const firstDir = field === DEFAULT_SO_SORT.sort ? DEFAULT_SO_SORT.dir : 'asc'
+    navigate({ sort: field, dir: activeSort.sort === field ? (activeSort.dir === 'asc' ? 'desc' : 'asc') : firstDir })
   }
 
   function toggleStatus(s: SoStatus) {
@@ -531,6 +547,24 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
           />
           Include archived
         </label>
+        {/* Phone cards have no column headers, so the sort is a list here. */}
+        <select
+          aria-label="Sort orders"
+          className="h-8 rounded-md border border-input bg-background px-2 text-xs md:hidden"
+          value={`${activeSort.sort}:${activeSort.dir}`}
+          onChange={(e) => {
+            const [sort, dir] = e.target.value.split(':')
+            navigate({ sort, dir })
+          }}
+        >
+          {ALL_COLUMNS.flatMap((c) => {
+            const field = SORT_FIELD_BY_COL[c.key]
+            if (!field) return []
+            return (['asc', 'desc'] as const).map((dir) => (
+              <option key={`${field}:${dir}`} value={`${field}:${dir}`}>Sort: {c.label}, {dir === 'asc' ? 'ascending' : 'descending'}</option>
+            ))
+          })}
+        </select>
         <Button variant="outline" size="sm" className="hidden h-8 md:inline-flex" onClick={openColPicker} title="Column settings">
           <Settings2 className="h-4 w-4" />
         </Button>
@@ -618,11 +652,29 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
                       onChange={toggleAllOnPage}
                     />
                   </TableHead>
-                  {visCols.map((c) => (
-                    <TableHead key={c.key} className={c.align === 'right' ? 'text-right' : undefined}>
-                      {c.label}
-                    </TableHead>
-                  ))}
+                  {visCols.map((c) => {
+                    const field = SORT_FIELD_BY_COL[c.key]
+                    const sorted = field !== undefined && activeSort.sort === field
+                    const Arrow = !sorted ? ArrowUpDown : activeSort.dir === 'asc' ? ArrowUp : ArrowDown
+                    return (
+                      <TableHead
+                        key={c.key}
+                        className={c.align === 'right' ? 'text-right' : undefined}
+                        aria-sort={sorted ? (activeSort.dir === 'asc' ? 'ascending' : 'descending') : undefined}
+                      >
+                        {field ? (
+                          <button
+                            type="button"
+                            className={`inline-flex min-h-6 items-center gap-1 hover:text-foreground ${c.align === 'right' ? 'flex-row-reverse' : ''}`}
+                            onClick={() => toggleSort(field)}
+                          >
+                            {c.label}
+                            <Arrow aria-hidden="true" className={`h-3 w-3 ${sorted ? '' : 'opacity-40'}`} />
+                          </button>
+                        ) : c.label}
+                      </TableHead>
+                    )
+                  })}
                   <TableHead className="w-8" />
                 </TableRow>
               </TableHeader>
