@@ -194,13 +194,14 @@ async function wooSource(pricesIncludeVat: boolean) {
 // still exist): finalising one must invoice exactly what it says.
 async function draftCopy(sourceId: string) {
   const { storedAmountsIncludeVat } = await import('@/lib/domain/sales/sales-order-vat-basis')
-  const { lines, shoppingLinks, id: _id, orderNumber: _number, externalOrderNumber: _external, status: _status, createdAt: _created, updatedAt: _updated, ...order } =
-    await s.db.salesOrder.findUniqueOrThrow({ where: { id: sourceId }, include: { lines: true, shoppingLinks: { select: { connector: true, handLinked: true } } } })
+  const { lines, shoppingLinks, ...order } = await s.db.salesOrder.findUniqueOrThrow({ where: { id: sourceId }, include: { lines: true, shoppingLinks: { select: { connector: true, handLinked: true } } } })
+  // The stored values as they are, less what identifies the source row.
+  const kept = (row: object, drop: string[]) => Object.fromEntries(Object.entries(row).filter(([key, value]) => value !== null && !drop.includes(key)))
   const copy = await s.db.salesOrder.create({
     data: {
-      ...Object.fromEntries(Object.entries(order).filter(([, value]) => value !== null)), orderNumber: `COPY-${++seq}`, status: 'DRAFT',
+      ...kept(order, ['id', 'orderNumber', 'externalOrderNumber', 'status', 'createdAt', 'updatedAt']), orderNumber: `COPY-${++seq}`, status: 'DRAFT',
       pricesIncludeVat: storedAmountsIncludeVat({ ...order, shoppingLinks }),
-      lines: { create: lines.map(({ id: _lineId, orderId: _orderId, ...l }) => Object.fromEntries(Object.entries(l).filter(([, value]) => value !== null))) },
+      lines: { create: lines.map((l) => kept(l, ['id', 'orderId'])) },
     } as never,
     select: { id: true },
   })

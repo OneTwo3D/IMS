@@ -25,7 +25,7 @@ import { appendShortfallCleared } from '@/lib/domain/accounting/payment-removal-
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { wcLinesAtEdit } from '@/lib/connectors/woocommerce/sync/wc-seen-lines'
-import { lockOrderNamedTaxRate, resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
+import { lockOrderNamedTaxRate, resolveLinesTaxRates } from '@/lib/tax/writable-tax-rate'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { revalidatePath } from 'next/cache'
