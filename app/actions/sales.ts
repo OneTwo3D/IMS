@@ -2054,7 +2054,13 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       const stoodFor = matchContinuedOrderLines(existingLines, input.lines)
       // A line that stands for no stored one (a second line of a product added in the form) is a card line where a line of its product on this order is one.
       const cardProducts = new Set(existingLines.flatMap((l) => (l.giftCard === true && l.productId ? [l.productId] : [])))
-      const giftCardOf = (index: number) => existingLines.find((l) => l.id === stoodFor[index])?.giftCard ?? (cardProducts.has(lineData[index]!.productId!) ? true : null)
+      // Otherwise an added line is goods (false); not recorded (null) only where it stands for, or joins, a line that was never recorded.
+      const unrecorded = new Set(existingLines.flatMap((l) => (l.giftCard === null && l.productId ? [l.productId] : [])))
+      const giftCardOf = (index: number) => {
+        const productId = lineData[index]!.productId!
+        const stored = existingLines.find((l) => l.id === stoodFor[index])
+        return stored?.giftCard ?? (cardProducts.has(productId) ? true : stored || unrecorded.has(productId) ? null : false)
+      }
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
         if (lineId !== null) {

@@ -15,13 +15,14 @@ import { blockerText, causeText, differenceText, kindText, markText, markupText,
 const PAGE = '/sales/cart-comparison'
 /** A day written `2026-12-24`, in words. */
 const dayText = (day: string) => new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`))
-/** A stored amount or currency that cannot be formatted is shown as it is. */
+/** A stored amount or currency that cannot be formatted is a dash: money is never shown as a bare number. */
 function amount(value: string | null, currency: string | null): string {
-  if (value === null || currency === null) return value ?? 'not known'
+  if (value === null) return 'not known'
+  if (currency === null) return '—'
   try {
     return money(value, currency)
   } catch {
-    return `${value} ${currency}`
+    return '—'
   }
 }
 const orderLink = (order: { salesOrderId: string; orderNumber: string }) => (

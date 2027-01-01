@@ -1,4 +1,5 @@
 import { isSellableProductStatus, webshopStatus } from '@/lib/products/lifecycle'
+import { compareNameSkuId } from '@/lib/ui/by-product-name'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
@@ -108,7 +109,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
         id: true, sku: true, name: true, type: true, parentId: true, catalogueVisible: true, discontinuedRule: true, successorProductId: true, hiddenByPersonAt: true, hiddenByPersonId: true, mediaVersion: true,
         lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, barcode: true, mpn: true, weight: true, widthCm: true, heightCm: true, depthCm: true,
         hsCode: true, countryOfOrigin: true, customsDescription: true, oversellAllowed: true, webshopPreorder: true,
-        variants: { orderBy: [{ name: 'asc' }, { sku: 'asc' }, { id: 'asc' }], select: { id: true, sku: true, name: true, lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
+        variants: { select: { id: true, sku: true, name: true, lifecycleStatus: true, ownLifecycleStatus: true, salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, barcode: true } },
         productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true } } } },
       },
     })
@@ -234,7 +235,8 @@ function dataOf(product: {
     customsDescription: product.customsDescription,
     oversellAllowed: product.oversellAllowed,
     webshopPreorder: product.webshopPreorder,
-    variants: product.variants.map((variant) => ({
+    // Sorted here, not by the database: its order of capitals and accents is not that of the other lists.
+    variants: [...product.variants].sort(compareNameSkuId).map((variant) => ({
       id: variant.id, sku: variant.sku, name: variant.name, status: variant.lifecycleStatus, blockedByOwnStatus: webshopStatus(variant).ownBlocks, salesPrice: text(variant.salesPriceBase), salePrice: text(variant.salePriceBase), taxInclusive: variant.salesPriceTaxInclusive, barcode: variant.barcode,
     })),
     components: product.productComponents.map((row) => ({ ...row.component, qty: row.qty.toString() })),

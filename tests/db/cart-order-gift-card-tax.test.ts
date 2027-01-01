@@ -581,7 +581,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
         const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
         assert.deepEqual(after.lines.filter((l) => l.productId === made.card.productId).map((l) => [l.giftCard, Number(l.taxForeign)]), [[true, 0], [true, 0]], spec.country)
         // A line of goods added beside a line of goods is what it was: no mark is made up for it.
-        assert.deepEqual(after.lines.filter((l) => l.productId === made.goods.productId).map((l) => l.giftCard === true), [false, false], spec.country)
+        assert.deepEqual(after.lines.filter((l) => l.productId === made.goods.productId).map((l) => l.giftCard), [false, false], spec.country)
         const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE', status: 'PENDING' } })
         const payload = update.payload as unknown as Payload
         onNoVat(payload, [25, 25])

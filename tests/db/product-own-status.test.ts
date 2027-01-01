@@ -173,6 +173,12 @@ test('own status x parent status in the webshop', { skip }, async (t) => {
     assert.equal(family[0]!.id, ids.get('own EOL, parent EOL'), 'the variants are listed by name, then SKU')
     const of = (label: string) => family.find((variant) => variant.id === ids.get(label))!
     assert.deepEqual([of('own DRAFT, parent EOL').status, of('own DRAFT, parent EOL').blockedByOwnStatus, of('own EOL, parent EOL').blockedByOwnStatus], ['DRAFT', null, null])
+    // Ordered as the other lists are: capitals and accents do not count, and the SKU decides between equal names.
+    const sorted = await shop.product('sorted-family', { type: 'VARIABLE', salesPriceBase: null })
+    for (const [sku, name] of [['sort-1', 'zeta'], ['sort-2', 'Éclair'], ['sort-3', 'apple'], ['sort-4', 'Banana'], ['sort-5', 'Same name'], ['sort-6', 'same name']] as const) {
+      await db.product.update({ where: { id: await shop.product(sku, { type: 'VARIANT', parentId: sorted }) }, data: { name } })
+    }
+    assert.deepEqual(ok(await getProductEditor(sorted)).data.variants.map((variant) => variant.name), ['apple', 'Banana', 'Éclair', 'Same name', 'same name', 'zeta'])
   })
 
   await t.test('the import does not count the choices of a variation archived itself, also where its row is not re-derived yet', async () => {

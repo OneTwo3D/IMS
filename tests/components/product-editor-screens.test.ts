@@ -106,12 +106,13 @@ test('the reasons a product is not shown, a hidden product and the warning at th
 
 test('a refused address names the product that holds it and offers publishing both; findings are listed with their weight', async () => {
   const markup = await bar({
-    together: [{ holderId: 'p2', sku: 'OTHER-2', slug: 'brass-nozzle', locale: 'de', shown: false, notShown: [{ code: 'archived', why: 'it is archived' }] }],
+    together: [{ holderId: 'p2', sku: 'OTHER-2', name: 'Other nozzle', slug: 'brass-nozzle', locale: 'de', shown: false, notShown: [{ code: 'archived', why: 'it is archived' }] }],
     findings: [{ code: 'a', severity: 'block', detail: 'No name.' }, { code: 'b', severity: 'warn', detail: 'No description.' }],
   })
-  assert.match(markup, /href="\/inventory\/p2\/editor"[^>]*>OTHER-2<\/a> has the address brass-nozzle in German/)
+  // The name first, the SKU after it.
+  assert.match(markup, /href="\/inventory\/p2\/editor"[^>]*>(?:<[^>]*>)*Other nozzle(?:<[^>]*>)*OTHER-2(?:<[^>]*>)*<\/a> has the address brass-nozzle in German/)
   assert.match(markup, /It is not shown \(it is archived\) and keeps the address/)
-  assert.ok(button(markup, 'Publish together with OTHER-2'))
+  assert.ok(button(markup, 'Publish together with Other nozzle (OTHER-2)'))
   assert.match(markup, /Blocks approval[\s\S]*No name\.[\s\S]*Warning[\s\S]*No description\./)
 })
 

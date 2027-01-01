@@ -285,7 +285,7 @@ async function addressTaken(tx: Prisma.TransactionClient, productId: string, hol
     code: 'address_taken',
     productId,
     message: `Not published: the published page of ${holder.sku} (${holder.name}) has the address ${holder.slug} in ${LOCALE_NAMES[holder.locale]}. ${holder.sku} ${why ? `is not shown (${why}) and keeps the address` : 'is shown'}.`,
-    address: { holderId: holder.id, sku: holder.sku, slug: holder.slug, locale: holder.locale, shown: notShown.length === 0, notShown },
+    address: { holderId: holder.id, sku: holder.sku, name: holder.name, slug: holder.slug, locale: holder.locale, shown: notShown.length === 0, notShown },
   }
 }
 

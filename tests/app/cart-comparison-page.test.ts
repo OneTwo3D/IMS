@@ -338,8 +338,9 @@ test('the last failure, the rows that cannot be read and the undated orders can 
 test('an order with a currency or amount that cannot be formatted, or unreadable amounts, still renders', async () => {
   const { ComparisonOrder } = await client()
   const show = (over: object) => words(renderToStaticMarkup(React.createElement(ComparisonOrder, { order: { ...order, rows: [{ ...row, partsUnreadable: false, ...over }] } })))
-  for (const currency of ['EURO', '']) assert.match(show({ currency }), /Shipping 3\.95/, currency)
-  assert.match(show({ parts: [{ part: 'total', woo: '1,20', ims: '1e3', diff: null }] }), /Total 1,20 GBP 1e3 GBP not known/)
+  // What cannot be formatted is a dash, never a bare number beside a code.
+  for (const currency of ['EURO', '']) assert.match(show({ currency }), /Shipping — —/, currency)
+  assert.match(show({ parts: [{ part: 'total', woo: '1,20', ims: '1e3', diff: null }] }), /Total — — not known/)
   assert.match(show({ parts: [], partsUnreadable: true }), /The amounts could not be read/)
   assert.doesNotMatch(show({}), /could not be read/)
 })

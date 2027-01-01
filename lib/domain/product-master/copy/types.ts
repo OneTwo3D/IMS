@@ -36,7 +36,7 @@ export type NotShownCode = 'never_published' | 'archived' | 'component' | 'paren
 export type NotShown = { code: NotShownCode; why: string }
 
 /** The address a publication was refused for: who holds it, and whether that product is shown. */
-export type AddressTaken = { holderId: string; sku: string; slug: string; locale: ShopLocale; shown: boolean; notShown: NotShown[] }
+export type AddressTaken = { holderId: string; sku: string; name: string; slug: string; locale: ShopLocale; shown: boolean; notShown: NotShown[] }
 
 export type CopyRefusal = {
   ok: false
