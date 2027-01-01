@@ -4,6 +4,23 @@ One place for every return, withdrawal and refund-only request: what has been as
 
 > **The section is switched off until it is released.** While it is off there is no menu entry, no button on an order or a customer and no line on the dashboard, and nothing can be opened or changed. A case that already exists can still be read. An administrator controls it with `return_cases_enabled` (see [Installation](installation.md)).
 
+## Refunds of orders sent before IMS started
+
+> **This is off by default.** An administrator turns it on with `npm run settings:set -- --key wc_prestart_refund_tasks_enabled --value true --by "<name>" --reason "<why>" --yes`. While it is off, IMS behaves as it did before: nothing is listed.
+
+An order sent before the opening stock was counted is not a sales order in IMS. If the shop refunds it later, IMS books nothing, even when the goods come back. With the switch on, IMS raises one task for each such shop refund under **Sync > Exceptions**, in "Refused or stalled actions", and alerts the administrators after 24 hours if it is still open.
+
+- **What it shows:** the shop order number, the refund number and date, the SKUs and quantities, and the amount. No customer details.
+- **What you do:** find out whether goods came back. **Check first whether the stock was already corrected** (look at the product's recent stock adjustments, and at what Qoblex booked while Qoblex still holds the stock). If goods came back and are not in stock, book them in with a stock adjustment. Then press **Goods booked in by hand**, **Nothing came back** or **Already corrected**. IMS books nothing itself when you press these. A closed task is not raised again.
+- **Money:** IMS makes no invoice or credit note for these refunds. The refund stays with the system that made the invoice.
+- **"This order was not settled before IMS started":** the order should be in IMS. Import it instead of booking goods from the task, check the refund on it, then close the task.
+- **"The shop never marked this order as sent":** probably nothing needs to come back.
+- **"The opening-stock date is not recorded":** IMS cannot tell whether the order is an old one. Check it before booking anything. In that state the daily check below does not run.
+- **Gift cards** are never stock. Close the task with **Nothing came back** and check that the card was cancelled.
+- **A refund made before the opening stock was counted** is not listed: the count already reflects it.
+
+IMS notices these refunds from the shop's order and refund messages, and once a day also reads the shop's refunded orders that changed since the last read (the first read starts at the opening-stock date). A **partial** refund can also make IMS take the old order in as history; the refund is then recorded on it with no stock coming back, and the same kind of task is raised, once, when that happens.
+
 ## What is not built yet
 
 These steps have no button yet. The case shows the next step in words and you do it outside the case.

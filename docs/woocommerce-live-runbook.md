@@ -431,6 +431,8 @@ Do not unset the live-from first. The hand-back writes through the ordinary WooC
 
 ## Step W: WooCommerce stock, webhooks and customer e-mail
 
+Before W (and again before X): no open shop refund tasks (see *After the three steps*).
+
 ### W preconditions (checklist)
 
 - [ ] Step M has soaked 3 calendar days with `writers:check` at 0 throughout, and none of its stop conditions hit.
@@ -549,5 +551,7 @@ A duplicate note; a Qoblex-created document after X; `writers:check` non-zero; a
 X rollback does NOT undo: documents already posted to Xero (bills, journals, batches) stay and need credit notes or manual reversals; notes already written to orders; the opening-balance journal; and the Allocated Inventory opening journal. X is reversible only with these consequences.
 
 ## After the three steps
+
+**Gate: no open shop refund tasks.** While `wc_prestart_refund_tasks_enabled` is on, check Sync > Exceptions before step W, before step X and before Qoblex is made read-only: every task for a refund of an order sent before IMS started must be closed. From step X the IMS stock journals are live, so goods already booked and posted by Qoblex must not be booked in IMS with a posting journal as well.
 
 Record the dates of M, W and X and their soak results on o3d-hcx4c.2. Then o3d-hcx4c.3 (disable the incumbent plugins) and o3d-hcx4c.4 (Qoblex to read-only, the point of no return) follow. Switch virus scanning on (o3d-2ypv4). Remove the rollback keys only after the last step has soaked.

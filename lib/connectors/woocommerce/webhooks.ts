@@ -302,6 +302,23 @@ async function logWcOrderWebhookNotAdmitted(
   }
 }
 
+/**
+ * A shop refund of an order IMS does not hold gets a task (sync/prestart-refund.ts; does nothing while its switch is off). `failure` means the task could
+ * not be written, and the delivery must be answered with an error so the shop sends it again.
+ */
+async function noticeUnheldRefunds(
+  externalOrderId: number,
+  input: { order?: WcFullOrder; refundIds?: number[]; refunds?: WcRefund[] },
+): Promise<{ applies: boolean; failure?: string }> {
+  try {
+    const { noticeUnheldShopOrderRefunds } = await import('./sync/prestart-refund')
+    return { applies: (await noticeUnheldShopOrderRefunds(externalOrderId, input)).applies }
+  } catch (error) {
+    console.error('[wc-prestart-refund] could not write the task for a shop refund', error)
+    return { applies: false, failure: `prestart refund task: ${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
 async function handleOrderWebhook(payload: unknown, topic: string | null) {
   const initialImportDone = await db.setting.findUnique({ where: { key: 'wc_initial_import_completed' } })
   if (initialImportDone?.value !== 'true') {
@@ -363,6 +380,12 @@ async function handleOrderWebhook(payload: unknown, topic: string | null) {
     if (failures.length === 0) {
       await recordWcOrderWebhookProcessed()
       return NextResponse.json({ ok: true })
+    }
+    // An order IMS does not hold cannot take the refund. Once its task is written the delivery owes nothing more; it imported nothing, so the cursor stays.
+    if (typeof wcRefund.parent_id === 'number') {
+      const noticed = await noticeUnheldRefunds(wcRefund.parent_id, { refunds: [wcRefund] })
+      if (noticed.applies) return NextResponse.json({ ok: true, skipped: 'order_not_held' })
+      if (noticed.failure) failures.push(noticed.failure)
     }
     await logActivity({
       entityType: 'SYNC',
@@ -449,6 +472,12 @@ async function handleOrderWebhook(payload: unknown, topic: string | null) {
     }
     if (guarded.result.skipped) {
       await logWcOrderWebhookNotAdmitted(wcOrder, topic, guarded.result.skipped, guarded.result.configured ?? [])
+      // A refused order whose refunds IMS would otherwise never see. A task that could not be written fails the delivery, so the shop sends it again.
+      const refundIds = (Array.isArray(wcOrder.refunds) ? wcOrder.refunds : []).map((refund) => refund.id)
+      if (refundIds.length > 0) {
+        const noticed = await noticeUnheldRefunds(wcOrder.id, { order: wcOrder, refundIds })
+        if (noticed.failure) return NextResponse.json({ ok: false, failures: [noticed.failure] }, { status: 500 })
+      }
       // ACK 200. WooCommerce's retries are finite and a redelivery re-hits the identical rule, so a
       // non-2xx here would burn them down to a dead letter for an order the operator EXCLUDED. The
       // cursor is deliberately NOT advanced: this delivery imported nothing, so it must not stand in
@@ -1151,7 +1180,12 @@ async function handleRefundWebhook(payload: unknown) {
   const externalOrderId = refundPayload.order_id ?? refundPayload.parent_id
   if (!externalOrderId) return NextResponse.json({ error: 'Missing order_id' }, { status: 400 })
 
-  await syncWcRefund(externalOrderId, refundPayload)
+  const result = await syncWcRefund(externalOrderId, refundPayload)
+  if (result && refundOutcomeFailed(result.outcome)) {
+    const noticed = await noticeUnheldRefunds(externalOrderId, { refunds: [refundPayload] })
+    // Today this delivery is acknowledged whatever happened; only a task that could not be written asks the shop to send it again.
+    if (noticed.failure) return NextResponse.json({ ok: false, failures: [noticed.failure] }, { status: 500 })
+  }
   return NextResponse.json({ ok: true })
 }
 

@@ -4,6 +4,7 @@ import { transferHref } from '@/lib/inventory/transfer-url'
 import type { RefusedActionPage } from '@/app/actions/refused-actions'
 import { AsnCancelRequestActions } from './asn-cancel-request-actions'
 import { StoreCreditHandledAction } from './store-credit-handled-action'
+import { PrestartRefundTaskActions } from './prestart-refund-task-actions'
 
 const SEVERITY_LABEL = { HIGH: 'Serious', MEDIUM: 'Needs a look', LOW: 'Low impact' } as const
 
@@ -20,7 +21,7 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
       <div>
         <h2 className="text-sm font-semibold">{`Refused or stalled actions (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
-          IMS tried to do each of these and a check said no, so nothing was changed. The age shows how long it has stood. Rows close themselves when the action later succeeds or the order no longer needs it; a store-credit allocation warning closes only when you press Mark handled (Finance finds them under Sales, Store-credit warnings).
+          IMS tried to do each of these and a check said no, so nothing was changed. The age shows how long it has stood. Rows close themselves when the action later succeeds or the order no longer needs it; a store-credit allocation warning closes only when you press Mark handled (Finance finds them under Sales, Store-credit warnings). A shop refund IMS cannot book closes only when you say what happened to the goods.
           Low impact rows (a note, a VAT number, a price) change nothing the warehouse does and never raise an alert.
         </p>
       </div>
@@ -34,10 +35,12 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
                   : row.transferId ? <Link className="underline underline-offset-2" href={transferHref(row.transferId)}>{row.subject}</Link>
                     : row.subject}
               </div>
-              <div className="text-xs text-muted-foreground">{`${SEVERITY_LABEL[row.severity]} · ${row.permanence === 'PERMANENT' ? 'will not succeed on its own' : 'IMS is retrying'}`}</div>
+              <div className="text-xs text-muted-foreground">{`${SEVERITY_LABEL[row.severity]} · ${row.canClosePrestartRefund ? 'needs a person' : row.permanence === 'PERMANENT' ? 'will not succeed on its own' : 'IMS is retrying'}`}</div>
             </div>
             {row.queryText ? <AsnCancelRequestActions id={row.id} queryText={row.queryText} /> : row.detail && <p className="text-xs text-muted-foreground">{row.detail}</p>}
             {row.canMarkHandled && <StoreCreditHandledAction id={row.id} version={row.version} />}
+            {row.refundSummary && <p className="text-xs">{row.refundSummary}</p>}
+            {row.canClosePrestartRefund && <PrestartRefundTaskActions id={row.id} />}
             {row.wantedLines && <p className="text-xs">{`IMS wanted the order to hold: ${row.wantedLines}`}</p>}
             <p className="text-xs text-muted-foreground">
               {`First seen ${row.firstSeenAt.slice(0, 16).replace('T', ' ')} UTC, last seen ${row.lastSeenAt.slice(0, 16).replace('T', ' ')} UTC, seen ${row.attempts} time${row.attempts === 1 ? '' : 's'}.${row.alerted ? ' An alert was raised.' : ''}`}

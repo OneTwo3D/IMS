@@ -201,6 +201,9 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // o3d-k26m.17: storefront refund -> credit-note parity with the November 2026 plugin fixes (EAS fee gap and shipping fold, fee repayment hold, store-credit hold,
   // SC- numbering and no allocation). Literal, not an import of lib/domain/sales/refund-cn-parity.ts; tests hold it equal to REFUND_CN_PARITY_SETTING_KEY.
   booleanSwitch('wc_refund_credit_note_parity_enabled'),
+  // Shop refunds IMS cannot book (orders sent before it started) are listed as tasks under Sync > Exceptions. Reads the shop only; no stock, money or ledger effect. Literal, not an import
+  // of lib/connectors/woocommerce/sync/prestart-refund.ts (it imports the database client); tests hold it equal to WC_PRESTART_REFUND_TASKS_SETTING_KEY.
+  booleanSwitch('wc_prestart_refund_tasks_enabled'),
   // Parallel phase: IMS queues its sales invoice as a DRAFT under an IMS-prefixed number while Xeroom still owns `sales.invoice` (owner ruling 2026-11-10, prefix decision 2026-12-12).
   // ADMIN: it writes to the LIVE ledger (drafts only: no payment, no PDF, no e-mail, never AUTHORISED). Off by default. Literals, not imports of
   // lib/domain/accounting/parallel-draft-invoice.ts; tests hold them equal to its keys. The prefix is an enum of the allowed prefixes (default IMS-).

@@ -58,6 +58,8 @@ export type WcReconcileResult = {
   heldSalesInvoices?: Awaited<ReturnType<typeof retryHeldWcSalesInvoiceReleases>>
   products?: Awaited<ReturnType<typeof syncAllWcProducts>> | WcReconcileSkipped
   refundStockCorrections?: { error: string }
+  /** The daily read of shop refunds IMS cannot book (absent while its switch is off or it is not due). */
+  prestartRefunds?: import('./prestart-refund').PrestartRefundReadResult
   /** IMS-to-WooCommerce product pushes that failed earlier and were pushed again this pass. */
   productPushRetries?: { retried: number; resolved: number; remaining: number; deferred: number }
   /** The product-push retry sweep itself threw (its queue read or the shopping import), so no retry outcome is known this pass. */
@@ -86,7 +88,20 @@ export type WcReconcileResult = {
 /** Every exit of the run goes through here, so the product-push retry sweep runs after all the stock work, whichever way that ended. */
 async function finishReconcile(results: WcReconcileResult, startedAt: number): Promise<WcReconcileResult> {
   await retryProductPushesWithinBudget(results, startedAt)
+  await readPrestartRefunds(results)
   return results
+}
+
+/** The daily read of refunded shop orders IMS does not hold (prestart-refund.ts; returns nothing while switched off or not due). Last: it never delays the stock work. */
+async function readPrestartRefunds(results: WcReconcileResult): Promise<void> {
+  try {
+    const { runWcPrestartRefundDailyRead } = await import('./prestart-refund')
+    const read = await runWcPrestartRefundDailyRead()
+    if (read) results.prestartRefunds = read
+  } catch (error) {
+    console.error('[wc-reconcile] the read of refunded orders failed', error)
+    results.prestartRefunds = { orders: 0, created: 0, errors: [error instanceof Error ? error.message : String(error)] }
+  }
 }
 
 async function retryProductPushesWithinBudget(results: WcReconcileResult, startedAt: number): Promise<void> {
