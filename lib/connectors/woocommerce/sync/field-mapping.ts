@@ -58,6 +58,8 @@ export function mapWcAddress(a: WcAddress) {
 const WC_VAT_META_KEYS = new Set([
   '_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number',
   'vat_number', '_vat_id', '_billing_vat_number',
+  // The exact key the shop's VAT plugin writes (its companions "VAT number validated" and "Valid VAT Number" are flags, not the number).
+  'VAT Number',
 ])
 
 function normaliseVat(value: unknown): string | null {
