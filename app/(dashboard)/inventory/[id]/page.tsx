@@ -36,7 +36,7 @@ import { hasPermission } from '@/lib/permissions'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import { hasExternalProductLink } from '@/lib/shopping'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
-import { formatMoney } from '@/lib/utils'
+import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { ProductIdentity } from '@/components/inventory/product-identity'
@@ -683,7 +683,7 @@ export default async function ProductDetailPage({
                     {s.lastUnitCost != null && (
                       <div className="flex items-center justify-between">
                         <span className="font-mono font-medium">
-                          {s.lastUnitCost}{s.currencySymbol}
+                          {formatMoneyDecimalString(s.lastUnitCost, s.currencySymbol)}
                         </span>
                         {s.baseEquivalent && s.currency !== baseCurrency.code && (
                           <span className="font-mono text-muted-foreground text-xs">

@@ -20,6 +20,7 @@ import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
+import { symbolPosition } from '@/lib/money-symbol'
 import { pickTaxRate } from '@/lib/tax/pick-tax-rate'
 import { findNoVatRate } from '@/lib/tax/gift-card-no-vat-rate'
 import { salesDestinationCountryText } from '@/lib/tax/export-shipping-zero-rate'
@@ -965,10 +966,11 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                 className="flex-1 min-w-[140px] h-8 text-sm"
               />
               <div className="flex items-center gap-2">
+                {symbolPosition(sym) === 'PREFIX' && <span className="text-xs text-muted-foreground shrink-0">{sym}</span>}
                 <Input type="number" min="0" step="0.01" value={shippingAmount}
                   onChange={(e) => setShippingAmount(Number(e.target.value) || 0)}
                   className="w-28 h-8 text-sm text-right font-mono" />
-                <span className="text-xs text-muted-foreground shrink-0">{sym}</span>
+                {symbolPosition(sym) === 'POSTFIX' && <span className="text-xs text-muted-foreground shrink-0">{sym}</span>}
                 {(taxRateId || goodsRate) && (
                   <span className="text-xs text-muted-foreground shrink-0">
                     {pricesIncludeVat ? 'incl.' : 'excl.'} VAT
@@ -1006,10 +1008,11 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                   onChange={(e) => setFees((p) => p.map((ff) => ff.key === f.key ? { ...ff, description: e.target.value } : ff))}
                   className="flex-1 min-w-[140px] h-8 text-sm" />
                 <div className="flex items-center gap-2">
+                  {symbolPosition(sym) === 'PREFIX' && <span className="text-xs text-muted-foreground w-8 text-right">{sym}</span>}
                   <Input type="number" min="0" step="0.01" value={f.amount}
                     onChange={(e) => setFees((p) => p.map((ff) => ff.key === f.key ? { ...ff, amount: Number(e.target.value) || 0 } : ff))}
                     className="w-28 h-8 text-sm text-right font-mono" />
-                  <span className="text-xs text-muted-foreground w-8">{sym}</span>
+                  {symbolPosition(sym) === 'POSTFIX' && <span className="text-xs text-muted-foreground w-8">{sym}</span>}
                   <button type="button" onClick={() => setFees((p) => p.filter((ff) => ff.key !== f.key))} className="text-muted-foreground hover:text-destructive">
                     <X className="h-4 w-4" />
                   </button>

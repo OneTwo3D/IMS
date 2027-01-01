@@ -1,6 +1,7 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
 import { roundScaledForBound, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
+import { formatIntlMoney, placeSymbol, type SymbolPos } from '@/lib/money-symbol'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -9,43 +10,26 @@ export function cn(...inputs: ClassValue[]) {
 // ---------------------------------------------------------------------------
 // Currency formatting
 // ---------------------------------------------------------------------------
-// Symbol position is stored on the Currency model (`symbolPosition`), so
-// call sites pass it in alongside the symbol. A small fallback lookup is
-// kept here only for the base currency GBP and for one-off "£"/"$"/"€"
-// literals that appear outside the currency-aware flows.
-export type SymbolPos = 'PREFIX' | 'POSTFIX'
-
-const FALLBACK_POSTFIX = new Set(['€', 'kr', 'zł', 'Kč', 'Ft', 'лв', 'kn'])
-const CANONICAL_POSITIONS = new Map<string, SymbolPos>([
-  ['£', 'PREFIX'],
-  ['$', 'PREFIX'],
-  ['C$', 'PREFIX'],
-  ['€', 'POSTFIX'],
-  ['kr', 'POSTFIX'],
-  ['zł', 'POSTFIX'],
-  ['Kč', 'POSTFIX'],
-  ['Ft', 'POSTFIX'],
-  ['лв', 'POSTFIX'],
-  ['kn', 'POSTFIX'],
-])
+// Where the symbol goes is one shared rule, in lib/money-symbol.ts.
+export type { SymbolPos }
 
 /**
- * THE screen money formatter: en-GB grouping, symbol always in front, a leading minus.
+ * THE screen money formatter: en-GB grouping, the symbol where its currency puts it, a leading minus.
  *
  *   formatMoney(12345.67, '£')  -> "£12,345.67"
- *   formatMoney(23.99, '€')     -> "€23.99"      (same as formatMoneyCode(23.99, 'EUR'))
+ *   formatMoney(23.99, '€')     -> "23.99 €"     (same as formatMoneyCode(23.99, 'EUR'))
  *   formatMoney(-5, '£')        -> "-£5.00"
  *   formatMoney(null, '£')      -> "—"
  *
  * The digits are the caller's (`digits`, default 2); pass the currency's own precision for JPY (0) or KWD (3),
- * or use `formatMoneyCode`, which reads it from the currency code. `position` is accepted so existing call
- * sites keep compiling and is ignored: the screens print one style. Documents (PDF, e-mail, invoice) keep
- * the stored symbol position and plain digits through `formatMoneyDocument`.
+ * or use `formatMoneyCode`, which reads it from the currency code. `position` (the stored one) decides only for
+ * a symbol the shared rule does not know. Documents (PDF, e-mail, invoice) print ungrouped digits through
+ * `formatMoneyDocument`.
  */
 export function formatMoney(
   amount: number | null | undefined,
   symbol: string,
-  _position?: SymbolPos,
+  position?: SymbolPos,
   digits: number = 2,
 ): string {
   if (amount === null || amount === undefined || !Number.isFinite(amount)) return '\u2014'
@@ -54,15 +38,15 @@ export function formatMoney(
     maximumFractionDigits: digits,
   }).format(Math.abs(amount))
   const isZero = Number(abs.replace(/,/g, '')) === 0
-  return `${amount < 0 && !isZero ? '-' : ''}${symbol}${abs}`
+  return `${amount < 0 && !isZero ? '-' : ''}${placeSymbol(abs, symbol, position)}`
 }
 
 /**
- * The DOCUMENT money formatter (PDF, e-mail, invoice, credit note): ungrouped digits, symbol position from the
- * stored Currency row. Output is part of the issued document, so it is deliberately NOT the screen style.
+ * The DOCUMENT money formatter (PDF, e-mail, invoice, credit note): ungrouped digits. Output is part of the
+ * issued document, so it is deliberately NOT the screen style.
  *
- * Pass `position` explicitly whenever it's available on the current Currency row. If not provided, we fall
- * back to a small hard-coded hint so literal "£" / "$" / "€" call sites still work.
+ * Pass `position` whenever it's available on the current Currency row: it decides for a symbol the shared rule
+ * does not know.
  */
 export function formatMoneyDocument(
   amount: number,
@@ -72,9 +56,7 @@ export function formatMoneyDocument(
 ): string {
   const abs = Math.abs(amount).toFixed(digits)
   const sign = amount < 0 ? '-' : ''
-  const pos: SymbolPos = CANONICAL_POSITIONS.get(symbol) ?? position ?? (FALLBACK_POSTFIX.has(symbol) ? 'POSTFIX' : 'PREFIX')
-  if (pos === 'POSTFIX') return `${sign}${abs}${symbol}`
-  return `${sign}${symbol}${abs}`
+  return `${sign}${placeSymbol(abs, symbol, position)}`
 }
 
 /**
@@ -89,9 +71,7 @@ export function formatMoneyDecimalString(
   const negative = amount.startsWith('-')
   const abs = negative ? amount.slice(1) : amount
   const sign = negative ? '-' : ''
-  const pos: SymbolPos = CANONICAL_POSITIONS.get(symbol) ?? position ?? (FALLBACK_POSTFIX.has(symbol) ? 'POSTFIX' : 'PREFIX')
-  if (pos === 'POSTFIX') return `${sign}${abs}${symbol}`
-  return `${sign}${symbol}${abs}`
+  return `${sign}${placeSymbol(abs, symbol, position)}`
 }
 
 type MoneyCodeOptions = {
@@ -179,10 +159,7 @@ function formatMoneyCodeOfValue(
     maximumFractionDigits: options?.maximumFractionDigits,
     notation: options?.notation,
   })
-  // The cast is TypeScript's and not the runtime's: `StringNumericLiteral` is a template-literal type
-  // that no value merely typed `string` can satisfy, while the runtime reads any numeric string
-  // exactly. Kept to this one site so no caller has to write it.
-  return formatter.format(typeof amount === 'string' ? (amount as `${number}`) : amount)
+  return formatIntlMoney(formatter, amount)
 }
 
 export function formatCompactMoneyCode(
@@ -226,8 +203,9 @@ export function formatCompactMoney(
     const scale = 10 ** digits
     value = Math.abs(roundScaledForBound((amount / unit) * scale, scale, bound))
   }
-  const formatted = formatMoney(value, symbol, position, digits)
+  if (!Number.isFinite(value)) return formatMoney(value, symbol)
   const sign = amount < 0 ? '-' : ''
-  const unsigned = formatted.startsWith('-') ? formatted.slice(1) : formatted
-  return `${sign}${unsigned}${suffix}`
+  // The suffix belongs to the digits, so the symbol is placed after it is attached ("1.2K €").
+  const figure = new Intl.NumberFormat('en-GB', { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(Math.abs(value))
+  return `${sign}${placeSymbol(`${figure}${suffix}`, symbol, position)}`
 }
