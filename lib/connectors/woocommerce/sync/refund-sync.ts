@@ -2321,6 +2321,8 @@ async function logIncompleteRefundRead(
  */
 export async function fetchAllWcRefundsForOrder(
   externalOrderId: number,
+  /** Aborts the requests of this read (a caller's own deadline). An aborted read throws. */
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ refunds: WcRefund[]; error?: string }> {
   const refunds: WcRefund[] = []
   // Every id banked so far, so a REPEATED one is caught. A repeat is not a WooCommerce quirk: it is
@@ -2334,7 +2336,7 @@ export async function fetchAllWcRefundsForOrder(
     const { data, totalItems, error } = await wcFetch(`/orders/${externalOrderId}/refunds`, {
       per_page: String(WC_REFUND_PAGE_SIZE),
       page: String(page),
-    })
+    }, undefined, { signal: options.signal })
     if (error || !data || !Array.isArray(data)) {
       const detail = error
         ?? (data ? 'WooCommerce returned a non-list refund page' : 'WooCommerce returned no refund data')

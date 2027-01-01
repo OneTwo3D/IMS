@@ -40,6 +40,7 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
             {row.queryText ? <AsnCancelRequestActions id={row.id} queryText={row.queryText} /> : row.detail && <p className="text-xs text-muted-foreground">{row.detail}</p>}
             {row.canMarkHandled && <StoreCreditHandledAction id={row.id} version={row.version} />}
             {row.refundSummary && <p className="text-xs">{row.refundSummary}</p>}
+            {row.refundRecordId && <Link className="text-xs underline underline-offset-2" href={`/sync/exceptions/shop-refunds/${row.refundRecordId}`}>Show the refund record</Link>}
             {row.canClosePrestartRefund && <PrestartRefundTaskActions id={row.id} />}
             {row.wantedLines && <p className="text-xs">{`IMS wanted the order to hold: ${row.wantedLines}`}</p>}
             <p className="text-xs text-muted-foreground">
