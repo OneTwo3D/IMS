@@ -37,10 +37,8 @@ test('a Component is bought, reordered, counted, moved and used in kits like a D
   assert.equal(lifecycle.deriveLegacyActiveFromLifecycleStatus(C), true)
 })
 
-test('the shop stock push treats a Component as a Draft', () => {
-  assert.equal(lifecycle.shouldForceWooDraft(C), true)
+test('the shop stock push does not zero a Component', () => {
   assert.equal(lifecycle.shouldForceWooZeroStock(C), false)
-  assert.equal(lifecycle.shouldSyncStockToWoo(C), lifecycle.shouldSyncStockToWoo('DRAFT'))
 })
 
 test('the shop never changes a Component, whichever way it reads', () => {

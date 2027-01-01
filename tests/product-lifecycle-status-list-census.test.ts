@@ -47,8 +47,6 @@ const SHORT_LISTS: Record<string, Exemption> = {
   'lib/products/lifecycle.ts | ACTIVE,EOL': { count: 2, why: 'sellable: a Draft and a Component are never sold' },
   'lib/products/lifecycle.ts | ACTIVE,COMPONENT,DRAFT': { count: 4, why: 'purchasable and reordered: not End of life or Archived' },
   'lib/products/lifecycle.ts | ACTIVE,COMPONENT,DRAFT,EOL': { count: 2, why: 'in operation and usable in kits: everything but Archived' },
-  'lib/products/lifecycle.ts | ACTIVE,ARCHIVED,EOL': { count: 1, why: 'stock sync as before: Draft, and so Component, are not in it' },
-  'lib/products/lifecycle.ts | ARCHIVED,COMPONENT,DRAFT': { count: 1, why: 'kept as drafts in the shop; Active and End of life stay published' },
   'lib/products/lifecycle.ts | ARCHIVED,COMPONENT,EOL': { count: 1, why: 'the statuses the shop never changes; Draft and Active follow the shop' },
   'lib/products/lifecycle.ts | ACTIVE,COMPONENT': { count: 1, why: 'the dashboard stock alerts' },
   'lib/products/picker-search.ts | ACTIVE,COMPONENT,DRAFT,EOL': { count: 3, why: 'stock and kit pickers: everything but Archived' },

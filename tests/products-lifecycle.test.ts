@@ -7,7 +7,6 @@ import {
   isPurchasableProductStatus,
   isReorderEligibleProductStatus,
   isSellableProductStatus,
-  shouldForceWooDraft,
   shouldForceWooZeroStock,
 } from '@/lib/products/lifecycle'
 
@@ -37,7 +36,5 @@ test('product lifecycle helpers map legacy and shopping statuses consistently', 
   assert.equal(deriveLifecycleStatusFromWooStatus('draft', 'EOL'), 'EOL')
   assert.equal(deriveLifecycleStatusFromWooStatus('draft', 'ARCHIVED'), 'ARCHIVED')
 
-  assert.equal(shouldForceWooDraft('DRAFT'), true)
-  assert.equal(shouldForceWooDraft('EOL'), false)
   assert.equal(shouldForceWooZeroStock('ARCHIVED'), true)
 })

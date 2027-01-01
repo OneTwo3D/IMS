@@ -59,8 +59,11 @@ export const WC_PRODUCT_STATUS_MAX_ATTEMPTS = 8
 const keyPrefix = (productId: string) => `${buildOutboxIdempotencyKey(CONNECTOR, OPERATION, productId)}:`
 
 /**
- * Queue on the TRANSACTION CLIENT of the status change. One row per change; every row sends what IMS wants at the time it
- * runs, so two are harmless. False when the producer-side hold shadowed it (a shadow record is written instead).
+ * Queue on the TRANSACTION CLIENT of the status change. Every row sends what IMS wants at the time it runs, so a new row
+ * REPLACES the product's rows that wait and have never failed: repeated shop deliveries while product sync is off leave one
+ * open job, not one each. The replacement is a fresh row (due now, and newer than a cut-off), never the old one re-armed.
+ * A row a worker holds is kept (it may have read IMS before this change), and so is one that is being retried.
+ * False when the producer-side hold shadowed it (a shadow record is written instead, and nothing is replaced).
  */
 export async function scheduleWcProductStatus(tx: Prisma.TransactionClient, productId: string): Promise<boolean> {
   const enqueued = await enqueueIntegrationOutbox({
@@ -70,7 +73,19 @@ export async function scheduleWcProductStatus(tx: Prisma.TransactionClient, prod
     payloadJson: { productId } satisfies WcProductStatusOutboxPayload,
     producer: { subjectType: 'Product', subjectId: productId },
   }, { client: tx })
-  return !isOutboxEnqueueShadowed(enqueued)
+  if (isOutboxEnqueueShadowed(enqueued)) return false
+  // A claim that took a row first makes this delete skip it; a claim that comes second finds it gone.
+  await tx.integrationOutbox.deleteMany({
+    where: {
+      connector: CONNECTOR,
+      operation: OPERATION,
+      status: { in: [INTEGRATION_OUTBOX_STATUS.PENDING, INTEGRATION_OUTBOX_STATUS.RETRYABLE_FAILED] },
+      attempts: 0,
+      idempotencyKey: { startsWith: keyPrefix(productId) },
+      id: { not: enqueued.id },
+    },
+  })
+  return true
 }
 
 export type WcProductStatusRunSummary = { claimed: number; succeeded: number; retried: number; held: number; deadLettered: number; errors: string[] }
