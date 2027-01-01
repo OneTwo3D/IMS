@@ -366,8 +366,8 @@ type SalesOrderLineRow = {
   description: string
   qty: DecimalInput
   /** With `sku` and `productId`, what tells a duty or fee line from goods (order-figures.ts). */
-  externalLineItemId?: number | null
-  wclcFeeKind?: string | null
+  externalLineItemId: number | null
+  wclcFeeKind: string | null
   /** The line sold a gift card (not a sale); null = not recorded, an ordinary line. */
   giftCard: boolean | null
   /**
@@ -529,7 +529,7 @@ type RefundLineRow = {
   product: { id: string; sku: string; name: string } | null
   lineKind?: string | null
   salesOrderLineId?: string | null
-  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard?: boolean | null } | null
+  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard: boolean | null } | null
   refund: {
     id: string
     reason: string | null

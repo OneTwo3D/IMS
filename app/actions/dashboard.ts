@@ -11,7 +11,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines, type UnlinkedLineCandidate } from '@/lib/domain/sales/order-figures'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, estimatedLineCost, hasUnknownCost, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
@@ -693,8 +693,8 @@ export async function getDashboardData(
     productMap.set(productId, created)
     return created
   }
-  // A goods line whose shop product is gone has no product id: its row is keyed by name and labelled "Deleted product".
-  const lineKey = (l: { productId: string | null; sku: string | null; description: string }) => l.productId ?? (isDeletedProductLine(l) ? `deleted:${l.description}` : null)
+  // A goods line with no product (gone from the shop, or a SKU that matches none) is keyed by name and labelled "Deleted product".
+  const lineKey = (l: UnlinkedLineCandidate & { description: string }) => l.productId ?? (isDeletedProductLine(l) ? `deleted:${l.description}` : null)
   for (const o of list) {
     const split = orderSplit(o)
     const orderFacts = refundOrderFacts(o)

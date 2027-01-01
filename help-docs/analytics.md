@@ -239,7 +239,7 @@ These rules hold for the dashboard, Sales Analytics, Customer Mix, Gross Margin,
 - **How a gift card is recognised.** By what the shop recorded on the order line when it sold it, stored on the line in IMS (or an operator's answer on **Sync > Exceptions** where the shop recorded nothing). Never by name or SKU: a line with nothing recorded counts as an ordinary line. A technical administrator can fill the flag on lines imported before it was stored with `npm run sales:gift-card-lines:backfill` (it writes nothing), then add `-- --apply` to write; `-- --sku=<SKU>` limits it to one SKU.
 - **Reconciling to the orders.** On Sales Analytics, revenue + shipping + duty and fees + VAT + gift cards sold equals the order totals.
 - **Store credit.** An order paid partly with store credit counts at its full value only where the shop import assessed the credit. Credit that is held for review, or was never assessed, is not counted, so such an order counts at what was left to pay.
-- **Deleted shop products** appear as "Deleted product: <name>", with no SKU. A shop line that IMS could not match to any product reads the same way. They are sales.
+- **Deleted shop products** appear as "Deleted product: <name>", with no SKU. A shop line that IMS could not match to any product (for example because its SKU is unknown in IMS) reads the same way. They are sales: they have their own rows in the product reports and are in the totals. Lines with the same name share a row.
 
 `scripts/sql/sales-report-before-after.sql` prints the old and new figures for a period side by side. It only reads. A technical administrator runs it on the server.
 

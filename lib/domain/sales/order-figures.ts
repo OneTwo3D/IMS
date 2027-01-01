@@ -32,15 +32,28 @@ export function isFeeLine(line: FeeLineCandidate): boolean {
   return !line.productId && isMirroredFeeLine(line)
 }
 
-/** A shop product that no longer exists: no product in IMS and the import's made-up SKU. */
-export function isDeletedProductLine(line: { productId?: string | null; sku?: string | null }): boolean {
-  return !line.productId && /^wc-\d+$/.test(line.sku ?? '')
+/** What `isDeletedProductLine` reads. Every field is required: without them a fee line cannot be told from goods. */
+export type UnlinkedLineCandidate = {
+  productId: string | null
+  sku: string | null
+  externalLineItemId: number | null
+  wclcFeeKind: string | null
+  giftCard: boolean | null
+}
+
+/**
+ * Goods IMS has no product for: a shop product that no longer exists (the import's made-up `wc-<id>` SKU), or a shop line whose SKU matches no
+ * product. Both are sales and read "Deleted product". Duty and fee lines are not goods; an unlinked gift card line keeps its own label.
+ */
+export function isDeletedProductLine(line: UnlinkedLineCandidate): boolean {
+  if (line.productId) return false
+  return /^wc-\d+$/.test(line.sku ?? '') || (!isFeeLine(line) && !isGiftCardLine(line))
 }
 
 export const DELETED_PRODUCT_PREFIX = 'Deleted product: '
 
 /** The SKU and name a report shows for a line: the made-up SKU of a deleted shop product is never shown. */
-export function lineLabel(line: { productId?: string | null; sku?: string | null; description: string }): { sku: string; name: string } {
+export function lineLabel(line: UnlinkedLineCandidate & { description: string }): { sku: string; name: string } {
   return isDeletedProductLine(line)
     ? { sku: '', name: `${DELETED_PRODUCT_PREFIX}${line.description}` }
     : { sku: line.sku ?? '', name: line.description }

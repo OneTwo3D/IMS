@@ -6,7 +6,7 @@ import { isDeletedProductLine, isFeeLine, isGiftCardOnlyOrder, lineLabel, orderS
 import { orderDate, orderDateClause, refundDate, refundDateClause } from '@/lib/domain/sales/order-period'
 
 const goods = { productId: 'p1', sku: 'A', externalLineItemId: 1, wclcFeeKind: null, giftCard: null, totalBase: 100 }
-const deleted = { productId: null, sku: 'wc-42', externalLineItemId: 2, wclcFeeKind: null, giftCard: null, totalBase: 50 }
+const deleted = { productId: null, sku: 'wc-42', description: 'Old part', externalLineItemId: 2, wclcFeeKind: null, giftCard: null, totalBase: 50 }
 const fee = { productId: null, sku: null, externalLineItemId: null, wclcFeeKind: null, giftCard: null, totalBase: 15 }
 /** Goods 150 less a 15 order discount, 15 duty, 8 shipping, 20 % VAT on goods and shipping. */
 const order = { totalBase: '186.6', taxBase: '28.6', shippingBase: 8, lines: [goods, deleted, fee], storeCreditForeign: 0, storeCreditAssessment: null }
@@ -16,7 +16,11 @@ test('a fee line is not a sale; a deleted shop product is', () => {
   assert.equal(isFeeLine(deleted), false)
   assert.equal(isDeletedProductLine(deleted), true)
   assert.equal(isDeletedProductLine(fee), false)
-  assert.deepEqual(lineLabel({ ...deleted, description: 'Old part' }), { sku: '', name: 'Deleted product: Old part' })
+  // A shop line whose SKU matches no product reads the same way; a linked one and an unlinked gift card do not.
+  assert.equal(isDeletedProductLine({ ...deleted, sku: 'SHOP-ABC' }), true)
+  assert.equal(isDeletedProductLine(goods), false)
+  assert.equal(isDeletedProductLine({ ...deleted, sku: 'SHOP-ABC', giftCard: true }), false)
+  assert.deepEqual(lineLabel(deleted), { sku: '', name: 'Deleted product: Old part' })
 })
 
 test('an order splits into goods, shipping, duty and fees and VAT, which add back to its total', () => {
