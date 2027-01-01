@@ -156,8 +156,8 @@ const domain = (endings: string, behind: string): RegExp =>
 /** A domain the English has, in whatever letter case and however often, is not an added one. */
 const DOMAINS: readonly RegExp[] = [
   domain(PLAIN_ENDINGS, ''),
-  // A slash also at the very end; ":", "?" and "#" only with something behind them, as they also end a sentence.
-  domain(WORD_ENDINGS, '(?=\\/(?:[^\\s<>"\']|$)|[:?#][^\\s<>"\'])'),
+  // A slash counts with or without something behind it; ":", "?" and "#" only with something behind them, as they also end a sentence.
+  domain(WORD_ENDINGS, '(?=\\/|[:?#][^\\s<>"\'])'),
   new RegExp(`${BEFORE}[\\p{L}\\p{N}]\\.(?:${PLAIN_ENDINGS}|${WORD_ENDINGS})${NOT_ENDED}(?=\\/[^\\s<>"'])`, 'giu'),
 ]
 
