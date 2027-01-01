@@ -251,7 +251,7 @@ test('the invoice\'s discount parts, the refund\'s per-rate reversal and the sav
   assert.match(sales, /discountSplitTaxCodeRefusal\(discountSplit\.filter\(\(entry\) => !giftCards\.isCardDiscountGroup\(entry\) && postedDiscountTaxType\(posted, entry, orderDefaultRate\?\.id \?\? null\) === null\), \{ orderDefaultTaxType, reverseChargeSalesTaxType: settings\.reverseChargeSalesTaxType \}, 'invoice'\)/, 'the invoice build backstop')
   assert.match(sales, /discountSplitTaxCodeRefusal\(await refreshedDiscountSplit\(reader, split\)/, 'the finalisation check reads the codes from the rates now')
   assert.match(sales, /prepareSalesOrderWrite\(input, \{ liveOrder: !input\.isDraft, manualOrder: true \}\)/, 'create: live orders only')
-  assert.match(sales, /prepareSalesOrderWrite\(input, \{ \.\.\.\(confirmedEdit \? \{ pinnedFxRate: Number\(preRead\.fxRateToBase\), liveOrder: true \} : \{\}\), manualOrder, sentLineTaxType, linesWithoutVat \}\)/, 'edit: confirmed orders only')
+  assert.match(sales, /prepareSalesOrderWrite\(input, \{ \.\.\.\(confirmedEdit \? \{ pinnedFxRate: Number\(preRead\.fxRateToBase\), liveOrder: true \} : \{\}\), manualOrder, sentLineTaxType, linesWithoutVat, continuedLines \}\)/, 'edit: confirmed orders only')
   assert.match(sales, /const splitCodeRefusal = await discountSplitTaxCodeRefusalFor\(db, so, 'finalise'\)/, 'draft finalisation')
   assert.match(sales, /if \(!syncEnabled\) return null/, 'no refusal while accounting sync is off (no invoice is queued)')
   const refund = readFileSync('lib/domain/sales/refund-service.ts', 'utf8')

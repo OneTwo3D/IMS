@@ -311,6 +311,38 @@ test('a refund raised before the invoice is sent credits shipping and discount o
   assert.ok(payload.lines.length >= 2)
 })
 
+test('a gift card beside export goods leaves shipping and discount on the export rate, on the invoice and on a refund before it', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const card = await w.db.product.create({ data: { sku: `MX-GC-${w.tag}`, name: 'Gift card', type: 'SIMPLE', giftCard: true }, select: { id: true, sku: true } })
+  await w.db.stockLevel.create({ data: { productId: card.id, warehouseId: w.warehouseId, quantity: 100 } })
+  const keys = ['xero_sync_credit_note', 'xero_store_credit_sold_account']
+  t.after(async () => {
+    await w.db.setting.deleteMany({ where: { key: { in: keys } } })
+    await w.db.salesOrderLine.deleteMany({ where: { productId: card.id } })
+    await w.db.stockLevel.deleteMany({ where: { productId: card.id } })
+    await w.db.product.delete({ where: { id: card.id } })
+  })
+  for (const [key, value] of [[keys[0]!, 'submitted'], [keys[1]!, '816']] as const) await w.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  const goods = { productId: w.products.standard.id, sku: w.products.standard.sku, description: 'Goods', qty: 1, unitPriceForeign: 10 }
+  const sold = await order(w, 'US', { orderDiscountForeign: 1, orderDiscountStr: '1', lines: [goods, { productId: card.id, sku: card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 25 }] })
+  assert.equal(sold.refusal, null, String(sold.refusal))
+  assert.equal(sold.payload.shippingTaxType, 'ZERORATEDOUTPUT')
+  assert.equal(sold.payload.discountTaxType ?? 'ZERORATEDOUTPUT', 'ZERORATEDOUTPUT')
+  assert.deepEqual(sold.payload.lines.map((l) => l.taxType).filter((type) => type === 'NONE').length, 1, JSON.stringify(sold.payload.lines))
+  const { createRefund } = await import('@/app/actions/sales')
+  const line = await w.db.salesOrderLine.findFirstOrThrow({ where: { orderId: sold.id, productId: w.products.standard.id }, select: { id: true } })
+  const refunded = await createRefund(sold.id, [
+    { lineId: line.id, productId: w.products.standard.id, description: 'Goods', qty: 1, totalBase: 10, lineKind: 'sale' },
+    { productId: null, description: 'Shipping', qty: 0, totalBase: 5, lineKind: 'shipping' },
+  ] as never, 'test')
+  assert.equal(refunded.success, true, refunded.error)
+  const note = await w.db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: { in: (await w.db.salesOrderRefund.findMany({ where: { orderId: sold.id }, select: { id: true } })).map((r) => r.id) } } })
+  const payload = note.payload as unknown as { lines: Array<{ taxType?: string }> }
+  assert.deepEqual(payload.lines.map((l) => l.taxType), payload.lines.map(() => 'ZERORATEDOUTPUT'), JSON.stringify(payload.lines))
+})
+
 const addr = (country: string) => ({ line1: '1 Test St', country })
 async function draftOrder(w: World, country: string) {
   const { createSalesOrder } = await import('@/app/actions/sales')
