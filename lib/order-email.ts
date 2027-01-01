@@ -175,7 +175,7 @@ async function buildSalesOrderConfirmationEmail(orderId: string): Promise<Prepar
   const attachments = [{ filename: `Order-${ref}.pdf`, content: pdfBuffer }]
   if (await isCustomerLanguageEnabled()) {
     const address = so.shippingAddress as Record<string, string> | null
-    const email = await renderCustomerEmail('order-confirmation', so.language, {
+    const email = await renderCustomerEmail('order-confirmation', so.language ?? null, {
       customerName: so.customerName,
       orderNumber: ref,
       currency: so.currency,
@@ -252,7 +252,7 @@ async function buildInvoiceEmail(orderId: string, options?: { accountingPdf?: bo
   const attachments = [{ filename: `Invoice-${ref}.pdf`, content: pdfBuffer }]
   if (await isCustomerLanguageEnabled()) {
     const invoiceDate = dayInZone(so.invoicedAt ?? so.createdAt, tz)
-    const email = await renderCustomerEmail('invoice', so.language, {
+    const email = await renderCustomerEmail('invoice', so.language ?? null, {
       customerName: so.customerName,
       orderNumber: getSalesOrderReference(so),
       invoiceNumber: ref,

@@ -34,7 +34,7 @@ export function CustomerLanguageSetting({ currentValue }: Props) {
       <div className="space-y-2">
         {OPTIONS.map((o) => (
           <label key={o.value} className="flex items-start gap-3 cursor-pointer">
-            <input type="radio" name="customerLanguage" value={o.value} checked={value === o.value} onChange={() => setValue(o.value)} className="mt-0.5" />
+            <input type="radio" name="customerLanguage" value={o.value} checked={value === o.value} aria-label={o.label} onChange={() => setValue(o.value)} className="mt-0.5" />
             <div>
               <span className="text-sm font-medium">{o.label}</span>
               <p className="text-xs text-muted-foreground">{o.description}</p>
