@@ -12,6 +12,7 @@ import { isOperationalProductStatus } from '@/lib/products/lifecycle'
 import { classifyStockCountWmsPolicy, computeStockCountPostings, describeStockCountDrift, detectStockCountDrift, isMatchedStockCountLine, makeStockCountReference, type StockCountDrift } from '@/lib/domain/inventory/stock-count'
 import { StockCountChangedError, assertCountAsShown, assertLoadedFiguresCurrent, materialiseStockRowsTx, persistCountsTx, readCountLinesTx, reconcileCountTx } from '@/lib/domain/inventory/stock-count-reconcile'
 import { getSettingValues, type SettingValueReadClient } from '@/lib/settings-store'
+import { stockCountStatusWhere } from '@/lib/domain/inventory/stock-count-plan'
 import {
   NO_SMALL_VARIANCE,
   isBulkAcceptable,
@@ -188,6 +189,14 @@ async function mapCountsWithCost(rows: Array<Prisma.StockCountGetPayload<{ selec
 export async function getStockCounts(limit = 100): Promise<StockCountRow[]> {
   const session = await requirePermission('stock_control.adjust')
   const rows = await db.stockCount.findMany({ orderBy: { createdAt: 'desc' }, take: limit, select: COUNT_SELECT })
+  // A count still in progress stays on the list however old it is: the dashboard counts them all and links here.
+  if (rows.length === limit) {
+    rows.push(...await db.stockCount.findMany({
+      where: { ...stockCountStatusWhere('IN_PROGRESS'), id: { notIn: rows.map((row) => row.id) } },
+      orderBy: { createdAt: 'desc' },
+      select: COUNT_SELECT,
+    }))
+  }
   return mapCountsWithCost(rows, canViewStockValue(session.user.role))
 }
 

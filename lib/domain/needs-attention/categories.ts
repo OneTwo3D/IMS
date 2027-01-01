@@ -1,4 +1,5 @@
 import { hasPermission, type Permission } from '@/lib/permissions'
+import type { Tone } from '@/lib/ui/status'
 import { SYNC_SECTIONS, activeSyncSectionHref, type SyncConnectors, type SyncSection } from './sync-sections'
 
 /**
@@ -32,6 +33,8 @@ export type NeedsAttentionCategory = {
   section?: SyncSection
   /** Held by the roles that may act on the rows at `href`. */
   permission: Permission
+  /** danger = something failed and will not retry itself; warning = needs a look. */
+  tone: Extract<Tone, 'danger' | 'warning'>
 }
 
 export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
@@ -41,6 +44,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     detail: 'Orders that never reached the warehouse (dead-lettered, invalid or ambiguous).',
     href: '/sync/exceptions#wms-push-blocked',
     permission: 'sync',
+    tone: 'danger',
   },
   {
     key: 'dispatchDeadLetters',
@@ -48,6 +52,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     detail: 'Warehouse despatches IMS could not reconcile into a shipment.',
     href: '/sync/exceptions#dispatch-dead-letters',
     permission: 'sync',
+    tone: 'danger',
   },
   {
     key: 'refundParks',
@@ -55,6 +60,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     detail: 'Store refunds IMS could not apply and is holding for an operator.',
     href: '/sync/exceptions#refund-parks',
     permission: 'sync',
+    tone: 'danger',
   },
   {
     key: 'operatorTasks',
@@ -62,6 +68,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     detail: 'Open warehouse queries waiting for an operator.',
     href: '/sync/exceptions#wms-operator-tasks',
     permission: 'sync',
+    tone: 'warning',
   },
   {
     key: 'refusedActions',
@@ -69,6 +76,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     detail: 'Actions a check refused or stalled (a change the warehouse could not take, a split order that cannot complete): serious and medium only.',
     href: '/sync/exceptions#refused-actions',
     permission: 'sync',
+    tone: 'warning',
   },
   {
     key: 'otherExceptions',
@@ -76,6 +84,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     detail: 'The rest of the exception inbox: outbox, dead events, drift, accounting follow-ups and refusals.',
     href: '/sync/exceptions',
     permission: 'sync',
+    tone: 'warning',
   },
   {
     key: 'failedAccounting',
@@ -84,6 +93,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     href: '/sync',
     section: SYNC_SECTIONS.failedAccounting,
     permission: 'sync',
+    tone: 'danger',
   },
   {
     key: 'receiptReviews',
@@ -93,6 +103,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     section: SYNC_SECTIONS.receiptReviews,
     // Approving a paused receipt is an administrator action (the review route is admin-only).
     permission: 'settings.company',
+    tone: 'warning',
   },
   {
     key: 'stockDiscrepancies',
@@ -101,6 +112,7 @@ export const NEEDS_ATTENTION_CATEGORIES: readonly NeedsAttentionCategory[] = [
     href: '/sync',
     section: SYNC_SECTIONS.stockDiscrepancies,
     permission: 'sync',
+    tone: 'warning',
   },
 ]
 

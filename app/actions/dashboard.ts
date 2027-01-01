@@ -6,6 +6,8 @@ import { db } from '@/lib/db'
 import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
 import { loadPurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { buildPurchaseOrderListWhere, buildSalesOrderListWhere, type PoListStatus } from '@/lib/domain/lists/order-list-query'
+import { OPEN_SALES_STATUSES } from '@/lib/domain/needs-attention/work-items'
 import { getSetting } from '@/app/actions/settings'
 import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
@@ -402,18 +404,22 @@ export async function getDashboardData(
       select: { id: true, sku: true, name: true, type: true, lifecycleStatus: true, stockLevels: { where: sellableLevels, select: { quantity: true, reservedQty: true } } },
     }),
     // Open POs KPI (o3d-1di): the canonical COMMITTED-incoming set (includes SHIPPED, excludes the
-    // RFQ_SENT/QUOTE_RECEIVED quote pipeline) so this agrees with the incoming card and the
-    // product/replenishment views. Line qty/received drive the outstanding (not whole) value below.
+    // RFQ_SENT/QUOTE_RECEIVED quote pipeline). The rows are exactly the ones the tile's link lists
+    // (the purchase order list's own filter); the value below is taken over the goods orders only, so
+    // it agrees with the incoming card and the product/replenishment views. Line qty/received drive
+    // the outstanding (not whole) value.
     db.purchaseOrder.findMany({
-      where: { type: 'GOODS', status: { in: INCOMING_PO_STATUSES } },
+      where: buildPurchaseOrderListWhere({ statuses: INCOMING_PO_STATUSES as PoListStatus[] }),
       select: {
+        type: true,
         subtotalBase: true,
         status: true,
         lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, unitCostBase: true } },
       },
     }),
+    // The Open Orders tile: the sales order list's own filter for the statuses its link opens.
     db.salesOrder.findMany({
-      where: { status: { in: ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] } },
+      where: buildSalesOrderListWhere({ statuses: OPEN_SALES_STATUSES }),
       select: { totalBase: true },
     }),
     db.salesOrderRefund.findMany({
@@ -443,10 +449,12 @@ export async function getDashboardData(
     ]).then(([shop, own]) => [...shop, ...own].sort((a, b) => orderDate(b).getTime() - orderDate(a).getTime()).slice(0, 10)),
   ])
 
+  const openGoodsPOs = openPOs.filter((po) => po.type !== 'FREIGHT')
+
   // One batched read: units the warehouse stock sync booked in are no longer still to come.
   const openPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
     db,
-    openPOs.flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyClosedShort: l.qtyClosedShort, qtyClosedBilled: l.qtyClosedBilled, qtyReceived: l.qtyReceived, poStatus: po.status }))),
+    openGoodsPOs.flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyClosedShort: l.qtyClosedShort, qtyClosedBilled: l.qtyClosedBilled, qtyReceived: l.qtyReceived, poStatus: po.status }))),
   )
 
   const inventoryValue = costLayers.reduce((s, cl) => s + Number(cl.remainingQty) * Number(cl.unitCostBase), 0)
@@ -590,7 +598,7 @@ export async function getDashboardData(
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
     inventoryValue: r2(inventoryValue),
     openPurchaseOrders: openPOs.length,
-    openPOValue: r2(outstandingPoValueBase(openPOs, openPoOutstanding)),
+    openPOValue: r2(outstandingPoValueBase(openGoodsPOs, openPoOutstanding)),
     pendingSalesOrders: pendingSales.length,
     pendingSalesValue: r2(pendingSales.reduce((s, so) => s + Number(so.totalBase), 0)),
     avgOrderValue: currentOrders.length > 0 ? money(cur.net / currentOrders.length, netSalesBoundCurrent) : 0,

@@ -329,7 +329,7 @@ test('dashboard: the Gross Sales card marks its average order value (o3d-iigc r4
   assert.match(html, /<p class="text-xl sm:text-2xl font-bold mt-1">£100\.00<\/p>/)
 })
 
-test('dashboard: the Comp. Orders tile marks the comparison net sales beneath the count (o3d-iigc r4 #2)', async () => {
+test('dashboard: the comparison orders tile marks the comparison net sales beneath the count (o3d-iigc r4 #2)', async () => {
   // Yesterday carries the legacy gross credit; today is clean. The tile prints an order COUNT, which
   // is basis-independent, above a MONEY figure that is not.
   const data = await dashboard(40, [{ totalsBasis: 'NET', totalBase: 25 }], DASH_GROSS_CREDIT)
@@ -338,23 +338,23 @@ test('dashboard: the Comp. Orders tile marks the comparison net sales beneath th
   assert.equal(data.kpi.netSalesComparison, 100)
 
   const html = await renderDashboard(data)
-  const tile = html.slice(html.indexOf('Comp. Orders'))
+  const tile = html.slice(html.indexOf('Orders in comparison period'))
   // Was a bare "£100.00" — the SAME figure the Margin card eight lines above already treats as bounded.
   assert.match(tile, /£100\.00 ≤/)
   assert.match(tile, /text-orange-600/)
   assert.match(tile, />1<\/p>/, 'the order count itself is never marked')
 })
 
-test('dashboard: a clean comparison period leaves the Comp. Orders tile unmarked (o3d-iigc r4 control)', async () => {
+test('dashboard: a clean comparison period leaves the comparison orders tile unmarked (o3d-iigc r4 control)', async () => {
   const clean = await dashboard(40, [{ totalsBasis: 'NET', totalBase: 25 }], [{ totalsBasis: 'NET', totalBase: 25 }])
   assert.equal(clean.kpi.refundBasisCompleteComparison, true)
-  const cleanTile = (await renderDashboard(clean)).split('Comp. Orders')[1]
+  const cleanTile = (await renderDashboard(clean)).split('Orders in comparison period')[1]
   assert.ok(!cleanTile.includes('≤'), 'nothing on this tile is bounded when every credit could be placed')
   assert.match(cleanTile, /class="text-\[10px\] text-muted-foreground"/, 'and it keeps the ordinary tone')
 
   // The control is not vacuous: the SAME tile, with the SAME markup path, marks when the comparison
   // period holds a credit it could not place.
   const bounded = await dashboard(40, [{ totalsBasis: 'NET', totalBase: 25 }], DASH_GROSS_CREDIT)
-  const boundedTile = (await renderDashboard(bounded)).split('Comp. Orders')[1]
+  const boundedTile = (await renderDashboard(bounded)).split('Orders in comparison period')[1]
   assert.match(boundedTile, /£100\.00 ≤/)
 })

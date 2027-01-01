@@ -4,6 +4,7 @@ import { getSession } from '@/lib/auth/server'
 import { canViewStockValue } from '@/lib/security/stock-position-policy'
 import { getStockCounts, getStockCountRollingSize, getStockCountSmallVarianceThreshold } from '@/app/actions/stock-counts'
 import { parseVarianceSort, parseVarianceTab } from '@/lib/domain/inventory/stock-count-triage'
+import { parseStockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
 import { StockCountsClient } from './stock-counts-client'
 
 export const metadata: Metadata = { title: 'Stock Counts' }
@@ -30,6 +31,7 @@ export default async function StockCountsPage({ searchParams }: { searchParams: 
       warehouses={warehouses}
       reasons={reasons}
       smallVarianceThreshold={threshold}
+      initialStatusFilter={parseStockCountListFilter(first(params.status))}
       initialVarianceTab={parseVarianceTab(first(params.vtab))}
       initialVarianceSort={parseVarianceSort(first(params.vsort))}
       initialOpenCountId={first(params.count) ?? null}

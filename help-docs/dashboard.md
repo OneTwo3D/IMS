@@ -1,13 +1,26 @@
 # Dashboard
 
-The dashboard gives you a real-time snapshot of business performance. It combines financial KPIs, trend charts, and operational summaries on a single page. It opens on **This Month** compared with the **Previous Period**. Dates and times on it are shown in the organisation's time zone (Settings > Company), so everyone sees the same day boundaries.
+The dashboard gives you a real-time snapshot of business performance. It combines financial KPIs, trend charts, and operational summaries on a single page. It opens on **This Month** compared with the **Previous Period**. The chosen period and comparison are kept in the page address, so a reload, a bookmark or a shared link shows the same view. Dates and times on it are shown in the organisation's time zone (Settings > Company), so everyone sees the same day boundaries.
 
 Administrators who have not finished or dismissed the guided setup also see a **Welcome** banner at the top; see the [Onboarding Walkthrough](onboarding-walkthrough.md). Supplier users never see the dashboard: they land on the supplier portal.
 
 
 ## Needs attention
 
-When something has failed and nothing will retry it on its own, a **Needs attention** card appears at the top of the dashboard. It lists one count per category, with a total, and each count links to where you act on it: a section of the sync exception inbox (**Sync > Exceptions**), or the Integrations page for items that live there. When nothing needs a person the card is not shown.
+The **Needs attention** card at the top of the dashboard answers "what needs doing today". It has two parts, and every count in it is a link to where you act on it:
+
+- **Problems**: something has failed and nothing will retry it on its own. One count per category, with a total (the number in the header's **Needs action** pill). Each is marked **Urgent** or **Check** and urgent ones come first. Each count links to a section of the sync exception inbox (**Sync > Exceptions**), or to the Integrations page for items that live there.
+- **Work waiting**: ordinary queues, marked **To do**, each linking to a list already filtered to exactly the records counted:
+
+| Queue | Counts and opens | Shown to |
+|---|---|---|
+| Orders to allocate | Sales orders in **Processing** | roles with sales access |
+| Orders to ship | Sales orders **Allocated**, **Picking** or **Packing** | roles with sales access |
+| Stock counts in progress | Stock counts **Counting in progress** | roles that may adjust stock |
+
+Archived orders are not counted. When there is nothing in either part the card says **Nothing needs attention**; if a count could not be read it says so instead. The card does not cover overdue purchase orders, products below their reorder point or negative stock, because none of their lists can yet be opened filtered to exactly those records: see **Purchasing analytics > Open Purchase Orders**, **Reorder Planning** and **Negative Stock**.
+
+The problem categories:
 
 | Category | Opens |
 |---|---|
@@ -20,7 +33,7 @@ When something has failed and nothing will retry it on its own, a **Needs attent
 | Paused warehouse receipts | The warehouse connector's page, at Receipt Reviews (administrators) |
 | Open stock discrepancies | The warehouse connector's page, at Open Discrepancies |
 
-You only see the categories your role may act on, and the total covers only those. Counts are cached for about a minute, so a cleared item can take up to a minute to disappear.
+You only see the categories your role may act on, and the total covers only those. Problem counts are cached for about a minute, so a cleared item can take up to a minute to disappear; work-waiting counts are read each time the page loads.
 
 The notification bell also announces newly failed items in these categories: blocked warehouse order pushes, parked refunds, failed accounting rows, paused receipts and new stock discrepancies. Each item is announced once, as a single notification per category listing how many are new. An item that stays open does not notify again; if it clears and later fails again, it does. Dispatch dead-letters were already announced by the dispatch sweep, so they are not announced a second time.
 
@@ -132,18 +145,27 @@ Quantity is not affected by any of this -- a returned unit is a returned unit wh
 The next five open purchase orders that have stock on the way, soonest expected delivery first, each with its supplier, number of lines, total and expected delivery date. A date in the past is marked **(late)** in red, one within three days is shown in orange, and an order with no date shows **No ETA**. **View all** opens the purchase order list. Shipped orders stay on this card until they are received.
 
 
-## Operational KPIs
+## Operational tiles
 
-A row of six small tiles under the charts:
+The tiles under **Needs attention** show the state now, whatever period is chosen:
+
+| Tile | What it shows | Click opens |
+|---|---|---|
+| **Open Orders** | Sales orders still being worked (draft, pending payment, processing, allocated, picking or packing), archived ones excluded, and their value. | The sales order list filtered to those statuses |
+| **Open POs** | Purchase orders sent and not yet fully received (sent, shipped or partially received, including freight orders, archived ones excluded), and the value still to arrive on the goods orders. Units the warehouse stock sync has already booked in are not valued as outstanding. | The purchase order list filtered to those statuses |
+| **Inventory Value** | Value of stock on hand from FIFO cost layers, and the number of active products. | |
+| **Low Stock** | Products with 1 to 5 units available, and beneath it how many are out of stock. A bundle (kit) holds no stock of its own: it counts by the whole bundles that can be built from its parts, so it is low at 1 to 5 and out of stock at 0. | |
+
+A second row, under the charts, shows amounts for the chosen period that are not sales:
 
 | Tile | What it shows |
 |---|---|
-| **Open Orders** | Sales orders still being worked (draft, pending payment, processing, allocated, picking or packing) and their value. |
-| **Open POs** | Purchase orders with stock still to arrive, and the value of what is outstanding on them. Units the warehouse stock sync has already booked in are not valued as outstanding. |
-| **Inventory Value** | Value of stock on hand from FIFO cost layers, and the number of active products. |
-| **Low Stock** | Products with 1 to 5 units available, and beneath it how many are out of stock. A bundle (kit) holds no stock of its own: it counts by the whole bundles that can be built from its parts, so it is low at 1 to 5 and out of stock at 0. |
 | **Shipping** | Shipping charged in the selected period. |
-| **Comp. Orders** | The number of orders in the comparison period, with its net sales beneath (marked when a return could not be subtracted). |
+| **Duty and fees charged to customers** | Import duty, EU duty and EU customs fees charged in the period. |
+| **Gift cards sold** | Gift cards sold in the period. |
+| **Orders in comparison period** | The number of orders in the comparison period, with its net sales beneath (marked when a return could not be subtracted). |
+
+A chart with nothing to draw says **No sales in this period** instead of showing empty axes.
 
 **Who sees cost figures.** COGS, profit, margin, Inventory Value and the Open POs and incoming-PO values are shown only to roles that hold the inventory prices permission (`inventory.prices`: Administrator, Manager, Finance), the same permission that hides costs elsewhere in IMS. For Warehouse and Read-only users those figures are withheld by the server, not just hidden on the page.
 

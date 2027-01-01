@@ -25,6 +25,8 @@ import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
+import { dashboardSelectionQuery, parseDashboardSelection } from '@/lib/domain/dashboard/selection-url'
+import type { WorkRow } from '@/lib/domain/needs-attention/work-items'
 
 type Props = {
   kpi: KpiSummary; chartData: ChartPoint[]; topProducts: TopProduct[]
@@ -33,6 +35,11 @@ type Props = {
   periodLabel: string; compLabel: string; initialPeriod: Period; initialCompare: CompareMode
   showOnboardingBanner?: boolean
   needsAttention?: NeedsAttentionView | null
+  workRows?: WorkRow[] | null
+  /** The filtered lists behind the operational tiles; a tile without one (no permission, or no such filter) is not a link. */
+  tileLinks?: { openOrders?: string; openPurchaseOrders?: string }
+  initialFrom?: string
+  initialTo?: string
   returnCases?: ReturnCaseSummary | null
   /** False hides COGS, profit, margin and inventory value (the server has already zeroed them). */
   costFiguresVisible?: boolean
@@ -214,6 +221,27 @@ function ChangeBadge({ current, previous, comparable = true, incomparableReason 
 }
 
 
+/** One operational tile; a link to its filtered list when there is one. */
+function Tile({ label, href, children }: { label: string; href?: string; children: React.ReactNode }) {
+  const card = (
+    <Card className={`h-full p-3 text-center ${href ? 'hover:bg-muted' : ''}`}>
+      <p className="text-xs text-muted-foreground">{label}</p>
+      {children}
+    </Card>
+  )
+  return href ? <Link href={href} className="block rounded-xl">{card}</Link> : card
+}
+
+/** What a chart shows instead of bare axes. */
+function NoSales() {
+  return <div className="flex h-56 w-full items-center justify-center text-sm text-muted-foreground">No sales in this period</div>
+}
+
+/** True when any point has a value in one of the series. */
+export function hasSeries(rows: readonly object[], keys: readonly string[]): boolean {
+  return rows.some((row) => keys.some((key) => Number((row as Record<string, unknown>)[key] ?? 0) !== 0))
+}
+
 const PERIOD_OPTIONS: { value: Period; label: string }[] = [
   { value: 'today', label: 'Today' }, { value: 'this_week', label: 'This Week' },
   { value: 'this_month', label: 'This Month' }, { value: 'this_quarter', label: 'This Quarter' },
@@ -293,7 +321,7 @@ function DesktopChartFrame({
   )
 }
 
-export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, topProductsUnattributed: initTopUnattributed, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false }: Props) {
+export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, topProductsUnattributed: initTopUnattributed, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false, workRows, tileLinks, initialFrom = '', initialTo = '' }: Props) {
   const formatDateTime = useFormatDateTime()
   const fmtDateShort = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short' })
   const baseCurrency = useBaseCurrency()
@@ -324,8 +352,8 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   const [isNarrow, setIsNarrow] = useState<boolean | null>(null)
   const [period, setPeriod] = useState<Period>(initialPeriod)
   const [compare, setCompare] = useState<CompareMode>(initialCompare)
-  const [customFrom, setCustomFrom] = useState('')
-  const [customTo, setCustomTo] = useState('')
+  const [customFrom, setCustomFrom] = useState(initialFrom)
+  const [customTo, setCustomTo] = useState(initialTo)
   const [rangeError, setRangeError] = useState<string | null>(null)
   // Only the newest selection may change the figures or the message. `shownCompare` is the comparison the figures on screen were made with.
   const latestRequest = useRef(0)
@@ -359,6 +387,8 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         if (request !== latestRequest.current) return
         shownCompare.current = c
         setRangeError(null)
+        // The address names the figures on screen, so a reload, a bookmark or Back shows them again. No server round trip.
+        if (typeof window !== 'undefined') window.history?.replaceState(null, '', `/dashboard${dashboardSelectionQuery({ period: p, compare: c, from: cf, to: ct })}${window.location?.hash ?? ''}`)
         setKpi(d.kpi); setChartData(d.chartData); setTopProducts(d.topProducts); setTopUnattributed(d.topProductsUnattributed)
         setPeriodLabel(d.periodLabel); setCompLabel(d.compLabel)
       } catch (error) {
@@ -369,6 +399,18 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
       }
     })
   }
+
+  // Back can restore the page as first rendered under an address changed since: load what the address says.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.location?.search) return
+    const wanted = parseDashboardSelection(Object.fromEntries(new URLSearchParams(window.location.search)))
+    const shown = { period: initialPeriod, compare: initialCompare, from: initialFrom, to: initialTo }
+    if (dashboardSelectionQuery(wanted) === dashboardSelectionQuery(shown)) return
+    setPeriod(wanted.period); setCompare(wanted.compare); setCustomFrom(wanted.from ?? ''); setCustomTo(wanted.to ?? '')
+    refresh(wanted.period, wanted.compare, wanted.from, wanted.to)
+    // Once, on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   function handlePeriodChange(p: Period) {
     setPeriod(p)
@@ -407,8 +449,6 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   return (
     <div className="space-y-4 md:space-y-5">
       {showOnboardingBanner && <OnboardingBanner />}
-      {needsAttention && <NeedsAttentionCard view={needsAttention} />}
-      {returnCases && <ReturnsSummaryLine summary={returnCases} />}
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">
@@ -433,6 +473,31 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         </div>
       </div>
       {rangeError && <p role="alert" className="text-sm text-destructive">{rangeError}</p>}
+
+      {needsAttention !== undefined && <NeedsAttentionCard view={needsAttention} work={workRows ?? null} />}
+      {returnCases && <ReturnsSummaryLine summary={returnCases} />}
+
+      {/* Operational tiles: the state now, whatever period is chosen above. */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+        <Tile label="Open Orders" href={tileLinks?.openOrders}>
+          <p className="text-lg font-bold">{kpi.pendingSalesOrders}</p>
+          <p className="text-xs text-muted-foreground">{fmtBase(kpi.pendingSalesValue)}</p>
+        </Tile>
+        <Tile label="Open POs" href={tileLinks?.openPurchaseOrders}>
+          <p className="text-lg font-bold">{kpi.openPurchaseOrders}</p>
+          {costFiguresVisible && <p className="text-xs text-muted-foreground">{fmtBase(kpi.openPOValue)}</p>}
+        </Tile>
+        {costFiguresVisible && (
+        <Tile label="Inventory Value">
+          <p className="text-lg font-bold">{fmtBase(kpi.inventoryValue)}</p>
+          <p className="text-xs text-muted-foreground">{kpi.activeProducts} active</p>
+        </Tile>
+        )}
+        <Tile label="Low Stock">
+          <p className="text-lg font-bold">{kpi.lowStockCount}</p>
+          <p className="text-xs text-muted-foreground">{kpi.outOfStockCount} out of stock</p>
+        </Tile>
+      </div>
 
       {/* KPI cards — 2 cols mobile, 4 cols desktop */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -514,7 +579,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {/* Net Sales — bar (current) + line (comparison) */}
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">Net Sales</h2>
-          {isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSeries(chartData, ['netSales', 'compNetSales']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <BarChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -543,7 +608,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {costFiguresVisible && (
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">COGS</h2>
-          {isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSeries(chartData, ['cogs', 'compCogs']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -575,7 +640,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {costFiguresVisible && (
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">Margin %</h2>
-          {isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSeries(chartData, ['marginPct', 'compMarginPct']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -610,7 +675,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         {costFiguresVisible && (
         <Card className="p-3 sm:p-4">
           <h2 className="text-sm font-semibold mb-2">Cash Bridge</h2>
-          {isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
+          {!hasSeries(bridge, ['value']) ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
                 <BarChart width={chartWidth} height={224} data={bridge} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
@@ -673,7 +738,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                 >{fmtBaseFull(p.netRevenue)}{boundSuffix(p.netRevenueBound)}</span>
               </div>
             ))}
-            {topProducts.length === 0 && <p className="text-center text-sm text-muted-foreground py-6">No sales data.</p>}
+            {topProducts.length === 0 && <p className="text-center text-sm text-muted-foreground py-6">No sales in this period</p>}
           </div>
           {(() => {
             const note = unattributedRefundNote(
@@ -719,30 +784,8 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         </p>
       )}
 
-      {/* Operational KPIs row — 2 cols mobile, 3 cols sm, 8 cols lg */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-8 gap-2 sm:gap-3">
-        <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Open Orders</p>
-          <p className="text-lg font-bold">{kpi.pendingSalesOrders}</p>
-          <p className="text-[10px] text-muted-foreground">{fmtBase(kpi.pendingSalesValue)}</p>
-        </Card>
-        <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Open POs</p>
-          <p className="text-lg font-bold">{kpi.openPurchaseOrders}</p>
-          {costFiguresVisible && <p className="text-[10px] text-muted-foreground">{fmtBase(kpi.openPOValue)}</p>}
-        </Card>
-        {costFiguresVisible && (
-        <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Inventory Value</p>
-          <p className="text-lg font-bold">{fmtBase(kpi.inventoryValue)}</p>
-          <p className="text-[10px] text-muted-foreground">{kpi.activeProducts} active</p>
-        </Card>
-        )}
-        <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Low Stock</p>
-          <p className="text-lg font-bold text-orange-600">{kpi.lowStockCount}</p>
-          <p className="text-[10px] text-muted-foreground">{kpi.outOfStockCount} out of stock</p>
-        </Card>
+      {/* Amounts for the chosen period that are not sales, and the comparison period's orders. */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Shipping</p>
           <p className="text-lg font-bold">{fmtBase(kpi.shippingCurrent)}</p>
@@ -759,7 +802,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
         </Card>
         <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Comp. Orders</p>
+          <p className="text-[10px] text-muted-foreground">Orders in comparison period</p>
           <p className="text-lg font-bold">{kpi.ordersComparison}</p>
           {/* o3d-iigc round 4: the SAME netSalesComparison the Margin card already treats as bounded
               eight lines above — printed here bare. The order COUNT is basis-independent and stays
