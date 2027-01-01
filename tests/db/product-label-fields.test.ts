@@ -14,6 +14,11 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 
 const variations = new Map<number, unknown[]>()
 
+const session = async () => ({ user: { id: null, role: 'ADMIN' } })
+mock.module('@/lib/auth/server', {
+  namedExports: { requirePermission: session, requireFreshPermission: session, requireInternalUser: session, requireAuth: session, requireRole: session, requireApiAuth: session, freshAuthFailureResult: () => null },
+})
+
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
     wcFetch: async (path: string, params: Record<string, string> = {}) => {
@@ -130,5 +135,9 @@ test('product label fields', { skip }, async (t) => {
     await db.product.update({ where: { sku: `${sku}-2` }, data: { manufacturer: 'Own' } })
     assert.deepEqual(await label(`${sku}-1`), { countryOfOrigin: 'France', manufacturer: 'Acme', manufacturerCity: 'Brno' })
     assert.deepEqual(await label(`${sku}-2`), { countryOfOrigin: 'Germany', manufacturer: 'Own', manufacturerCity: 'Brno' })
+    // The product page is told the same origin as the label.
+    const { getProduct } = await import('@/app/actions/products')
+    const page = await getProduct((await row(`${sku}-1`)).id)
+    assert.deepEqual([page!.countryOfOrigin, page!.originStandIn, page!.labelOrigin], ['CN', true, 'France'])
   })
 })

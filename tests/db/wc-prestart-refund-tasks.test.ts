@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test, { mock } from 'node:test'
+import { config } from 'dotenv'
+import { purge } from '../helpers/purge-rows'
+
+/**
+ * SHOP REFUNDS IMS CANNOT BOOK, on a real database (switch `wc_prestart_refund_tasks_enabled`). Only the shop's REST reads are doubled; the webhook
+ * processing, the order importer, the refund sync and every write are the real ones. Gated on RUN_DB_RETENTION_TESTS (npm run test:db). No network.
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/wc-prestart-refund-tasks.test.ts would have been skipped. Fix the invocation (npm run test:db).')
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any
+
+const REFUND_GONE = 'WC API error: 404 woocommerce_rest_shop_order_refund_invalid_id Invalid ID.'
+/** What the doubled shop holds. */
+const shop = {
+  orders: new Map<number, Any>(),
+  refunds: new Map<number, Any[]>(),
+  /** Refunds answered by id although the order's list leaves them out. */
+  singleRefunds: new Map<number, Any>(),
+  refundMissing: REFUND_GONE,
+  failing: false,
+  reads: [] as string[],
+}
+
+mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
+mock.module('@/lib/auth/server', {
+  namedExports: {
+    requirePermission: async () => ({ user: { id: actingUserId } }),
+    requireFreshPermission: async () => ({ user: { id: actingUserId } }),
+    freshAuthFailureResult: () => null,
+  },
+})
+let actingUserId: string | null = null
+
+async function fakeWcFetch(path: string, params: Record<string, string> = {}) {
+  shop.reads.push(path)
+  const answer = (data: unknown, total = Array.isArray(data) ? data.length : 0) => ({ data, totalPages: 1, totalItems: total, totalItemsPresent: true, totalPagesPresent: true })
+  if (shop.failing) return { data: null, totalPages: 0, totalItems: 0, error: 'WC API error: 500 test' }
+  const refunds = /^\/orders\/(\d+)\/refunds$/.exec(path)
+  if (refunds) {
+    const all = shop.refunds.get(Number(refunds[1])) ?? []
+    return answer(params.page === '1' ? all : [], all.length)
+  }
+  const oneRefund = /^\/orders\/(\d+)\/refunds\/(\d+)$/.exec(path)
+  if (oneRefund) {
+    const refund = shop.singleRefunds.get(Number(oneRefund[2])) ?? shop.refunds.get(Number(oneRefund[1]))?.find((row: Any) => row.id === Number(oneRefund[2]))
+    return refund ? answer(refund) : { data: null, totalPages: 0, totalItems: 0, error: shop.refundMissing }
+  }
+  const one = /^\/orders\/(\d+)$/.exec(path)
+  if (one) {
+    const order = shop.orders.get(Number(one[1]))
+    return order ? answer(order) : { data: null, totalPages: 0, totalItems: 0, error: 'WC API error: 404 not found' }
+  }
+  if (path === '/orders') {
+    const at = (value: string) => Date.parse(`${value}Z`)
+    const matching = [...shop.orders.values()]
+      .filter((order) => params.status === 'any' || order.status === params.status)
+      .filter((order) => !params.modified_after || at(order.date_modified_gmt) > at(params.modified_after))
+      .filter((order) => !params.modified_before || at(order.date_modified_gmt) < at(params.modified_before))
+      .sort((a, b) => at(a.date_modified_gmt) - at(b.date_modified_gmt))
+    const size = Number(params.per_page)
+    return answer(matching.slice((Number(params.page) - 1) * size, Number(params.page) * size), matching.length)
+  }
+  return answer([])
+}
+
+const CUTOFF = '2026-12-19T00:00:00.000Z'
+const SENT_BEFORE = '2026-12-17T10:00:00'
+const REFUNDED_AFTER = '2026-12-29T10:36:00'
+
+async function load() {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
+  const realApi = await import('../../lib/connectors/woocommerce/api')
+  mock.module('@/lib/connectors/woocommerce/api', { namedExports: { ...realApi, wcFetch: fakeWcFetch } })
+  const { db } = await import('../../lib/db')
+  const webhooks = await import('../../lib/connectors/woocommerce/webhooks')
+  const prestart = await import('../../lib/connectors/woocommerce/sync/prestart-refund')
+  const actions = await import('../../app/actions/refused-actions')
+  const { importWcOrder } = await import('../../lib/connectors/woocommerce/sync/order-import')
+  const { syncWcRefund } = await import('../../lib/connectors/woocommerce/sync/refund-sync')
+  return { db: db as Any, webhooks, prestart, actions, importWcOrder, syncWcRefund }
+}
+type Env = Awaited<ReturnType<typeof load>>
+let loaded: Promise<Env> | null = null
+const env = () => (loaded ??= load())
+
+const SETTINGS: Record<string, string> = {
+  wc_initial_import_completed: 'true',
+  wc_url: 'https://shop.example.com',
+  wc_sync_order_statuses: JSON.stringify(['processing']),
+}
+const TOUCHED_KEYS = [...Object.keys(SETTINGS), 'wc_prestart_refund_tasks_enabled', 'wc_prestart_refund_read_cursor', 'wc_prestart_refund_read_last_run_at']
+
+/** The settings and the opening-stock instant this test needs; everything it touched is put back afterwards. */
+async function world(t: { after: (fn: () => Promise<void>) => void }, options: { on?: boolean; cutoff?: string | null } = {}) {
+  const e = await env()
+  const { db } = e
+  const before: Array<{ key: string; value: string }> = await db.setting.findMany({ where: { key: { in: TOUCHED_KEYS } }, select: { key: true, value: true } })
+  await db.setting.deleteMany({ where: { key: { in: TOUCHED_KEYS } } })
+  const values = { ...SETTINGS, ...(options.on === false ? {} : { wc_prestart_refund_tasks_enabled: 'true' }) }
+  for (const [key, value] of Object.entries(values)) await db.setting.create({ data: { key, value } })
+  assert.equal(await db.firstLoadApplyRun.count(), 0, 'precondition: no run record')
+  const cutoff = options.cutoff === undefined ? CUTOFF : options.cutoff
+  if (cutoff) await db.firstLoadApplyRun.create({ data: { version: 1, manifestDigest: `psr-${randomUUID()}`, runId: `psr-${randomUUID()}`, status: 'APPLIED', facts: { openingStockCutoffAt: cutoff } } })
+  shop.orders.clear(); shop.refunds.clear(); shop.failing = false; shop.reads = []
+  const orderIds: number[] = []
+  const refundIds: number[] = []
+  t.after(async () => {
+    await db.refusedAction.deleteMany({ where: { entityType: 'SHOP_REFUND', entityId: { in: refundIds.map(String) } } })
+    await db.activityLog.deleteMany({ where: { entityId: { in: refundIds.map(String) } } })
+    await db.shoppingSyncLog.deleteMany({ where: { externalId: { in: orderIds.map(String) } } })
+    await db.shoppingWithdrawalSuppression?.deleteMany({ where: { externalOrderId: { in: orderIds.map(String) } } })
+    await db.firstLoadApplyRun.deleteMany({ where: { manifestDigest: { startsWith: 'psr-' } } })
+    await db.setting.deleteMany({ where: { key: { in: TOUCHED_KEYS } } })
+    for (const row of before) await db.setting.create({ data: row })
+  })
+
+  const base = 500_000_000 + Math.floor(Math.random() * 300_000_000)
+  let next = base
+  /** An order the shop holds and IMS does not, with its refunds. */
+  function order(input: { settled?: string; completed?: boolean; refunds?: Array<{ at?: string; qty?: number; sku?: string }>; status?: string } = {}) {
+    const id = next++
+    orderIds.push(id)
+    const settled = input.settled ?? SENT_BEFORE
+    const refunds = (input.refunds ?? [{}]).map((refund) => {
+      const refundId = next++
+      refundIds.push(refundId)
+      const qty = refund.qty ?? 1
+      const at = refund.at ?? REFUNDED_AFTER
+      return {
+        id: refundId, parent_id: id, date_created: at, date_created_gmt: at, amount: `${qty * 10}.00`, reason: 'Ada Test changed her mind', refunded_by: 1, refunded_payment: true, meta_data: [],
+        line_items: qty === 0 ? [] : [{ id: refundId + 1_000_000, name: 'Secret product name', product_id: 1, variation_id: 0, quantity: -qty, tax_class: '', subtotal: `-${qty * 10}.00`, subtotal_tax: '0', total: `-${qty * 10}.00`, total_tax: '0', sku: refund.sku ?? 'PSR-SKU', meta_data: [], refund_total: qty * 10, taxes: [] }],
+      }
+    })
+    const payload: Any = {
+      id, number: String(id), status: input.status ?? 'refunded', currency: 'GBP', total: '10.00', total_tax: '0', discount_total: '0', shipping_total: '0', shipping_tax: '0', cart_tax: '0', prices_include_tax: false,
+      date_created_gmt: settled, date_modified_gmt: REFUNDED_AFTER, date_paid_gmt: settled, date_completed_gmt: input.completed === false ? null : settled, customer_id: 0,
+      billing: { first_name: 'Ada', last_name: 'Test', email: `psr-${id}@example.invalid`, country: 'GB' }, shipping: { country: 'GB' },
+      payment_method: 'bacs', payment_method_title: 'BACS', customer_note: '', meta_data: [], tax_lines: [], shipping_lines: [], fee_lines: [], coupon_lines: [], line_items: [],
+      refunds: refunds.map((refund) => ({ id: refund.id, reason: refund.reason, total: `-${refund.amount}` })),
+    }
+    shop.orders.set(id, payload)
+    shop.refunds.set(id, refunds)
+    return { id, payload, refunds }
+  }
+  const deliverOrder = (payload: Any) => e.webhooks.processWcWebhookPayload({ resource: 'orders', topic: 'order.updated', payload, originAttestation: 'store:shop.example.com' })
+  const deliverRefundCreated = (refund: Any) => e.webhooks.processWcWebhookPayload({ resource: 'orders', topic: 'refund.created', payload: refund, originAttestation: 'store:shop.example.com' })
+  const deliverRefundResource = (refund: Any) => e.webhooks.processWcWebhookPayload({ resource: 'refunds', topic: 'refund.updated', payload: refund, originAttestation: 'store:shop.example.com' })
+  const tasks = (ids: number[]) => db.refusedAction.findMany({ where: { entityType: 'SHOP_REFUND', entityId: { in: ids.map(String) } }, orderBy: { entityId: 'asc' } })
+  return { ...e, order, deliverOrder, deliverRefundCreated, deliverRefundResource, tasks, trackRefund: (id: number) => refundIds.push(id), trackOrder: (id: number) => orderIds.push(id) }
+}
+
+const ids = (refunds: Array<{ id: number }>) => refunds.map((refund) => refund.id)
+
+test('[db] a full refund of an order sent before IMS started gives ONE task across all three deliveries and repeats, with no personal data and no stock or ledger row', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order()
+  const movements = await w.db.stockMovement.count({ where: { product: { sku: 'PSR-SKU' } } })
+  for (let round = 0; round < 2; round++) {
+    assert.equal((await w.deliverOrder(o.payload))!.status, 200)
+    assert.equal((await w.deliverRefundCreated(o.refunds[0]))!.status, 200, 'the task is written, so the refund delivery is acknowledged')
+    assert.equal((await w.deliverRefundResource(o.refunds[0]))!.status, 200)
+  }
+  const rows = await w.tasks(ids(o.refunds))
+  assert.equal(rows.length, 1)
+  assert.deepEqual([rows[0].action, rows[0].gate, rows[0].severity, rows[0].resolvedAt, rows[0].attempts], ['PRESTART_REFUND', 'ORDER_BEFORE_START', 'MEDIUM', null, 1])
+  assert.deepEqual(rows[0].intent, { orderNumber: String(o.id), shopOrderId: String(o.id), refundedOn: '2026-12-29', lines: [{ sku: 'PSR-SKU', quantity: 1 }], amount: '10.00', currency: 'GBP' })
+  assert.doesNotMatch(JSON.stringify(rows[0]), /Ada|Secret|changed her mind|example\.invalid/)
+  assert.equal(await w.db.salesOrderRefund.count({ where: { externalRefundId: o.refunds[0]!.id } }), 0)
+  assert.equal(await w.db.shoppingOrderLink.count({ where: { connector: 'woocommerce', externalOrderId: String(o.id) } }), 0, 'no sales order was made')
+  assert.equal(await w.db.stockMovement.count({ where: { product: { sku: 'PSR-SKU' } } }), movements)
+})
+
+test('[db] each shape writes the task on its own, and two refunds of one order are two tasks, also under concurrent deliveries', { skip }, async (t) => {
+  const w = await world(t)
+  const viaCreated = w.order()
+  await w.deliverRefundCreated(viaCreated.refunds[0])
+  assert.equal((await w.tasks(ids(viaCreated.refunds))).length, 1)
+  const viaResource = w.order()
+  await w.deliverRefundResource(viaResource.refunds[0])
+  assert.equal((await w.tasks(ids(viaResource.refunds))).length, 1)
+  const two = w.order({ refunds: [{}, { qty: 2 }] })
+  await Promise.all(Array.from({ length: 6 }, (_, i) => i % 2 ? w.deliverOrder(two.payload) : w.deliverRefundCreated(two.refunds[i % 4 === 0 ? 0 : 1])))
+  assert.equal((await w.tasks(ids(two.refunds))).length, 2)
+})
+
+test('[db] a closed task is never reopened, and the close needs a known outcome and names the person', { skip }, async (t) => {
+  const w = await world(t)
+  const user = await w.db.user.create({ data: { email: `psr-${randomUUID()}@example.invalid`, name: 'PSR', role: 'ADMIN', active: true, passwordHash: 'x' } })
+  t.after(async () => { await purge(w.db, 'users', 'id', [user.id]) })
+  actingUserId = user.id
+  const o = w.order()
+  await w.deliverOrder(o.payload)
+  const [row] = await w.tasks(ids(o.refunds))
+  assert.equal((await w.actions.closePrestartRefundTaskAction(row.id, 'NOPE' as Any) as Any).success, false)
+  assert.equal((await w.actions.closePrestartRefundTaskAction(row.id, 'ALREADY_CORRECTED') as Any).success, true)
+  assert.equal((await w.actions.closePrestartRefundTaskAction(row.id, 'NOTHING_CAME_BACK') as Any).success, false, 'already closed')
+  await w.deliverOrder(o.payload)
+  await w.deliverRefundCreated(o.refunds[0])
+  await w.deliverRefundResource(o.refunds[0])
+  const { insertPrestartRefundTask } = await import('../../lib/domain/prestart-refunds/task')
+  assert.equal(await insertPrestartRefundTask(w.db, 'ORDER_NOT_HELD', { shopRefundId: String(o.refunds[0]!.id), shopOrderId: String(o.id), orderNumber: 'x', refundedOn: null, lines: [], amount: null, currency: null, neverCompleted: false }), false, 'another gate makes no second row')
+  const after = await w.tasks(ids(o.refunds))
+  assert.equal(after.length, 1)
+  assert.ok(after[0].resolvedAt)
+  assert.equal(after[0].resolution, 'OPERATOR_CONFIRMED')
+  const log = await w.db.activityLog.findMany({ where: { entityId: String(o.refunds[0]!.id), action: 'prestart_refund_task_closed' } })
+  assert.equal(log.length, 1)
+  assert.equal(log[0].userId, user.id)
+  assert.equal(log[0].metadata.outcome, 'ALREADY_CORRECTED')
+})
+
+test('[db] a refund made before the opening-stock instant gives none; an order settled after it gets the other wording; a never-completed order says so', { skip }, async (t) => {
+  const w = await world(t)
+  const early = w.order({ refunds: [{ at: '2026-12-18T09:00:00' }] })
+  await w.deliverOrder(early.payload)
+  assert.equal((await w.deliverRefundCreated(early.refunds[0]))!.status, 200)
+  assert.equal((await w.tasks(ids(early.refunds))).length, 0)
+  const late = w.order({ settled: '2026-12-20T09:00:00' })
+  await w.deliverOrder(late.payload)
+  const [lateRow] = await w.tasks(ids(late.refunds))
+  assert.equal(lateRow.gate, 'ORDER_NOT_HELD')
+  assert.match(lateRow.detail, /should be in IMS/)
+  const unsent = w.order({ completed: false })
+  await w.deliverOrder(unsent.payload)
+  assert.match((await w.tasks(ids(unsent.refunds)))[0].detail, /never marked this order as sent/)
+})
+
+test('[db] with no opening-stock instant on record the task says so, and the daily read does not run', { skip }, async (t) => {
+  const w = await world(t, { cutoff: null })
+  const o = w.order()
+  await w.deliverOrder(o.payload)
+  const [row] = await w.tasks(ids(o.refunds))
+  assert.equal(row.gate, 'CUTOFF_MISSING')
+  assert.match(row.detail, /opening-stock date is not recorded/)
+  const read = await w.prestart.runWcPrestartRefundDailyRead()
+  assert.equal(read?.reason, 'opening_stock_date_not_recorded')
+  assert.equal(await w.db.setting.count({ where: { key: 'wc_prestart_refund_read_cursor' } }), 0)
+})
+
+test('[db] a task that cannot be written answers an error so the shop sends the delivery again', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order()
+  await w.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION psr_refuse_task() RETURNS trigger AS $$ BEGIN IF NEW.entity_id = '${o.refunds[0]!.id}' THEN RAISE EXCEPTION 'psr: refused'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`)
+  await w.db.$executeRawUnsafe('CREATE TRIGGER psr_refuse_task BEFORE INSERT ON refused_actions FOR EACH ROW EXECUTE FUNCTION psr_refuse_task()')
+  const drop = async () => {
+    await w.db.$executeRawUnsafe('DROP TRIGGER IF EXISTS psr_refuse_task ON refused_actions')
+    await w.db.$executeRawUnsafe('DROP FUNCTION IF EXISTS psr_refuse_task()')
+  }
+  t.after(drop)
+  assert.equal((await w.deliverOrder(o.payload))!.status, 500)
+  assert.equal((await w.deliverRefundCreated(o.refunds[0]))!.status, 500)
+  assert.equal((await w.deliverRefundResource(o.refunds[0]))!.status, 500)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 0)
+  await drop()
+  assert.equal((await w.deliverOrder(o.payload))!.status, 200)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 1)
+})
+
+test('[db] switched OFF: the answers are as before, the shop is not read for refunds and no row is written', { skip }, async (t) => {
+  const w = await world(t, { on: false })
+  const o = w.order()
+  assert.equal((await w.deliverOrder(o.payload))!.status, 200)
+  assert.equal((await w.deliverRefundCreated(o.refunds[0]))!.status, 500, 'order not found, as before')
+  assert.equal((await w.deliverRefundResource(o.refunds[0]))!.status, 200, 'result ignored, as before')
+  assert.equal(await w.prestart.runWcPrestartRefundDailyRead(), null)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 0)
+  assert.deepEqual(shop.reads.filter((path) => path.endsWith('/refunds') || path === '/orders'), [])
+})
+
+test('[db] the daily read lists unheld refunded orders from the opening-stock instant, moves its cursor only on success and runs once a day', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order({ refunds: [{}, {}] })
+  const old = w.order()
+  old.payload.date_modified_gmt = '2026-12-10T09:00:00'
+  const cursor = () => w.db.setting.findUnique({ where: { key: 'wc_prestart_refund_read_cursor' } })
+  const now = new Date('2027-01-01T03:00:00.000Z')
+
+  shop.failing = true
+  const failed = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.equal(failed!.errors.length > 0, true)
+  assert.equal(await cursor(), null, 'held on a failed read')
+
+  shop.failing = false
+  const refunds = shop.refunds.get(o.id)!
+  shop.refunds.delete(o.id)
+  const realGet = shop.refunds.get.bind(shop.refunds)
+  shop.refunds.get = ((id: number) => { if (id === o.id) throw new Error('refund list unavailable'); return realGet(id) }) as Any
+  const partial = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.equal(partial!.errors.length, 1)
+  assert.equal(await cursor(), null, 'held when one order could not be handled')
+  shop.refunds.get = realGet as Any
+  shop.refunds.set(o.id, refunds)
+
+  const read = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.deepEqual([read!.created, read!.errors], [2, []])
+  assert.equal((await w.tasks(ids(old.refunds))).length, 0, 'modified before the opening-stock instant: not read')
+  assert.ok(Date.parse((await cursor())!.value) > Date.parse(CUTOFF))
+  assert.equal(await w.prestart.runWcPrestartRefundDailyRead(new Date(now.getTime() + 3_600_000)), null, 'not due again within the day')
+  const nextDay = await w.prestart.runWcPrestartRefundDailyRead(new Date(now.getTime() + 24 * 3_600_000))
+  assert.equal(nextDay!.created, 0)
+})
+
+test('[db] the daily read finds a partial refund on an order that stayed completed, and asks nothing about orders without refunds', { skip }, async (t) => {
+  const w = await world(t)
+  const partial = w.order({ status: 'completed' })
+  const plain = w.order({ status: 'completed', refunds: [] })
+  shop.reads.length = 0
+  const read = await w.prestart.runWcPrestartRefundDailyRead(new Date('2027-01-01T03:00:00.000Z'))
+  assert.deepEqual([read!.orders, read!.created, read!.errors], [1, 1, []])
+  assert.equal((await w.tasks(ids(partial.refunds))).length, 1)
+  assert.equal(shop.reads.some((path) => path.includes(String(plain.id))), false)
+})
+
+test('[db] a refund missing from the shop list is asked for by itself; only an explicit "no such refund" counts as deleted', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order({ refunds: [{}, {}] })
+  const [listed, hidden] = o.refunds
+  shop.refunds.set(o.id, [listed])
+  t.after(() => { shop.singleRefunds.clear(); shop.refundMissing = REFUND_GONE })
+
+  shop.refundMissing = 'WC API error: 404 rest_no_route No route was found'
+  assert.equal((await w.deliverOrder(o.payload))!.status, 500, 'unknown, so the shop sends it again')
+  const now = new Date('2027-01-01T03:00:00.000Z')
+  const held = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.equal(held!.errors.length, 1)
+  assert.equal(await w.db.setting.findUnique({ where: { key: 'wc_prestart_refund_read_cursor' } }), null, 'the cursor is held')
+
+  shop.singleRefunds.set(hidden.id, hidden)
+  assert.equal((await w.deliverOrder(o.payload))!.status, 200)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 2)
+
+  const deleted = w.order({ refunds: [{}, {}] })
+  shop.refunds.set(deleted.id, [deleted.refunds[0]])
+  shop.refundMissing = REFUND_GONE
+  assert.equal((await w.deliverOrder(deleted.payload))!.status, 200)
+  assert.equal((await w.tasks(ids(deleted.refunds))).length, 1, 'the deleted refund needs no check')
+})
+
+test('[db] the daily read stops at its time budget, keeps what it proved, and the next passes finish without skipping an order', { skip }, async (t) => {
+  const w = await world(t)
+  const at = ['2026-12-24T10:00:00', '2026-12-26T10:00:00', '2026-12-28T10:00:00']
+  const orders = at.map((modified) => { const o = w.order(); o.payload.date_modified_gmt = modified; return o })
+  const setting = (key: string) => w.db.setting.findUnique({ where: { key } })
+  const now = new Date('2027-01-01T03:00:00.000Z')
+  // The clock jumps past the deadline once the second order's refunds are read.
+  const clock = () => (shop.reads.some((path) => path === `/orders/${orders[1].id}/refunds`) ? 1_000_000 : 0)
+  shop.reads.length = 0
+  const first = await w.prestart.runWcPrestartRefundDailyRead(now, { clock })
+  assert.deepEqual([first!.created, first!.budgetStop, first!.errors], [2, true, []])
+  const cursor = Date.parse((await setting('wc_prestart_refund_read_cursor'))!.value)
+  assert.ok(cursor > Date.parse(CUTOFF) && cursor < Date.parse(`${at[2]}Z`), 'moved on, but not past the order it left')
+  assert.equal(await setting('wc_prestart_refund_read_last_run_at'), null, 'not stamped, so the next pass continues')
+
+  const second = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.deepEqual([second!.created, second!.budgetStop, second!.errors], [1, undefined, []])
+  assert.equal((await w.tasks(orders.flatMap((o) => ids(o.refunds)))).length, 3)
+  assert.notEqual(await setting('wc_prestart_refund_read_last_run_at'), null)
+
+  // No time at all: no shop request, no progress, and the run says so.
+  await w.db.setting.deleteMany({ where: { key: { in: ['wc_prestart_refund_read_last_run_at'] } } })
+  shop.reads.length = 0
+  const none = await w.prestart.runWcPrestartRefundDailyRead(now, { deadlineAtMs: 0 })
+  assert.deepEqual([none!.budgetStop, none!.errors.length, shop.reads.length], [true, 1, 0])
+})
+
+test('[db] held and hand-linked orders are untouched; a refund on an order held as history raises the task, and the refund itself is unchanged', { skip }, async (t) => {
+  const w = await world(t)
+  const suffix = randomUUID().slice(0, 8)
+  const warehouse = await w.db.warehouse.create({ data: { code: `PSR${suffix}`, name: `psr ${suffix}`, active: true, isDefault: false }, select: { id: true } })
+  const product = await w.db.product.create({ data: { sku: `PSR-${suffix}`, name: `psr ${suffix}`, type: 'SIMPLE' }, select: { id: true, sku: true } })
+  const held: string[] = []
+  t.after(async () => {
+    await w.db.activityLog.deleteMany({ where: { entityId: { in: held } } })
+    await w.db.shoppingSyncLog.deleteMany({ where: { entityId: { in: held } } })
+    await purge(w.db, 'sales_orders', 'id', held)
+    const customers = await w.db.customer.findMany({ where: { email: { startsWith: 'psr-' } }, select: { id: true } })
+    await purge(w.db, 'customers', 'id', customers.map((row: { id: string }) => row.id))
+    await purge(w.db, 'products', 'id', [product.id])
+    await purge(w.db, 'warehouses', 'id', [warehouse.id])
+  })
+
+  async function importHeld(settled: string) {
+    const o = w.order({ settled, refunds: [{ sku: product.sku }] })
+    const line = { id: o.id + 2_000_000, name: 'psr', product_id: 1, variation_id: 0, quantity: 1, subtotal: '10', subtotal_tax: '0', total: '10', total_tax: '0', sku: product.sku, price: 10, taxes: [], meta_data: [] }
+    o.refunds[0]!.line_items[0]!.meta_data = [{ key: '_refunded_item_id', value: String(line.id) }] as Any
+    const imported = await w.importWcOrder({ ...o.payload, status: 'completed', refunds: [], line_items: [line] }, { createAdmission: 'preauthorised-by-status-query' })
+    assert.ok(imported.success && imported.orderId, JSON.stringify(imported))
+    held.push(imported.orderId as string)
+    return { ...o, orderId: imported.orderId as string }
+  }
+
+  const history = await importHeld(SENT_BEFORE)
+  const synced = await w.syncWcRefund(history.id, history.refunds[0] as Any)
+  assert.equal(synced.outcome, 'applied', JSON.stringify(synced))
+  const [row] = await w.tasks(ids(history.refunds))
+  assert.equal(row.gate, 'ORDER_BEFORE_START')
+  assert.equal(row.intent.salesOrderId, history.orderId)
+  assert.match(row.detail, /history only/)
+  assert.equal((await w.syncWcRefund(history.id, history.refunds[0] as Any)).outcome, 'already-applied')
+  await w.deliverRefundResource(history.refunds[0])
+  assert.equal((await w.tasks(ids(history.refunds))).length, 1)
+  assert.equal(await w.db.salesOrderRefund.count({ where: { orderId: history.orderId } }), 1)
+  assert.equal(await w.db.stockMovement.count({ where: { productId: product.id } }), 0)
+
+  // Hand-linked: handled outside import, nothing of ours runs.
+  const linked = await importHeld(SENT_BEFORE)
+  await w.db.shoppingOrderLink.updateMany({ where: { orderId: linked.orderId }, data: { handLinked: true } })
+  await w.deliverRefundCreated(linked.refunds[0])
+  await w.deliverOrder(linked.payload)
+  await w.deliverRefundResource(linked.refunds[0])
+  assert.equal((await w.tasks(ids(linked.refunds))).length, 0)
+
+  // Settled after the instant and never despatched (refunded before it was sent): cancelling its units is right, so no warning.
+  const after = w.order({ settled: '2026-12-20T09:00:00', completed: false, refunds: [{ sku: product.sku }] })
+  const line = { id: after.id + 2_000_000, name: 'psr', product_id: 1, variation_id: 0, quantity: 1, subtotal: '10', subtotal_tax: '0', total: '10', total_tax: '0', sku: product.sku, price: 10, taxes: [], meta_data: [] }
+  after.refunds[0]!.line_items[0]!.meta_data = [{ key: '_refunded_item_id', value: String(line.id) }] as Any
+  const imported = await w.importWcOrder({ ...after.payload, refunds: [], line_items: [line] }, { createAdmission: 'preauthorised-by-status-query' })
+  held.push(imported.orderId as string)
+  await w.syncWcRefund(after.id, after.refunds[0] as Any)
+  assert.equal((await w.tasks(ids(after.refunds))).length, 0)
+})

@@ -14,7 +14,7 @@ import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { toIsoCountryCode } from '@/lib/countries'
-import { labelCountryName } from '@/lib/products/label-origin'
+import { labelOriginName } from '@/lib/products/label-origin'
 import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger'
 import { Prisma, ProductType } from '@/app/generated/prisma/client'
 import { scheduleWmsProductSync, isAnyWmsConnectorEnabled } from '@/lib/domain/wms/product-sync-dispatch'
@@ -151,7 +151,10 @@ export type ProductDetail = ProductRow & {
   hsCode: string | null
   countryOfOrigin: string | null
   /** False where a label may not state the stored origin because nobody gave it (lib/products/label-origin.ts). */
-  originOnLabel: boolean
+  /** The stored "this origin is a stand-in" fact (null: not recorded). */
+  originStandIn: boolean | null
+  /** The country name the label prints (the parent's where the variant has no declared one), or null. */
+  labelOrigin: string | null
   /** Mirrored from the shop; a variant without its own shows its parent's, as the label does. */
   manufacturer: string | null
   manufacturerCity: string | null
@@ -414,7 +417,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       where: { id },
       include: {
         category: { select: { id: true, name: true } },
-        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true, manufacturer: true, manufacturerCity: true } },
+        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true, manufacturer: true, manufacturerCity: true, countryOfOrigin: true, countryOfOriginStandIn: true } },
         preferredSupplier: { select: { id: true, name: true } },
         variants: {
           include: {
@@ -597,7 +600,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     mpn: p.mpn,
     hsCode: p.hsCode ?? null,
     countryOfOrigin: p.countryOfOrigin ?? null,
-    originOnLabel: labelCountryName(p.countryOfOrigin, p.countryOfOriginStandIn) !== null,
+    originStandIn: p.countryOfOriginStandIn,
+    labelOrigin: labelOriginName(p, p.parent),
     manufacturer: p.manufacturer?.trim() || p.parent?.manufacturer?.trim() || null,
     manufacturerCity: p.manufacturerCity?.trim() || p.parent?.manufacturerCity?.trim() || null,
     customsDescription: p.customsDescription ?? null,

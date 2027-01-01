@@ -623,3 +623,27 @@ test('the verify pass does not close a kit order row while the warehouse quantit
   assert.deepEqual(await verify([{ externalItemId: 'k', sku: 'K', quantity: 2 }], row), [])
   assert.deepEqual(await verify([{ externalItemId: 'k', sku: 'K', quantity: 1 }], row), ['so-u'])
 })
+
+test('shop refund tasks: their own alert wording, and one classification rule', async () => {
+  const { describeRefusedActionAlert } = await import('@/lib/domain/refused-actions')
+  const { classifyPrestartRefund } = await import('@/lib/domain/prestart-refunds/task')
+  const now = new Date('2027-01-03T00:00:00Z')
+  const alert = describeRefusedActionAlert({
+    id: 'r', entityType: 'SHOP_REFUND', entityId: '186899', action: 'PRESTART_REFUND', gate: 'ORDER_BEFORE_START', severity: 'MEDIUM', permanence: 'PERMANENT',
+    intent: { orderNumber: '185752' }, detail: 'Check the goods.', attempts: 1, firstSeenAt: new Date('2027-01-01T00:00:00Z'),
+  }, now)
+  assert.equal(alert.actionUrl, '/sync/exceptions')
+  assert.match(alert.message, /^A refund of shop order 185752 has waited 2 days for a person\. Check the goods\./)
+  assert.doesNotMatch(alert.message, /refused|retrying/)
+
+  const cutoff = new Date('2026-12-19T00:00:00Z')
+  const at = (iso: string | null) => (iso === null ? null : new Date(iso))
+  const classify = (settled: string | null, refunded: string | null, openingStockCutoff: Date | null = cutoff) => classifyPrestartRefund({ openingStockCutoff, orderSettledAt: at(settled), refundedAt: at(refunded) })
+  assert.equal(classify('2026-12-17T00:00:00Z', '2026-12-29T00:00:00Z'), 'ORDER_BEFORE_START')
+  assert.equal(classify('2026-12-17T00:00:00Z', '2026-12-19T00:00:00Z'), 'ORDER_BEFORE_START', 'made at the instant: counted as after')
+  assert.equal(classify('2026-12-17T00:00:00Z', '2026-12-18T00:00:00Z'), null)
+  assert.equal(classify('2026-12-17T00:00:00Z', null), 'ORDER_BEFORE_START', 'an unreadable refund time is not dropped')
+  assert.equal(classify('2026-12-19T00:00:00Z', '2026-12-29T00:00:00Z'), 'ORDER_NOT_HELD')
+  assert.equal(classify(null, '2026-12-29T00:00:00Z'), 'ORDER_NOT_HELD', 'an unreadable order date is not classed as pre-start')
+  assert.equal(classify('2026-12-17T00:00:00Z', '2026-12-29T00:00:00Z', null), 'CUTOFF_MISSING')
+})

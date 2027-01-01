@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { ChevronRight, Package, Layers, Pencil } from 'lucide-react'
+import { originSummary } from '@/lib/products/label-origin'
 import { getProduct, getVariableProducts, listProductCategories, listProductSupplierOptions, updateProduct, getProductOptions, getProductSuppliers, getProductComponents, getKitStock } from '@/app/actions/products'
 import { getWarehouses, getActiveAdjustmentReasons, getStockAdjustmentReasonCostRequired } from '@/app/actions/stock'
 import { getStockUnitOptions } from '@/app/actions/settings'
@@ -129,9 +130,7 @@ export default async function ProductDetailPage({
     ['Barcode', product.barcode ?? dash],
     ['MPN', product.mpn ?? dash],
     ['HS code', product.hsCode ?? dash],
-    ['Country of origin', product.countryOfOrigin
-      ? `${product.countryOfOrigin}${product.originOnLabel ? '' : ' (not printed on labels)'}`
-      : dash],
+    ['Country of origin', originSummary(product.countryOfOrigin, product.originStandIn, product.labelOrigin) ?? dash],
     ['Manufacturer', product.manufacturer ?? dash],
     ['Manufacturer city', product.manufacturerCity ?? dash],
     ['Weight', product.weight != null ? String(product.weight) : dash],

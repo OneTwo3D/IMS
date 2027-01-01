@@ -511,6 +511,14 @@ export const REQUEST_ID_CLAIM_LOCK_NAMESPACE = 411_220_894
 export const STOCK_COUNT_START_LOCK_NAMESPACE = 411_220_897
 
 /**
+ * THE PRE-START REFUND TASK LOCK (two-int, key = hashtext(shop refund id)).
+ *
+ * Taken (transaction scope) while writing the one task of a shop refund (lib/domain/prestart-refunds/task.ts). The refused_actions unique key includes the gate,
+ * so without it two deliveries that classify one refund differently could make two rows. Held only for the check and the insert.
+ */
+export const PRESTART_REFUND_TASK_LOCK_NAMESPACE = 411_220_899
+
+/**
  * Moving a push address (Firebase Installation ID) to a scanner (lib/mobile/push/state.ts), one mover per FID. The second int is its `hashtext`.
  */
 export const PUSH_FID_LOCK_NAMESPACE = 411_220_898
@@ -543,5 +551,6 @@ export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
   CRM_AUTO_MERGE_AUDIT_LOCK_NAMESPACE,
   CRM_IDENTITY_LOCK_NAMESPACE,
   WC_DIVERGENCE_DRAIN_LOCK_NAMESPACE,
+  PRESTART_REFUND_TASK_LOCK_NAMESPACE,
   SESSION_LOCK_SPACE_PROBE_NAMESPACE,
 } as const
