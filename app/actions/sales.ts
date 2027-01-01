@@ -2053,12 +2053,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
       // A rewritten draft replaces rows: what each new one stands for keeps its gift-card flag (a continued row keeps its column).
       const stoodFor = matchContinuedOrderLines(existingLines, input.lines)
-      // What a line stands for says first, then another card line of its product on this order (a second line added in the form); where neither says, the product does.
+      // What a line stands for says first, then another card line of its product on this order (a second line added in the form); where neither says, the product does, and where that says nothing either the line says nothing.
       const cardProducts = new Set(existingLines.flatMap((l) => (l.giftCard === true && l.productId ? [l.productId] : [])))
-      const marked = await withProductGiftCardMark(tx, lineData.map((l, index) => ({ ...l, giftCard: existingLines.find((e) => e.id === stoodFor[index])?.giftCard ?? (cardProducts.has(l.productId!) ? true : null) })))
-      // Otherwise an added line is goods (false); not recorded (null) only where it stands for, or joins, a line that was never recorded.
-      const unrecorded = new Set(existingLines.flatMap((l) => (l.giftCard === null && l.productId ? [l.productId] : [])))
-      const markedLines = marked.map((l, index) => ({ ...l, giftCard: l.giftCard ?? (existingLines.some((e) => e.id === stoodFor[index]) || unrecorded.has(l.productId!) ? null : false) }))
+      // Where staff have said the product is no gift card, another line of it does not make the new one a card.
+      for (const { id: productId } of cardProducts.size === 0 ? [] : await tx.product.findMany({ where: { id: { in: [...cardProducts] }, giftCard: false }, select: { id: true } })) cardProducts.delete(productId)
+      const markedLines = await withProductGiftCardMark(tx, lineData.map((l, index) => ({ ...l, giftCard: existingLines.find((e) => e.id === stoodFor[index])?.giftCard ?? (cardProducts.has(l.productId!) ? true : null) })))
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
         if (lineId !== null) {

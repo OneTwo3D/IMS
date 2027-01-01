@@ -1,5 +1,6 @@
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { webshopStatus } from '@/lib/products/lifecycle'
+import { giftCardReading } from '../gift-card'
 import { toExact, toMoney } from '../money'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { ProductFact, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
@@ -99,7 +100,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
       taxRateId: null, taxRate: null, tax: null, // not known until the VAT step
       hsCodes: product.hsCodes, countryOfOrigin: product.countryOfOrigin, weightKg: product.weightKg,
       categoryIds: product.categoryIds, categoryIdsWithAncestors: product.categoryIdsWithAncestors, virtual: product.virtual,
-      ...(product.virtual === true && product.taxCategory === 'ZERO' && { voucher: true as const }),
+      ...(giftCardReading(product).voucher && { voucher: true as const }),
     })
   }
 

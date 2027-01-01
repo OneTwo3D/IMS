@@ -11,6 +11,7 @@ import { cartToQuoteInput, lockCart, readCart, type CartOwner, type CartView } f
 import type { BalanceLedger } from '../providers/balance-ledger'
 import { computeQuote } from '../quote/compute-quote'
 import { gatherQuoteFacts, type QuoteDeps } from '../quote/gather-facts'
+import { giftCardReading } from '../quote/gift-card'
 import { quoteHash } from '../quote/quote-hash'
 import type { CompleteQuote, Money, Quote, QuoteFacts } from '../quote/types'
 import { requireDecimal } from '../quote/money'
@@ -183,6 +184,44 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   }
 }
 
+const UNSETTLED_CARD_ACTION = 'cart_checkout_not_started_gift_card'
+const UNSETTLED_CARD_SENTENCES = {
+  unmarked: 'is a virtual product in the ZERO tax category and nobody has said whether it is a gift card. Answer the Gift card box on the product (for "not a gift card": tick it, untick it, save)',
+  tax_category: 'is marked as a gift card and is not in the ZERO tax category, so VAT would be charged on it. Set its tax category to ZERO, or untick the Gift card box',
+} as const
+
+/**
+ * A LINE IS NOT SOLD WHILE WHAT IT IS CANNOT BE SAID (`giftCardReading`, quote/gift-card.ts): the order would book it from the same mark, as a
+ * card or as a sale. Nothing is written to pay for. Staff are told once a day for each product.
+ */
+async function unsettledGiftCards(facts: QuoteFacts, priced: CompleteQuote): Promise<StartRefusal | null> {
+  const products = new Map((facts.products ?? []).map((product) => [product.productId, product]))
+  const found = priced.lines.flatMap((line) => {
+    const product = products.get(line.productId)
+    const why = product ? giftCardReading(product).unsettled : null
+    return why ? [{ productId: line.productId, sku: line.sku, why }] : []
+  })
+  if (found.length === 0) return null
+  for (const { productId, sku, why } of found) {
+    try {
+      const since = new Date(Date.now() - START_REFUSAL_SAID_AGAIN_AFTER_MS)
+      if (await db.activityLog.findFirst({ where: { entityType: 'PRODUCT', entityId: productId, action: UNSETTLED_CARD_ACTION, createdAt: { gte: since } }, select: { id: true } })) continue
+      await logActivity({
+        userId: null, entityType: 'PRODUCT', entityId: productId, action: UNSETTLED_CARD_ACTION, tag: 'sales', level: 'WARNING',
+        description: `The webshop does not sell ${sku}: it ${UNSETTLED_CARD_SENTENCES[why]}.`,
+        metadata: { sku, why },
+      })
+    } catch (error) {
+      console.error(`[cart] a refused start could not be written to the activity log (${error instanceof Error ? error.name : typeof error})`)
+    }
+  }
+  return {
+    ok: false, code: 'gift_card_unavailable',
+    message: 'A gift card or download in this basket cannot be bought at the moment. Take it out of the basket to buy the rest.',
+    details: { scheme: priced.treatment?.scheme ?? null, deliveryTerms: priced.treatment?.deliveryTerms ?? null },
+  }
+}
+
 /** The identifier the check accepted, where the quote rests on one: it is kept with the frozen input. */
 function acceptedOf(facts: QuoteFacts, priced: CompleteQuote): FrozenInput['businessId'] | null {
   const accepted = priced.treatment?.vatRemoved ? acceptedBusinessId(facts) : null
@@ -214,6 +253,8 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
   if (priced.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, priced.amountDue)) return unlessStarted({ ok: false, code: 'total_changed', quote: priced })
   const supported = checkoutSupport(priced, cart, args.ledger)
   if (!supported.ok) return supported
+  const unsettled = await unsettledGiftCards(facts, priced)
+  if (unsettled) return unlessStarted(unsettled)
   const accepted = acceptedOf(facts, priced)
   const disagreement = await schemeSupport(priced, frozenInputOf(cart, args.now, accepted))
   if (disagreement) return unlessStarted(disagreement)

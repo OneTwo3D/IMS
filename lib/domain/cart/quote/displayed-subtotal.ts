@@ -4,13 +4,12 @@ import { destinationCountry, isEuDestination, pickLineRate } from './destination
 import { requireDecimal, toMoney } from './money'
 import { countedTax, specialVatRegion } from './shipment-vat'
 import type { Money, QuoteFacts, QuoteInput, QuoteLine, QuoteState } from './types'
-import { virtualLines } from './virtual'
 
 /**
  * The goods as the shop shows them, including VAT: what minimum and maximum spend compare with (WooCommerce includes/class-wc-cart.php line 1121,
  * get_displayed_subtotal, and class-wc-cart-totals.php calculate_item_subtotals; the shop shows prices including VAT). Pure.
  *
- * A voucher (a virtual ZERO product) has a 0% rate everywhere (`pickLineRate`).
+ * A voucher (a gift card in the ZERO category) has a 0% rate everywhere (`pickLineRate`).
  *
  * Each line at the price of the item after price-change rules (unit price x quantity less the change of the item price), before coupons and
  * cart-coupon rules, plus VAT at the rate of the destination for the product's tax category. Without shipping.
@@ -48,13 +47,11 @@ const chargesVat = (country: string) => country === 'GB' || country === 'IM' || 
 /** The rate of one line of the basket for the country of the address. */
 function lineRates(input: QuoteInput, facts: QuoteFacts) {
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
-  const isVirtual = virtualLines(facts)
   return (line: QuoteLine) => {
     const productCategory = products.get(line.productId)?.taxCategory ?? 'STANDARD'
-    const virtual = isVirtual(line)
     return {
-      voucher: virtual && productCategory === 'ZERO',
-      picked: pickLineRate({ productCategory, virtual, country: input.shipTo?.country ?? '', rates: facts.taxRates ?? [] }),
+      voucher: line.voucher === true && productCategory === 'ZERO',
+      picked: pickLineRate({ productCategory, voucher: line.voucher === true, country: input.shipTo?.country ?? '', rates: facts.taxRates ?? [] }),
     }
   }
 }

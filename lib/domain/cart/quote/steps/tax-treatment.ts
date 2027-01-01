@@ -92,9 +92,11 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   const exportTerms = (): TaxTreatment['deliveryTerms'] | undefined =>
     facts.dutyConfig && (facts.dutyConfig.ddpCountries.some((country) => destinationCountry(country) === destination) ? 'DDP' : 'DDU')
 
+  // A virtual line is never shipped, and a gift card is no goods even where it is sent by post: neither is part of the value that is judged.
   const isVirtual = virtualLines(facts)
-  const virtual = state.lines.filter(isVirtual).length
-  const customsNet = virtual === 0 ? goodsNet : sumMoney(state.lines.filter((line) => !isVirtual(line)).map((line) => line.net))
+  const outside = (line: (typeof state.lines)[number]) => line.voucher === true || isVirtual(line)
+  const virtual = state.lines.filter(outside).length
+  const customsNet = virtual === 0 ? goodsNet : sumMoney(state.lines.filter((line) => !outside(line)).map((line) => line.net))
   const noteVirtual = () => {
     if (virtual > 0) trace.push({ step: 5, code: 'virtual_lines_not_in_customs_value', detail: { count: virtual } })
   }
@@ -119,7 +121,7 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   const rate = thresholdRate(facts.thresholdFx, threshold.currency)
   if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing', { currency: threshold.currency })
   // Norway judges the dearest unit, the EU the whole order.
-  const dearest = threshold.currency === 'NOK' ? dearestUnit(input, state.lines.filter((line) => !isVirtual(line))) : null
+  const dearest = threshold.currency === 'NOK' ? dearestUnit(input, state.lines.filter((line) => !outside(line))) : null
   // Multiplied before it is divided: a unit value that does not end would be cut first, and could fall short of the limit.
   const convertedValue = toMoney(dearest ? dearest.net.mul(rate).div(dearest.quantity) : requireDecimal(customsNet).mul(rate))
   const fx = facts.thresholdFx as Extract<ThresholdFxFact, { ok: true }> // `thresholdRate` has found its rate

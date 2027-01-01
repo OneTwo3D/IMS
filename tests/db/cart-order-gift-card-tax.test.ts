@@ -84,7 +84,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
   /** A basket of goods and a card, priced, and what starting its checkout answers. */
   async function starting({ country, price = '10.00', ddp = [], patch = {}, deps: over = {}, cardsOnly = false }: Spec) {
     const goods = await item(price, 1000)
-    const card = await item('25.00', 0, { taxCategory: 'ZERO' })
+    const card = await item('25.00', 0, { taxCategory: 'ZERO', giftCard: true })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
     const cart = await basket([...(cardsOnly ? [] : [{ productId: goods.id, quantity: 2 }]), { productId: card.id, quantity: 2 }], { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
     const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
@@ -228,7 +228,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const made = await ordered({ country: 'GB', patch: { codes: ['TEN'] }, deps: { coupons: [couponFact(0, 'percent', '10')] } })
     assert.ok(Number(made.goods.couponDiscountAmount) + Number(made.card.couponDiscountAmount) > 0, 'the coupon took something off')
     assert.equal(Number(made.order.discountAmount), 0, 'it sits on the lines, not on the order')
-    assert.deepEqual([made.goods.giftCard, made.card.giftCard], [false, true], 'the stored mark the reports read')
+    assert.deepEqual([made.goods.giftCard, made.card.giftCard], [null, true], 'the stored mark the reports read')
     await post(made)
     await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
     t.after(() => db.user.deleteMany({ where: { id: STAFF } }))
@@ -343,15 +343,15 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   })
 
-  // The mark has three values: a webshop order's goods are stored as NO, not left unsaid, and its card is credited where its recorded invoice line was booked.
-  await t.test('a refunded card goes back to the account of its invoice line whatever the setting says now, and goods are stored as no', async () => {
+  // The mark has three values: a webshop order says yes of its card and nothing of goods nobody has marked, and the card is credited where its recorded invoice line was booked.
+  await t.test('a refunded card goes back to the account of its invoice line whatever the setting says now, and nothing is said of goods', async () => {
     const { isStampedGiftCardLine } = await import('@/lib/domain/accounting/gift-card-lines')
     const key = 'xero_store_credit_sold_account'
     for (const [country, posted] of [['GB', true], ['US', false]] as const) {
       const made = await ordered({ country })
       if (posted) await post(made)
       const stored = made.order.lines.filter((l) => l.productId !== null)
-      assert.deepEqual(stored.map((l) => [l.productId === made.card.productId, l.giftCard, isStampedGiftCardLine(made.order.euVatRegimeBasis, l)]).sort(), [[false, false, false], [true, true, true]], country)
+      assert.deepEqual(stored.map((l) => [l.productId === made.card.productId, l.giftCard, isStampedGiftCardLine(made.order.euVatRegimeBasis, l)]).sort(), [[false, null, false], [true, true, true]], country)
       const before = (await db.setting.findUniqueOrThrow({ where: { key } })).value
       await db.setting.update({ where: { key }, data: { value: '855' } })
       try {
@@ -550,7 +550,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
         const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
         assert.deepEqual([after.totalForeign.toFixed(2), after.taxForeign.toFixed(2)], [made.order.totalForeign.toFixed(2), made.order.taxForeign.toFixed(2)], what)
         assert.equal(after.lines.find((l) => l.productId === made.card.productId)!.taxRateId, made.card.taxRateId, `${what}: the card line's stored rate`)
-        assert.equal(after.lines.find((l) => l.productId === made.goods.productId)!.giftCard, false, `${what}: the goods stay stored as no`)
+        assert.equal(after.lines.find((l) => l.productId === made.goods.productId)!.giftCard, null, `${what}: nothing is made up for the goods`)
         // As the sync would confirm it.
         await db.accountingSyncLog.update({ where: { id: update.id }, data: { status: 'SYNCED', externalTransactionId: `inv-${made.order.id}`, syncedAt: new Date() } })
       }
@@ -584,7 +584,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
         const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
         assert.deepEqual(after.lines.filter((l) => l.productId === made.card.productId).map((l) => [l.giftCard, Number(l.taxForeign)]), [[true, 0], [true, 0]], spec.country)
         // A line of goods added beside a line of goods is what it was: no mark is made up for it.
-        assert.deepEqual(after.lines.filter((l) => l.productId === made.goods.productId).map((l) => l.giftCard), [false, false], spec.country)
+        assert.deepEqual(after.lines.filter((l) => l.productId === made.goods.productId).map((l) => l.giftCard), [null, null], spec.country)
         const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE', status: 'PENDING' } })
         const payload = update.payload as unknown as Payload
         onNoVat(payload, [25, 25])
@@ -618,6 +618,21 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     } finally {
       await db.user.deleteMany({ where: { id: STAFF } })
     }
+  })
+
+  await t.test('a product marked a gift card after its checkout was priced as goods makes no order that books VAT on it', async () => {
+    let id = ''
+    let sold = ''
+    await assert.rejects(ordered({ country: 'GB', beforeCompletion: async () => {
+      const row = await db.cartCheckout.findFirstOrThrow({ where: { status: 'PAID' }, orderBy: { createdAt: 'desc' } })
+      id = row.id
+      const lines = (row.frozenQuote as unknown as { lines: { productId: string; voucher?: boolean }[] }).lines
+      sold = lines.find((line) => !line.voucher)!.productId
+      await db.product.update({ where: { id: sold }, data: { giftCard: true } })
+    } }))
+    const waiting = await db.cartCheckout.findUniqueOrThrow({ where: { id } })
+    assert.deepEqual([waiting.status, waiting.salesOrderId, waiting.lastErrorCode], ['PAID', null, 'invoice_gift_card_taxed'])
+    await db.product.update({ where: { id: sold }, data: { giftCard: null } })
   })
 
   await t.test('an invoice built again keeps the card on No VAT', async () => {

@@ -204,7 +204,7 @@ test('a goods line that a warranty coupon makes free is marked, a fee line and a
   assert.deepEqual(write(quoted({ products: [{ id: 'A', price: '10.00' }], coupon: true }), PAID_AT, ['x']).lines.map((l) => l.warrantyReplacement), [false])
 })
 
-test('a gift card line is marked as one, as the shop import marks it, and another goods line as not one', () => {
+test('a gift card line is marked as one, and another goods line says nothing: its product may still', () => {
   const order = of({ products: [{ id: 'A', price: '10.00' }, { id: 'CARD', price: '25.00', virtual: true, taxCategory: 'ZERO' }], rates: [rateCandidate('GB', 0.2), rateCandidate('GB', 0, { id: 'zero-GB', taxCategory: 'ZERO' })] })
-  assert.deepEqual(order.lines.map((line) => [line.productId, line.giftCard]), [['A', false], ['CARD', true]])
+  assert.deepEqual(order.lines.map((line) => [line.productId, line.giftCard]), [['A', undefined], ['CARD', true]])
 })

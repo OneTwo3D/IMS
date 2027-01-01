@@ -69,7 +69,7 @@ export type QuoteLine = {
   categoryIds: string[] // the product's own categories: what discount rules compare
   categoryIdsWithAncestors: string[] // those and every parent of them: what coupon restrictions compare
   virtual: boolean | null // the product's flag: never null in a complete quote. A checkout holds no stock for a virtual line
-  voucher?: true // a gift card (a virtual ZERO product): the VAT decision of an order counts it as no goods
+  voucher?: true // a gift card (`giftCardReading`, quote/gift-card.ts): the VAT decision of an order counts it as no goods
 }
 
 export type QuoteFee = {
@@ -149,6 +149,7 @@ export type ProductFact = {
   lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
   shippingClass: string | null; originCodes: string[] | null; isBackorder: boolean
   virtual: boolean | null // the shop's own flag of this product or variation; null: not known
+  giftCard?: boolean | null // Product.giftCard, the product's own mark; null or absent: nobody has said
 }
 
 // rate: 1 base unit = rate quote-currency units, exactly as fx_rates stores it (before any surcharge).

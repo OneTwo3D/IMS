@@ -251,7 +251,7 @@
 - A basket with a gift card is refused before payment while the gift card liability account is not set or is the Sales account; a gift card line that carries VAT is flagged for staff at once under its own reason; a second line of a gift card added in the order form is a gift card line.
 - A checkout refused because gift cards cannot be sold at the moment answers its own code, `gift_card_unavailable`.
 - A checkout sells a kit no further than the figure the IMS shows for it: parts lying in different warehouses, or an archived part, make no kit. Only warehouses synced to the shop count, what other baskets hold and what other lines of the basket need is taken off, and every shortage of a basket is named at once.
-- The publish bar names the product holding an address by name and SKU, the product editor orders variants like the other lists, the cart comparison shows a dash for an amount it cannot format, and a goods line added in an order edit is recorded as no gift card.
+- The publish bar names the product holding an address by name and SKU, the product editor orders variants like the other lists, the cart comparison shows a dash for an amount it cannot format, and a goods line added in an order edit takes its product's gift card mark.
 - The webshop screens for staff (Webshop tab, product pickers, test quote, cart comparison) show a product name first with its SKU under it, list products by name, and show amounts as money, as the other screens do.
 
 ### Product translation review (switched off)
@@ -259,3 +259,10 @@
 - The checks of a machine draft catch more added web addresses and unseen characters. A part refused before is asked again after the checks or the model change, and its finding says that it was not asked. A settings read that fails is no longer reported as a missing setting.
 - A draft also proposes the alt texts and download titles a language lacks. They are written only when approved on the translations screen. One migration (`product_copies.media_texts`).
 - New screen **Inventory > Translations** (only while both switches are on): the English beside the draft, what the checks found, approve, edit, send back and draft again. A draft with findings is approved only after they are ticked as looked at, here and in the product editor.
+
+### Gift cards in the webshop go by the product's Gift card box
+
+- The webshop knows a gift card by the **Gift card** box of the product, no longer by "virtual and zero-rated". A card sent by post is a card too, and is not counted in the customs threshold values.
+- A virtual product in the Zero tax category that nobody has answered for, and a marked card that is not in the Zero category, are refused before payment; the activity log names the product.
+- A webshop order line of any other product takes its product's mark when the order is written, and says nothing where nobody has said. The same holds for a line added in an order edit.
+

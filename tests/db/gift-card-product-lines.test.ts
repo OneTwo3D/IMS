@@ -68,6 +68,7 @@ test('new, edited and cloned lines of a gift card product are marked; other line
   // A gift card parent says nothing about a variation that has no mark of its own.
   const denied = await mk('denied', { parentId: parent.id })
   const goods = await mk('goods')
+  const added = await mk('added')
   const warehouse = await openWarehouse(db, run)
   const ids: string[] = []
   const marks = async (orderId: string) => Object.fromEntries((await db.salesOrderLine.findMany({ where: { orderId }, select: { sku: true, giftCard: true } }))
@@ -90,6 +91,10 @@ test('new, edited and cloned lines of a gift card product are marked; other line
       assert.deepEqual(await marks(id), { card: true, variation: true, denied: null, goods: null }, `new order, draft ${isDraft}`)
       await edit(id, parent)
       assert.deepEqual(await marks(id), { card: true, variation: true, denied: null, goods: null, parent: true }, `edited order, draft ${isDraft}`)
+      // Nobody has said of a product added by an edit either: its line says nothing, not no.
+      await edit(id, added)
+      assert.deepEqual(await marks(id), { card: true, variation: true, denied: null, goods: null, parent: true, added: null }, `a goods line added, draft ${isDraft}`)
+      await db.salesOrderLine.deleteMany({ where: { orderId: id, productId: added.id } })
     }
 
     // Unmarking a product rewrites nothing; marking one changes no line already on a confirmed order.

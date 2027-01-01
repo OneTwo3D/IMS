@@ -10,7 +10,7 @@ import { virtualLines } from './virtual'
  * which is credited against import VAT) and the VAT step. Pure. Read it after the tax treatment step.
  *
  * - Where VAT is removed or the goods are exported, every rate and amount is zero.
- * - A line takes the destination's rate for its product's tax category; a voucher (a virtual ZERO product) takes a 0% rate (`pickLineRate`).
+ * - A line takes the destination's rate for its product's tax category; a voucher (a gift card) takes a 0% rate (`pickLineRate`).
  * - Shipping takes the standard rate when any line that is shipped is STANDARD (or none is shipped), else the highest rate of those lines. A virtual
  *   line is not shipped and has no say.
  * - A rate that is not configured is null, never zero.
@@ -90,13 +90,13 @@ export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFa
     return picked.matched === 'fallback' ? null : { taxRateId: picked.taxRateId, taxRate: String(picked.taxRateValue) }
   }
   const country = input.shipTo?.country ?? ''
-  const rateOfLine = (i: number) => known(pickLineRate({ productCategory: categories[i]!, virtual: virtual[i]!, country, rates: facts.taxRates ?? [] }))
+  const rateOfLine = (i: number) => known(pickLineRate({ productCategory: categories[i]!, voucher: state.lines[i]!.voucher === true, country, rates: facts.taxRates ?? [] }))
   const onLines = (rates: (VatRate | null)[]) => state.lines.map((line, i) => on(rates[i]!, requireDecimal(line.net)))
 
   const specialRegion = specialVatRegion(input.shipTo)
   if (specialRegion) {
     // A voucher's 0% does not depend on the region.
-    const lines = onLines(state.lines.map((_, i) => (virtual[i] && categories[i] === 'ZERO' ? rateOfLine(i) : null)))
+    const lines = onLines(state.lines.map((_, i) => (state.lines[i]!.voucher && categories[i] === 'ZERO' ? rateOfLine(i) : null)))
     return { standard: null, lines, shipping: notShipped, specialRegion, problems: [...problems] }
   }
 

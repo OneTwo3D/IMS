@@ -111,8 +111,9 @@ export function orderWriteFromQuote(args: {
     productId: quoted.productId, sku: quoted.sku, description: quoted.description, quantity: quoted.quantity,
     ...priceOf(quoted, requireDecimal(nets[i]!)),
     couponDiscount: quoted.couponDiscount, net: nets[i]!, tax: taxes[i]!, taxRateId: quoted.taxRateId,
-    // The quote's one mark of a gift card, stored as the shop import stores the shop's: it puts the line on the gift card liability account with No VAT, and the reports leave it out of sales.
-    giftCard: quoted.voucher === true,
+    // The quote's one mark of a gift card: it puts the line on the gift card liability account with No VAT, and the reports leave it out of sales. Any other line says nothing, never no:
+    // `createSalesOrderInTx` gives it its product's mark, as for every new line, so a product marked since the basket was priced is still posted as a card (or refused, where VAT was charged).
+    ...(quoted.voucher ? { giftCard: true } : {}),
   }))
   const fees = quote.fees.map((fee, i) => line({
     productId: null, sku: '', description: fee.label, wclcFeeKind: fee.kind, quantity: 1, unitPrice: requireDecimal(fee.net), discount: toDecimal(0),

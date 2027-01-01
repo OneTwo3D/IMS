@@ -90,7 +90,7 @@ const provider = <T>(call: () => Promise<ProviderResult<T>>): Promise<ProviderRe
 
 const PRODUCT_FIELDS = {
   id: true, sku: true, name: true, type: true, lifecycleStatus: true, ownLifecycleStatus: true, active: true, parentId: true,
-  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true,
+  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true, giftCard: true,
   hsCode: true, countryOfOrigin: true, weight: true, soldFree: true, depthCm: true, widthCm: true, heightCm: true,
 } satisfies Prisma.ProductSelect
 
@@ -120,7 +120,7 @@ function productFact(row: ProductRow, parent: ProductRow | null): ProductFact {
     lengthCm: own((from) => plain(from.depthCm)), // the WooCommerce import stores the shop's length as the depth
     widthCm: own((from) => plain(from.widthCm)),
     heightCm: own((from) => plain(from.heightCm)),
-    shippingClass: null, originCodes: null, isBackorder: false, virtual: null,
+    shippingClass: null, originCodes: null, isBackorder: false, virtual: null, giftCard: row.giftCard ?? null,
   }
 }
 

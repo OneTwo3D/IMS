@@ -124,14 +124,13 @@ export function pickDestinationRate({ productCategory, country, rates }: { produ
 const HOME_COUNTRY = 'GB'
 
 /**
- * The rate of one line of goods: `pickDestinationRate` for its product's category, except for a voucher, which is a virtual product in the ZERO
- * category (a gift card: no VAT is due when it is sold, wherever it is bought for). A voucher takes the destination's ZERO rate where there is one,
- * else the home country's ZERO rate, and never a rate that is not 0: then its rate is not known. Physical zero-rated goods get no such fallback, and
- * virtual goods of another category are taxed as any others.
+ * The rate of one line of goods: `pickDestinationRate` for its product's category, except for a voucher (a gift card, `giftCardReading`) in the ZERO
+ * category: no VAT is due when it is sold, wherever it is bought for. A voucher takes the destination's ZERO rate where there is one,
+ * else the home country's ZERO rate, and never a rate that is not 0: then its rate is not known. Other zero-rated goods get no such fallback.
  */
-export function pickLineRate({ productCategory, virtual, country, rates }: { productCategory: TaxCategory; virtual: boolean; country: string; rates: TaxRateCandidate[] }): ResolvedTaxRate {
+export function pickLineRate({ productCategory, voucher, country, rates }: { productCategory: TaxCategory; voucher: boolean; country: string; rates: TaxRateCandidate[] }): ResolvedTaxRate {
   const own = pickDestinationRate({ productCategory, country, rates })
-  if (!virtual || productCategory !== 'ZERO') return own
+  if (!voucher || productCategory !== 'ZERO') return own
   const zeroOnly = (picked: ResolvedTaxRate) => (picked.taxRateValue === 0 ? picked : notKnown(picked, UNUSABLE_RATE))
   if (own.matched !== 'fallback') return zeroOnly(own)
   if (own.warning === UNUSABLE_RATE || own.warning === AMBIGUOUS_RATE) return own

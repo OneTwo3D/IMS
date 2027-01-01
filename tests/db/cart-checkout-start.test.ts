@@ -670,6 +670,38 @@ test('starting a checkout', { skip }, async (t) => {
     }
   })
 
+  // `card` above and below is a virtual product in the default tax category. A gift card is what its mark says: these are the ZERO rated ones.
+  await t.test('a virtual zero-rated product nobody has marked, and a card set up to be taxed, are not sold', async () => {
+    const unmarked = await product('unmarked', { salesPriceBase: '13.73', taxCategory: 'ZERO' })
+    const taxed = await product('taxed-card', { salesPriceBase: '13.73', giftCard: true })
+    const where = { action: 'cart_checkout_not_started_gift_card', entityId: { in: [unmarked, taxed] } }
+    // A card is quoted at a zero rate, which the home country holds.
+    const zero = await db.taxRate.create({ data: { name: `zero ${unmarked}`, rate: 0, countryCode: 'gb', taxCategory: 'ZERO', usedFor: 'SALES' }, select: { id: true } })
+    try {
+      for (const id of [unmarked, taxed]) {
+        const cart = await basket([{ productId: id, quantity: 2 }], { shippingOptionId: null })
+        const quoted = await totalOf(cart, { virtual: [id] })
+        for (const attempt of [1, 2]) {
+          const result = await start(cart, quoted.amountDue, { virtual: [id] })
+          assert.ok(!result.ok && result.code === 'gift_card_unavailable', `${attempt}: ${JSON.stringify(result)}`)
+        }
+        assert.deepEqual(await checkouts(cart.id), [], 'nothing is written to pay for')
+      }
+      const entries = await db.activityLog.findMany({ where, select: { entityId: true, description: true } })
+      assert.deepEqual(entries.map((entry) => entry.entityId).sort(), [unmarked, taxed].sort(), 'staff are told once for each product')
+      assert.match(entries.find((entry) => entry.entityId === unmarked)!.description, /Gift card box/)
+
+      // Staff say it is no card: the same basket is sold.
+      await db.product.update({ where: { id: unmarked }, data: { giftCard: false } })
+      const cart = await basket([{ productId: unmarked, quantity: 2 }], { shippingOptionId: null })
+      const quoted = await totalOf(cart, { virtual: [unmarked] })
+      assert.equal(started(await start(cart, quoted.amountDue, { virtual: [unmarked] })).quote.lines[0]!.voucher, undefined)
+    } finally {
+      await db.activityLog.deleteMany({ where })
+      await db.taxRate.delete({ where: { id: zero.id } })
+    }
+  })
+
   await t.test('a virtual line of a mixed basket holds nothing and is never short', async () => {
     const shipped = await stocked('mixed-shipped', 5)
     const card = await product('mixed-card', { salesPriceBase: '13.73' }) // no stock at all

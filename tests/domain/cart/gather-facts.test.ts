@@ -131,7 +131,7 @@ test('gathers the facts of a GB basket and calls neither duty nor business id', 
     productId: 'p1', sku: 'SKU-p1', name: 'p1', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '100', salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1', 'c0'], brandIds: ['b1'],
     hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', soldFree: false, lengthCm: '10', widthCm: '20', heightCm: '30',
-    shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
+    shippingClass: null, originCodes: null, isBackorder: false, virtual: false, giftCard: null,
   }])
   assert.deepEqual(s.providerCalls(), [1, 0, 0, 0])
   assert.deepEqual([s.calls.catalogue, s.calls.rules.map((d) => d.toISOString()), s.calls.coupons, s.calls.roles], [1, [AT], [], 0])
