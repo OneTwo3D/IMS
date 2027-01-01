@@ -21,6 +21,7 @@ import { fieldErrorText, focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
 import { effectiveStatus } from '@/lib/products/effective-status'
+import { statusSpec } from '@/lib/ui/status'
 
 type VariableProduct = { id: string; sku: string; name: string }
 type ProductCategoryOption = { id: string; name: string; parentId: string | null; path: string }
@@ -79,7 +80,7 @@ const PRODUCT_TYPES = [
   { value: 'NON_INVENTORY', label: 'Non-Inventory (service / fee)' },
 ]
 
-const STATUS_NAMES = { DRAFT: 'Draft', EOL: 'End of life', ARCHIVED: 'Archived', COMPONENT: 'Component' } as const
+const statusName = (status: string) => statusSpec('productLifecycle', status).label
 
 const CHILD_PRODUCT_TYPES = new Set(['VARIANT', 'KIT', 'BOM'])
 const CATEGORY_DIACRITICS = /\p{Diacritic}/gu
@@ -253,7 +254,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
         {statusOverride && fields.parentId === defaultValues?.parentId
           && effectiveStatus(fields.lifecycleStatus, statusOverride.parentStatus) !== fields.lifecycleStatus && (
           <p role="note" className="text-xs font-medium">
-            Shown as {STATUS_NAMES[statusOverride.parentStatus]} at the moment, because the parent product {statusOverride.parentSku} is {STATUS_NAMES[statusOverride.parentStatus]}. This status applies again when the parent is Active.
+            Shown as {statusName(statusOverride.parentStatus)} at the moment, because the parent product {statusOverride.parentSku} is {statusName(statusOverride.parentStatus)}. This status applies again when the parent is Active.
           </p>
         )}
         <p className="text-xs text-muted-foreground">

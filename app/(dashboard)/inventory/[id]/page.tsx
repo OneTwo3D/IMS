@@ -19,6 +19,7 @@ import { DeleteVariantButton } from '@/components/inventory/delete-variant-butto
 import { ShoppingProductLinkButton } from '@/components/inventory/shopping-product-link-button'
 import { StockFlowButton } from '@/components/inventory/stock-flow-dialog'
 import { Badge } from '@/components/ui/badge'
+import { statusSpec } from '@/lib/ui/status'
 import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
 import { StockDetailPopup } from '@/components/inventory/stock-detail-popups'
@@ -47,13 +48,7 @@ const TYPE_LABELS: Record<ProductType, string> = {
   NON_INVENTORY: 'Non-Inventory',
 }
 
-const STATUS_LABELS: Record<ProductLifecycleStatus, string> = {
-  DRAFT: 'Draft',
-  ACTIVE: 'Active',
-  EOL: 'End of life',
-  ARCHIVED: 'Archived',
-  COMPONENT: 'Component',
-}
+const statusLabel = (status: ProductLifecycleStatus) => statusSpec('productLifecycle', status).label
 
 const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
   DRAFT: 'secondary',
@@ -125,7 +120,7 @@ export default async function ProductDetailPage({
   const summaryRows: Array<[string, string]> = [
     ['SKU', product.sku],
     ['Type', TYPE_LABELS[product.type]],
-    ['Status', STATUS_LABELS[product.lifecycleStatus]],
+    ['Status', statusLabel(product.lifecycleStatus)],
     ['Category', product.categoryName ?? dash],
     ['Preferred supplier', product.preferredSupplierName ?? dash],
     ['Sales price', product.salesPriceBase != null ? fmtBase(Number(product.salesPriceBase)) : dash],
@@ -164,7 +159,7 @@ export default async function ProductDetailPage({
           <div className={cn('contents', editMode && 'compact:mb-3 compact:flex compact:flex-wrap compact:items-center compact:gap-3')}>
             <h1 className="text-2xl font-semibold">{product.name}</h1>
             <Badge variant={STATUS_VARIANTS[product.lifecycleStatus]}>
-              {STATUS_LABELS[product.lifecycleStatus]}
+              {statusLabel(product.lifecycleStatus)}
             </Badge>
             <Badge variant="secondary">{TYPE_LABELS[product.type]}</Badge>
             {product.categoryName && <Badge variant="outline">{product.categoryName}</Badge>}

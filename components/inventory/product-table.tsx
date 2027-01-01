@@ -7,6 +7,7 @@ import { Package, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
 import { useSavedColumns } from '@/lib/react/use-saved-columns'
 import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Badge } from '@/components/ui/badge'
+import { statusSpec } from '@/lib/ui/status'
 import { Button } from '@/components/ui/button'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
@@ -78,13 +79,7 @@ type Props = {
   canSeeStockValue?: boolean
 }
 
-const STATUS_LABELS: Record<ProductLifecycleStatus, string> = {
-  DRAFT: 'Draft',
-  ACTIVE: 'Active',
-  EOL: 'End of life',
-  ARCHIVED: 'Archived',
-  COMPONENT: 'Component',
-}
+const statusLabel = (status: ProductLifecycleStatus) => statusSpec('productLifecycle', status).label
 
 const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
   DRAFT: 'secondary',
@@ -282,7 +277,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
       case 'variantCount':
         return p.variantCount > 0 ? p.variantCount : '—'
       case 'active':
-        return <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{STATUS_LABELS[p.lifecycleStatus]}</Badge>
+        return <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{statusLabel(p.lifecycleStatus)}</Badge>
       case 'createdAt':
         return dateFormatter.format(p.createdAt)
       case 'updatedAt':
@@ -399,7 +394,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <Badge variant={TYPE_COLOURS[p.type]}>{productTypeLabel(p)}</Badge>
-                      <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{STATUS_LABELS[p.lifecycleStatus]}</Badge>
+                      <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{statusLabel(p.lifecycleStatus)}</Badge>
                     </div>
                   </div>
 
