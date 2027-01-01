@@ -343,7 +343,8 @@ export async function logWcUnmatchedLines(
   mapped: MappedLine[],
   order: { orderId: number | string; orderNumber?: string | null; salesOrderId?: string | null },
 ): Promise<void> {
-  const unbound = mapped.filter((m) => m.productId === null && !wcUnmatchedLineLogged.has(`${order.orderId}:${m.externalLineItemId}`))
+  // A fee line (EU Import Duty, EU Customs Fee, any WooCommerce fee) is not goods and never has an IMS product.
+  const unbound = mapped.filter((m) => m.productId === null && m.isFeeLine !== true && !wcUnmatchedLineLogged.has(`${order.orderId}:${m.externalLineItemId}`))
   if (unbound.length === 0) return
   const ambiguousSkus = [...new Set(unbound.filter((m) => wcAmbiguousSkuLines.has(m)).map((m) => m.sku))]
   try {

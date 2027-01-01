@@ -32,7 +32,7 @@ function reset(enabledAt: Date | null = ago(DAY)) {
 /** A WooCommerce refund made an hour ago, through the gateway. */
 function refund(id: string, over: Record<string, unknown> = {}) {
   refunds.set(id, {
-    orderId: 'so-1', deletedAt: null, chargeback: false, paymentState: null, externalRefundId: 7, shopRefundedAt: ago(3_600_000), settledAt: null, settledBy: null,
+    orderId: 'so-1', deletedAt: null, chargeback: false, paymentState: null, externalRefundId: 7, shopRefundedAt: ago(3_600_000), settledAt: null, settledBy: null, source: 'WOO_SYNC',
     totalForeign: 10, creditNoteNumber: 'CN-1', refundedViaGateway: true, storeCreditRefund: false, paidGrossForeign: 12, statedGrossForeign: null,
     storefrontAmountForeign: null, reason: 'STAFF SAID: customer was rude', lines: [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale', description: 'STAFF LINE TEXT' }],
     ...over,
@@ -204,7 +204,15 @@ test('a shop refund whose amount nobody stated or typed states no figure (a reco
   assert.doesNotMatch(email.text ?? '', /€/)
 })
 
-test('a refund made in IMS and later linked to the shop refund still says what its lines come to', async () => {
-  reset(); refund('r1', { paidGrossForeign: null, shopRefundedAt: null, lines: [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale', totalForeign: 10, accountingTaxType: 'OUTPUT2', reverseCharge: false, postedTaxRate: 0.2 }] })
-  assert.match(plain((await build('r1')).text), /We have refunded €12\.00/)
+test('a refund made in IMS and later linked to the shop refund still says what its lines come to, back-dated or not', async () => {
+  const lines = [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale', totalForeign: 10, accountingTaxType: 'OUTPUT2', reverseCharge: false, postedTaxRate: 0.2 }]
+  for (const shopRefundedAt of [null, ago(3_600_000)]) {
+    reset(); refund('r1', { source: 'MANUAL_UI', paidGrossForeign: null, shopRefundedAt, lines })
+    assert.match(plain((await build('r1')).text), /We have refunded €12\.00/, String(shopRefundedAt))
+  }
+  // A shop refund imported before its date was stored, and a row from before the origin was stored, state none.
+  for (const source of ['WOO_SYNC', null]) {
+    reset(); refund('r1', { source, paidGrossForeign: null, shopRefundedAt: null, lines })
+    assert.doesNotMatch((await build('r1')).text ?? '', /€/, String(source))
+  }
 })

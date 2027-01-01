@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server'
-import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import type { AuthSession } from '@/lib/auth/server'
 import { csvResponse } from '@/lib/csv'
 import { hasPermission } from '@/lib/permissions'
@@ -12,14 +11,7 @@ import {
 } from '@/lib/products/csv-roundtrip/selection'
 import { createProductCsvStore, type ProductCsvDb } from '@/lib/products/csv-roundtrip/store'
 import { buildProductCsvTemplate } from '@/lib/products/csv-roundtrip/template'
-import type { ProductListFilter } from '@/lib/products/list-filter'
-
-const PRODUCT_TYPES = new Set(['ALL', 'SIMPLE', 'VARIABLE', 'VARIANT', 'KIT', 'BOM', 'NON_INVENTORY'])
-const LIFECYCLES = new Set(['ALL', 'DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'])
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value !== '' ? value : undefined
-}
+import { parseProductListFilter } from '@/lib/products/list-filter'
 
 function parseSelection(body: Record<string, unknown>): ProductCsvSelection | string {
   if (body.mode === 'ids') {
@@ -28,20 +20,8 @@ function parseSelection(body: Record<string, unknown>): ProductCsvSelection | st
     return { mode: 'ids', ids: body.ids as string[] }
   }
   if (body.mode === 'filter') {
-    const raw = (body.filter ?? {}) as Record<string, unknown>
-    const type = str(raw.type)
-    const lifecycleStatus = str(raw.lifecycleStatus)
-    if (type && !PRODUCT_TYPES.has(type)) return 'Unknown product type filter.'
-    if (lifecycleStatus && !LIFECYCLES.has(lifecycleStatus)) return 'Unknown lifecycle filter.'
-    const filter: ProductListFilter = {
-      search: str(raw.search),
-      type: type as ProductType | 'ALL' | undefined,
-      lifecycleStatus: lifecycleStatus as ProductLifecycleStatus | 'ALL' | undefined,
-      categoryId: str(raw.categoryId),
-      supplierId: str(raw.supplierId),
-      giftCard: raw.giftCard === 'unanswered' ? 'unanswered' : undefined,
-    }
-    return { mode: 'filter', filter }
+    const filter = parseProductListFilter((body.filter ?? {}) as Record<string, unknown>)
+    return typeof filter === 'string' ? filter : { mode: 'filter', filter }
   }
   return 'Choose products by id or by filter.'
 }
