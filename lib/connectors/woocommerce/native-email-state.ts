@@ -1,11 +1,12 @@
 /**
- * WHETHER WOOCOMMERCE STILL SENDS ITS NATIVE CUSTOMER E-MAILS (read-only: two GETs of the store's own e-mail settings).
+ * WHETHER WOOCOMMERCE STILL SENDS ITS NATIVE CUSTOMER E-MAILS (read-only: three GETs of the store's own e-mail settings).
  *
  * At step W the customer e-mail moves from WooCommerce to IMS and the two must be mutually exclusive, PER E-MAIL: both on is a duplicate e-mail to the customer
- * (which cannot be unsent), both off is nobody sending. This reads the two native e-mails IMS's storefront e-mails replace (each is judged on its own):
+ * (which cannot be unsent), both off is nobody sending. This reads the three native e-mails IMS's storefront e-mails replace (each is judged on its own):
  *
  *   customer_processing_order   the order confirmation ("we have received your order")
  *   customer_completed_order    the completed / despatch e-mail
+ *   customer_refunded_order     the refunded e-mail (one setting for full and part refunds)
  *
  * through `GET /wp-json/wc/v3/settings/email_<id>` (field `enabled`, `yes` or `no`). Anything else (the store did not answer, the answer is not a
  * settings list, `enabled` is missing or neither `yes` nor `no`) is UNREADABLE and the caller fails closed. The e-mails of other plugins (the partial
@@ -14,7 +15,7 @@
 
 import { wcFetch } from './api'
 
-export const WOO_NATIVE_CUSTOMER_EMAIL_IDS = ['customer_processing_order', 'customer_completed_order'] as const
+export const WOO_NATIVE_CUSTOMER_EMAIL_IDS = ['customer_processing_order', 'customer_completed_order', 'customer_refunded_order'] as const
 export type WooNativeCustomerEmailId = (typeof WOO_NATIVE_CUSTOMER_EMAIL_IDS)[number]
 
 export type WooNativeEmailState =

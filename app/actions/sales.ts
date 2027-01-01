@@ -4881,6 +4881,11 @@ export async function runRefundFollowUps(
     // so a refund can't promote a DRAFT/PENDING_PAYMENT order to ALLOCATED.
     await releaseRefundReservations(orderId, refundResult.createdRefund?.id, refundResult.releaseEligible === true)
 
+    // The customer's refund e-mail (storefront orders, default off): only a refund that is already PAID (a shop refund, store credit) passes; one that
+    // waits, or that the shop still has to pay, is e-mailed by the step that records the payment. Never throws.
+    const { queueStorefrontRefundEmailIfEligible } = await import('@/lib/storefront-customer-email')
+    await queueStorefrontRefundEmailIfEligible(refundResult.createdRefund.id)
+
     // THE EXCHANGE'S FOLLOW-UPS (after the commit): reserve stock for the replacement lines (the allocator also gives back the returned units' reservation in the same pass) and push the storefront stock of every product it touched.
     // A reservation that does not complete leaves the replacement on backorder, which is reported (never silent) and picked up by the reallocation sweep; the exchange itself is committed.
     const exchangeDone = appliedExchange

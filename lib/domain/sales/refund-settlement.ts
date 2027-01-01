@@ -234,6 +234,9 @@ export async function recordRefundSettlementTx(
  * obligation. Returns why it did not, or undefined.
  */
 export async function queueSettledRefundAccounting(refundId: string): Promise<string | undefined> {
+  // Every route that records a payment comes here after its commit, so the customer's refund e-mail is asked for here too (once per refund; never throws).
+  const { queueStorefrontRefundEmailIfEligible } = await import('@/lib/storefront-customer-email')
+  await queueStorefrontRefundEmailIfEligible(refundId)
   const { retryRefundAccounting } = await import('@/app/actions/sales')
   const queued = await retryRefundAccounting(refundId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
   return queued.success || queued.skipped ? undefined : queued.error
