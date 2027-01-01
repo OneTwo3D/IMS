@@ -1,8 +1,8 @@
 'use client'
 
-import { useEffect, useRef, useState, useTransition } from 'react'
+import { Fragment, useEffect, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { Search, X, Plus, Loader2, AlertTriangle } from 'lucide-react'
+import { Search, X, Plus, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -34,6 +34,10 @@ import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored,
 import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
 import { discountTextAmount, openedAfterConversion, readDiscountText, savedDiscountText, storedDiscountField, unreadableDiscountMessage, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { OrderFormTotals } from '@/components/sales/order-form-totals'
+import { OrderLineNotes } from '@/components/sales/order-line-notes'
+import { orderFormStockNote } from '@/lib/domain/sales/allocation-shortage'
+import { taxPercentText, taxRateLabel } from '@/lib/tax/tax-rate-label'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -424,6 +428,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
         taxRateAutoResolved: true,
       },
     ])
+    setAddedProducts((prev) => [...prev, p])
     setProductSearch('')
     setShowSearch(false)
   }
@@ -606,10 +611,24 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
     ? findNoVatRate(taxRates).problem ?? `The gift card line "${taxedGiftCard.name}" carries VAT. A gift card is posted with No VAT, so the invoice is not posted while it does.`
     : null
   const totalCogs = lines.reduce((s, l) => s + l.qty * (avgCogs?.[l.productId] ?? 0), 0)
+  const linesBeforeAnyDiscount = lines.reduce((s, l) => s + l.qty * l.unitPrice, 0)
   const totalLineDiscounts = lines.reduce((s, l) => s + parseDiscount(l.discount, l.qty * l.unitPrice), 0)
-  const totalAllDiscounts = totalLineDiscounts + orderDiscountAmount
+  // VAT by rate for the totals block. Shipping, fees and order-discount VAT go with the order default rate.
+  const vatByRate = new Map<number, number>()
+  for (const l of lines) {
+    const v = getLineVat(l)
+    if (v !== 0) vatByRate.set(l.taxRateValue, (vatByRate.get(l.taxRateValue) ?? 0) + v)
+  }
+  const otherVat = shippingVat + feesVat - orderDiscountVat
+  if (otherVat !== 0) vatByRate.set(headerRate, (vatByRate.get(headerRate) ?? 0) + otherVat)
+  const vatRows = totalVat > 0
+    ? Array.from(vatByRate.entries()).filter(([, amount]) => Math.abs(amount) > 0.005).sort(([a], [b]) => b - a).map(([rate, amount]) => ({ rate, amount }))
+    : []
 
   const filteredProducts = productPicker.results
+  // The type and "When out of stock" answer of each product on a line: from the saved order's products or the search that added it.
+  const [addedProducts, setAddedProducts] = useState<PickerProduct[]>([])
+  const productById = new Map([...lineProducts, ...addedProducts].map((p) => [p.id, p]))
 
   function handleSubmit(isDraft: boolean = false, shopDesyncAcknowledged: boolean = false, asQuote: boolean = false) {
     setError('')
@@ -780,7 +799,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                     {goneRateName && <option value="gone" disabled>{goneRateName} (no longer available)</option>}
                     <option value="">{fromProducts?.kind === 'goods-rate' || exportCovered ? 'From the products' : 'No VAT'}</option>
                     {taxRates.filter((t) => t.usedFor === 'SALES' || t.usedFor === 'BOTH').map((t) => (
-                      <option key={t.id} value={t.id}>{t.name} ({(t.rate * 100).toFixed(0)}%)</option>
+                      <option key={t.id} value={t.id}>{taxRateLabel(t.name, t.rate)}</option>
                     ))}
                   </select>
                   {/* Always shown: with "No VAT" it used to be hidden while the (default) ticked state still applied, so the prices were read as gross with no way to see or change that. */}
@@ -826,7 +845,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                       Price ({sym}){pricesIncludeVat ? ' incl.' : ''}
                     </TableHead>
                     <TableHead className="text-xs text-center w-24">Discount</TableHead>
-                    <TableHead className="text-xs text-center w-32">VAT</TableHead>
+                    <TableHead className="text-xs text-center w-44">VAT</TableHead>
                     <TableHead className="text-xs text-right w-24">Total ({sym})</TableHead>
                     {avgCogs !== null && <TableHead className="text-xs text-right w-20">COGS ({baseCurrency.code})</TableHead>}
                     <TableHead className="w-8" />
@@ -839,8 +858,14 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                     const discAmount = parseDiscount(line.discount, grossTotal)
                     const lineTotal = grossTotal - discAmount
                     const cogs = (avgCogs?.[line.productId] ?? 0) * line.qty
+                    // Not for a confirmed order (its own reservation is already out of Available), nor a kit (it holds no stock itself).
+                    const product = productById.get(line.productId)
+                    const stockNote = warehouseId && !editingConfirmed && product && (product.type === 'SIMPLE' || product.type === 'VARIANT' || product.type === 'BOM')
+                      ? orderFormStockNote({ qty: line.qty, available: stock.available, oversellAllowed: product.oversellAllowed !== false })
+                      : null
                     return (
-                      <TableRow key={line.key}>
+                      <Fragment key={line.key}>
+                      <TableRow>
                         <TableCell>
                           <ProductLink productId={line.productId} sku={line.sku} name={line.name} />
                         </TableCell>
@@ -870,24 +895,18 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                           />
                         </TableCell>
                         <TableCell>
-                          <div className="flex items-center justify-end gap-1">
-                            {line.taxRateWarning && (
-                              <span title={line.taxRateWarning} className="text-yellow-600">
-                                <AlertTriangle className="h-3 w-3" />
-                              </span>
-                            )}
-                            <select
-                              value={line.taxRateAutoResolved ? 'auto' : (line.taxRateId ?? '')}
-                              onChange={(e) => setLineTaxRate(line.key, e.target.value as string)}
-                              className="h-7 text-xs rounded-md border border-input bg-background px-1.5 font-mono w-28"
-                              title={line.taxRateWarning ?? `Auto-resolved from ${line.productCategory}`}
-                            >
-                              <option value="auto">Auto {(line.taxRateValue * 100).toFixed(0)}%</option>
-                              {salesRates.map((t) => (
-                                <option key={t.id} value={t.id}>{t.name} ({(t.rate * 100).toFixed(0)}%)</option>
-                              ))}
-                            </select>
-                          </div>
+                          <select
+                            value={line.taxRateAutoResolved ? 'auto' : (line.taxRateId ?? '')}
+                            onChange={(e) => setLineTaxRate(line.key, e.target.value as string)}
+                            aria-label={`VAT rate for ${line.sku}`}
+                            className="h-7 text-xs rounded-md border border-input bg-background px-1.5 font-mono w-44 ml-auto block"
+                            title={`Auto-resolved from ${line.productCategory}`}
+                          >
+                            <option value="auto">Auto {taxPercentText(line.taxRateValue)}</option>
+                            {salesRates.map((t) => (
+                              <option key={t.id} value={t.id}>{taxRateLabel(t.name, t.rate)}</option>
+                            ))}
+                          </select>
                         </TableCell>
                         <TableCell className="text-right font-mono text-xs">{money(lineTotal)}</TableCell>
                         {avgCogs !== null && <TableCell className="text-right font-mono text-xs text-muted-foreground">{formatMoney(cogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</TableCell>}
@@ -897,6 +916,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                           </button>
                         </TableCell>
                       </TableRow>
+                      <OrderLineNotes notes={[line.taxRateWarning, stockNote]} colSpan={7 + (warehouseId ? 1 : 0) + (avgCogs !== null ? 1 : 0)} />
+                      </Fragment>
                     )
                   })}
                 </TableBody>
@@ -1003,77 +1024,29 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
             <div className="rounded-md border p-4">
               <div className="flex sm:justify-end">
                 <div className="text-sm space-y-1 w-full sm:min-w-72 sm:w-auto">
-                  <div className="flex justify-between text-muted-foreground">
-                    <span>Subtotal{pricesIncludeVat ? '' : ' (net)'}</span>
-                    <span className="font-mono">{money(linesGrossBeforeOrderDisc)}</span>
-                  </div>
-                  {/* Order-level discount */}
-                  <div className="flex justify-between items-center text-muted-foreground">
-                    <span>Order Discount</span>
-                    <div className="flex items-center gap-1.5">
+                  <OrderFormTotals
+                    money={money}
+                    pricesIncludeVat={pricesIncludeVat}
+                    subtotal={linesBeforeAnyDiscount}
+                    lineDiscounts={totalLineDiscounts}
+                    orderDiscount={orderDiscountAmount}
+                    orderDiscountInput={(
                       <Input
+                        aria-label="Order Discount"
                         aria-invalid={!readDiscountText(orderDiscount)}
                         value={orderDiscount}
                         onChange={(e) => setOrderDiscount(e.target.value)}
                         placeholder={`${sym} or %`}
                         className={`h-6 text-xs text-right w-20 font-mono ${orderDiscountAmount > 0 ? 'text-destructive' : ''}`}
                       />
-                      {orderDiscountAmount > 0 && (
-                        <span className="font-mono text-destructive text-xs">{money(-orderDiscountAmount)}</span>
-                      )}
-                    </div>
-                  </div>
-                  {unreadableDiscount !== undefined && (
-                    <p className="text-xs text-destructive max-w-72 sm:ml-auto" data-testid="discount-unreadable">{unreadableDiscountMessage(unreadableDiscount)}</p>
-                  )}
-                  {totalAllDiscounts > 0 && (
-                    <div className="flex justify-between text-destructive text-xs">
-                      <span>Total Discount{totalLineDiscounts > 0 && orderDiscountAmount > 0 ? ` (lines: ${money(totalLineDiscounts)} + order: ${money(orderDiscountAmount)})` : ''}</span>
-                      <span className="font-mono">{money(-totalAllDiscounts)}</span>
-                    </div>
-                  )}
-                  {shippingAmount > 0 && (
-                    <div className="flex justify-between text-muted-foreground">
-                      <span>Shipping</span>
-                      <span className="font-mono">{money(shippingAmount)}</span>
-                    </div>
-                  )}
-                  {feesTotal > 0 && (
-                    <div className="flex justify-between text-muted-foreground">
-                      <span>Fees</span>
-                      <span className="font-mono">{money(feesTotal)}</span>
-                    </div>
-                  )}
-                  {totalVat > 0 && (() => {
-                    // Group line VAT by rate for the totals breakdown.
-                    const byRate = new Map<number, number>()
-                    for (const l of lines) {
-                      const v = getLineVat(l)
-                      if (v === 0) continue
-                      byRate.set(l.taxRateValue, (byRate.get(l.taxRateValue) ?? 0) + v)
-                    }
-                    // Shipping + fees + order-discount VAT lumped with the order default.
-                    const otherVat = shippingVat + feesVat - orderDiscountVat
-                    if (otherVat !== 0) {
-                      byRate.set(headerRate, (byRate.get(headerRate) ?? 0) + otherVat)
-                    }
-                    const rows = Array.from(byRate.entries())
-                      .filter(([, amt]) => Math.abs(amt) > 0.005)
-                      .sort(([a], [b]) => b - a)
-                    return rows.map(([rate, amt]) => (
-                      <div key={rate} className="flex justify-between text-muted-foreground">
-                        <span>VAT @ {(rate * 100).toFixed(0)}%{pricesIncludeVat ? ' (extracted)' : ''}</span>
-                        <span className="font-mono">{money(amt)}</span>
-                      </div>
-                    ))
-                  })()}
-                  <div className="flex justify-between font-medium border-t pt-1">
-                    <span>Total</span>
-                    <span className="font-mono">
-                      {money(grandTotal)}
-                      {currency !== baseCurrency.code && <span className="text-muted-foreground font-normal ml-2">({fxRate === null ? '—' : formatMoney(grandTotal / fxRate, baseCurrency.symbol, baseCurrency.symbolPosition)})</span>}
-                    </span>
-                  </div>
+                    )}
+                    orderDiscountProblem={unreadableDiscount !== undefined ? unreadableDiscountMessage(unreadableDiscount) : undefined}
+                    shipping={shippingAmount}
+                    fees={feesTotal}
+                    vatRows={vatRows}
+                    total={grandTotal}
+                    totalNote={currency !== baseCurrency.code && <span className="text-muted-foreground font-normal ml-2">({fxRate === null ? '—' : formatMoney(grandTotal / fxRate, baseCurrency.symbol, baseCurrency.symbolPosition)})</span>}
+                  />
                   {avgCogs !== null && (
                     <>
                   <div className="flex justify-between text-muted-foreground border-t pt-1">

@@ -82,8 +82,12 @@ export default async function SalesOrderDetailPage({ params }: Props) {
     ...warehouses.map((warehouse) => warehouse.id),
     so.shipFromWarehouseId,
   ].filter((warehouseId): warehouseId is string => Boolean(warehouseId))))
+  // The lines' products and, for a kit line, its components: the page says whether unallocated units have free stock.
   const stockLevels = await getScopedStockLevelMap({
-    productIds: Array.from(new Set(so.lines.map((line) => line.productId).filter((productId): productId is string => Boolean(productId)))),
+    productIds: Array.from(new Set([
+      ...so.lines.map((line) => line.productId),
+      ...fulfillmentRequirements.flatMap((row) => row.requirements.map((requirement) => requirement.productId)),
+    ].filter((productId): productId is string => Boolean(productId)))),
     warehouseIds: stockWarehouseIds,
   })
 
