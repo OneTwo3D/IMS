@@ -964,7 +964,13 @@ export async function syncWcProductToIms(
   observedVersion?: string,
   /** Collects (normalised) every SKU not created because it is on the pull-exclusion list, whatever this call then returns. */
   skippedSkus?: Set<string>,
-): Promise<{ success: boolean; error?: string; permanent?: boolean; /** The parent was not created because its SKU is on the operator's pull-exclusion list. */ excluded?: boolean; /** Variations not created because their SKU is on that list. */ excludedVariations?: number; /** The parent was not created because it is a translation: not of the shop's source language. */ otherLanguage?: boolean }> {
+  /**
+   * For a payload the shop SENT (the product webhook): first apply the page walk's decision for a product that is Archived in IMS and
+   * not published in the shop. Conflicts recorded after the change the payload describes are kept, so a late delivery of an old draft
+   * cannot drop what a later publish reported; a payload with no readable time drops nothing.
+   */
+  options?: { skipArchivedUnpublished?: boolean },
+): Promise<{ success: boolean; error?: string; permanent?: boolean; /** The parent was not created because its SKU is on the operator's pull-exclusion list. */ excluded?: boolean; /** Variations not created because their SKU is on that list. */ excludedVariations?: number; /** The parent was not created because it is a translation: not of the shop's source language. */ otherLanguage?: boolean; /** Nothing was imported: Archived in IMS and not published in the shop. */ archived?: boolean }> {
   try {
     const sku = asTrimmedString(wcProduct.sku)
     if (!sku) return { success: true } // skip products without SKU
@@ -982,6 +988,14 @@ export async function syncWcProductToIms(
     // check, applied to the one input this function did not fetch itself.
     if (observedVersion !== undefined && observedVersion !== syncVersion) {
       throw new WcSettingsVersionChangedError(observedVersion, syncVersion)
+    }
+
+    if (options?.skipArchivedUnpublished) {
+      const changedAt = parseWcGmtInstant(wcProduct.date_modified_gmt ?? '').getTime()
+      const asOf = new Date(Number.isNaN(changedAt) ? 0 : Math.min(changedAt, Date.now()))
+      if (await dropArchivedConflict(wcProduct, wcProduct.id, asOf, syncVersion)) {
+        return { success: true, archived: true }
+      }
     }
 
     // A product of another language than the shop's source language is a translation: it is never CREATED in the

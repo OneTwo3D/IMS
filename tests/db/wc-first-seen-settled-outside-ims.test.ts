@@ -202,6 +202,47 @@ test('[db] an owed despatch that never gets stock ends in a visible terminal sta
   assert.equal(again.scanned, 0)
 })
 
+test('[db] a first-seen completed order without lines gives up saying so, not that stock is missing', { skip }, async (t) => {
+  const env = await load()
+  const { db, importWcOrder } = env
+  const fx = await seed(env, 10)
+  t.after(() => cleanup(env, fx))
+  await withCutoff(env, t, CUTOFF)
+  const payload = wcOrder(fx, 'completed', 0, { date_completed_gmt: AFTER_CUTOFF, line_items: [] })
+  const first = await importWcOrder(payload, ADMITTED)
+  assert.ok(first.success && first.orderId, JSON.stringify(first))
+  const orderId = first.orderId as string
+  assert.equal(await db.salesOrderLine.count({ where: { orderId } }), 0, 'precondition: no lines')
+  const { openWcCompletionRefusalWhere } = await import('../../lib/domain/sales/wc-sync-row-families')
+  const { retryOwedOutsideImsDespatches, OUTSIDE_IMS_DESPATCH_MAX_ATTEMPTS } = await import('../../lib/connectors/woocommerce/sync/outside-ims-despatch')
+  const row = await db.shoppingSyncLog.findFirstOrThrow({ where: { ...openWcCompletionRefusalWhere(), entityId: orderId }, select: { id: true, payload: true } })
+  assert.equal(row.payload.refusal, 'order_has_no_lines')
+  await db.shoppingSyncLog.update({ where: { id: row.id }, data: { payload: { ...row.payload, retryAttempts: OUTSIDE_IMS_DESPATCH_MAX_ATTEMPTS } } })
+  await retryOwedOutsideImsDespatches(20, async () => ({ order: payload }))
+  const after = await db.shoppingSyncLog.findFirstOrThrow({ where: { id: row.id }, select: { payload: true, errorMessage: true } })
+  assert.equal(after.payload.terminal, true)
+  assert.match(after.errorMessage, /Gave up retrying .*the order has no lines in IMS/)
+  assert.doesNotMatch(after.errorMessage, /stock/)
+})
+
+test('[db] a first-seen completed order without lines is booked by the retry once it has lines, with no new delivery', { skip }, async (t) => {
+  const env = await load()
+  const { db, Prisma, importWcOrder } = env
+  const fx = await seed(env, 10)
+  t.after(() => cleanup(env, fx))
+  await withCutoff(env, t, CUTOFF)
+  const payload = wcOrder(fx, 'completed', 0, { date_completed_gmt: AFTER_CUTOFF, line_items: [] })
+  const orderId = (await importWcOrder(payload, ADMITTED)).orderId as string
+  assert.ok(orderId)
+  // Added in IMS (Edit order): the shop sends nothing.
+  await db.salesOrderLine.create({
+    data: { orderId, productId: fx.productId, sku: fx.sku, description: 'f92', qty: new Prisma.Decimal(1), unitPriceForeign: 10, unitPriceBase: 10, totalForeign: 10, totalBase: 10 },
+  })
+  const { retryOwedOutsideImsDespatches } = await import('../../lib/connectors/woocommerce/sync/outside-ims-despatch')
+  await retryOwedOutsideImsDespatches(20, async () => ({ order: payload }))
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { status: true } })).status, 'SHIPPED')
+})
+
 test('[db] a completed order dated BEFORE the opening-stock instant has no stock effect; one with no instant on record has none either (fail closed)', { skip }, async (t) => {
   const env = await load()
   const { db, importWcOrder, wmsCreateEligibleOrderWhere } = env

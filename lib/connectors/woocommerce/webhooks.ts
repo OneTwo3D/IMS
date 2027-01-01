@@ -1008,7 +1008,18 @@ async function handleProductWebhook(payload: unknown, originAttestation: string)
     // while leaving the store exactly where it was. A rebind that lands mid-import is a
     // different question, and `syncWcProductToIms` still fences that itself, under the advisory
     // lock, from the version it snapshotted (o3d-mlc7).
-    const result = await syncWcProductToIms(productPayload as WcFullProduct)
+    const result = await syncWcProductToIms(productPayload as WcFullProduct, undefined, undefined, { skipArchivedUnpublished: true })
+    if (result.archived) {
+      await logActivity({
+        entityType: 'SYNC',
+        action: 'wc_product_webhook_import_skipped',
+        tag: 'sync',
+        level: 'INFO',
+        description: `WooCommerce product webhook for ${productPayload.sku} was not imported: it is Archived in IMS and not published in the shop.`,
+        metadata: { externalId: productPayload.id, sku: productPayload.sku },
+        resolveUser: false,
+      })
+    }
     if (result.success) {
       // The product SWEEP owns `last_wc_product_sync_at`; a delivery stamps its own key (see above).
       await recordWcWebhookProcessed(WC_PRODUCT_WEBHOOK_LAST_PROCESSED_SETTING)
