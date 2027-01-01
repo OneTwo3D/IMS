@@ -16,10 +16,14 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any
 
+const REFUND_GONE = 'WC API error: 404 woocommerce_rest_shop_order_refund_invalid_id Invalid ID.'
 /** What the doubled shop holds. */
 const shop = {
   orders: new Map<number, Any>(),
   refunds: new Map<number, Any[]>(),
+  /** Refunds answered by id although the order's list leaves them out. */
+  singleRefunds: new Map<number, Any>(),
+  refundMissing: REFUND_GONE,
   failing: false,
   reads: [] as string[],
 }
@@ -42,6 +46,11 @@ async function fakeWcFetch(path: string, params: Record<string, string> = {}) {
   if (refunds) {
     const all = shop.refunds.get(Number(refunds[1])) ?? []
     return answer(params.page === '1' ? all : [], all.length)
+  }
+  const oneRefund = /^\/orders\/(\d+)\/refunds\/(\d+)$/.exec(path)
+  if (oneRefund) {
+    const refund = shop.singleRefunds.get(Number(oneRefund[2])) ?? shop.refunds.get(Number(oneRefund[1]))?.find((row: Any) => row.id === Number(oneRefund[2]))
+    return refund ? answer(refund) : { data: null, totalPages: 0, totalItems: 0, error: shop.refundMissing }
   }
   const one = /^\/orders\/(\d+)$/.exec(path)
   if (one) {
@@ -309,6 +318,31 @@ test('[db] the daily read finds a partial refund on an order that stayed complet
   assert.deepEqual([read!.orders, read!.created, read!.errors], [1, 1, []])
   assert.equal((await w.tasks(ids(partial.refunds))).length, 1)
   assert.equal(shop.reads.some((path) => path.includes(String(plain.id))), false)
+})
+
+test('[db] a refund missing from the shop list is asked for by itself; only an explicit "no such refund" counts as deleted', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order({ refunds: [{}, {}] })
+  const [listed, hidden] = o.refunds
+  shop.refunds.set(o.id, [listed])
+  t.after(() => { shop.singleRefunds.clear(); shop.refundMissing = REFUND_GONE })
+
+  shop.refundMissing = 'WC API error: 404 rest_no_route No route was found'
+  assert.equal((await w.deliverOrder(o.payload))!.status, 500, 'unknown, so the shop sends it again')
+  const now = new Date('2027-01-01T03:00:00.000Z')
+  const held = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.equal(held!.errors.length, 1)
+  assert.equal(await w.db.setting.findUnique({ where: { key: 'wc_prestart_refund_read_cursor' } }), null, 'the cursor is held')
+
+  shop.singleRefunds.set(hidden.id, hidden)
+  assert.equal((await w.deliverOrder(o.payload))!.status, 200)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 2)
+
+  const deleted = w.order({ refunds: [{}, {}] })
+  shop.refunds.set(deleted.id, [deleted.refunds[0]])
+  shop.refundMissing = REFUND_GONE
+  assert.equal((await w.deliverOrder(deleted.payload))!.status, 200)
+  assert.equal((await w.tasks(ids(deleted.refunds))).length, 1, 'the deleted refund needs no check')
 })
 
 test('[db] the daily read stops at its time budget, keeps what it proved, and the next passes finish without skipping an order', { skip }, async (t) => {

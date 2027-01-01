@@ -85,6 +85,27 @@ async function readShopRefunds(externalOrderId: number | string): Promise<WcRefu
   return refunds
 }
 
+/** The shop's explicit answer that the refund does not exist. A 404 without such a code (a missing route) says nothing about the refund. */
+const isShopRefundGone = (error: string) => /^WC API error: 404 woocommerce_rest_(\w*_invalid_id|invalid_order_refund_id)\b/.test(error)
+
+/**
+ * The named refunds of an order. A named refund missing from the shop's list is asked for by itself: an incomplete list must not pass for a deleted
+ * refund, because the delivery would be acknowledged (or the daily read would move on) without its task.
+ */
+async function readNamedShopRefunds(externalOrderId: number | string, refundIds: readonly number[]): Promise<WcRefund[]> {
+  const listed = (await readShopRefunds(externalOrderId)).filter((refund) => refundIds.includes(refund.id))
+  for (const id of refundIds) {
+    if (listed.some((refund) => refund.id === id)) continue
+    const { data, error } = await wcFetch(`/orders/${externalOrderId}/refunds/${id}`)
+    if (error && isShopRefundGone(error)) continue
+    if (error || !data || typeof data !== 'object' || (data as { id?: unknown }).id !== id) {
+      throw new Error(`Could not read refund ${id} of WooCommerce order ${externalOrderId}: ${error ?? 'no refund in the answer'}`)
+    }
+    listed.push(data as WcRefund)
+  }
+  return listed
+}
+
 /** IMS holds the order (imported, or linked by hand): the ordinary paths own its refunds. */
 async function isShopOrderHeld(externalOrderId: number | string): Promise<boolean> {
   const link = await db.shoppingOrderLink.findUnique({
@@ -120,9 +141,8 @@ export async function noticeUnheldShopOrderRefunds(
   if (named.length > 0 && owed.length === 0) return { applies: true, created: 0 }
   let refunds: readonly WcRefund[] = full
   if (named.length === 0 || owed.some((id) => !full.some((refund) => refund.id === id))) {
-    const read = await readShopRefunds(externalOrderId)
-    // A named refund the shop no longer lists was deleted there: nothing to check.
-    refunds = named.length === 0 ? read : read.filter((refund) => owed.includes(refund.id))
+    // A named refund that was deleted in the shop is left out: nothing to check.
+    refunds = named.length === 0 ? await readShopRefunds(externalOrderId) : await readNamedShopRefunds(externalOrderId, owed)
   }
   if (refunds.length === 0) return { applies: true, created: 0 }
   const order = input.order ?? await readShopOrder(externalOrderId)
