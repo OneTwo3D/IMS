@@ -1,3 +1,8 @@
+/** True only for an EU member state. */
+export function isEuDestination(country: string | null | undefined): boolean {
+  return EU_COUNTRIES.has((country ?? '').trim().toUpperCase())
+}
+
 /**
  * UNTAXED SHIPPING ON AN EXPORT ORDER POSTS ON "ZERO RATED" (ZERORATEDOUTPUT).
  *

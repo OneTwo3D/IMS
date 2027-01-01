@@ -3413,6 +3413,14 @@ model SalesOrderInvoiceDocument {
   withdrawnAt        DateTime?           @map("withdrawn_at")
   /// SHA-256 of what the document was judged against when it was promoted (customer, currency, gross total incl. store credit, cancelled or not, order numbers, invoice number). A customer read compares it with the order as it is NOW and refuses on a difference. NULL only for a row that predates it.
   evidenceKey        String?             @map("evidence_key")
+  /// Who made the PDF: `LEDGER` (the accounting system's own, fetched) or `IMS` (rendered by IMS from the posted entry). An IMS document is re-judged by its figures and re-rendered, never replaced by the ledger's PDF.
+  source             String              @default("LEDGER")
+  /// IMS documents only: the language it was rendered in.
+  language           String?
+  /// IMS documents only: 1 for the first version of the order's invoice, 2 after an amendment, and so on (the download name carries it from 2).
+  version            Int                 @default(1)
+  /// IMS documents only: what the PDF was rendered from, frozen at the time: the renderer's input (with the buyer's name and address) and the fingerprint of the ledger entry. A later change to a tax rate never changes it.
+  facts              Json?
 
   order  SalesOrder        @relation(fields: [orderId], references: [id])
   refund SalesOrderRefund? @relation(fields: [refundId], references: [id])
@@ -3471,6 +3479,8 @@ model InvoiceDocumentFetchState {
   /// When a customer's click first QUEUED this document's fetch (an order the sweep never covered). Set once, never cleared: it is the
   /// de-duplication key of the on-demand queue and the count behind its daily cap. NULL for a document nobody asked for.
   customerRequestedAt DateTime?            @map("customer_requested_at")
+  /// `IMS` once IMS has decided that it makes this document itself (posted after `ims_invoice_pdf_started_at`); such a document is never taken from the ledger's PDF. `LEDGER` otherwise.
+  source        String                     @default("LEDGER")
   createdAt     DateTime                   @default(now()) @map("created_at")
   updatedAt     DateTime                   @updatedAt @map("updated_at")
 

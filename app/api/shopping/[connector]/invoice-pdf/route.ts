@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 
-import { loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { currentInvoiceFileSuffix, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
 import { checkRateLimit, type RateLimitResult } from '@/lib/rate-limit'
 import { getClientIp } from '@/lib/request-ip'
 import { readLimitedRequestBody } from '@/lib/security/read-limited-request-body'
@@ -44,6 +44,8 @@ type ShoppingInvoicePdfRouteDependencies = {
   findOrder: (request: ShoppingInvoicePdfRequest) => Promise<ShoppingInvoicePdfOrder | null>
   consumeNonce: (request: ShoppingInvoicePdfRequest) => Promise<boolean>
   loadInvoicePdf: typeof loadCurrentInvoicePdf
+  /** "-v2" and so on for an amended invoice IMS made. */
+  fileSuffix?: (orderId: string) => Promise<string>
   auditAttempt: (input: ShoppingInvoicePdfAuditInput) => Promise<void>
   checkRateLimit?: (key: string, max: number, windowMs: number) => Promise<RateLimitResult>
   /**
@@ -72,6 +74,7 @@ const defaultDependencies: ShoppingInvoicePdfRouteDependencies = {
   findOrder: findShoppingInvoicePdfOrder,
   consumeNonce: consumeShoppingInvoicePdfNonce,
   loadInvoicePdf: loadCurrentInvoicePdf,
+  fileSuffix: currentInvoiceFileSuffix,
   auditAttempt: auditShoppingInvoicePdfAttempt,
   checkRateLimit,
   requestInvoiceOnDemand: requestShoppingInvoiceOnDemand,
@@ -82,9 +85,9 @@ function jsonNoStore(body: object, status: number): NextResponse {
   return NextResponse.json(body, { status, headers: NO_STORE_HEADERS })
 }
 
-function safeInvoiceFilename(value: string | null | undefined): string {
+function safeInvoiceFilename(value: string | null | undefined, suffix: string): string {
   const safe = value?.replace(/[^a-zA-Z0-9_-]/g, '_') ?? ''
-  return safe.length > 0 ? `invoice-${safe}.pdf` : 'invoice.pdf'
+  return safe.length > 0 ? `invoice-${safe}${suffix}.pdf` : 'invoice.pdf'
 }
 
 async function requestShoppingInvoiceOnDemand(orderId: string): Promise<OnDemandRequestOutcome> {
@@ -237,7 +240,7 @@ export async function handleShoppingInvoicePdfRoute(
     status: 200,
     headers: {
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `inline; filename="${safeInvoiceFilename(order.invoiceNumber)}"`,
+      'Content-Disposition': `inline; filename="${safeInvoiceFilename(order.invoiceNumber, dependencies.fileSuffix ? await dependencies.fileSuffix(order.orderId).catch(() => '') : '')}"`,
       ...NO_STORE_HEADERS,
     },
   })

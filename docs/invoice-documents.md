@@ -112,3 +112,40 @@ The order of operations at the switchover (IMS live first, the old invoice plugi
 
 What the helper plugin reads from an order and sends and expects from IMS is pinned from both sides by `tests/connectors/woo-helper-invoice-contract.test.ts` against `tests/fixtures/woo-helper-invoice-contract.json` and the plugin's source in this repository (the plugin itself is not changed by IMS work). Edit the plugin or IMS and the fixture together.
 
+
+## IMS's own invoice PDF
+
+Switch `ims_invoice_pdf_enabled` (ADMIN, off by default, `npm run settings:set`). Off, everything above is unchanged. Turning it on records the
+start instant (`ims_invoice_pdf_started_at`). Credit notes are not affected: they stay Xero's PDF.
+
+**Which invoices.** Those posted at or after the start instant: for an invoice IMS posted, the time the post was confirmed; for one another
+system posted, its invoice date in Xero (a day, so the start day counts as after). Invoices posted before keep Xero's PDF. Once an order is
+marked as IMS's (`invoice_document_fetch_states.source`), it stays so also after the switch is turned off: its PDF is never replaced by Xero's.
+
+**How it is made.** IMS reads the posted entry back from Xero (one read) and renders its number, lines, VAT, total and exchange rate with the
+order's language and addresses. Rates come from the stored Xero tax-rate list, reverse charge from the tax type the entry was posted on. The
+facts are stored with the version (`facts`), so editing a tax rate later never changes an issued invoice. The posting follow-up that used to
+download Xero's PDF makes the document instead, and the invoice e-mail is queued only once it is stored. The e-mail, the staff download and the
+storefront download serve that document or nothing.
+
+**Nothing is stored** and a warning is written to the activity log (`invoice_document_needs_attention`) when the entry's number, currency,
+total or VAT differ from the order's, when its lines do not add up, when the rate of a line cannot be told, for an order with store credit, for
+a scheme (IOSS, VOEC, DDP) order whose VAT line names no single rate (mixed rates are not supported), and for a foreign-currency UK sale
+without a rate or with a base currency other than GBP. Put the cause right and retry the failed `INVOICE_PDF` row, or release the document.
+
+**Versions.** A changed entry, language or address makes a new version; the previous one is kept. The download name carries `-v2`, `-v3` and so
+on. A payment alone makes none. A voided or deleted entry withdraws the document, also on a cancelled order.
+
+**Wording.** `doc.thanks`, the due date on an unpaid invoice, and the VAT sentence of the case: none for a UK supply; its own text for IOSS,
+VOEC, DDP and reverse charge; the zero-rated export text for an EU business and for any other export. Free notes and terms, which exist in one
+language only, are left out. IOSS and VOEC registration numbers are not printed. The VAT sentences are still awaiting the accountant's
+approval: do not switch on before it.
+
+**Before switching on.** The `invoice_documents` cron and its sweep floor must be set, or invoices another system posted are made only when
+someone asks. **Before rolling back** to a release without the switch, turn that cron off, blank `invoice_documents_sweep_floor` and switch
+`invoice_documents_lazy_fetch_enabled` off: the older release does not know the mark and its recheck would put Xero's PDF in place of IMS's.
+
+**Erased customers.** An issued IMS invoice is a statutory record, kept like the stored Xero PDFs: the erasure does not touch the stored PDF or the
+facts it was rendered from (retention: six years). After an erasure IMS keeps that version as issued, whatever the order or the entry then says;
+a missing or damaged file is rendered again from the stored facts only. A voided or deleted entry still withdraws it. If the customer was erased
+before IMS had made the invoice, none is made: the activity log says so once and nothing is retried.

@@ -75,6 +75,16 @@ Showing the stored invoice in the customer's **My Account** page is **not yet sw
 No IMS login is required for the customer — authorisation comes from the WC session plus the order-ownership check on the IMS side. The handoff token is single-use and short-lived.
 
 
+### Invoice PDFs made by IMS from the posted entry
+
+An administrator can switch on IMS's own invoice PDF (off by default). Invoices posted to the accounts from then on are made by IMS from the posted figures, in the order's language. Older invoices keep the accounting system's PDF.
+
+- The invoice e-mail and the downloads wait until the PDF is made. Before that, **View PDF** says it is not ready yet.
+- If the posted figures differ from the order's, no PDF is made and the order's activity log shows a warning that says why. Correct the order or the entry, then retry.
+- A change of the entry, the language or the address makes a new version; the file name ends in `-v2`, `-v3` and so on.
+- A voided invoice's PDF is withdrawn. Free notes and terms written in one language only are not printed.
+- After a customer's data has been erased, an invoice already issued is kept as it was; if none had been made yet, none is made.
+
 ## Document Types
 
 | Document | Notes |
