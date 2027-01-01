@@ -333,7 +333,8 @@ test('a same-store credential rotation does NOT suppress the import or the stock
 test('the import is not given an observedVersion — the origin check is what fences a delivery', async () => {
   reset()
   await dispatchProduct('store:store-a.example.com')
-  assert.deepEqual(state.syncCalls.map((args) => args.length), [1])
+  // The payload, no version and no skipped-SKU collector; then only the webhook's own option.
+  assert.deepEqual(state.syncCalls.map((args) => args.slice(1)), [[undefined, undefined, { skipArchivedUnpublished: true }]])
 })
 
 test('a `www.` difference between the bound URL and the store\'s own is the SAME store', async () => {
