@@ -23,6 +23,7 @@ Older notes call it `wc-invoice-handoff`; that name was never the plugin's. It i
 | `invoice_documents_credit_notes_enabled` | Settings | off | Credit note documents are fetched too (swept and on demand). |
 | `invoice_documents_lazy_daily_cap`, `invoice_documents_lazy_outstanding_cap` | Settings (whole numbers) | 60, 60 | New customer requests per UTC day, and requests still waiting. Past either, the customer is told to try again later and nothing is queued. The defaults are derived from the Xero client's real limit (950 calls per rolling 24 hours, shared with all other Xero work): 60 documents x at most 3 reads = 180 calls, under 20%. Raising them is a decision about that shared limit. |
 | `wc_invoice_document_enabled` | Settings | off | The publish side: writes `_ims_invoice_pdf_available = yes` on the WooCommerce order (the helper plugin then shows the button) and makes the invoice **e-mail** attach the stored ledger PDF. Every write also meets the producer-side hold. |
+| `ims_invoice_pdf_enabled` | settings CLI (ADMIN) | off | IMS makes the PDF of invoices posted from the switch-on instant itself (`docs/invoice-documents.md`, IMS's own invoice PDF). Not part of this procedure. Older invoices keep Xero's PDF. |
 | Producer-side hold for the storefront | the existing hold machinery | held until the switchover | While it stands the publish job is a shadow: a record, nothing sent. |
 
 Nothing in this procedure writes to Xero. Everything written to WooCommerce goes through the outbox operation

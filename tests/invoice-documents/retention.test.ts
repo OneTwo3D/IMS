@@ -51,7 +51,8 @@ test('the document fetch never touches the ledger link column or writes to a led
     'lib/connectors/xero/invoice-document-source.ts',
   ]) {
     const source = readFileSync(file, 'utf8')
-    assert.doesNotMatch(source, /accountingInvoiceId\s*:/, `${file} must not write accountingInvoiceId`)
+    // `accountingInvoiceId: true` is a read (the select that names the posted entry), not a write.
+    assert.doesNotMatch(source, /accountingInvoiceId\s*:(?!\s*true\b)/, `${file} must not write accountingInvoiceId`)
     assert.doesNotMatch(source, /\b(xeroPost|xeroPut|xeroUploadAttachment|wcPost|wcPut)\b/, `${file} must stay read-only toward every vendor`)
   }
 })

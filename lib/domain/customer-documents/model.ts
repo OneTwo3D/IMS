@@ -83,6 +83,11 @@ function sum(lines: DocumentLine[], field: 'net' | 'vat' | 'gross'): Decimal {
 }
 
 function assertAddsUp(input: CustomerDocumentInput): void {
+  for (const line of input.lines) {
+    if (!toDecimal(line.net).add(toDecimal(line.vat)).equals(toDecimal(line.gross))) {
+      throw new Error(`A line's net and VAT (${line.net} + ${line.vat}) do not add up to its total (${line.gross})`)
+    }
+  }
   for (const field of ['net', 'vat', 'gross'] as const) {
     const lines = sum(input.lines, field)
     if (!lines.equals(toDecimal(input.totals[field]))) throw new Error(`The lines' ${field} (${lines.toFixed()}) do not add up to the total ${field} (${input.totals[field]})`)

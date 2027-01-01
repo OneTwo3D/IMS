@@ -39,7 +39,13 @@ mock.module('@/lib/db', {
     db: {
       salesOrder: { findUnique: async () => ({ ...order }) },
       shipment: { findUnique: async () => ({ ...shipment }) },
-      setting: { findUnique: async ({ where }: { where: { key: string } }) => (where.key in settings ? { key: where.key, value: settings[where.key] } : null) },
+      setting: {
+        findUnique: async ({ where }: { where: { key: string } }) => (where.key in settings ? { key: where.key, value: settings[where.key] } : null),
+        findMany: async ({ where }: { where: { key: { in: string[] } } }) => where.key.in.filter((key) => key in settings).map((key) => ({ key, value: settings[key] })),
+      },
+      // No document is marked as IMS's own, and IMS-made invoice PDFs are switched off.
+      invoiceDocumentFetchState: { findUnique: async () => null },
+      salesOrderInvoiceDocument: { findFirst: async () => null },
       organisation: { findFirst: async () => ({ ...organisationLogo, name: 'Example Ltd', legalName: 'Example Limited', addressLine1: '1 Example Street', city: 'Exampletown', postcode: 'EX1 1EX', country: 'GB', vatNumber: 'GB000000000', companyNumber: '00000000', email: 'info@example.test', phone: '01000 000000' }) },
       documentTemplate: { findUnique: async () => ({ headerNote: 'English header note', footerNote: 'English footer note' }) },
       currency: { findUnique: async () => null },
