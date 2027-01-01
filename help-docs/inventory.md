@@ -322,6 +322,8 @@ The **Gift card** box on the product form says that the product is a gift card. 
 
 ## Product Detail Page
 
+The summary shows **Manufacturer** and **Manufacturer city**, used on the printed product label. They are copied from the WooCommerce store and cannot be edited in IMS; a variant without its own shows its parent's. See the WooCommerce help page, "Label fields". **(not printed on labels)** after the country of origin means that nobody gave that origin (the China stand-in), or that it is not a valid country. To declare a true origin of China, set it in the store, or empty the field here, save, then choose China and save.
+
 Click any product to open its detail page. From here you can:
 
 - **Read the summary** -- The page opens as a read-only summary: key fields, stock levels and, for kits and BOMs, the component list. Nothing can be changed by accident.

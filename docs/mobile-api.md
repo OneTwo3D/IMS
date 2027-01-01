@@ -369,6 +369,9 @@ Compatibility: `userId` and `GET /operator` are additions. A request without `us
 type CatalogueItem = { id: string; sku: string; name: string; barcode: string | null; mpn: string | null; imageUrl: string | null; active: boolean }
 type ProductCard = CatalogueItem & {
   hsCode: string | null
+  // For the printed product label (GPSR). Missing object = an older IMS. Each field is a string or null (empty = null).
+  // `countryOfOrigin` is the English country name, and null where nobody gave the origin (see below).
+  label: { countryOfOrigin: string | null; manufacturer: string | null; manufacturerCity: string | null }
   stock: { warehouseId: string; code: string; name: string; qty: string; available: string }[]
   openPos: { id: string; reference: string; supplier: string; qtyOpen: string; expectedDelivery: string | null }[]
 }
@@ -440,3 +443,10 @@ type PoForReceipt = ExpectedPo & {
   lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string; qtyAwaitingReplacement: string }[]
 }
 ```
+
+`ProductCard.label` rules:
+
+- A variant takes each field it has none of from its parent, field by field.
+- `countryOfOrigin` is never a guess. The WooCommerce product import stores `CN` where the shop has no origin; such a stand-in is recorded (`Product.countryOfOriginStandIn`) and answers null. Where nothing is recorded (rows from before this was added), a stored `CN` also answers null; any other country answers its name. Customs and warehouse data still use the stored value.
+- `manufacturer` and `manufacturerCity` come from the shop attributes `pa_manufacturer` and `pa_manufacturer-city` of the product in the shop's source language. IMS never writes them to the shop.
+- Existing products are filled by a **full** WooCommerce product sync. The normal sync reads only products changed in the shop since its last run, so it fills a product only when that product next changes. See the WooCommerce help page, "Label fields".

@@ -129,7 +129,11 @@ export default async function ProductDetailPage({
     ['Barcode', product.barcode ?? dash],
     ['MPN', product.mpn ?? dash],
     ['HS code', product.hsCode ?? dash],
-    ['Country of origin', product.countryOfOrigin ?? dash],
+    ['Country of origin', product.countryOfOrigin
+      ? `${product.countryOfOrigin}${product.originOnLabel ? '' : ' (not printed on labels)'}`
+      : dash],
+    ['Manufacturer', product.manufacturer ?? dash],
+    ['Manufacturer city', product.manufacturerCity ?? dash],
     ['Weight', product.weight != null ? String(product.weight) : dash],
     ['Dimensions (W x H x D cm)', dims.some((d) => d != null) ? dims.map((d) => d ?? '?').join(' x ') : dash],
     ['Oversell allowed', product.oversellAllowed ? 'Yes' : 'No'],

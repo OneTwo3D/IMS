@@ -30,7 +30,7 @@ function assertNoMoneyKeys(value: unknown, path = '$') {
   }
 }
 const keys = (value: object) => Object.keys(value).sort()
-const CARD_KEYS = ['active', 'barcode', 'hsCode', 'id', 'imageUrl', 'mpn', 'name', 'openPos', 'sku', 'stock']
+const CARD_KEYS = ['active', 'barcode', 'hsCode', 'id', 'imageUrl', 'label', 'mpn', 'name', 'openPos', 'sku', 'stock']
 
 test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) => {
   const { mobileFixtures } = await import('../helpers/mobile-api-fixtures.ts')

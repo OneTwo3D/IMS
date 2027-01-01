@@ -6,6 +6,7 @@ import { cleanShopDescription } from '@/lib/products/shop-description'
 import { giftCardMarkForNewVariation } from '@/lib/domain/sales/gift-card-product'
 import { cleanShopName, encodeShopName, sameShopName } from '@/lib/products/shop-name'
 import { readWcHsCodeMirror } from './hs-code-mirror'
+import { readWcLabelFields } from './label-attributes'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
 import { walkWcModifiedKeyset } from './modified-keyset-walk'
 import { parseWcGmtInstant } from './receipt-settlement-rate'
@@ -775,6 +776,19 @@ export function describeWcCustomsWarnings(
   return warnings
 }
 
+/**
+ * The origin provenance an import writes on an existing row (see `Product.countryOfOriginStandIn`). An origin from the shop is real.
+ * Without one, a row with nothing recorded that holds the default is settled as the stand-in; anything recorded is left alone.
+ */
+export function wcOriginProvenance(
+  shopOrigin: string | null,
+  existing: { countryOfOrigin: string | null; countryOfOriginStandIn: boolean | null },
+): { countryOfOriginStandIn?: boolean } {
+  if (shopOrigin) return { countryOfOriginStandIn: false }
+  if (existing.countryOfOriginStandIn === null && existing.countryOfOrigin === DEFAULT_COUNTRY_OF_ORIGIN) return { countryOfOriginStandIn: true }
+  return {}
+}
+
 /** Parse a WC numeric-ish value, returning null if empty/NaN. */
 function parseNum(val: unknown): number | null {
   const normalized = asTrimmedString(val)
@@ -1071,6 +1085,8 @@ export async function syncWcProductToIms(
     const customsWarnings: string[] = []
 
     const hsCodeMirror = readWcHsCodeMirror(wcProduct)
+    // The English copy only: a translation never writes the manufacturer fields.
+    const labelFields = otherLanguage ? {} : readWcLabelFields(wcProduct.attributes)
 
     // Product type mapping
     const productType = wcProduct.type === 'variable' ? 'VARIABLE' : 'SIMPLE'
@@ -1317,6 +1333,7 @@ export async function syncWcProductToIms(
             for (const change of changes) {
               updateData[change.field] = change.to
             }
+            Object.assign(updateData, labelFields, wcOriginProvenance(originIso, existing))
 
             // The WooCommerce tariff codes (pa_us_hs_code, _dutify_hs_codes) follow WooCommerce, a removed code clears; never touches `hsCode`.
             for (const [field, value] of Object.entries(hsCodeMirror)) {
@@ -1481,6 +1498,8 @@ export async function syncWcProductToIms(
               wcUsHsCode: hsCodeMirror.wcUsHsCode ?? null,
               ...(hsCodeMirror.wcDutifyHsCodes ? { wcDutifyHsCodes: hsCodeMirror.wcDutifyHsCodes } : {}),
               countryOfOrigin: originIso ?? DEFAULT_COUNTRY_OF_ORIGIN,
+              countryOfOriginStandIn: !originIso,
+              ...labelFields,
               customsDescription: customsDescriptionAttr,
               externalProductId: BigInt(wcProduct.id),
               categoryId: imsCategoryId ?? null,
@@ -2372,6 +2391,7 @@ async function applyVariations(
         updateData[change.field] = change.to
       }
       updateData.customsInherited = variantInherited
+      Object.assign(updateData, otherLanguage ? {} : readWcLabelFields(v.attributes), wcOriginProvenance(variantCustoms.countryOfOrigin, existing))
 
       // o3d-4kfh r7 (Codex finding 2): the VARIATION path writes a type too — `VARIANT`, over
       // whatever the IMS row was. An IMS KIT whose SKU is adopted as a WC variation is the same
@@ -2455,6 +2475,8 @@ async function applyVariations(
           hsCode: variantCustoms.hsCode,
           // Mirrors the parent's create: the China default only when WooCommerce supplies no origin.
           countryOfOrigin: variantCustoms.countryOfOrigin ?? DEFAULT_COUNTRY_OF_ORIGIN,
+          countryOfOriginStandIn: !variantCustoms.countryOfOrigin,
+          ...readWcLabelFields(v.attributes),
           customsDescription: variantCustoms.customsDescription,
           customsInherited: variantInherited,
         },
