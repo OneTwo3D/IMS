@@ -21,7 +21,9 @@ import { orderDocumentMoney, drawTotalsRows, invoiceDocumentIdentity, invoiceLin
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
-import { getTrackingUrl } from '@/lib/tracking'
+import { getTrackingUrl, UNIVERSAL_TRACKING_URL } from '@/lib/tracking'
+import { isCustomerLanguageEnabled } from '@/lib/domain/customer-email/language-switch'
+import { confirmationTotals, dayInZone, daysAfter, deliveryAddressOf, itemsOf, renderCustomerEmail } from '@/lib/localized-customer-email'
 import { getCurrencyFormat, renderSalesOrderPdf, SALES_ORDER_PDF_LINE_SELECT, type SalesOrderPdfSource } from '@/lib/sales-order-pdf'
 import { EmailKindDisabledError } from '@/lib/email-kind-disabled'
 import { isStorefrontCustomerEmailEnabled } from '@/lib/domain/storefront-customer-email/switch'
@@ -42,7 +44,7 @@ export type SendGuardOutcome<T> = { refused: string; unknown?: undefined } | { u
  * boundary and held against a concurrent switch-off. A refusal means nothing was sent.
  */
 type SendGuard = <T>(send: (signal: AbortSignal) => Promise<T>) => Promise<SendGuardOutcome<T>>
-export type PreparedEmail = { to: string; subject: string; html: string; attachments?: EmailAttachment[]; sendGuard?: SendGuard; sendDeadlineMs?: number; singleSend?: boolean }
+export type PreparedEmail = { to: string; subject: string; html: string; text?: string; attachments?: EmailAttachment[]; sendGuard?: SendGuard; sendDeadlineMs?: number; singleSend?: boolean }
 type QueueEmailData = { to: string; subject: string; reference: string }
 
 type SoForPdf = SalesOrderPdfSource
@@ -170,6 +172,20 @@ async function buildSalesOrderConfirmationEmail(orderId: string): Promise<Prepar
   const ref = getSalesOrderReference(so)
   const { money } = await getCurrencyFormat(so.currency)
   const pdfBuffer = await generateSalesOrderPdf(so, branding)
+  const attachments = [{ filename: `Order-${ref}.pdf`, content: pdfBuffer }]
+  if (await isCustomerLanguageEnabled()) {
+    const address = so.shippingAddress as Record<string, string> | null
+    const email = await renderCustomerEmail('order-confirmation', so.language ?? null, {
+      customerName: so.customerName,
+      orderNumber: ref,
+      currency: so.currency,
+      items: itemsOf(so.lines),
+      totals: confirmationTotals(so),
+      ...deliveryAddressOf(address),
+      pdfAttached: true,
+    }, branding)
+    return { to: so.customerEmail, ...email, attachments }
+  }
   const tz = await getDisplayTimeZone()
   const date = formatDateTime(so.createdAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz)
   const html = await renderEmailHtml(branding, {
@@ -189,7 +205,7 @@ async function buildSalesOrderConfirmationEmail(orderId: string): Promise<Prepar
     to: so.customerEmail,
     subject: `Order Confirmation ${ref}`,
     html,
-    attachments: [{ filename: `Order-${ref}.pdf`, content: pdfBuffer }],
+    attachments,
   }
 }
 
@@ -233,6 +249,22 @@ async function buildInvoiceEmail(orderId: string, options?: { accountingPdf?: bo
   }
 
   const tz = await getDisplayTimeZone()
+  const attachments = [{ filename: `Invoice-${ref}.pdf`, content: pdfBuffer }]
+  if (await isCustomerLanguageEnabled()) {
+    const invoiceDate = dayInZone(so.invoicedAt ?? so.createdAt, tz)
+    const email = await renderCustomerEmail('invoice', so.language ?? null, {
+      customerName: so.customerName,
+      orderNumber: getSalesOrderReference(so),
+      invoiceNumber: ref,
+      invoiceDate,
+      currency: so.currency,
+      total: String(so.totalForeign),
+      paid: !!so.paidAt,
+      // The same 30 days the English e-mail states; the template prints a due date only on an unpaid invoice.
+      dueDate: so.paidAt ? null : daysAfter(invoiceDate, 30),
+    }, branding)
+    return { to: so.customerEmail, ...email, attachments }
+  }
   const html = await renderEmailHtml(branding, {
     recipientName: so.customerName ?? 'Customer',
     recipientEmail: so.customerEmail,
@@ -250,7 +282,7 @@ async function buildInvoiceEmail(orderId: string, options?: { accountingPdf?: bo
     to: so.customerEmail,
     subject: `Invoice ${ref}`,
     html,
-    attachments: [{ filename: `Invoice-${ref}.pdf`, content: pdfBuffer }],
+    attachments,
   }
 }
 
@@ -267,6 +299,7 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
       trackingNumber: true,
       shippingService: true,
       createdAt: true,
+      language: true,
       lines: { select: { description: true, customerDescription: true, sku: true, qty: true } },
       shipments: {
         where: { status: 'SHIPPED' },
@@ -296,6 +329,16 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
     trackingEntries.push({ trackingNumber: so.trackingNumber, carrier: so.shippingService })
   }
 
+  if (await isCustomerLanguageEnabled()) {
+    const email = await renderCustomerEmail('dispatched', so.language, {
+      customerName: so.customerName,
+      orderNumber: ref,
+      items: itemsOf(so.lines),
+      tracking: parcelsOf(trackingEntries),
+    }, branding)
+    return { to: so.customerEmail, ...email, ...(storefront ? STOREFRONT_SINGLE_SEND : {}) }
+  }
+
   const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l)}${l.sku ? ` (${l.sku})` : ''}`)
   const trackingLines = trackingEntries.map((t) =>
     t.carrier ? `${t.carrier} — tracking number ${t.trackingNumber}` : `Tracking number ${t.trackingNumber}`)
@@ -306,7 +349,7 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
   const firstTracked = trackingEntries[0]
   const trackingUrl = firstTracked
     ? getTrackingUrl(firstTracked.carrier, firstTracked.trackingNumber)
-      ?? `https://t.17track.net/en#nums=${encodeURIComponent(firstTracked.trackingNumber)}`
+      ?? UNIVERSAL_TRACKING_URL + encodeURIComponent(firstTracked.trackingNumber)
     : null
 
   const subject = `Your order ${ref} has been dispatched`
@@ -353,16 +396,25 @@ async function loadStorefrontShipmentOrder(orderId: string) {
     where: { id: orderId },
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, customerName: true, customerEmail: true, status: true, shippedAt: true,
-      trackingNumber: true, shippingService: true,
+      trackingNumber: true, shippingService: true, language: true,
       _count: { select: { shoppingLinks: true } },
     },
   })
 }
 
+/** A parcel for the translated e-mails: the same link per parcel as the English ones give the first. */
+function parcelsOf(entries: { trackingNumber: string; carrier: string | null }[]): { carrier: string | null; number: string; url: string }[] {
+  return entries.map((t) => ({
+    carrier: t.carrier,
+    number: t.trackingNumber,
+    url: getTrackingUrl(t.carrier, t.trackingNumber) ?? UNIVERSAL_TRACKING_URL + encodeURIComponent(t.trackingNumber),
+  }))
+}
+
 function trackingBlock(entries: { trackingNumber: string; carrier: string | null }[]): { lines: string[]; cta: { ctaLabel: string; ctaUrl: string } | null } {
   const lines = entries.map((t) => (t.carrier ? `${t.carrier} — tracking number ${t.trackingNumber}` : `Tracking number ${t.trackingNumber}`))
   const first = entries[0]
-  const url = first ? getTrackingUrl(first.carrier, first.trackingNumber) ?? `https://t.17track.net/en#nums=${encodeURIComponent(first.trackingNumber)}` : null
+  const url = first ? getTrackingUrl(first.carrier, first.trackingNumber) ?? UNIVERSAL_TRACKING_URL + encodeURIComponent(first.trackingNumber) : null
   return { lines, cta: url ? { ctaLabel: 'Track your delivery', ctaUrl: url } : null }
 }
 
@@ -383,6 +435,15 @@ async function buildStorefrontPartialShipmentEmail(orderId: string, shipmentId: 
   const ref = so.orderNumber ?? so.externalOrderNumber ?? so.id.slice(0, 8)
   const tz = await getDisplayTimeZone()
   const entries = shipment.trackingNumber ? [{ trackingNumber: shipment.trackingNumber, carrier: shipment.shippingService ?? so.shippingService }] : []
+  if (await isCustomerLanguageEnabled()) {
+    const email = await renderCustomerEmail('part-shipment', so.language, {
+      customerName: so.customerName,
+      orderNumber: ref,
+      items: itemsOf(shipment.lines.map((l) => ({ ...l.line, qty: l.qty }))),
+      tracking: parcelsOf(entries),
+    }, branding)
+    return { to: so.customerEmail, ...email, ...STOREFRONT_SINGLE_SEND }
+  }
   const { lines: trackingLines, cta } = trackingBlock(entries)
   const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l.line)}${l.line.sku ? ` (${l.line.sku})` : ''}`)
   const subject = `Part of your order ${ref} has been dispatched`
@@ -414,6 +475,10 @@ async function buildStorefrontDeliveredEmail(orderId: string): Promise<PreparedE
   const branding = await getBranding()
   const ref = so.orderNumber ?? so.externalOrderNumber ?? so.id.slice(0, 8)
   const tz = await getDisplayTimeZone()
+  if (await isCustomerLanguageEnabled()) {
+    const email = await renderCustomerEmail('delivered', so.language, { customerName: so.customerName, orderNumber: ref }, branding)
+    return { to: so.customerEmail, ...email, ...STOREFRONT_SINGLE_SEND }
+  }
   const subject = `Your order ${ref} has been delivered`
   const html = await renderEmailHtml(branding, {
     recipientName: so.customerName ?? 'Customer',

@@ -7,6 +7,7 @@ import { getReturnConditionCheckStatus, getSetting } from '@/app/actions/setting
 import { getRecentInvoicePdfTokenSecurityEvents, getRecentTaxRateFallbackEvents } from '@/app/actions/activity-log'
 import { InvoiceTriggerSetting } from '@/components/settings/invoice-trigger'
 import { DispatchEmailSetting } from '@/components/settings/dispatch-email'
+import { CustomerLanguageSetting } from '@/components/settings/customer-language'
 import { CrmTimelineEmailsSetting } from '@/components/settings/crm-timeline-emails'
 import { ReturnExchangeSetting } from '@/components/settings/return-exchange'
 import { ReturnConditionCheckStatus } from '@/components/settings/return-condition-check'
@@ -29,6 +30,7 @@ export default async function SalesSettingsPage() {
     invoiceTrigger,
     dispatchEmailEnabled,
     storefrontCustomerEmailEnabled,
+    customerLanguageEnabled,
     returnExchangeEnabled,
     returnConditionCheck,
     crmTimelineEmailsEnabled,
@@ -43,6 +45,7 @@ export default async function SalesSettingsPage() {
     getSetting('invoice_trigger'),
     getSetting('dispatch_email_enabled'),
     getSetting('storefront_customer_email_enabled'),
+    getSetting('customer_language_enabled'),
     getSetting('return_exchange_enabled'),
     getReturnConditionCheckStatus(),
     getSetting('crm_timeline_emails_enabled'),
@@ -86,6 +89,17 @@ export default async function SalesSettingsPage() {
           Send direct (non-storefront) customers a dispatch notification with tracking when their order ships.
         </p>
         <DispatchEmailSetting currentValue={dispatchEmailEnabled ?? 'false'} storefrontValue={storefrontCustomerEmailEnabled ?? 'false'} />
+      </Card>
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <Mail className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Customer e-mail language</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          Write order e-mails to customers in the language of the order.
+        </p>
+        <CustomerLanguageSetting currentValue={customerLanguageEnabled ?? 'false'} />
       </Card>
 
       <Card className="p-6">

@@ -81,9 +81,17 @@ export async function shortClosingFixtures() {
 
   /** A currency of the run's own, with `rate` foreign units per base in the table. */
   const mkCurrency = async (rate: number) => {
-    const letter = () => String.fromCharCode(65 + Math.floor(Math.random() * 26))
-    const code = `Z${letter()}${letter()}`
-    await db.currency.create({ data: { code, name: code, symbol: code } })
+    // Claimed, not guessed: the insert takes a code only if no row has it (the test database is shared). Real ISO codes are left alone.
+    let code = ''
+    const start = Math.floor(Math.random() * 676)
+    for (let i = 0; i < 676 && !code; i++) {
+      const n = (start + i) % 676
+      const candidate = `Z${String.fromCharCode(65 + Math.floor(n / 26))}${String.fromCharCode(65 + (n % 26))}`
+      if (['ZAR', 'ZMW', 'ZWG', 'ZWL'].includes(candidate)) continue
+      const { count } = await db.currency.createMany({ data: [{ code: candidate, name: candidate, symbol: candidate }], skipDuplicates: true })
+      if (count === 1) code = candidate
+    }
+    if (!code) throw new Error('No free test currency code')
     currencies.push(code)
     await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: code, rate: rate.toFixed(8), fetchedAt: new Date(Date.now() - 86_400_000), source: 'aelia' } })
     return code

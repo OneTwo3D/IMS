@@ -2882,6 +2882,7 @@ export async function processPendingEmailOutbox(
         to: prepared?.to ?? email.toEmail,
         subject: prepared?.subject ?? email.subject,
         html: prepared?.html ?? email.html,
+        ...(prepared?.text === undefined ? {} : { text: prepared.text }),
         attachments,
         deadlineMs: prepared?.sendDeadlineMs ?? EMAIL_DEFAULT_SEND_DEADLINE_MS,
         // EVERY kind is single-send (owner decision 2026-11-18): a lost final SMTP response ends FAILED with an operator notice rather than
