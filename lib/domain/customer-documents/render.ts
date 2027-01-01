@@ -23,12 +23,12 @@ const BOTTOM = 842 - 50
 
 /** Widths in points; they add up to the page's text width. */
 export const DOCUMENT_COLUMNS: readonly { width: number; align: 'left' | 'right' }[] = [
-  { width: 137.28, align: 'left' },
+  { width: 135.28, align: 'left' },
   { width: 36, align: 'right' },
   { width: 74, align: 'right' },
   { width: 42, align: 'right' },
   { width: 70, align: 'right' },
-  { width: 64, align: 'right' },
+  { width: 66, align: 'right' },
   { width: 72, align: 'right' },
 ]
 export const DOCUMENT_CELL_PADDING = 4

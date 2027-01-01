@@ -53,6 +53,10 @@ const NUMBER_STYLE: Readonly<Record<ShopLanguage, { group: string; decimal: stri
 }
 
 const CURRENCY_SYMBOLS: Readonly<Record<string, string>> = { GBP: '£', EUR: '€', USD: '$' }
+/** Where the symbol or code stands is the CURRENCY's habit, never the reader's language: these follow the figure, every other one leads it. */
+const TRAILING_CURRENCIES: ReadonlySet<string> = new Set([
+  'EUR', 'NOK', 'SEK', 'DKK', 'ISK', 'CHF', 'PLN', 'CZK', 'HUF', 'RON', 'BGN', 'RSD', 'ALL', 'BAM', 'MKD', 'MDL', 'UAH', 'BYN', 'RUB',
+])
 
 /** "1234567.5" (a plain unsigned decimal) with the language's separators. */
 function localDigits(plain: string, language: ShopLanguage): string {
@@ -62,7 +66,10 @@ function localDigits(plain: string, language: ShopLanguage): string {
   return fraction ? `${grouped}${style.decimal}${fraction}` : grouped
 }
 
-/** An amount of money as the language writes it: "-£1,234.50", "-1.234,50 €". The currency's own number of decimals, rounded half up. */
+/**
+ * An amount of money for a customer: digits and separators as the language writes them, the symbol or code where the currency puts it, in every
+ * language: "-£1,234.50", "-1,234.50 €", "£1.234,50", "CAD 1,234.50", "1,234.50 NOK". The currency's own number of decimals, rounded half up.
+ */
 export function formatMoneyIn(amount: DecimalInput, currency: string, language: ShopLanguage): string {
   const code = currency.trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(code)) throw new Error(`Not a currency code: ${JSON.stringify(currency)}`)
@@ -70,8 +77,8 @@ export function formatMoneyIn(amount: DecimalInput, currency: string, language: 
   const digits = localDigits(value.abs().toFixed(currencyMinorUnits(code)), language)
   const sign = value.isNegative() && !value.isZero() ? '-' : ''
   const symbol = CURRENCY_SYMBOLS[code]
-  if (language === 'en') return `${sign}${symbol ?? `${code}${NBSP}`}${digits}`
-  return `${sign}${digits}${NBSP}${symbol ?? code}`
+  if (TRAILING_CURRENCIES.has(code)) return `${sign}${digits}${NBSP}${symbol ?? code}`
+  return `${sign}${symbol ?? `${code}${NBSP}`}${digits}`
 }
 
 /** A quantity or a rate of exchange: as many decimals as it has, with the language's separators. */
