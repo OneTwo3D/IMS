@@ -95,6 +95,20 @@ test('a DDP credit note prints the import VAT and duty as its own line, and comp
   assert.equal(netApartFromRounding(input.lines).toFixed(2), '50.00')
 })
 
+test('a refunded import duty on a DDP credit note counts with the import charges', () => {
+  const doc = posted({
+    currency: 'EUR', subTotal: '64.5', totalTax: '0', total: '64.5',
+    lines: [line({ taxType: 'ZERORATEDOUTPUT', taxAmount: '0' }), line({ description: 'EU Import Duty', quantity: '1', lineAmount: '5', taxAmount: '0', taxType: 'NONE', accountCode: '232', itemCode: '' }), line({ description: 'DDP VAT collected — DE 19%', lineAmount: '9.5', taxAmount: '0', taxType: 'NONE', accountCode: '822' })],
+  })
+  const o = order({
+    currency: 'EUR', expectedGross: '64.5', expectedNet: '55', billingAddress: { line1: 'Beispielweg 1', city: 'Beispiel', postcode: '10000', country: 'DE' },
+    scheme: { regime: 'DDP', vatAccount: '822', postingTaxType: 'ZERORATEDOUTPUT' },
+  })
+  const fee = { description: 'EU Import Duty', lineKind: null, orderLine: { sku: null, description: 'EU Import Duty', customerDescription: null, wclcFeeKind: 'duty_fee' } }
+  const input = built(doc, { ...o, refundLines: [...(o.refundLines ?? []), fee] })
+  assert.deepEqual(input.lines.slice(1).map((l) => [l.kind, l.net]), [['import-fee', '5.00'], ['import-charges', '9.50']])
+})
+
 test('a reverse-charged credit note says so', () => {
   const doc = posted({ totalTax: '0', total: '50', lines: [line({ taxAmount: '0', taxType: 'RCHARGE' })] })
   const input = built(doc, order({ expectedGross: '50', customerVatNumber: 'DE000000000', billingAddress: { country: 'DE' } }))

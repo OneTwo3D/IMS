@@ -32,7 +32,8 @@ export type ImsDocumentOrder = {
   paid: boolean
   billingAddress: unknown
   shippingAddress: unknown
-  lines: { sku: string | null; description: string; customerDescription: string | null }[]
+  /** `wclcFeeKind` is set on a landed-cost fee (import duty, customs fee). */
+  lines: { sku: string | null; description: string; customerDescription: string | null; wclcFeeKind?: string | null }[]
   /** The regime stamp: 'IOSS', 'VOEC', 'DDP' or null, with the account of the one VAT line and the zero-rated type goods post on. `rate` is used where that line names none. */
   scheme: {
     regime: string
@@ -46,7 +47,7 @@ export type ImsDocumentOrder = {
    * CREDIT NOTE ONLY. The refund's lines. A posted line is then named by the ORDER line of the refund line that carries its text, or by its kind,
    * and never by its own text: a person may have typed that, or it may be the reason of the refund.
    */
-  refundLines?: { description: string; lineKind: string | null; orderLine: { sku: string | null; description: string; customerDescription: string | null } | null }[]
+  refundLines?: { description: string; lineKind: string | null; orderLine: { sku: string | null; description: string; customerDescription: string | null; wclcFeeKind?: string | null } | null }[]
 }
 
 export type ImsDocumentContext = {
@@ -172,6 +173,19 @@ export function netApartFromRounding(lines: DocumentLine[]): Decimal {
  */
 export function statedTax(input: Pick<CustomerDocumentInput, 'lines' | 'totals'>): Decimal {
   return input.lines.reduce((sum, line) => (line.kind === 'import-charges' ? sum.add(toDecimal(line.net)) : sum), toDecimal(input.totals.vat))
+}
+
+/**
+ * DDP: a landed-cost fee of the order (import duty, customs fee), which the ledger writer posts untaxed beside the scheme line. Known by the
+ * order's own mark on the line that carries the text, never by the text alone: where an unmarked line carries it too, it is not decided.
+ */
+function isLandedCostFee(line: PostedLedgerLine, order: ImsDocumentOrder): boolean {
+  if (order.scheme?.regime !== 'DDP' || line.taxType.trim().toUpperCase() !== 'NONE') return false
+  const text = clean(line.description)
+  const sources = order.refundLines
+    ? order.refundLines.filter((l) => clean(l.description) === text).map((l) => l.orderLine)
+    : order.lines.filter((l) => clean(l.description) === text)
+  return text !== '' && sources.length > 0 && sources.every((l) => Boolean(clean(l?.wclcFeeKind)))
 }
 
 /** A goods line of a scheme entry, or a discount on goods, as the ledger writer words them. Fees, delivery and rounding are not goods. */
@@ -309,6 +323,7 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
       kind,
       ...(kind === 'item' ? { description: texts?.size === 1 ? [...texts][0] : description, sku: item || null } : {}),
       ...(credit ? { kind: credit.kind, description: credit.description, sku: credit.sku } : {}),
+      ...(isLandedCostFee(line, order) ? { kind: 'import-fee' as const } : {}),
       quantity: priced ? quantity.toFixed() : null,
       unitPrice: priced ? cents(net.div(quantity)).toFixed(2) : null,
       vatRate: rate,

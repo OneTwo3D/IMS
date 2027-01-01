@@ -78,6 +78,7 @@
   "doc.line.rounding": "Rundung",
   "doc.line.adjustment": "Anpassung",
   "doc.line.import-charges": "Einfuhrumsatzsteuer und Zoll, für dich bezahlt",
+  "doc.line.import-vat": "Einfuhrumsatzsteuer, für dich bezahlt",
   "doc.total.net": "Nettobetrag",
   "doc.total.goodsAndDelivery": "Waren und Versand ohne MwSt.",
   "doc.total.goods": "Waren ohne MwSt.",

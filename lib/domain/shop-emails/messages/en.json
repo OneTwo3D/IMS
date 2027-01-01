@@ -78,6 +78,7 @@
   "doc.line.rounding": "Rounding",
   "doc.line.adjustment": "Adjustment",
   "doc.line.import-charges": "Import VAT and duty, paid for you",
+  "doc.line.import-vat": "Import VAT, paid for you",
   "doc.total.net": "Total excl. VAT",
   "doc.total.goodsAndDelivery": "Goods and delivery excl. VAT",
   "doc.total.goods": "Goods excl. VAT",

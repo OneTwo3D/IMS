@@ -50,12 +50,16 @@ export function sampleEmails(language: ShopLanguage): { [Kind in EmailKind]: Ema
 type LineSpec = { kind?: DocumentLine['kind']; description?: string; sku?: string; quantity: string; unitPrice: string }
 
 /** Goods and delivery at 0% with the import VAT and duty paid for the buyer as a charge of its own (DDP). */
-function withImportCharges(specs: LineSpec[], charge: string): ReturnType<typeof figures> {
+function withImportCharges(specs: LineSpec[], charge: string, fees: [name: string, amount: string][] = []): ReturnType<typeof figures> {
   const base = figures(specs, '0')
-  const amount = new Prisma.Decimal(charge)
-  const net = amount.add(base.totals.net).toFixed(2)
+  const untaxed = (kind: DocumentLine['kind'], figure: string, description?: string): DocumentLine => {
+    const amount = new Prisma.Decimal(figure).toFixed(2)
+    return { kind, description, quantity: null, unitPrice: null, vatRate: null, net: amount, vat: '0.00', gross: amount }
+  }
+  const added = [...fees.map(([name, amount]) => untaxed('import-fee', amount, name)), untaxed('import-charges', charge)]
+  const net = added.reduce((total, line) => total.add(line.net), new Prisma.Decimal(base.totals.net)).toFixed(2)
   return {
-    lines: [...base.lines, { kind: 'import-charges', quantity: null, unitPrice: null, vatRate: null, net: amount.toFixed(2), vat: '0.00', gross: amount.toFixed(2) }],
+    lines: [...base.lines, ...added],
     totals: { net, vat: '0.00', gross: net },
   }
 }
@@ -126,7 +130,7 @@ export function sampleDocument(name: SampleDocumentCase, language: ShopLanguage)
       // The shop recorded 1 GBP = 1.17 EUR at the sale: goods of 48.90 GBP are 57.21 EUR.
       return { ...base, vatCase: 'eu-ioss', currency: 'GBP', buyer: buyer('DE'), goodsValueEur: '57.21', ...figures([...goods('18.20', '12.50'), delivery('7.60')], '0.19') }
     case 'invoice-eu-ddp':
-      return { ...base, vatCase: 'eu-ddp', currency: 'EUR', buyer: buyer('FR'), ...withImportCharges([{ description: kit, sku: 'KIT-ENCL-350', quantity: '1', unitPrice: '1190.00' }, delivery('24.00')], '242.80') }
+      return { ...base, vatCase: 'eu-ddp', currency: 'EUR', buyer: buyer('FR'), ...withImportCharges([{ description: kit, sku: 'KIT-ENCL-350', quantity: '1', unitPrice: '1190.00' }, delivery('24.00')], '242.80', [['Import Duty', '32.50']]) }
     case 'invoice-norway-voec':
       return { ...base, vatCase: 'no-voec', currency: 'NOK', buyer: buyer('NO'), ...figures([...goods('249.00', '169.00'), delivery('129.00')], '0.25') }
     case 'invoice-eu-business':

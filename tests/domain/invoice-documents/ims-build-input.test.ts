@@ -114,6 +114,26 @@ test('a DDP invoice prints goods at 0% and the scheme line as import VAT and dut
   assert.match(refused(taxed, { ...schemeOrder('DDP'), expectedGross: '120', expectedVat: '20' }), /states VAT on its lines/)
 })
 
+test('a DDP order with import duty and a customs fee adds them to the import charges, not to the goods', () => {
+  const fee = (description: string, lineAmount: string) => line({ description, quantity: '1', lineAmount, taxAmount: '0', taxType: 'NONE', accountCode: '232', itemCode: '' })
+  const base = schemeDoc('DDP VAT collected — DE 19%')
+  const doc = { ...base, subTotal: '127', total: '127', lines: [...base.lines, fee('EU Import Duty', '5'), fee('EU Customs Fee', '3')] }
+  const withFees = (mark: string | null) => {
+    const o = { ...schemeOrder('DDP'), language: 'en', expectedGross: '127' }
+    return { ...o, lines: [...o.lines, ...['EU Import Duty', 'EU Customs Fee'].map((description) => ({ sku: null, description, customerDescription: null, wclcFeeKind: mark }))] }
+  }
+  const input = built(doc, withFees('duty_fee'))
+  assert.deepEqual(input.lines.map((l) => [l.kind, l.net]), [['item', '100.00'], ['import-charges', '19.00'], ['import-fee', '5.00'], ['import-fee', '3.00']])
+  assert.equal(statedTax(input).toFixed(2), '19.00', 'the order tax is still compared with the VAT alone')
+  const printed = buildCustomerDocument(input)
+  assert.deepEqual(printed.rows.slice(1).map((r) => r[0]), ['Import VAT, paid for you', 'EU Import Duty', 'EU Customs Fee'])
+  const figures = new Map(printed.totals.map((t) => [t.label, t.value.replace(/[^0-9.,]/g, '')]))
+  assert.equal(figures.get('Import VAT and duty, paid for you'), '27.00')
+  assert.match([...figures].find(([label]) => label.startsWith('Goods'))![1], /^100\.00$/)
+  // A fee without the mark is not taken for one by its name.
+  assert.deepEqual(built(doc, withFees(null)).lines.slice(2).map((l) => l.kind), ['item', 'item'])
+})
+
 const euroBasis = (over: Record<string, unknown> = {}, fx: Record<string, unknown> = {}) => ({
   version: 1, outcome: 'SCHEME',
   scheme: { thresholdCurrency: 'EUR', intrinsicValue: '100', fx: { rate: '9', sameCurrency: false }, pluginFx: { recorded: true, rate: '1.17', pair: 'GBP>EUR', thresholdValue: '117.00', ...fx }, ...over },

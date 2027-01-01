@@ -153,7 +153,9 @@ only that VAT was charged at the sale, and DDP says only that the goods were sol
   lines with a product code and the discounts), the line is left out. Never on a credit note.
 * **DDP:** the scheme line is not VAT of the sale. Goods and delivery are printed at 0% with VAT 0, and the amount is a line of its own,
   "Import VAT and duty, paid for you", with no rate and VAT 0. It is still compared with the order's tax exactly as before. The totals then
-  read: goods and delivery without VAT, VAT 0% on it, the import VAT and duty, the total.
+  read: goods and delivery without VAT, VAT 0% on it, the import VAT and duty, the total. Where the order also carries landed-cost fees
+  (import duty, customs fee: order lines with `wclcFeeKind`), each keeps its own line and name, the scheme line then reads "Import VAT, paid
+  for you", and the total "Import VAT and duty, paid for you" is all of them together.
 
 Labels for the DDP line and totals and the euro figure are in the order's language with English beneath.
 

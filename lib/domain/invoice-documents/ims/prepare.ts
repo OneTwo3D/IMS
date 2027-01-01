@@ -45,7 +45,7 @@ async function loadOrder(orderId: string) {
       accountingInvoiceId: true,
       erasedAt: true, customer: { select: { gdprAnonymisedAt: true } },
       euVatRegime: true, euVatLineAccount: true, euVatRegimeBasis: true,
-      lines: { select: { id: true, sku: true, description: true, customerDescription: true }, orderBy: { id: 'asc' } },
+      lines: { select: { id: true, sku: true, description: true, customerDescription: true, wclcFeeKind: true }, orderBy: { id: 'asc' } },
     },
   })
 }

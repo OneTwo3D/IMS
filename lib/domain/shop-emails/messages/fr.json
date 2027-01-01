@@ -78,6 +78,7 @@
   "doc.line.rounding": "Arrondi",
   "doc.line.adjustment": "Ajustement",
   "doc.line.import-charges": "TVA à l'importation et droits de douane, payés pour vous",
+  "doc.line.import-vat": "TVA à l'importation, payée pour vous",
   "doc.total.net": "Total HT",
   "doc.total.goodsAndDelivery": "Marchandises et livraison hors TVA",
   "doc.total.goods": "Marchandises hors TVA",

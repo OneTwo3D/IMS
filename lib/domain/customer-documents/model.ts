@@ -22,8 +22,9 @@ export type DocumentLine = {
   /**
    * A product line's own wording (already the customer's). Delivery, discount, rounding and other lines are named by the document.
    * `import-charges` is the import VAT and duty paid on the buyer's behalf (DDP): not VAT of this sale, so its VAT is 0 and it names no rate.
+   * `import-fee` is an import duty or customs fee of the order beside it (DDP), named by its own wording and added up with it in the totals.
    */
-  kind?: 'item' | 'delivery' | 'discount' | 'rounding' | 'adjustment' | 'import-charges'
+  kind?: 'item' | 'delivery' | 'discount' | 'rounding' | 'adjustment' | 'import-charges' | 'import-fee'
   description?: string
   sku?: string | null
   quantity?: string | null
@@ -149,11 +150,13 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
     ...(input.dueDate && !input.paid && !credit ? [{ label: t('doc.dueDate'), value: formatDayIn(input.dueDate, language) }] : []),
   ]
 
+  // With the duty on lines of its own, the scheme amount is the import VAT alone.
+  const chargesLabel = withEnglish(input.lines.some((line) => line.kind === 'import-fee') ? 'doc.line.import-vat' : 'doc.line.import-charges')
   const rows = input.lines.map((line) => {
     const kind = line.kind ?? 'item'
-    const description = kind === 'item'
+    const description = kind === 'item' || kind === 'import-fee'
       ? `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
-      : kind === 'import-charges' ? withEnglish('doc.line.import-charges') : t(`doc.line.${kind}`)
+      : kind === 'import-charges' ? chargesLabel : t(`doc.line.${kind}`)
     return [
       description,
       line.quantity ? formatNumberIn(line.quantity, language) : '',
@@ -179,7 +182,7 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
   const grandTotal = { label: t(credit ? 'doc.total.credit' : 'doc.total.invoice'), value: money(input.totals.gross), strong: true }
   // An import charge (DDP) is part of the total without being part of what VAT is worked on: it is shown on its own, so the figures add up
   // as they are read (goods and delivery, VAT on them, the charge, the total).
-  const charges = input.lines.filter((line) => line.kind === 'import-charges')
+  const charges = input.lines.filter((line) => line.kind === 'import-charges' || line.kind === 'import-fee')
   const charged = sum(charges, 'net')
   const totals = charges.length > 0
     ? [
