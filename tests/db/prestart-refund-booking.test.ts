@@ -351,6 +351,40 @@ test('[db] the quantity of one order line is never the ceiling: a record with no
   assert.match(over.success ? 'booked' : over.error, /the order had 2 of this product/)
 })
 
+test('[db] refunds of one order share the ceiling when one names the product by SKU and another only by the matched product', { skip }, async (t) => {
+  const w = await world(t)
+  const place = await w.warehouse()
+  const item = await w.product('A')
+  await w.layer(item.id, place.id, 1, '1')
+  const bySku = await w.record([{ productId: item.id, sku: item.sku, qty: 2, limit: 2 }])
+  const noSku = await w.record([{ productId: item.id, sku: '', qty: 2, limit: 2 }])
+  const unmatched = await w.record([{ productId: null, sku: item.sku, qty: 1, limit: 2 }])
+  assert.equal((await w.book(bySku.id, [w.came(bySku.lines[0]!.id, place.id, '1')])).success, true)
+  const over = await w.book(noSku.id, [w.came(noSku.lines[0]!.id, place.id, '2')])
+  assert.match(over.success ? 'booked' : over.error, /the order had 2 of this product/)
+  assert.equal((await w.book(noSku.id, [w.came(noSku.lines[0]!.id, place.id, '1')])).success, true)
+  const more = await w.book(unmatched.id, [w.came(unmatched.lines[0]!.id, place.id, '1', { sku: item.sku })])
+  assert.match(more.success ? 'booked' : more.error, /the order had 2 of this product/)
+  assert.equal(await w.onHand(item.id, place.id), 2)
+})
+
+test('[db] the quantity the form offers for a part of a nested kit can be saved as it is', { skip }, async (t) => {
+  const w = await world(t, { master: true })
+  const place = await w.warehouse()
+  const part = await w.product('PART')
+  const inner = await w.product('INNER', { type: 'KIT' })
+  const outer = await w.product('OUTER', { type: 'KIT' })
+  await w.db.productComponent.create({ data: { productId: inner.id, componentId: part.id, qty: '0.3335' } })
+  await w.db.productComponent.create({ data: { productId: outer.id, componentId: inner.id, qty: '0.3335' } })
+  await w.layer(part.id, place.id, 1, '1')
+  const rec = await w.record([{ productId: outer.id, sku: outer.sku, qty: 3, ordered: 3 }])
+  const offered = (await w.actions.getPrestartRefundBookingForm(rec.id))!.lines[0]!.items[0]!
+  // 0.3335 x 0.3335 x 3 = 0.33366675, rounded up.
+  assert.equal(offered.quantity, '0.3337')
+  const saved = await w.book(rec.id, [w.came(rec.lines[0]!.id, place.id, offered.quantity, { productId: part.id })])
+  assert.equal(saved.success, true, JSON.stringify(saved))
+})
+
 test('[db] a double submit and two people at once book once', { skip }, async (t) => {
   const w = await world(t)
   const place = await w.warehouse()
@@ -471,7 +505,13 @@ test('[db] refused with nothing written: switch off, no reason, order to be impo
     return result.success ? 'booked' : result.error
   }
   assert.match(await attempt(rec.id, rec.lines[0]!.id), /no active adjustment reason "Return of an order sent before IMS"/)
-  assert.match((await w.actions.getPrestartRefundBookingForm(rec.id))!.refusal!, /no active adjustment reason/)
+  const form = await w.actions.getPrestartRefundBookingForm(rec.id)
+  assert.deepEqual([form!.refusal, form!.reasonAccountCode, form!.lines.length], [null, null, 1])
+  assert.match(form!.reasonProblem!, /no active adjustment reason/)
+  // An answer that books nothing needs no reason.
+  const gone = await w.record([{ productId: item.id, sku: item.sku }], { order: `400${w.shopOrderId}` })
+  const answered = await w.book(gone.id, [{ lineId: gone.lines[0]!.id, answer: 'DID_NOT_COME_BACK' }])
+  assert.deepEqual([answered.success, answered.success && answered.closed], [true, true], JSON.stringify(answered))
 
   const toImport = await w.record([{ productId: item.id, sku: item.sku }], { gate: 'ORDER_NOT_HELD' })
   assert.match(await attempt(toImport.id, toImport.lines[0]!.id), /import the order/)

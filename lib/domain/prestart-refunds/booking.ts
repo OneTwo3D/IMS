@@ -108,20 +108,40 @@ function lineProgress(kind: PrestartLineKind, refunded: Decimal, bookings: Reado
   return { booked, done: bookings.length > 0 && (kind === 'kit' || booked.gte(refunded)) }
 }
 
-/** Lines of one order with the same key are the same goods: the shop's SKU, else the product, else the line alone. */
-const goodsKey = (line: { id: string; sku: string; productId: string | null }) => line.sku || line.productId || `line:${line.id}`
-
-type Amount = { toString(): string } | null
-type LimitLine = { id: string; sku: string; productId: string | null; orderQuantityLimit: Amount }
-
-/** The most of a line's goods its order had, from the line or another refund's record of the same goods. Null: not known. */
-function orderLimit(line: LimitLine, orderLines: readonly LimitLine[]): Decimal | null {
-  // Never `orderedQuantity`: it is the quantity of ONE order line, and the order may have more of the product on others.
-  const own = line.orderQuantityLimit
-  if (own !== null) return toDecimal(own.toString())
-  const others = orderLines.filter((row) => goodsKey(row) === goodsKey(line)).flatMap((row) => (row.orderQuantityLimit === null ? [] : [toDecimal(row.orderQuantityLimit.toString())]))
-  return others.length > 0 ? others.reduce((most, value) => (value.gt(most) ? value : most)) : null
+/**
+ * The goods each line of one order is, by line id. Lines are the same goods when they share the shop's SKU or the matched product, directly or through
+ * another line, so a line whose SKU is empty or unmatched on one refund still counts with the same product on another.
+ */
+function goodsKeys(lines: ReadonlyArray<{ id: string; sku: string; productId: string | null }>): Map<string, string> {
+  const keys = new Map(lines.map((line) => [line.id, line.id]))
+  const seen = new Map<string, string>()
+  for (const line of lines) {
+    for (const name of [line.sku && `sku:${line.sku}`, line.productId && `product:${line.productId}`]) {
+      if (!name) continue
+      const before = seen.get(name)
+      if (before === undefined) { seen.set(name, line.id); continue }
+      const from = keys.get(line.id)!
+      const into = keys.get(before)!
+      for (const [id, key] of keys) if (key === from) keys.set(id, into)
+    }
+  }
+  return keys
 }
+
+/**
+ * The most of a line's goods its order had, from the records of the same goods over the order's refunds. Never `orderedQuantity`: it is the quantity of
+ * ONE order line, and the order may have more of the product on others. Null: not known.
+ */
+function orderLimit(line: { id: string }, orderLines: ReadonlyArray<{ id: string; orderQuantityLimit: { toString(): string } | null }>, goods: ReadonlyMap<string, string>): Decimal | null {
+  return orderLines.reduce<Decimal | null>((most, row) => {
+    if (row.orderQuantityLimit === null || goods.get(row.id) !== goods.get(line.id)) return most
+    const value = toDecimal(row.orderQuantityLimit.toString())
+    return most === null || value.gt(most) ? value : most
+  }, null)
+}
+
+/** What today's recipe gives for a number of kits, at the precision a booking has. */
+const recipeQuantity = (perUnit: Decimal, kits: Decimal): Decimal => roundQuantity(perUnit.times(kits), 4)
 
 const orderLinesOf = (client: Pick<Prisma.TransactionClient, 'prestartRefundLine'>, record: { connector: string; externalOrderId: string }) =>
   client.prestartRefundLine.findMany({
@@ -171,8 +191,10 @@ export type PrestartBookingForm = {
   /** Why nothing can be booked; the rest is then empty. */
   refusal: string | null
   imsIsMaster: boolean
-  /** The account the value is credited to. */
+  /** The account the value is credited to; null when the reason is not set up. */
   reasonAccountCode: string | null
+  /** Why nothing that came back can be booked yet: the adjustment reason is missing or wrong. */
+  reasonProblem: string | null
   warehouses: Array<{ id: string; label: string }>
   /** Set only once IMS is the master. Before that the warehouse is where the old system booked the return, which only the person knows. */
   defaultWarehouseId: string | null
@@ -196,16 +218,17 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
   const record = await db.prestartRefund.findUnique({ where: { id: recordId }, include: recordInclude })
   if (!record) return null
   const imsIsMaster = await readPrestartRefundImsIsMaster(db)
-  const empty: PrestartBookingForm = { refusal: null, imsIsMaster, reasonAccountCode: null, warehouses: [], defaultWarehouseId: null, lines: [], recentAdditions: [] }
+  const empty: PrestartBookingForm = { refusal: null, imsIsMaster, reasonAccountCode: null, reasonProblem: null, warehouses: [], defaultWarehouseId: null, lines: [], recentAdditions: [] }
   const refusal = await bookingRefusal(db, record, await readTask(db, record.externalRefundId))
   if (refusal) return { ...empty, refusal }
+  // Without the reason no goods can be booked, but "did not come back" and "already corrected" need none.
   const reason = await readPrestartReturnReason(db)
-  if (!reason.ok) return { ...empty, refusal: reason.message }
 
   const warehouses = await db.warehouse.findMany({ where: { active: true }, orderBy: { code: 'asc' }, select: { id: true, code: true, name: true } })
   const defaults = imsIsMaster ? (await readDefaultReturnWarehouses(db)).filter((row) => row.active) : []
   const productIds = new Set<string>()
   const orderLines = await orderLinesOf(db, record)
+  const goods = goodsKeys(orderLines)
   const lines: PrestartBookingForm['lines'] = []
   for (const line of record.lines) {
     const shape = await lineShape(db, line)
@@ -218,7 +241,7 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
       if (options.showCosts) {
         for (const warehouse of warehouses) costs[warehouse.id] = (await averageUnitCost(db, item.productId, warehouse.id))?.cost.toString() ?? null
       }
-      const quantity = shape.kind === 'kit' ? item.perUnit.times(refunded) : refunded.minus(booked)
+      const quantity = shape.kind === 'kit' ? recipeQuantity(item.perUnit, refunded) : refunded.minus(booked)
       items.push({ productId: item.productId, label: `${item.sku} ${item.name}`, quantity: quantity.toString(), costs })
     }
     lines.push({
@@ -227,7 +250,7 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
       kind: shape.kind,
       refunded: refunded.toString(),
       ordered: line.orderedQuantity?.toString() ?? null,
-      limit: orderLimit(line, orderLines)?.toString() ?? null,
+      limit: orderLimit(line, orderLines, goods)?.toString() ?? null,
       booked: booked.toString(),
       done,
       items,
@@ -247,7 +270,8 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
   return {
     refusal: null,
     imsIsMaster,
-    reasonAccountCode: reason.accountCode,
+    reasonAccountCode: reason.ok ? reason.accountCode : null,
+    reasonProblem: reason.ok ? null : reason.message,
     warehouses: warehouses.map((row) => ({ id: row.id, label: `${row.code} ${row.name}` })),
     defaultWarehouseId: defaults[0]?.id ?? null,
     lines,
@@ -359,14 +383,15 @@ export async function bookPrestartRefund(
       const imsIsMaster = await readPrestartRefundImsIsMaster(tx)
 
       const orderLines = await orderLinesOf(tx, record)
+      const goods = goodsKeys(orderLines)
       /** Units booked over every record of this order, per goods as the shop named them; and per kit part, which is counted in its own units. */
       const bookedOnOrder = new Map<string, Decimal>()
       const partsOnOrder = new Map<string, Decimal>()
       const addTo = (map: Map<string, Decimal>, key: string, quantity: Decimal) => map.set(key, quantity.plus(map.get(key) ?? 0))
       for (const line of orderLines) {
         for (const row of line.bookings) {
-          addTo(bookedOnOrder, goodsKey(line), toDecimal(row.quantity.toString()))
-          addTo(partsOnOrder, `${goodsKey(line)}/${row.productId}`, toDecimal(row.quantity.toString()))
+          addTo(bookedOnOrder, goods.get(line.id)!, toDecimal(row.quantity.toString()))
+          addTo(partsOnOrder, `${goods.get(line.id)!}/${row.productId}`, toDecimal(row.quantity.toString()))
         }
       }
 
@@ -398,7 +423,7 @@ export async function bookPrestartRefund(
         const items = (answer!.items ?? []).filter((item) => !(shape.kind === 'kit' && /^0*(\.0*)?$/.test(text(item.quantity))))
         if (items.length === 0) refuse(`${label}: enter what came back.`)
         if (shape.kind !== 'kit' && items.length !== 1) refuse(`${label}: book one quantity into one warehouse at a time.`)
-        const limit = orderLimit(line, orderLines)
+        const limit = orderLimit(line, orderLines, goods)
         if (limit === null && !checked) {
           refuse(`${label}: IMS does not know how many the order had. Check the quantity against the order in the shop, and tick that you did.`)
         }
@@ -421,12 +446,12 @@ export async function bookPrestartRefund(
           const quantityText = text(item.quantity)
           if (!QUANTITY_RE.test(quantityText) || toDecimal(quantityText).lte(0)) refuse(`${label}: enter a quantity above zero, with 4 decimal places at most.`)
           const quantity = toDecimal(quantityText)
-          const key = goodsKey(line)
+          const key = goods.get(line.id)!
           if (shape.kind === 'kit') {
             const perUnit = shape.items.find((row) => row.productId === productId)!.perUnit
             const onOrder = quantity.plus(partsOnOrder.get(`${key}/${productId}`) ?? 0)
             // The recipe may have changed since the sale, so more than it gives is possible: but only after a look at the order.
-            if (!checked && (quantity.gt(perUnit.times(refunded)) || (limit !== null && onOrder.gt(perUnit.times(limit))))) {
+            if (!checked && (quantity.gt(recipeQuantity(perUnit, refunded)) || (limit !== null && onOrder.gt(recipeQuantity(perUnit, limit))))) {
               refuse(`${label}: this is more than today's recipe gives for the kits refunded. Check it against the order in the shop, and tick that you did.`)
             }
             addTo(partsOnOrder, `${key}/${productId}`, quantity)

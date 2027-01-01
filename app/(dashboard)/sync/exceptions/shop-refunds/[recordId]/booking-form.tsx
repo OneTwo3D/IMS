@@ -166,7 +166,9 @@ export function PrestartRefundBookingForm({ recordId, form }: { recordId: string
           </ul>
         </div>
       )}
-      <p className="text-xs text-muted-foreground">{`The value goes to account ${form.reasonAccountCode}. No sales order, invoice or credit note is made.`}</p>
+      {form.reasonProblem
+        ? <p className="text-sm text-destructive">{`Goods that came back cannot be booked yet. ${form.reasonProblem} The other answers can be saved.`}</p>
+        : <p className="text-xs text-muted-foreground">{`The value goes to account ${form.reasonAccountCode}. No sales order, invoice or credit note is made.`}</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}
       <Button size="sm" disabled={isPending || !complete} onClick={save}>Save</Button>
       {stepUpDialog}

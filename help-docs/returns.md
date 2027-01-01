@@ -29,7 +29,7 @@ IMS notices these refunds from the shop's order and refund messages, and once a 
 
 > An administrator turns it on with `npm run settings:set -- --key prestart_refund_booking_enabled --value true --by "<name>" --reason "<why>" --yes --confirm-admin`.
 
-**Before the first booking**, add the adjustment reason under **Settings → Inventory → Stock Adjustment Reasons** (IMS does not create it): name exactly **Return of an order sent before IMS**, stock effect **Adds stock**, account = your **cost of goods sold** account. The returned value is credited there, which undoes the cost the old system booked for the sale. Agree the account with your accountant. Without this reason, or without an account on it, nothing can be booked.
+**Before the first booking**, add the adjustment reason under **Settings → Inventory → Stock Adjustment Reasons** (IMS does not create it): name exactly **Return of an order sent before IMS**, stock effect **Adds stock**, account = your **cost of goods sold** account. The returned value is credited there, which undoes the cost the old system booked for the sale. Agree the account with your accountant. Without this reason, or without an account on it, goods that came back cannot be booked; the other answers can still be saved.
 
 Open **Show the refund record** on the task. Under **Book what came back**, choose for each line:
 
