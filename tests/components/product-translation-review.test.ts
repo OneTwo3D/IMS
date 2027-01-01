@@ -181,9 +181,9 @@ test('after a refusal or a lost answer the screen is read again', () => {
 })
 
 test('while a field is edited a finding links to the block that holds it', () => {
-  const findings = [{ code: 'empty' as const, field: 'seo.description' as const, detail: 'x' }, { code: 'empty' as const, field: 'slug' as const, detail: 'y' }]
-  assert.deepEqual(listedFindings(findings, [], true).map((each) => each.href), ['#review-seo-titleOverride', '#review-name'])
-  assert.deepEqual(listedFindings(findings, []).map((each) => each.href), ['#review-seo-description', '#review-slug'])
+  const findings = [{ code: 'empty' as const, field: 'seo.description' as const, detail: 'x' }]
+  assert.deepEqual(listedFindings(findings, [], true).map((each) => each.href), ['#review-seo-titleOverride'])
+  assert.deepEqual(listedFindings(findings, []).map((each) => each.href), ['#review-seo-description'])
 })
 
 test('a refused picture text has a row of its own with its finding', async () => {

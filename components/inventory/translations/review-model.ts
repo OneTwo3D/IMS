@@ -46,8 +46,8 @@ export function reviewFields({ english, draft, published, changedSourceFields, f
   })
 }
 
-/** While fields are edited, the address stands in the block of the name and every search field in one block. */
-const EDITED_IN: Partial<Record<string, string>> = { slug: 'name', 'seo.description': 'seo.titleOverride' }
+/** While fields are edited, every search field stands in one block. (No finding is of the address.) */
+const EDITED_IN: Partial<Record<string, string>> = { 'seo.description': 'seo.titleOverride' }
 
 export type ListedFinding = { key: string; href: string; where: string; detail: string }
 
