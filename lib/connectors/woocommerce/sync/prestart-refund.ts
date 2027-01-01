@@ -13,13 +13,14 @@ import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { wcFetch } from '../api'
 import type { WcFullOrder, WcLineItem, WcRefund } from './types'
 import { mapWcLineItems, readWcGiftCardFlag } from './field-mapping'
+import { refundedOrderLineId } from './refund-line-link'
 import { readOpeningStockCutoff } from './opening-stock-cutoff'
 import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { wcSaleSettledInstant } from './outside-ims-despatch'
 import { WC_KEYSET_OVERLAP_MS, walkWcModifiedKeyset } from './modified-keyset-walk'
 import { wcPartialAdvanceCursor, wcPullCursorCandidate, advancePullCursor } from './read-cursor'
 import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, lockShopRefund, prestartRefundTaskIds, retellDivertedPrestartRefundTask, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
-import type { PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
+import { fillPrestartRefundLineIds, type PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
 import { readPrestartRefundBookingEnabled } from '@/lib/domain/prestart-refunds/booking'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { openWcCompletionRefusalWhere } from '@/lib/domain/sales/wc-sync-row-families'
@@ -87,6 +88,13 @@ function refundFacts(order: ShopOrderFacts, refund: WcRefund, salesOrderId?: str
   }
 }
 
+/** The order line id the refund line names (`_refunded_item_id`, read as the refund sync reads it); null when it names none (older or hand-made). */
+function namedOrderLineId(line: WcRefund['line_items'][number]): number | null {
+  // Without the meta entry the reader answers the refund line's own id, which is no order line.
+  const id = refundedOrderLineId({ ...line, meta_data: line.meta_data ?? [] })
+  return id !== line.id && Number.isInteger(id) && id <= 2_147_483_647 ? id : null
+}
+
 /** The order line a refund line gives back: WooCommerce names it in `_refunded_item_id`; else the order's lines of the same product. */
 function orderedLines(order: ShopOrderFacts, line: WcRefund['line_items'][number]): WcLineItem[] {
   const all = order.line_items ?? []
@@ -129,6 +137,7 @@ async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<Pre
         orderedQuantity: ordered.length === 1 ? Number(ordered[0]!.quantity) : null,
         orderQuantityLimit: orderedOfProduct(order, shopToken(line.sku), ordered),
         productId: product?.id ?? null,
+        externalLineItemId: namedOrderLineId(line),
         isGiftCard: said ?? product?.giftCard === true,
         isKit: product?.type === 'KIT',
       }
@@ -273,11 +282,13 @@ export async function divertHistoricalShopRefund(externalOrderId: number, shopRe
   const shopOrder = listedOrder ?? await readShopOrder(externalOrderId)
   if (gateFor(shopOrder, shopRefund, await readOpeningStockCutoff()) !== 'ORDER_BEFORE_START') return false
   const facts: PrestartRefundFacts = { ...refundFacts(shopOrder, shopRefund, order.id), diverted: true }
-  await insertPrestartRefundTask(client, 'ORDER_BEFORE_START', facts, await recordInput(shopOrder, shopRefund))
+  const input = await recordInput(shopOrder, shopRefund)
+  await insertPrestartRefundTask(client, 'ORDER_BEFORE_START', facts, input)
   await client.$transaction(async (tx) => {
     await lockShopRefund(tx, shopRefundId)
     const { count } = await tx.prestartRefund.updateMany({ where: { connector: CONNECTOR, externalRefundId: shopRefundId, divertedAt: null }, data: { divertedAt: new Date() } })
     if (count === 0) return
+    await fillPrestartRefundLineIds(tx, shopRefundId, input)
     await retellDivertedPrestartRefundTask(tx, shopRefundId, order.id)
     await logActivityInTransaction(tx, {
       userId: null,
@@ -454,7 +465,7 @@ async function writeMissingRecords(sweep: Sweep): Promise<boolean> {
       }
       await insertPrestartRefundTask(db, gate, facts, {
         connector: CONNECTOR, saleSettledOn: null,
-        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, orderQuantityLimit: null, productId: null, isGiftCard: false, isKit: false })),
+        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, orderQuantityLimit: null, productId: null, externalLineItemId: null, isGiftCard: false, isKit: false })),
       })
     })
     if (!done) return false

@@ -477,10 +477,10 @@ async function holding(w: Awaited<ReturnType<typeof world>>, t: { after: (fn: ()
     await purge(w.db, 'products', 'id', [product.id])
     await purge(w.db, 'warehouses', 'id', [warehouse.id])
   })
-  async function importHeld(o: ReturnType<Awaited<ReturnType<typeof world>>['order']>, status = 'completed') {
+  async function importHeld(o: ReturnType<Awaited<ReturnType<typeof world>>['order']>, status = 'completed', twin = false) {
     const line = { id: o.id + 2_000_000, name: 'psr', product_id: 1, variation_id: 0, quantity: 1, subtotal: '10', subtotal_tax: '0', total: '10', total_tax: '0', sku: product.sku, price: 10, taxes: [], meta_data: [] }
     o.refunds[0]!.line_items[0]!.meta_data = [{ key: '_refunded_item_id', value: String(line.id) }] as Any
-    const imported = await w.importWcOrder({ ...o.payload, status, refunds: [], line_items: [line] }, { createAdmission: 'preauthorised-by-status-query' })
+    const imported = await w.importWcOrder({ ...o.payload, status, refunds: [], line_items: twin ? [line, { ...line, id: line.id + 1 }] : [line], ...(twin ? { total: '20.00' } : {}) }, { createAdmission: 'preauthorised-by-status-query' })
     assert.ok(imported.success && imported.orderId, JSON.stringify(imported))
     held.push(imported.orderId as string)
     return imported.orderId as string
@@ -510,6 +510,8 @@ test('[db] the record holds gift card, kit, unmatched and foreign currency lines
     ['', 'Gift card', 1, 3, null, true, false],
     [`PSR-NONE-${suffix}`, 'Nowhere thing', 1, null, null, false, false],
   ])
+  // The shop's order line id only where the refund names it.
+  assert.deepEqual(record.lines.map((line: Any) => line.externalLineItemId), [null, o.id + 11, null])
   assert.doesNotMatch(JSON.stringify(record), /Ada|example\.invalid|changed her mind/)
   const [row] = await w.tasks(ids(o.refunds))
   assert.match(row.detail, /check that the card was cancelled/)
@@ -528,7 +530,7 @@ test('[db] two writers at once make one task and one record', { skip }, async (t
     const refundId = 900_000_000 + Math.floor(Math.random() * 90_000_000)
     w.trackRefund(refundId)
     const facts = { shopRefundId: String(refundId), shopOrderId: '1', orderNumber: '1', refundedOn: '2026-12-29', lines: [{ sku: 'A', quantity: 1 }], amount: '10.00', currency: 'GBP', neverCompleted: false }
-    const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [{ sku: 'A', name: 'a', refundedQuantity: 1, orderedQuantity: 1, orderQuantityLimit: 1, productId: null, isGiftCard: false, isKit: false }] }
+    const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [{ sku: 'A', name: 'a', refundedQuantity: 1, orderedQuantity: 1, orderQuantityLimit: 1, productId: null, externalLineItemId: null, isGiftCard: false, isKit: false }] }
     const made = await Promise.all(Array.from({ length: 8 }, () => insertPrestartRefundTask(w.db, 'ORDER_BEFORE_START', facts, record)))
     assert.equal(made.filter(Boolean).length, 1)
     const found = await records(w, [{ id: refundId }])
@@ -799,8 +801,9 @@ test('[db] with the divert switch on, a refund of a historical order gets the ta
   t.after(async () => { await w.db.wcOrderDivergence.deleteMany({ where: { orderId } }) })
   assert.deepEqual(await w.db.wcOrderDivergence.findMany({ where: { orderId, resolvedAt: null }, select: { differences: true } }), [])
   assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), 0)
+  assert.deepEqual(record.lines.map((line: Any) => line.externalLineItemId), [o.id + 2_000_000])
   // A record line that cannot be placed on the order: the comparison waits.
-  await w.db.prestartRefundLine.updateMany({ where: { recordId: record.id }, data: { sku: 'PSR-ELSEWHERE', productId: null } })
+  await w.db.prestartRefundLine.updateMany({ where: { recordId: record.id }, data: { sku: 'PSR-ELSEWHERE', productId: null, externalLineItemId: null } })
   await surfaceWcOrderDivergence(orderId, lowered)
   assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), 1)
   assert.equal(await w.db.wcOrderDivergence.count({ where: { orderId, resolvedAt: null } }), 0)
@@ -826,6 +829,8 @@ test('[db] a task raised before the order was held stays the one task when the o
   const orderId = await importHeld(o)
   assert.equal((await w.syncWcRefund(o.id, o.refunds[0] as Any)).outcome, 'handled-unapplied-terminal')
   await assertNothingRecorded(w, orderId, product.id)
+  // The record was written while the refund named no order line; leaving it to the task adds the id the refund names now.
+  assert.deepEqual((await records(w, o.refunds))[0].lines.map((line: Any) => line.externalLineItemId), [o.id + 2_000_000])
   const [after, ...others] = await w.tasks(ids(o.refunds))
   assert.equal(others.length, 0)
   assert.doesNotMatch(after.detail, /does not hold/)
@@ -843,6 +848,32 @@ test('[db] a task raised before the order was held stays the one task when the o
   assert.equal((await w.syncWcRefund(closed.id, closed.refunds[0] as Any)).outcome, 'handled-unapplied-terminal')
   const [kept] = await w.tasks(ids(closed.refunds))
   assert.deepEqual([kept.detail, kept.resolvedAt, kept.intent.salesOrderId], [open.detail, resolvedAt, undefined])
+})
+
+test('[db] with two order lines of one SKU the comparison places a diverted refund by the line id it names, and waits when it names none or one not on the order', { skip }, async (t) => {
+  const w = await world(t)
+  await divertOn(w)
+  await w.db.setting.create({ data: { key: DIVERGENCE, value: 'true' } })
+  const { product, importHeld } = await holding(w, t)
+  const { surfaceWcOrderDivergence } = await import('../../lib/connectors/woocommerce/sync/order-divergence')
+  const orderIds: string[] = []
+  t.after(async () => {
+    await w.db.wcOrderDivergenceRecheck.deleteMany({ where: { orderId: { in: orderIds } } })
+    await w.db.wcOrderDivergence.deleteMany({ where: { orderId: { in: orderIds } } })
+    await w.db.refusedAction.deleteMany({ where: { entityId: { in: orderIds } } })
+  })
+  for (const named of ['second', 'none', 'elsewhere'] as const) {
+    const o = w.order({ refunds: [{ sku: product.sku }] })
+    const orderId = await importHeld(o, 'completed', true)
+    orderIds.push(orderId)
+    const lineId = o.id + 2_000_000
+    o.refunds[0]!.line_items[0]!.meta_data = (named === 'none' ? [] : [{ key: '_refunded_item_id', value: String(named === 'second' ? lineId + 1 : lineId + 7) }]) as Any
+    assert.equal((await w.syncWcRefund(o.id, o.refunds[0] as Any)).outcome, 'handled-unapplied-terminal')
+    const lines = [0, 1].map((n) => ({ id: lineId + n, sku: product.sku, quantity: named === 'second' && n === 1 ? 0 : 1, subtotal: named === 'second' && n === 1 ? '0' : '10' }))
+    await surfaceWcOrderDivergence(orderId, { ...o.payload, status: 'completed', total: named === 'second' ? '10.00' : '20.00', date_modified_gmt: '2026-12-30T10:00:00', line_items: lines })
+    assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), named === 'second' ? 0 : 1, named)
+    assert.equal(await w.db.wcOrderDivergence.count({ where: { orderId, resolvedAt: null } }), 0, named)
+  }
 })
 
 test('[db] the divert leaves every other refund as it was: task switch off, a despatch or cost on record, settled after the start, refunded before it, already recorded', { skip }, async (t) => {
