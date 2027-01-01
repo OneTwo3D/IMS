@@ -78,6 +78,7 @@
   "doc.line.delivery": "Delivery",
   "doc.line.discount": "Discount",
   "doc.line.rounding": "Rounding",
+  "doc.line.adjustment": "Adjustment",
   "doc.total.net": "Total excl. VAT",
   "doc.total.vatAtRate": "VAT {rate} on {net}",
   "doc.total.vat": "Total VAT",

@@ -58,6 +58,8 @@ type Props = {
   companyHomeCountry?: string | null
   /** Edit mode: the DRAFT order to pre-fill from; Save writes it through updateSalesOrder instead of creating a new order. */
   order?: SoDetail
+  /** A new order only: the customer to start with (one of `customers`). */
+  initialCustomerId?: string
   onClose: () => void
 }
 
@@ -215,7 +217,7 @@ function editShippingFromOrder(order: SoDetail): number {
   return Math.round(gross * 100) / 100
 }
 
-export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, onClose }: Props) {
+export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, initialCustomerId, onClose }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const baseCurrency = useBaseCurrency()
@@ -227,16 +229,18 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const editingConfirmed = editing && order.status !== 'DRAFT'
   const shopLinked = editing && order.hasExternalSource
   const [showDesyncConfirm, setShowDesyncConfirm] = useState(false)
-  const [customerId, setCustomerId] = useState(order?.customerId ?? '')
-  const [customerName, setCustomerName] = useState(order?.customerName ?? '')
-  const [customerEmail, setCustomerEmail] = useState(order?.customerEmail ?? '')
+  // A new order started from a customer page is filled in as if that customer had been picked from the list.
+  const preset = order ? undefined : customers.find((c) => c.id === initialCustomerId)
+  const [customerId, setCustomerId] = useState(order?.customerId ?? preset?.id ?? '')
+  const [customerName, setCustomerName] = useState(order?.customerName ?? preset?.fullName ?? '')
+  const [customerEmail, setCustomerEmail] = useState(order?.customerEmail ?? preset?.email ?? '')
   const [showNewCustomer, setShowNewCustomer] = useState(false)
   const [newCustName, setNewCustName] = useState('')
   const [creatingCust, setCreatingCust] = useState(false)
-  const [billingAddr, setBillingAddr] = useState(order ? formatAddr((order.billingAddress ?? null) as AddressData | null) : '')
-  const [shippingAddr, setShippingAddr] = useState(order ? formatAddr((order.shippingAddress ?? null) as AddressData | null) : '')
-  const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>((order?.billingAddress ?? null) as Record<string, string> | null)
-  const [shippingAddrObj, setShippingAddrObj] = useState<Record<string, string> | null>((order?.shippingAddress ?? null) as Record<string, string> | null)
+  const [billingAddr, setBillingAddr] = useState(order ? formatAddr((order.billingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.billingAddress) : '')
+  const [shippingAddr, setShippingAddr] = useState(order ? formatAddr((order.shippingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.shippingAddress) : '')
+  const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>((order?.billingAddress ?? preset?.billingAddress ?? null) as Record<string, string> | null)
+  const [shippingAddrObj, setShippingAddrObj] = useState<Record<string, string> | null>((order?.shippingAddress ?? preset?.shippingAddress ?? null) as Record<string, string> | null)
 
   // Order
   const [currency, setCurrency] = useState(order?.currency ?? baseCurrency.code)

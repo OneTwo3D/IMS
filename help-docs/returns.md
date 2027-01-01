@@ -19,11 +19,39 @@ An order sent before the opening stock was counted is not a sales order in IMS. 
 - **Gift cards** are never stock. Close the task with **Nothing came back** and check that the card was cancelled. A task with a gift card on it says so.
 - **A refund made before the opening stock was counted** is not listed: the count already reflects it.
 
-**The refund record.** **Show the refund record** on a task opens a page with what the shop stated: the dates, the amount in the order's currency, and each line with its SKU, name, refunded and ordered quantity, the matching IMS product, and whether it is a gift card or a kit. It is read-only: nothing is booked from it. Closing the task stores your answer, your name and the time on the record. It holds no customer details. A task raised before records existed gets one at the next daily check.
+**The refund record.** **Show the refund record** on a task opens a page with what the shop stated: the dates, the amount in the order's currency, and each line with its SKU, name, refunded and ordered quantity, the matching IMS product, and whether it is a gift card or a kit. While the guided booking below is off, it is read-only: nothing is booked from it. Closing the task stores your answer, your name and the time on the record. It holds no customer details. A task raised before records existed gets one at the next daily check.
 
 If IMS could not write a task for a refund recorded on a historical order, the daily check writes it later.
 
 IMS notices these refunds from the shop's order and refund messages, and once a day also reads the shop's orders with a full or partial refund that changed since the last read (the first read starts at the opening-stock date; a long list is finished over several hourly runs). A **partial** refund can also make IMS take the old order in as history; the refund is then recorded on it with no stock coming back, and the same kind of task is raised, once, when that happens.
+
+### Booking the goods from the task (guided booking, off by default)
+
+> An administrator turns it on with `npm run settings:set -- --key prestart_refund_booking_enabled --value true --by "<name>" --reason "<why>" --yes --confirm-admin`.
+
+**Before the first booking**, add the adjustment reason under **Settings → Inventory → Stock Adjustment Reasons** (IMS does not create it): name exactly **Return of an order sent before IMS**, stock effect **Adds stock**, account = your **cost of goods sold** account. The returned value is credited there, which undoes the cost the old system booked for the sale. Agree the account with your accountant. Without this reason, or without an account on it, goods that came back cannot be booked; the other answers can still be saved.
+
+Open **Show the refund record** on the task. Under **Book what came back**, choose for each line:
+
+- **Came back**: choose the warehouse that physically has the goods, the quantity and the unit cost. Leave the cost empty to use IMS's average cost (that warehouse's, else the product's over everything ever received). If IMS holds no cost, type one; type 0 only if the goods really cost nothing. Tick **More of this line is still expected** when only part has arrived, and the task stays open.
+- **Did not come back**: nothing is booked.
+- **Already corrected by hand**: nothing is booked. Check the list **Stock added for these products since the refund** first, so the same goods are not added twice.
+- **Decide later**: the line, and the task, stay open.
+
+**Save** books every "came back" line at once, as stock adjustments you can see in the product's stock history, and closes the task when no line is left open. If anything is refused, nothing at all is saved and the message says why.
+
+- IMS never books more of a line than was refunded, or more of a product over all refunds of one order than the order had. Where the order had the product on several lines, the ceiling is all of them together (the record shows that line's ordered quantity as not known). Pressing Save twice books once.
+- Where IMS does not know how many the order had (the record holds no order total of the product, for example because the shop no longer had the order when it was made), you must tick that you checked the quantity against the order in the shop.
+- For a kit, booking more of a part than today's recipe gives for the kits refunded also needs that tick: the recipe may have changed since the sale, so IMS cannot refuse it outright.
+- **Kits** are booked as their components, by today's recipe, which may have changed since the sale: correct the quantities (0 leaves a part out). A kit line is booked once.
+- **A line IMS could not match to a product:** enter the SKU of the product that came back.
+- **Gift cards** and non-stock items are never booked.
+- **While Qoblex holds the stock** (the default), Qoblex books the return first. Enter its return number, its date and the warehouse it went into. The stock journal takes that date: a return dated before IMS took over the Xero journals is not sent to Xero, because Qoblex posted it. A return dated before the opening stock was counted is already in IMS and cannot be booked. A return dated on the counting day itself cannot be booked from the task either, because IMS cannot tell whether the count included it: compare with the count, then close the task with **Already corrected** if it was included, or add it with a stock adjustment and close with **Goods booked in by hand**.
+- **Once IMS is the stock master** (`prestart_refund_ims_is_master`, same command), the Qoblex fields are gone, the warehouse starts at the default return warehouse, and the journal is dated today.
+- **Credit note:** IMS makes none for these refunds. Xeroom makes it while it is installed; after that finance makes it by hand in Xero.
+- **A booking that was wrong** is corrected with an opposite stock adjustment; the movement itself cannot be edited.
+- **A refund deleted in the shop:** the daily check closes an open task as **Refund deleted in the shop**. If goods are already booked from it, the task stays open and no more can be booked from it: check what was booked, correct it with a stock adjustment if it is wrong (IMS reverses nothing), then close the task with its buttons. If the shop has the refund again at a later check, booking is possible again. A deletion after the task was closed is not noticed.
+- Booking needs the sync permission, the stock adjust permission and a recent sign-in. Tasks for orders that should be imported, or raised while the opening-stock date was missing, cannot be booked from.
 
 ## What is not built yet
 

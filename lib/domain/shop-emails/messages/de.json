@@ -78,6 +78,7 @@
   "doc.line.delivery": "Versandkosten",
   "doc.line.discount": "Rabatt",
   "doc.line.rounding": "Rundung",
+  "doc.line.adjustment": "Anpassung",
   "doc.total.net": "Nettobetrag",
   "doc.total.vatAtRate": "MwSt. {rate} auf {net}",
   "doc.total.vat": "MwSt. gesamt",

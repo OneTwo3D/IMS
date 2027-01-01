@@ -13,7 +13,7 @@ import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 
 export const metadata: Metadata = { title: 'Sales Orders' }
 
-type SearchParams = { q?: string; status?: string; invoicing?: string; page?: string; completed?: string; archived?: string; quotes?: string; cf?: string; cfv?: string }
+type SearchParams = { q?: string; status?: string; invoicing?: string; page?: string; completed?: string; archived?: string; quotes?: string; cf?: string; cfv?: string; newOrderFor?: string }
 
 export default async function SalesPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const sp = await searchParams
@@ -45,6 +45,7 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
       users={users}
       currentUserName={session?.user?.name ?? session?.user?.email ?? ''}
       companyHomeCountry={organisation.country}
+      newOrderFor={typeof sp.newOrderFor === 'string' ? sp.newOrderFor : undefined}
       savedColumns={await readSavedColumns(SAVED_COLUMNS_KEYS.salesOrders)}
     />
   )

@@ -7955,11 +7955,13 @@ model PrestartRefund {
   currency            String?
   amount              Decimal?            @db.Decimal(18, 6)
   state               PrestartRefundState @default(OPEN)
-  /// Why it was closed: BOOKED_BY_HAND, NOTHING_CAME_BACK, ALREADY_CORRECTED or ORDER_IMPORTED.
+  /// Why it was closed: BOOKED_BY_HAND, BOOKED, NOTHING_CAME_BACK, ALREADY_CORRECTED, ORDER_IMPORTED or REFUND_DELETED.
   closeOutcome        String?             @map("close_outcome")
   /// The user who closed it (no foreign key). Null when IMS closed it itself.
   closedByUserId      String?             @map("closed_by_user_id")
   closedAt            DateTime?           @map("closed_at")
+  /// Set when the shop no longer has the refund after goods were booked from it: nothing more is booked. Cleared if the shop has it again.
+  shopDeletedAt       DateTime?           @map("shop_deleted_at")
   createdAt           DateTime            @default(now()) @map("created_at")
 
   lines PrestartRefundLine[]
@@ -7977,6 +7979,8 @@ model PrestartRefundLine {
   name             String?
   refundedQuantity Decimal  @map("refunded_quantity") @db.Decimal(12, 4)
   orderedQuantity  Decimal? @map("ordered_quantity") @db.Decimal(12, 4)
+  /// The ceiling on what is booked over all refunds of the order: every order line with this product. Not the quantity of one line.
+  orderQuantityLimit Decimal? @map("order_quantity_limit") @db.Decimal(12, 4)
   /// The IMS product the line matched when the record was written. Null: not matched.
   productId        String?  @map("product_id")
   isGiftCard       Boolean  @default(false) @map("is_gift_card")
@@ -7991,7 +7995,7 @@ model PrestartRefundLine {
   @@map("prestart_refund_lines")
 }
 
-/// Goods booked in for a line. Created empty: nothing writes it yet.
+/// Goods booked in for a line by the guided booking.
 model PrestartRefundBooking {
   id                   String   @id @default(cuid())
   lineId               String   @map("line_id")

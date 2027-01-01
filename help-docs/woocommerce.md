@@ -724,6 +724,20 @@ The system handles this two ways:
 - **Zero-rated fallback → import allowed, but logged.** If the fallback is to a zero-rate, the import proceeds but a `tax_rate_fallback` warning activity entry is written so operators can review.
 
 
+### Orders on which the shop charged no tax
+
+This applies when WooCommerce reports zero tax everywhere on the order: the order's tax total, every product, shipping and fee line, and every tax line.
+
+- **Marked VAT exempt** (`is_vat_exempt`, as on an EU business sale with a VAT number) and sent to the EU or outside the UK and the EU: every product line, the order's VAT rate, and shipping that names no rate take your active 0% sales rate whose accounting tax type is `ZERORATEDOUTPUT` (the same type the EU business treatment posts on). A 0% or reverse-charge rate that a line names itself is kept. A destination's rate above 0% is never used.
+- **Marked VAT exempt, but with a UK destination or no such rate set up**: IMS cannot tell which zero-rate treatment applies, so the invoice is **held** (`wc_invoice_tax_does_not_reconcile`) with the reason, also when another 0% rate would make the tax agree. It is not held when every goods line names a mapped 0% or reverse-charge rate of its own. Correct the order in WooCommerce and re-import it, or post the invoice by hand.
+- **Not marked VAT exempt**: nothing changes. The ordinary rate is resolved and the invoice is held for the same mismatch.
+
+Orders imported earlier are not rewritten.
+
+### Shipping tax on orders in another currency
+
+The shop rounds tax in pence and then converts it, so on an order in another currency the shipping tax can be a little further from *net x rate* than the currency's own rounding allows. IMS accepts a gap of up to half a penny times the order's exchange rate, plus the currency's own rounding, when the line's own rate or the order's default rate is the only rate that fits. The sales invoice is then made to total the order with one **Rounding adjustment** line, so the **Rounding difference account** has to be set in the Xero settings; without it the invoice is refused at posting. Orders in the base currency are unaffected. Tax on product and fee lines is not given this wider allowance.
+
 ### WooCommerce status changes, cancellations and edits after import
 
 - **A WooCommerce status never moves an IMS order backwards.** IMS applies a status WooCommerce reports only where the IMS order status flow allows it. A shipped, completed or delivered order stays where it is when a late or repeated update still says `processing`, `on-hold` or `pending`, and an order IMS has already allocated, picked or packed keeps that progress while WooCommerce still says `processing` (IMS pushes `processing` only to release a hold it put there itself, never as fulfilment progress). The skip is recorded in the activity log as `status_sync_skipped_backwards`.
@@ -808,7 +822,7 @@ Refunds created in WooCommerce are automatically synced to One Two Inventory:
 
 Refunds are deduplicated by WooCommerce refund ID, so they are safe to re-process.
 
-**Refunds of orders sent before IMS started (switch, off by default).** IMS does not hold an order that was sent before the opening stock was counted, so a later refund of it changes nothing in IMS. With `wc_prestart_refund_tasks_enabled` on (`npm run settings:set`), IMS lists each such refund under Sync > Exceptions for a person to check whether goods came back. See [Refunds of orders sent before IMS started](returns.md#refunds-of-orders-sent-before-ims-started).
+**Refunds of orders sent before IMS started (switch, off by default).** IMS does not hold an order that was sent before the opening stock was counted, so a later refund of it changes nothing in IMS. With `wc_prestart_refund_tasks_enabled` on (`npm run settings:set`), IMS lists each such refund under Sync > Exceptions for a person to check whether goods came back; with `prestart_refund_booking_enabled` on too, the goods can be booked in from the task. See [Refunds of orders sent before IMS started](returns.md#refunds-of-orders-sent-before-ims-started).
 
 **IMS-initiated refunds are not pushed to WooCommerce.** A refund recorded in IMS on a WooCommerce order creates no refund record, no status change, no order note and no money movement in WooCommerce. IMS raises one **Refund in WooCommerce** operator task (Sync > Exceptions) and shows a badge on the order; a person refunds the customer in WooCommerce. IMS never maps a refunded or partly refunded order to a WooCommerce status.
 

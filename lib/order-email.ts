@@ -3,8 +3,8 @@ import { db } from '@/lib/db'
 import { EmailRecipientErasedError } from '@/lib/domain/erasure/email-recipient'
 import { assertNoStoreCreditInvoiceDocument } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { renderEmailHtml } from '@/lib/email-template'
-import { currentInvoiceFileSuffix, loadCurrentCreditNotePdf, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
-import { resolveInvoicePdfSource } from '@/lib/domain/invoice-documents/ims/source'
+import { currentCreditNoteFileSuffix, currentInvoiceFileSuffix, loadCurrentCreditNotePdf, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { resolveCreditNotePdfSource, resolveInvoicePdfSource } from '@/lib/domain/invoice-documents/ims/source'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { isInvoiceDocumentPublishingEnabled } from '@/lib/domain/invoice-documents/publishing-switch'
 import { formatCountryDisplay } from '@/lib/countries'
@@ -555,7 +555,10 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
   const adjustedItems = [...new Set(itemsOf(adjusted).map((item) => item.name))]
 
   // The stored credit note, where the customer may see one and it is ready now; the e-mail never waits for it.
-  const creditNote = refund.creditNoteNumber && await isInvoiceDocumentPublishingEnabled() ? await loadCurrentCreditNotePdf(orderId, refundId) : null
+  // A credit note IMS makes itself is attached whenever it is stored; any other, only while documents are published to customers.
+  const creditNote = refund.creditNoteNumber && (await resolveCreditNotePdfSource(orderId, refundId) === 'IMS' || await isInvoiceDocumentPublishingEnabled())
+    ? await loadCurrentCreditNotePdf(orderId, refundId)
+    : null
   const branding = await getBranding()
   const language = await isCustomerLanguageEnabled() ? so.language : 'en'
   const email = await renderCustomerEmail('refund', language, {
@@ -569,7 +572,7 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
     // Said only where the money went back the way it came (through the payment service); a manual refund or store credit may not have.
     toPaymentAccount: !refund.storeCreditRefund && (refund.refundedViaGateway === true || refund.settledBy === 'PROVIDER'),
     attachedCreditNoteNumber: creditNote ? refund.creditNoteNumber : null,
-  }, branding, creditNote ? [{ filename: `CreditNote-${refund.creditNoteNumber!.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`, content: creditNote }] : [])
+  }, branding, creditNote ? [{ filename: `CreditNote-${refund.creditNoteNumber!.replace(/[^a-zA-Z0-9_-]/g, '_')}${await currentCreditNoteFileSuffix(refundId)}.pdf`, content: creditNote }] : [])
   return { to: so.customerEmail, ...email, ...STOREFRONT_SINGLE_SEND }
 }
 

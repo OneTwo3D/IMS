@@ -114,6 +114,7 @@ const JUSTIFIED: Record<string, { count: number; reason: string }> = {
   "lib/connectors/woocommerce/sync/order-import.ts::recordWcPaidTransition": { count: 1, reason: "a total that cannot be read is carried as null and then judged as a mismatch (fail closed)" },
   "lib/connectors/woocommerce/sync/order-import.ts::resolveDirectCreateShortfall": { count: 1, reason: "the direct-create coverage check: its durable marker stays and the marker sweep re-resolves it (listed as best-effort in the PR)" },
   "lib/connectors/woocommerce/sync/order-import.ts::retryPendingWcOrdersWaitingForFx": { count: 1, reason: "a missed stamp only delays the rotation of the pending rows" },
+  "lib/connectors/woocommerce/sync/order-import.ts::resolveWcOrderTaxResolution": { count: 1, reason: "an exchange rate that cannot be read gives no wider shipping-tax allowance: the order keeps the ordinary tolerance and is held if it disagrees (fail closed)" },
   "lib/domain/invoice-documents/sweep.ts::refreshStaleInvoiceDocument": { count: 1, reason: "a refresh that failed serves the stored document, which is still valid" },
   "lib/connectors/mintsoft/sync/bundle-sync.ts::syncBundleInternal": { count: 1, reason: "carried: the lookup failure becomes `reconciliation.kind = lookup-failed`, which is written into the maybe-sent error text of the result" },
   "lib/connectors/mintsoft/sync/returns-sync.ts::writeReturnsErrorLog": { count: 1, reason: "fail closed: an erasure state that cannot be determined is treated as erased (`determined = false`), so nothing is written" },
@@ -185,6 +186,7 @@ const JUSTIFIED: Record<string, { count: number; reason: string }> = {
   "lib/connectors/woocommerce/webhooks.ts::handleOrderWebhook": { count: 1, reason: "a webhook delivery or its inbox bookkeeping, not a cron run: the sender retries and the reconcile cron repairs; the failure is logged" },
   "lib/connectors/woocommerce/webhooks.ts::refuseNonBoundStoreDelivery": { count: 2, reason: "a webhook delivery or its inbox bookkeeping, not a cron run: the sender retries and the reconcile cron repairs; the failure is logged" },
   "lib/jobs/shopping/process-shopping-webhook-events.ts::staleClaim": { count: 1, reason: "a webhook delivery or its inbox bookkeeping, not a cron run: the sender retries and the reconcile cron repairs; the failure is logged" },
+  "lib/domain/invoice-documents/ims/after-posting.ts::makeImsCreditNoteAfterPosting": { count: 1, reason: "runs AFTER Xero has accepted the credit note and must not fail its follow-ups: the failure is written as a WARNING activity entry on the order, and the invoice_documents job takes the credit note up again (selected by when it was posted)" },
   "lib/accounting-fx-revaluation.ts::runArApFxRevaluation": { count: 1, reason: "best-effort logging or notice: a warning or audit write that failed must not decide the run; the state it describes is recorded elsewhere" },
   "lib/connectors/xero/tax-rate-drift-sweeper.ts::runXeroTaxRateDriftSweep": { count: 1, reason: "best-effort logging or notice: a warning or audit write that failed must not decide the run; the state it describes is recorded elsewhere" },
 }

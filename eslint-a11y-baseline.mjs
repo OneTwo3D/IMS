@@ -21,9 +21,6 @@ export const a11yBaseline = {
   "app/(dashboard)/purchase-orders/po-form.tsx": [
     "jsx-a11y/no-autofocus"
   ],
-  "app/(dashboard)/purchase-orders/suppliers/suppliers-client.tsx": [
-    "jsx-a11y/label-has-associated-control"
-  ],
   "app/(dashboard)/sales/so-form.tsx": [
     "jsx-a11y/no-autofocus"
   ],

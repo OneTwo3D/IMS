@@ -17,8 +17,9 @@ import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { wcSaleSettledInstant } from './outside-ims-despatch'
 import { WC_KEYSET_OVERLAP_MS, walkWcModifiedKeyset } from './modified-keyset-walk'
 import { wcPartialAdvanceCursor, wcPullCursorCandidate, advancePullCursor } from './read-cursor'
-import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, lockShopRefund, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
 import type { PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
+import { readPrestartRefundBookingEnabled } from '@/lib/domain/prestart-refunds/booking'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { openWcCompletionRefusalWhere } from '@/lib/domain/sales/wc-sync-row-families'
 
@@ -36,6 +37,8 @@ export const WC_PRESTART_REFUND_ABORT_GRACE_MS = 10_000
 export const WC_PRESTART_REFUND_SWEEP_BATCH = 50
 /** The last historical refund the sweep looked at (an IMS refund id; empty: start again). */
 export const WC_PRESTART_REFUND_HISTORICAL_CURSOR_KEY = 'wc_prestart_refund_historical_cursor'
+/** The last open task the deleted-refund check looked at (a shop refund id; empty: start again). */
+export const WC_PRESTART_REFUND_DELETED_CURSOR_KEY = 'wc_prestart_refund_deleted_cursor'
 const CONNECTOR = 'woocommerce'
 /** What the read needs of an order (line items: the ordered quantities and gift card flags); the customer's details are not asked for. */
 const DAILY_READ_FIELDS = 'id,number,status,currency,date_created_gmt,date_modified_gmt,date_paid_gmt,date_completed_gmt,refunds,line_items'
@@ -85,6 +88,13 @@ function orderedLines(order: ShopOrderFacts, line: WcRefund['line_items'][number
   return line.product_id > 0 ? all.filter((item) => item.product_id === line.product_id && item.variation_id === line.variation_id) : []
 }
 
+/** Every unit the order had of the goods a refund line gives back: its lines with the same SKU or the same product and variation. Null: none found. */
+function orderedOfProduct(order: ShopOrderFacts, sku: string, matched: readonly WcLineItem[]): number | null {
+  const same = (order.line_items ?? []).filter((item) => (sku !== '' && shopToken(item.sku) === sku)
+    || matched.some((other) => other === item || (other.product_id > 0 && item.product_id === other.product_id && item.variation_id === other.variation_id)))
+  return same.length > 0 ? same.reduce((sum, item) => sum + Number(item.quantity), 0) : null
+}
+
 /** The refund's lines as the shop stated them, each matched to a product by the rule the order import uses. */
 async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<PrestartRefundRecordInput> {
   const refunded = (refund.line_items ?? []).flatMap((line) => {
@@ -106,7 +116,9 @@ async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<Pre
         sku: shopToken(line.sku),
         name: typeof line.name === 'string' ? line.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200) || null : null,
         refundedQuantity: quantity,
-        orderedQuantity: ordered.length > 0 ? ordered.reduce((sum, item) => sum + Number(item.quantity), 0) : null,
+        // With several order lines of the product and no named one, which was refunded is not known, so neither is its ordered quantity.
+        orderedQuantity: ordered.length === 1 ? Number(ordered[0]!.quantity) : null,
+        orderQuantityLimit: orderedOfProduct(order, shopToken(line.sku), ordered),
         productId: product?.id ?? null,
         isGiftCard: said ?? product?.giftCard === true,
         isKit: product?.type === 'KIT',
@@ -366,7 +378,7 @@ async function writeMissingRecords(sweep: Sweep): Promise<boolean> {
       }
       await insertPrestartRefundTask(db, gate, facts, {
         connector: CONNECTOR, saleSettledOn: null,
-        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, productId: null, isGiftCard: false, isKit: false })),
+        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, orderQuantityLimit: null, productId: null, isGiftCard: false, isKit: false })),
       })
     })
     if (!done) return false
@@ -404,6 +416,72 @@ async function sweepHistoricalRefunds(sweep: Sweep): Promise<boolean> {
   }
   if (stored && refunds.length < WC_PRESTART_REFUND_SWEEP_BATCH) await writeSetting(WC_PRESTART_REFUND_HISTORICAL_CURSOR_KEY, '')
   return true
+}
+
+/** Said on an open task whose refund is gone from the shop after goods were booked from it: IMS reverses nothing by itself. */
+const DELETED_AFTER_BOOKING = 'The shop has since deleted this refund. Goods are booked in from it and no more can be: check that stock, correct it by a stock adjustment if it is wrong, then close this task.'
+
+/**
+ * An open task whose refund was deleted in the shop is closed as such, while nothing is booked from it (switch `prestart_refund_booking_enabled`; off: nothing
+ * is read). With goods booked it stays open, says so, and its record is marked so that no more is booked; a refund the shop answers with again loses the mark.
+ * Only the shop's explicit "no such refund" on an order that still exists counts. A bounded batch per run.
+ */
+async function closeDeletedRefundTasks(sweep: Sweep): Promise<boolean> {
+  if (!(await readPrestartRefundBookingEnabled(db))) return true
+  const stored = await db.setting.findUnique({ where: { key: WC_PRESTART_REFUND_DELETED_CURSOR_KEY } })
+  const tasks = await db.refusedAction.findMany({
+    where: { entityType: PRESTART_REFUND_ENTITY, action: PRESTART_REFUND_ACTION, resolvedAt: null, entityId: { gt: stored?.value ?? '' } },
+    select: { id: true, entityId: true, intent: true, detail: true },
+    orderBy: { entityId: 'asc' },
+    take: WC_PRESTART_REFUND_SWEEP_BATCH,
+  })
+  for (const task of tasks) {
+    const done = await sweepItem(sweep, `refund ${task.entityId}`, async () => {
+      const shopOrderId = textOr(intentRecord(task.intent).shopOrderId)
+      if (!shopOrderId) return
+      if (await readShopRefund(shopOrderId, Number(task.entityId), sweep.signal)) return unmarkDeletedRefund(task.entityId, task.id)
+      if (!(await readShopOrderIfThere(shopOrderId, sweep.signal))) return
+      await db.$transaction(async (tx) => {
+        // The booking holds the same lock, so what is booked cannot change under this check.
+        await lockShopRefund(tx, task.entityId)
+        if (await tx.prestartRefundBooking.count({ where: { line: { record: { connector: CONNECTOR, externalRefundId: task.entityId } } } })) {
+          await tx.prestartRefund.updateMany({ where: { connector: CONNECTOR, externalRefundId: task.entityId, state: 'OPEN', shopDeletedAt: null }, data: { shopDeletedAt: new Date() } })
+          if (!task.detail?.includes(DELETED_AFTER_BOOKING)) {
+            await tx.refusedAction.updateMany({ where: { id: task.id, resolvedAt: null }, data: { detail: `${task.detail ?? ''} ${DELETED_AFTER_BOOKING}`.trim() } })
+          }
+          return
+        }
+        if (!(await closePrestartRefundTask(tx, { taskId: task.id, shopRefundId: task.entityId, outcome: 'REFUND_DELETED', userId: null }))) return
+        await logActivityInTransaction(tx, {
+          userId: null,
+          entityType: 'SYNC',
+          entityId: task.entityId,
+          action: 'prestart_refund_task_refund_deleted',
+          tag: 'sync',
+          description: `Closed the task for shop refund ${task.entityId}: the refund was deleted in the shop.`,
+          metadata: { refusedActionId: task.id, externalRefundId: task.entityId, outcome: 'REFUND_DELETED' },
+        })
+      })
+    })
+    if (!done) return false
+    await writeSetting(WC_PRESTART_REFUND_DELETED_CURSOR_KEY, task.entityId)
+  }
+  if (tasks.length < WC_PRESTART_REFUND_SWEEP_BATCH) await writeSetting(WC_PRESTART_REFUND_DELETED_CURSOR_KEY, '')
+  return true
+}
+
+/** The shop answers with a refund marked as deleted (an earlier "no such refund" was wrong): take the mark and its warning off again. */
+async function unmarkDeletedRefund(shopRefundId: string, taskId: string): Promise<void> {
+  const marked = { connector: CONNECTOR, externalRefundId: shopRefundId, shopDeletedAt: { not: null } }
+  if ((await db.prestartRefund.count({ where: marked })) === 0) return
+  await db.$transaction(async (tx) => {
+    await lockShopRefund(tx, shopRefundId)
+    await tx.prestartRefund.updateMany({ where: marked, data: { shopDeletedAt: null } })
+    const task = await tx.refusedAction.findUnique({ where: { id: taskId }, select: { detail: true } })
+    if (task?.detail?.includes(DELETED_AFTER_BOOKING)) {
+      await tx.refusedAction.updateMany({ where: { id: taskId, resolvedAt: null }, data: { detail: task.detail.replace(DELETED_AFTER_BOOKING, '').trim() } })
+    }
+  })
 }
 
 export type PrestartRefundReadResult = {
@@ -454,7 +532,7 @@ export async function runWcPrestartRefundDailyRead(
   }
 
   const sweep: Sweep = { result, timeLeft, signal }
-  const swept = (await closeImportedOrderTasks(sweep)) && (await writeMissingRecords(sweep)) && (await sweepHistoricalRefunds(sweep))
+  const swept = (await closeImportedOrderTasks(sweep)) && (await writeMissingRecords(sweep)) && (await sweepHistoricalRefunds(sweep)) && (await closeDeletedRefundTasks(sweep))
   if (outOfTime) result.budgetStop = true
   // Only a finished run is stamped: after a stop or a read error the next cron pass goes on.
   if (walked && swept) await writeLastRun(now)

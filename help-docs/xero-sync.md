@@ -928,6 +928,10 @@ charged and silently leave the difference on the customer's account.
 
 How it behaves when it runs: it **reads the credit note first** and decides from what is there, so a retry after a lost response, or after a partial failure, converges. A credit note already **Voided** (or deleted) is a success and nothing is sent. An *Authorised* one is set to **Voided**; a draft one is deleted. One that has been **allocated to an invoice or paid out in Xero** is refused with that reason and is never changed: reverse the allocation or payment in Xero, then retry the entry. The credit note keeps its number as its audit trail; numbers are never reused because they come from a counter that does not go back. IMS refuses to start the delete when the credit note's date is on or before the lock date it last read from Xero, because Xero does not accept a change in a locked period. A posted COGS reversal journal is countered the same way, by a new journal with its lines swapped, queued as a COGS reversal against the deleted refund; an unsent one is simply cancelled.
 
+## Returns of orders sent before IMS started
+
+Goods booked from a shop refund task (see [Returns](returns.md#refunds-of-orders-sent-before-ims-started), off by default) post one ordinary stock adjustment journal each: debit Inventory, credit the account of the adjustment reason **Return of an order sent before IMS** (the cost of goods sold account; IMS then also records the amount in the COGS sub-ledger). While Qoblex holds the stock the journal is dated the day of the Qoblex return, so one from before IMS took over the Xero journals is held back like every journal of that period. No sales invoice or credit note is made.
+
 ## Transaction Types
 
 Configure which documents are synced to Xero under **Integrations → Xero → Transaction Types**. Each type can be set to **Off**, **Draft**, or **Submitted** (AUTHORISED in Xero):

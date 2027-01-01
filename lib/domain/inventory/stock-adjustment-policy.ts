@@ -151,6 +151,8 @@ export function adjustmentEditRefusal(movement: { referenceType: string | null; 
     ? ['a supplier return', 'It cannot be reversed either. To correct the stock on hand, enter a new stock adjustment.']
     : referenceType === 'StockCount'
     ? ['a stock-count variance', 'Correct it with a new count under Stock Control > Stock Counts, or enter a compensating stock adjustment.']
+    : referenceType === 'PrestartRefund'
+    ? ['a return booked from a shop refund task', 'To correct the stock on hand, enter a new stock adjustment.']
     : referenceType === 'WmsSyncJob'
     ? ['a warehouse sync align-down', 'Check the figure at the warehouse system, then enter a compensating stock adjustment.']
     : ['a movement booked by another process', 'Correct it from where it came from, or enter a compensating stock adjustment.']

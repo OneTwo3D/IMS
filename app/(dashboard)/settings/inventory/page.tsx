@@ -100,7 +100,7 @@ export default async function InventorySettingsPage() {
         <CategoriesTree categories={categories} />
       </Card>
 
-      <Card className="p-6">
+      <Card className="p-6" id="adjustment-reasons">
         <div className="flex items-center gap-2 mb-4">
           <SlidersHorizontal className="h-4 w-4 text-muted-foreground" />
           <h2 className="text-base font-semibold">Stock Adjustment Reasons</h2>

@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { Plus, Pencil, X, Loader2, Check, ChevronLeft } from 'lucide-react'
+import { Plus, Pencil, X, Loader2, Check, ChevronLeft, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { CountrySelect } from '@/components/ui/country-select'
 import { Input } from '@/components/ui/input'
@@ -126,7 +126,7 @@ function formToInput(f: FormState): SupplierInput {
   }
 }
 
-function SupplierFormDialog({
+export function SupplierFormDialog({
   supplier,
   taxRates,
   currencies,
@@ -205,20 +205,21 @@ function SupplierFormDialog({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label>Contact Name</Label>
-              <Input value={form.contactName} onChange={(e) => set('contactName', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-contact">Contact Name</Label>
+              <Input id="supplier-contact" value={form.contactName} onChange={(e) => set('contactName', e.target.value)} className="h-9" />
             </div>
             <div className="space-y-1.5">
-              <Label>Email</Label>
-              <Input type="email" value={form.email} onChange={(e) => set('email', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-email">Email</Label>
+              <Input id="supplier-email" type="email" value={form.email} onChange={(e) => set('email', e.target.value)} className="h-9" />
             </div>
             <div className="space-y-1.5">
-              <Label>Phone</Label>
-              <Input value={form.phone} onChange={(e) => set('phone', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-phone">Phone</Label>
+              <Input id="supplier-phone" value={form.phone} onChange={(e) => set('phone', e.target.value)} className="h-9" />
             </div>
             <div className="space-y-1.5">
-              <Label>Currency</Label>
+              <Label htmlFor="supplier-currency">Currency</Label>
               <select
+                id="supplier-currency"
                 value={form.currency}
                 onChange={(e) => set('currency', e.target.value)}
                 className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm font-mono"
@@ -233,8 +234,9 @@ function SupplierFormDialog({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label>Default VAT Rate</Label>
+              <Label htmlFor="supplier-tax-rate">Default VAT Rate</Label>
               <select
+                id="supplier-tax-rate"
                 value={form.taxRateId}
                 onChange={(e) => set('taxRateId', e.target.value)}
                 className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm"
@@ -248,47 +250,48 @@ function SupplierFormDialog({
               </select>
             </div>
             <div className="space-y-1.5">
-              <Label>VAT Number</Label>
-              <Input value={form.vatNumber} onChange={(e) => set('vatNumber', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-vat-number">VAT Number</Label>
+              <Input id="supplier-vat-number" value={form.vatNumber} onChange={(e) => set('vatNumber', e.target.value)} className="h-9" />
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <Label>Address Line 1</Label>
-            <Input value={form.addressLine1} onChange={(e) => set('addressLine1', e.target.value)} className="h-9" />
+            <Label htmlFor="supplier-address1">Address Line 1</Label>
+            <Input id="supplier-address1" value={form.addressLine1} onChange={(e) => set('addressLine1', e.target.value)} className="h-9" />
           </div>
           <div className="space-y-1.5">
-            <Label>Address Line 2</Label>
-            <Input value={form.addressLine2} onChange={(e) => set('addressLine2', e.target.value)} className="h-9" />
+            <Label htmlFor="supplier-address2">Address Line 2</Label>
+            <Input id="supplier-address2" value={form.addressLine2} onChange={(e) => set('addressLine2', e.target.value)} className="h-9" />
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div className="space-y-1.5">
-              <Label>City</Label>
-              <Input value={form.city} onChange={(e) => set('city', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-city">City</Label>
+              <Input id="supplier-city" value={form.city} onChange={(e) => set('city', e.target.value)} className="h-9" />
             </div>
             <div className="space-y-1.5">
-              <Label>County</Label>
-              <Input value={form.county} onChange={(e) => set('county', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-county">County</Label>
+              <Input id="supplier-county" value={form.county} onChange={(e) => set('county', e.target.value)} className="h-9" />
             </div>
             <div className="space-y-1.5">
-              <Label>Postcode</Label>
-              <Input value={form.postcode} onChange={(e) => set('postcode', e.target.value)} className="h-9" />
+              <Label htmlFor="supplier-postcode">Postcode</Label>
+              <Input id="supplier-postcode" value={form.postcode} onChange={(e) => set('postcode', e.target.value)} className="h-9" />
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label>Country</Label>
-              <CountrySelect value={form.country} onChange={(value) => set('country', value)} className="h-9" />
+              <Label htmlFor="supplier-country">Country</Label>
+              <CountrySelect id="supplier-country" value={form.country} onChange={(value) => set('country', value)} className="h-9" />
             </div>
             <div className="space-y-1.5">
-              <Label>Account Number</Label>
-              <Input value={form.accountNumber} onChange={(e) => set('accountNumber', e.target.value)} className="h-9" placeholder="Your ref with supplier" />
+              <Label htmlFor="supplier-account">Account Number</Label>
+              <Input id="supplier-account" value={form.accountNumber} onChange={(e) => set('accountNumber', e.target.value)} className="h-9" placeholder="Your ref with supplier" />
             </div>
             <div className="space-y-1.5">
-              <Label>Payment Terms (days)</Label>
+              <Label htmlFor="supplier-terms">Payment Terms (days)</Label>
               <Input
+                id="supplier-terms"
                 type="number" min={0}
                 value={form.paymentTermsDays}
                 onChange={(e) => set('paymentTermsDays', e.target.value)}
@@ -299,25 +302,27 @@ function SupplierFormDialog({
           </div>
 
           <div className="space-y-1.5">
-            <label className="flex items-start gap-2 text-sm">
+            <div className="flex items-start gap-2 text-sm">
               <input
+                id="supplier-prepaid"
                 type="checkbox"
                 checked={form.prepaid}
                 onChange={(e) => set('prepaid', e.target.checked)}
+                aria-describedby="supplier-prepaid-help"
                 className="mt-0.5 h-4 w-4"
               />
-              <span>
-                <span className="font-medium">Prepaid / deposit supplier</span>
-                <span className="block text-xs text-muted-foreground">
+              <div>
+                <label htmlFor="supplier-prepaid" className="font-medium">Prepaid / deposit supplier</label>
+                <p id="supplier-prepaid-help" className="text-xs text-muted-foreground">
                   Allow bills for this supplier to be raised before goods are received. Pay-on-receipt
                   suppliers (default) can only be billed up to the net received quantity.
-                </span>
-              </span>
-            </label>
+                </p>
+              </div>
+            </div>
           </div>
 
           <div className="space-y-1.5">
-            <Label>Delivery Time (days)</Label>
+            <Label htmlFor="supplier-delivery">Delivery Time (days)</Label>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
                 <div className="text-xs text-muted-foreground mb-1">Average (from history)</div>
@@ -335,8 +340,10 @@ function SupplierFormDialog({
                 </div>
               </div>
               <div>
-                <div className="text-xs text-muted-foreground mb-1">Manual override</div>
+                <div id="supplier-delivery-override" className="text-xs text-muted-foreground mb-1">Manual override</div>
                 <Input
+                  id="supplier-delivery"
+                  aria-describedby="supplier-delivery-override"
                   type="number" min={0}
                   value={form.manualDeliveryDays}
                   onChange={(e) => set('manualDeliveryDays', e.target.value)}
@@ -348,8 +355,8 @@ function SupplierFormDialog({
           </div>
 
           <div className="space-y-1.5">
-            <Label>Notes</Label>
-            <Textarea value={form.notes} onChange={(e) => set('notes', e.target.value)} rows={2} className="text-sm resize-none" />
+            <Label htmlFor="supplier-notes">Notes</Label>
+            <Textarea id="supplier-notes" value={form.notes} onChange={(e) => set('notes', e.target.value)} rows={2} className="text-sm resize-none" />
           </div>
 
         </div>
@@ -403,8 +410,13 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
     })
   }
 
-  const active = initialSuppliers.filter((s) => s.active)
-  const inactive = initialSuppliers.filter((s) => !s.active)
+  const [search, setSearch] = useState('')
+  const query = search.trim().toLowerCase()
+  const matching = query
+    ? initialSuppliers.filter((s) => [s.name, s.contactName, s.email].some((v) => (v ?? '').toLowerCase().includes(query)))
+    : initialSuppliers
+  const active = matching.filter((s) => s.active)
+  const inactive = matching.filter((s) => !s.active)
 
   return (
     <div className="space-y-4">
@@ -422,8 +434,17 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
         </div>
       </div>
 
+      {initialSuppliers.length > 0 && (
+        <div className="relative max-w-xs">
+          <Search aria-hidden="true" className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+          <Input aria-label="Search suppliers" placeholder="Search suppliers…" value={search} onChange={(e) => setSearch(e.target.value)} className="pl-8 h-8 text-sm" />
+        </div>
+      )}
+
       {initialSuppliers.length === 0 ? (
         <p className="text-sm text-muted-foreground text-center py-8">No suppliers yet. Add your first supplier.</p>
+      ) : matching.length === 0 ? (
+        <p className="text-sm text-muted-foreground text-center py-8">No supplier matches your search.</p>
       ) : (
         <Table className="rounded-md border min-w-[800px]">
           <TableHeader className="bg-muted/50">
@@ -442,7 +463,9 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
           <TableBody>
             {[...active, ...inactive].map((s) => (
               <TableRow key={s.id} className={!s.active ? 'opacity-50' : ''}>
-                <TableCell className="px-4 font-medium">{s.name}</TableCell>
+                <TableCell className="px-4 font-medium">
+                  <Link href={`/purchase-orders/suppliers/${s.id}`} className="text-primary hover:underline">{s.name}</Link>
+                </TableCell>
                 <TableCell className="px-4 text-muted-foreground">{s.contactName ?? '—'}</TableCell>
                 <TableCell className="px-4 text-muted-foreground">{s.email ?? '—'}</TableCell>
                 <TableCell className="px-4 font-mono text-xs">{s.currency}</TableCell>
