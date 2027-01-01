@@ -923,6 +923,7 @@ model Product {
   customsInherited String[]   @default([])
   customsDescription String?  // free-text goods description for customs paperwork
   /// Whether the product is a gift card, so that its order lines are marked as one (lib/domain/sales/gift-card-product.ts). True: it is; false: staff said it is not; null: nobody said. Each product's own: never read from the parent.
+  /// Null is not everywhere "not a gift card": the webshop does not sell a virtual zero-rated product while it is null (lib/domain/cart/quote/gift-card.ts).
   giftCard        Boolean?    @map("gift_card")
   weight          Decimal?    @db.Decimal(10, 4) // kg, for landed cost by weight
   active          Boolean     @default(true)

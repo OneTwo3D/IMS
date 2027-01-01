@@ -312,10 +312,11 @@ export function remembered<A extends unknown[], R>(call: (...args: A) => Promise
 
 /**
  * Whether every VAT rate the quote lacks may be lacking only because a flag is unknown: that of a ZERO product, which as a voucher (virtual) would
- * take the home country's zero rate and as goods has none abroad. A rate missing on anything else is missing whatever the flag says.
+ * take the home country's zero rate and as goods has none abroad. Only a product nobody has marked: a Gift card answer of yes or no settles the rate
+ * without the flag (`giftCardReading`). A rate missing on anything else is missing whatever the flag says.
  */
 function ratesMissingByFlag({ facts, quote }: Quoted): boolean {
-  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO').map((product) => product.productId))
+  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO' && product.giftCard == null).map((product) => product.productId))
   const byFlag = new Set(unknownVirtualLines(facts, quote.lines).map((line) => line.productId).filter((productId) => zero.has(productId)))
   const missing = quote.trace.filter((entry) => entry.code === 'vat_rate_missing')
   return missing.length > 0 && missing.every((entry) => entry.detail.for === 'line' && byFlag.has(String(entry.detail.productId)))

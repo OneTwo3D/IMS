@@ -395,8 +395,8 @@ test('tax_rate_missing that only an unknown flag causes leaves a mixed voucher o
   // A voucher (ZERO) not known to be virtual counts as physical, and the IMS has a ZERO rate at home only.
   const de = { billing: { country: 'DE' }, shipping: { country: 'DE' } }
   const lines = (price: string) => [{ subtotal: price, total: price, product_id: 1, quantity: 1 }, { subtotal: '100.00', total: '100.00', product_id: 2, quantity: 1 }]
-  const mixed = async (price: string, first: Row = {}) => {
-    const h = harness({ orders: [wcOrder({ ...de, line_items: lines(price) })], products: [productRow('p1', first), productRow('p2', { taxCategory: 'ZERO' })], deps: virtualUnknown })
+  const mixed = async (price: string, first: Row = {}, second: Row = {}) => {
+    const h = harness({ orders: [wcOrder({ ...de, line_items: lines(price) })], products: [productRow('p1', first), productRow('p2', { taxCategory: 'ZERO', ...second })], deps: virtualUnknown })
     const summary = await h.run()
     return { summary: [summary.notCompared, summary.failed], rows: h.rows }
   }
@@ -407,6 +407,8 @@ test('tax_rate_missing that only an unknown flag causes leaves a mixed voucher o
   assert.ok(JSON.stringify(other.rows).includes('tax_rate_missing'))
   const price = await mixed('80.00')
   assert.deepEqual(price.summary, [0, 1], 'the goods differ')
+  const answeredNo = await mixed('100.00', {}, { giftCard: false })
+  assert.deepEqual(answeredNo.summary, [0, 1], 'staff have said it is no card: its rate is missing whatever the flag says')
 })
 
 test('a provider that did not answer is retried, not failed', async () => {
