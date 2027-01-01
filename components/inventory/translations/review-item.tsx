@@ -334,7 +334,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
           {pictureTexts.outdated.length > 0 ? (
             <div role="alert" className="rounded-md border bg-warning-soft p-3 text-sm text-warning-ink">
               <ul className="space-y-2">
-                  {pictureTexts.outdated.map((each) => (
+                {pictureTexts.outdated.map((each) => (
                   <li key={each.key} className="space-y-1">
                     <p className="wrap-anywhere">
                       {each.name}: <q lang={locale}>{each.text}</q> was typed over a proposal that has {each.proposal === null ? 'gone' : 'changed'}. It is not applied, and approval waits until it is used or dropped.
@@ -348,9 +348,9 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
                       })}>Drop what was typed</Button>
                     </div>
                   </li>
-                  ))}
+                ))}
               </ul>
-          </div>
+            </div>
           ) : null}
         </section>
       ) : null}
