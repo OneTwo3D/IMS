@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PRODUCT_EDITOR_SWITCH_KEY } from '../settings'
 
@@ -33,16 +34,24 @@ export type TranslationConfig = {
 
 /** What is stored, or the names of what is missing. `unreadable`: reading it failed, which says nothing about what is stored; nothing may be sent then. */
 export async function getTranslationConfig(): Promise<{ ok: true; config: TranslationConfig } | { ok: false; missing: string[]; unreadable?: true }> {
+  const unread: string[] = []
   const read = async (key: string) => {
     try {
       return ((await getSettingValue(key)) ?? '').trim()
     } catch {
-      return '' // A value that cannot be decrypted is no value; the error could hold it.
+      // A failed read is not a missing value: where the row cannot be read either, that is what is said. Nothing of the error is kept, as it could hold the value.
+      try {
+        await db.setting.findUnique({ where: { key }, select: { key: true } })
+      } catch {
+        unread.push(key)
+      }
+      return '' // A value that cannot be decrypted is no value.
     }
   }
   const [apiKey, model, input, output] = await Promise.all(
     [TRANSLATION_API_KEY_KEY, TRANSLATION_MODEL_KEY, TRANSLATION_INPUT_PRICE_KEY, TRANSLATION_OUTPUT_PRICE_KEY].map(read),
   )
+  if (unread.length > 0) return { ok: false, missing: unread, unreadable: true }
   const price = (value: string) => AMOUNT.test(value) && Number(value) > 0
   const missing = [
     !apiKey && TRANSLATION_API_KEY_KEY, !model && TRANSLATION_MODEL_KEY, !price(input!) && TRANSLATION_INPUT_PRICE_KEY, !price(output!) && TRANSLATION_OUTPUT_PRICE_KEY,

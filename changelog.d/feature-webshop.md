@@ -253,3 +253,7 @@
 - A checkout sells a kit no further than the figure the IMS shows for it: parts lying in different warehouses, or an archived part, make no kit. Only warehouses synced to the shop count, what other baskets hold and what other lines of the basket need is taken off, and every shortage of a basket is named at once.
 - The publish bar names the product holding an address by name and SKU, the product editor orders variants like the other lists, the cart comparison shows a dash for an amount it cannot format, and a goods line added in an order edit is recorded as no gift card.
 - The webshop screens for staff (Webshop tab, product pickers, test quote, cart comparison) show a product name first with its SKU under it, list products by name, and show amounts as money, as the other screens do.
+
+### Product translation review (switched off)
+
+- The checks of a machine draft catch more added web addresses and unseen characters. A part refused before is asked again after the checks or the model change, and its finding says that it was not asked. A settings read that fails is no longer reported as a missing setting.

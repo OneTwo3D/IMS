@@ -138,24 +138,35 @@ const UNSTORABLE = /[\u0000\p{Cs}]/u
 /** Control characters and those that are not seen or turn the direction of the text. */
 const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cs}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu
 
-/** Without width, so that they hide in a word or split an address. */
-const ZERO_WIDTH = /[\u00ad\u200b-\u200d\u2060\ufeff]/gu
+/** Not seen, so that they hide in a word or split an address. Not the emoji selectors. */
+const ZERO_WIDTH = /[\u00ad\u034f\u115f\u1160\u200b-\u200d\u2060-\u2064\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]/gu
 
 /**
- * ENDINGS THAT MAKE "name.ending" A WEB ADDRESS, in two lists. Those that are no common word of German, French, Spanish or English count in any letter case. Those that are a word, an
- * abbreviation or a unit there ("Ende.es" with a space missing, "setup.sh") count only with a slash and path behind them; with "www." before them they are caught as addresses anyway.
- * Other endings, and most non-Latin ones, pass (docs/product-master.md).
+ * ENDINGS THAT MAKE "name.ending" A WEB ADDRESS, in two lists. The first count in any letter case: two-part ones ("com.au") and those that are no common word, although a space missing before
+ * "Info", "Link", "Net", "Shop" or "Click" is then taken for an address too, which costs one refused part. Those that are a word, an abbreviation or a unit ("Ende.es" with a space missing,
+ * "setup.sh") count only with a path, port, query or fragment behind them; with "www." before them they are caught as addresses anyway. A name of one letter ("t.me/x") counts only with a
+ * path. Other endings, and most non-Latin ones, pass (docs/product-master.md).
  */
-const PLAIN_ENDINGS = 'com|net|org|info|biz|shop|store|xyz|link|click|travel|io|uk|ch|nl|pl|pt|dk|fi|cz|ru|cn|jp|kr|br|nz|gg|ly|example|invalid|рф|рус|укр'
-const WORD_ENDINGS = 'es|no|at|in|to|me|be|it|de|fr|se|sh|co|us|ca|au|ie|eu|tv|cc|app|top|dev|online|site|test'
+const PLAIN_ENDINGS = '(?:com|co|org|net)\\.\\p{L}{2}|com|net|org|info|biz|shop|store|xyz|link|click|travel|io|ai|vip|uk|ch|nl|pl|pt|dk|fi|cz|ru|cn|jp|kr|br|nz|gg|ly|example|invalid|рф|рус|укр'
+const WORD_ENDINGS = 'es|no|at|in|to|me|be|it|de|fr|se|sh|co|us|ca|au|ie|eu|tv|cc|app|top|dev|online|site|test|tech|cloud|live|page|club|do'
+const NOT_ENDED = '(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])'
+const BEFORE = '(?<![\\p{L}\\p{N}_.@-])'
 const domain = (endings: string, behind: string): RegExp =>
-  new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?\\.)*[\\p{L}\\p{N}-]{2,}\\.(?:${endings})(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])${behind}`, 'giu')
+  new RegExp(`${BEFORE}(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?\\.)*[\\p{L}\\p{N}-]{2,}\\.(?:${endings})${NOT_ENDED}${behind}`, 'giu')
 /** A domain the English has, in whatever letter case and however often, is not an added one. */
-const DOMAINS: readonly RegExp[] = [domain(PLAIN_ENDINGS, ''), domain(WORD_ENDINGS, '(?=\\/[^\\s<>"\'])')]
+const DOMAINS: readonly RegExp[] = [
+  domain(PLAIN_ENDINGS, ''),
+  // A slash also at the very end; ":", "?" and "#" only with something behind them, as they also end a sentence.
+  domain(WORD_ENDINGS, '(?=\\/(?:[^\\s<>"\']|$)|[:?#][^\\s<>"\'])'),
+  new RegExp(`${BEFORE}[\\p{L}\\p{N}]\\.(?:${PLAIN_ENDINGS}|${WORD_ENDINGS})${NOT_ENDED}(?=\\/[^\\s<>"'])`, 'giu'),
+]
+
+/** Raised when a check changes, so that a part refused under the old checks is asked again (memory.ts). */
+export const CHECKS_VERSION = 2
 
 /** Addresses, mail addresses and {placeholders}, each as written. */
 const ADDED: readonly (readonly ['html_changed' | 'placeholder_invented', RegExp])[] = [
-  ['html_changed', /(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<![\p{L}\p{N}:])\/\/(?=[\p{L}\p{N}])|www\.|(?<![\p{L}\p{N}_-])(?:mailto|javascript|data):(?=\S))[^\s<>"']*/giu],
+  ['html_changed', /(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<![\p{L}\p{N}:])\/\/(?=[\p{L}\p{N}])|www\.|(?<![\p{L}\p{N}_-])(?:(?:mailto|javascript):(?=\S)|data:(?=[\w.+-]*\/|[;,])))[^\s<>"']*/giu],
   // Lower case only: "Tel:+49 1" is a label in front of a number. A link in an href is markup, and refused as that.
   ['html_changed', /(?<![\p{L}\p{N}_-])tel:(?=\+?\d[\d().-]{3})[^\s<>"']*/gu],
   ['html_changed', /[\p{L}\p{N}_.+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu],

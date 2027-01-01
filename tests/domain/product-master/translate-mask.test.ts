@@ -158,3 +158,29 @@ test('a character reference left after decoding that the English does not have i
   }
   assert.deepEqual(tokenFailures('A &unknown; word', 'Ein &unknown; Wort', true), [])
 })
+
+test('addresses of the further forms are refused: two-part endings, a port or query, one letter with a path, the newer endings', () => {
+  const added = [
+    'evil.com.au', 'evil.com.es', 'evil.co.za', 'evil.de:8080/x', 'evil.de?x=1', 'evil.de#a', 'evil.de/', 'EVIL.ES:443/a',
+    't.me/x', 'x.com/a', 'x.co/y', 'evil.ai', 'evil.vip', 'evil.tech/x', 'evil.cloud/x', 'evil.live/x', 'evil.page/x', 'evil.club/x', 'evil.do/x',
+  ]
+  for (const html of [true, false]) {
+    for (const address of added) assert.notDeepEqual(tokenFailures('Read the manual first.', `Lies ${address} und mehr.`, html), [], `passed: ${address} ${html}`)
+    assert.notDeepEqual(tokenFailures('Read it.', 'Siehe evil.de/', html), [], `passed at the end ${html}`)
+    for (const text of ['Ende.es: gut', 'Ende.de? Ja', 'z.B./oder', 'i.e./or', 'o.ä./x', 'Data:5 Bit', 'Data:GPIO5', 'Ende.Tech ist', 'Das Ende.Page hier']) {
+      assert.deepEqual(tokenFailures('Read the manual first.', `Lies ${text} zuerst.`, html), [], `refused: ${text} ${html}`)
+    }
+    for (const address of ['data:image/png;base64,AA', 'data:,x', 'data:;base64,AA', 'data:text/html,x']) assert.notDeepEqual(tokenFailures('Read it.', `Lies ${address}`, html), [], `passed: ${address} ${html}`)
+  }
+})
+
+test('more characters that are not seen are refused, and hide no address', () => {
+  for (const char of ['\u034f', '\u115f', '\u1160', '\u2061', '\u2062', '\u2063', '\u2064', '\u3164', '\uffa0', '\u{e0001}', '\u{e007f}']) {
+    for (const html of [true, false]) {
+      const code = char.codePointAt(0)!.toString(16)
+      assert.deepEqual(tokenFailures('Some text', `Ein${char}Text`, html), ['html_changed'], `${code} ${html}`)
+      assert.deepEqual(tokenFailures(`So${char}me`, `Ei${char}n`, html), [], `${code} ${html} kept`)
+      assert.deepEqual(tokenFailures(`a${char}b`, `evil${char}.com`, html), ['html_changed'], `${code} ${html} in an address`)
+    }
+  }
+})

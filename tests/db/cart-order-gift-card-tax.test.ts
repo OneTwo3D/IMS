@@ -423,7 +423,8 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const key = 'xero_store_credit_sold_account'
     const sales = (await db.setting.findUniqueOrThrow({ where: { key: 'xero_sales_account' } })).value
     const told = () => db.activityLog.findMany({ where: { action: 'cart_checkout_not_started_vat', entityId: { contains: 'gift_card' } } })
-    await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
+    // Only what this test writes is taken away again: another file's entries are not its own to delete.
+    const before = (await db.activityLog.findMany({ where: { action: 'cart_checkout_not_started_vat' }, select: { id: true } })).map((row) => row.id)
     try {
       for (const value of [null, sales]) {
         await db.setting.deleteMany({ where: { key } })
@@ -455,7 +456,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     } finally {
       await db.setting.upsert({ where: { key }, create: { key, value: '850' }, update: { value: '850' } })
       // The entry names no run: left here, it would be read by the next file on the same database.
-      await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
+      await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat', id: { notIn: before } } })
     }
   })
 

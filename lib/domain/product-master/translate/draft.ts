@@ -37,7 +37,8 @@ export const MIN_CALL_MS = 90_000
 
 type Field = QaField
 type Part = { field: Field; row?: number; where?: string; source: string; masked: string; tokens: Token[]; html: boolean; max: number }
-type Outcome = { masked: string } | { failed: QaCode }
+/** `remembered`: refused before, so not asked this time. */
+type Outcome = { masked: string } | { failed: QaCode; remembered?: true }
 type Failure = Extract<DraftResult, { ok: false }>
 
 const failure = (code: DraftFailureCode, message: string): Failure => ({ ok: false, code, message })
@@ -48,6 +49,8 @@ const DETAIL: Partial<Record<QaCode, string>> = {
   too_long: 'The translation is too long for the field. This part stays English.',
   empty: 'There was no translation. This part stays English.',
 }
+/** Said with a finding whose part was refused by an earlier draft: a draft asked for anew does ask it. */
+const NOT_ASKED = ' It was refused before and was not asked again this time.'
 /** The findings that belong to a part left in English, which its unchanged text still carries. */
 const KEPT_CODES = new Set<QaCode>(['placeholder_lost', 'placeholder_invented', 'html_changed', 'too_long', 'empty'])
 
@@ -214,8 +217,8 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   })
 
   // What was refused twice before is not paid for again, unless the draft is asked for anew.
-  const refusedBefore = fresh ? new Map<Part, string>() : await readRefusals(locale, todo)
-  for (const [part, code] of refusedBefore) outcomes.set(unitKey(part), { failed: code as QaCode })
+  const refusedBefore = fresh ? new Map<Part, string>() : await readRefusals(locale, configured.config.model, todo)
+  for (const [part, code] of refusedBefore) outcomes.set(unitKey(part), { failed: code as QaCode, remembered: true })
   const asked = todo.filter((part) => !refusedBefore.has(part))
 
   const call = paidCaller(client, configured.config, locale, { clock, timer, deadline, stop, onUnbooked })
@@ -237,13 +240,13 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   const take = async (part: Part, target: string | null): Promise<void> => {
     const refusal = target === null ? 'empty' : refusalOf(part, target)
     if (refusal) {
-      // Twice: remembered. Too long is not asked twice.
-      if (outcomes.has(unitKey(part))) await writeRefusal(locale, part, refusal)
+      // Twice: remembered. Too long is not asked twice. `empty` is a fault of the answer (also a part left out or given twice), not of the text.
+      if (refusal !== 'empty' && outcomes.has(unitKey(part))) await writeRefusal(locale, configured.config.model, part, refusal)
       outcomes.set(unitKey(part), { failed: refusal })
       return
     }
     outcomes.set(unitKey(part), { masked: target! })
-    if (fresh) await forgetRefusal(locale, part)
+    if (fresh) await forgetRefusal(locale, configured.config.model, part)
     const back = unmask(target!, part.tokens)
     if (back.ok && !(part.html && linksReordered(part.source, back.text)) && checkText({ source: part.source, target: back.text, locale, glossary: words, max: part.max }).length === 0) {
       await writeMemory(locale, [{ masked: part.masked, target: target! }])
@@ -273,7 +276,7 @@ export async function draftTranslation({ productId, locale, client, clock = () =
     const part = parts[piece]!
     const outcome = outcomes.get(unitKey(part))!
     if ('failed' in outcome) {
-      failed.push({ field: part.field, ...(part.row === undefined ? {} : { row: part.row }), code: outcome.failed, detail: `${part.where ? `${part.where}: ` : ''}${DETAIL[outcome.failed]!}` })
+      failed.push({ field: part.field, ...(part.row === undefined ? {} : { row: part.row }), code: outcome.failed, detail: `${part.where ? `${part.where}: ` : ''}${DETAIL[outcome.failed]!}${outcome.remembered ? NOT_ASKED : ''}` })
       return part.source
     }
     const back = unmask(outcome.masked, part.tokens)

@@ -653,11 +653,16 @@ test('machine draft of a translation', { skip }, async (t) => {
     const id = await product({ name: 'Locked fitting', description: long(3) })
     const { PRODUCT_TRANSLATE_LOCK_KEY } = await import('@/lib/db/advisory-locks')
     const service = fake()
+    const reported = new Promise<void>((resolve) => {
+      t.mock.method(console, 'error', (message: unknown) => {
+        if (String(message).includes('pinned connection')) resolve()
+      })
+    })
     const summary = await done(job([id], async (request) => {
       await db.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid::bigint = ${PRODUCT_TRANSLATE_LOCK_KEY}
         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
-      // Long enough for the lock's connection to report its end.
-      await pause(500)
+      // Until the lock's connection has reported its end.
+      await reported
       return service.client(request)
     }))
     assert.deepEqual([summary.stopped, summary.drafted, service.calls.length], ['lock_lost', 0, 1])
