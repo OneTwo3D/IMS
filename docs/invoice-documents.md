@@ -116,7 +116,7 @@ What the helper plugin reads from an order and sends and expects from IMS is pin
 ## IMS's own invoice PDF
 
 Switch `ims_invoice_pdf_enabled` (ADMIN, off by default, `npm run settings:set`). Off, everything above is unchanged. Turning it on records the
-start instant (`ims_invoice_pdf_started_at`). Credit notes are not affected: they stay Xero's PDF.
+start instant (`ims_invoice_pdf_started_at`). Credit notes have a switch of their own (below).
 
 **Which invoices.** Those posted at or after the start instant: for an invoice IMS posted, the time the post was confirmed; for one another
 system posted, its invoice date in Xero (a day, so the start day counts as after). Invoices posted before keep Xero's PDF. Once an order is
@@ -149,3 +149,32 @@ someone asks. **Before rolling back** to a release without the switch, turn that
 facts it was rendered from (retention: six years). After an erasure IMS keeps that version as issued, whatever the order or the entry then says;
 a missing or damaged file is rendered again from the stored facts only. A voided or deleted entry still withdraws it. If the customer was erased
 before IMS had made the invoice, none is made: the activity log says so once and nothing is retried.
+
+## IMS's own credit note PDF
+
+Switch `ims_credit_note_pdf_enabled` (ADMIN, off by default, `npm run settings:set`), independent of the invoice one. Off, nothing changes.
+Turning it on records the start instant (`ims_credit_note_pdf_started_at`). Credit notes posted at or after it are IMS's (for one another
+system posted, by its Xero date, a day), and so is a refund made after it that is not posted yet. Earlier ones keep today's behaviour. The
+mark is never taken back, and such a credit note never falls back to the ledger's PDF.
+
+**How it is made.** As the invoice is (above), from the posted credit note read back from Xero: straight after IMS posts it, and otherwise by
+the `invoice_documents` sweep, which also retries and rechecks it, whatever `invoice_documents_credit_notes_enabled` says. The document names
+the invoice it corrects. A product line is named by the order's line in the customer's wording, delivery and discount by the document, and
+anything else as "Adjustment": **no text a person typed for the refund, and not its reason, is printed**.
+
+**Nothing is stored** and the activity log warns, as for an invoice, when the entry's number, currency or total differ from what IMS sent to be
+posted (for one IMS did not post, from what the refund's lines come to), or what it states without VAT (a rounding line apart) differs from
+the refund; also for an order with store credit or without an invoice number. A credit note Xero refused is not posted, so there is never a
+customer document for it.
+
+**Staff.** The **PDF** link on the refund serves the stored document. Until there is one it shows a **Draft Credit Note** drawn from the queued
+payload or the refund, without the reason. That draft is not for the customer.
+
+**Refund e-mail.** The stored credit note is attached (whether or not documents are published to the shop); if there is none yet the e-mail goes
+without it. The e-mail never waits.
+
+**Versions, voiding, erasure** are as for the invoice.
+
+**Before switching on.** Set the `invoice_documents` cron and its sweep floor: without them a credit note that could not be made at posting is
+not tried again. The VAT sentences await the accountant. The Xero fields read from `CreditNotes/{id}` are assumed and still to be checked in a
+demo company. **Before rolling back** to a release without the switch, follow the invoice steps above.

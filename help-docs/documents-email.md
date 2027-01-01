@@ -85,6 +85,16 @@ An administrator can switch on IMS's own invoice PDF (off by default). Invoices 
 - A voided invoice's PDF is withdrawn. Free notes and terms written in one language only are not printed.
 - After a customer's data has been erased, an invoice already issued is kept as it was; if none had been made yet, none is made.
 
+### Credit note PDFs made by IMS from the posted entry
+
+An administrator can switch on IMS's own credit note PDF (off by default, separate from the invoice switch). Credit notes posted to the accounts from then on are made by IMS from the posted figures, in the order's language. Older ones stay as before.
+
+- The refund's **PDF** link shows the stored credit note. Until it is made, the link shows a **Draft Credit Note** for staff only. Do not send the draft to a customer.
+- The reason typed for the refund is not printed on the customer's credit note.
+- The refund e-mail carries the credit note if it is ready, and is sent without it otherwise.
+- If the posted figures differ from the refund, no PDF is made and the order's activity log shows a warning that says why.
+- A voided credit note's PDF is withdrawn.
+
 ## Document Types
 
 | Document | Notes |
