@@ -9,8 +9,9 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardFooter } from '@/components/ui/card'
 import { Alert } from '@/components/ui/alert'
 import { Loader2 } from 'lucide-react'
+import { destinationAfterLogin } from '@/lib/auth/return-path'
 
-export function TotpForm() {
+export function TotpForm({ returnPath }: { returnPath?: string | null }) {
   const router = useRouter()
   const { update } = useSession()
   const [code, setCode] = useState('')
@@ -43,9 +44,9 @@ export function TotpForm() {
     }
 
     // Update session with the server-issued TOTP verification token
-    await update({ totpVerified: true, _totpToken: data.totpToken })
+    const session = await update({ totpVerified: true, _totpToken: data.totpToken })
 
-    router.push('/dashboard')
+    router.push(destinationAfterLogin(returnPath, session?.user?.role))
     router.refresh()
   }
 

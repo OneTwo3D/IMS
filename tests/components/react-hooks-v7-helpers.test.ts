@@ -62,3 +62,10 @@ test('useNow renders a minute-resolution clock', () => {
   function Probe() { return createElement('span', null, String(useNow() % 60_000)) }
   assert.equal(renderToStaticMarkup(createElement(Probe)), '<span>0</span>')
 })
+
+test('a server-rendered page hands useNow its own render time, so hydration reads the same clock as the server', () => {
+  // renderToStaticMarkup reads the server snapshot, which is also what the browser's hydration pass reads.
+  const renderedAt = Date.UTC(2026, 10, 19, 12, 30, 59, 999)
+  function Probe() { return createElement('span', null, String(useNow(renderedAt))) }
+  assert.equal(renderToStaticMarkup(createElement(Probe)), `<span>${Date.UTC(2026, 10, 19, 12, 30, 0)}</span>`)
+})
