@@ -56,6 +56,7 @@ type Props = {
     taxCategory?: 'STANDARD' | 'REDUCED' | 'SECOND_REDUCED' | 'ZERO' | 'EXEMPT'
     stockUnit?: string
     oversellAllowed?: boolean
+    giftCard?: boolean
     active?: boolean
     lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
     leadTimeDays?: number | null
@@ -139,6 +140,8 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     lifecycleStatus:      defaultValues?.lifecycleStatus      ?? (defaultValues?.active === false ? 'ARCHIVED' : 'ACTIVE'),
     leadTimeDays:         defaultValues?.leadTimeDays != null ? String(defaultValues.leadTimeDays) : '',
   })
+  // The gift card box is saved only once it has been changed here, so saving something else never undoes a mark an order set meanwhile.
+  const [giftCard, setGiftCard] = useState({ ticked: defaultValues?.giftCard ?? false, touched: false })
 
 
   // A field's server error clears as soon as the user edits that field; a new
@@ -497,6 +500,28 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           onChange={(ev) => set('customsDescription', ev.target.value)}
           placeholder="Goods description for customs paperwork"
         />
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            id="giftCard"
+            name="giftCard"
+            checked={giftCard.ticked}
+            onChange={(ev) => setGiftCard({ ticked: ev.target.checked, touched: true })}
+            className="h-4 w-4"
+          />
+          <input type="hidden" name="giftCardTouched" value={giftCard.touched ? 'true' : 'false'} />
+          <Label htmlFor="giftCard" className="cursor-pointer">
+            Gift card
+          </Label>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          Selling a gift card is not a sale: the money is owed to its holder. New order lines for this product post to the gift card
+          liability account, with No VAT, instead of Sales. Changing the box on a variable product changes its variations too. Lines already
+          on orders are not changed. Saved only for users who may edit prices.
+        </p>
       </div>
 
       {/* Pricing — hidden for VARIABLE products (price comes from variants) */}

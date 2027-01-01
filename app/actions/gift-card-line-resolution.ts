@@ -6,6 +6,7 @@ import { logActivityInTransaction } from '@/lib/activity-log'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { rememberGiftCardProducts } from '@/lib/domain/sales/gift-card-product'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { readEuVatRegimeStamp } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { heldSalesInvoiceQueueWhere, isHeldSalesInvoicePayload } from '@/lib/connectors/woocommerce/sync/held-sales-invoice'
@@ -113,6 +114,10 @@ export async function resolveGiftCardLineAction(salesOrderId: string, externalLi
       })
       // The order line says so too (an answer is only taken while the shop's own flag is unreadable): sales reports read the line.
       await tx.salesOrderLine.updateMany({ where: { orderId: salesOrderId, externalLineItemId }, data: { giftCard: isGiftCard } })
+      if (isGiftCard) {
+        const answered = await tx.salesOrderLine.findMany({ where: { orderId: salesOrderId, externalLineItemId }, select: { productId: true } })
+        await rememberGiftCardProducts(tx, answered.map((line) => line.productId))
+      }
       await logActivityInTransaction(tx, {
         userId: session.user.id,
         entityType: 'SALES_ORDER',

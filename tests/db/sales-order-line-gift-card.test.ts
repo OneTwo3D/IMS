@@ -59,6 +59,7 @@ test('the backfill records the shop flag, and a clone and a draft edit keep it',
     assert.deepEqual(await flags(order.id), ['card:null', 'goods:null', 'goods:null'])
     assert.equal((await backfillGiftCardLines({ apply: true, fetch: shop, orderIds: ids })).written, 2)
     assert.deepEqual(await flags(order.id), ['card:true', 'goods:false', 'goods:null'])
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: card.id }, select: { giftCard: true } })).giftCard, true, 'the product is learned from the line')
 
     const clone = await cloneSalesOrder(order.id)
     assert.equal(clone.success, true, clone.error)

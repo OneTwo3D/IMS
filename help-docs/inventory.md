@@ -310,6 +310,16 @@ start and are unaffected; the editor lists them so you know the change will not 
 A product that appears in sales and purchase orders but is not tracked in stock. Use this for services, digital goods, or miscellaneous charges. To change it to or from Simple, see [Product Type Changes](#product-type-changes).
 
 
+## Gift Card Products
+
+The **Gift card** box on the product form says that the product is a gift card. Selling a gift card is not a sale: the money is owed to whoever holds the card. So every new order line for such a product is marked as a gift card, however the line is made (a new order, an order edit, a clone, a CSV order import, an exchange replacement or a WooCommerce import), and its sale posts to the gift card liability account with **No VAT** instead of Sales (see *Gift cards sold* in the Xero sync help). Choose a No VAT rate for such a line: a gift card line that carries VAT is not posted at all.
+
+- **Who can change it.** Users with the price permission (Admin, Manager, Finance), like the tax category. For other users a change to the box is not saved.
+- **How it gets ticked without you.** A WooCommerce order line that the shop flags as a gift card ticks the box on its product, unless someone here has unticked it. Products that had already sold such a line were ticked when this was introduced.
+- **Variations.** Each variation has its own box; nothing is read from the parent. Changing the box on a variable product changes all its variations. A variation added afterwards takes the parent's tick when the WooCommerce product sync creates it, or when a user with the price permission creates it (on the product form, with variant generation or by CSV import). For a user without the permission it is created unmarked, and the CSV import's row notes and the activity log say so: have someone tick it. Moving a product under another parent never changes its box.
+- **History is not rewritten.** Unticking or ticking the box changes no line that already says whether it is a gift card, and nothing already posted. A line on a confirmed order that says nothing stays as it is; editing a draft order marks its unmarked gift card lines.
+- **A line the shop says is not a gift card** stays an ordinary line, whatever the product says.
+
 ## Product Detail Page
 
 Click any product to open its detail page. From here you can:

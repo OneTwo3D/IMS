@@ -243,6 +243,7 @@ export default async function ProductDetailPage({
                 taxCategory: product.taxCategory,
                 stockUnit: product.stockUnit,
                 oversellAllowed: product.oversellAllowed,
+                giftCard: product.giftCard,
                 active: product.active,
                 lifecycleStatus: product.ownLifecycleStatus,
                 leadTimeDays: product.leadTimeDays,
