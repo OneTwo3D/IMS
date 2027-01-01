@@ -2392,10 +2392,11 @@ export function wcPinnedLedgerTotal(orderTotalForeign: Decimal, storeCreditForei
  * The gift card lines of a mapped order: the shop's flag, or an operator's answer where the shop does not say (gift-card-line-resolution.ts), or, where neither says, the product being a gift card (gift-card-product.ts). Such a line with no VAT is marked for No VAT
  * (`giftCardNoTax`) whatever zero rate WooCommerce named on it. Marked IN PLACE: the mapped objects carry identity other code keys on (the ambiguous-SKU set).
  */
-async function markWcGiftCardLines(wcOrderId: number | string, mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>): Promise<void> {
+async function markWcGiftCardLines(wcOrderId: number | string, mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>, options: { learnProducts?: boolean } = {}): Promise<void> {
   const answers = await loadGiftCardLineResolutions(db, await currentGiftCardStoreIdentity(), String(wcOrderId))
   const said = mappedLines.map((line) => line.giftCard ?? (line.externalLineItemId != null ? answers.get(line.externalLineItemId) : undefined))
-  await rememberGiftCardProducts(db, mappedLines.flatMap((line, index) => (said[index] === true ? [line.productId] : [])))
+  // Only the import itself writes: the shadow report and the held-invoice checks read through here and must change nothing.
+  if (options.learnProducts) await rememberGiftCardProducts(db, mappedLines.flatMap((line, index) => (said[index] === true ? [line.productId] : [])))
   const fromProduct = await withProductGiftCardMark(db, mappedLines.map((line, index) => ({ productId: line.productId, giftCard: said[index] })))
   for (const [index, line] of mappedLines.entries()) {
     const giftCard = fromProduct[index]!.giftCard ?? undefined
@@ -3986,7 +3987,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       ...(await mapWcLineItems(wcOrder.line_items, fxRate, readShopOrderLanguage(wcOrder.lang))),
       ...mapWcFeeLines(wcOrder.fee_lines),
     ]
-    await markWcGiftCardLines(wcOrder.id, mappedLines)
+    await markWcGiftCardLines(wcOrder.id, mappedLines, { learnProducts: true })
 
     // --- Per-line tax resolution --------------------------------------
     // 1. Where WC sent a per-line tax rate id, trust it (WC computed it

@@ -233,6 +233,11 @@ test('the WooCommerce import learns gift card products from the line flag and ma
     const products = await db.product.findMany({ where: { id: { in: [learned.id, denied.id] } }, select: { id: true, giftCard: true } })
     assert.equal(products.find((p) => p.id === learned.id)!.giftCard, true)
     assert.equal(products.find((p) => p.id === denied.id)!.giftCard, false, 'what staff said about the product stands')
+    // Only the import teaches a product: the shadow report reads the same shop order and must write nothing.
+    await db.product.update({ where: { id: learned.id }, data: { giftCard: null } })
+    const { buildShadowWcSalesInvoice } = await import('../../lib/connectors/woocommerce/sync/order-import')
+    await buildShadowWcSalesInvoice(link.orderId, order as never)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: learned.id }, select: { giftCard: true } })).giftCard, null)
   } finally {
     await db.salesOrder.update({ where: { id: link.orderId }, data: { status: 'CANCELLED' } })
     await db.warehouse.update({ where: { id: warehouse.id }, data: { active: false, availableForSale: false, syncToStore: false } })
