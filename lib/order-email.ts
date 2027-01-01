@@ -5,8 +5,6 @@ import { assertNoStoreCreditInvoiceDocument } from '@/lib/domain/accounting/stor
 import { renderEmailHtml } from '@/lib/email-template'
 import { loadCurrentCreditNotePdf, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
-import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
-import { readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
 import { isInvoiceDocumentPublishingEnabled } from '@/lib/domain/invoice-documents/publishing-switch'
 import { formatCountryDisplay } from '@/lib/countries'
 import {
@@ -529,7 +527,13 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
 
   // What was paid, VAT included: as recorded or as the shop stated it, else what the refund's lines come to. Unknown: the e-mail states no figure.
   const recorded = refund.paidGrossForeign ?? refund.statedGrossForeign ?? refund.storefrontAmountForeign
-  const gross = recorded ?? await readRefundGrossForeign(db, refundId, await readPostedInvoiceTaxCodes(db, orderId, so.accountingInvoiceId))
+  // Loaded only when a figure has to be recomputed: these modules reach the accounting side, and a static import of them from this file closes an import cycle (return hold -> storefront e-mail -> e-mail outbox -> here).
+  const recompute = async () => {
+    const { readRefundGrossForeign } = await import('@/lib/domain/sales/shop-refund-tasks')
+    const { readPostedInvoiceTaxCodes } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
+    return readRefundGrossForeign(db, refundId, await readPostedInvoiceTaxCodes(db, orderId, so.accountingInvoiceId))
+  }
+  const gross = recorded ?? await recompute()
   const items = refund.lines.flatMap((line) => {
     const ordered = so.lines.find((l) => l.id === line.salesOrderLineId)
     return ordered && line.lineKind === 'sale' && Number(line.qty) > 0 ? itemsOf([{ ...ordered, qty: line.qty }]) : []
