@@ -175,7 +175,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   })
 
   await t.test('a gift card bought with goods stays on No VAT', async () => {
-    const { order, payload, products } = await ordered({ country: 'DE', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] })
+    const { order, payload, products } = await ordered({ country: 'DE', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO', giftCard: true }, virtual: true }] })
     assert.deepEqual((order.euVatRegimeBasis as { giftCardProductIds?: string[] }).giftCardProductIds, [products[1]!.id])
     const card = payload.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax')
     assert.deepEqual(card.map((l) => [l.unitAmount, l.taxType, l.taxRateId]), [[25, 'NONE', undefined]])
@@ -655,7 +655,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       else await db.setting.deleteMany({ where: { key: 'xero_sync_sales_invoice_update' } })
       await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: await world.orderIds() } } })
     })
-    const giftCard: Spec = { country: 'DE', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] }
+    const giftCard: Spec = { country: 'DE', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO', giftCard: true }, virtual: true }] }
     for (const imported of [false, true]) {
       // The stamped path reads the regime settings through the edit's transaction, the importer's does not; a domestic order reads none.
       for (const [spec, route] of [[{ country: 'DE' }, 'scheme'], [giftCard, 'scheme'], [{ country: 'GB' }, undefined]] as Array<[Spec, string | undefined]>) {
@@ -1067,7 +1067,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
         // An amount with no order line is a card's only where every line of the order is one.
         if (goods && which === 'amount') continue
         const name = `${country} ${price} ${goods ? 'with goods, ' : ''}${which}`
-        const card = { price: goods ? '25.00' : price, product: { taxCategory: 'ZERO' }, virtual: true, quantity: 2 }
+        const card = { price: goods ? '25.00' : price, product: { taxCategory: 'ZERO', giftCard: true }, virtual: true, quantity: 2 }
         const { order, products } = await ordered({ country, items: goods ? [{ price }, card] : [card] })
         if (!goods) assert.equal(order.lines.length, 1, name)
         const line = order.lines.find((l) => l.productId === products.at(-1)!.id)!
@@ -1092,13 +1092,13 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   })
 
   await t.test('a gift card on an EU business order is given no VAT rate', async () => {
-    const { order, products } = await ordered({ country: 'DE', ...business('DE123456789'), items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] })
+    const { order, products } = await ordered({ country: 'DE', ...business('DE123456789'), items: [{}, { price: '25.00', product: { taxCategory: 'ZERO', giftCard: true }, virtual: true }] })
     assert.equal(order.lines.find((l) => l.productId === products[1]!.id)!.taxRateId, null)
   })
 
   await t.test('an order discount added by staff refuses their part refund that includes the gift card, and records nothing', async (t) => {
     await staffAtWork(t)
-    const { order, products } = await ordered({ country: 'GB', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] })
+    const { order, products } = await ordered({ country: 'GB', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO', giftCard: true }, virtual: true }] })
     // What saving the order with a discount in the edit form leaves on it.
     await db.salesOrder.update({ where: { id: order.id }, data: { discountAmount: '1.00' } })
     const card = order.lines.find((l) => l.productId === products[1]!.id)!

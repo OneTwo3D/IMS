@@ -90,7 +90,7 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
   async function postedOrder({ country, items, codes, deps: over = {}, patch = undefined, queuedOnly = false, giftCard = false }: Spec) {
     const bought = []
     for (const spec of items) bought.push({ ...(await item(spec.price, 1000)), quantity: spec.quantity })
-    const card = giftCard ? await item('25.00', 0, { taxCategory: 'ZERO' }) : null
+    const card = giftCard ? await item('25.00', 0, { taxCategory: 'ZERO', giftCard: true }) : null
     if (card) bought.push({ ...card, quantity: 1 })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
     const cart = await basket(bought.map((p) => ({ productId: p.id, quantity: p.quantity })), { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...(codes ? { codes } : {}), ...patch })

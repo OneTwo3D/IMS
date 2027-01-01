@@ -210,7 +210,7 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
 
   await t.test('virtual goods abroad and a gift card to the EU can be bought once sales across a border can be invoiced', async () => {
     const download = await item('10.00', 0)
-    const card = await item('25.00', 0, { taxCategory: 'ZERO' })
+    const card = await item('25.00', 0, { taxCategory: 'ZERO', giftCard: true })
     // To the US the duty is paid, and still no term: nothing is shipped.
     for (const [country, p] of [['CA', download], ['US', download], ['DE', card]] as const) {
       const cart = await basket([{ productId: p.id, quantity: 1 }], { shipTo: address(country), shippingOptionId: null, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null } })
