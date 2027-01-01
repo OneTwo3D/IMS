@@ -58,9 +58,9 @@ export const VAT_WORDING: Readonly<Record<Exclude<VatCase, 'uk'>, VatWording>> =
     },
     creditNote: {
       en: 'The goods were sold delivered duty paid (DDP).',
-      de: 'Die Waren wurden geliefert verzollt (DDP) verkauft.',
-      fr: 'Les marchandises ont été vendues rendu droits acquittés (DDP).',
-      es: 'Los bienes se vendieron con entrega con derechos pagados (DDP).',
+      de: 'Die Waren wurden mit der Lieferbedingung „geliefert verzollt“ (DDP) verkauft.',
+      fr: 'Les marchandises ont été vendues aux conditions « rendu droits acquittés » (DDP).',
+      es: 'Los bienes se vendieron en condiciones «entrega con derechos pagados» (DDP).',
     },
     sources: ['https://www.gov.uk/guidance/customs-valuation/incoterms (DDP: the seller clears the goods and pays the duties; import VAT is not named there)'],
   },
