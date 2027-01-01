@@ -276,6 +276,29 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     assert.equal(shopStatus(p), 'draft')
   })
 
+  // Where the webshop's own rules meet the switch-off: an Archived product somebody publishes in the shop again is not shown by the webshop at any moment, and the shop is switched off again.
+  await t.test('a republished Archived product stays off the webshop while the shop is switched off again', async () => {
+    const { SHOWN_TO_PUBLIC } = await import('@/lib/domain/product-master/copy/shown')
+    const { webshopStatus } = await import('@/lib/products/lifecycle')
+    const p = await simple()
+    await db.productPublication.create({ data: { productId: p.id, version: 1, snapshot: {}, snapshotHash: p.sku, publishedAt: new Date() } })
+    const shown = async () => (await db.product.count({ where: { AND: [{ id: p.id }, SHOWN_TO_PUBLIC] } })) === 1
+    assert.equal(await shown(), true, 'PRECONDITION')
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    changeByHand(p, 'publish')
+    await importShop(p)
+    const after = await row(p.id)
+    assert.deepEqual([after.lifecycleStatus, Boolean(webshopStatus(after).hidden), webshopStatus(after).sold, await shown()], ['ARCHIVED', true, false, false])
+    await drain()
+    assert.equal(shopStatus(p), 'draft', 'switched off in the shop again')
+    assert.deepEqual(putsTo(p), [{ status: 'draft' }, { status: 'draft' }])
+    // The publication itself is kept: Active shows the page again, unless a mark of the shop or of a person says otherwise.
+    await setStatus(p.id, 'ACTIVE')
+    assert.equal(await shown(), true)
+    await drain()
+  })
+
   await t.test('without an import, a hand publish seen at send time also ends the claim', async () => {
     const p = await simple()
     await setStatus(p.id, 'ARCHIVED')
