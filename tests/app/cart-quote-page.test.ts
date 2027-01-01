@@ -17,6 +17,10 @@ mock.module('next/navigation', {
 mock.module('next/link', {
   defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children),
 })
+// The menu's loading mark reads Next's link status, which the stand-in link above does not have.
+mock.module('@/components/layout/nav-pending', {
+  namedExports: { NavPending: () => null },
+})
 let engineReadFails = false
 let dutyStored = false
 let dutyUnreadable = false
@@ -154,7 +158,7 @@ test('reasons and trace codes are words; an unknown one is shown as it is', asyn
 
 test('money keeps every decimal and says when it is not known', async () => {
   const { money } = await texts()
-  assert.deepEqual([money('1234.5', 'GBP'), money('13.473', 'EUR'), money(null, 'GBP')], ['£1,234.50', '€13.473', 'not known'])
+  assert.deepEqual([money('1234.5', 'GBP'), money('13.473', 'EUR'), money(null, 'GBP')], ['£1,234.50', '13.473\u00a0€', 'not known'])
 })
 
 test('an older answer cannot replace a newer one', async () => {

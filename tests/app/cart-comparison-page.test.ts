@@ -21,6 +21,10 @@ mock.module('next/navigation', {
 mock.module('next/link', {
   defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children),
 })
+// The menu's loading mark reads Next's link status, which the stand-in link above does not have.
+mock.module('@/components/layout/nav-pending', {
+  namedExports: { NavPending: () => null },
+})
 mock.module('@/lib/domain/cart/settings', {
   namedExports: { isCartEngineEnabled: async () => { if (engineReadFails) throw new Error('setting read failed'); return engineOn } },
 })
