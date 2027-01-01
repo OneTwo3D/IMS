@@ -433,6 +433,12 @@ const handInput = (w: World, products: Array<{ id: string; sku: string }>, extra
   ...extra,
 })
 
+// What the Clone form sends for a gift card line: the source order, the line it continues, and no rate, so the card takes the No VAT rate.
+async function cloneInput(w: World, sourceId: string, header: Record<string, unknown>) {
+  const source = await w.db.salesOrderLine.findFirstOrThrow({ where: { orderId: sourceId } })
+  return handInput(w, [w.card], { ...header, isDraft: true, clonedFromOrderId: sourceId, lines: [{ orderLineId: source.id, productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60 }] })
+}
+
 async function orderLines(w: World, orderId: string) {
   const rows = await w.db.salesOrderLine.findMany({ where: { orderId }, select: { productId: true, taxRateId: true, taxForeign: true, totalForeign: true } })
   return Object.fromEntries(rows.map((r) => [r.productId === w.card.id ? 'card' : 'goods', { rate: r.taxRateId, vat: Number(r.taxForeign), net: Number(r.totalForeign) }]))
@@ -475,7 +481,7 @@ test('[gift card liability] a chosen rate stays, and with two No VAT rates nothi
 test('[gift card liability] a card added by an order edit, and a clone of a card that carried VAT, take the No VAT rate', SKIP, async (t) => {
   const w = await rig(t)
   const [noVat] = await noVatRates(t, w, ['No VAT'])
-  const { createSalesOrder, updateSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { createSalesOrder, updateSalesOrder } = await import('@/app/actions/sales')
   const header = { taxRateName: w.rate.name, taxRateValue: 0.2 }
   const created = await createSalesOrder(handInput(w, [w.goods], header) as never)
   assert.equal(created.success, true, created.error)
@@ -495,18 +501,18 @@ test('[gift card liability] a card added by an order edit, and a clone of a card
   const taxed = await createSalesOrder(handInput(w, [w.card], { ...header, isDraft: true, lines: [{ productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60, taxRateId: w.rate.id }] }) as never)
   assert.equal(taxed.success, true, taxed.error)
   w.orderIds.push(taxed.order!.id)
-  const clone = await cloneSalesOrder(taxed.order!.id)
+  const clone = await createSalesOrder(await cloneInput(w, taxed.order!.id, header) as never)
   assert.equal(clone.success, true, clone.error)
-  w.orderIds.push(clone.newId!)
-  assert.deepEqual((await orderLines(w, clone.newId!)).card, { rate: noVat, vat: 0, net: 60 })
-  const money = await w.db.salesOrder.findUniqueOrThrow({ where: { id: clone.newId! } })
+  w.orderIds.push(clone.order!.id)
+  assert.deepEqual((await orderLines(w, clone.order!.id)).card, { rate: noVat, vat: 0, net: 60 })
+  const money = await w.db.salesOrder.findUniqueOrThrow({ where: { id: clone.order!.id } })
   assert.deepEqual([money.subtotalForeign, money.taxForeign, money.totalForeign].map(Number), [60, 0, 60])
 })
 
 test('[gift card liability] a clone writes the replacement of a re-keyed No VAT rate, not the retired row', SKIP, async (t) => {
   const w = await rig(t)
   const [noVat] = await noVatRates(t, w, ['No VAT'])
-  const { createSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { createSalesOrder } = await import('@/app/actions/sales')
   const taxed = await createSalesOrder(handInput(w, [w.card], { taxRateName: w.rate.name, taxRateValue: 0.2, isDraft: true, lines: [{ productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60, taxRateId: w.rate.id }] }) as never)
   assert.equal(taxed.success, true, taxed.error)
   w.orderIds.push(taxed.order!.id)
@@ -518,8 +524,8 @@ test('[gift card liability] a clone writes the replacement of a re-keyed No VAT 
     await w.db.taxRate.updateMany({ where: { id: noVat }, data: { replacedById: null } })
     await w.db.taxRate.deleteMany({ where: { id: replacement.id } })
   })
-  const clone = await cloneSalesOrder(taxed.order!.id)
+  const clone = await createSalesOrder(await cloneInput(w, taxed.order!.id, { taxRateName: w.rate.name, taxRateValue: 0.2 }) as never)
   assert.equal(clone.success, true, clone.error)
-  w.orderIds.push(clone.newId!)
-  assert.equal((await orderLines(w, clone.newId!)).card!.rate, replacement.id)
+  w.orderIds.push(clone.order!.id)
+  assert.equal((await orderLines(w, clone.order!.id)).card!.rate, replacement.id)
 })

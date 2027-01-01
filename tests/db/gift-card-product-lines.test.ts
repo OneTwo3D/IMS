@@ -101,9 +101,14 @@ test('new, edited and cloned lines of a gift card product are marked; other line
     assert.equal((await db.salesOrderLine.count({ where: { orderId: confirmed, productId: goods.id, giftCard: null } })), 1, 'the continued line is left alone')
 
     // A clone is a new document: a line that says nothing takes the product's fact.
-    const clone = await actions.cloneSalesOrder(confirmed)
-    assert.equal(clone.success, true, clone.error)
-    ids.push(clone.newId!)
+    const sourceLines = await db.salesOrderLine.findMany({ where: { orderId: confirmed }, orderBy: { id: 'asc' } })
+    const copied = await actions.createSalesOrder({
+      ...input([], true), clonedFromOrderId: confirmed,
+      lines: sourceLines.map((l) => ({ ...line({ id: l.productId!, sku: l.sku! }), orderLineId: l.id })),
+    } as never)
+    assert.equal(copied.success, true, copied.error)
+    const clone = { newId: copied.order!.id }
+    ids.push(clone.newId)
     assert.equal((await db.salesOrderLine.count({ where: { orderId: clone.newId!, productId: goods.id, giftCard: true } })), 1)
     assert.equal((await db.salesOrderLine.count({ where: { orderId: clone.newId!, productId: denied.id, giftCard: null } })), 1)
   } finally {

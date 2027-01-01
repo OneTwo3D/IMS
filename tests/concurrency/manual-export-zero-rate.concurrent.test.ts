@@ -368,7 +368,7 @@ test('a manual draft blocked from the full edit cannot move country on the addre
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()
   t.after(() => w.teardown())
-  const { addPayment, deletePayment, generateInvoiceNumber, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { addPayment, deletePayment, generateInvoiceNumber, createSalesOrder } = await import('@/app/actions/sales')
   const paid = await draftOrder(w, 'US')
   const payment = await addPayment({ orderId: paid, amount: 10, currency: 'GBP' })
   assert.equal(payment.success, true, payment.error)
@@ -388,10 +388,11 @@ test('a manual draft blocked from the full edit cannot move country on the addre
   const removed = await deletePayment(paymentId, paid)
   assert.equal(removed.success, true, removed.success ? '' : removed.error)
   assert.equal(await fullEditTo(w, paid, 'GB'), w.rates.gbStandard.id)
-  const clone = await cloneSalesOrder(numbered)
+  // The clone: the New Order form pre-filled from the blocked order and saved as a draft.
+  const clone = await createSalesOrder({ customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: addr('US'), shippingAddress: addr('US'), pricesIncludeVat: false, isDraft: true, lines: [goods(w, 'standard')], clonedFromOrderId: numbered } as never)
   assert.equal(clone.success, true, clone.error)
-  w.orderIds.push(clone.newId!)
-  assert.equal(await fullEditTo(w, clone.newId!, 'GB'), w.rates.gbStandard.id)
+  w.orderIds.push(clone.order!.id)
+  assert.equal(await fullEditTo(w, clone.order!.id, 'GB'), w.rates.gbStandard.id)
   // A shop order's rates come from the shop: unchanged, blocked or not.
   const shop = await draftOrder(w, 'US')
   await generateInvoiceNumber(shop)

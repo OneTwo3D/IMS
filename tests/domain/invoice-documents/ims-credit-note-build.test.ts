@@ -161,3 +161,17 @@ test('a product whose name begins with "Rounding" is a product, and only the wri
   assert.ok(invoice.ok, invoice.ok ? '' : invoice.reason)
   assert.equal(invoice.input.lines[0].kind, 'item')
 })
+
+test('a credit note names a refunded fee after its order line\'s kind, and keeps what it printed where no order line is linked', () => {
+  const fee = (wclcFeeKind: string | null) => ({ sku: null, description: 'Shop fee wording', customerDescription: null, wclcFeeKind, productId: null, externalLineItemId: null })
+  const doc = posted({ lines: [line({ description: 'Goodwill: Shop fee wording', itemCode: '' })] })
+  const refunded = (orderLine: ReturnType<typeof fee> | null) => built(doc, order({ refundLines: [{ description: 'Goodwill: Shop fee wording', lineKind: 'sale', orderLine }] }))
+  for (const kind of ['duty_flat', 'uhf', 'duty_fee'] as const) {
+    const input = refunded(fee(kind))
+    assert.equal(input.lines[0]!.feeKind, kind)
+    assert.equal(input.lines[0]!.notGoods, true)
+    assert.deepEqual(input.totals, refunded(fee(null)).totals)
+  }
+  assert.deepEqual([refunded(fee(null)).lines[0]!.feeKind, refunded(fee(null)).lines[0]!.description], [undefined, 'Shop fee wording'])
+  assert.deepEqual([refunded(null).lines[0]!.kind, refunded(null).lines[0]!.feeKind], ['adjustment', undefined])
+})

@@ -742,7 +742,7 @@ test('[erasure] a manual order cannot be created for, or cloned from, an erased 
     }
     await fx.cleanup()
   })
-  const { createSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { createSalesOrder } = await import('@/app/actions/sales')
   const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   const { ANONYMISED_CUSTOMER_LINK_REFUSAL } = await import('@/lib/domain/erasure/customer-link')
 
@@ -774,7 +774,7 @@ test('[erasure] a manual order cannot be created for, or cloned from, an erased 
 
   // A DIRECT create on the now-erased customer is refused the same way, and so is a clone of one of its orders.
   assert.deepEqual(await createSalesOrder(manualOrder(fx.customerId, 'Direct Person')), { success: false, error: ANONYMISED_CUSTOMER_LINK_REFUSAL })
-  const cloned = await cloneSalesOrder(ok.order!.id)
+  const cloned = await createSalesOrder({ ...manualOrder(fx.customerId, 'Direct Person'), clonedFromOrderId: ok.order!.id })
   assert.equal(cloned.success, false)
   assert.equal(cloned.error, ANONYMISED_CUSTOMER_LINK_REFUSAL)
   assert.equal(await db.salesOrder.count({ where: { customerName: 'Direct Person' } }), 0)

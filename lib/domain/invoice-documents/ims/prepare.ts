@@ -10,6 +10,7 @@ import { renderCustomerDocumentPdf, type DocumentLook } from '@/lib/domain/custo
 import type { CustomerDocumentInput } from '@/lib/domain/customer-documents/model'
 import { storeCreditBlock } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { withProductGiftCardMark } from '@/lib/domain/sales/gift-card-product'
 import { predictedPostedTotal, schemePostedPayloadLines, type PostedPayloadLine } from '@/lib/domain/sales/credit-note-document'
 import { getBranding, loadLogoBuffer, type Branding } from '@/lib/pdf'
 import { expectedInvoiceGross } from '../order-evidence'
@@ -37,7 +38,7 @@ export type ImsPreparation =
   | { kind: 'wait'; reason: string }
 
 async function loadOrder(orderId: string) {
-  return db.salesOrder.findUniqueOrThrow({
+  const order = await db.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
     select: {
       ...IMS_ORDER_EVIDENCE_SELECT,
@@ -45,9 +46,11 @@ async function loadOrder(orderId: string) {
       accountingInvoiceId: true,
       erasedAt: true, customer: { select: { gdprAnonymisedAt: true } },
       euVatRegime: true, euVatLineAccount: true, euVatRegimeBasis: true,
-      lines: { select: { id: true, sku: true, description: true, customerDescription: true, wclcFeeKind: true }, orderBy: { id: 'asc' } },
+      lines: { select: { id: true, sku: true, description: true, customerDescription: true, wclcFeeKind: true, productId: true, externalLineItemId: true, giftCard: true }, orderBy: { id: 'asc' } },
     },
   })
+  // A line that does not say whether it sold a gift card takes its product's mark, as a new line does.
+  return { ...order, lines: await withProductGiftCardMark(db, order.lines) }
 }
 
 function sellerFrom(branding: Branding, country: string, addressLines: string[]): CustomerDocumentInput['seller'] {

@@ -142,7 +142,7 @@ Quantity is not affected by any of this -- a returned unit is a returned unit wh
 
 ## Incoming Purchase Orders
 
-The next five open purchase orders that have stock on the way, soonest expected delivery first, each with its supplier, number of lines, total and expected delivery date. A date in the past is marked **(late)** in red, one within three days is shown in orange, and an order with no date shows **No ETA**. **View all** opens the purchase order list. Shipped orders stay on this card until they are received.
+The next five open purchase orders that have stock on the way, soonest expected delivery first, each with its supplier, number of lines, total and expected delivery date. A date in the past is marked **(late)** in red, one within three days is shown in orange, and an order with no date shows **No ETA**. **View all** opens the purchase order list. Shipped orders stay on this card until they are received. Archived orders are not shown, as on the **Open POs** tile.
 
 
 ## Operational tiles

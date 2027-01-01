@@ -1,10 +1,13 @@
 'use client'
 
 import { useState } from 'react'
+import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { Plus } from 'lucide-react'
+import { AlertTriangle, Plus } from 'lucide-react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import type { SoListResult } from '@/app/actions/sales'
+import type { SoDetail, SoListResult } from '@/app/actions/sales'
+import type { PickerProduct } from '@/app/actions/product-picker'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CustomerRow } from '@/app/actions/customers'
@@ -35,19 +38,26 @@ type Props = {
   companyHomeCountry?: string | null
   /** From the customer page's "New order": open the order form with this customer chosen. */
   newOrderFor?: string
+  /** From an order's Clone: open the order form pre-filled, or say why it cannot be. */
+  clone?: CloneSource
 }
 
-export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns, newOrderFor }: Props) {
+export type CloneSource =
+  | { order: SoDetail; products: PickerProduct[]; stockLevels: Record<string, Record<string, StockLevelEntry>>; avgCogs: Record<string, number> | null }
+  | { refusal: string; sourceId?: string }
+
+export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns, newOrderFor, clone }: Props) {
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
-  const [showCreate, setShowCreate] = useState(newOrderFor !== undefined)
+  const copy = clone && 'order' in clone ? clone : undefined
+  const [showCreate, setShowCreate] = useState(newOrderFor !== undefined || copy !== undefined)
   // The top-bar search's "New sales order" (?create=1); read from the address so it also works when already here.
   const openCreate = useSearchParams().get('create') === '1'
 
   function closeCreate() {
     setShowCreate(false)
     // Drop the parameter, so a reload or "New Order" starts empty.
-    if (newOrderFor !== undefined || openCreate) router.replace('/sales')
+    if (newOrderFor !== undefined || clone !== undefined || openCreate) router.replace('/sales')
   }
 
   const currencySymbols: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
@@ -66,16 +76,28 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
           </Button>
         </div>
       </div>
+      {clone && 'refusal' in clone && (
+        <Alert className="border-transparent bg-warning-soft text-warning-ink">
+          <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+          <AlertDescription className="text-warning-ink">
+            {clone.refusal}{' '}
+            {clone.sourceId && <Link href={`/sales/${clone.sourceId}`} className="font-medium underline">Back to the order</Link>}
+          </AlertDescription>
+        </Alert>
+      )}
       <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
       {(showCreate || openCreate) && (
         <SoFormDialog
+          key={copy?.order.id ?? 'new'}
+          cloneFrom={copy?.order}
+          lineProducts={copy?.products}
           warehouses={warehouses}
           allocatableWarehouseIds={allocatableWarehouseIds}
           currencies={currencies}
           taxRates={taxRates}
           customers={customers}
-          stockLevels={stockLevels}
-          avgCogs={avgCogs}
+          stockLevels={copy ? copy.stockLevels : stockLevels}
+          avgCogs={copy ? copy.avgCogs : avgCogs}
           users={users}
           currentUserName={currentUserName}
           companyHomeCountry={companyHomeCountry}

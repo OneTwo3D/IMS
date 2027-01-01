@@ -31,7 +31,7 @@ test('the backfill records the shop flag, and a clone and a draft edit keep it',
   config({ quiet: true })
   const { db } = await import('../../lib/db')
   const { backfillGiftCardLines } = await import('../../lib/connectors/woocommerce/sync/gift-card-line-backfill')
-  const { cloneSalesOrder, updateSalesOrder } = await import('../../app/actions/sales')
+  const { createSalesOrder, updateSalesOrder } = await import('../../app/actions/sales')
   const run = randomUUID().slice(0, 8)
   const card = await db.product.create({ data: { sku: `GC-${run}`, name: `Card ${run}`, type: 'NON_INVENTORY' } })
   const goods = await db.product.create({ data: { sku: `GD-${run}`, name: `Goods ${run}` } })
@@ -61,9 +61,15 @@ test('the backfill records the shop flag, and a clone and a draft edit keep it',
     assert.deepEqual(await flags(order.id), ['card:true', 'goods:false', 'goods:null'])
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: card.id }, select: { giftCard: true } })).giftCard, true, 'the product is learned from the line')
 
-    const clone = await cloneSalesOrder(order.id)
-    assert.equal(clone.success, true, clone.error)
-    ids.push(clone.newId!)
+    // What the Clone form sends: the source order, and each line naming the one it continues.
+    const sourceLines = await db.salesOrderLine.findMany({ where: { orderId: order.id }, orderBy: { id: 'asc' } })
+    const copied = await createSalesOrder({
+      customerName: `Cards ${run}`, currency: 'GBP', shippingForeign: 0, isDraft: true, clonedFromOrderId: order.id,
+      lines: sourceLines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: 1, unitPriceForeign: 10, discountAmount: 0 })),
+    } as never)
+    assert.equal(copied.success, true, copied.error)
+    const clone = { newId: copied.order!.id }
+    ids.push(clone.newId)
     assert.deepEqual(await flags(clone.newId!), ['card:true', 'goods:false', 'goods:null'])
 
     // The draft edit rewrites the rows.

@@ -2,7 +2,8 @@
 
 import { orderMarginPercent } from '@/lib/domain/sales/order-margin'
 import type { FigureOrder } from '@/lib/domain/sales/order-figures'
-import { carriedCustomerWording, withCarriedWording } from '@/lib/domain/sales/line-wording'
+import { carriedCustomerWording, isSameOrderCustomer, withCarriedWording } from '@/lib/domain/sales/line-wording'
+import { ERASED_ORDER_CLONE_REFUSAL } from '@/lib/domain/sales/clone-order'
 import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
 import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
 import { readOrderStoreCredit, readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
@@ -24,7 +25,7 @@ import { appendShortfallCleared } from '@/lib/domain/accounting/payment-removal-
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { wcLinesAtEdit } from '@/lib/connectors/woocommerce/sync/wc-seen-lines'
-import { lockOrderNamedTaxRate, resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
+import { lockOrderNamedTaxRate, resolveLinesTaxRates } from '@/lib/tax/writable-tax-rate'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { revalidatePath } from 'next/cache'
@@ -429,6 +430,8 @@ export type WooDutyTaxMirror = {
 export type SoDetail = SoRow & {
   /** The order's language from the shop ("de"); null or "en" reads as English. */
   language?: string | null
+  /** The order's personal data was erased: it cannot be cloned. */
+  erased?: boolean
   /** True for an order that came from a storefront: it has a link that was not joined by hand. */
   shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
@@ -569,6 +572,11 @@ export type CreateSoInput = {
    */
   isQuote?: boolean
   quoteValidUntil?: string
+  /**
+   * A new order only: the order the form was pre-filled from (Clone). Nothing of its figures is read: an erased source is refused, and its order
+   * language, customer wording and gift card marks are carried to the lines that continue it (a line names the source line in `orderLineId`).
+   */
+  clonedFromOrderId?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,6 +1175,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       discountTaxSplit: true,
       billingAddress: true,
       shippingAddress: true,
+      erasedAt: true,
       iossNumber: true,
       deliveryTerm: true,
       language: true,
@@ -1324,6 +1333,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     noRefundClose,
     customerId: so.customerId,
     language: so.language ?? null,
+    erased: so.erasedAt != null,
     updatedAt: so.updatedAt.toISOString(),
     discountTaxSplit: parseDiscountTaxSplit(so.discountTaxSplit),
     billingAddress: so.billingAddress,
@@ -1727,6 +1737,8 @@ export async function checkSalesOrderDraft(input: CreateSoInput): Promise<{ erro
   return prepared.ok ? {} : { error: prepared.error }
 }
 
+const CLONE_SOURCE_GONE = 'The order being cloned no longer exists. Nothing was created.'
+
 export async function createSalesOrder(input: CreateSoInput): Promise<CreateSalesOrderResult> {
   try {
     await requirePermission('sales.create')
@@ -1744,7 +1756,20 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
       if (existing) return { success: false, error: `Order ${externalOrderNumber} already exists` }
     }
 
-    const prepared = await prepareSalesOrderWrite(input, { liveOrder: !input.isDraft, manualOrder: true })
+    const cloneSource = input.clonedFromOrderId === undefined ? null : await db.salesOrder.findUnique({
+      where: { id: String(input.clonedFromOrderId) },
+      select: {
+        id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, customerEmail: true, language: true,
+        lines: { select: { id: true, productId: true, description: true, customerDescription: true, giftCard: true, taxForeign: true }, orderBy: { id: 'asc' } },
+      },
+    })
+    if (input.clonedFromOrderId !== undefined && !cloneSource) return { success: false, error: CLONE_SOURCE_GONE }
+    // The source line each new line continues, if any (a line added in the form continues none).
+    const continuedLines = cloneSource
+      ? matchContinuedOrderLines(cloneSource.lines, input.lines).map((lineId) => cloneSource.lines.find((l) => l.id === lineId))
+      : undefined
+
+    const prepared = await prepareSalesOrderWrite(input, { liveOrder: !input.isDraft, manualOrder: true, continuedLines })
     if (!prepared.ok) return { success: false, error: prepared.error }
     const { orderDefaultRate } = prepared
     const lineData = prepared.model.lines
@@ -1771,6 +1796,15 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
         })
         if (existing) throw new Error(`Order ${externalOrderNumber} already exists`)
       }
+      // A clone copies the source order's identity fields, which the form read earlier. Customer lock first (the erasure's order), then the
+      // source order's; an erased source order is refused, never copied.
+      if (cloneSource) {
+        await lockCustomerForOrderLink(tx, input.customerId)
+        await lockSalesOrder(tx, cloneSource.id)
+        const sourceNow = await tx.salesOrder.findUnique({ where: { id: cloneSource.id }, select: { erasedAt: true } })
+        if (sourceNow?.erasedAt) throw new CustomerAnonymisedError(ERASED_ORDER_CLONE_REFUSAL)
+        if (!sourceNow) throw new Error(CLONE_SOURCE_GONE)
+      }
 
       // The rates this order rests on are locked FIRST, in one statement in id order (the lock order of lib/tax/writable-tax-rate.ts): the lines' rates and the ACTIVE rate the header names (the tax
       // import's deactivateAbsent re-counts the orders naming a rate under FOR UPDATE). A rate that was found active above and is gone now was deactivated in between: this throws, and the order is
@@ -1778,7 +1812,11 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
       await lockOrderNamedTaxRate(tx, prepared.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: orderDefaultRate === null })
       // A supplied rate id that a tax re-key retired is resolved to its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts), under the row share lock the apply waits on.
       await resolveLinesTaxRates(tx, lineData)
-      const markedLines = await withProductGiftCardMark(tx, lineData)
+      const markedLines = await withProductGiftCardMark(tx, continuedLines
+        ? lineData.map((l, index) => ({ ...l, giftCard: continuedLines[index]?.giftCard ?? null }))
+        : lineData)
+      // A clone for the same customer keeps the order language and the customer's own wording of the lines it continues.
+      const sameCustomer = cloneSource !== null && isSameOrderCustomer(cloneSource, input)
       // An erased customer is never linked to a new order (lock + re-read; see lib/domain/erasure/customer-link.ts).
       await lockCustomerForOrderLink(tx, input.customerId)
       return tx.salesOrder.create({
@@ -1791,8 +1829,9 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
           customerId: input.customerId || null,
           taxRateName: prepared.taxRateName,
           ...salesOrderHeaderData(input, prepared),
+          ...(sameCustomer && cloneSource.language ? { language: cloneSource.language } : {}),
           // A line written outside the storefront import records NO coupon part (0, never NULL: NULL reads as "the whole discount is the coupon's"), so its hand discount stays netted.
-          lines: { create: markedLines.map((l) => ({ ...l, couponDiscountAmount: 0 })) },
+          lines: { create: markedLines.map((l) => ({ ...(sameCustomer ? withCarriedWording(cloneSource.lines, l) : l), couponDiscountAmount: 0 })) },
         },
         select: SO_SELECT,
       }).then(async (written) => {
@@ -1852,11 +1891,12 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: so.id,
-      action: 'created',
+      action: cloneSource ? 'cloned' : 'created',
       tag: 'sales',
       level: 'INFO',
-      description: quote.isQuote ? `Created quote ${mapped.displayOrderNumber} (valid until ${quote.quoteValidUntil})` : `Created sales order ${mapped.displayOrderNumber}`,
-      metadata: { orderNumber: mapped.displayOrderNumber, totalBase: mapped.totalBase, currency: mapped.currency, ...(quote.isQuote ? { quote: true, quoteValidUntil: quote.quoteValidUntil } : {}) },
+      description: (quote.isQuote ? `Created quote ${mapped.displayOrderNumber} (valid until ${quote.quoteValidUntil})` : `Created sales order ${mapped.displayOrderNumber}`)
+        + (cloneSource ? `, cloned from ${getSalesOrderReference(cloneSource)}` : ''),
+      metadata: { orderNumber: mapped.displayOrderNumber, totalBase: mapped.totalBase, currency: mapped.currency, ...(quote.isQuote ? { quote: true, quoteValidUntil: quote.quoteValidUntil } : {}), ...(cloneSource ? { sourceOrderId: cloneSource.id, sourceOrderNumber: getSalesOrderReference(cloneSource) } : {}) },
     })
     return postCommitWarnings.length > 0 ? { success: true, order: mapped, postCommitWarnings } : { success: true, order: mapped }
   } catch (e) {
@@ -2311,10 +2351,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
 function destinationChangeWayOut(gate: SalesOrderEditInput): string {
   const block = resolveSalesOrderEditBlock(gate)
   if (!block) return 'Change the country with Edit order, which chooses the rates again.'
-  const clone = 'Clone the order (More actions) and change the country on the copy with Edit order.'
   // Offered only when the payment is all that stands in the way.
   const paymentOnly = block.code === 'PAYMENT' && (gate.payments ?? 0) > 0 && !resolveSalesOrderEditBlock({ ...gate, payments: 0, paid: false })
-  const way = paymentOnly ? `Remove the payment (Payments, on this page), then use Edit order; or ${clone.charAt(0).toLowerCase()}${clone.slice(1)}` : clone
+  const way = paymentOnly
+    ? 'Remove the payment (Payments, on this page), then use Edit order; or clone the order (More actions) and change the country on the copy with Edit order.'
+    : 'Clone the order (More actions) and change the country on the copy with Edit order.'
   return `Edit order is not available: ${block.reason} ${way}`
 }
 
@@ -5952,146 +5993,8 @@ export async function retryRefundAccounting(
 }
 
 // ---------------------------------------------------------------------------
-// Clone, Delete, Mark Paid, Update Notes
+// Delete, Mark Paid, Update Notes
 // ---------------------------------------------------------------------------
-
-export async function cloneSalesOrder(id: string): Promise<{ success: boolean; newId?: string; error?: string }> {
-  try {
-    await requirePermission('sales.create')
-    const so = await db.salesOrder.findUnique({
-      where: { id },
-      include: { lines: true, shoppingLinks: { select: { connector: true, handLinked: true } } },
-    })
-    if (!so) return { success: false, error: 'Order not found' }
-    // The clone copies the amounts as stored, so its flag is the BASIS those amounts are stored in (storedAmountsIncludeVat): net for a WooCommerce source whatever
-    // its display flag says, the order's own flag otherwise.
-
-    let ref = ''
-    // A CLONE IS A NEW DOCUMENT: its rate is the table rate NOW (as createSalesOrder), never the source order's (which may be a legacy typed or 1:1 rate), and every base amount is
-    // recomputed from the foreign amounts at that rate with the same rounding the draft re-pricing uses (nothing is copied from the source's base fields). A currency with no rate
-    // refuses (the central lookup's "Missing <base> FX rate ..."); the base currency is 1.
-    const fxRate = await resolveFxRateToBase(db, so.currency, await getBaseCurrencyCode(), new Date())
-    // A gift card line that carries VAT is copied on the No VAT rate (lib/tax/gift-card-no-vat-rate.ts), which the operator can change on the draft.
-    const cardVatRate = (await withProductGiftCardMark(db, so.lines)).some((l) => l.giftCard === true && Number(l.taxForeign) > 0)
-      ? findNoVatRate((await db.taxRate.findMany({ where: { active: true }, include: { components: { where: { active: true } } } }))
-        .map((row) => ({ ...row, rate: Number(row.rate), components: row.components.map((c) => ({ ...c, rate: Number(c.rate) })) }))).rate?.id ?? null
-      : null
-    const cloneNameWasActive = so.taxRateName ? (await db.taxRate.findFirst({ where: { name: so.taxRateName, active: true }, select: { id: true } })) !== null : false
-    // Numbered in a transaction of its own, committed first (see createSalesOrder); a failed clone leaves a gap.
-    const clone = await retryWhenNumberTaken(async () => {
-    ref = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'sales_order', { fallbackPrefix: 'SO-' })
-    return db.$transaction(async (tx) => {
-    await claimDocumentNumber(tx, 'sales_order', ref)
-    // A clone copies the source order's customer link AND its identity fields. Customer lock first (the erasure's order), then
-    // the source order's lock; an erased customer or an erased source order is refused, never copied.
-    await lockCustomerForOrderLink(tx, so.customerId)
-    await lockSalesOrder(tx, id)
-    const sourceNow = await tx.salesOrder.findUnique({ where: { id }, select: { erasedAt: true } })
-    if (sourceNow?.erasedAt) throw new CustomerAnonymisedError('This order\'s personal data was erased and it cannot be cloned; create a new order.')
-    // A cloned line's rate that a tax re-key retired follows its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts).
-    // The clone names the source order's rate (the header name is copied): the line rates and the active named rate are locked together, in id order, BEFORE the lines are resolved. A name that had
-    // an active rate when the clone started and has none now was deactivated in between: the clone is refused (NamedTaxRateGoneError), never saved naming it.
-    await lockOrderNamedTaxRate(tx, so.taxRateName, { lineRateIds: [...so.lines.map((l) => l.taxRateId), cardVatRate], allowMissing: !cloneNameWasActive })
-    // The gift card line's No VAT rate is resolved with them: it was looked up before the lock.
-    const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId).concat(cardVatRate))
-    // A clone is numbered like any manual order. It has always started from "SO-" whatever the configured prefix, so the default keeps doing that; a pattern set in Settings applies to it like to every other manual order.
-    // The price stays as typed and the card's VAT is dropped: on prices that include VAT the line's net becomes the price and the order total stays.
-    const inclVat = storedAmountsIncludeVat(so)
-    let cardVat = toDecimal(0)
-    const clonedLines = (await withProductGiftCardMark(tx, so.lines)).map((l) => {
-      if (!cardVatRate || l.giftCard !== true || !(Number(l.taxForeign) > 0)) return l
-      cardVat = cardVat.add(toDecimal(l.taxForeign))
-      return { ...l, taxRateId: cardVatRate, taxForeign: toDecimal(0), totalForeign: inclVat ? toDecimal(l.totalForeign).add(toDecimal(l.taxForeign)) : l.totalForeign }
-    })
-    const subtotalForeign = inclVat ? toDecimal(so.subtotalForeign).add(cardVat) : toDecimal(so.subtotalForeign)
-    const taxForeign = toDecimal(so.taxForeign).sub(cardVat)
-    const totalForeign = inclVat ? toDecimal(so.totalForeign) : toDecimal(so.totalForeign).sub(cardVat)
-    return tx.salesOrder.create({
-      data: {
-        orderNumber: ref,
-        status: 'DRAFT',
-        currency: so.currency,
-        language: so.language,
-        fxRateToBase: fxRate,
-        customerId: so.customerId,
-        customerName: so.customerName,
-        customerEmail: so.customerEmail,
-        billingAddress: so.billingAddress ?? undefined,
-        shippingAddress: so.shippingAddress ?? undefined,
-        subtotalForeign,
-        shippingService: so.shippingService,
-        shippingForeign: so.shippingForeign,
-        taxForeign,
-        totalForeign,
-        subtotalBase: divideRoundedNumber(subtotalForeign, fxRate, 4),
-        shippingBase: divideRoundedNumber(so.shippingForeign, fxRate, 4),
-        taxBase: divideRoundedNumber(taxForeign, fxRate, 4),
-        totalBase: divideRoundedNumber(totalForeign, fxRate, 4),
-        shipFromWarehouseId: so.shipFromWarehouseId,
-        salesRep: so.salesRep,
-        discountStr: so.discountStr,
-        discountAmount: so.discountAmount,
-        taxRateName: so.taxRateName,
-        taxRatePercent: so.taxRatePercent,
-        // The amounts below are copied as stored, so the clone must read them the way the source did (see storedAmountsIncludeVat): left to
-        // the column default it read an inclusive manual order's gross prices as net, and the invoice it now queues added the VAT twice.
-        pricesIncludeVat: inclVat,
-        notes: so.notes,
-        internalNotes: so.internalNotes,
-        lines: {
-          create: clonedLines.map((l) => ({
-            productId: l.productId,
-            sku: l.sku,
-            description: l.description,
-            customerDescription: l.customerDescription,
-            qty: l.qty,
-            giftCard: l.giftCard,
-            unitPriceForeign: l.unitPriceForeign,
-            unitPriceBase: divideRoundedNumber(l.unitPriceForeign, fxRate, 6),
-            discountStr: l.discountStr,
-            discountAmount: l.discountAmount,
-            couponDiscountAmount: 0,
-            taxRateId: l.taxRateId ? (cloneRates.get(l.taxRateId) ?? l.taxRateId) : l.taxRateId,
-            taxForeign: l.taxForeign,
-            taxBase: divideRoundedNumber(l.taxForeign, fxRate, 4),
-            totalForeign: l.totalForeign,
-            totalBase: divideRoundedNumber(l.totalForeign, fxRate, 4),
-          })),
-        },
-      },
-    })
-    })
-    })
-
-    // The clone stays a DRAFT, as the UI says it is: it holds no stock and queues no invoice until the operator reviews it and
-    // finalises it through updateSalesOrderStatus (which allocates AND queues the sales invoice). It used to be auto-allocated here,
-    // which promoted it to ALLOCATED and skipped that finalisation, so a shipped, paid clone had no invoice to settle against.
-
-    revalidatePath('/sales')
-    await logActivity({
-      entityType: 'SALES_ORDER',
-      entityId: clone.id,
-      action: 'cloned',
-      tag: 'sales',
-      level: 'INFO',
-      description: `Cloned sales order ${getSalesOrderReference(so)}`,
-      metadata: { sourceOrderId: id, sourceOrderNumber: getSalesOrderReference(so), newOrderNumber: ref },
-    })
-    return { success: true, newId: clone.id }
-  } catch (e) {
-    if (e instanceof CustomerAnonymisedError) return { success: false, error: e.message }
-    await logActivity({
-      entityType: 'SALES_ORDER',
-      entityId: id,
-      action: 'cloned',
-      tag: 'sales',
-      level: 'ERROR',
-      description: `Failed to clone sales order: ${String(e)}`,
-      metadata: null,
-    })
-    return { success: false, error: String(e) }
-  }
-}
 
 export async function deleteSalesOrder(id: string): Promise<{ success: boolean; error?: string }> {
   try {

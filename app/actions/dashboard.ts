@@ -433,7 +433,8 @@ export async function getDashboardData(
     // Next 5 incoming purchase orders (o3d-s8n.8: use the canonical incoming set so a SHIPPED PO does
     // not vanish from this card while still counting as Incoming on the product/replenishment views).
     db.purchaseOrder.findMany({
-      where: { type: 'GOODS', status: { in: INCOMING_PO_STATUSES } },
+      // The list's own filter, as the Open POs tile above: an archived order is in neither.
+      where: { AND: [{ type: 'GOODS' }, buildPurchaseOrderListWhere({ statuses: INCOMING_PO_STATUSES as PoListStatus[] })] },
       select: {
         id: true, reference: true, status: true, totalBase: true, expectedDelivery: true, createdAt: true,
         supplier: { select: { name: true } },

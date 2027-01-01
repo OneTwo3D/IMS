@@ -10,9 +10,9 @@ import { loadEnv, uid } from './po-landed-fixtures'
  *   (The lines carry another rate, so only the header names the rate under test.)
  *   createSalesOrder   waits for it (does not complete while the rate is held); when the holder deactivates the rate and commits, the order is REFUSED (not saved naming a deactivated rate);
  *                      when the holder commits without deactivating, the order is saved.
- *   cloneSalesOrder    waits for it the same way, then clones the source order's header name.
+ *   a clone            (createSalesOrder with clonedFromOrderId) waits for it the same way.
  * Mutations: the lock removed from createSalesOrder (it completes while the rate is held: first arm red); the "found active before, gone now" refusal removed (the order is saved naming a deactivated
- * rate: second arm red); the lock removed from cloneSalesOrder (the clone arm is red).
+ * rate: second arm red); the lock skipped for a clone (the clone arm is red).
  * (The WooCommerce order import's lock is pinned by the census in tests/tax/sales-order-tax-rate-name-writers-census.test.ts.)
  */
 
@@ -31,10 +31,10 @@ mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidate
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
 
-test('createSalesOrder and cloneSalesOrder wait for a transaction holding the named rate; a deactivation that commits first refuses the order, a plain release lets it through', SKIP, async (t) => {
+test('createSalesOrder, also as a clone, waits for a transaction holding the named rate; a deactivation that commits first refuses the order, a plain release lets it through', SKIP, async (t) => {
   loadEnv()
   const { db } = await import('@/lib/db')
-  const { createSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { createSalesOrder } = await import('@/app/actions/sales')
   const tag = uid()
   const product = await db.product.create({ data: { sku: `NRL-${tag}`, name: 'named rate lock', type: 'SIMPLE' }, select: { id: true, sku: true } })
   const rateName = `ZQNRL${tag} rate`
@@ -99,14 +99,14 @@ test('createSalesOrder and cloneSalesOrder wait for a transaction holding the na
 
   // (3) The clone locks the rate its copied header names.
   const cloneHold = await holdRate(false)
-  const cloned = cloneSalesOrder(order.id)
+  const cloned = createSalesOrder({ ...input('cloned'), clonedFromOrderId: order.id } as never)
   const w3 = await waitingOn(cloned)
-  assert.equal(w3.settled(), false, 'cloneSalesOrder waits for the transaction that holds the named rate')
+  assert.equal(w3.settled(), false, 'a clone waits for the transaction that holds the named rate')
   cloneHold.release()
   await cloneHold.done
   const clone = await cloned
   assert.equal(clone.success, true, String(clone.error))
-  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: clone.newId! } })).taxRateName, rateName)
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: clone.order!.id } })).taxRateName, rateName)
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -184,11 +184,11 @@ test('the WooCommerce import is refused (nothing saved) when the deactivation of
   assert.equal(await db.salesOrder.count({ where: { externalOrderNumber: String(externalId) } }), 0)
 })
 
-// [mutation: the clone's allowMissing forced -> the clone is saved naming the deactivated rate: red]
-test('cloneSalesOrder is refused when the deactivation of the copied header rate commits while it waits for the lock', SKIP, async (t) => {
+// [mutation: allowMissing forced for a clone -> the clone is saved naming the deactivated rate: red]
+test('a clone is refused when the deactivation of the copied header rate commits while it waits for the lock', SKIP, async (t) => {
   loadEnv()
   const db = await loadDb()
-  const { createSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { createSalesOrder } = await import('@/app/actions/sales')
   const tag = uid()
   const product = await db.product.create({ data: { sku: `NRC-${tag}`, name: 'clone race', type: 'SIMPLE' }, select: { id: true, sku: true } })
   const rate = await db.taxRate.create({ data: { name: `ZQNRC${tag} rate`, rate: '0.2', usedFor: 'SALES', active: true }, select: { id: true, name: true } })
@@ -215,7 +215,7 @@ test('cloneSalesOrder is refused when the deactivation of the copied header rate
   })
   await heldFirst
   const before = await db.salesOrder.count({ where: { taxRateName: rate.name } })
-  const cloning = cloneSalesOrder(sourceId)
+  const cloning = createSalesOrder({ externalOrderNumber: `NRC${tag}-copy`, customerName: 'Clone race', currency: 'GBP', taxRateName: rate.name, taxRateValue: 0.2, isDraft: true, clonedFromOrderId: sourceId, lines: [{ productId: product.id, sku: product.sku, description: 'x', qty: 1, unitPriceForeign: 10, taxRateId: lineRate.id }] } as never)
   await new Promise((resolve) => setTimeout(resolve, 1500))
   release()
   await deactivator
@@ -306,4 +306,41 @@ test('an order whose lines carry one rate and whose header names another never d
     const text = `${show(w.r)} ${String(w.e ?? '')} ${show(i.r)} ${String(i.e ?? '')}`
     assert.ok(!/deadlock|40P01/i.test(text), `${first} queued first: deadlock: ${text}`)
   }
+})
+
+test('a clone whose source is deleted after it was read, while the clone waits for the source row, is refused and nothing is created', SKIP, async (t) => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  const tag = uid()
+  const customerName = `Clone source gone ${tag}`
+  const product = await db.product.create({ data: { sku: `CSG-${tag}`, name: 'clone source gone', type: 'SIMPLE' }, select: { id: true, sku: true } })
+  const source = await db.salesOrder.create({ data: { orderNumber: `CSG-${tag}`, customerName, currency: 'GBP', subtotalForeign: 10, totalForeign: 10, subtotalBase: 10, totalBase: 10 }, select: { id: true } })
+  t.after(async () => {
+    const orders = (await db.salesOrder.findMany({ where: { customerName }, select: { id: true } })).map((r) => r.id)
+    await db.salesOrderLine.deleteMany({ where: { orderId: { in: orders } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: orders } } })
+    await db.product.deleteMany({ where: { id: product.id } })
+  })
+  let started!: ReturnType<typeof createSalesOrder>
+  await db.$transaction(async (holder) => {
+    const [{ pid }] = await holder.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`
+    await holder.salesOrder.delete({ where: { id: source.id } })
+    started = createSalesOrder({
+      customerName, currency: 'GBP', isDraft: true, clonedFromOrderId: source.id,
+      lines: [{ productId: product.id, sku: product.sku, description: 'x', qty: 1, unitPriceForeign: 10 }],
+    } as never)
+    // Commit the deletion only once the clone, which has read the source, waits for this transaction.
+    const deadline = Date.now() + 15_000
+    for (;;) {
+      const waiting = await db.$queryRaw<Array<{ pid: number }>>`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND ${pid}::int = ANY(pg_blocking_pids(pid))`
+      if (waiting.length > 0) break
+      assert.ok(Date.now() < deadline, 'the clone never waited for the source order')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }, { timeout: 20_000 })
+  const result = await started
+  assert.equal(result.success, false)
+  assert.match(String(result.error), /no longer exists\. Nothing was created/)
+  assert.equal(await db.salesOrder.count({ where: { customerName } }), 0)
 })

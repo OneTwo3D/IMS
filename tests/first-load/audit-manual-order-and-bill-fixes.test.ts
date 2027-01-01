@@ -126,17 +126,17 @@ test('SO-H1: a draft ALREADY stored with that combination is not finalised and n
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
-// 2. A clone is finalised like any order
+// 2. A draft (a clone included) is finalised like any order
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-// [mutation: call autoAllocateOrder(clone.id) in cloneSalesOrder again, or let the allocator promote a DRAFT]
+// [mutation: call autoAllocateOrder on a draft create again, or let the allocator promote a DRAFT]
 test('SO-H2: a clone stays DRAFT with no stock held and no invoice, then finalising it allocates AND queues exactly one invoice', async () => {
-  const { createSalesOrder, cloneSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
+  const { createSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
   const src = await createSalesOrder(orderInput({ pricesIncludeVat: true, taxRateName: 'AUD Sales 20', taxRateValue: 0.2 }) as never)
   assert.equal(src.success, true, src.error)
-  const cloned = await cloneSalesOrder(src.order!.id)
+  const cloned = await createSalesOrder(orderInput({ pricesIncludeVat: true, taxRateName: 'AUD Sales 20', taxRateValue: 0.2, isDraft: true, clonedFromOrderId: src.order!.id }) as never)
   assert.equal(cloned.success, true, cloned.error)
-  const clone = await s.db.salesOrder.findUniqueOrThrow({ where: { id: cloned.newId! }, include: { lines: true } })
+  const clone = await s.db.salesOrder.findUniqueOrThrow({ where: { id: cloned.order!.id }, include: { lines: true } })
   assert.equal(clone.status, 'DRAFT', 'the clone is a draft, as the UI says')
   assert.equal(clone.pricesIncludeVat, true, 'the clone reads the copied gross prices the way the source did')
   assert.equal(await s.db.orderAllocation.count({ where: { orderId: clone.id } }), 0, 'a draft holds no stock')
@@ -190,19 +190,35 @@ async function wooSource(pricesIncludeVat: boolean) {
   return so.id
 }
 
-// [mutation: copy so.pricesIncludeVat unconditionally, or drop the WooCommerce test in cloneSalesOrder]
+// A DRAFT carrying another order's stored amounts unchanged, read on the basis they were stored in (what the removed server-side clone wrote, and drafts saved by it
+// still exist): finalising one must invoice exactly what it says.
+async function draftCopy(sourceId: string) {
+  const { storedAmountsIncludeVat } = await import('@/lib/domain/sales/sales-order-vat-basis')
+  const { lines, shoppingLinks, ...order } = await s.db.salesOrder.findUniqueOrThrow({ where: { id: sourceId }, include: { lines: true, shoppingLinks: { select: { connector: true, handLinked: true } } } })
+  // The stored values as they are, less what identifies the source row.
+  const kept = (row: object, drop: string[]) => Object.fromEntries(Object.entries(row).filter(([key, value]) => value !== null && !drop.includes(key)))
+  const copy = await s.db.salesOrder.create({
+    data: {
+      ...kept(order, ['id', 'orderNumber', 'externalOrderNumber', 'status', 'createdAt', 'updatedAt']), orderNumber: `COPY-${++seq}`, status: 'DRAFT',
+      pricesIncludeVat: storedAmountsIncludeVat({ ...order, shoppingLinks }),
+      lines: { create: lines.map((l) => kept(l, ['id', 'orderId'])) },
+    } as never,
+    select: { id: true },
+  })
+  return copy.id
+}
+
+// [mutation: storedAmountsIncludeVat returns the order's own flag for a WooCommerce order]
 for (const [label, source] of [
   ['manual, prices including VAT', async () => (await (await import('@/app/actions/sales')).createSalesOrder(orderInput({ pricesIncludeVat: true, taxRateName: 'AUD Sales 20', taxRateValue: 0.2, shippingForeign: 12, orderDiscountForeign: 6 }) as never)).order!.id],
   ['manual, prices excluding VAT', async () => (await (await import('@/app/actions/sales')).createSalesOrder(orderInput({ pricesIncludeVat: false, lines: [line(100)], taxRateName: 'AUD Sales 20', taxRateValue: 0.2, shippingForeign: 10, orderDiscountForeign: 5 }) as never)).order!.id],
   ['WooCommerce, store shows prices including tax', () => wooSource(true)],
   ['WooCommerce, store shows prices excluding tax', () => wooSource(false)],
 ] as const) {
-  test(`SO-H2: a clone of a ${label} source (with shipping and an order discount) is invoiced at exactly the clone's stored total`, async () => {
-    const { cloneSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
-    const sourceId = await source()
-    const cloned = await cloneSalesOrder(sourceId)
-    assert.equal(cloned.success, true, cloned.error)
-    const done = await updateSalesOrderStatus(cloned.newId!, 'PENDING_PAYMENT')
+  test(`SO-H2: a draft copy of a ${label} source (with shipping and an order discount) is invoiced at exactly its stored total`, async () => {
+    const { updateSalesOrderStatus } = await import('@/app/actions/sales')
+    const cloned = { newId: await draftCopy(await source()) }
+    const done = await updateSalesOrderStatus(cloned.newId, 'PENDING_PAYMENT')
     assert.equal(done.success, true, done.error)
     const clone = await s.db.salesOrder.findUniqueOrThrow({ where: { id: cloned.newId! } })
     assert.equal(Number(clone.totalForeign), 126, 'the clone carries the source total')
@@ -213,8 +229,8 @@ for (const [label, source] of [
 }
 
 // [mutation: delete the reconciliation refusal in updateSalesOrderStatus / queueSalesInvoiceForOrder]
-test('SO-H2: a WooCommerce order whose shipping is ZERO-RATED on a 20% order cannot be cloned into a mis-taxed invoice: finalisation is refused, nothing moves, nothing is queued', async () => {
-  const { cloneSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
+test('SO-H2: a WooCommerce order whose shipping is ZERO-RATED on a 20% order cannot be copied into a mis-taxed invoice: finalisation is refused, nothing moves, nothing is queued', async () => {
+  const { updateSalesOrderStatus } = await import('@/app/actions/sales')
   // 100 net at 20% + 10 shipping at 0%: the order is 130, but the invoice's shipping takes the order's 20% type (the importer's own invoice sends shipping with its own rate, which the order does not store).
   const src = await s.db.salesOrder.create({
     data: {
@@ -226,12 +242,11 @@ test('SO-H2: a WooCommerce order whose shipping is ZERO-RATED on a 20% order can
     } as never,
     select: { id: true },
   })
-  const cloned = await cloneSalesOrder(src.id)
-  assert.equal(cloned.success, true, cloned.error)
+  const cloned = { newId: await draftCopy(src.id) }
   const refused = await updateSalesOrderStatus(cloned.newId!, 'PENDING_PAYMENT')
   assert.equal(refused.success, false)
   assert.match(String(refused.error), /would total 132\.00 GBP but the order totals 130\.00 GBP/)
-  assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: cloned.newId! } })).status, 'DRAFT', 'the clone did not move')
+  assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: cloned.newId! } })).status, 'DRAFT', 'the copy did not move')
   assert.equal((await invoiceRows(cloned.newId!)).length, 0)
   assert.equal(await s.db.orderAllocation.count({ where: { orderId: cloned.newId! } }), 0)
 })
@@ -255,10 +270,9 @@ async function wooFeeSource(stripMarker: boolean) {
 }
 
 // [mutation: drop the isNoTaxFee identity in the invoice builder, or price the lines from stored VAT in the reconciliation]
-test('SO-H2: a WooCommerce order with a no-tax fee (100 + 20% + 10 exempt = 130) clones, finalises and posts 130 with the fee on the no-tax code', async () => {
-  const { cloneSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
-  const cloned = await cloneSalesOrder(await wooFeeSource(false))
-  assert.equal(cloned.success, true, cloned.error)
+test('SO-H2: a WooCommerce order with a no-tax fee (100 + 20% + 10 exempt = 130) is copied, finalised and posts 130 with the fee on the no-tax code', async () => {
+  const { updateSalesOrderStatus } = await import('@/app/actions/sales')
+  const cloned = { newId: await draftCopy(await wooFeeSource(false)) }
   const done = await updateSalesOrderStatus(cloned.newId!, 'PENDING_PAYMENT')
   assert.equal(done.success, true, done.error)
   const rows = await invoiceRows(cloned.newId!)
@@ -272,9 +286,8 @@ test('SO-H2: a WooCommerce order with a no-tax fee (100 + 20% + 10 exempt = 130)
 })
 
 test('SO-H2: the same fee with its no-tax identity stripped (a product on the line) would be sent on the taxable code and is refused, not posted at 132', async () => {
-  const { cloneSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
-  const cloned = await cloneSalesOrder(await wooFeeSource(true))
-  assert.equal(cloned.success, true, cloned.error)
+  const { updateSalesOrderStatus } = await import('@/app/actions/sales')
+  const cloned = { newId: await draftCopy(await wooFeeSource(true)) }
   const refused = await updateSalesOrderStatus(cloned.newId!, 'PENDING_PAYMENT')
   assert.equal(refused.success, false)
   assert.match(String(refused.error), /would total 132\.00 GBP but the order totals 130\.00 GBP/)
