@@ -51,7 +51,7 @@ async function fakeWcFetch(path: string, params: Record<string, string> = {}) {
   if (path === '/orders') {
     const at = (value: string) => Date.parse(`${value}Z`)
     const matching = [...shop.orders.values()]
-      .filter((order) => order.status === params.status)
+      .filter((order) => params.status === 'any' || order.status === params.status)
       .filter((order) => !params.modified_after || at(order.date_modified_gmt) > at(params.modified_after))
       .filter((order) => !params.modified_before || at(order.date_modified_gmt) < at(params.modified_before))
       .sort((a, b) => at(a.date_modified_gmt) - at(b.date_modified_gmt))
@@ -298,6 +298,44 @@ test('[db] the daily read lists unheld refunded orders from the opening-stock in
   assert.equal(await w.prestart.runWcPrestartRefundDailyRead(new Date(now.getTime() + 3_600_000)), null, 'not due again within the day')
   const nextDay = await w.prestart.runWcPrestartRefundDailyRead(new Date(now.getTime() + 24 * 3_600_000))
   assert.equal(nextDay!.created, 0)
+})
+
+test('[db] the daily read finds a partial refund on an order that stayed completed, and asks nothing about orders without refunds', { skip }, async (t) => {
+  const w = await world(t)
+  const partial = w.order({ status: 'completed' })
+  const plain = w.order({ status: 'completed', refunds: [] })
+  shop.reads.length = 0
+  const read = await w.prestart.runWcPrestartRefundDailyRead(new Date('2027-01-01T03:00:00.000Z'))
+  assert.deepEqual([read!.orders, read!.created, read!.errors], [1, 1, []])
+  assert.equal((await w.tasks(ids(partial.refunds))).length, 1)
+  assert.equal(shop.reads.some((path) => path.includes(String(plain.id))), false)
+})
+
+test('[db] the daily read stops at its time budget, keeps what it proved, and the next passes finish without skipping an order', { skip }, async (t) => {
+  const w = await world(t)
+  const at = ['2026-12-24T10:00:00', '2026-12-26T10:00:00', '2026-12-28T10:00:00']
+  const orders = at.map((modified) => { const o = w.order(); o.payload.date_modified_gmt = modified; return o })
+  const setting = (key: string) => w.db.setting.findUnique({ where: { key } })
+  const now = new Date('2027-01-01T03:00:00.000Z')
+  // The clock jumps past the deadline once the second order's refunds are read.
+  const clock = () => (shop.reads.some((path) => path === `/orders/${orders[1].id}/refunds`) ? 1_000_000 : 0)
+  shop.reads.length = 0
+  const first = await w.prestart.runWcPrestartRefundDailyRead(now, { clock })
+  assert.deepEqual([first!.created, first!.budgetStop, first!.errors], [2, true, []])
+  const cursor = Date.parse((await setting('wc_prestart_refund_read_cursor'))!.value)
+  assert.ok(cursor > Date.parse(CUTOFF) && cursor < Date.parse(`${at[2]}Z`), 'moved on, but not past the order it left')
+  assert.equal(await setting('wc_prestart_refund_read_last_run_at'), null, 'not stamped, so the next pass continues')
+
+  const second = await w.prestart.runWcPrestartRefundDailyRead(now)
+  assert.deepEqual([second!.created, second!.budgetStop, second!.errors], [1, undefined, []])
+  assert.equal((await w.tasks(orders.flatMap((o) => ids(o.refunds)))).length, 3)
+  assert.notEqual(await setting('wc_prestart_refund_read_last_run_at'), null)
+
+  // No time at all: no shop request, no progress, and the run says so.
+  await w.db.setting.deleteMany({ where: { key: { in: ['wc_prestart_refund_read_last_run_at'] } } })
+  shop.reads.length = 0
+  const none = await w.prestart.runWcPrestartRefundDailyRead(now, { deadlineAtMs: 0 })
+  assert.deepEqual([none!.budgetStop, none!.errors.length, shop.reads.length], [true, 1, 0])
 })
 
 test('[db] held and hand-linked orders are untouched; a refund on an order held as history raises the task, and the refund itself is unchanged', { skip }, async (t) => {

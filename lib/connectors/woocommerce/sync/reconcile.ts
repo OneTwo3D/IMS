@@ -88,15 +88,16 @@ export type WcReconcileResult = {
 /** Every exit of the run goes through here, so the product-push retry sweep runs after all the stock work, whichever way that ended. */
 async function finishReconcile(results: WcReconcileResult, startedAt: number): Promise<WcReconcileResult> {
   await retryProductPushesWithinBudget(results, startedAt)
-  await readPrestartRefunds(results)
+  await readPrestartRefunds(results, startedAt)
   return results
 }
 
-/** The daily read of refunded shop orders IMS does not hold (prestart-refund.ts; returns nothing while switched off or not due). Last: it never delays the stock work. */
-async function readPrestartRefunds(results: WcReconcileResult): Promise<void> {
+/** The daily read of shop orders with refunds that IMS does not hold (prestart-refund.ts; returns nothing while switched off or not due). Last: it never delays the stock work, and it starts no shop request once the whole run has used this much of its 60 s. */
+const PRESTART_REFUND_READ_RUN_DEADLINE_MS = 40_000
+async function readPrestartRefunds(results: WcReconcileResult, startedAt: number): Promise<void> {
   try {
     const { runWcPrestartRefundDailyRead } = await import('./prestart-refund')
-    const read = await runWcPrestartRefundDailyRead()
+    const read = await runWcPrestartRefundDailyRead(new Date(), { deadlineAtMs: startedAt + PRESTART_REFUND_READ_RUN_DEADLINE_MS })
     if (read) results.prestartRefunds = read
   } catch (error) {
     console.error('[wc-reconcile] the read of refunded orders failed', error)

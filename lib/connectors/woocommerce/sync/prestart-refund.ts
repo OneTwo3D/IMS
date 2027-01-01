@@ -3,7 +3,7 @@
  *
  * The WooCommerce half of lib/domain/prestart-refunds: it reads the shop and raises one task per refund. NOTHING IS WRITTEN TO THE SHOP, and no stock,
  * cost, invoice, credit note or ledger effect follows. Four places call in, so no single missed delivery hides a refund: the refused order webhook, the
- * two refund webhooks, and a daily read of refunded orders. A fifth call warns when a refund is recorded on an order IMS holds as history.
+ * two refund webhooks, and a daily read of changed orders that carry refunds. A fifth call warns when a refund is recorded on an order IMS holds as history.
  *
  * Every function does nothing while the switch is off. The notice functions THROW when the task could not be written, so a caller can keep its error answer.
  */
@@ -14,7 +14,7 @@ import type { WcFullOrder, WcRefund } from './types'
 import { readOpeningStockCutoff } from './opening-stock-cutoff'
 import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { wcSaleSettledInstant } from './outside-ims-despatch'
-import { walkWcModifiedKeyset } from './modified-keyset-walk'
+import { WC_KEYSET_OVERLAP_MS, walkWcModifiedKeyset } from './modified-keyset-walk'
 import { wcPartialAdvanceCursor, wcPullCursorCandidate, advancePullCursor } from './read-cursor'
 import { classifyPrestartRefund, insertPrestartRefundTask, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
@@ -26,6 +26,12 @@ export const WC_PRESTART_REFUND_CURSOR_KEY = 'wc_prestart_refund_read_cursor'
 export const WC_PRESTART_REFUND_LAST_RUN_KEY = 'wc_prestart_refund_read_last_run_at'
 /** Requests per run of the daily read (100 orders a page). A longer backlog is finished by the next runs. */
 export const WC_PRESTART_REFUND_MAX_PAGES = 20
+/** Time the daily read may spend starting shop requests in one run. The proxy cuts a cron request at 60 s, and a read cut there would save nothing. */
+export const WC_PRESTART_REFUND_READ_BUDGET_MS = 20_000
+/** What the read needs of an order; the customer's details are not asked for. */
+const DAILY_READ_FIELDS = 'id,number,status,currency,date_created_gmt,date_modified_gmt,date_paid_gmt,date_completed_gmt,refunds'
+/** Internal stop signal of the page walk, never reported. */
+const OUT_OF_TIME = 'prestart-refund-read-out-of-time'
 
 type SettingReader = { setting: { findUnique(args: { where: { key: string } }): PromiseLike<{ value: string } | null> } }
 
@@ -103,7 +109,7 @@ const NOT_APPLICABLE: UnheldRefundNotice = { applies: false, created: 0 }
  */
 export async function noticeUnheldShopOrderRefunds(
   externalOrderId: number | string,
-  input: { order?: WcFullOrder; refundIds?: readonly number[]; refunds?: readonly WcRefund[] } = {},
+  input: { order?: ShopOrderFacts; refundIds?: readonly number[]; refunds?: readonly WcRefund[] } = {},
 ): Promise<UnheldRefundNotice> {
   if (!(await isWcPrestartRefundTasksEnabled())) return NOT_APPLICABLE
   if (await isShopOrderHeld(externalOrderId)) return NOT_APPLICABLE
@@ -172,6 +178,8 @@ export type PrestartRefundReadResult = {
   orders: number
   created: number
   errors: string[]
+  /** The run stopped on its time budget; the next pass of the job continues. */
+  budgetStop?: true
   /** Set when the read did not run: no opening-stock instant, so there is no date to read from. */
   reason?: 'opening_stock_date_not_recorded'
 }
@@ -179,10 +187,16 @@ export type PrestartRefundReadResult = {
 const DAY_MS = 24 * 60 * 60 * 1000
 
 /**
- * THE DAILY READ: shop orders in `refunded`, modified since the last run (first run: since the opening-stock instant), not held in IMS. Runs at most once
- * a day. Returns null while the switch is off or the read is not due. The cursor is held whenever any order could not be handled.
+ * THE DAILY READ: shop orders with a refund (full or partial, so in any status), modified since the last run (first run: since the opening-stock instant), not
+ * held in IMS. A finished read runs again a day later. Returns null while the switch is off or the read is not due. The cursor is held whenever any order
+ * could not be handled. No shop request starts after `deadlineAtMs`: the run then keeps what it proved and the next pass continues.
  */
-export async function runWcPrestartRefundDailyRead(now: Date = new Date()): Promise<PrestartRefundReadResult | null> {
+export async function runWcPrestartRefundDailyRead(
+  now: Date = new Date(),
+  options: { deadlineAtMs?: number; clock?: () => number } = {},
+): Promise<PrestartRefundReadResult | null> {
+  const clock = options.clock ?? Date.now
+  const deadlineAtMs = Math.min(clock() + WC_PRESTART_REFUND_READ_BUDGET_MS, options.deadlineAtMs ?? Number.POSITIVE_INFINITY)
   if (!(await isWcPrestartRefundTasksEnabled())) return null
   const lastRun = await db.setting.findUnique({ where: { key: WC_PRESTART_REFUND_LAST_RUN_KEY } })
   const lastRunMs = lastRun ? Date.parse(lastRun.value) : Number.NaN
@@ -204,18 +218,31 @@ export async function runWcPrestartRefundDailyRead(now: Date = new Date()): Prom
   const storedMs = stored ? Date.parse(stored.value) : Number.NaN
   const startMs = Number.isFinite(storedMs) ? storedMs : openingStockCutoff.getTime()
   const readStartedAtMs = now.getTime()
-  const walk = await walkWcModifiedKeyset<WcFullOrder>({
-    baseParams: { status: 'refunded' },
+  let outOfTime = false
+  const timeLeft = () => { if (clock() >= deadlineAtMs) outOfTime = true; return !outOfTime }
+  // The oldest modification time of an order the stop left unhandled: the cursor must stay before it.
+  let oldestSkippedMs = Number.POSITIVE_INFINITY
+  type ListedOrder = ShopOrderFacts & Pick<WcFullOrder, 'status' | 'refunds' | 'date_modified_gmt'>
+  const modifiedOf = (order: ListedOrder) => parseWcGmtInstant(order.date_modified_gmt)?.getTime() ?? null
+  const walk = await walkWcModifiedKeyset<ListedOrder>({
+    baseParams: { status: 'any', _fields: DAILY_READ_FIELDS },
     startPosition: startMs,
     maxPages: WC_PRESTART_REFUND_MAX_PAGES,
     fetchPage: async (params) => {
+      if (!timeLeft()) return { rows: null, error: OUT_OF_TIME }
       const { data, error, totalItems } = await wcFetch('/orders', params)
       if (error || !Array.isArray(data)) return { rows: null, error: error ?? 'WooCommerce returned no order list' }
-      return { rows: data as WcFullOrder[], error: null, total: totalItems }
+      return { rows: data as ListedOrder[], error: null, total: totalItems }
     },
     getId: (order) => order.id,
-    getModified: (order) => parseWcGmtInstant(order.date_modified_gmt)?.getTime() ?? null,
+    getModified: modifiedOf,
     handle: async (order) => {
+      // A `refunded` order whose list is empty is asked for its refunds; any other order without refunds has nothing to check.
+      if (!order.refunds?.length && order.status !== 'refunded') return
+      if (!timeLeft()) {
+        oldestSkippedMs = Math.min(oldestSkippedMs, modifiedOf(order) ?? startMs)
+        return
+      }
       result.orders++
       try {
         const notice = await noticeUnheldShopOrderRefunds(order.id, { order, refundIds: order.refunds?.length ? order.refunds.map((refund) => refund.id) : undefined })
@@ -225,18 +252,19 @@ export async function runWcPrestartRefundDailyRead(now: Date = new Date()): Prom
       }
     },
   })
-  if (walk.error) result.errors.push(walk.error.slice(0, 240))
+  if (walk.error && walk.error !== OUT_OF_TIME) result.errors.push(walk.error.slice(0, 240))
+  if (outOfTime) result.budgetStop = true
 
   if (result.errors.length === 0) {
     const ceiling = wcPullCursorCandidate(readStartedAtMs)
-    // A read that ended moves to its own start; one that ran out of pages moves only as far as it proved.
-    const next = walk.endedOnEmptyPage && walk.ordered
-      ? ceiling
-      : wcPartialAdvanceCursor(walk.position, stored?.value ?? new Date(startMs).toISOString(), Date.parse(ceiling))
+    const finished = walk.endedOnEmptyPage && walk.ordered && !outOfTime
+    // A read that ended moves to its own start; one that ran out of pages or time moves only as far as it proved.
+    const provenMs = walk.position === null ? null : Math.min(walk.position, oldestSkippedMs - WC_KEYSET_OVERLAP_MS)
+    const next = finished ? ceiling : wcPartialAdvanceCursor(provenMs, stored?.value ?? new Date(startMs).toISOString(), Date.parse(ceiling))
     if (next) await advancePullCursor(db, WC_PRESTART_REFUND_CURSOR_KEY, next)
-    if (!walk.endedOnEmptyPage && !next) result.errors.push('The read of refunded orders could not finish or move forward within its page limit.')
-    // A run with errors is not stamped, so the next cron pass tries again.
-    if (result.errors.length === 0) await writeLastRun(now)
+    if (!finished && !next) result.errors.push('The read of orders with refunds could not finish or move forward within its limits.')
+    // Only a finished read is stamped: after a stop or an error the next cron pass goes on.
+    if (finished) await writeLastRun(now)
   }
   return result
 }

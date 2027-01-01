@@ -19,7 +19,7 @@ An order sent before the opening stock was counted is not a sales order in IMS. 
 - **Gift cards** are never stock. Close the task with **Nothing came back** and check that the card was cancelled.
 - **A refund made before the opening stock was counted** is not listed: the count already reflects it.
 
-IMS notices these refunds from the shop's order and refund messages, and once a day also reads the shop's refunded orders that changed since the last read (the first read starts at the opening-stock date). A **partial** refund can also make IMS take the old order in as history; the refund is then recorded on it with no stock coming back, and the same kind of task is raised, once, when that happens.
+IMS notices these refunds from the shop's order and refund messages, and once a day also reads the shop's orders with a full or partial refund that changed since the last read (the first read starts at the opening-stock date; a long list is finished over several hourly runs). A **partial** refund can also make IMS take the old order in as history; the refund is then recorded on it with no stock coming back, and the same kind of task is raised, once, when that happens.
 
 ## What is not built yet
 
