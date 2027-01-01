@@ -2345,10 +2345,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
 function destinationChangeWayOut(gate: SalesOrderEditInput): string {
   const block = resolveSalesOrderEditBlock(gate)
   if (!block) return 'Change the country with Edit order, which chooses the rates again.'
-  const clone = 'Clone the order (More actions), save it as a draft and change the country on the copy with Edit order.'
   // Offered only when the payment is all that stands in the way.
   const paymentOnly = block.code === 'PAYMENT' && (gate.payments ?? 0) > 0 && !resolveSalesOrderEditBlock({ ...gate, payments: 0, paid: false })
-  const way = paymentOnly ? `Remove the payment (Payments, on this page), then use Edit order; or ${clone.charAt(0).toLowerCase()}${clone.slice(1)}` : clone
+  const way = paymentOnly
+    ? 'Remove the payment (Payments, on this page), then use Edit order; or clone the order (More actions) and change the country on the copy with Edit order.'
+    : 'Clone the order (More actions) and change the country on the copy with Edit order.'
   return `Edit order is not available: ${block.reason} ${way}`
 }
 
