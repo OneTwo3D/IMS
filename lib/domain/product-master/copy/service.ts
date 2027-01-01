@@ -7,6 +7,7 @@ import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { groupOfField, type ProductMasterMap } from '../groups'
 import { getProductMasterMap, mastersIn } from '../settings'
 import { cleanAlt } from '../media/text'
+import { raiseMediaVersion } from '../media/version'
 import type { TargetLocale } from '../translate/glossary'
 import type { QaFinding } from '../translate/qa'
 import { translationSwitchesOn } from '../translate/settings'
@@ -231,7 +232,7 @@ async function writeMediaTexts(tx: Prisma.TransactionClient, copy: ProductCopy, 
     await tx.productMedia.update({ where: { id: proposal.mediaId }, data: { [proposal.field]: texts } })
     written.push(`${proposal.field}.${copy.locale}:${proposal.mediaId}`)
   }
-  if (written.length > 0) await tx.$executeRaw`UPDATE "products" SET "media_version" = "media_version" + 1 WHERE "id" = ${copy.productId}`
+  if (written.length > 0) await raiseMediaVersion(tx, copy.productId)
   return written
 }
 

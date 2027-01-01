@@ -32,7 +32,7 @@ const RAW_WRITES: Record<string, number> = {
   // Product editor and categories: each writes its own columns (shop-hidden mark, visibility, brand, media version, primary category), no status.
   'lib/domain/product-master/copy/visibility.ts': 4,
   'lib/domain/product-master/import/apply.ts': 3,
-  'lib/domain/product-master/media/store.ts': 1,
+  'lib/domain/product-master/media/version.ts': 1,
   'lib/domain/product-master/taxonomy/brands.ts': 1,
   'lib/products/primary-category-link.ts': 1,
 }

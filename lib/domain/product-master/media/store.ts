@@ -14,6 +14,7 @@ import { lockProductRow } from '../copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type LocaleTexts, type PublishedProduct, type ShopLocale } from '../copy/types'
 import { prepareImage, sniffMediaType, type MediaType, type PreparedImage } from './derivatives'
 import { cleanAlt } from './text'
+import { raiseMediaVersion } from './version'
 import { derivativeName, IMAGE_WIDTHS, mediaFileName, mediaSlug, mediaStorageRoot, nextMediaNumber } from './naming'
 import { withTurn } from './turn'
 
@@ -153,11 +154,6 @@ async function fill(tx: Prisma.TransactionClient, existing: ProductMedia, source
     ...(source.alt && !alt[SOURCE_LOCALE] ? { alt: { ...alt, [SOURCE_LOCALE]: source.alt } } : {}),
   }
   if (Object.keys(data).length > 0) await tx.productMedia.update({ where: { id: existing.id }, data })
-}
-
-/** Not `product.update`: a picture is not a change of the product, and updatedAt stays for the scanner feed and an open CSV edit. */
-async function raiseMediaVersion(tx: Prisma.TransactionClient, productId: string): Promise<void> {
-  await tx.$executeRaw`UPDATE "products" SET "media_version" = "media_version" + 1 WHERE "id" = ${productId}`
 }
 
 type Staged = { folder: string; original: Buffer; image: PreparedImage | null }
