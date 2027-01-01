@@ -1,5 +1,5 @@
 /**
- * Customer e-mail for STOREFRONT orders, queued by IMS (o3d-zvec.24): order confirmation, partial shipment, delivered and refund. (The "dispatched" e-mail is
+ * Customer e-mail for STOREFRONT orders, queued by IMS: order confirmation, partial shipment, delivered and refund. (The "dispatched" e-mail is
  * `lib/dispatch-email.ts`, which now also covers a storefront order when the switch is on.) The rules, the switch and the single-send contract are in
  * `lib/domain/storefront-customer-email/constants.ts`; this file is the database side. NOT 'use server': it cannot be called from the client.
  *
