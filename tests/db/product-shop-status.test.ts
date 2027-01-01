@@ -23,7 +23,7 @@ const session = { user: { id: undefined as unknown as string, role: 'ADMIN', nam
 const shop = {
   objects: new Map<string, ShopObject>(),
   puts: [] as Array<{ path: string; body: unknown }>,
-  putAnswer: null as null | { data: null; error: string; held?: true },
+  putAnswer: null as null | { data: null; error: string; held?: true } | { data: { status: string }; error?: undefined },
   onGet: null as null | (() => Promise<void>),
   /** Answers a read of exactly this path with this error instead. */
   getErrors: new Map<string, string>(),

@@ -195,8 +195,24 @@ async function hasOpenRefusal(orderId: string): Promise<boolean> {
 }
 
 /**
+ * A row the retry gave up on because the order had no lines, on an order that has lines now: nothing else brings it back (the retry leaves a given-up
+ * row alone), so a further delivery of the completion does. It gets fresh retry limits, like any new owed despatch. Booking twice is not possible: a
+ * shipped order is no longer PROCESSING / ALLOCATED, and the completion flow does not allocate or ship what it already has.
+ */
+async function reviveGivenUpOrderThatHasLines(orderId: string): Promise<boolean> {
+  const row = await db.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: orderId }, select: { id: true, payload: true } })
+  const payload = row?.payload as RetryPayload | null
+  if (!row || payload?.terminal !== true || payload.refusal !== 'order_has_no_lines') return false
+  if ((await db.salesOrderLine.count({ where: { orderId } })) === 0) return false
+  await mergeRowPayload(row.id, orderId, { firstRefusedAt: new Date().toISOString(), retryAttempts: 0, retryChecks: 0 }, ['terminal', 'nextAttemptAt', 'stockSignature', 'lastRealAttemptAt'],
+    'The order has lines now and the store sent its completion again, so IMS is booking the despatch.')
+  return true
+}
+
+/**
  * Runs AFTER the whole import. An order that carries `outsideImsFulfilmentAt`, still sits in PROCESSING / ALLOCATED, was completed at or after the
- * opening-stock instant and has no open refusal row (an owed or refused booking is the retry job's, not every delivery's) is booked here. Always
+ * opening-stock instant and has no open refusal row (an owed or refused booking is the retry job's, not every delivery's; the exception is
+ * {@link reviveGivenUpOrderThatHasLines}) is booked here. Always
  * answers as the import did, so an owed booking never holds the order sweep's cursor.
  */
 export async function bookOutsideImsDespatchIfOwed<T extends { success: boolean; orderId?: string; error?: string }>(result: T, wcOrder: WcFullOrder): Promise<T | { success: false; orderId: string; error: string }> {
@@ -207,7 +223,7 @@ export async function bookOutsideImsDespatchIfOwed<T extends { success: boolean;
     if (!order?.outsideImsFulfilmentAt || (order.status !== 'PROCESSING' && order.status !== 'ALLOCATED')) return result
     const reading = await readWcOrderStatus(wcOrder.status)
     if (!firstSeenOutsideIms(reading, wcOrder, await readOpeningStockCutoffIfNeeded(reading, wcOrder)).despatched) return result
-    if (await hasOpenRefusal(orderId)) return result
+    if (await hasOpenRefusal(orderId) && !(await reviveGivenUpOrderThatHasLines(orderId))) return result
     await bookOutsideImsDespatch(orderId, wcOrder)
     return result
   } catch (error) {
