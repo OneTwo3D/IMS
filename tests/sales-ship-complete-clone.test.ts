@@ -8,6 +8,7 @@ import { noTrackingNotice, ShipParcelFields } from '../components/sales/ship-par
 import { clonedLineAmounts, clonedShippingAmount, cloneRefusal, ERASED_ORDER_CLONE_REFUSAL, unsellableLineNote } from '../lib/domain/sales/clone-order.ts'
 import { COMPLETED_NOTICE, COMPLETED_ORDERS_HREF, completeHint } from '../lib/domain/sales/complete-order-text.ts'
 import { matchCarrier, orderTrackingEntries, parcelLabel, trackingNumbers } from '../lib/domain/sales/shipment-display.ts'
+import { isSameOrderCustomer } from '@/lib/domain/sales/line-wording'
 
 const DETAIL = readFileSync('app/(dashboard)/sales/[id]/so-detail-client.tsx', 'utf8')
 const FORM = readFileSync('app/(dashboard)/sales/so-form.tsx', 'utf8')
@@ -159,4 +160,16 @@ test('a copy priced at another VAT rate keeps the net shipping and line prices o
   assert.equal(clonedLineAmounts(same, 0.2, 0.2), same)
   assert.match(FORM, /cloneFrom \? cloneShippingFromOrder\(cloneFrom, lines, taxRates/)
   assert.match(FORM, /cloning && order\.amountsIncludeVat && !giftCard\s*\? clonedLineAmounts\(/)
+})
+
+test('a clone counts as the same customer by link, or by unchanged name and e-mail when neither order is linked', () => {
+  const typed = { customerId: null, customerName: 'Ada Example', customerEmail: 'ada@example.com' }
+  assert.equal(isSameOrderCustomer({ ...typed, customerId: 'c1' }, { customerId: 'c1', customerName: 'Renamed' }), true)
+  assert.equal(isSameOrderCustomer({ ...typed, customerId: 'c1' }, { ...typed, customerId: 'c2' }), false)
+  assert.equal(isSameOrderCustomer({ ...typed, customerId: 'c1' }, { ...typed, customerId: '' }), false)
+  assert.equal(isSameOrderCustomer(typed, { ...typed, customerId: 'c1' }), false)
+  assert.equal(isSameOrderCustomer(typed, { customerId: '', customerName: ' ada example ', customerEmail: 'Ada@Example.com' }), true)
+  assert.equal(isSameOrderCustomer(typed, { ...typed, customerName: 'Bob Example' }), false)
+  assert.equal(isSameOrderCustomer(typed, { ...typed, customerEmail: 'bob@example.com' }), false)
+  assert.equal(isSameOrderCustomer({ customerName: 'Ada', customerEmail: null }, { customerName: 'Ada' }), true)
 })

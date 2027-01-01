@@ -2,7 +2,7 @@
 
 import { orderMarginPercent } from '@/lib/domain/sales/order-margin'
 import type { FigureOrder } from '@/lib/domain/sales/order-figures'
-import { carriedCustomerWording, withCarriedWording } from '@/lib/domain/sales/line-wording'
+import { carriedCustomerWording, isSameOrderCustomer, withCarriedWording } from '@/lib/domain/sales/line-wording'
 import { ERASED_ORDER_CLONE_REFUSAL } from '@/lib/domain/sales/clone-order'
 import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
 import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
@@ -1756,7 +1756,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     const cloneSource = input.clonedFromOrderId === undefined ? null : await db.salesOrder.findUnique({
       where: { id: String(input.clonedFromOrderId) },
       select: {
-        id: true, orderNumber: true, externalOrderNumber: true, customerId: true, language: true,
+        id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, customerEmail: true, language: true,
         lines: { select: { id: true, productId: true, description: true, customerDescription: true, giftCard: true, taxForeign: true }, orderBy: { id: 'asc' } },
       },
     })
@@ -1799,8 +1799,8 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
         await lockCustomerForOrderLink(tx, input.customerId)
         await lockSalesOrder(tx, cloneSource.id)
         const sourceNow = await tx.salesOrder.findUnique({ where: { id: cloneSource.id }, select: { erasedAt: true } })
-        if (!sourceNow) throw new Error(CLONE_SOURCE_GONE)
         if (sourceNow?.erasedAt) throw new CustomerAnonymisedError(ERASED_ORDER_CLONE_REFUSAL)
+        if (!sourceNow) throw new Error(CLONE_SOURCE_GONE)
       }
 
       // The rates this order rests on are locked FIRST, in one statement in id order (the lock order of lib/tax/writable-tax-rate.ts): the lines' rates and the ACTIVE rate the header names (the tax
@@ -1813,7 +1813,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
         ? lineData.map((l, index) => ({ ...l, giftCard: continuedLines[index]?.giftCard ?? null }))
         : lineData)
       // A clone for the same customer keeps the order language and the customer's own wording of the lines it continues.
-      const sameCustomer = cloneSource !== null && cloneSource.customerId === (input.customerId || null)
+      const sameCustomer = cloneSource !== null && isSameOrderCustomer(cloneSource, input)
       // An erased customer is never linked to a new order (lock + re-read; see lib/domain/erasure/customer-link.ts).
       await lockCustomerForOrderLink(tx, input.customerId)
       return tx.salesOrder.create({
