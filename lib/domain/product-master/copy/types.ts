@@ -45,7 +45,7 @@ export type AddressTaken = { holderId: string; sku: string; name: string; slug: 
 
 export type CopyRefusal = {
   ok: false
-  code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master' | 'address_taken'
+  code: 'not_found' | 'conflict' | 'invalid' | 'slug_taken' | 'not_master' | 'address_taken' | 'findings_open'
   message: string
   /** The product refused, where one call names several. */
   productId?: string

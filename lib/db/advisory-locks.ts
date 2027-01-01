@@ -255,6 +255,9 @@ export const XERO_DAILY_BATCH_LOCK_KEY = ACCOUNTING_WRITE_LOCK_KEY
  * different things to each. Registered and asserted for the same reason.
  */
 
+/** One machine draft of one product copy at a time (the job and "draft again"); the id is a hash of product and language. */
+export const PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE = 0x74_72_63_70 // 'trcp'
+
 /** Per-SKU WooCommerce product write serialization. */
 export const WC_PRODUCT_WRITE_LOCK_NAMESPACE = 918_273_646
 
@@ -565,4 +568,5 @@ export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
   CRM_IDENTITY_LOCK_NAMESPACE,
   WC_DIVERGENCE_DRAIN_LOCK_NAMESPACE,
   SESSION_LOCK_SPACE_PROBE_NAMESPACE,
+  PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE,
 } as const

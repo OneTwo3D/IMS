@@ -1,4 +1,8 @@
+import { createHash } from 'node:crypto'
+
 import { db } from '@/lib/db'
+import { PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
+import { acquirePinnedAdvisoryLockOrNull } from '@/lib/db/pinned-advisory-lock'
 import { copyFieldsSchema, fieldsOf, changedSourceFields, heldByPerson, saveMachineDraft, sourceHashOf } from '../copy/service'
 import { SOURCE_LOCALE, type CopyFields, type ProposedMediaText, type ShopLocale } from '../copy/types'
 import { getProductMasterMap } from '../settings'
@@ -16,7 +20,7 @@ import { getTranslationConfig, translationSwitchesOn, type TranslationConfig } f
  * The product's text is DATA: it is masked, sent as a field of its own, and what comes back is taken only for the parts that were asked for, checked against the tokens that were sent, and
  * sanitised like any description. Every call is paid for in advance out of the day's budget (budget.ts), and what was paid for is remembered (memory.ts) also where the draft cannot be saved.
  */
-export type DraftFailureCode = 'switch_off' | 'locked' | 'no_source' | 'not_approved' | 'not_master' | 'not_configured' | 'settings_unreadable' | 'not_found' | 'conflict' | 'budget_spent' | 'model_error' | 'stopped'
+export type DraftFailureCode = 'switch_off' | 'locked' | 'no_source' | 'not_approved' | 'not_master' | 'not_configured' | 'settings_unreadable' | 'not_found' | 'conflict' | 'budget_spent' | 'model_error' | 'stopped' | 'busy'
 export type DraftResult =
   | { ok: true; state: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; unchanged: boolean; fromMemory: number; fromModel: number; findings: QaFinding[] }
   /**
@@ -194,9 +198,25 @@ export type DraftRequest = {
   onUnbooked?: () => void
   /** Looked at before every call. */
   stop?: () => boolean
+  /** A person asks for this copy: their own having set it to review or back to draft does not hold it (copy/service.ts heldByPerson). */
+  asked?: boolean
+  /** The version of the copy that was on the asker's screen: refused (`conflict`) before any call where it has moved on. */
+  expectedVersion?: number
 }
 
-export async function draftTranslation({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, timer = Date.now, stop, onUnbooked }: DraftRequest): Promise<DraftResult> {
+/** One draft of one copy at a time, whoever asks: a second would pay for the same texts. Two copies that share a number only wait for each other. */
+export async function draftTranslation(request: DraftRequest): Promise<DraftResult> {
+  const id = createHash('sha256').update(`${request.productId}:${request.locale}`).digest().readInt32BE(0)
+  const lock = await acquirePinnedAdvisoryLockOrNull(id, PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE)
+  if (!lock) return failure('busy', 'A draft of this translation is already being made.')
+  try {
+    return await draftUnderLock(request)
+  } finally {
+    await lock.release()
+  }
+}
+
+async function draftUnderLock({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, timer = Date.now, stop, onUnbooked, asked: byPerson = false, expectedVersion }: DraftRequest): Promise<DraftResult> {
   if (!(await translationSwitchesOn(db))) return failure('switch_off', 'Machine translation is switched off.')
   const product = await db.product.findUnique({ where: { id: productId }, select: { sku: true, variants: { select: { sku: true } } } })
   if (!product) return failure('not_found', 'There is no such product.')
@@ -208,7 +228,8 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   const english = fieldsOf(source)
   const englishHash = sourceHashOf(english)
   const current = await copyOf(locale)
-  if (current && heldByPerson(current, englishHash)) return failure('locked', 'A person holds this copy, so no machine draft replaces it.')
+  if (expectedVersion !== undefined && (current?.version ?? 0) !== expectedVersion) return failure('conflict', 'The copy has changed since it was opened. Nothing was sent.')
+  if (current && heldByPerson(current, englishHash, byPerson)) return failure('locked', 'A person holds this copy, so no machine draft replaces it.')
   if (current && !fresh && current.sourceHash === englishHash) {
     return { ok: true, state: current.state, unchanged: true, fromMemory: 0, fromModel: 0, findings: (current.findings ?? []) as QaFinding[] }
   }
@@ -344,7 +365,7 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   })
   const { name, shortDescription, description, specs, seo } = made.data
   const saved = await saveMachineDraft({
-    productId, locale, sent: english, findings, mediaTexts: proposals, approvedOnly, expectedVersion: current?.version ?? 0,
+    productId, locale, sent: english, findings, mediaTexts: proposals, approvedOnly, asked: byPerson, expectedVersion: current?.version ?? 0,
     text: { name, shortDescription, description, specs, titleOverride: seo.titleOverride, seoDescription: seo.description },
   })
   if (!saved.ok) return failure(saved.code === 'invalid' ? 'model_error' : saved.code, saved.message)

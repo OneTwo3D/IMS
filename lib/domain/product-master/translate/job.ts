@@ -146,7 +146,7 @@ async function run(options: ProductTranslateOptions, lockLost: () => boolean): P
         summary[result.unchanged ? 'unchanged' : 'drafted'] += 1
         delete failures[key]
       } else if (result.code === 'locked') summary.locked += 1
-      else if (result.code === 'conflict') summary.conflicts += 1
+      else if (result.code === 'conflict' || result.code === 'busy') summary.conflicts += 1
       else if (result.code === 'not_found' || result.code === 'no_source' || result.code === 'not_approved') summary.gone += 1
       else if (result.code === 'budget_spent') {
         if (result.tooLarge) summary.tooLarge += 1

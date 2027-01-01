@@ -287,14 +287,14 @@ export async function confirmTranslationChecked(args: StateArgs & { sourceHash: 
  * Approves a copy unless the checks block it (seo/checks.ts). `sourceHash`, for a translation: the English text the approver had in front of them (the `currentSourceHash` of the copy that was
  * read); refused where the English text has changed since, and recorded as what the translation was made from. The version named holds the copy itself still between the checks and the write.
  */
-export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null; mediaTexts?: ApprovedMediaText[] }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
-  const { productId, locale, expectedVersion, userId, sourceHash, mediaTexts } = args
+export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null; mediaTexts?: ApprovedMediaText[]; acceptFindings?: boolean }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
+  const { productId, locale, expectedVersion, userId, sourceHash, mediaTexts, acceptFindings } = args
   if (!SHOP_LOCALES.includes(locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
   const findings = await deps.checkSeo({ kind: 'product', id: productId }, locale)
   const blocking = findings.filter((finding) => finding.severity === 'block')
   if (blocking.length > 0) return { ok: false, code: 'invalid', message: `Not approved: ${blocking.map((finding) => `${finding.code}: ${finding.detail}`).join('; ')}.`, findings }
   let written: string[] = []
-  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true, mediaTexts, wroteMediaTexts: (names) => { written = names } })
+  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true, guardFindings: true, acceptFindings, mediaTexts, wroteMediaTexts: (names) => { written = names } })
   if (!result.ok) return result
   if (result.value.version !== expectedVersion) await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version, ...(written.length > 0 ? { mediaTexts: written } : {}) })
   return { ok: true, value: { ...result.value, warnings: findings } }

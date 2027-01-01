@@ -396,8 +396,10 @@ export async function saveCopyDraft(args: { productId: string; locale: ShopLocal
  * approved text. A copy a person sent back to draft is free again only once the English text differs from the one of the moment it was sent back; one sent back before that was recorded
  * stays held.
  */
-export function heldByPerson(copy: Pick<ProductCopy, 'lockedByPerson' | 'editedHere' | 'origin' | 'originUnknown' | 'state' | 'updatedById' | 'sentBackSourceHash'>, english: string | null): boolean {
+export function heldByPerson(copy: Pick<ProductCopy, 'lockedByPerson' | 'editedHere' | 'origin' | 'originUnknown' | 'state' | 'updatedById' | 'sentBackSourceHash'>, english: string | null, asked = false): boolean {
   if (copy.lockedByPerson || copy.editedHere || copy.originUnknown || copy.origin !== 'machine') return true
+  // `asked`: a person asks for a new draft of this copy, which lifts the hold of their own having set it to review or back to draft.
+  if (asked) return false
   return setByPerson(copy) && !(copy.state === 'DRAFT' && copy.sentBackSourceHash !== null && english !== null && copy.sentBackSourceHash !== english)
 }
 
@@ -425,6 +427,8 @@ export async function saveMachineDraft(args: {
   approvedOnly?: boolean
   /** The proposed picture texts and download titles, kept on the copy. */
   mediaTexts?: ProposedMediaText[]
+  /** A person asked for this draft (heldByPerson). */
+  asked?: boolean
 }): Promise<{ ok: true; value: ProductCopyView } | MachineDraftRefusal> {
   const { productId, locale, text, sent, expectedVersion } = args
   const { titleOverride, seoDescription, ...texts } = text
@@ -449,7 +453,7 @@ export async function saveMachineDraft(args: {
         if (!(await translationSwitchesOn(tx))) return deny('switch_off', 'Machine translation is switched off.')
         if (masters.translations !== 'ims') return deny('not_master', 'WooCommerce is still the master of translations.')
         if (args.approvedOnly && (await copyOf(tx, productId, SOURCE_LOCALE))?.state !== 'APPROVED') return deny('not_approved', 'The English copy is no longer approved.')
-        if (current && heldByPerson(current, english)) return deny('locked', 'A person holds this copy, so no machine draft replaces it.')
+        if (current && heldByPerson(current, english, args.asked)) return deny('locked', 'A person holds this copy, so no machine draft replaces it.')
         if ((current?.version ?? 0) !== expectedVersion) return deny('conflict', 'The copy has changed since the translation was started. Nothing was saved.')
         const kept = current ? fieldsOf(current) : null
         const seo = kept ? kept.seo : { ...EMPTY_FIELDS.seo, noindex: sent.seo.noindex, shareImageMediaId: sent.seo.shareImageMediaId }
@@ -587,6 +591,12 @@ export async function setCopyState(args: {
   mediaTexts?: ApprovedMediaText[]
   /** Told what of them was written. */
   wroteMediaTexts?: (written: string[]) => void
+  /**
+   * Of a person's approval of a translation while the translations screen is on: refused (`findings_open`) where the checks of a machine draft left findings, unless the approver accepts
+   * them (`acceptFindings`), having them in front of them for the version named (R328).
+   */
+  guardFindings?: boolean
+  acceptFindings?: boolean
 }): Promise<CopyResult<ProductCopyView>> {
   const parsed = stateSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
@@ -603,6 +613,10 @@ export async function setCopyState(args: {
     }
     const seen = approving && locale !== SOURCE_LOCALE && sourceHash !== undefined && sourceHash !== current.sourceHash ? sourceHash : null
     if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
+    const open = ((current.findings ?? []) as unknown[]).length
+    if (approving && args.guardFindings && !args.acceptFindings && locale !== SOURCE_LOCALE && open > 0 && (await translationSwitchesOn(tx))) {
+      return refuse('findings_open', 'Not approved: the checks of this machine draft left open findings. The Translations screen shows them and approves with them accepted.')
+    }
     const noPicture = approving ? await shareImageRefusal(tx, productId, fieldsOf(current).seo.shareImageMediaId) : null
     if (noPicture) return noPicture
     const written = approving && locale !== SOURCE_LOCALE ? await writeMediaTexts(tx, current, args.mediaTexts) : null
