@@ -72,27 +72,23 @@ test('VAT-exempt export with no tax also takes the zero rate', async () => {
   assert.equal(rec.unreconciledReason, null)
 })
 
-test('no tax and NOT marked VAT exempt: no rate is given and the invoice is held with the reason', async () => {
+test('no tax and NOT marked VAT exempt: the existing resolution, held by the document check', async () => {
   zeroRows = [ZERO]
   for (const meta of [[], [{ id: 1, key: 'is_vat_exempt', value: 'no' }]]) {
     const { resolution, rec } = await run(order({ meta_data: meta }))
-    assert.equal(resolution.lineTaxResolved[0]?.taxRateId, null)
-    assert.equal(resolution.lineTaxResolved[0]?.taxRateValue, 0)
-    assert.equal(resolution.taxRateName, null)
-    assert.equal(resolution.taxRateValue, 0)
+    assert.equal(resolution.lineTaxResolved[0]?.taxRateId, 'r-hr')
     assert.equal(rec.documentTotalsToTheOrder, false)
-    assert.match(rec.unreconciledReason ?? '', /charged no tax.*not marked VAT exempt/)
+    assert.match(rec.unreconciledReason ?? '', /does not match the tax WooCommerce charged/)
   }
 })
 
 test('VAT exempt but no zero rate configured, or a UK destination: held, not guessed', async () => {
   zeroRows = []
   const none = await run(order())
-  assert.equal(none.resolution.lineTaxResolved[0]?.taxRateId, null)
   assert.match(none.rec.unreconciledReason ?? '', /no active 0% sales VAT rate/)
   zeroRows = [ZERO]
   const uk = await run(order({}, 'GB'))
-  assert.notEqual(uk.rec.unreconciledReason, null)
+  assert.match(uk.rec.unreconciledReason ?? '', /neither in the EU nor an export/)
 })
 
 test('an order that did charge tax is not touched by the exempt mark', async () => {
