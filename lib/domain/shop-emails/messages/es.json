@@ -78,6 +78,7 @@
   "doc.line.delivery": "Gastos de envío",
   "doc.line.discount": "Descuento",
   "doc.line.rounding": "Redondeo",
+  "doc.line.adjustment": "Ajuste",
   "doc.total.net": "Total sin IVA",
   "doc.total.vatAtRate": "IVA {rate} sobre {net}",
   "doc.total.vat": "Total IVA",

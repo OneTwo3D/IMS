@@ -5,7 +5,7 @@ import type { InvoiceDocumentDeps } from '@/lib/domain/invoice-documents/fetch-s
 import { xeroDayCallsRemaining } from './api'
 import { organisationDayCallsRemaining } from './day-limit-observation'
 import { getStoredXeroTenantId } from './auth'
-import { readPostedXeroInvoice } from './posted-document-read'
+import { readPostedXeroCreditNote, readPostedXeroInvoice } from './posted-document-read'
 import { downloadLedgerDocumentPdf, lookupInvoiceDocumentClaims, lookupSalesCreditNoteDocumentClaims } from './invoice-document-source'
 
 /** The ledger-backed dependencies of the invoice-document fetch: read-only Xero calls behind the connector's budget. */
@@ -14,8 +14,9 @@ export function xeroInvoiceDocumentDeps(): InvoiceDocumentDeps {
     lookupInvoiceClaims: lookupInvoiceDocumentClaims,
     lookupCreditNoteClaims: lookupSalesCreditNoteDocumentClaims,
     downloadPdf: downloadLedgerDocumentPdf,
-    // For the invoices IMS renders itself (lib/domain/invoice-documents/ims): the posted entry as data, and the rates of its tax types.
+    // For the invoices and credit notes IMS renders itself (lib/domain/invoice-documents/ims): the posted entry as data, and the rates of its tax types.
     readPostedInvoice: (documentId) => readPostedXeroInvoice(documentId),
+    readPostedCreditNote: (documentId) => readPostedXeroCreditNote(documentId),
     readLedgerTaxRates: async () => {
       const read = await readStoredXeroList(db as unknown as Client, new Date(), await getStoredXeroTenantId())
       if (!read.ok) return { ok: false, error: `the stored Xero tax-rate list cannot be relied on (${read.refusal.code}: ${read.refusal.detail})` }

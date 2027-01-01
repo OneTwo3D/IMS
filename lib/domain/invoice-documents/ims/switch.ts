@@ -5,3 +5,7 @@
  */
 export const IMS_INVOICE_PDF_SWITCH_KEY = 'ims_invoice_pdf_enabled'
 export const IMS_INVOICE_PDF_STARTED_AT_KEY = 'ims_invoice_pdf_started_at'
+
+/** The same for customer credit note PDFs, a switch of its own. Credit notes posted before its instant keep today's behaviour. */
+export const IMS_CREDIT_NOTE_PDF_SWITCH_KEY = 'ims_credit_note_pdf_enabled'
+export const IMS_CREDIT_NOTE_PDF_STARTED_AT_KEY = 'ims_credit_note_pdf_started_at'
