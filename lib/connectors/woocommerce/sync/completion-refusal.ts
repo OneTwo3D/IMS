@@ -169,7 +169,8 @@ export async function loadOpenWcCompletionRefusals(limit?: number): Promise<Open
       orderNumber: order.externalOrderNumber ?? order.orderNumber ?? null,
       externalOrderId: row.externalId ?? '',
       refusal: payload.refusal ?? '',
-      error: payload.error ?? row.errorMessage ?? '',
+      // The column is the newer text: the despatch retry rewrites it (given up, store reopened) and leaves the payload's sentence as it was.
+      error: row.errorMessage ?? payload.error ?? '',
       occurrences: payload.occurrences ?? 1,
       raisedAt: row.createdAt.toISOString(),
     })

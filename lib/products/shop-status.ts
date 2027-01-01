@@ -1,6 +1,8 @@
 /**
  * A product that is Archived or a Component in IMS is switched off in the shop, and switched on again when it becomes Active
- * ONLY if IMS had switched it off. A Component that the shop later shows as published is switched off again. Status only: never name, price, barcode or content, and independent of the product sync direction.
+ * ONLY if IMS had switched it off. One that the shop later shows as published is switched off again (up to
+ * {@link SWITCH_OFF_WRITES_PER_DAY} writes a day). Status only: never name, price, barcode or content, and independent of the
+ * product sync direction.
  *
  * A product without a parent is judged by the status it shows. A variation is switched off when its OWN Archived or Component
  * status is the one it shows (effectiveStatus): own Archived under any parent, own Component under an Active, End of life or
@@ -17,6 +19,12 @@ import { deriveLifecycleStatusFromWooStatus } from '@/lib/products/lifecycle'
 import { ownStatusOf } from '@/lib/products/status-inheritance'
 
 export type ShopStatusAction = 'hide' | 'show'
+
+/**
+ * How many status writes of one product (made, or given up) in 24 hours stop IMS undoing a publication. Without a bound,
+ * something that publishes the product after every write of ours would keep the two systems writing for ever.
+ */
+export const SWITCH_OFF_WRITES_PER_DAY = 3
 
 export function wantedShopStatus(product: {
   isVariation: boolean
@@ -72,14 +80,15 @@ export function wantedShopStatusOfRow(row: ShopStatusRow): ShopStatusAction | nu
  * Queue the shop write owed by the named products, whose status has just been written on `tx`, and by their variations.
  * Returns the ids queued, for {@link kickShopStatusSync}. Call only for a product whose own or shown status changed: an
  * unrelated edit must not override a status somebody has since set in the shop.
+ * `except` names products that are not queued even as a variation of a named one.
  */
-export async function queueShopStatusSync(tx: Prisma.TransactionClient, productIds: readonly string[]): Promise<string[]> {
+export async function queueShopStatusSync(tx: Prisma.TransactionClient, productIds: readonly string[], except?: ReadonlySet<string>): Promise<string[]> {
   if (productIds.length === 0) return []
   const rows = await tx.product.findMany({
     where: { OR: [{ id: { in: [...productIds] } }, { parentId: { in: [...productIds] } }] },
     select: SHOP_STATUS_SELECT,
   })
-  const wanted = rows.filter((row) => wantedShopStatusOfRow(row) !== null)
+  const wanted = rows.filter((row) => !except?.has(row.id) && wantedShopStatusOfRow(row) !== null)
   if (wanted.length === 0) return []
   // No shop address: there is no shop to switch anything off in.
   const shop = await tx.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } })
@@ -110,19 +119,19 @@ export async function kickShopStatusSync(queuedIds: readonly string[]): Promise<
  *
  *  - A delivery not newer than IMS's last status write says nothing about the status (it may be the state before the write).
  *  - A shop product still switched off because IMS switched it off is not a "Draft" set in the shop.
- *  - A Component read as published is added to `publishedComponents`: the caller queues the switch-off again with
- *    {@link queueShopStatusSync} on the same transaction. The draft IMS itself sets reads as draft, so it queues nothing.
+ *  - An Archived product or a Component read as published is added to `publishedWhileOff`: the caller queues the switch-off
+ *    again with {@link queueShopStatusSync} on the same transaction. The draft IMS itself sets reads as draft, so it queues nothing.
  */
 export async function ownStatusFromShop(
   tx: Prisma.TransactionClient,
   productId: string,
   shop: { shopStatus: string; modifiedGmt?: string | null; own: ProductLifecycleStatus; isVariation: boolean },
   row: { shopHiddenByImsAt: Date | null; shopStatusWrittenAt: Date | null; shopWriteUnconfirmedAt: Date | null } | undefined,
-  publishedComponents: Set<string>,
+  publishedWhileOff: Set<string>,
 ): Promise<ProductLifecycleStatus> {
   const modified = shopTime(shop.modifiedGmt)
   if (row?.shopStatusWrittenAt && modified && modified.getTime() <= row.shopStatusWrittenAt.getTime()) return shop.own
-  if (shop.own === 'COMPONENT' && shop.shopStatus === 'publish') publishedComponents.add(productId)
+  if ((shop.own === 'ARCHIVED' || shop.own === 'COMPONENT') && shop.shopStatus === 'publish') publishedWhileOff.add(productId)
   if (row?.shopHiddenByImsAt) {
     if (shop.shopStatus === (shop.isVariation ? 'private' : 'draft')) return shop.own
     // A write that may still arrive keeps the claim, or nothing would undo it.
