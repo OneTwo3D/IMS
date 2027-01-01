@@ -37,19 +37,18 @@ test('line creators: the set is pinned, and each non-import creator writes 0', (
     .map((c) => `${c.path}:${c.n}`)
     .sort()
   assert.deepEqual(creators, [
-    'app/actions/sales.ts:4', // create, edit-created lines, exchange replacement lines, clone: all write 0 (next test)
+    'app/actions/sales.ts:3', // create (a saved clone included), edit-created lines, exchange replacement lines: all write 0 (next test)
     'lib/connectors/woocommerce/sync/order-import.ts:1', // storefront import: records the coupon part
     'lib/connectors/woocommerce/sync/order-unpaid-rewrite.ts:1', // unpaid rewrite: records the coupon part
     'lib/domain/sales/shipment-service.ts:1', // shipment lines, not sales order lines
   ], 'a new sales_order_lines writer: decide its coupon_discount_amount (0 unless it is a storefront import) and list it here')
 })
 
-test('manual create, edit-created, exchange and clone lines write couponDiscountAmount 0', () => {
+test('manual create (a saved clone included), edit-created and exchange lines write couponDiscountAmount 0', () => {
   const sales = sources.find((s) => s.path === 'app/actions/sales.ts')!.text
-  assert.ok(sales.includes('lines: { create: markedLines.map((l) => ({ ...l, couponDiscountAmount: 0 })) }'), 'createSalesOrder')
+  assert.ok(sales.includes('lines: { create: markedLines.map((l) => ({ ...(sameCustomer ? withCarriedWording(cloneSource.lines, l) : l), couponDiscountAmount: 0 })) }'), 'createSalesOrder')
   assert.ok(sales.includes('markedLines.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0 }] : []))'), 'edit-created lines')
   assert.ok(sales.includes('data: { orderId, ...line, couponDiscountAmount: 0, exchangeForRefundId: context.refundId }'), 'exchange lines')
-  assert.match(sales, /discountAmount: l\.discountAmount,\s*couponDiscountAmount: 0,\s*taxRateId: l\.taxRateId \? \(cloneRates/, 'clone lines')
 })
 
 test('import and unpaid rewrite record the coupon part; the column defaults to 0 for any writer not listed', () => {
