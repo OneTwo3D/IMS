@@ -20,7 +20,7 @@ import { closedCaseGross, readCaseRefundsGrossExact, readCaseRefundsPaidAtLeast,
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 
 const POSTING_ORDER_SELECT = {
-  ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true, accountingInvoiceId: true, taxRateName: true, shippingAddress: true, billingAddress: true, euVatRegimeBasis: true,
+  ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true, accountingInvoiceId: true, taxRateName: true, shippingAddress: true, billingAddress: true,
   lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, giftCard: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
 } satisfies Prisma.SalesOrderSelect
 
