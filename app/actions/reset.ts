@@ -108,6 +108,9 @@ async function clearTransactionScope(guards: ResetGuards) {
 
   guards.assertHeld('stock ledger')
   // Stock valuation / ledger
+  // Shop refund records name products and warehouses; lines go with their record, and a booking is deleted first (it holds its line).
+  await db.prestartRefundBooking.deleteMany({})
+  await db.prestartRefund.deleteMany({})
   await db.payment.deleteMany({})
   await db.cogsEntry.deleteMany({})
   await db.costLayerSourceLine.deleteMany({})

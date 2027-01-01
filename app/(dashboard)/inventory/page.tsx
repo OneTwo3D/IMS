@@ -81,7 +81,7 @@ export default async function InventoryPage({
 
   return (
     <div className="space-y-4">
-      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} canEditPrices={canEditPrices} />
+      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} canEditPrices={canEditPrices} listParams={{ ...sp, shopVisibility }} />
 
       {editorOn ? (
         <nav aria-label="Product editor" className="flex gap-4 text-sm">

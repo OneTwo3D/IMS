@@ -23,6 +23,7 @@ When something goes wrong, three places hold the information you need:
 - Did you set the email or username field? Some installations use email-only.
 - Repeated failed attempts for the same email make the login page ask you to wait (a few seconds, growing to at most 15 minutes); wait and try again. A browser you have signed in from before is not held up by other people's failed attempts. (An administrator cannot lift the wait early.)
 - The account may have been deactivated (Settings > Users shows it as Inactive).
+- After signing in you return to the page you asked for, filters included. If your role may not open that section, you land on your usual start page instead.
 - A line above the form saying your session ended means you were signed out by a change to your account or because the session expired; just sign in again.
 - Have you been migrated to passkey-only? The login screen will show a passkey prompt instead of a password field.
 
@@ -314,6 +315,10 @@ A second box, "Not included: the next run will not process these", names orders 
 4. The daily invariant check also scans inventory, accounting and sales for drift; ask your system administrator to run it by hand if you suspect a data problem.
 5. If the issue is sync-related, retry the failed entry from the Sync Log, after checking the other system (see above).
 6. Capture the error message, the activity-log entry ID, and the affected entity (order ID, product SKU, etc.) before opening a support ticket.
+
+## "Page not found"
+
+The address does not match a page, or the record it points to has been deleted. Use the button on the page to go back to that section's list (or to the dashboard), or use the search field in the top bar.
 
 ## An error page says "Something went wrong"
 

@@ -29,3 +29,12 @@ test('readWcCustomerVat returns null when no VAT is present or it is blank', () 
   assert.equal(readWcCustomerVat(order({ meta: [{ key: '_vat_number', value: '   ' }] })), null)
   assert.equal(readWcCustomerVat(order({ meta: [{ key: 'unrelated_key', value: 'X' }] })), null)
 })
+
+test('readWcCustomerVat reads the shop VAT plugin key "VAT Number", not its companion flags', () => {
+  assert.equal(readWcCustomerVat(order({ meta: [
+    { key: 'VAT number validated', value: 'true' },
+    { key: 'Valid VAT Number', value: 'true' },
+    { key: 'VAT Number', value: ' HR 00000000000 ' },
+  ] })), 'HR 00000000000')
+  assert.equal(readWcCustomerVat(order({ meta: [{ key: 'Valid VAT Number', value: 'true' }] })), null)
+})

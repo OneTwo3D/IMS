@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import Script from 'next/script'
-import { signIn } from 'next-auth/react'
+import { getSession, signIn } from 'next-auth/react'
 import { startAuthentication } from '@simplewebauthn/browser'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -16,6 +16,7 @@ import {
   getPasskeyAuthenticationOptions,
   verifyPasskeyAuthentication,
 } from '@/app/actions/passkey'
+import { destinationAfterLogin } from '@/lib/auth/return-path'
 
 declare global {
   interface Window {
@@ -38,9 +39,11 @@ declare global {
 type LoginFormProps = {
   turnstileSiteKey?: string | null
   sessionMessage?: string | null
+  /** The page the visitor asked for, already validated by safeReturnPath. */
+  returnPath?: string | null
 }
 
-export function LoginForm({ turnstileSiteKey, sessionMessage }: LoginFormProps) {
+export function LoginForm({ turnstileSiteKey, sessionMessage, returnPath }: LoginFormProps) {
   const router = useRouter()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -82,6 +85,13 @@ export function LoginForm({ turnstileSiteKey, sessionMessage }: LoginFormProps) 
     }
   }
 
+  /** The role decides whether the requested page is followed, so the new session is read first. */
+  async function goAfterSignIn() {
+    const role = returnPath ? (await getSession())?.user?.role : null
+    router.push(destinationAfterLogin(returnPath, role))
+    router.refresh()
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setError('')
@@ -111,8 +121,7 @@ export function LoginForm({ turnstileSiteKey, sessionMessage }: LoginFormProps) 
       return
     }
 
-    router.push('/dashboard')
-    router.refresh()
+    await goAfterSignIn()
   }
 
   async function handlePasskeyLogin() {
@@ -154,8 +163,7 @@ export function LoginForm({ turnstileSiteKey, sessionMessage }: LoginFormProps) 
         return
       }
 
-      router.push('/dashboard')
-      router.refresh()
+      await goAfterSignIn()
     } catch (e: unknown) {
       setPasskeyLoading(false)
       const message = e instanceof Error ? e.message : ''

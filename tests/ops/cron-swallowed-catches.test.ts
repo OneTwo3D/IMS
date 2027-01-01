@@ -120,6 +120,7 @@ const JUSTIFIED: Record<string, { count: number; reason: string }> = {
   "lib/connectors/woocommerce/sync/order-import.ts::recordWcPaidTransition": { count: 1, reason: "a total that cannot be read is carried as null and then judged as a mismatch (fail closed)" },
   "lib/connectors/woocommerce/sync/order-import.ts::resolveDirectCreateShortfall": { count: 1, reason: "the direct-create coverage check: its durable marker stays and the marker sweep re-resolves it (listed as best-effort in the PR)" },
   "lib/connectors/woocommerce/sync/order-import.ts::retryPendingWcOrdersWaitingForFx": { count: 1, reason: "a missed stamp only delays the rotation of the pending rows" },
+  "lib/connectors/woocommerce/sync/order-import.ts::resolveWcOrderTaxResolution": { count: 1, reason: "an exchange rate that cannot be read gives no wider shipping-tax allowance: the order keeps the ordinary tolerance and is held if it disagrees (fail closed)" },
   "lib/domain/invoice-documents/sweep.ts::refreshStaleInvoiceDocument": { count: 1, reason: "a refresh that failed serves the stored document, which is still valid" },
   "lib/connectors/mintsoft/sync/bundle-sync.ts::syncBundleInternal": { count: 1, reason: "carried: the lookup failure becomes `reconciliation.kind = lookup-failed`, which is written into the maybe-sent error text of the result" },
   "lib/connectors/mintsoft/sync/returns-sync.ts::writeReturnsErrorLog": { count: 1, reason: "fail closed: an erasure state that cannot be determined is treated as erased (`determined = false`), so nothing is written" },

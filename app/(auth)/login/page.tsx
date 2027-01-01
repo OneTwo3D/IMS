@@ -6,12 +6,13 @@ import {
   sessionInvalidLoginMessage,
   type SessionInvalidLoginReason,
 } from '@/lib/auth/session-state'
+import { safeReturnPath } from '@/lib/auth/return-path'
 
 export const metadata: Metadata = { title: 'Sign In' }
 export const dynamic = 'force-dynamic'
 
 type LoginPageProps = {
-  searchParams: Promise<{ reason?: string | string[] }>
+  searchParams: Promise<{ reason?: string | string[]; callbackUrl?: string | string[] }>
 }
 
 const LOGIN_REASONS = new Set<SessionInvalidLoginReason>([
@@ -24,7 +25,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
   const org = await db.organisation.findFirst({ select: { name: true, logoUrl: true } })
   const companyName = org?.name || 'IMS'
   const turnstileSiteKey = isTurnstileEnabled() ? getTurnstileSiteKey() : null
-  const rawReason = (await searchParams).reason
+  const { reason: rawReason, callbackUrl } = await searchParams
   const reason = typeof rawReason === 'string' && LOGIN_REASONS.has(rawReason as SessionInvalidLoginReason)
     ? rawReason as SessionInvalidLoginReason
     : null
@@ -46,6 +47,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
       <LoginForm
         turnstileSiteKey={turnstileSiteKey}
         sessionMessage={sessionInvalidLoginMessage(reason)}
+        returnPath={safeReturnPath(callbackUrl)}
       />
     </div>
   )

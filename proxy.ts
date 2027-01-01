@@ -58,9 +58,12 @@ export async function handleProxy(
     return withCsp(NextResponse.next({ request: { headers: requestHeaders } }))
   }
 
+  // The page asked for, with its query, so that signing in can go back to it (lib/auth/return-path.ts validates it).
+  const returnTo = `${pathname}${request.nextUrl.search}`
+
   const redirectToLogin = (invalidReason: SessionInvalidReason | null): NextResponse => {
     const loginUrl = new URL('/login', request.url)
-    loginUrl.searchParams.set('callbackUrl', pathname)
+    loginUrl.searchParams.set('callbackUrl', returnTo)
     if (invalidReason) loginUrl.searchParams.set('reason', sessionInvalidLoginReason(invalidReason))
     return withCsp(NextResponse.redirect(loginUrl))
   }
@@ -91,8 +94,11 @@ export async function handleProxy(
   switch (decision.action) {
     case 'redirect-login':
       return redirectToLogin(decision.invalidReason)
-    case 'redirect-2fa':
-      return withCsp(NextResponse.redirect(new URL('/2fa', request.url)))
+    case 'redirect-2fa': {
+      const twoFactorUrl = new URL('/2fa', request.url)
+      twoFactorUrl.searchParams.set('callbackUrl', returnTo)
+      return withCsp(NextResponse.redirect(twoFactorUrl))
+    }
     case 'public':
     case 'allow':
       return passThrough()

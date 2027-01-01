@@ -21,7 +21,7 @@ test('the form for a new product gets the price permission', async () => {
   const { InventoryHeader } = await import('@/app/(dashboard)/inventory/inventory-header')
   for (const canEditPrices of [false, true]) {
     const html = renderToStaticMarkup(React.createElement(InventoryHeader, {
-      total: 0, variableProducts: [], stockUnitOptions: [], productCategories: [], supplierOptions: [], hsReviewCount: null, canEditPrices,
+      total: 0, variableProducts: [], stockUnitOptions: [], productCategories: [], supplierOptions: [], hsReviewCount: null, canEditPrices, listParams: {},
     }))
     assert.ok(html.includes(`prices:${canEditPrices}`), html)
   }

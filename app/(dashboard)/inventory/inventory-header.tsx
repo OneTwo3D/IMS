@@ -11,6 +11,7 @@ import { ProductForm } from '@/components/inventory/product-form'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { createProduct } from '@/app/actions/products'
 import { importProductsCsv } from '@/app/actions/import'
+import { productExportHref } from '@/lib/products/export-href'
 import { hsReviewButton } from '@/lib/inventory/hs-review-button'
 
 type VariableProduct = { id: string; sku: string; name: string }
@@ -27,9 +28,12 @@ type Props = {
   hsReviewCount: number | null
   /** May the person set prices? The new product form offers the price fields and the free-of-charge box by it. */
   canEditPrices: boolean
+  /** The list page's URL parameters: "Export CSV" exports the list as filtered. */
+  listParams: Record<string, string | undefined>
 }
 
-export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, canEditPrices }: Props) {
+export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, canEditPrices, listParams }: Props) {
+  const exportHref = productExportHref(listParams)
   const hsReview = hsReviewButton(hsReviewCount)
   const router = useRouter()
   const [showCreate, setShowCreate] = useState(false)
@@ -51,7 +55,7 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
             <a href="/api/export/products?template=1" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
               <Download className="h-4 w-4 mr-1" />Template
             </a>
-            <a href="/api/export/products" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+            <a href={exportHref} className={buttonVariants({ variant: 'outline', size: 'sm' })}>
               <Download className="h-4 w-4 mr-1" />Export CSV
             </a>
             <CsvImportButton label="Import CSV" action={importProductsCsv} onDone={() => router.refresh()} />
@@ -86,7 +90,7 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
                 <Download className="mr-2 h-4 w-4" />
                 Template
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => window.location.assign('/api/export/products')}>
+              <DropdownMenuItem onClick={() => window.location.assign(exportHref)}>
                 <Download className="mr-2 h-4 w-4" />
                 Export CSV
               </DropdownMenuItem>

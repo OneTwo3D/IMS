@@ -14,9 +14,13 @@ function subscribe(onChange: () => void): () => void {
 
 const getSnapshot = () => minuteFloor(Date.now())
 
-/** The current time (minute resolution) for render-time "x minutes ago" / "within 24h" maths; re-renders the caller each minute. */
-export function useNow(): number {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+/**
+ * The current time (minute resolution) for render-time "x minutes ago" / "within 24h" maths; re-renders the caller each minute.
+ * A server-rendered page passes the time its server component rendered as `serverNow`: the server HTML and the
+ * browser's hydration pass then use the same clock, and the browser's own takes over straight after.
+ */
+export function useNow(serverNow?: number): number {
+  return useSyncExternalStore(subscribe, getSnapshot, serverNow === undefined ? getSnapshot : () => minuteFloor(serverNow))
 }
 
 /** Whole minutes elapsed between an ISO timestamp and `now`. */

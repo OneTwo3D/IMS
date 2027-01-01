@@ -866,6 +866,7 @@ model Warehouse {
   wmsStockDiscrepancies WmsStockDiscrepancy[]  @relation("WmsStockDiscrepancyWarehouse")
   wmsReturnsInbox       WmsReturnsInbox[]      @relation("WmsReturnsInboxWarehouse")
   quarantineHolds       QuarantineHold[]
+  prestartRefundBookings PrestartRefundBooking[]
 
   @@index([code(ops: raw("gin_trgm_ops"))], type: Gin, map: "warehouses_code_trgm_idx")
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "warehouses_name_trgm_idx")
@@ -1075,6 +1076,8 @@ model Product {
   tagLinks              ProductTagLink[]
   attributeAssignments  ProductAttributeAssignment[] @relation("ProductAttributeAssignments")
   attributeLinkedFrom   ProductAttributeAssignment[] @relation("ProductAttributeLinkedProduct")
+  prestartRefundLines   PrestartRefundLine[]
+  prestartRefundBookings PrestartRefundBooking[]
 
   @@index([parentId])
   @@index([successorProductId])
@@ -8425,4 +8428,87 @@ model ReturnCaseEvent {
   @@index([caseId])
   @@index([at])
   @@map("return_case_events")
+}
+
+enum PrestartRefundState {
+  OPEN
+  CLOSED
+}
+
+/// The record of one shop refund IMS cannot book (an order sent before IMS started, or one IMS holds as history), written with its Sync > Exceptions task.
+/// NO PERSONAL DATA: shop ids and order number, dates, SKUs, product names, quantities, the refunded amount. No customer, address or refund reason. No foreign
+/// key to an order. Never stock, cost, journal or credit note. Not touched by data retention or customer erasure.
+model PrestartRefund {
+  id                  String              @id @default(cuid())
+  connector           String
+  /// The shop's refund id. Unique with the connector: one record per refund, however often it is delivered.
+  externalRefundId    String              @map("external_refund_id")
+  externalOrderId     String              @map("external_order_id")
+  externalOrderNumber String              @map("external_order_number")
+  refundedOn          DateTime?           @map("refunded_on") @db.Date
+  /// When the shop says the sale was settled (completed, else paid, else created). Null when unreadable.
+  saleSettledOn       DateTime?           @map("sale_settled_on") @db.Date
+  /// The currency of the order and the refunded amount as the shop stated them, for information only.
+  currency            String?
+  amount              Decimal?            @db.Decimal(18, 6)
+  state               PrestartRefundState @default(OPEN)
+  /// Why it was closed: BOOKED_BY_HAND, NOTHING_CAME_BACK, ALREADY_CORRECTED or ORDER_IMPORTED.
+  closeOutcome        String?             @map("close_outcome")
+  /// The user who closed it (no foreign key). Null when IMS closed it itself.
+  closedByUserId      String?             @map("closed_by_user_id")
+  closedAt            DateTime?           @map("closed_at")
+  createdAt           DateTime            @default(now()) @map("created_at")
+
+  lines PrestartRefundLine[]
+
+  @@unique([connector, externalRefundId])
+  @@map("prestart_refunds")
+}
+
+model PrestartRefundLine {
+  id               String   @id @default(cuid())
+  recordId         String   @map("record_id")
+  lineNo           Int      @map("line_no")
+  /// SKU and name as the shop stated them.
+  sku              String
+  name             String?
+  refundedQuantity Decimal  @map("refunded_quantity") @db.Decimal(12, 4)
+  orderedQuantity  Decimal? @map("ordered_quantity") @db.Decimal(12, 4)
+  /// The IMS product the line matched when the record was written. Null: not matched.
+  productId        String?  @map("product_id")
+  isGiftCard       Boolean  @default(false) @map("is_gift_card")
+  isKit            Boolean  @default(false) @map("is_kit")
+
+  record   PrestartRefund          @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  product  Product?                @relation(fields: [productId], references: [id], onDelete: SetNull)
+  bookings PrestartRefundBooking[]
+
+  @@unique([recordId, lineNo])
+  @@index([productId])
+  @@map("prestart_refund_lines")
+}
+
+/// Goods booked in for a line. Created empty: nothing writes it yet.
+model PrestartRefundBooking {
+  id                   String   @id @default(cuid())
+  lineId               String   @map("line_id")
+  productId            String   @map("product_id")
+  warehouseId          String   @map("warehouse_id")
+  quantity             Decimal  @db.Decimal(12, 4)
+  unitCostBase         Decimal  @map("unit_cost_base") @db.Decimal(18, 6)
+  costSource           String   @map("cost_source")
+  /// The return number of the system that booked the goods first, where there is one.
+  externalReturnNumber String?  @map("external_return_number")
+  /// The stock movement the booking made (no foreign key: retention may delete old movements).
+  movementId           String   @unique @map("movement_id")
+  createdAt            DateTime @default(now()) @map("created_at")
+
+  line      PrestartRefundLine @relation(fields: [lineId], references: [id], onDelete: Restrict)
+  product   Product            @relation(fields: [productId], references: [id], onDelete: Restrict)
+  warehouse Warehouse          @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+
+  @@index([lineId])
+  @@index([productId])
+  @@index([warehouseId])
+  @@map("prestart_refund_bookings")
 }

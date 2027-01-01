@@ -144,6 +144,8 @@ const IDENTIFIER_COLUMNS: Record<string, 'erased' | 'retained' | 'surrogate' | '
   // the IMS customer a basket belongs to (no foreign key)
   'Cart.customerId': 'surrogate',
   // not customer data: suppliers, products, ledger accounts, staff users, purchasing documents
+  // shop refund records: the staff user who closed one
+  'PrestartRefund.closedByUserId': 'not-customer',
   'Product.accountingItemId': 'not-customer',
   'Supplier.accountingContactId': 'not-customer',
   'PurchaseOrderFxLock.xeroContactId': 'not-customer',

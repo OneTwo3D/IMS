@@ -52,6 +52,11 @@ const nextConfig: NextConfig = {
   outputFileTracingExcludes: {
     '/api/backup/restore': ['./next.config.ts'],
   },
+  // Addresses that no page, route or public file takes show the not-found page inside the app shell. /api stays a
+  // plain 404, so that a script or scanner asking for an unknown endpoint is never given a page or a login redirect.
+  async rewrites() {
+    return { beforeFiles: [], afterFiles: [], fallback: [{ source: '/:path((?!api/|api$).*)', destination: '/unknown-address' }] };
+  },
   async headers() {
     // Of two rules that set one header, the later wins: the product preview is the one page the IMS frames itself (its own policy says frame-ancestors 'self').
     return [

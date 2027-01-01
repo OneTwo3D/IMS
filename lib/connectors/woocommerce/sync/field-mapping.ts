@@ -61,6 +61,8 @@ export function mapWcAddress(a: WcAddress) {
 const WC_VAT_META_KEYS = new Set([
   '_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number',
   'vat_number', '_vat_id', '_billing_vat_number',
+  // The exact key the shop's VAT plugin writes (its companions "VAT number validated" and "Valid VAT Number" are flags, not the number).
+  'VAT Number',
 ])
 
 function normaliseVat(value: unknown): string | null {
@@ -347,7 +349,8 @@ export async function logWcUnmatchedLines(
   mapped: MappedLine[],
   order: { orderId: number | string; orderNumber?: string | null; salesOrderId?: string | null },
 ): Promise<void> {
-  const unbound = mapped.filter((m) => m.productId === null && !wcUnmatchedLineLogged.has(`${order.orderId}:${m.externalLineItemId}`))
+  // A fee line (EU Import Duty, EU Customs Fee, any WooCommerce fee) is not goods and never has an IMS product.
+  const unbound = mapped.filter((m) => m.productId === null && m.isFeeLine !== true && !wcUnmatchedLineLogged.has(`${order.orderId}:${m.externalLineItemId}`))
   if (unbound.length === 0) return
   const ambiguousSkus = [...new Set(unbound.filter((m) => wcAmbiguousSkuLines.has(m)).map((m) => m.sku))]
   try {
