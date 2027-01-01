@@ -4,9 +4,9 @@ import { parseCsv, toCsv } from '../lib/csv'
 import { createSimpleProduct } from './helpers'
 
 const CONTACT_HEADERS = ['customerId', 'firstName', 'lastName', 'email', 'phone', 'company', 'taxNumber', 'billing_line1', 'billing_line2', 'billing_city', 'billing_county', 'billing_postcode', 'billing_country', 'shipping_line1', 'shipping_line2', 'shipping_city', 'shipping_county', 'shipping_postcode', 'shipping_country', 'notes']
-const SUPPLIER_HEADERS = ['supplierId', 'name', 'contactName', 'email', 'phone', 'currency', 'vatNumber', 'accountNumber', 'paymentTermsDays', 'addressLine1', 'addressLine2', 'city', 'county', 'postcode', 'country', 'notes']
-const PRODUCT_EXPORT_HEADERS = ['productId', 'parentProductId', 'sku', 'name', 'description', 'type', 'parentSku', 'barcode', 'mpn', 'countryOfOrigin', 'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked', 'weight', 'widthCm', 'heightCm', 'depthCm', 'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'webshopPreorder', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus', 'components', 'totalStock', 'inventoryValue', 'category']
-const PRODUCT_IMPORT_HEADERS = PRODUCT_EXPORT_HEADERS.filter((header) => header !== 'totalStock' && header !== 'inventoryValue')
+const SUPPLIER_HEADERS = ['supplierId', 'name', 'contactName', 'email', 'phone', 'currency', 'vatNumber', 'accountNumber', 'paymentTermsDays', 'addressLine1', 'addressLine2', 'city', 'county', 'postcode', 'country', 'notes', 'purchaseTaxType']
+const PRODUCT_EXPORT_HEADERS = ['productId', 'parentProductId', 'sku', 'name', 'description', 'type', 'parentSku', 'barcode', 'mpn', 'countryOfOrigin', 'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked', 'weight', 'widthCm', 'heightCm', 'depthCm', 'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'webshopPreorder', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus', 'components', 'totalStock', 'inventoryValue', 'category', 'bundleAvailable']
+const PRODUCT_IMPORT_HEADERS = PRODUCT_EXPORT_HEADERS.filter((header) => header !== 'totalStock' && header !== 'inventoryValue' && header !== 'bundleAvailable')
 const STOCK_LEVEL_HEADERS = ['sku', 'warehouseCode', 'qty', 'unitCostBase', 'productName', 'type', 'stockUnit', 'warehouseName', 'reserved', 'available', 'inventoryValueBase']
 
 function csvFile(contents: string) {
@@ -45,9 +45,15 @@ function tryRunFixture(args: string[]): string {
 }
 
 async function uploadCsv(page: Page, csv: string) {
-  await expect(page.getByRole('button', { name: 'Import CSV' }).first()).toBeVisible()
+  // The product list has an "Import CSV" button; the other pages offer it in their "CSV" menu.
+  const button = page.getByRole('button', { name: 'Import CSV' }).first()
+  const menu = page.getByRole('button', { name: 'CSV actions', exact: true }).first()
+  await expect(button.or(menu).first()).toBeVisible()
   const chooserPromise = page.waitForEvent('filechooser')
-  await page.getByRole('button', { name: 'Import CSV' }).first().click()
+  if (await menu.isVisible()) {
+    await menu.click()
+    await page.getByRole('menuitem', { name: 'Import CSV' }).click()
+  } else await button.click()
   const chooser = await chooserPromise
   await chooser.setFiles(csvFile(csv))
   await expect(page.getByRole('dialog', { name: 'Review CSV Import' })).toBeVisible({ timeout: 20000 })
