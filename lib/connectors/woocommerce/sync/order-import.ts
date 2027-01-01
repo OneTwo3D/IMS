@@ -1,7 +1,7 @@
 /**
  * WooCommerce → IMS order import.
  */
-import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, eligibleExportZeroRates, isExportDestination, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, eligibleExportZeroRates, isExportDestination, pickExportZeroRate, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { readShopOrderLanguage } from '@/lib/domain/sales/line-wording'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
@@ -50,7 +50,7 @@ import { drainDeferredWcOrderDivergences, noteDrainOutcome, rerunDeferredWcOrder
 import {
   mapWcAddress, upsertCustomer, mapWcLineItems, logWcUnmatchedLines,
   mapWcFeeLines, readWclcOrderComponents, mapWcShipping, resolveWcTaxRateById, findMappedWcTaxRate, collectingUnmappedWcRates, getFxRateToBase, isMissingFxRateError,
-  readWcCustomerVat, resolveWcOrderLevelDiscount, readWcGiftCardFlag,
+  readWcCustomerVat, resolveWcOrderLevelDiscount, readWcGiftCardFlag, wcMetaFlag,
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
@@ -86,7 +86,7 @@ import { regimePolicyDifference, type RegimePolicy } from '@/lib/domain/accounti
 import { heldFreshBuildDifference, heldInvoiceDifference, heldTaxBindingDifference, heldUntreatedTaxDifference, type ExpectedHeldInvoice } from './held-invoice-verification'
 import { currentWcTaxBinding, recordWcTaxBinding } from './wc-tax-binding'
 import { buildEuVatRegimeInputFromSettings, readEuVatRegimeMode } from './eu-vat-facts'
-import { resolveEuVatRegime, type RegimeWarning } from '@/lib/domain/accounting/eu-vat-regime'
+import { EU27, resolveEuVatRegime, type RegimeWarning } from '@/lib/domain/accounting/eu-vat-regime'
 import { readEuVatRegimeStamp } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY, routeFor } from '@/lib/domain/accounting/eu-vat-treatment'
 import { invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
@@ -769,7 +769,20 @@ export function resolveWcLineAccountingTaxType(params: {
 }
 
 /** Where a line's tax rate came from: the WooCommerce rate id it names, the product-category resolver, the order default, or (a fee WooCommerce charged no tax on) the no-tax rule. */
-export type WcLineRateSource = 'woo-rate' | 'category' | 'default' | 'no-tax'
+export type WcLineRateSource = 'woo-rate' | 'category' | 'default' | 'no-tax' | 'vat-exempt' | 'unresolved'
+
+/**
+ * TRUE only when WooCommerce SAYS it charged no tax anywhere on the order: the order's tax total, every item, shipping and fee line's tax and every tax line read as zero.
+ * A missing or unreadable figure is not a zero.
+ */
+export function wcOrderChargedNoTax(order: Pick<WcFullOrder, 'total_tax' | 'line_items' | 'shipping_lines' | 'fee_lines' | 'tax_lines'>): boolean {
+  const zero = (value: unknown): boolean => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number(value) === 0
+  return zero(order.total_tax)
+    && (order.line_items ?? []).every((line) => zero(line.total_tax))
+    && (order.shipping_lines ?? []).every((line) => zero(line.total_tax))
+    && (order.fee_lines ?? []).every((line) => zero(line.total_tax))
+    && (order.tax_lines ?? []).every((line) => zero(line.tax_total) && zero(line.shipping_tax_total))
+}
 
 /**
  * THE ONE RESOLUTION OF AN ORDER'S TAX RATES, shared by the importer's invoice build and by the check a held invoice undergoes before release, so the two cannot drift: each WooCommerce rate id is resolved through the mapping; the order default is picked from
@@ -809,12 +822,13 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     ?? [...orderLevelRates].sort((a, b) => b.taxRateValue - a.taxRateValue)[0]
     ?? [...wcResolvedById.values()].sort((a, b) => b.taxRateValue - a.taxRateValue)[0]
     ?? await resolveWcTaxRateById(null)
-  const {
+  let {
     taxRateId: orderDefaultTaxRateId,
     taxRateName,
     taxRateValue,
     accountingTaxType,
   } = resolvedOrderDefault
+  let orderDefaultSource = (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default'
 
   // Load product categories for lines that need the resolver fallback.
   const productIds = Array.from(
@@ -836,15 +850,23 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     ? wcOrder.billing.country.toLowerCase()
     : null
 
-  // The ZERORATEDOUTPUT 0% rate untaxed shipping posts on when the destination is outside the UK and the EU (lib/tax/export-shipping-zero-rate.ts). Not read for any other destination.
+  // The ZERORATEDOUTPUT 0% rate: untaxed shipping posts on it when the destination is outside the UK and the EU (lib/tax/export-shipping-zero-rate.ts), and so does every
+  // line of a VAT-exempt order WooCommerce charged no tax on, to the EU (a zero-rated dispatch from the UK, as the EU B2B treatment posts it) or to an export. Not read for any other order.
+  const chargedNoTax = wcOrderChargedNoTax(wcOrder)
+  const vatExempt = chargedNoTax && wcMetaFlag(wcOrder.meta_data?.find((entry) => entry.key === 'is_vat_exempt')?.value)
+  const exemptDestination = vatExempt && destCountry !== null && (EU27.has(destCountry.toUpperCase()) || takesExportZeroRate(destCountry))
   let exportZeroRate: WcExportZeroRate | null = null
-  if (isExportDestination(destCountry)) {
-    const rows = await db.taxRate.findMany({
+  let exemptZeroRate: (WcExportZeroRate & { taxRateName: string | null }) | null = null
+  if (isExportDestination(destCountry) || exemptDestination) {
+    const rows = (await db.taxRate.findMany({
       where: { active: true, accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
-      select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
-    })
-    const picked = pickExportZeroRate(rows.map((r) => ({ ...r, rate: Number(r.rate) })))
-    if (picked) exportZeroRate = { taxRateId: picked.id, accountingTaxType: picked.accountingTaxType, taxRateValue: picked.rate, source: 'mapped', soleEligible: eligibleExportZeroRates(rows.map((r) => ({ ...r, rate: Number(r.rate) }))).length === 1 }
+      select: { id: true, name: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
+    })).map((r) => ({ ...r, rate: Number(r.rate) }))
+    const picked = pickExportZeroRate(rows)
+    if (picked) {
+      exportZeroRate = { taxRateId: picked.id, accountingTaxType: picked.accountingTaxType, taxRateValue: picked.rate, source: 'mapped', soleEligible: eligibleExportZeroRates(rows).length === 1 }
+      if (exemptDestination) exemptZeroRate = { ...exportZeroRate, taxRateName: picked.name }
+    }
   }
 
   const orderDefaultCtx = {
@@ -870,6 +892,8 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   )
 
   const taxFallbackLines: WcTaxRateFallbackLine[] = []
+  /** Lines of a zero-tax order that were refused a positive rate (by SKU or description). */
+  const untreatedZeroTaxLines: string[] = []
   const lineSources: WcLineRateSource[] = []
   const lineTaxResolved = mappedLines.map((l, idx) => {
     if (l.forceNoTax || l.giftCardNoTax) {
@@ -884,12 +908,22 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
         reverseCharge: false,
       }
     }
-    if (l.externalTaxRateId != null) {
-      const wc = wcResolvedById.get(l.externalTaxRateId)
-      if (wc?.source === 'mapped') {
-        lineSources.push('woo-rate')
-        return wc
+    const wc = l.externalTaxRateId != null ? wcResolvedById.get(l.externalTaxRateId) : undefined
+    const named = wc?.source === 'mapped' ? wc : undefined
+    // VAT EXEMPT, NOTHING CHARGED: the zero rate, never a positive one. A 0% or reverse-charge rate the line itself names (or the resolver's reverse-charge rate) is left as it is.
+    if (exemptZeroRate && !(named ? named.taxRateValue === 0 || named.reverseCharge : resolverMap.get(String(idx))?.reverseCharge)) {
+      lineSources.push('vat-exempt')
+      return {
+        taxRateId: exemptZeroRate.taxRateId ?? null,
+        taxRateName: exemptZeroRate.taxRateName,
+        taxRateValue: 0,
+        accountingTaxType: exemptZeroRate.accountingTaxType,
+        reverseCharge: false,
       }
+    }
+    if (named) {
+      lineSources.push('woo-rate')
+      return named
     }
     const resolved = resolverMap.get(String(idx)) ?? {
       taxRateId: orderDefaultTaxRateId,
@@ -902,6 +936,14 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
       components: [],
       matched: 'fallback' as const,
       warning: `No configured sales rate for ${destCountry ? destCountry.toUpperCase() : 'unknown country'} / ${l.taxCategoryFallback ?? 'STANDARD'}. Using order default.`,
+    }
+    // NOTHING CHARGED AND NOTHING SAYS WHY: a destination rate above 0% is not what the shop did, and which 0% applies is not known, so the line gets no rate and the invoice is held.
+    // (A fallback to the order default is left to the fallback block below, which refuses the import.)
+    if (chargedNoTax && resolved.matched !== 'fallback' && !resolved.reverseCharge && resolved.taxRateValue > 0
+      && toDecimal(l.qty).mul(toDecimal(l.unitPriceForeign)).sub(toDecimal(l.discountAmount)).gt(0)) {
+      lineSources.push('unresolved')
+      untreatedZeroTaxLines.push(l.sku || l.description)
+      return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, reverseCharge: false }
     }
     lineSources.push(resolved.matched === 'fallback' ? 'default' : 'category')
     if (resolved.matched === 'fallback') {
@@ -916,6 +958,26 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     }
     return resolved
   })
+  // THE HEADER (and the discount) follow the same decision: the zero rate of an exempt order, and no positive default beside lines that were refused one. A rate the order's own tax lines name stays.
+  if (exemptZeroRate && !(orderDefaultSource === 'mapped' && taxRateValue === 0)) {
+    orderDefaultTaxRateId = exemptZeroRate.taxRateId ?? null
+    taxRateName = exemptZeroRate.taxRateName
+    taxRateValue = 0
+    accountingTaxType = exemptZeroRate.accountingTaxType
+    orderDefaultSource = 'default'
+  } else if (untreatedZeroTaxLines.length > 0 && orderDefaultSource !== 'mapped' && taxRateValue > 0) {
+    orderDefaultTaxRateId = null
+    taxRateName = null
+    taxRateValue = 0
+    accountingTaxType = null
+  }
+  const zeroTaxUnresolved = untreatedZeroTaxLines.length === 0 ? null
+    : `WooCommerce charged no tax on order ${wcOrder.number}, and `
+      + (!vatExempt ? 'the order is not marked VAT exempt'
+        : !exemptDestination ? `it is marked VAT exempt but its destination (${destCountry ? destCountry.toUpperCase() : 'unknown'}) is neither in the EU nor an export`
+          : `it is marked VAT exempt but IMS holds no active 0% sales VAT rate with the accounting tax type ${EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE}`)
+      + `, so IMS cannot tell which zero-rate treatment applies: no VAT rate was given to ${untreatedZeroTaxLines.join(', ')} and the invoice is not posted.`
+
   // The MAPPED 0% rates the goods lines name through their own WooCommerce rate id (a reverse-charge rate is not one: it is swapped, not a plain 0%).
   const namedZeroRates: WcResolvedRateForDocument[] = mappedLines.flatMap((l, idx) => {
     const resolved = lineTaxResolved[idx]
@@ -924,7 +986,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   // What the resolver had to choose between, on the lines it priced (a fallback line is in `taxFallbackLines`). Recorded on the order; never a reason to block or hold it.
   const taxChoiceWarnings = [...new Set(lineTaxResolved.flatMap((resolved, idx) =>
     lineSources[idx] === 'category' && 'warning' in resolved && resolved.warning ? [resolved.warning] : []))]
-  return { taxChoiceWarnings, wcResolvedById, moneyCheckRates, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
+  return { taxChoiceWarnings, zeroTaxUnresolved, wcResolvedById, moneyCheckRates, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource, taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }
 
 export type WcOrderTaxResolution = Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>
@@ -2330,7 +2392,7 @@ export function reconcileWcDocumentWithOrder(
   // mismatch does: same refusal at the poster, and no payment registered against a document that will not post.
   const rateMoneyRefusal = describeWcRateMoneyRefusal(String(wcOrder.number), findWcRateMoneyProblems(wcOrder, resolution.moneyCheckRates))
   const taxMismatchReason = !shippingTax.resolved || !documentTaxReconciliation.reconciles
-    ? `The tax the accounting document would produce does not match the tax WooCommerce charged on order `
+    ? (resolution.zeroTaxUnresolved ? `${resolution.zeroTaxUnresolved} ` : '') + `The tax the accounting document would produce does not match the tax WooCommerce charged on order `
       + `${wcOrder.number}, so the invoice would not total the order's ${wcOrder.total}. `
       + (shippingTax.resolved ? '' : `${shippingTax.reason} `)
       + documentTaxReconciliation.disagreements
@@ -2339,9 +2401,9 @@ export function reconcileWcDocumentWithOrder(
         // disagreement is actually in.
         .map((d) => `${d.label}: document ${d.modelledTax.toFixed(orderMoneyDigits)} vs WooCommerce ${d.reportedTax.toFixed(orderMoneyDigits)}`)
         .join('; ')
-    : null
+    : resolution.zeroTaxUnresolved
   const unreconciledReason = [taxMismatchReason, rateMoneyRefusal].filter((r): r is string => r !== null).join(' ') || null
-  const documentTotalsToTheOrder = shippingTax.resolved && documentTaxReconciliation.reconciles && rateMoneyRefusal === null
+  const documentTotalsToTheOrder = shippingTax.resolved && documentTaxReconciliation.reconciles && rateMoneyRefusal === null && resolution.zeroTaxUnresolved === null
   return { shippingTax, documentTaxReconciliation, rateMoneyRefusal, documentTotalsToTheOrder, taxMismatchReason, unreconciledReason }
 }
 

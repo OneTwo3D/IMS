@@ -724,6 +724,15 @@ The system handles this two ways:
 - **Zero-rated fallback → import allowed, but logged.** If the fallback is to a zero-rate, the import proceeds but a `tax_rate_fallback` warning activity entry is written so operators can review.
 
 
+### Orders on which the shop charged no tax
+
+This applies when WooCommerce reports zero tax everywhere on the order: the order's tax total, every product, shipping and fee line, and every tax line.
+
+- **Marked VAT exempt** (`is_vat_exempt`, as on an EU business sale with a VAT number) and sent to the EU or outside the UK and the EU: every product line, the order's VAT rate, and shipping that names no rate take your active 0% sales rate whose accounting tax type is `ZERORATEDOUTPUT` (the same type the EU business treatment posts on). A 0% or reverse-charge rate that a line names itself is kept. A destination's rate above 0% is never used.
+- **Not marked VAT exempt**, or marked exempt with a UK destination or with no such rate set up: a line that would otherwise take a VAT rate above 0% gets **no rate**, and the invoice is **held** with the reason (`wc_invoice_tax_does_not_reconcile`). Correct the order in WooCommerce and re-import it, or post the invoice by hand. If the line would fall back to the order-default rate instead, the import is blocked as described above.
+
+Orders imported earlier are not rewritten.
+
 ### WooCommerce status changes, cancellations and edits after import
 
 - **A WooCommerce status never moves an IMS order backwards.** IMS applies a status WooCommerce reports only where the IMS order status flow allows it. A shipped, completed or delivered order stays where it is when a late or repeated update still says `processing`, `on-hold` or `pending`, and an order IMS has already allocated, picked or packed keeps that progress while WooCommerce still says `processing` (IMS pushes `processing` only to release a hold it put there itself, never as fulfilment progress). The skip is recorded in the activity log as `status_sync_skipped_backwards`.
