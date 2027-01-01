@@ -1610,7 +1610,8 @@ export async function syncWcProductToIms(
         )
 
         const { switchOff, leftPublished } = await splitBySwitchOffBound(tx, [...publishedWhileOff])
-        const queued = await queueShopStatusSync(tx, switchOff)
+        // A variation that has had its writes is not queued again through its parent either.
+        const queued = await queueShopStatusSync(tx, switchOff, new Set(leftPublished))
         // Only the products the shop showed as published: queueing a parent also queues its own Archived or Component variations.
         const named = [...queued.filter((id) => publishedWhileOff.has(id)), ...leftPublished]
         const publishedRows = named.length === 0 ? [] : await tx.product.findMany({ where: { id: { in: named } }, select: { id: true, sku: true, lifecycleStatus: true, ownLifecycleStatus: true } })

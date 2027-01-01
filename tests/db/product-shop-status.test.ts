@@ -864,6 +864,32 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     assert.equal((await jobsFor(p.id)).length, 3)
   })
 
+  await t.test('a variation that has had its writes is not queued again through its published parent', async () => {
+    await drain()
+    const { parent, children: [child] } = await family('ACTIVE')
+    await setStatus(child!.id, 'ARCHIVED')
+    await drain()
+    for (let round = 0; round < 2; round += 1) {
+      changeByHand(child!, 'publish')
+      await importFamily(parent, [child!])
+      await drain()
+    }
+    assert.equal(putsTo(child!).length, 3, 'precondition: the writes of the day are spent')
+    await setStatus(parent.id, 'ARCHIVED')
+    await drain()
+    const jobsBefore = (await jobsFor(child!.id)).length
+
+    changeByHand(child!, 'publish')
+    changeByHand(parent, 'publish')
+    await importFamily(parent, [child!])
+    await drain()
+    assert.equal(shopStatus(parent), 'draft', 'the parent still gets its own write')
+    assert.equal((await jobsFor(child!.id)).length, jobsBefore)
+    assert.equal(putsTo(child!).length, 3)
+    assert.equal(shopStatus(child!), 'publish')
+    assert.equal(await count(child!.id, 'published_in_shop_left'), 1)
+  })
+
   await t.test('a switch-off the shop refuses for good stops being queued again by later deliveries', async () => {
     await drain()
     const p = await simple('ARCHIVED')

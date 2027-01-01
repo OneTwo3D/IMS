@@ -80,14 +80,15 @@ export function wantedShopStatusOfRow(row: ShopStatusRow): ShopStatusAction | nu
  * Queue the shop write owed by the named products, whose status has just been written on `tx`, and by their variations.
  * Returns the ids queued, for {@link kickShopStatusSync}. Call only for a product whose own or shown status changed: an
  * unrelated edit must not override a status somebody has since set in the shop.
+ * `except` names products that are not queued even as a variation of a named one.
  */
-export async function queueShopStatusSync(tx: Prisma.TransactionClient, productIds: readonly string[]): Promise<string[]> {
+export async function queueShopStatusSync(tx: Prisma.TransactionClient, productIds: readonly string[], except?: ReadonlySet<string>): Promise<string[]> {
   if (productIds.length === 0) return []
   const rows = await tx.product.findMany({
     where: { OR: [{ id: { in: [...productIds] } }, { parentId: { in: [...productIds] } }] },
     select: SHOP_STATUS_SELECT,
   })
-  const wanted = rows.filter((row) => wantedShopStatusOfRow(row) !== null)
+  const wanted = rows.filter((row) => !except?.has(row.id) && wantedShopStatusOfRow(row) !== null)
   if (wanted.length === 0) return []
   // No shop address: there is no shop to switch anything off in.
   const shop = await tx.setting.findUnique({ where: { key: 'wc_url' }, select: { value: true } })
