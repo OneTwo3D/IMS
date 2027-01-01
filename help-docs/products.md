@@ -72,6 +72,7 @@ The webshop refuses a product with a price of 0 unless the product is marked **S
 - **Edit** changes the text. It then counts as typed by a person and no machine draft replaces it.
 - **Send back** sets it to draft. **Draft again** replaces the text with a new machine draft, after a confirmation, and is paid from the daily translation budget.
 - Proposed picture texts and download titles are written to the pictures only by an approval on this screen. What is typed over a proposal is asked about before **Send back** or **Draft again** would lose it.
+- If an action gets no answer, nothing you typed is dropped: the screen then offers **Read the page again** and asks before doing it.
 - At most two drafts are made by hand at the same time.
 
 ## Brands and attributes (switched off)

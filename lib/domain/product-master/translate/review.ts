@@ -3,7 +3,7 @@ import { compareNameSkuId } from '@/lib/ui/by-product-name'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { sanitiseDescriptionHtml } from '../copy/sanitise'
-import { SOURCE_LOCALE, type CopyFields, type CopyResult, type ProposedMediaText, type PublishedProduct } from '../copy/types'
+import { proposalApplies, SOURCE_LOCALE, type CopyFields, type CopyResult, type ProposedMediaText, type PublishedProduct } from '../copy/types'
 import { getProductEditor, type ProductEditor } from '../editor'
 import { createTranslateClient } from './client'
 import { draftTranslation, type DraftFailureCode } from './draft'
@@ -60,7 +60,7 @@ export async function listTranslationReviews({ locale, view = 'in_review', page 
 }
 
 export type ReviewProposal = ProposedMediaText & { name: string; thumb: string | null }
-export type ReviewRefused = { mediaId: string; field: 'alt' | 'title'; name: string; thumb: string | null }
+export type ReviewRefused = { mediaId: string; field: 'alt' | 'title'; name: string; thumb: string | null; stale: boolean }
 export type TranslationReview = {
   editor: ProductEditor
   locale: TargetLocale
@@ -68,7 +68,7 @@ export type TranslationReview = {
   published: CopyFields | null
   /** The proposed texts an approval would write now. */
   proposals: ReviewProposal[]
-  /** The pictures and downloads whose text the checks found something in and no proposal is there for. */
+  /** The pictures and downloads whose text the checks found something in and no approval would write: none was proposed, or (`stale`) the proposal no longer applies. */
   refused: ReviewRefused[]
   /** Why no machine draft replaces this copy, as a sentence; null where "draft again" can. */
   held: string | null
@@ -102,10 +102,8 @@ export async function getTranslationReview(productId: string, locale: TargetLoca
   const published = (latest?.snapshot as PublishedProduct | undefined)?.locales?.[locale] ?? null
   const media = await db.productMedia.findMany({ where: { productId }, select: { id: true, kind: true, storageKey: true, width: true, alt: true, title: true } })
   const proposals = editor.masters.translations !== 'ims' ? [] : ((copy.mediaTexts ?? []) as ProposedMediaText[]).flatMap((proposal) => {
-    const row = media.find((each) => each.id === proposal.mediaId && each.kind === (proposal.field === 'alt' ? 'image' : 'download'))
-    const texts = row?.[proposal.field] as Partial<Record<string, string>> | undefined
-    // As writeMediaTexts judges it: the language still has none, and the English one is the one the proposal was made from.
-    if (!row || texts?.[locale] || texts?.[SOURCE_LOCALE] !== proposal.source) return []
+    const row = media.find((each) => each.id === proposal.mediaId)
+    if (!row || !proposalApplies(proposal, row, locale)) return []
     return [{ ...proposal, ...shownAs(row) }]
   })
   const listed = new Set(proposals.map((each) => `${each.mediaId} ${each.field}`))
@@ -114,7 +112,9 @@ export async function getTranslationReview(productId: string, locale: TargetLoca
     const row = finding.mediaId ? media.find((each) => each.id === finding.mediaId) : undefined
     if (!row || (finding.field !== 'alt' && finding.field !== 'title') || listed.has(`${row.id} ${finding.field}`)) continue
     listed.add(`${row.id} ${finding.field}`)
-    refused.push({ mediaId: row.id, field: finding.field, ...shownAs(row) })
+    // A proposal may be stored for it all the same, one no approval would write any more.
+    const stale = ((copy.mediaTexts ?? []) as ProposedMediaText[]).some((each) => each.mediaId === row.id && each.field === finding.field)
+    refused.push({ mediaId: row.id, field: finding.field, stale, ...shownAs(row) })
   }
   return {
     ok: true,

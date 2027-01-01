@@ -3,7 +3,7 @@ import { mock, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
-import { fieldId, listedFindings, nextAfter, readsAgain, reviewFields, screenAddress, typedPictureTexts } from '@/components/inventory/translations/review-model'
+import { fieldId, listedFindings, nextAfter, readsAgain, reviewFields, mayApprove, screenAddress, typedPictureTexts } from '@/components/inventory/translations/review-model'
 import type { CopyFields } from '@/lib/domain/product-master/copy/types'
 import type { TranslationReview } from '@/lib/domain/product-master/translate/review'
 
@@ -156,7 +156,12 @@ test('the editor language box: wherever a translation has findings or proposed p
   }
   const proposed = box('de', { origin: 'machine', state: 'APPROVED', proposedTexts: 2 }, 'p1')
   assert.match(words(proposed), /2 proposed picture texts or download titles have not been written\./)
+  // An approved text has no Approve button on that screen: the way there is through a draft.
+  assert.match(words(proposed), /This text is approved, so it has to go back to draft before the Translations screen can write them\./)
   assert.match(proposed, link)
+  const waiting = box('de', { origin: 'machine', state: 'IN_REVIEW', proposedTexts: 1 }, 'p1')
+  assert.match(words(waiting), /Only an approval on the Translations screen writes them\./)
+  assert.doesNotMatch(words(waiting), /go back to draft/)
   for (const none of [box('de', draft), box('en', draft, 'p1'), box('de', { origin: 'person', state: 'APPROVED' }, 'p1')]) {
     assert.doesNotMatch(none, /Translations screen|machine draft|finding/)
   }
@@ -175,9 +180,18 @@ test('typed picture texts are kept apart from a proposal that has changed or gon
   assert.deepEqual(sorted.names, ['German alt text of a.png', 'German alt text of b.png', 'German title of c.pdf'])
 })
 
-test('after a refusal or a lost answer the screen is read again', () => {
-  for (const code of ['conflict', 'findings_open', 'busy', 'stopped', undefined]) assert.equal(readsAgain(code), true, String(code))
+test('after a refusal that says the data moved the screen is read again', () => {
+  for (const code of ['conflict', 'findings_open', 'busy', 'stopped']) assert.equal(readsAgain(code), true, code)
   for (const code of ['budget_spent', 'locked', 'invalid']) assert.equal(readsAgain(code), false, code)
+})
+
+test('approval waits while anything runs, while fields are edited, without English, on an outdated typed text and on open findings not ticked', () => {
+  const ready = { pending: false, editing: false, english: true, outdated: 0, open: false, accepted: null, version: 3 }
+  assert.equal(mayApprove(ready), true)
+  assert.equal(mayApprove({ ...ready, open: true, accepted: 3 }), true)
+  for (const not of [{ pending: true }, { editing: true }, { english: false }, { outdated: 1 }, { open: true }, { open: true, accepted: 2 }]) {
+    assert.equal(mayApprove({ ...ready, ...not }), false, JSON.stringify(not))
+  }
 })
 
 test('while a field is edited a finding links to the block that holds it', () => {
@@ -187,10 +201,14 @@ test('while a field is edited a finding links to the block that holds it', () =>
 })
 
 test('a refused picture text has a row of its own with its finding', async () => {
-  const markup = await item(review({ refused: [{ mediaId: 'm9', field: 'alt', name: 'below.png', thumb: null }] }, { findings: [{ code: 'html_changed', field: 'alt', mediaId: 'm9', detail: 'Adds an address.' }] }))
+  const markup = await item(review({ refused: [{ mediaId: 'm9', field: 'alt', name: 'below.png', thumb: null, stale: false }] }, { findings: [{ code: 'html_changed', field: 'alt', mediaId: 'm9', detail: 'Adds an address.' }] }))
   assert.match(markup, /id="review-media-m9"/)
   assert.match(words(markup), /below\.png.*No text is proposed.*Adds an address\./)
   assert.match(markup, /href="#review-media-m9"/)
+  // Where a proposal is there and can no longer be written, the row says that instead.
+  const stale = words(await item(review({ refused: [{ mediaId: 'm9', field: 'alt', name: 'below.png', thumb: null, stale: true }] })))
+  assert.match(stale, /below\.png.*The proposal no longer applies\./)
+  assert.doesNotMatch(stale, /No text is proposed/)
 })
 
 test('an unapproved English text is said before a draft is made from it', async () => {
@@ -207,6 +225,8 @@ test('in a narrow column a specification stacks its name and value, and a long n
   const given = { fields: fields({ specs: [{ label: 'A', value: 'B' }] }), onChange: () => {}, readOnly: new Set<string>() }
   assert.match(html(React.createElement(SectionSpecs, given)), /sm:w-56/)
   assert.doesNotMatch(html(React.createElement(SectionSpecs, { ...given, narrow: true })), /sm:w-56/)
+  assert.match(html(React.createElement(SectionSpecs, { ...given, narrow: true })), /<textarea[^>]*aria-label="Value of row 1"/)
+  assert.match(html(React.createElement(SectionSpecs, given)), /<input[^>]*aria-label="Value of row 1"/)
   assert.match(html(React.createElement(NameAndAddress, { ...given, shopHost: null })), /<input[^>]*id="copy-name"/)
   assert.match(html(React.createElement(NameAndAddress, { ...given, shopHost: null, narrow: true })), /<textarea[^>]*id="copy-name"/)
 })

@@ -6,8 +6,9 @@ import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { planPublication, planTakeOff, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff, type TakeOffPlan } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
-import { SHOP_LOCALES, SOURCE_LOCALE, type ApprovedMediaText, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
+import { proposalApplies, SHOP_LOCALES, SOURCE_LOCALE, type ApprovedMediaText, type ProposedMediaText, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
 import { IMAGE_WIDTHS, publicMediaUrl } from './media/naming'
+import { cleanAlt } from './media/text'
 import { setCatalogueVisible, setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
 import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
 import { checkSeo, type SeoFinding } from './seo/checks'
@@ -152,7 +153,9 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       version: copy.version,
       findings: (copy.findings ?? []) as ProductCopyView['findings'],
       temporarySlug: isTemporarySlug(copy.slug),
-      proposedTexts: locale === SOURCE_LOCALE ? 0 : ((copy.mediaTexts ?? []) as unknown[]).length,
+      // Counted as the Translations screen lists them (translate/review.ts).
+      proposedTexts: locale === SOURCE_LOCALE || masters.translations !== 'ims' ? 0
+        : ((copy.mediaTexts ?? []) as ProposedMediaText[]).filter((proposal) => proposalApplies(proposal, media.find((row) => row.id === proposal.mediaId), locale)).length,
       lock: copy.editedHere ? 'edited_here' : !copy.lockedByPerson ? null : copy.originUnknown ? 'origin_unknown' : 'edited_in_shop',
       touchedHere: copy.updatedById !== null,
       changedSourceFields: !copy.stale ? [] : englishFields ? changedSourceFields(copy.sourceParts, englishFields) : null,
@@ -278,7 +281,7 @@ class NotSentToReview extends Error {
 export async function saveProductCopyForReview(
   args: StateArgs & { fields: CopyFields; sourceHash?: string | null },
   deps: { submit: typeof setCopyState } = { submit: setCopyState },
-): Promise<CopyResult<ProductCopyView>> {
+): Promise<CopyResult<ProductCopyView & { unchanged: boolean }>> {
   const { productId, locale, fields, expectedVersion, sourceHash, userId } = args
   let changed: string[] = []
   let savedVersion = expectedVersion
@@ -304,7 +307,8 @@ export async function saveProductCopyForReview(
   if (!result.ok) return result
   if (savedVersion !== expectedVersion) await record(productId, userId, 'copy_saved', 'Saved the webshop text', { locale, version: savedVersion, fields: changed })
   if (submitted) await record(productId, userId, 'copy_submitted', 'Sent the webshop text to review', { locale, version: result.value.version })
-  return result
+  // `unchanged`: no text was written, whatever the state did.
+  return { ok: true, value: { ...result.value, unchanged: savedVersion === expectedVersion } }
 }
 
 export async function submitProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
@@ -330,11 +334,13 @@ export async function confirmTranslationChecked(args: StateArgs & { sourceHash: 
   return result
 }
 
+export type SkippedMediaText = { mediaId: string; field: 'alt' | 'title' }
+
 /**
  * Approves a copy unless the checks block it (seo/checks.ts). `sourceHash`, for a translation: the English text the approver had in front of them (the `currentSourceHash` of the copy that was
  * read); refused where the English text has changed since, and recorded as what the translation was made from. The version named holds the copy itself still between the checks and the write.
  */
-export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null; mediaTexts?: ApprovedMediaText[]; acceptFindings?: boolean }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
+export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null; mediaTexts?: ApprovedMediaText[]; acceptFindings?: boolean }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[]; skippedMediaTexts: SkippedMediaText[] }>> {
   const { productId, locale, expectedVersion, userId, sourceHash, mediaTexts, acceptFindings } = args
   if (!SHOP_LOCALES.includes(locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
   const findings = await deps.checkSeo({ kind: 'product', id: productId }, locale)
@@ -344,7 +350,9 @@ export async function approveProductCopy(args: StateArgs & { sourceHash?: string
   const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true, guardFindings: true, acceptFindings, mediaTexts, wroteMediaTexts: (names) => { written = names } })
   if (!result.ok) return result
   if (result.value.version !== expectedVersion) await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version, ...(written.length > 0 ? { mediaTexts: written } : {}) })
-  return { ok: true, value: { ...result.value, warnings: findings } }
+  // What was sent with a text and did not reach its picture or download: the approver is told.
+  const skippedMediaTexts = (mediaTexts ?? []).filter((each) => cleanAlt(each.text) && !written.includes(`${each.field}.${locale}:${each.mediaId}`)).map(({ mediaId, field }) => ({ mediaId, field }))
+  return { ok: true, value: { ...result.value, warnings: findings, skippedMediaTexts } }
 }
 
 export async function unlockProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {

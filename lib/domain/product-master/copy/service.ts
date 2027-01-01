@@ -5,7 +5,7 @@ import { db } from '@/lib/db'
 import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { groupOfField, type ProductMasterMap } from '../groups'
-import { getProductMasterMap, mastersIn } from '../settings'
+import { mastersIn } from '../settings'
 import { cleanAlt } from '../media/text'
 import { raiseMediaVersion } from '../media/version'
 import type { TargetLocale } from '../translate/glossary'
@@ -27,6 +27,7 @@ import {
   type ProposedMediaText,
   type ShopLocale,
   type SpecRow,
+  proposalApplies,
 } from './types'
 
 /**
@@ -224,10 +225,9 @@ async function writeMediaTexts(tx: Prisma.TransactionClient, copy: ProductCopy, 
   for (const proposal of (copy.mediaTexts ?? []) as ProposedMediaText[]) {
     const text = cleanAlt(given.find((each) => each.mediaId === proposal.mediaId && each.field === proposal.field)?.text)
     if (!text) continue
-    const row = await tx.productMedia.findFirst({ where: { id: proposal.mediaId, productId: copy.productId, kind: proposal.field === 'alt' ? 'image' : 'download' }, select: { alt: true, title: true } })
-    if (!row) continue
+    const row = await tx.productMedia.findFirst({ where: { id: proposal.mediaId, productId: copy.productId, kind: proposal.field === 'alt' ? 'image' : 'download' }, select: { kind: true, alt: true, title: true } })
+    if (!row || !proposalApplies(proposal, row, copy.locale as ShopLocale)) continue
     const texts = { ...(row[proposal.field] as Partial<Record<ShopLocale, string>>) }
-    if (texts[copy.locale as ShopLocale] || texts[SOURCE_LOCALE] !== proposal.source) continue
     texts[copy.locale as ShopLocale] = text
     await tx.productMedia.update({ where: { id: proposal.mediaId }, data: { [proposal.field]: texts } })
     written.push(`${proposal.field}.${copy.locale}:${proposal.mediaId}`)
@@ -380,7 +380,6 @@ export async function saveCopyDraft(args: {
   const parsed = draftSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, fields, expectedVersion, userId, sourceHash } = parsed.data
-  const masters = await getProductMasterMap()
   return writeCopy({
     productId,
     locale,
@@ -389,7 +388,8 @@ export async function saveCopyDraft(args: {
     origin: 'person',
     sourceHash,
     tx: args.tx,
-    judge: (current) => {
+    // The masters are the ones the write reads, inside its transaction: nothing here asks the pool for a second connection while one is open.
+    judge: (current, _english, masters) => {
       if ((current?.version ?? 0) !== expectedVersion) return MOVED_ON
       const changed = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields)
       const held = changed.filter((field) => masters[groupOfField(field, locale)!] === 'woo')

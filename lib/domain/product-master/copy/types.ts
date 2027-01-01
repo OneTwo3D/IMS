@@ -21,6 +21,12 @@ export const SEO_FIELD_KEYS = Object.keys({ titleOverride: 0, description: 0, sh
 
 /** A picture's alt text (`alt`) or a download's title (`title`) that a machine draft proposes, with the English text it was made from. */
 export type ProposedMediaText = { mediaId: string; field: 'alt' | 'title'; source: string; text: string }
+/** Whether an approval would write this proposal now: the picture or download is there, the language still has no text, and the English one is the one the proposal was made from. */
+export function proposalApplies(proposal: ProposedMediaText, row: { kind: string; alt?: unknown; title?: unknown } | null | undefined, locale: ShopLocale): boolean {
+  if (!row || row.kind !== (proposal.field === 'alt' ? 'image' : 'download')) return false
+  const texts = (row[proposal.field] ?? {}) as Partial<Record<ShopLocale, string>>
+  return !texts[locale] && texts[SOURCE_LOCALE] === proposal.source
+}
 /** A proposed text as it was on the screen of whoever approves. */
 export type ApprovedMediaText = { mediaId: string; field: 'alt' | 'title'; text: string }
 

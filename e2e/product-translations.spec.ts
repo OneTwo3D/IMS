@@ -57,17 +57,105 @@ async function draftedProduct(page: Page, german: string, findings: unknown[] = 
 }
 const stored = (productId: string, column: string) => psql(`select ${column} from product_copies where "productId" = '${productId}' and locale = 'de';`)
 
+/** A download of the product, with a title that its German draft proposes. */
+function proposedDownload(productId: string) {
+  const suffix = uniqueSuffix()
+  const mediaId = `e2e-media-${suffix}`
+  psql(`insert into product_media (id, "productId", kind, "storageKey", "bytesSha256", mime, bytes, title) values ('${mediaId}', '${productId}', 'download', 'e2e/${suffix}/manual.pdf', '${suffix}', 'application/pdf', 1, '{"en": "Manual"}');`)
+  const propose = (text: string) => psql(`update product_copies set media_texts = '[{"mediaId": "${mediaId}", "field": "title", "source": "Manual", "text": "${text}"}]', version = version + 1 where "productId" = '${productId}' and locale = 'de';`)
+  propose('Anleitung')
+  return { propose }
+}
+
+test('an action that gets no answer drops nothing that is typed; a changed proposal is not typed over', async ({ page }) => {
+  test.setTimeout(240_000)
+  const product = await draftedProduct(page, 'Ccc Maschinentext')
+  const { propose } = proposedDownload(product.productId)
+  await page.goto(`/inventory/translations?open=${product.productId}&of=de`)
+  await expect(page.getByRole('heading', { level: 2, name: new RegExp(product.sku) })).toBeVisible()
+  const title = page.getByRole('textbox', { name: /manual\.pdf/ })
+  await expect(title).toHaveValue('Anleitung')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const failed = page.getByRole('article').getByRole('alert').filter({ hasText: 'did not get an answer' })
+  const reads: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'GET' && new URL(request.url()).pathname === '/inventory/translations') reads.push(request.url())
+  })
+
+  // Nothing typed: the action is cut off, and the screen reads itself again.
+  await page.route('**/*', (route) => (route.request().method() === 'POST' ? route.abort() : route.continue()))
+  await button('Send back').click()
+  await expect(failed).toContainText('The page has been read again.')
+  await expect.poll(() => reads.length).toBeGreaterThan(0)
+  await expect(button('Read the page again')).toHaveCount(0)
+  await page.unrouteAll()
+
+  // A picture text typed: its box is closed while the action is held; cut off, nothing is read and the text stays.
+  await title.fill('Handbuch')
+  await button('Draft again').click()
+  await expect(page.getByRole('dialog', { name: 'Draft this translation again?' })).toContainText('manual.pdf')
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+  await expect(title).toHaveValue('Handbuch')
+  let cut = () => {}
+  const held = new Promise<void>((resolve) => { cut = resolve })
+  await page.route('**/*', async (route) => {
+    await held
+    await route.abort()
+  })
+  reads.length = 0
+  await button('Approve').click()
+  await expect(title).toBeDisabled()
+  cut()
+  await expect(failed).toBeVisible()
+  await page.waitForTimeout(3_000)
+  expect(reads, 'the page was read again by itself').toEqual([])
+  await expect(failed).toContainText('the page has not been read again')
+  await expect(title).toHaveValue('Handbuch')
+  await expect(title).toBeEnabled()
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  await button('Read the page again').click()
+  await expect(page.getByRole('dialog', { name: 'Read the page again?' })).toContainText('is lost')
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+  await expect(title).toHaveValue('Handbuch')
+
+  // The proposal changes behind the screen: what was typed is shown apart, and approval waits.
+  propose('Bedienungsanleitung')
+  await button('Approve').click()
+  await expect(button('Use what was typed')).toBeVisible()
+  await expect(button('Drop what was typed')).toBeVisible()
+  await expect(button('Approve')).toBeDisabled()
+  await expect(title).toHaveValue('Bedienungsanleitung')
+  await axe(page)
+  await button('Use what was typed').click()
+  await expect(title).toHaveValue('Handbuch')
+  await expect(button('Approve')).toBeEnabled()
+
+  // A whole edited text, every request cut off: the text and the page stay.
+  await button('Edit').click()
+  await field(page, 'Name').fill('Ccc von Hand')
+  await page.route('**/*', (route) => route.abort())
+  reads.length = 0
+  await button('Save').click()
+  await expect(failed).toBeVisible()
+  await page.waitForTimeout(3_000)
+  expect(reads, 'the page was read again by itself').toEqual([])
+  await expect(failed).toContainText('the page has not been read again')
+  await expect(field(page, 'Name')).toHaveValue('Ccc von Hand')
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  await button('Save').click()
+  await expect(page.getByText('Saved as your own text.', { exact: false })).toBeVisible()
+  expect(stored(product.productId, 'name')).toBe('Ccc von Hand')
+  // Out of the way of the next test, which opens what waits.
+  psql(`update product_copies set state = 'APPROVED' where "productId" = '${product.productId}' and locale = 'de';`)
+})
+
 test('list, open, edit, approve and send back', async ({ page }) => {
   test.setTimeout(240_000)
   const finding = { code: 'length', field: 'name', detail: 'A finding made for this test.' }
   const first = await draftedProduct(page, 'Aaa Maschinentext', [finding])
   const second = await draftedProduct(page, 'Bbb Maschinentext')
 
-  // A download of the second product, with a title proposed by its draft.
-  const suffix = uniqueSuffix()
-  const mediaId = `e2e-media-${suffix}`
-  psql(`insert into product_media (id, "productId", kind, "storageKey", "bytesSha256", mime, bytes, title) values ('${mediaId}', '${second.productId}', 'download', 'e2e/${suffix}/manual.pdf', '${suffix}', 'application/pdf', 1, '{"en": "Manual"}');`)
-  psql(`update product_copies set media_texts = '[{"mediaId": "${mediaId}", "field": "title", "source": "Manual", "text": "Anleitung"}]' where "productId" = '${second.productId}' and locale = 'de';`)
+  proposedDownload(second.productId)
 
   // The editor says that it is a machine draft, and leads to the screen.
   await page.goto(`/inventory/${first.productId}/editor`)

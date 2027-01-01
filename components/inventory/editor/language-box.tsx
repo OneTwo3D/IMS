@@ -80,7 +80,7 @@ export function LanguageBox({ locale, onChange, copies, unsaved, reviewOf }: {
             </ul>
           ) : null}
           {review.proposedTexts > 0 ? (
-            <p>{review.proposedTexts} proposed picture {review.proposedTexts === 1 ? 'text or download title has' : 'texts or download titles have'} not been written. Only an approval on the Translations screen writes them.</p>
+            <p>{review.proposedTexts} proposed picture {review.proposedTexts === 1 ? 'text or download title has' : 'texts or download titles have'} not been written. {review.state === 'APPROVED' ? 'This text is approved, so it has to go back to draft before the Translations screen can write them.' : 'Only an approval on the Translations screen writes them.'}</p>
           ) : null}
           <p><Link className="underline" href={`/inventory/translations?open=${encodeURIComponent(reviewOf!)}&of=${locale}`}>{waiting ? 'Review it' : 'Open it'} on the Translations screen</Link></p>
         </div>

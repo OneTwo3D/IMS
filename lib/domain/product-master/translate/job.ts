@@ -155,6 +155,8 @@ async function run(options: ProductTranslateOptions, lockLost: () => boolean): P
         failed = Boolean(result.tooLarge || result.spent)
       } else if (result.code === 'stopped') {
         if (result.why === 'stop') summary.stopped = 'lock_lost'
+        // The lock of this one copy, not the run's: somebody else may have it now.
+        else if (result.why === 'copy_lock') summary.conflicts += 1
         else {
           summary.unfinished += 1
           if (result.why === 'time') summary.stopped = 'time'

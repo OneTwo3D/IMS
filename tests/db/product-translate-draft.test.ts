@@ -668,6 +668,30 @@ test('machine draft of a translation', { skip }, async (t) => {
     assert.deepEqual([summary.stopped, summary.drafted, service.calls.length], ['lock_lost', 0, 1])
   })
 
+  await t.test('the job: a copy whose lock is lost is a conflict, and the run goes on with the others', async () => {
+    await db.setting.deleteMany({ where: { key: FAILURES } })
+    const ids = [await product({ name: 'Dropped fitting', description: long(3) }), await product({ name: 'Next fitting' })]
+    const { PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
+    const service = fake()
+    const reported = new Promise<void>((resolve) => {
+      t.mock.method(console, 'error', (message: unknown) => {
+        if (String(message).includes('pinned connection')) resolve()
+      })
+    })
+    let cut = false
+    const summary = await done(job(ids, async (request) => {
+      if (!cut) {
+        cut = true
+        await db.$executeRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = ${PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE}::bigint::oid
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+        await reported
+      }
+      return service.client(request)
+    }))
+    // Two products in three languages: one copy is lost, the five others are drafted.
+    assert.deepEqual([summary.stopped, summary.conflicts, summary.drafted], [null, 1, 5])
+  })
+
   await t.test('the job: a failure record that cannot be written is counted, recorded once, and the run goes on', async () => {
     await db.setting.deleteMany({ where: { key: FAILURES } })
     const id = await product({ name: 'Unrecorded fitting' })

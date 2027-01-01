@@ -345,6 +345,64 @@ test('the translation review actions', { skip }, async (t) => {
     assert.deepEqual(await copy(id), before)
   })
 
+  const approveWith = async (id: string) => {
+    const review = await read(id)
+    return ok(await actions.approveTranslation({ ...(await ref(id)), acceptFindings: true, mediaTexts: review.proposals.map(({ mediaId, field, text }) => ({ mediaId, field, text })) }))
+  }
+  const germanAlt = (mediaId: string) => db.productMedia.update({ where: { id: mediaId }, data: { alt: { en: 'The fitting from above', de: 'Von oben' } } })
+
+  await t.test('an approval names the proposed texts it did not write', async () => {
+    const clean = await withPictures()
+    assert.deepEqual((await approveWith(clean.id)).skippedMediaTexts, [])
+    const { id, proposed } = await withPictures()
+    const review = await read(id)
+    const on = await ref(id)
+    // Between the reading and the approval the picture got a German text elsewhere.
+    await germanAlt(proposed)
+    const done = ok(await actions.approveTranslation({ ...on, acceptFindings: true, mediaTexts: review.proposals.map(({ mediaId, field, text }) => ({ mediaId, field, text })) }))
+    assert.deepEqual(done.skippedMediaTexts, [{ mediaId: proposed, field: 'alt' }])
+    assert.equal((await altOf(proposed)).de, 'Von oben')
+  })
+
+  await t.test('only proposals an approval would write are counted, and one that no longer applies is said to be so', async () => {
+    const { id, proposed, bad } = await withPictures()
+    const counted = async () => {
+      const editor = await getProductEditor(id)
+      assert.ok(editor.ok)
+      return editor.value.copies.de!.proposedTexts
+    }
+    const findings = (await copy(id)).findings as object[]
+    await db.productCopy.update({ where: { productId_locale: { productId: id, locale: 'de' } }, data: { findings: [...findings, { field: 'alt', mediaId: proposed, code: 'length_ratio', detail: 'kept' }] } })
+    assert.equal(await counted(), 1)
+    await masters(PRODUCT_MASTER_GROUPS.filter((group) => group !== 'translations'))
+    assert.equal(await counted(), 0)
+    await masters(PRODUCT_MASTER_GROUPS)
+    await germanAlt(proposed)
+    assert.equal(await counted(), 0)
+    assert.deepEqual((await read(id)).refused.map((each) => [each.mediaId, each.stale]).sort(), [[bad, false], [proposed, true]].sort())
+  })
+
+  await t.test('a save says whether anything was saved', async () => {
+    const id = await product()
+    const on = await ref(id)
+    assert.equal(ok(await actions.saveTranslation(on)).unchanged, true)
+    assert.equal((await copy(id)).origin, 'machine')
+    assert.equal(ok(await actions.saveTranslation({ ...(await ref(id)), fields: { ...on.fields, name: 'Von Hand' } })).unchanged, false)
+  })
+
+  await t.test('a save inside a transaction reads who masters translations through that transaction', async () => {
+    const id = await product()
+    const on = await ref(id)
+    let saved: Awaited<ReturnType<typeof saveCopyDraft>> | undefined
+    await assert.rejects(db.$transaction(async (tx) => {
+      const value = settings.serializeSettingValue('product_master_groups', JSON.stringify(Object.fromEntries(PRODUCT_MASTER_GROUPS.map((group) => [group, group === 'translations' ? 'woo' : 'ims']))))
+      await tx.setting.update({ where: { key: 'product_master_groups' }, data: { value } })
+      saved = await saveCopyDraft({ productId: id, locale: 'de', fields: { ...on.fields, name: 'Von Hand' }, expectedVersion: on.expectedVersion, sourceHash: on.sourceHash, userId: 'u1', tx })
+      throw new Error('roll back')
+    }), /roll back/)
+    assert.equal(saved?.ok === false && saved.code, 'not_master', JSON.stringify(saved))
+  })
+
   await t.test('the list: in review, by English name then SKU, by language, no translated text, with the number of findings', async () => {
     const b = await product({ name: `${RUN} Bravo` })
     const a = await product({ name: `${RUN} Alpha` }, (text) => `${text} evil.com`)

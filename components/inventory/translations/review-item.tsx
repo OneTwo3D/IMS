@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState, useTransition, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useTransition, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 
@@ -26,9 +26,12 @@ import { SOURCE_LOCALE, type CopyFields } from '@/lib/domain/product-master/copy
 import type { QaFinding } from '@/lib/domain/product-master/translate/qa'
 import type { TranslationReview } from '@/lib/domain/product-master/translate/review'
 
-import { fieldId, fieldLabel, listedFindings, readsAgain, reviewFields, typedPictureTexts, type ReviewField, type ReviewFieldKey, type TypedText } from './review-model'
+import { fieldId, fieldLabel, listedFindings, mayApprove, readsAgain, reviewFields, typedPictureTexts, type ReviewField, type ReviewFieldKey, type TypedText } from './review-model'
 
-const NO_ANSWER = 'The action did not get an answer in time, and what is typed here is still here. It may still finish on the server; the page has been read again. Where you have been signed out, signing in again in another tab and repeating it here works.'
+const NO_ANSWER = 'The action did not get an answer in time. It may still finish on the server. Where you have been signed out, signing in again in another tab and repeating it here works.'
+/** With something typed nothing is read again by itself: a read that fails, or one that ends at the sign-in page, would take the typed text with it. */
+const NOT_READ = 'What is typed here is still here, and the page has not been read again.'
+const READ = 'The page has been read again.'
 
 /** As the editor's text field draws a formatted text. */
 const FORMATTED = 'leading-relaxed [&_a]:underline [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold [&_h4]:font-semibold [&_img]:max-w-full [&_ol]:list-decimal [&_ol]:pl-6 [&_p]:my-2 [&_table]:border-collapse [&_td]:border [&_td]:px-2 [&_th]:border [&_th]:px-2 [&_ul]:list-disc [&_ul]:pl-6'
@@ -96,12 +99,19 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
   const busy = useRef(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [asking, setAsking] = useState<'draft' | 'back' | null>(null)
+  const [asking, setAsking] = useState<'draft' | 'back' | 'read' | null>(null)
+  /** An action got no answer while something was typed, so the page has not been read since. */
+  const [unread, setUnread] = useState(false)
 
   const inConflict = conflicting(draft, copy)
   const fields = draft?.fields ?? fieldsOfCopy(copy)
   const unsaved = draft !== undefined || Object.keys(typed).length > 0
   useUnsavedWarning(unsaved)
+  // For the answer of an action, which comes after the render that started it.
+  const unsavedNow = useRef(unsaved)
+  useEffect(() => {
+    unsavedNow.current = unsaved
+  }, [unsaved])
 
   const textPictures = editor.media.items.filter((item) => item.kind === 'image')
   const rows = english ? reviewFields({ english, draft: copy, published, changedSourceFields: copy.stale ? copy.changedSourceFields : [], findings: copy.findings }) : []
@@ -119,6 +129,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
     setRunning(which)
     setMessage(null)
     setError(null)
+    setUnread(false)
     startTransition(async () => {
       try {
         const result = await action()
@@ -129,8 +140,10 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
           if (readsAgain(result.code)) router.refresh()
         }
       } catch {
-        setError(NO_ANSWER)
-        router.refresh()
+        const kept = unsavedNow.current
+        setError(`${NO_ANSWER} ${kept ? NOT_READ : READ}`)
+        setUnread(kept)
+        if (!kept) router.refresh()
       } finally {
         busy.current = false
         setRunning(null)
@@ -145,9 +158,10 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
       ...at, sourceHash: copy.currentSourceHash, acceptFindings: open && accepted === copy.version,
       mediaTexts: proposals.map(({ mediaId, field, text }) => ({ mediaId, field, text: pictureTexts.current[proposalKey(mediaId, field)] ?? text })),
     }),
-    () => {
+    (approved) => {
       setTyped({})
-      onDone(`Approved the ${language} text of ${english?.name ?? editor.product.name}.`)
+      const skipped = approved.skippedMediaTexts.map(({ mediaId, field }) => `${field === 'alt' ? 'alt text' : 'title'} of ${proposals.find((each) => each.mediaId === mediaId)?.name ?? 'a file that is gone'}`)
+      onDone(`Approved the ${language} text of ${english?.name ?? editor.product.name}.${skipped.length > 0 ? ` Not written, because the picture, the download or its English text changed meanwhile: ${skipped.join(', ')}.` : ''}`)
     },
   )
   const back = () => run('back', () => sendTranslationBack(at), () => {
@@ -166,7 +180,8 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
     run('save', () => saveTranslation({ productId, locale, expectedVersion: draft.baseVersion, fields: draft.fields, sourceHash: draft.sourceHash }), (saved) => {
       setDraft(undefined)
       setEditing(false)
-      setMessage(saved.state === 'APPROVED' ? 'Nothing had changed; the text stays approved.' : 'Saved as your own text. It waits here for approval.')
+      setMessage(!saved.unchanged ? 'Saved as your own text. It waits here for approval.'
+        : saved.state === 'APPROVED' ? 'No text had changed, so nothing was saved; the text stays approved.' : 'No text had changed, so nothing was saved. The text waits here for approval.')
     })
   }
   const edit = (next: CopyFields) => setDraft((current) => draftAfter(current, copy, english, next))
@@ -310,30 +325,32 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
                 ) : null}
                 <div className="min-w-0 flex-1 basis-64 space-y-1 text-sm">
                   <p className="wrap-anywhere">{language} {each.field === 'alt' ? 'alt text' : 'title'} of {each.name}</p>
-                  <p className="text-muted-foreground">No text is proposed for it.</p>
+                  <p className="text-muted-foreground">{each.stale ? 'The proposal no longer applies.' : 'No text is proposed for it.'}</p>
                   <Found findings={copy.findings.filter((finding) => finding.mediaId === each.mediaId)} />
                 </div>
               </li>
             ))}
           </ul>
           {pictureTexts.outdated.length > 0 ? (
-            <ul role="alert" className="space-y-2 rounded-md border bg-warning-soft p-3 text-sm text-warning-ink">
-              {pictureTexts.outdated.map((each) => (
-                <li key={each.key} className="space-y-1">
-                  <p className="wrap-anywhere">
-                    {each.name}: <q lang={locale}>{each.text}</q> was typed over a proposal that has {each.proposal === null ? 'gone' : 'changed'}. It is not applied, and approval waits until it is used or dropped.
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    {each.proposal === null ? null : <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => setTyped((current) => ({ ...current, [each.key]: { text: each.text, over: each.proposal!, name: each.name } }))}>Use what was typed</Button>}
-                    <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => setTyped((current) => {
-                      const next = { ...current }
-                      delete next[each.key]
-                      return next
-                    })}>Drop what was typed</Button>
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <div role="alert" className="rounded-md border bg-warning-soft p-3 text-sm text-warning-ink">
+              <ul className="space-y-2">
+                  {pictureTexts.outdated.map((each) => (
+                  <li key={each.key} className="space-y-1">
+                    <p className="wrap-anywhere">
+                      {each.name}: <q lang={locale}>{each.text}</q> was typed over a proposal that has {each.proposal === null ? 'gone' : 'changed'}. It is not applied, and approval waits until it is used or dropped.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {each.proposal === null ? null : <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => setTyped((current) => ({ ...current, [each.key]: { text: each.text, over: each.proposal!, name: each.name } }))}>Use what was typed</Button>}
+                      <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => setTyped((current) => {
+                        const next = { ...current }
+                        delete next[each.key]
+                        return next
+                      })}>Drop what was typed</Button>
+                    </div>
+                  </li>
+                  ))}
+              </ul>
+          </div>
           ) : null}
         </section>
       ) : null}
@@ -348,7 +365,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
         {warning && !approved ? <p id="approve-warning" className="text-sm">{warning}</p> : null}
         <div className="flex flex-wrap gap-2">
           {approved ? null : (
-            <Button type="button" disabled={pending || editing || !english || pictureTexts.outdated.length > 0 || (open && accepted !== copy.version)} aria-describedby={warning ? 'approve-warning' : undefined} onClick={approve}>
+            <Button type="button" disabled={!mayApprove({ pending, editing, english: Boolean(english), outdated: pictureTexts.outdated.length, open, accepted, version: copy.version })} aria-describedby={warning ? 'approve-warning' : undefined} onClick={approve}>
               {running === 'approve' ? 'Approving…' : 'Approve'}
             </Button>
           )}
@@ -371,12 +388,13 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
         </p>
         <p role="status" aria-live="polite" className="text-sm empty:sr-only">{message}</p>
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+        {unread ? <Button type="button" variant="outline" disabled={pending} onClick={() => setAsking('read')}>Read the page again</Button> : null}
       </section>
       <ConfirmDialog
         open={asking !== null}
         onOpenChange={(next) => { if (!next) setAsking(null) }}
-        title={asking === 'back' ? 'Send this translation back?' : 'Draft this translation again?'}
-        description={(
+        title={asking === 'read' ? 'Read the page again?' : asking === 'back' ? 'Send this translation back?' : 'Draft this translation again?'}
+        description={asking === 'read' ? <p>Where the server cannot be reached, or you have been signed out, the page is left and what is typed here and not saved is lost.</p> : (
           <>
             {asking === 'back'
               ? <p>The {language} text is set back to draft.</p>
@@ -384,8 +402,18 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
             {pictureTexts.names.length > 0 ? <p className="wrap-anywhere">What was typed here and is not saved will be lost: {pictureTexts.names.join(', ')}.</p> : null}
           </>
         )}
-        confirmLabel={asking === 'back' ? 'Send back' : 'Draft again'}
-        onConfirm={() => { const which = asking; setAsking(null); if (which === 'back') back(); else again() }}
+        confirmLabel={asking === 'read' ? 'Read again' : asking === 'back' ? 'Send back' : 'Draft again'}
+        onConfirm={() => {
+          const which = asking
+          setAsking(null)
+          if (which === 'back') back()
+          else if (which === 'draft') again()
+          else {
+            setUnread(false)
+            setError(null)
+            router.refresh()
+          }
+        }}
       />
     </article>
   )

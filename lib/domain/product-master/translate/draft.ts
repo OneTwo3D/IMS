@@ -25,9 +25,9 @@ export type DraftResult =
   | { ok: true; state: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; unchanged: boolean; fromMemory: number; fromModel: number; findings: QaFinding[] }
   /**
    * `tooLarge`: of `budget_spent`, one call of this product costs more than the whole day's budget. `spent`: of `budget_spent`, this draft had already paid for a call. `why`: of `stopped`,
-   * the deadline, the caller's stop test or the cap of calls; nothing is written, and what was paid for is remembered.
+   * the deadline, the caller's stop test, the cap of calls or the lost lock of this copy; nothing is written, and what was paid for is remembered.
    */
-  | { ok: false; code: DraftFailureCode; message: string; tooLarge?: boolean; spent?: boolean; why?: 'time' | 'stop' | 'calls' }
+  | { ok: false; code: DraftFailureCode; message: string; tooLarge?: boolean; spent?: boolean; why?: 'time' | 'stop' | 'calls' | 'copy_lock' }
 
 /** Masked characters sent together; a longer single part goes alone. */
 const BATCH_CHARS = 6000
@@ -72,9 +72,9 @@ function refusalOf(part: Part, target: string): QaCode | null {
   return part.html && nestingDiffers(part.source, back.text) ? 'html_changed' : null
 }
 
-const stopped = (why: 'time' | 'stop' | 'calls'): Failure => ({ ok: false, code: 'stopped', why, message: 'The draft was stopped before it was finished. Nothing was saved.' })
+const stopped = (why: 'time' | 'stop' | 'calls' | 'copy_lock'): Failure => ({ ok: false, code: 'stopped', why, message: 'The draft was stopped before it was finished. Nothing was saved.' })
 
-type Limits = { clock: () => Date; timer: () => number; deadline?: number; stop?: () => boolean; onUnbooked?: () => void }
+type Limits = { clock: () => Date; timer: () => number; deadline?: number; stop?: () => boolean; copyLockLost?: () => boolean; onUnbooked?: () => void }
 
 /** A failure to book is passed over: the reservation then stands, which is the higher figure, and a paid answer is not lost. */
 async function book(entry: () => Promise<void>, onUnbooked: (() => void) | undefined): Promise<void> {
@@ -87,9 +87,11 @@ async function book(entry: () => Promise<void>, onUnbooked: (() => void) | undef
 }
 
 /** The service, with every call reserved and settled, and the draft's limits looked at before each. */
-function paidCaller(client: TranslateClient, config: TranslationConfig, locale: TargetLocale, { clock, timer, deadline, stop, onUnbooked }: Limits) {
+function paidCaller(client: TranslateClient, config: TranslationConfig, locale: TargetLocale, { clock, timer, deadline, stop, copyLockLost, onUnbooked }: Limits) {
   let calls = 0
   return async (parts: readonly Part[]): Promise<{ ok: true; targets: (string | null)[] } | Failure> => {
+    // Its own word: the caller's stop is about the caller's run, this is about one copy.
+    if (copyLockLost?.()) return stopped('copy_lock')
     if (stop?.()) return stopped('stop')
     const left = deadline === undefined ? undefined : deadline - timer()
     if (left !== undefined && left < MIN_CALL_MS) return stopped('time')
@@ -213,13 +215,13 @@ export async function draftTranslation(request: DraftRequest): Promise<DraftResu
   const lock = await acquirePinnedAdvisoryLockOrNull(id, PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE)
   if (!lock) return failure('busy', 'A draft of this translation is already being made.')
   try {
-    return await draftUnderLock({ ...request, stop: () => lock.lost || (request.stop?.() ?? false) })
+    return await draftUnderLock(request, () => lock.lost)
   } finally {
     await lock.release()
   }
 }
 
-async function draftUnderLock({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, timer = Date.now, stop, onUnbooked, asked: byPerson = false, expectedVersion }: DraftRequest): Promise<DraftResult> {
+async function draftUnderLock({ productId, locale, client, clock = () => new Date(), fresh = false, config, approvedOnly = false, deadline, timer = Date.now, stop, onUnbooked, asked: byPerson = false, expectedVersion }: DraftRequest, copyLockLost: () => boolean): Promise<DraftResult> {
   if (!(await translationSwitchesOn(db))) return failure('switch_off', 'Machine translation is switched off.')
   const product = await db.product.findUnique({ where: { id: productId }, select: { sku: true, variants: { select: { sku: true } } } })
   if (!product) return failure('not_found', 'There is no such product.')
@@ -263,7 +265,7 @@ async function draftUnderLock({ productId, locale, client, clock = () => new Dat
   for (const [part, code] of refusedBefore) outcomes.set(unitKey(part), { failed: code as QaCode, remembered: true })
   const asked = todo.filter((part) => !refusedBefore.has(part))
 
-  const call = paidCaller(client, configured.config, locale, { clock, timer, deadline, stop, onUnbooked })
+  const call = paidCaller(client, configured.config, locale, { clock, timer, deadline, stop, copyLockLost, onUnbooked })
   /** The parts in the calls they are sent in. */
   const batched = (list: readonly Part[]): Part[][] => {
     const batches: Part[][] = []

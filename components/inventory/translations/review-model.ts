@@ -111,5 +111,12 @@ export function typedPictureTexts(typed: Readonly<Record<string, TypedText>>, pr
   return { current, outdated, names: Object.values(typed).map((entry) => entry.name) }
 }
 
-/** Whether the screen reads again after a refusal (`code`) or after no answer at all: the server may have moved on. */
-export const readsAgain = (code?: string): boolean => code === undefined || ['conflict', 'findings_open', 'busy', 'stopped'].includes(code)
+/** Whether the screen reads again after a refusal: these say that the server has moved on. */
+export const readsAgain = (code: string): boolean => ['conflict', 'findings_open', 'busy', 'stopped'].includes(code)
+
+/**
+ * Whether Approve can be pressed. `outdated`: how many typed picture texts stand apart from a proposal that moved. `open`: there are findings, which wait for the tick, given for one version
+ * (`accepted`) of the copy.
+ */
+export const mayApprove = ({ pending, editing, english, outdated, open, accepted, version }: { pending: boolean; editing: boolean; english: boolean; outdated: number; open: boolean; accepted: number | null; version: number }): boolean =>
+  !pending && !editing && english && outdated === 0 && (!open || accepted === version)
