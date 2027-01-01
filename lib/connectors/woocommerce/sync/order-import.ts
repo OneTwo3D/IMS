@@ -999,19 +999,20 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     accountingTaxType = exemptZeroRate.accountingTaxType
     orderDefaultSource = 'default'
   }
-  // EXEMPT, BUT NO ZERO RATE DECIDES IT: the order keeps the ordinary resolution, which the document check holds (a positive rate against no tax); this says why.
-  // A zero-tax order WITHOUT the exempt mark is left to that same existing hold.
-  const zeroTaxUnresolved = !vatExempt || exemptZeroRate ? null
-    : `WooCommerce charged no tax on order ${wcOrder.number} and marked it VAT exempt, but `
-      + (!exemptDestination ? `its destination (${destCountry ? destCountry.toUpperCase() : 'unknown'}) is neither in the EU nor an export`
-        : `IMS holds no active 0% sales VAT rate with the accounting tax type ${EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE}`)
-      + `, so IMS cannot tell which zero-rate treatment applies.`
-
   // The MAPPED 0% rates the goods lines name through their own WooCommerce rate id (a reverse-charge rate is not one: it is swapped, not a plain 0%).
   const namedZeroRates: WcResolvedRateForDocument[] = mappedLines.flatMap((l, idx) => {
     const resolved = lineTaxResolved[idx]
     return lineSources[idx] === 'woo-rate' && mappedLines[idx]?.isFeeLine !== true && resolved && resolved.taxRateValue === 0 && !resolved.reverseCharge ? [resolved] : []
   })
+  // EXEMPT, BUT NO ZERO RATE DECIDES IT: held, also when some other 0% rate happens to make the tax agree, because that rate was a fallback and not a treatment anyone chose.
+  // Not held when every goods line names a mapped 0% rate of its own. A zero-tax order WITHOUT the exempt mark is left to the ordinary document check.
+  const goodsLineCount = mappedLines.filter((l) => l.isFeeLine !== true).length
+  const everyGoodsLineNamesItsZeroRate = goodsLineCount > 0 && namedZeroRates.length === goodsLineCount
+  const zeroTaxUnresolved = !vatExempt || exemptZeroRate || everyGoodsLineNamesItsZeroRate ? null
+    : `WooCommerce charged no tax on order ${wcOrder.number} and marked it VAT exempt, but `
+      + (!exemptDestination ? `its destination (${destCountry ? destCountry.toUpperCase() : 'unknown'}) is neither in the EU nor an export`
+        : `IMS holds no active 0% sales VAT rate with the accounting tax type ${EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE}`)
+      + `, so IMS cannot tell which zero-rate treatment applies.`
   // What the resolver had to choose between, on the lines it priced (a fallback line is in `taxFallbackLines`). Recorded on the order; never a reason to block or hold it.
   const taxChoiceWarnings = [...new Set(lineTaxResolved.flatMap((resolved, idx) =>
     lineSources[idx] === 'category' && 'warning' in resolved && resolved.warning ? [resolved.warning] : []))]
@@ -2436,9 +2437,9 @@ export function reconcileWcDocumentWithOrder(
         // disagreement is actually in.
         .map((d) => `${d.label}: document ${d.modelledTax.toFixed(orderMoneyDigits)} vs WooCommerce ${d.reportedTax.toFixed(orderMoneyDigits)}`)
         .join('; ')
-    : null
+    : (resolution.zeroTaxUnresolved ?? null)
   const unreconciledReason = [taxMismatchReason, rateMoneyRefusal].filter((r): r is string => r !== null).join(' ') || null
-  const documentTotalsToTheOrder = shippingTax.resolved && documentTaxReconciliation.reconciles && rateMoneyRefusal === null
+  const documentTotalsToTheOrder = shippingTax.resolved && documentTaxReconciliation.reconciles && rateMoneyRefusal === null && !resolution.zeroTaxUnresolved
   return { shippingTax, documentTaxReconciliation, rateMoneyRefusal, documentTotalsToTheOrder, taxMismatchReason, unreconciledReason }
 }
 

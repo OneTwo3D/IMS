@@ -9,6 +9,7 @@ const ZERO = rate('r-zero', 'Zero Rated (0%)', 0, 'ZERORATEDOUTPUT')
 const DUTIES = rate('r-duties', 'Taxes & Duties', 0, 'NONE')
 
 let zeroRows = [ZERO]
+let defaultRate = DEFAULT
 const MAPPINGS: Record<string, unknown> = { '139': { taxRate: ZERO }, '182': { taxRate: DUTIES } }
 
 mock.module('@/lib/db', {
@@ -17,8 +18,8 @@ mock.module('@/lib/db', {
       product: { findMany: async () => [] },
       taxRate: {
         findMany: async (args?: { where?: { accountingTaxType?: string; countryCode?: unknown } }) =>
-          args?.where?.accountingTaxType === 'ZERORATEDOUTPUT' ? zeroRows : typeof args?.where?.countryCode === 'string' ? (args.where.countryCode === 'hr' ? [HR] : []) : [DEFAULT, HR, ...zeroRows],
-        findFirst: async () => DEFAULT,
+          args?.where?.accountingTaxType === 'ZERORATEDOUTPUT' ? zeroRows : typeof args?.where?.countryCode === 'string' ? (args.where.countryCode === 'hr' ? [HR] : []) : [defaultRate, HR, ...zeroRows],
+        findFirst: async () => defaultRate,
       },
       shoppingTaxRateMapping: { findUnique: async (args: { where: { connector_externalTaxRateId: { externalTaxRateId: string } } }) => MAPPINGS[args.where.connector_externalTaxRateId.externalTaxRateId] ?? null },
     },
@@ -89,6 +90,29 @@ test('VAT exempt but no zero rate configured, or a UK destination: held, not gue
   zeroRows = [ZERO]
   const uk = await run(order({}, 'GB'))
   assert.match(uk.rec.unreconciledReason ?? '', /neither in the EU nor an export/)
+})
+
+test('VAT exempt UK order whose fallback rate is some other 0% rate: the tax agrees, and it is still held', async () => {
+  zeroRows = [ZERO]
+  defaultRate = rate('r-none', 'No VAT', 0, 'NONE', 'GB')
+  try {
+    const { resolution, rec } = await run(order({}, 'GB'))
+    assert.equal(resolution.lineTaxResolved[0]?.taxRateValue, 0)
+    assert.equal(rec.documentTaxReconciliation.reconciles, true)
+    assert.equal(rec.documentTotalsToTheOrder, false)
+    assert.match(rec.unreconciledReason ?? '', /neither in the EU nor an export/)
+  } finally {
+    defaultRate = DEFAULT
+  }
+})
+
+test('VAT exempt UK order whose goods name a mapped 0% rate: that mapping decides, not held', async () => {
+  zeroRows = [ZERO]
+  const wc = order({ tax_lines: [{ id: 139, rate_id: 139, rate_code: '139', label: '139', compound: false, rate_percent: 0, tax_total: '0', shipping_tax_total: '0' }] }, 'GB')
+  const m = await orderImport()
+  const lines = [{ ...line, externalTaxRateId: 139 }] as never
+  const resolution = await m.resolveWcOrderTaxResolution(wc, lines)
+  assert.equal(resolution.zeroTaxUnresolved, null)
 })
 
 test('an order that did charge tax is not touched by the exempt mark', async () => {
