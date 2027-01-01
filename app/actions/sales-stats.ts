@@ -11,7 +11,7 @@ import { REFUND_TURNOVER_SELECT, type TurnoverBound } from '@/lib/domain/sales/c
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause, refundDate, refundDateClause, type DateRange } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -277,11 +277,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
         unattributed[rest.converted ? 'net' : 'unconverted'] += value
         unattributed.total += value
         unattributed.positive += positive
-        // It could belong to any product of the refund's goods lines, or of the order where the refund has none.
-        const keyOf = (rl: (typeof refund.lines)[number]) => rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
-        const ofLines = refund.lines.flatMap((rl, i) => (allocation.lines[i]!.part === 'goods' && keyOf(rl) ? [keyOf(rl)!] : []))
-        const ofOrder = order.lines.flatMap((line) => (rowKey(line) && !isGiftCardLine(line) ? [rowKey(line)!] : []))
-        for (const key of new Set(ofLines.length > 0 ? ofLines : ofOrder)) {
+        for (const key of unattributedRefundReach(order.lines, rowKey).keys) {
           const possible = possiblyUnattributed.get(key) ?? { total: 0, positive: 0 }
           possiblyUnattributed.set(key, { total: possible.total + value, positive: possible.positive + positive })
         }

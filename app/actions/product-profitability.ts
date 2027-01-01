@@ -5,7 +5,7 @@ import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -306,10 +306,7 @@ export async function getProductProfitability(): Promise<{
         const allocation = allocateRefund(refund, orderFacts)
         const rest = unattributedRefund(allocation.rest)
         if (rest) {
-          // It could belong to any product of the refund's goods lines, or of the order where the refund has none.
-          const keyOf = (rl: (typeof refund.lines)[number]) => rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) : undefined)
-          const ofLines = refund.lines.flatMap((rl, i) => (allocation.lines[i]!.part === 'goods' && keyOf(rl) ? [keyOf(rl)!] : []))
-          for (const key of new Set(ofLines.length > 0 ? ofLines : keyByLineId.values())) {
+          for (const key of unattributedRefundReach(order.lines, (line) => keyByLineId.get(line.id) ?? null).keys) {
             const agg = map.get(key)
             if (!agg) continue
             agg.possibleUnattributed += Number(rest.value)

@@ -62,6 +62,7 @@ import {
   isGiftCardLine,
   refundOrderFacts,
   allocateRefundRows,
+  unattributedRefundReach,
   type PeriodRefundLineRow,
   withoutGiftCardLines,
   lineLabel,
@@ -2254,7 +2255,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       // The sales line the credit reverses. Its product is the bucket the revenue was booked into;
       // for a KIT it differs from the refund line's own product, exactly as in marginCogsBucket.
       salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
-      refund: { select: { totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } } },
+      refund: { select: { totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as MarginRefundLineRow[]
@@ -2262,7 +2263,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   // A refund with an amount and no lines is credit of the period too.
   const creditsWithoutLines = await client.salesOrderRefund.findMany({
     where: { AND: [refundDateClause({ gte: window.dateFrom, lt: window.dateToExclusive }), { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } }] },
-    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
+    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
     take: SOURCE_ROW_LIMIT + 1,
   }) as Array<NonNullable<Parameters<typeof allocateRefundRows>[1]>[number]>
   assertSourceLimit(creditsWithoutLines.length, SOURCE_ROW_LIMIT, 'Margin analytics refund source rows')
@@ -2356,7 +2357,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
     addCredit(refundsUnattributed, rest.converted ? 'NET' : rest.totalsBasis, rest.value)
     const key = rest.converted ? 'net' : 'unconverted'
     unattributedRest[key] = unattributedRest[key].add(rest.value)
-    for (const productId of rest.productIds) {
+    for (const productId of unattributedRefundReach(rest.orderLines, (line) => line.productId ?? `sku:${line.sku ?? line.description}`).keys) {
       const interval = possibleByProduct.get(productId) ?? { lower: new Prisma.Decimal(0), upper: new Prisma.Decimal(0) }
       possibleByProduct.set(productId, { lower: interval.lower.add(Prisma.Decimal.min(rest.value, 0)), upper: interval.upper.add(Prisma.Decimal.max(rest.value, 0)) })
     }

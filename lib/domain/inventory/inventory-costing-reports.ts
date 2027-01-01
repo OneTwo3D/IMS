@@ -18,7 +18,7 @@ import { calculateInventoryTurnover, normalizeVelocityWindow } from '@/lib/domai
 import { currencyMinorUnit, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { bundleLineRevenue, bundleUnitKey, loadBundleLines, type BundleLine } from '@/lib/domain/inventory/cogs-bundle-loader'
 import { splitByCost, type BundleSplitUnit } from '@/lib/domain/inventory/cogs-bundle-split'
-import { allocateRefundRows, GIFT_CARD_NOTICE, isGiftCardLine, orderSplit, type FigureOrder, type PeriodUnattributedRefund } from '@/lib/domain/sales/order-figures'
+import { allocateRefundRows, unattributedRefundReach, GIFT_CARD_NOTICE, isGiftCardLine, orderSplit, type FigureOrder, type PeriodUnattributedRefund } from '@/lib/domain/sales/order-figures'
 import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { loadPoLineReportCosts } from '@/lib/domain/purchasing/po-line-report-costs'
 import { dateOnly as utcDateOnly, parseDateOnly as parseUtcDateOnly, subtractUtcDays } from '@/lib/domain/math/date-window'
@@ -2334,11 +2334,14 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   const unattributedRest = { net: ExactFigure.zero(), unconverted: ExactFigure.zero() }
   const possibleByOrderProduct = new Map<string, Array<{ refundId: string; amount: ExactFigure }>>()
   for (const rest of periodRefunds.unattributed) {
+    // The report's product filter applies to this money as it does to refund lines.
+    const reach = unattributedRefundReach(rest.orderLines, (line) => line.productId ?? null, scope)
+    if (!reach.counted) continue
     const amount = ExactFigure.of(rest.value)
     addExactCredit(credits.unattributed, rest.converted ? 'NET' : rest.totalsBasis, rest.value)
     const basis = rest.converted ? 'net' : 'unconverted'
     unattributedRest[basis] = unattributedRest[basis].add(amount)
-    for (const productId of rest.productIds) {
+    for (const productId of reach.keys) {
       const key = revenueKey({ orderId: rest.orderId, productId })
       possibleByOrderProduct.set(key, [...(possibleByOrderProduct.get(key) ?? []), { refundId: rest.refundId, amount }])
     }

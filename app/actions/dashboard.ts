@@ -11,7 +11,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, unattributedRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, estimatedLineCost, hasUnknownCost, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
@@ -722,11 +722,7 @@ export async function getDashboardData(
       const allocation = allocateRefund(refund, orderFacts)
       const rest = unattributedRefund(allocation.rest)
       if (rest) {
-        // It could belong to any product of the refund's goods lines, or of the order where the refund has none.
-        const keyOf = (rl: (typeof refund.lines)[number]) => rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
-        const ofLines = refund.lines.flatMap((rl, i) => (allocation.lines[i]!.part === 'goods' && keyOf(rl) ? [keyOf(rl)!] : []))
-        const ofOrder = o.lines.flatMap((l) => (lineKey(l) && !isGiftCardLine(l) ? [lineKey(l)!] : []))
-        for (const key of new Set(ofLines.length > 0 ? ofLines : ofOrder)) {
+        for (const key of unattributedRefundReach(o.lines, lineKey).keys) {
           const row = topProductRow(key, '', '')
           row.refundsUnattributed += Number(rest.value)
           row.refundsUnattributedPositive += Math.max(Number(rest.value), 0)
