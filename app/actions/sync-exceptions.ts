@@ -3823,10 +3823,10 @@ export async function recordRefundParkManually(
       {
         internalBypassToken: INTERNAL_ACTION_BYPASS,
         externalRefundId,
-        // When the shop made it: a refund recorded here late is not e-mailed as if it were new.
-        ...(shopPaidAt(park.payload) ? { shopRefundedAt: shopPaidAt(park.payload)! } : {}),
         // IOSS credit notes: the gross WooCommerce returned (the figure the allocation was just reconciled to). A scheme credit note must total it exactly; ignored unless the Sales Invoices switch is on and the order is on a scheme.
         statedGrossForeign: parkedGross.toNumber(),
+        // When the shop made it: a refund recorded here late is not e-mailed as if it were new.
+        ...(shopPaidAt(park.payload) ? { shopRefundedAt: shopPaidAt(park.payload)! } : {}),
         // The writer accepts this only for an order with a posted invoice, checked under the order lock.
         ...(cancelled ? { recordOnCancelledOrder: { parkId: park.id } } : {}),
         // Codex r3 #2: re-take the per-target caps under the refund transaction's order lock, so two
