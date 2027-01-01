@@ -1,7 +1,8 @@
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
 import { buildPurchaseOrderListWhere, buildSalesOrderListWhere, escapeLikePattern, ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
-import { customerSearchWhere, supplierSearchWhere } from '@/lib/domain/lists/directory-search'
+import { customerSearchWhere } from '@/lib/domain/lists/directory-search'
+import { supplierSearchWhere } from '@/lib/domain/lists/supplier-search'
 import { buildProductListWhere } from '@/lib/products/list-filter'
 
 /**

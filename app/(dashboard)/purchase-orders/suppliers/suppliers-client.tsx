@@ -19,7 +19,7 @@ import {
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { createSupplier, updateSupplier, importSuppliersCsv, importSupplierProductsCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import { supplierListMatches } from '@/lib/domain/lists/directory-search'
+import { supplierListMatches } from '@/lib/domain/lists/supplier-search'
 import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
 import type { TaxRateRow } from '@/app/actions/settings'

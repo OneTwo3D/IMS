@@ -1,12 +1,12 @@
 /**
- * What the Customers and Suppliers lists search, and the same rule as a database filter, so the top-bar search finds
- * the rows the list finds. The lists filter in the browser (a case-insensitive "contains" on each field). Browser safe.
+ * What the Customers list searches, and the same rule as a database filter, so the top-bar search finds
+ * the rows the list finds. The list filters in the browser (a case-insensitive "contains" on each field). Browser safe.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { escapeLikePattern } from '@/lib/domain/lists/order-list-query'
 
-const has = (value: string | null | undefined, needle: string) => (value ?? '').toLowerCase().includes(needle)
-const ci = (value: string) => ({ contains: escapeLikePattern(value), mode: 'insensitive' as const })
+export const has = (value: string | null | undefined, needle: string) => (value ?? '').toLowerCase().includes(needle)
+export const ci = (value: string) => ({ contains: escapeLikePattern(value), mode: 'insensitive' as const })
 
 export function customerListMatches(c: { fullName: string; email: string | null; company: string | null }, search: string): boolean {
   if (!search) return true
@@ -28,14 +28,4 @@ export function customerSearchWhere(q: string): Prisma.CustomerWhereInput {
     })
   }
   return { OR: [{ firstName: ci(q) }, { lastName: ci(q) }, { company: ci(q) }, { email: ci(q) }, ...acrossNames] }
-}
-
-export function supplierListMatches(s: { name: string; contactName: string | null; email: string | null }, search: string): boolean {
-  const q = search.trim().toLowerCase()
-  if (!q) return true
-  return has(s.name, q) || has(s.contactName, q) || has(s.email, q)
-}
-
-export function supplierSearchWhere(q: string): Prisma.SupplierWhereInput {
-  return { OR: [{ name: ci(q) }, { contactName: ci(q) }, { email: ci(q) }] }
 }

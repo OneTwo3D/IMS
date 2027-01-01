@@ -340,12 +340,12 @@ export function GlobalSearch({ entries }: { entries: readonly QuickEntry[] }) {
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => go(option.href)}
                       className={cn(
-                        'flex min-h-11 cursor-pointer items-center gap-3 rounded-lg px-3 py-2',
+                        'flex min-h-11 cursor-pointer flex-col justify-center rounded-lg px-3 py-1.5',
                         active === i && 'bg-primary-tint text-primary-tint-foreground',
                       )}
                     >
                       <span className={cn('min-w-0 break-words', option.more ? 'text-sm font-semibold underline underline-offset-2' : 'font-semibold')}>{option.label}</span>
-                      {option.detail && <span className={cn('min-w-0 truncate text-sm', active !== i && 'text-muted-foreground')}>{option.detail}</span>}
+                      {option.detail && <span className={cn('min-w-0 break-words text-sm', active !== i && 'text-muted-foreground')}>{option.detail}</span>}
                     </div>
                   )
                 })}
