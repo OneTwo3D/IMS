@@ -14,6 +14,8 @@ import { type Cell, PARENTS, TABLE } from '../helpers/webshop-status-table'
  * A VARIATION'S OWN STATUS COUNTS AS WELL AS THE EFFECTIVE ONE in the webshop, for every own status under every parent: sold, shown, publishable and
  * drafted, plus what a screen says about it. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
+// GitHub sets no key for the database tiers, and the shop's settings are stored encrypted.
+process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/product-own-status.test.ts would have been skipped')

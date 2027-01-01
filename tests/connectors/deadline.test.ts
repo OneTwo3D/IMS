@@ -65,3 +65,14 @@ test('atMost clears its timer: a finished call does not keep the process waiting
   await atMost(Promise.resolve(1), 60_000)
   assert.equal(cleared.length, 1)
 })
+
+// A timer can fire a millisecond before the clock says the limit has passed: the clock is held just short of it here.
+test('once the limit has fired nothing is left, whatever the clock says', async (t) => {
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const deadline = startDeadline(5)
+  await new Promise((resolve) => deadline.signal.addEventListener('abort', resolve, { once: true }))
+  assert.equal(deadline.late(), true)
+  assert.equal(deadline.left(), 0)
+  deadline.stop()
+})

@@ -29,7 +29,7 @@ export function startDeadline(timeoutMs: number) {
     signal,
     within: <T>(work: Promise<T>): Promise<T> => Promise.race([work, expired]),
     late: () => signal.aborted || Date.now() >= endsAt,
-    left: () => Math.max(0, endsAt - Date.now()),
+    left: () => (signal.aborted ? 0 : Math.max(0, endsAt - Date.now())),
     stop: () => clearTimeout(timer),
   }
 }

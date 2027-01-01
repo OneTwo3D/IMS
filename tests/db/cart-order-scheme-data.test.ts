@@ -94,8 +94,11 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
     t.mock.method(console, method, (...args: unknown[]) => { printed.push(args.map(String).join(' ')); real(...args) })
   }
   const START_REFUSED = 'cart_checkout_not_started_vat'
-  const startRefusals = () => db.activityLog.findMany({ where: { action: START_REFUSED }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
-  t.after(() => db.activityLog.deleteMany({ where: { action: START_REFUSED } }))
+  // Every file of the tier shares one database: only what is written from here on is this file's to count, change and delete.
+  const earlier = (await db.activityLog.findMany({ where: { action: START_REFUSED }, select: { id: true } })).map((entry) => entry.id)
+  const ownRefusals = { action: START_REFUSED, id: { notIn: earlier } }
+  const startRefusals = () => db.activityLog.findMany({ where: ownRefusals, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
+  t.after(() => db.activityLog.deleteMany({ where: ownRefusals }))
 
   await t.test('the cart order stores the scheme data: IOSS', async () => {
     const order = await ordered({ country: 'DE' })
@@ -252,7 +255,7 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
       const told = await startRefusals()
       assert.deepEqual(told.map((entry) => [entry.level, (entry.metadata as { code?: string }).code]), [['WARNING', 'eu_rated_not_on_scheme']], 'one entry for the same reason')
       assert.ok(!JSON.stringify(told).includes('Quillfeather'))
-      await db.activityLog.deleteMany({ where: { action: START_REFUSED } })
+      await db.activityLog.deleteMany({ where: ownRefusals })
     } finally {
       await onScheme(de!, 'IOSS')
     }
@@ -280,7 +283,7 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
       const told = await startRefusals()
       assert.equal(told.length, 1)
       assert.ok((told[0]!.metadata as { reason?: string }).reason)
-      await db.activityLog.deleteMany({ where: { action: START_REFUSED } })
+      await db.activityLog.deleteMany({ where: ownRefusals })
     } finally {
       await db.taxRate.update({ where: { id: gb! }, data: { reportingCategory: null } })
     }
@@ -325,12 +328,12 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
       await refused('NO', '10.00')
       assert.equal((await startRefusals()).length, 2, 'another rate')
       // A day later the same cause is said again.
-      await db.activityLog.updateMany({ where: { action: START_REFUSED }, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } })
+      await db.activityLog.updateMany({ where: ownRefusals, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } })
       await refused('DE', '12.00')
       await refused('DE', '13.00')
       assert.equal((await startRefusals()).length, 3)
     } finally {
-      await db.activityLog.deleteMany({ where: { action: START_REFUSED } })
+      await db.activityLog.deleteMany({ where: ownRefusals })
       await onScheme(de!, 'IOSS')
       await onScheme(no!, 'VOEC')
       await db.fxRate.delete({ where: { id: nok.id } })

@@ -454,6 +454,8 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       assert.ok(started.ok, JSON.stringify(started))
     } finally {
       await db.setting.upsert({ where: { key }, create: { key, value: '850' }, update: { value: '850' } })
+      // The entry names no run: left here, it would be read by the next file on the same database.
+      await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
     }
   })
 
