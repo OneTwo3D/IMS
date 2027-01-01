@@ -8,7 +8,7 @@ import { Search, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import type { SearchGroup } from '@/lib/shell/global-search'
-import { buildPalette, enterTarget } from '@/lib/shell/search-palette'
+import { buildPalette, enterAction, queuedEnterTarget } from '@/lib/shell/search-palette'
 import { isSearchShortcut } from '@/lib/shell/search-shortcut'
 import type { QuickEntry } from './nav-model'
 import { autoRetryDelayMs, deriveSearchView, searchErrorView, settleFromResponse, type SearchSettled } from '@/lib/shell/search-view'
@@ -25,7 +25,8 @@ const isMac = () => /Mac|iPhone|iPad/.test(navigator.platform)
 /**
  * Top-bar search (role=search; Ctrl/Cmd-K or "/" focuses it). A combobox over POST /api/shell/search (orders,
  * products, purchase orders, customers, suppliers) and over the menu's own "New" and "Go to" entries. Arrow keys move,
- * Enter opens (an exact barcode or number first, so a scanner can be used), Escape closes and returns the focus.
+ * Enter opens (an exact barcode or number first, so a scanner can be used;
+ * a "New" or "Go to" entry that is highlighted or named in full does not wait for the search), Escape closes and returns the focus.
  * Read-only navigation; nothing is changed from here. On a small screen (`compact:`) the field sits behind a search
  * button and opens over the top bar.
  */
@@ -76,10 +77,8 @@ export function GlobalSearch({ entries }: { entries: readonly QuickEntry[] }) {
         setActive(-1)
         const pressed = enterFor.current === q
         enterFor.current = null
-        if (pressed && !answer.error) {
-          const href = enterTarget(buildPalette(answer.groups, entries, q), q)
-          if (href) go(href)
-        }
+        const href = pressed ? queuedEnterTarget(answer, entries, q) : null
+        if (href) go(href)
       } catch (err) {
         if (controller.signal.aborted || (err as Error).name === 'AbortError') return
         // The Enter belonged to the request that failed: a later "Try again" must not open a result by itself.
@@ -185,16 +184,10 @@ export function GlobalSearch({ entries }: { entries: readonly QuickEntry[] }) {
       dismiss()
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      if (active >= 0 && flat[active]) {
-        go(flat[active].href)
-      } else if (searchable && loading) {
-        enterFor.current = q
-      } else if (error) {
-        if (searchErrorView(error).canRetry) setAttempt((n) => n + 1)
-      } else {
-        const href = enterTarget(palette, q)
-        if (href) go(href)
-      }
+      const action = enterAction({ selected: flat[active], query: q, entries, palette, loading, error })
+      if (action.type === 'open') go(action.href)
+      else if (action.type === 'wait') enterFor.current = q
+      else if (action.type === 'retry') setAttempt((n) => n + 1)
     }
   }
 
