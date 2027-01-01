@@ -470,6 +470,27 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual(await shortagesOf([{ productId: ab, quantity: 1 }]), [{ productId: ab, available: '0', lineIndexes: [0] }])
   })
 
+  /** A kit of A and C whose parts lie in two warehouses: `[A, C]` of each. */
+  const spreadKit = async (name: string, first: [number, number], second: [number, number]) => {
+    const [w, v] = [await warehouse(), await warehouse()]
+    const a = await spread(`${name}-a`, [[w, first[0]], [v, second[0]]])
+    const c = await spread(`${name}-c`, [[w, first[1]], [v, second[1]]])
+    return { a, ac: await set(`${name}-set`, [a, c]) }
+  }
+
+  // KNOWN LIMITS (docs/cart-engine.md, "Stock."): with parts spread over warehouses the figure is an estimate. These state what it is today.
+  await t.test('known limit: with parts spread over two warehouses one kit too many can get into checkout', async () => {
+    const { ac } = await spreadKit('limit-over', [1, 2], [2, 1]) // two kits can be built
+    started(await start(await basket([{ productId: ac, quantity: 2 }]), unitTotal(2)))
+    started(await start(await basket([{ productId: ac, quantity: 1 }]), unitTotal(1)))
+  })
+
+  await t.test('known limit: with parts spread over two warehouses a kit that could be built can be refused', async () => {
+    const { a, ac } = await spreadKit('limit-under', [2, 0], [2, 2]) // two kits can be built, also beside two loose A
+    started(await start(await basket([{ productId: a, quantity: 2 }]), unitTotal(2)))
+    assert.deepEqual(await shortagesOf([{ productId: ac, quantity: 1 }]), [{ productId: ac, available: '0', lineIndexes: [0] }])
+  })
+
   // The IMS refuses to save such a kit and allocation cannot fill it: money would be taken for an order that never ships.
   await t.test('a kit made only of parts without stock keeping is refused, and named once', async () => {
     const service_ = await product('kit-service', { type: 'NON_INVENTORY', salesPriceBase: '10.00' })

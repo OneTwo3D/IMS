@@ -594,6 +594,31 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   })
 
+  await t.test('a line added beside one that was never recorded stays not recorded', async () => {
+    const { updateSalesOrder } = await import('@/app/actions/sales')
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    try {
+      const made = await ordered({ country: 'GB' })
+      await post(made)
+      await db.salesOrderLine.updateMany({ where: { orderId: made.order.id, productId: made.goods.productId }, data: { giftCard: null } })
+      const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
+      const address = stored.shippingAddress as Record<string, string>
+      const asLine = (l: typeof stored.lines[number]) => ({ productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })
+      const goodsLine = stored.lines.find((l) => l.productId === made.goods.productId)!
+      const saved = await updateSalesOrder(stored.id, {
+        customerName: stored.customerName!, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
+        billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: false, shippingForeign: Number(stored.shippingForeign),
+        ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+        lines: [...stored.lines.map((l) => ({ orderLineId: l.id, ...asLine(l), ...(l.id === goodsLine.id ? { qty: 1 } : {}) })), { ...asLine(goodsLine), qty: 1 }],
+      } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+      assert.equal(saved.success, true, saved.error)
+      const after = await db.salesOrderLine.findMany({ where: { orderId: made.order.id, productId: made.goods.productId }, orderBy: { id: 'asc' } })
+      assert.deepEqual(after.map((l) => l.giftCard), [null, null])
+    } finally {
+      await db.user.deleteMany({ where: { id: STAFF } })
+    }
+  })
+
   await t.test('an invoice built again keeps the card on No VAT', async () => {
     for (const spec of [{ country: 'GB' }, { country: 'DE' }]) {
       const made = await ordered(spec)

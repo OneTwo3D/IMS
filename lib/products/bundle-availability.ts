@@ -42,7 +42,9 @@ export type BundleAvailability = {
 /**
  * Asks for the figure ONE BASKET of the shop can have, in place of the figure the IMS shows (`shortKits` in the cart's holds): only the warehouses
  * that serve the shop, and less the units of each part that somebody else has a claim on. Where the claimed units lie is not known, so they are taken
- * from the warehouses that could build the most of the bundle first: the figure may then be lower than what could be built, never higher.
+ * from the warehouses that could build the most of the bundle first, part by part. With all the parts in one warehouse the figure is exact. With parts
+ * spread over two or more it is AN ESTIMATE, higher or lower than what can be built: a claim that is itself a bundle is not kept together in one
+ * warehouse (docs/cart-engine.md, "Stock.").
  */
 export type BundleShopView = {
   warehouses: Prisma.WarehouseWhereInput

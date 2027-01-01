@@ -3,7 +3,6 @@
 import { useRef, useState } from 'react'
 import { Eye } from 'lucide-react'
 
-import { ProductIdentity } from '@/components/inventory/product-identity'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -188,7 +187,7 @@ export function PublishBar(props: PublishBarProps) {
           <div className="space-y-2 rounded-md border p-3 text-sm">
             {props.together.map((held) => (
               <p key={held.holderId}>
-                <a className="inline-block align-top underline" href={`/inventory/${held.holderId}/editor`}><ProductIdentity name={held.name} sku={held.sku} /></a> has the address {held.slug} in {LANGUAGE_NAMES[held.locale]} on its published page
+                <a className="underline" href={`/inventory/${held.holderId}/editor`}>{`${held.name} (${held.sku})`}</a> has the address {held.slug} in {LANGUAGE_NAMES[held.locale]} on its published page
                 {held.shown ? ' and is shown.' : `. It is not shown (${held.notShown.map((reason) => reason.why).join(', ')}) and keeps the address.`}
               </p>
             ))}

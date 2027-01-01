@@ -110,7 +110,7 @@ test('a refused address names the product that holds it and offers publishing bo
     findings: [{ code: 'a', severity: 'block', detail: 'No name.' }, { code: 'b', severity: 'warn', detail: 'No description.' }],
   })
   // The name first, the SKU after it.
-  assert.match(markup, /href="\/inventory\/p2\/editor"[^>]*>(?:<[^>]*>)*Other nozzle(?:<[^>]*>)*OTHER-2(?:<[^>]*>)*<\/a> has the address brass-nozzle in German/)
+  assert.match(markup, /href="\/inventory\/p2\/editor"[^>]*>Other nozzle \(OTHER-2\)<\/a> has the address brass-nozzle in German/)
   assert.match(markup, /It is not shown \(it is archived\) and keeps the address/)
   assert.ok(button(markup, 'Publish together with Other nozzle (OTHER-2)'))
   assert.match(markup, /Blocks approval[\s\S]*No name\.[\s\S]*Warning[\s\S]*No description\./)
