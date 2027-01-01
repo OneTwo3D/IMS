@@ -276,6 +276,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'ONE order’s margin, on the page that lists that order’s own refunds directly beneath it. The reader can see every credit that would move it, so a period-level bound would add nothing a scroll does not.',
   },
   {
+    file: 'components/sales/order-cost-figures.tsx',
+    figures: ['margin', 'marginPercent'],
+    treatment: 'refund-blind',
+    reason:
+      'The order page’s header margin (so-detail-client.tsx), moved into its own component: same figure and reading. It is withheld while the order is partly shipped.',
+  },
+  {
     file: 'app/(dashboard)/sales/contacts/[id]/customer-detail-client.tsx',
     figures: ['annualTurnoverBase', 'annualTurnoverBound', 'totalTurnoverBase'],
     treatment: 'basis-aware',
