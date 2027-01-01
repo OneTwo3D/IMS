@@ -69,6 +69,7 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
   await db.setting.deleteMany({ where: { key: { in: SETTINGS } } })
   t.after(async () => {
     const ids = (await db.product.findMany({ where: { sku: { startsWith: RUN } }, select: { id: true } })).map((p) => p.id)
+    for (const id of ids) await db.integrationOutbox.deleteMany({ where: { connector: 'woocommerce', operation: 'product.status', payloadJson: { path: ['productId'], equals: id } } })
     await db.activityLog.deleteMany({ where: { OR: [{ entityId: { in: ids } }, { description: { contains: RUN } }] } })
     await db.shoppingSyncLog.deleteMany({ where: { OR: [{ entityId: { in: ids } }, { externalId: { in: wcIds.map(String) } }] } })
     await db.productOption.deleteMany({ where: { productId: { in: ids } } })
@@ -222,6 +223,17 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
     }
   })
 
+  const switchOffJobs = (productId: string) => db.integrationOutbox.count({ where: { connector: 'woocommerce', operation: 'product.status', payloadJson: { path: ['productId'], equals: productId } } })
+
+  await t.test('page walk: an archived product published in the shop queues its switch-off and says so', async () => {
+    await db.setting.upsert({ where: { key: 'wc_url' }, create: { key: 'wc_url', value: 'https://shop.example.com' }, update: { value: 'https://shop.example.com' } })
+    const f = await family({ parent: 'ARCHIVED', children: ['ACTIVE'] })
+    await reconcile([f.shop('publish')])
+    assert.equal(await switchOffJobs(f.parent.id), 1)
+    assert.equal(await db.activityLog.count({ where: { entityId: f.parent.id, action: 'archived_published_in_shop' } }), 1)
+    assert.deepEqual(await statuses(f.sku), ['parent ARCHIVED/ARCHIVED/off', '-0 ARCHIVED/ACTIVE/off'])
+  })
+
   await t.test('page walk: a draft product that is not archived is imported and reported', async () => {
     const f = await family({ parent: 'DRAFT', children: ['ACTIVE'], foreign: true })
     const night = await reconcile([f.shop('draft', `${f.sku} renamed`)])
@@ -252,6 +264,7 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
 
       await deliver(changedNow(f.shop('publish')))
       assert.equal(await inbox(f.wcId), 1, 'published: reported')
+      assert.equal(await switchOffJobs(f.parent.id), 1, 'published while Archived: switched off again')
 
       // A late delivery of a draft state from before the publish drops nothing.
       await deliver(f.shop(shopStatus))

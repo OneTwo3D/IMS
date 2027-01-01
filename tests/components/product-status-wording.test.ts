@@ -40,7 +40,10 @@ test('the stock count selection window marks every status that is not Active', a
   mounted.render()
   mounted.runEffects()
   await new Promise((resolve) => setTimeout(resolve, 400)) // the search is delayed 250 ms
-  const names = cells(mounted.render().html).filter((text) => text.startsWith('Part '))
+  const html = mounted.render().html
+  const options = [...html.matchAll(/<option\b[^>]*>([^<]*)<\/option>/g)].map((m) => m[1])
+  for (const label of ['All except archived', 'Archived only', 'All, archived included']) assert.ok(options.includes(label), label)
+  const names = cells(html).filter((text) => text.startsWith('Part '))
   assert.deepEqual(names, STATUSES.map((s) => (s === 'ACTIVE' ? 'Part ACTIVE' : `Part ${s}${WORDS[s]}`)))
 })
 

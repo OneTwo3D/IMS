@@ -793,6 +793,94 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     assert.equal((await row(p.id)).lifecycleStatus, 'COMPONENT')
   })
 
+  const count = (id: string, action: string) => db.activityLog.count({ where: { entityId: id, action } })
+
+  await t.test('an Archived product published in the shop by hand is switched off again, and our own draft queues nothing', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    changeByHand(p, 'publish')
+    await importShop(p)
+    assert.equal((await row(p.id)).lifecycleStatus, 'ARCHIVED')
+    assert.equal(await count(p.id, 'archived_published_in_shop'), 1)
+    assert.equal(await logged(p.id), 0, 'not called a Component')
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+    assert.deepEqual(putsTo(p), [{ status: 'draft' }, { status: 'draft' }])
+    await importShop(p)
+    assert.equal((await jobsFor(p.id)).length, 2, 'the draft IMS set queues nothing')
+  })
+
+  await t.test('an Archived product that IMS never switched off is switched off when the shop shows it as published', async () => {
+    await drain()
+    const p = await simple('ARCHIVED')
+    await importShop(p)
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+    await setStatus(p.id, 'ACTIVE')
+    await drain()
+    assert.equal(shopStatus(p), 'publish')
+  })
+
+  await t.test('an Archived variation published by hand goes private again; under an Archived parent only the parent is drafted', async () => {
+    await drain()
+    const { parent, children: [archived, other] } = await family('ACTIVE', 'ACTIVE')
+    await setStatus(archived!.id, 'ARCHIVED')
+    await drain()
+    changeByHand(archived!, 'publish')
+    await importFamily(parent, [archived!, other!])
+    await drain()
+    assert.equal(shopStatus(archived!), 'private')
+    assert.equal(shopStatus(other!), 'publish')
+    assert.equal(await count(archived!.id, 'archived_published_in_shop'), 1)
+
+    const inherited = await family('ACTIVE')
+    const child = inherited.children[0]!
+    await setStatus(inherited.parent.id, 'ARCHIVED')
+    await drain()
+    changeByHand(inherited.parent, 'publish')
+    await importFamily(inherited.parent, [child])
+    await drain()
+    assert.equal(shopStatus(inherited.parent), 'draft')
+    assert.deepEqual(putsTo(child), [])
+    assert.equal(await count(inherited.parent.id, 'archived_published_in_shop'), 1)
+    assert.equal(await count(child.id, 'archived_published_in_shop'), 0)
+  })
+
+  await t.test('something that publishes again after every write is answered a bounded number of times', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    for (let round = 0; round < 6; round += 1) {
+      changeByHand(p, 'publish')
+      await importShop(p)
+      await drain()
+    }
+    assert.equal(putsTo(p).length, 3)
+    assert.equal(shopStatus(p), 'publish')
+    assert.equal(await count(p.id, 'published_in_shop_left'), 1, 'said once, not per delivery')
+    assert.equal((await jobsFor(p.id)).length, 3)
+  })
+
+  await t.test('a switch-off the shop refuses for good stops being queued again by later deliveries', async () => {
+    await drain()
+    const p = await simple('ARCHIVED')
+    shop.putAnswer = { data: { status: 'publish' } }
+    try {
+      for (let round = 0; round < 6; round += 1) {
+        changeByHand(p, 'publish')
+        await importShop(p)
+        await drain()
+      }
+    } finally {
+      shop.putAnswer = null
+    }
+    assert.deepEqual((await jobsFor(p.id)).map((j) => j.status), ['PERMANENT_FAILED', 'PERMANENT_FAILED', 'PERMANENT_FAILED'])
+    assert.equal(await count(p.id, 'published_in_shop_left'), 1)
+  })
+
   await t.test('CONCURRENT: restored while the archive write is on the wire, the show job waits and the product ends published', async () => {
     await drain()
     const p = await simple()

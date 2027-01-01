@@ -600,8 +600,10 @@ This is the only way IMS changes a status in the shop. The **IMS to WooCommerce*
 | **End of life** or **Draft** | nothing |
 | Back to **Active** | **published** again, but only if IMS itself had switched it off |
 
-- A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on (except that a published Component is switched off again).
-- A **Component** that the shop shows as published again is switched off again. (An archived product you publish in the shop by hand stays published.)
+- A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on (except that a published Archived product or Component is switched off again).
+- An **Archived** product or a **Component** that the shop shows as published again (somebody published it by hand, or another plugin did) is switched off again when IMS reads it from the shop: by the product webhook or the product pull, so only while the product sync imports from WooCommerce. The activity log says so. A variation is switched off again only when Archived or Component is its own status.
+- IMS does not argue for ever. After it has written (or given up writing) the product's status 3 times in 24 hours, a further publication is left as it is, with one warning a day in the activity log: find what publishes the product and set it to draft in the shop. IMS tries again when the shop next shows it as published after that time.
+- A product IMS cannot import at all (a permanent conflict, listed on **Sync > Exceptions**) is not switched off again: resolve the conflict first.
 - A variation set to Component while its parent is Draft or Archived becomes private when the parent is set to Active or EOL.
 - A variation is **published** again only while its parent is Active.
 - A product that is already not published in the shop is left as it is.

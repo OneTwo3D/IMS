@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
+import { statusSpec } from '@/lib/ui/status'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
 } from '@/components/ui/table'
@@ -32,13 +33,6 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
   const baseCurrency = useBaseCurrency()
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   const router = useRouter()
-  const statusLabels: Record<ProductLifecycleStatus, string> = {
-    DRAFT: 'Draft',
-    ACTIVE: 'Active',
-    EOL: 'End of life',
-    ARCHIVED: 'Archived',
-    COMPONENT: 'Component',
-  }
   const statusVariants: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
     DRAFT: 'secondary',
     ACTIVE: 'default',
@@ -295,7 +289,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                   </TableCell>
                   <TableCell>
                     <Badge variant={statusVariants[v.lifecycleStatus]} className="text-xs">
-                      {statusLabels[v.lifecycleStatus]}
+                      {statusSpec('productLifecycle', v.lifecycleStatus).label}
                     </Badge>
                   </TableCell>
                   <TableCell className="text-right">

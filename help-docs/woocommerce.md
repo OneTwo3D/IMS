@@ -605,7 +605,7 @@ The product import also copies two sets of tariff codes that WooCommerce holds, 
 
 ### Archived and Component products
 
-Archiving a product in IMS, or setting it to **Component**, writes its status (and nothing else) to the shop, whatever the product sync direction is. A Component stays a draft in the shop (a variation: private): if the shop later shows it as published, IMS switches it off again and notes this in the activity log. A product the shop does not have is not created. See [Archiving and Component switch the product off in the shop](inventory.md#archiving-and-component-switch-the-product-off-in-the-shop).
+Archiving a product in IMS, or setting it to **Component**, writes its status (and nothing else) to the shop, whatever the product sync direction is. Such a product stays a draft in the shop (a variation: private): if the shop later shows it as published, IMS switches it off again and notes this in the activity log (the limits are in the linked section). A product the shop does not have is not created. See [Archiving and Component switch the product off in the shop](inventory.md#archiving-and-component-switch-the-product-off-in-the-shop).
 
 ### What the connector will NOT change
 
