@@ -1,11 +1,13 @@
 import type { Metadata } from 'next'
 import { db } from '@/lib/db'
 import { TotpForm } from '@/components/auth/totp-form'
+import { safeReturnPath } from '@/lib/auth/return-path'
 
 export const metadata: Metadata = { title: 'Two-Factor Authentication' }
 export const dynamic = 'force-dynamic'
 
-export default async function TwoFactorPage() {
+export default async function TwoFactorPage({ searchParams }: { searchParams: Promise<{ callbackUrl?: string | string[] }> }) {
+  const returnPath = safeReturnPath((await searchParams).callbackUrl)
   const org = await db.organisation.findFirst({ select: { name: true, logoUrl: true } })
   const companyName = org?.name || 'IMS'
 
@@ -25,7 +27,7 @@ export default async function TwoFactorPage() {
           Enter the 6-digit code from your authenticator app
         </p>
       </div>
-      <TotpForm />
+      <TotpForm returnPath={returnPath} />
     </div>
   )
 }

@@ -273,7 +273,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
                     {Number(v.allocatedStock) > 0
-                      ? <span className="text-amber-600">{Number(v.allocatedStock).toLocaleString()}</span>
+                      ? <span className="text-amber-600">{Number(v.allocatedStock).toLocaleString('en-GB')}</span>
                       : '—'}
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
@@ -281,7 +281,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
                     {Number(v.incomingStock) > 0
-                      ? <span className="text-blue-600">+{Number(v.incomingStock).toLocaleString()}</span>
+                      ? <span className="text-blue-600">+{Number(v.incomingStock).toLocaleString('en-GB')}</span>
                       : '—'}
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm">
