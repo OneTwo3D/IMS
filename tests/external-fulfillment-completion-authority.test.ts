@@ -90,6 +90,7 @@ mock.module('@/lib/db', {
       // a stub would also hide a real regression in the check, and an under-covered fixture would
       // make every completion-authority assertion below unreachable behind the refusal.
       salesOrderLine: {
+        count: async () => 1,
         findMany: async () => [{
           id: 'line-1',
           productId: 'prod-1',

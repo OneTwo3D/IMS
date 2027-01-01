@@ -101,6 +101,8 @@ export type ExternalFulfillmentRefusal =
   | 'order_not_found'
   /** The order could not be looked up: the warehouse connection (or the order links) names a storefront this build does not ship. A configuration fault; retryable once the connection is corrected. */
   | 'order_lookup_connector_unsupported'
+  /** A storefront completion of an order that has no lines in IMS: nothing to allocate or ship. Permanent; refused before anything is allocated. */
+  | 'order_has_no_lines'
   | 'auto_allocation_failed'
   | 'insufficient_physical_stock'
   | 'shipment_creation_failed'
@@ -137,7 +139,7 @@ export type ExternalFulfillmentOutcome =
        * `true` when re-running this identical request would reach the identical answer, so a
        * caller should record it and move on rather than retry.
        *
-       * Only `coverage_shortfall` qualifies. It is computed entirely from committed IMS state —
+       * See PERMANENT_EXTERNAL_FULFILLMENT_REFUSALS. `coverage_shortfall`, for one, is computed entirely from committed IMS state —
        * the order's own lines, its refunds and its shipment lines — so a redelivery of the same
        * storefront event re-reads the same rows and refuses again.
        *
@@ -166,6 +168,8 @@ export type ExternalFulfillmentOutcome =
 /** The refusals a retry can never resolve. Everything unlisted stays retryable, which is the safe direction. */
 const PERMANENT_EXTERNAL_FULFILLMENT_REFUSALS: ReadonlySet<ExternalFulfillmentRefusal> = new Set([
   'coverage_shortfall',
+  // Every redelivery of the completion finds the same empty order; it is listed on Sync > Exceptions until the order has lines and is fulfilled.
+  'order_has_no_lines',
   // A storefront completion echo for a mixed order whose warehouse part is still open is ignored for good: the warehouse's own despatch is the evidence that completes it.
   'wms_part_open',
 ])
@@ -1259,6 +1263,19 @@ async function applyExternalFulfillment(
   }
   if (!order) {
     return refuseExternalFulfillment('order_not_found', 'Order not found for external fulfillment update')
+  }
+
+  // A STOREFRONT COMPLETION OF AN ORDER WITH NO LINES AT ALL. There is nothing to allocate or ship, and `hasNoPhysicalLines` leaves empty orders out on purpose
+  // (an empty order must never become SHIPPED by itself), so it is refused here, before anything is allocated. A warehouse despatch is not refused here: it
+  // keeps its ordinary path, where the failure is counted against the warehouse order and ends on Sync > Exceptions.
+  if (update.targetShipmentStatus === 'SHIPPED' && !isWmsConnectorId(update.source)
+    && (await db.salesOrderLine.count({ where: { orderId: order.id } })) === 0) {
+    return refuseExternalFulfillment(
+      'order_has_no_lines',
+      `Order ${order.externalOrderNumber ?? order.orderNumber ?? order.id} has no lines in IMS, so there is nothing to ship and it was not marked shipped. `
+      + 'Add the lines with Edit order on the order page, then update the order in the store to send the completion again (or fulfil it in IMS). '
+      + 'If the order should not exist, cancel it.',
+    )
   }
 
   const { autoAllocateOrder, confirmAllocations, updateShipmentStatus } = await import('@/app/actions/allocation')

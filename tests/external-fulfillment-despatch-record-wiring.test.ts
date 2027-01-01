@@ -38,7 +38,7 @@ mock.module('@/lib/db', {
         },
       },
       salesOrder: { findUnique: async () => ({ ...state.order }), findFirst: async () => ({ ...state.order }) },
-      salesOrderLine: { findMany: async () => [] },
+      salesOrderLine: { count: async () => 1, findMany: async () => [] },
       shipmentLine: { findMany: async () => [] },
       salesOrderRefundLine: { findMany: async () => [] },
       stockMovement: { findMany: async () => [] },

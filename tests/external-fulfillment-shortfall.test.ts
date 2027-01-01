@@ -50,7 +50,7 @@ mock.module('@/lib/db', {
         findUnique: async () => ({ ...state.order }),
         findFirst: async () => ({ ...state.order }),
       },
-      salesOrderLine: { findMany: async () => state.orderLines.map((row) => ({ ...row })) },
+      salesOrderLine: { count: async () => 1, findMany: async () => state.orderLines.map((row) => ({ ...row })) },
       /**
        * Honours `where.shipment` and refuses a shape it does not model. Answering every
        * query with the whole table made the cumulative-coverage test vacuous: narrowing the
