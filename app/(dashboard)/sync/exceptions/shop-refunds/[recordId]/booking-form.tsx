@@ -11,7 +11,7 @@ import type { PrestartBookingForm, PrestartLineAnswer } from '@/lib/domain/prest
 
 type Line = PrestartBookingForm['lines'][number]
 type ItemState = { sku: string; warehouseId: string; quantity: string; unitCost: string }
-type LineState = { answer: PrestartLineAnswer | ''; keepOpen: boolean; items: ItemState[] }
+type LineState = { answer: PrestartLineAnswer | ''; keepOpen: boolean; quantityChecked: boolean; items: ItemState[] }
 
 const ANSWER_LABELS: Record<PrestartLineAnswer, string> = {
   CAME_BACK: 'Came back',
@@ -32,7 +32,7 @@ function initialLine(line: Line, defaultWarehouseId: string | null): LineState {
   const items = line.kind === 'unmatched'
     ? [{ sku: '', warehouseId, quantity: String(Number(line.refunded) - Number(line.booked)), unitCost: '' }]
     : line.items.map((item) => ({ sku: '', warehouseId, quantity: item.quantity, unitCost: '' }))
-  return { answer: '', keepOpen: false, items }
+  return { answer: '', keepOpen: false, quantityChecked: false, items }
 }
 
 /** Say per line what came back. "Came back" adds the goods to stock; nothing else on this form does. */
@@ -51,7 +51,6 @@ export function PrestartRefundBookingForm({ recordId, form }: { recordId: string
   const update = (line: Line, change: Partial<LineState>) => setLines((all) => ({ ...all, [line.id]: { ...(all[line.id] ?? initialLine(line, form.defaultWarehouseId)), ...change } }))
   const updateItem = (line: Line, index: number, change: Partial<ItemState>) =>
     update(line, { items: stateOf(line).items.map((item, at) => (at === index ? { ...item, ...change } : item)) })
-  const anyCameBack = pending.some((line) => stateOf(line).answer === 'CAME_BACK')
   const complete = pending.every((line) => stateOf(line).answer !== '')
 
   function save() {
@@ -68,6 +67,7 @@ export function PrestartRefundBookingForm({ recordId, form }: { recordId: string
           lineId: line.id,
           answer,
           keepOpen: state.keepOpen,
+          quantityChecked: state.quantityChecked,
           items: answer === 'CAME_BACK' ? state.items.map((item, index) => ({ ...item, productId: line.items[index]?.productId })) : undefined,
         }
       }),
@@ -113,6 +113,8 @@ export function PrestartRefundBookingForm({ recordId, form }: { recordId: string
                 {state.answer === 'CAME_BACK' && (
                   <>
                     {line.kind === 'kit' && <p className="text-xs">These are the parts of the kit by today&apos;s recipe, which may have changed since the sale. Change the quantities to what came back; 0 leaves a part out.</p>}
+                    {line.ordered === null && line.limit !== null && <p className="text-xs">{`Which order line was refunded is not known. The order had ${line.limit} of this product in all, and no more than that can be booked.`}</p>}
+                    {line.limit === null && <p className="text-xs">IMS does not know how many the order had. Check the order in the shop before saving.</p>}
                     {line.kind === 'unmatched' && <p className="text-xs">IMS found no product for this line. Enter the SKU of the product that came back, or choose another answer.</p>}
                     {state.items.map((item, index) => {
                       const known = line.items[index]
@@ -136,6 +138,12 @@ export function PrestartRefundBookingForm({ recordId, form }: { recordId: string
                       )
                     })}
                     <p className="text-xs text-muted-foreground">Leave the unit cost empty to use IMS&apos;s average cost. Enter 0 only if it really cost nothing.</p>
+                    {(line.limit === null || line.kind === 'kit') && (
+                      <Label className="flex items-center gap-2 text-xs">
+                        <input type="checkbox" checked={state.quantityChecked} onChange={(event) => update(line, { quantityChecked: event.target.checked })} />
+                        {line.limit === null ? 'I checked the quantity against the order in the shop' : 'More than the recipe gives: I checked it against the order in the shop'}
+                      </Label>
+                    )}
                     {line.kind !== 'kit' && (
                       <Label className="flex items-center gap-2 text-xs">
                         <input type="checkbox" checked={state.keepOpen} onChange={(event) => update(line, { keepOpen: event.target.checked })} />

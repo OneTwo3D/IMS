@@ -88,6 +88,13 @@ function orderedLines(order: ShopOrderFacts, line: WcRefund['line_items'][number
   return line.product_id > 0 ? all.filter((item) => item.product_id === line.product_id && item.variation_id === line.variation_id) : []
 }
 
+/** Every unit the order had of the goods a refund line gives back: its lines with the same SKU or the same product and variation. Null: none found. */
+function orderedOfProduct(order: ShopOrderFacts, sku: string, matched: readonly WcLineItem[]): number | null {
+  const same = (order.line_items ?? []).filter((item) => (sku !== '' && shopToken(item.sku) === sku)
+    || matched.some((other) => other === item || (other.product_id > 0 && item.product_id === other.product_id && item.variation_id === other.variation_id)))
+  return same.length > 0 ? same.reduce((sum, item) => sum + Number(item.quantity), 0) : null
+}
+
 /** The refund's lines as the shop stated them, each matched to a product by the rule the order import uses. */
 async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<PrestartRefundRecordInput> {
   const refunded = (refund.line_items ?? []).flatMap((line) => {
@@ -111,6 +118,7 @@ async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<Pre
         refundedQuantity: quantity,
         // With several order lines of the product and no named one, which was refunded is not known, so neither is its ordered quantity.
         orderedQuantity: ordered.length === 1 ? Number(ordered[0]!.quantity) : null,
+        orderQuantityLimit: orderedOfProduct(order, shopToken(line.sku), ordered),
         productId: product?.id ?? null,
         isGiftCard: said ?? product?.giftCard === true,
         isKit: product?.type === 'KIT',
@@ -370,7 +378,7 @@ async function writeMissingRecords(sweep: Sweep): Promise<boolean> {
       }
       await insertPrestartRefundTask(db, gate, facts, {
         connector: CONNECTOR, saleSettledOn: null,
-        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, productId: null, isGiftCard: false, isKit: false })),
+        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, orderQuantityLimit: null, productId: null, isGiftCard: false, isKit: false })),
       })
     })
     if (!done) return false

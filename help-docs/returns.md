@@ -40,7 +40,9 @@ Open **Show the refund record** on the task. Under **Book what came back**, choo
 
 **Save** books every "came back" line at once, as stock adjustments you can see in the product's stock history, and closes the task when no line is left open. If anything is refused, nothing at all is saved and the message says why.
 
-- IMS never books more of a line than was refunded, or more of an item over all refunds of one order than the order had (where IMS knows the ordered quantity). Pressing Save twice books once.
+- IMS never books more of a line than was refunded, or more of a product over all refunds of one order than the order had. Where the order had the product on several lines, the ceiling is all of them together (the record shows that line's ordered quantity as not known). Pressing Save twice books once.
+- Where IMS does not know how many the order had (a record made after the shop no longer had the order), you must tick that you checked the quantity against the order in the shop.
+- For a kit, booking more of a part than today's recipe gives for the kits refunded also needs that tick: the recipe may have changed since the sale, so IMS cannot refuse it outright.
 - **Kits** are booked as their components, by today's recipe, which may have changed since the sale: correct the quantities (0 leaves a part out). A kit line is booked once.
 - **A line IMS could not match to a product:** enter the SKU of the product that came back.
 - **Gift cards** and non-stock items are never booked.

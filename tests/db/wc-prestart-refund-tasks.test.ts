@@ -523,7 +523,7 @@ test('[db] two writers at once make one task and one record', { skip }, async (t
     const refundId = 900_000_000 + Math.floor(Math.random() * 90_000_000)
     w.trackRefund(refundId)
     const facts = { shopRefundId: String(refundId), shopOrderId: '1', orderNumber: '1', refundedOn: '2026-12-29', lines: [{ sku: 'A', quantity: 1 }], amount: '10.00', currency: 'GBP', neverCompleted: false }
-    const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [{ sku: 'A', name: 'a', refundedQuantity: 1, orderedQuantity: 1, productId: null, isGiftCard: false, isKit: false }] }
+    const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [{ sku: 'A', name: 'a', refundedQuantity: 1, orderedQuantity: 1, orderQuantityLimit: 1, productId: null, isGiftCard: false, isKit: false }] }
     const made = await Promise.all(Array.from({ length: 8 }, () => insertPrestartRefundTask(w.db, 'ORDER_BEFORE_START', facts, record)))
     assert.equal(made.filter(Boolean).length, 1)
     const found = await records(w, [{ id: refundId }])
@@ -673,7 +673,7 @@ test('[db] review follow-ups: the automatic close is read back onto a late recor
   o.payload.line_items = [1, 2].map((n) => ({ id: o.id + 20 + n, name: 'x', product_id: line.product_id, variation_id: 0, quantity: 2, sku: product.sku, meta_data: [], taxes: [], subtotal: '0', total: '0', total_tax: '0', subtotal_tax: '0', price: 0 }))
   await w.deliverOrder(o.payload)
   const [two] = await records(w, o.refunds)
-  assert.equal(two.lines[0].orderedQuantity, null)
+  assert.deepEqual([two.lines[0].orderedQuantity, Number(two.lines[0].orderQuantityLimit)], [null, 4])
 })
 
 

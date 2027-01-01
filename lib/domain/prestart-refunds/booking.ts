@@ -15,6 +15,10 @@ import { closePrestartRefundTask, lockShopRefund, PRESTART_REFUND_ACTION, PRESTA
  * (`applyStockAdjustment`), so movement, cost layer and journal are made together, under the adjustment reason named below. No sales order,
  * invoice or credit note row is ever written.
  *
+ * CEILINGS. A line is never booked over what was refunded, nor a product over what the order had of it (all its order lines together) across the
+ * order's refunds. Where that total is not known, and where a kit's parts go above today's recipe, the person must confirm the quantity was checked
+ * against the shop order.
+ *
  * ONCE ONLY. One transaction under the order's and the refund's advisory locks: the booking rows are read, the ceilings are checked, and the movements
  * and booking rows are written together. A repeated submission is recognised by its token.
  */
@@ -29,6 +33,7 @@ export const PRESTART_REFUND_BOOKED_ACTION = 'prestart_refund_booked'
 
 const STOCKED: ReadonlySet<ProductType> = new Set(['SIMPLE', 'VARIANT', 'BOM'])
 const TX_OPTIONS = { maxWait: 5000, timeout: 30000 }
+const TOKEN_RE = /^[A-Za-z0-9-]{1,100}$/
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const QUANTITY_RE = /^\d{1,7}(\.\d{1,4})?$/
 const COST_RE = /^\d{1,9}(\.\d{1,6})?$/
@@ -67,9 +72,9 @@ type ProductClient = Pick<Prisma.TransactionClient, 'product'>
 async function kitComponents(client: ProductClient, productId: string, factor: Decimal, into: Map<string, ItemProduct>, depth: number): Promise<void> {
   const kit = await client.product.findUnique({
     where: { id: productId },
-    select: { components: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true, type: true } } } } },
+    select: { productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true, type: true } } } } },
   })
-  for (const { qty, component } of kit?.components ?? []) {
+  for (const { qty, component } of kit?.productComponents ?? []) {
     const perUnit = factor.times(qty.toString())
     if (component.type === 'KIT') {
       if (depth < 5) await kitComponents(client, component.id, perUnit, into, depth + 1)
@@ -102,6 +107,27 @@ function lineProgress(kind: PrestartLineKind, refunded: Decimal, bookings: Reado
   const booked = bookings.reduce((sum, row) => sum.plus(row.quantity.toString()), toDecimal(0))
   return { booked, done: bookings.length > 0 && (kind === 'kit' || booked.gte(refunded)) }
 }
+
+/** Lines of one order with the same key are the same goods: the shop's SKU, else the product, else the line alone. */
+const goodsKey = (line: { id: string; sku: string; productId: string | null }) => line.sku || line.productId || `line:${line.id}`
+
+type Amount = { toString(): string } | null
+type LimitLine = { id: string; sku: string; productId: string | null; orderedQuantity: Amount; orderQuantityLimit: Amount }
+
+/** The most of a line's goods its order had, from the line or another refund's record of the same goods. Null: not known. */
+function orderLimit(line: LimitLine, orderLines: readonly LimitLine[]): Decimal | null {
+  const stated = (row: LimitLine) => row.orderQuantityLimit ?? row.orderedQuantity
+  const own = stated(line)
+  if (own !== null) return toDecimal(own.toString())
+  const others = orderLines.filter((row) => goodsKey(row) === goodsKey(line)).flatMap((row) => { const value = stated(row); return value === null ? [] : [toDecimal(value.toString())] })
+  return others.length > 0 ? others.reduce((most, value) => (value.gt(most) ? value : most)) : null
+}
+
+const orderLinesOf = (client: Pick<Prisma.TransactionClient, 'prestartRefundLine'>, record: { connector: string; externalOrderId: string }) =>
+  client.prestartRefundLine.findMany({
+    where: { record: { connector: record.connector, externalOrderId: record.externalOrderId } },
+    select: { id: true, sku: true, productId: true, orderedQuantity: true, orderQuantityLimit: true, bookings: { select: { productId: true, quantity: true } } },
+  })
 
 const recordInclude = { lines: { orderBy: { lineNo: 'asc' as const }, include: { bookings: true } } }
 
@@ -154,7 +180,10 @@ export type PrestartBookingForm = {
     label: string
     kind: PrestartLineKind
     refunded: string
+    /** The quantity of the order line; null when not known. */
     ordered: string | null
+    /** The most of this product the order had, over all its lines: what can be booked. Null: not known, so the person confirms. */
+    limit: string | null
     booked: string
     done: boolean
     items: Array<{ productId: string; label: string; quantity: string; costs: Record<string, string | null> }>
@@ -175,6 +204,7 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
   const warehouses = await db.warehouse.findMany({ where: { active: true }, orderBy: { code: 'asc' }, select: { id: true, code: true, name: true } })
   const defaults = imsIsMaster ? (await readDefaultReturnWarehouses(db)).filter((row) => row.active) : []
   const productIds = new Set<string>()
+  const orderLines = await orderLinesOf(db, record)
   const lines: PrestartBookingForm['lines'] = []
   for (const line of record.lines) {
     const shape = await lineShape(db, line)
@@ -196,6 +226,7 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
       kind: shape.kind,
       refunded: refunded.toString(),
       ordered: line.orderedQuantity?.toString() ?? null,
+      limit: orderLimit(line, orderLines)?.toString() ?? null,
       booked: booked.toString(),
       done,
       items,
@@ -253,7 +284,8 @@ export type PrestartBookingInput = {
   token: string
   externalReturnNumber?: string
   returnDate?: string
-  lines: Array<{ lineId: string; answer: PrestartLineAnswer; keepOpen?: boolean; items?: PrestartBookingItemInput[] }>
+  /** `quantityChecked`: the person checked the quantity against the shop order; asked for where IMS cannot check it. */
+  lines: Array<{ lineId: string; answer: PrestartLineAnswer; keepOpen?: boolean; quantityChecked?: boolean; items?: PrestartBookingItemInput[] }>
 }
 
 export type PrestartBookingResult =
@@ -299,7 +331,7 @@ export async function bookPrestartRefund(
 ): Promise<PrestartBookingResult> {
   const now = context.now ?? new Date()
   const token = text(input.token)
-  if (!token || token.length > 100) return { success: false, error: 'Reload the page and try again.' }
+  if (!TOKEN_RE.test(token)) return { success: false, error: 'Reload the page and try again.' }
   const head = await db.prestartRefund.findUnique({ where: { id: input.recordId }, select: { connector: true, externalOrderId: true, externalRefundId: true } })
   if (!head) return { success: false, error: 'That refund record does not exist.' }
 
@@ -310,7 +342,7 @@ export async function bookPrestartRefund(
       await lockShopRefund(tx, head.externalRefundId)
       if (!(await readPrestartRefundBookingEnabled(tx))) refuse('Booking from a refund task is switched off.')
       const repeat = await tx.activityLog.findFirst({
-        where: { entityType: 'SYNC', entityId: head.externalRefundId, action: PRESTART_REFUND_BOOKED_ACTION, metadata: { path: ['token'], equals: token } },
+        where: { entityType: 'SYNC', entityId: head.externalRefundId, action: PRESTART_REFUND_BOOKED_ACTION, metadata: { path: ['submission'], equals: token } },
         select: { metadata: true },
       })
       if (repeat) return { success: true, replayed: true, closed: (repeat.metadata as { closed?: boolean }).closed === true, booked: [] }
@@ -321,16 +353,16 @@ export async function bookPrestartRefund(
       if (blocked) refuse(blocked)
       const imsIsMaster = await readPrestartRefundImsIsMaster(tx)
 
-      const orderLines = await tx.prestartRefundLine.findMany({
-        where: { record: { connector: record.connector, externalOrderId: record.externalOrderId } },
-        select: { sku: true, productId: true, bookings: { select: { quantity: true } } },
-      })
-      /** Units booked over every record of this order, per item as the shop named it. */
+      const orderLines = await orderLinesOf(tx, record)
+      /** Units booked over every record of this order, per goods as the shop named them; and per kit part, which is counted in its own units. */
       const bookedOnOrder = new Map<string, Decimal>()
-      const orderKey = (line: { sku: string; productId: string | null }) => line.sku || line.productId || ''
+      const partsOnOrder = new Map<string, Decimal>()
+      const addTo = (map: Map<string, Decimal>, key: string, quantity: Decimal) => map.set(key, quantity.plus(map.get(key) ?? 0))
       for (const line of orderLines) {
-        const sum = line.bookings.reduce((total, row) => total.plus(row.quantity.toString()), toDecimal(0))
-        bookedOnOrder.set(orderKey(line), sum.plus(bookedOnOrder.get(orderKey(line)) ?? 0))
+        for (const row of line.bookings) {
+          addTo(bookedOnOrder, goodsKey(line), toDecimal(row.quantity.toString()))
+          addTo(partsOnOrder, `${goodsKey(line)}/${row.productId}`, toDecimal(row.quantity.toString()))
+        }
       }
 
       const answers = new Map(input.lines.map((line) => [line.lineId, line]))
@@ -338,7 +370,7 @@ export async function bookPrestartRefund(
         refuse('The form does not match this refund. Reload the page.')
       }
       const planned: PlannedItem[] = []
-      const answered: Array<{ lineId: string; answer: PrestartLineAnswer }> = []
+      const answered: Array<{ lineId: string; answer: PrestartLineAnswer; quantityChecked?: boolean }> = []
       let open = false
       for (const line of record.lines) {
         const shape = await lineShape(tx, line)
@@ -352,7 +384,8 @@ export async function bookPrestartRefund(
         }
         if (!answer || !PRESTART_LINE_ANSWERS.includes(answer.answer)) refuse(`${label}: say whether it came back.`)
         const said = answer!.answer
-        answered.push({ lineId: line.id, answer: said })
+        const checked = answer!.quantityChecked === true
+        answered.push({ lineId: line.id, answer: said, ...(checked && said === 'CAME_BACK' ? { quantityChecked: true } : {}) })
         if (said === 'LATER') { open = true; continue }
         if (shape.kind === 'gift_card' && said !== 'DID_NOT_COME_BACK') refuse(`${label}: a gift card is never stock. Answer "did not come back".`)
         if (said !== 'CAME_BACK') continue
@@ -360,6 +393,10 @@ export async function bookPrestartRefund(
         const items = (answer!.items ?? []).filter((item) => !(shape.kind === 'kit' && /^0*(\.0*)?$/.test(text(item.quantity))))
         if (items.length === 0) refuse(`${label}: enter what came back.`)
         if (shape.kind !== 'kit' && items.length !== 1) refuse(`${label}: book one quantity into one warehouse at a time.`)
+        const limit = orderLimit(line, orderLines)
+        if (limit === null && !checked) {
+          refuse(`${label}: IMS does not know how many the order had. Check the quantity against the order in the shop, and tick that you did.`)
+        }
         const used = new Set<string>()
         for (const item of items) {
           let productId: string
@@ -379,18 +416,24 @@ export async function bookPrestartRefund(
           const quantityText = text(item.quantity)
           if (!QUANTITY_RE.test(quantityText) || toDecimal(quantityText).lte(0)) refuse(`${label}: enter a quantity above zero, with 4 decimal places at most.`)
           const quantity = toDecimal(quantityText)
-          if (shape.kind !== 'kit') {
+          const key = goodsKey(line)
+          if (shape.kind === 'kit') {
+            const perUnit = shape.items.find((row) => row.productId === productId)!.perUnit
+            const onOrder = quantity.plus(partsOnOrder.get(`${key}/${productId}`) ?? 0)
+            // The recipe may have changed since the sale, so more than it gives is possible: but only after a look at the order.
+            if (!checked && (quantity.gt(perUnit.times(refunded)) || (limit !== null && onOrder.gt(perUnit.times(limit))))) {
+              refuse(`${label}: this is more than today's recipe gives for the kits refunded. Check it against the order in the shop, and tick that you did.`)
+            }
+            addTo(partsOnOrder, `${key}/${productId}`, quantity)
+          } else {
             if (progress.booked.plus(quantity).gt(refunded)) {
               refuse(`${label}: ${refunded.toString()} was refunded and ${progress.booked.toString()} is booked already.`)
             }
-            const key = orderKey(line)
-            if (line.orderedQuantity !== null && key) {
-              const total = quantity.plus(bookedOnOrder.get(key) ?? 0)
-              if (total.gt(line.orderedQuantity.toString())) {
-                refuse(`${label}: the order had ${line.orderedQuantity.toString()}, and with this ${total.toString()} would be booked over its refunds. Nothing was booked.`)
-              }
-              bookedOnOrder.set(key, total)
+            const total = quantity.plus(bookedOnOrder.get(key) ?? 0)
+            if (limit !== null && total.gt(limit)) {
+              refuse(`${label}: the order had ${limit.toString()} of this product, and with this ${total.toString()} would be booked over its refunds. Nothing was booked.`)
             }
+            addTo(bookedOnOrder, key, quantity)
           }
           const warehouseId = text(item.warehouseId)
           const warehouse = warehouseId ? await tx.warehouse.findUnique({ where: { id: warehouseId }, select: { active: true } }) : null
@@ -435,7 +478,7 @@ export async function bookPrestartRefund(
           unitCostBase: item.unitCost.toNumber(),
           referenceType: PRESTART_REFUND_MOVEMENT_REFERENCE,
           referenceId: record.id,
-          idempotencyToken: `prestart-refund:${token}:${item.lineId}:${item.productId}`,
+          idempotencyToken: `prestart-refund.${token}.${item.lineId}.${item.productId}`,
           // The journal belongs to the day the return was first booked: one before IMS took the journals over is never sent (the old system sent it).
           ...(returned ? { journalDate: returned.date } : {}),
         })
@@ -486,7 +529,7 @@ export async function bookPrestartRefund(
         action: PRESTART_REFUND_BOOKED_ACTION,
         tag: 'stock',
         description: `Saved the goods answer for shop refund ${record.externalRefundId} (order ${record.externalOrderNumber}): ${planned.length} stock booking(s).`,
-        metadata: { token, closed, answers: answered, ...(returned ? { externalReturnNumber: returned.number, returnDate: returned.date } : {}) },
+        metadata: { submission: token, closed, answers: answered, ...(returned ? { externalReturnNumber: returned.number, returnDate: returned.date } : {}) },
       })
       return { success: true, replayed: false, closed, booked }
     }, TX_OPTIONS)

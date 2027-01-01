@@ -53,7 +53,7 @@ type Env = Awaited<ReturnType<typeof load>>
 let loaded: Promise<Env> | null = null
 const env = () => (loaded ??= load())
 
-type LineSpec = { productId?: string | null; sku?: string; qty?: number; ordered?: number | null; giftCard?: boolean }
+type LineSpec = { productId?: string | null; sku?: string; qty?: number; ordered?: number | null; limit?: number | null; giftCard?: boolean }
 
 async function world(t: { after: (fn: () => Promise<void>) => void }, options: { booking?: boolean; master?: boolean; reason?: boolean; ledger?: boolean } = {}) {
   const e = await env()
@@ -143,6 +143,8 @@ async function world(t: { after: (fn: () => Promise<void>) => void }, options: {
         saleSettledOn: '2026-12-17',
         lines: lines.map((line) => ({
           sku: line.sku ?? '', name: 'thing', refundedQuantity: line.qty ?? 1, orderedQuantity: line.ordered === undefined ? null : line.ordered,
+          // A record with its order read: the limit is the order's total of the product. `limit: null` is a record made without the order.
+          orderQuantityLimit: line.limit === undefined ? (line.ordered ?? 100) : line.limit,
           productId: line.productId ?? null, isGiftCard: line.giftCard === true, isKit: false,
         })),
       },
@@ -284,6 +286,43 @@ test('[db] never more than was refunded, and never more than was ordered over th
   assert.match(again.success ? 'booked' : again.error, /task is closed/)
 })
 
+test('[db] two order lines of one product: refunds are booked up to their sum, also over two refund records; with no known total the quantity must be confirmed', { skip }, async (t) => {
+  const w = await world(t)
+  const place = await w.warehouse()
+  const item = await w.product('A')
+  await w.layer(item.id, place.id, 1, '1')
+  // Order lines of 2 and 3: no line quantity is known, 5 can be booked.
+  const line = { productId: item.id, sku: item.sku, limit: 5 }
+  const first = await w.record([{ ...line, qty: 3 }])
+  const second = await w.record([{ ...line, qty: 3 }])
+  // A record that names its line shares the same ceiling.
+  const named = await w.record([{ ...line, qty: 1, ordered: 2 }])
+  assert.equal((await w.book(first.id, [w.came(first.lines[0]!.id, place.id, '3')])).success, true)
+  const over = await w.book(second.id, [w.came(second.lines[0]!.id, place.id, '3')])
+  assert.match(over.success ? 'booked' : over.error, /the order had 5 of this product/)
+  const confirmed = await w.book(second.id, [{ ...w.came(second.lines[0]!.id, place.id, '3'), quantityChecked: true }])
+  assert.equal(confirmed.success, false, 'a tick does not lift a known ceiling')
+  assert.equal((await w.book(second.id, [w.came(second.lines[0]!.id, place.id, '2')])).success, true)
+  const full = await w.book(named.id, [w.came(named.lines[0]!.id, place.id, '1')])
+  assert.match(full.success ? 'booked' : full.error, /the order had 5 of this product/)
+  assert.equal(await w.onHand(item.id, place.id), 5)
+
+  // Two lines of one refund add up too.
+  const order = `700${w.shopOrderId}`
+  const both = await w.record([{ ...line, qty: 2, limit: 3 }, { ...line, qty: 2, limit: 3 }], { order })
+  const tooMany = await w.book(both.id, both.lines.map((row) => w.came(row.id, place.id, '2')))
+  assert.match(tooMany.success ? 'booked' : tooMany.error, /the order had 3 of this product/)
+
+  const other = await w.product('B')
+  await w.layer(other.id, place.id, 1, '1')
+  const blind = await w.record([{ productId: other.id, sku: other.sku, qty: 2, limit: null }], { order: `600${w.shopOrderId}` })
+  const silent = await w.book(blind.id, [w.came(blind.lines[0]!.id, place.id, '2')])
+  assert.match(silent.success ? 'booked' : silent.error, /does not know how many/)
+  assert.equal((await w.movements(other.id)).length, 0)
+  const ticked = await w.book(blind.id, [{ ...w.came(blind.lines[0]!.id, place.id, '2'), quantityChecked: true }])
+  assert.equal(ticked.success, true, JSON.stringify(ticked))
+})
+
 test('[db] a double submit and two people at once book once', { skip }, async (t) => {
   const w = await world(t)
   const place = await w.warehouse()
@@ -348,6 +387,9 @@ test('[db] a kit books its components by today\'s recipe and never itself; a war
     const refused = await w.book(rec.id, items([{ productId: wrong, warehouseId: quarantine.id, quantity: '1' }]))
     assert.match(refused.success ? 'booked' : refused.error, /not part of this line/)
   }
+  const above = [{ ...items()[0]!, items: items()[0]!.items.map((item: Any) => (item.productId === bolt.id ? { ...item, quantity: '9' } : item)) }]
+  const refused = await w.book(rec.id, above)
+  assert.match(refused.success ? 'booked' : refused.error, /more than today's recipe gives/)
   const done = await w.book(rec.id, items())
   assert.deepEqual([done.success, done.success && done.closed], [true, true], JSON.stringify(done))
   assert.deepEqual([await w.onHand(bolt.id, thirdParty.id), await w.onHand(nut.id, quarantine.id)], [8, 3])
@@ -430,7 +472,11 @@ test('[db] the form offers no warehouse while Qoblex is master, the default retu
   const place = await w.warehouse()
   const item = await w.product('A')
   await w.layer(item.id, place.id, 1, '9')
-  await w.db.stockMovement.create({ data: { type: 'ADJUSTMENT', productId: item.id, toWarehouseId: place.id, qty: 1, note: 'by hand' } })
+  // An inbound movement must come with its cost layer, in one transaction.
+  await w.db.$transaction(async (tx: Any) => {
+    const movement = await tx.stockMovement.create({ data: { type: 'ADJUSTMENT', productId: item.id, toWarehouseId: place.id, qty: 1, note: 'by hand' } })
+    await tx.costLayer.create({ data: { productId: item.id, warehouseId: place.id, receivedQty: 1, remainingQty: 1, unitCostBase: '9', receivedAt: new Date('2026-12-19T00:00:00Z'), adjustmentMovementId: movement.id } })
+  })
   const rec = await w.record([{ productId: item.id, sku: item.sku }])
   const before = await w.actions.getPrestartRefundBookingForm(rec.id)
   assert.deepEqual([before!.imsIsMaster, before!.defaultWarehouseId, before!.reasonAccountCode, before!.lines[0]!.items[0]!.costs[place.id]], [false, null, w.COGS, '9'])

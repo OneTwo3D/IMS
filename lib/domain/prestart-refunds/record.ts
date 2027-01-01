@@ -15,6 +15,8 @@ export type PrestartRefundRecordLine = {
   refundedQuantity: number
   /** Null when the shop's order did not say which line this refunds. */
   orderedQuantity: number | null
+  /** All the order's units of this product, over however many lines: the booking ceiling. Null when the order was not read. */
+  orderQuantityLimit: number | null
   productId: string | null
   isGiftCard: boolean
   isKit: boolean
@@ -83,6 +85,7 @@ export async function ensurePrestartRefundRecord(
           name: line.name,
           refundedQuantity: line.refundedQuantity,
           orderedQuantity: fits(line.orderedQuantity) ? line.orderedQuantity : null,
+          orderQuantityLimit: fits(line.orderQuantityLimit) ? line.orderQuantityLimit : null,
           productId: line.productId,
           isGiftCard: line.isGiftCard,
           isKit: line.isKit,

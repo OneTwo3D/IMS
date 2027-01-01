@@ -7977,6 +7977,8 @@ model PrestartRefundLine {
   name             String?
   refundedQuantity Decimal  @map("refunded_quantity") @db.Decimal(12, 4)
   orderedQuantity  Decimal? @map("ordered_quantity") @db.Decimal(12, 4)
+  /// The ceiling on what is booked over all refunds of the order: every order line with this product. Not the quantity of one line.
+  orderQuantityLimit Decimal? @map("order_quantity_limit") @db.Decimal(12, 4)
   /// The IMS product the line matched when the record was written. Null: not matched.
   productId        String?  @map("product_id")
   isGiftCard       Boolean  @default(false) @map("is_gift_card")
