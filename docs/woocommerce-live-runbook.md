@@ -163,6 +163,7 @@ Expected result:
 
 - missing-rate orders are queued, not silently failed
 - once the rate appears the order syncs idempotently on the next retry pass
+- a queued order whose stored copy is unpaid and has no lines is read again from the shop by its id before it is retired: with lines it is imported as usual; still empty, trashed or deleted it is retired; if the shop cannot be read it stays pending and is tried again on a later retry pass
 
 
 ## 7. Backup reconciliation check
