@@ -14,6 +14,7 @@ import {
   STOREFRONT_DISPATCHED_KIND,
   isStorefrontCustomerEmailKind,
   storefrontPartialKind,
+  storefrontRefundKind,
 } from '@/lib/domain/storefront-customer-email/constants'
 import { WOO_NATIVE_CUSTOMER_EMAIL_IDS } from '@/lib/connectors/woocommerce/native-email-state'
 import { ownershipRowFor } from '@/lib/security/writer-ownership-map'
@@ -29,7 +30,7 @@ const BUILDER_KINDS = [
   ...[...BUILDER_SOURCE.matchAll(/\bkind === '([A-Z_]+)'/g)].map((match) => match[1]!),
   ...[...BUILDER_SOURCE.matchAll(/\bkind === ([A-Z_]+_KIND)\b/g)].map((match) => CONSTANT_KINDS[match[1]!] ?? assert.fail(`unresolved kind constant ${match[1]}`)),
 ]
-const KINDS = [...BUILDER_KINDS, storefrontPartialKind('ship_1'), storefrontPartialKind('ship_2')]
+const KINDS = [...BUILDER_KINDS, storefrontPartialKind('ship_1'), storefrontPartialKind('ship_2'), storefrontRefundKind('refund_1')]
 
 test('the builder source was read: it prepares the known kinds', () => {
   for (const kind of ['SALES_ORDER_CONFIRMATION', 'INVOICE', 'ACCOUNTING_INVOICE', 'SHIPMENT_DISPATCHED', STOREFRONT_CONFIRMATION_KIND, STOREFRONT_DELIVERED_KIND, 'SALES_QUOTE']) assert.ok(BUILDER_KINDS.includes(kind), kind)
@@ -70,15 +71,14 @@ test('the stays-in-woo set is exactly the owner ruling and WooCommerce owns each
   }
 })
 
-test('the refund e-mail is planned for IMS with no kind yet; the replaced e-mails move to IMS at step W', () => {
+test('the refund e-mail is sent by IMS like the other replaced e-mails, which move to IMS at step W; the WooCommerce refunded e-mail is read as off', () => {
   const refund = WOO_CUSTOMER_EMAIL_INVENTORY.find((entry) => entry.rowOperation === 'refund')!
-  assert.equal(refund.disposition, 'ims-planned')
+  assert.equal(refund.disposition, 'replaced-by-ims')
   assert.deepEqual(refund.wooEmailIds, ['customer_refunded_order'])
   assert.equal(ownershipRowFor('customer-email', 'refund')!.owners.P2, 'IMS')
-  for (const entry of WOO_CUSTOMER_EMAIL_INVENTORY.filter((e) => e.disposition === 'replaced-by-ims' || e.disposition === 'ims-planned')) {
+  for (const entry of WOO_CUSTOMER_EMAIL_INVENTORY.filter((e) => e.disposition === 'replaced-by-ims')) {
     const row = ownershipRowFor('customer-email', entry.rowOperation)!
     assert.deepEqual([row.owners.P1, row.owners.P2, row.step], ['woocommerce-native', 'IMS', 'woocommerce'], entry.rowOperation)
   }
-  // NATIVE_EMAIL_EXCLUSIVE is not extended to the refund e-mail until IMS sends it.
-  assert.ok(!(WOO_NATIVE_CUSTOMER_EMAIL_IDS as readonly string[]).includes('customer_refunded_order'))
+  assert.ok((WOO_NATIVE_CUSTOMER_EMAIL_IDS as readonly string[]).includes('customer_refunded_order'))
 })

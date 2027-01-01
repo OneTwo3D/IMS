@@ -161,8 +161,8 @@ test('NATIVE_EMAIL_EXCLUSIVE reader: not read from the store before step W; both
     const v = where.key === 'storefront_customer_email_enabled_at' ? stamp : value
     return v === null ? null : { value: v }
   } } }) as never
-  const on = { ok: true as const, enabled: { customer_processing_order: true, customer_completed_order: false } }
-  const off = { ok: true as const, enabled: { customer_processing_order: false, customer_completed_order: false } }
+  const on = { ok: true as const, enabled: { customer_processing_order: true, customer_completed_order: false, customer_refunded_order: false } }
+  const off = { ok: true as const, enabled: { customer_processing_order: false, customer_completed_order: false, customer_refunded_order: false } }
   let reads = 0
   const read = (state: unknown) => async () => { reads += 1; return state as never }
   const reader = STEP_EVIDENCE_READERS.NATIVE_EMAIL_EXCLUSIVE
@@ -170,12 +170,13 @@ test('NATIVE_EMAIL_EXCLUSIVE reader: not read from the store before step W; both
   assert.equal(reads, 0, 'no WC_WRITES_LIVE_FROM: the store is not asked')
   const env = { WC_WRITES_LIVE_FROM: '2026-12-08T00:00:00Z' }
   assert.deepEqual(await reader({ db: dbWith('true'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(on) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOn}:customer_processing_order`] })
-  assert.deepEqual(await reader({ db: dbWith(null), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(off) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_processing_order`, `${NATIVE_EMAIL_VIOLATION.bothOff}:customer_completed_order`] })
+  assert.deepEqual(await reader({ db: dbWith(null), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(off) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_processing_order`, `${NATIVE_EMAIL_VIOLATION.bothOff}:customer_completed_order`, `${NATIVE_EMAIL_VIOLATION.bothOff}:customer_refunded_order`] })
+  assert.deepEqual(await reader({ db: dbWith('true'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read({ ok: true, enabled: { customer_processing_order: false, customer_completed_order: false, customer_refunded_order: true } }) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOn}:customer_refunded_order`] })
   assert.deepEqual(await reader({ db: dbWith('true'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(off) }), { state: 'probed', violations: [] })
-  assert.deepEqual(await reader({ db: dbWith('false'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read({ ok: true, enabled: { customer_processing_order: true, customer_completed_order: true } }) }), { state: 'probed', violations: [] })
+  assert.deepEqual(await reader({ db: dbWith('false'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read({ ok: true, enabled: { customer_processing_order: true, customer_completed_order: true, customer_refunded_order: true } }) }), { state: 'probed', violations: [] })
   // JUDGED PER E-MAIL (MUTATION: "either native on counts as sending" => red): IMS off with processing OFF and completed ON leaves the confirmation with NO sender.
-  assert.deepEqual(await reader({ db: dbWith('false'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read({ ok: true, enabled: { customer_processing_order: false, customer_completed_order: true } }) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_processing_order`] })
-  assert.deepEqual(await reader({ db: dbWith('false'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(on) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_completed_order`] })
+  assert.deepEqual(await reader({ db: dbWith('false'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read({ ok: true, enabled: { customer_processing_order: false, customer_completed_order: true, customer_refunded_order: true } }) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_processing_order`] })
+  assert.deepEqual(await reader({ db: dbWith('false'), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(on) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_completed_order`, `${NATIVE_EMAIL_VIOLATION.bothOff}:customer_refunded_order`] })
   // BEFORE STEP W the store is not asked, but the IMS switch being ON is itself a violation (unset, unreadable and future live-from alike).
   reads = 0
   for (const early of [{}, { WC_WRITES_LIVE_FROM: 'soon' }, { WC_WRITES_LIVE_FROM: '2027-01-01T00:00:00Z' }]) {
@@ -189,7 +190,7 @@ test('NATIVE_EMAIL_EXCLUSIVE reader: not read from the store before step W; both
     assert.deepEqual(await reader({ db: dbWith('true', stamp), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(off) } as never), { state: 'probed', violations: [NATIVE_EMAIL_VIOLATION.onWithoutStamp] }, String(stamp))
     assert.deepEqual(await reader({ db: dbWith('true', stamp), now: NOW, probeOnce: noProbe, env: {}, readNativeEmail: read(off) }), { state: 'probed', violations: [NATIVE_EMAIL_VIOLATION.imsOnBeforeStepW, NATIVE_EMAIL_VIOLATION.onWithoutStamp] })
   }
-  assert.deepEqual(await reader({ db: dbWith('false', null), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(on) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_completed_order`] }, 'switch off: the stamp is irrelevant')
+  assert.deepEqual(await reader({ db: dbWith('false', null), now: NOW, probeOnce: noProbe, env, readNativeEmail: read(on) }), { state: 'probed', violations: [`${NATIVE_EMAIL_VIOLATION.bothOff}:customer_completed_order`, `${NATIVE_EMAIL_VIOLATION.bothOff}:customer_refunded_order`] }, 'switch off: the stamp is irrelevant')
   const thrown = await readStepEvidence({ db: dbWith('true'), now: NOW, env, readNativeEmail: async () => { throw new Error('network') } })
   assert.deepEqual(thrown.NATIVE_EMAIL_EXCLUSIVE, { state: 'unreadable' })
 })

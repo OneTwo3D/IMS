@@ -218,15 +218,15 @@ test('the dispatch builder for a DIRECT order is unchanged: not a single send, a
 test('native e-mail state: yes/no per e-mail; a store that errors, throws or answers something else is NOT ok (fail closed)', async () => {
   const { native } = await load()
   const answer = (value: unknown) => async () => ({ data: [{ id: 'subject', value: 'x' }, { id: 'enabled', value }] })
-  assert.deepEqual(await native.readWooNativeCustomerEmailState(answer('yes')), { ok: true, enabled: { customer_processing_order: true, customer_completed_order: true } })
-  assert.deepEqual(await native.readWooNativeCustomerEmailState(answer('no')), { ok: true, enabled: { customer_processing_order: false, customer_completed_order: false } })
+  assert.deepEqual(await native.readWooNativeCustomerEmailState(answer('yes')), { ok: true, enabled: { customer_processing_order: true, customer_completed_order: true, customer_refunded_order: true } })
+  assert.deepEqual(await native.readWooNativeCustomerEmailState(answer('no')), { ok: true, enabled: { customer_processing_order: false, customer_completed_order: false, customer_refunded_order: false } })
   assert.deepEqual(await native.readWooNativeCustomerEmailState(answer('maybe')), { ok: false })
   assert.deepEqual(await native.readWooNativeCustomerEmailState(async () => ({ data: null, error: 'WC API error: 401' })), { ok: false })
   assert.deepEqual(await native.readWooNativeCustomerEmailState(async () => { throw new Error('boom') }), { ok: false })
   assert.deepEqual(await native.readWooNativeCustomerEmailState(async () => ({ data: { id: 'enabled', value: 'yes' } })), { ok: false })
   const paths: string[] = []
   await native.readWooNativeCustomerEmailState(async (p) => { paths.push(p); return { data: [{ id: 'enabled', value: 'no' }] } })
-  assert.deepEqual(paths, ['/settings/email_customer_processing_order', '/settings/email_customer_completed_order'])
+  assert.deepEqual(paths, ['/settings/email_customer_processing_order', '/settings/email_customer_completed_order', '/settings/email_customer_refunded_order'])
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -356,7 +356,7 @@ test('INTERLOCK: turning the storefront switch on is refused before step W, with
   const { storefrontEmailSwitchOnRefusal } = await import('../lib/domain/storefront-customer-email/switch-on-interlock')
   const now = new Date('2026-12-20T12:00:00Z')
   const live = { WC_WRITES_LIVE_FROM: '2026-12-08T00:00:00Z' }
-  const store = (processing: boolean, completed: boolean) => async () => ({ ok: true as const, enabled: { customer_processing_order: processing, customer_completed_order: completed } })
+  const store = (processing: boolean, completed: boolean, refunded = false) => async () => ({ ok: true as const, enabled: { customer_processing_order: processing, customer_completed_order: completed, customer_refunded_order: refunded } })
   let reads = 0
   const counting = (inner: ReturnType<typeof store>) => async () => { reads += 1; return inner() }
   assert.match(String(await storefrontEmailSwitchOnRefusal({ env: {}, now, readNativeEmail: counting(store(false, false)) })), /not set/)
@@ -365,6 +365,7 @@ test('INTERLOCK: turning the storefront switch on is refused before step W, with
   assert.equal(reads, 0, 'the store is not asked before step W is live')
   assert.match(String(await storefrontEmailSwitchOnRefusal({ env: live, now, readNativeEmail: store(true, false) })), /customer_processing_order/)
   assert.match(String(await storefrontEmailSwitchOnRefusal({ env: live, now, readNativeEmail: store(false, true) })), /customer_completed_order/)
+  assert.match(String(await storefrontEmailSwitchOnRefusal({ env: live, now, readNativeEmail: store(false, false, true) })), /still sends customer_refunded_order/)
   assert.match(String(await storefrontEmailSwitchOnRefusal({ env: live, now, readNativeEmail: async () => ({ ok: false as const }) })), /could not be read/)
   assert.match(String(await storefrontEmailSwitchOnRefusal({ env: live, now, readNativeEmail: async () => { throw new Error('network') } })), /could not be read/)
   assert.equal(await storefrontEmailSwitchOnRefusal({ env: live, now, readNativeEmail: store(false, false) }), null)

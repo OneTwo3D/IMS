@@ -244,12 +244,12 @@ test('the registry keys equal the connector constants the readers use', async ()
 // o3d-pdnzu item 4 and 6: the storefront customer e-mail switch in the CLI: interlocked, and stamped with its switch-on instant.
 const SF = ['--key', 'storefront_customer_email_enabled', '--value', 'true', ...SET, '--yes']
 const W_LIVE = { env: { WC_WRITES_LIVE_FROM: '2026-12-08T00:00:00Z' }, now: new Date('2026-12-20T12:00:00Z') }
-const nativeOff = async () => ({ ok: true as const, enabled: { customer_processing_order: false, customer_completed_order: false } })
+const nativeOff = async () => ({ ok: true as const, enabled: { customer_processing_order: false, customer_completed_order: false, customer_refunded_order: false } })
 
 test('storefront e-mail switch: refused before step W and while a native e-mail is on or unreadable, in the dry run and with --yes; nothing is written (MUTATION: drop the interlock => red)', async () => {
   for (const [name, interlock] of [
     ['step W unset', { env: {}, now: W_LIVE.now, readNativeEmail: nativeOff }],
-    ['native processing on', { ...W_LIVE, readNativeEmail: async () => ({ ok: true as const, enabled: { customer_processing_order: true, customer_completed_order: false } }) }],
+    ['native processing on', { ...W_LIVE, readNativeEmail: async () => ({ ok: true as const, enabled: { customer_processing_order: true, customer_completed_order: false, customer_refunded_order: false } }) }],
     ['native unreadable', { ...W_LIVE, readNativeEmail: async () => ({ ok: false as const }) }],
   ] as const) {
     for (const extra of [[], ['--yes']]) {
