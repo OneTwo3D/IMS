@@ -3,6 +3,7 @@
  */
 
 import { cleanShopDescription } from '@/lib/products/shop-description'
+import { giftCardMarkForNewVariation } from '@/lib/domain/sales/gift-card-product'
 import { cleanShopName, encodeShopName, sameShopName } from '@/lib/products/shop-name'
 import { readWcHsCodeMirror } from './hs-code-mirror'
 import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
@@ -2393,6 +2394,7 @@ async function applyVariations(
           ...lifecycleFields(deriveLifecycleStatusFromWooStatus(v.status), parentStatus),
           type: 'VARIANT',
           parentId: imsParentId,
+          ...(await giftCardMarkForNewVariation(tx, imsParentId, true)).data,
           ...(parentCategoryId != null ? { categoryId: parentCategoryId } : {}),
           externalProductId: BigInt(v.id),
           hsCode: variantCustoms.hsCode,

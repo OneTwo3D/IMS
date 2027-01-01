@@ -1,6 +1,7 @@
 'use server'
 
 import { findKitComponentRefusal } from '@/lib/products/kit-component-policy'
+import { giftCardMarkForNewVariation, UNMARKED_GIFT_CARD_VARIATION } from '@/lib/domain/sales/gift-card-product'
 import { loadBundleAvailability, type BundleWarehouseStock } from '@/lib/products/bundle-availability'
 import { revalidatePath } from 'next/cache'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
@@ -138,6 +139,8 @@ export type ProductDetail = ProductRow & {
   /** The product's own status (the edit form's value). `lifecycleStatus` is the one shown, which a parent may impose. */
   ownLifecycleStatus: ProductLifecycleStatus
   parentLifecycleStatus: ProductLifecycleStatus | null
+  /** Whether the product is marked as a gift card. */
+  giftCard: boolean
   description: string | null
   leadTimeDays: number | null          // manual lead-time override
   observedLeadTimeDays: number | null  // auto P95 from PO receipts
@@ -611,6 +614,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     lifecycleStatus: p.lifecycleStatus,
     ownLifecycleStatus: ownStatusOf(p),
     parentLifecycleStatus: p.parent?.lifecycleStatus ?? null,
+    giftCard: p.giftCard === true,
     variantCount: p.variants.length,
     totalStock: totalStockQty.toFixed(2),
     allocatedStock: totalAllocated.toFixed(2),
@@ -841,6 +845,7 @@ export async function createProduct(
 
   let created
   let shopQueuedOnCreate: string[] = []
+  let leftUnmarked = false
   try {
     created = await db.$transaction(async (tx) => {
     // o3d-42hw: join the per-SKU write protocol. The uniqueness check above ran OUTSIDE any
@@ -862,6 +867,8 @@ export async function createProduct(
 
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
     const status = await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, data.lifecycleStatus)
+    const parentMark = await giftCardMarkForNewVariation(tx, structureValidation.normalizedParentId, canEditPrices)
+    leftUnmarked = parentMark.unmarked
     const row = await tx.product.create({
       data: {
         sku: data.sku,
@@ -896,6 +903,8 @@ export async function createProduct(
         heightCm: data.heightCm || null,
         depthCm: data.depthCm || null,
         ...status,
+        // Unticked stays "nobody said", so the shop's evidence can still mark it. Without the permission nothing is set, from the form or the parent.
+        ...(canEditPrices && formData.get('giftCard') === 'on' ? { giftCard: true } : parentMark.data),
         leadTimeDays: parseLeadTimeOverride(data.leadTimeDays),
       },
     })
@@ -915,8 +924,8 @@ export async function createProduct(
     entityId: null,
     action: 'created',
     tag: 'inventory',
-    level: 'INFO',
-    description: `Created product ${data.sku} — ${data.name}`,
+    level: leftUnmarked ? 'WARNING' : 'INFO',
+    description: `Created product ${data.sku} — ${data.name}` + (leftUnmarked ? `: ${UNMARKED_GIFT_CARD_VARIATION}` : ''),
     metadata: {
       sku: data.sku,
       name: data.name,
@@ -992,6 +1001,9 @@ export async function updateProduct(
   }
 
   const data = parsed.data
+  // The gift card box is written only when it was changed on the form, so saving something else never undoes a mark set meanwhile. Gated like the tax category.
+  const giftCardTicked = formData.get('giftCard') === 'on'
+  const giftCardChanged = canEditPrices && formData.get('giftCardTouched') === 'true'
 
   // Check SKU uniqueness (exclude self)
   const existing = await db.product.findFirst({ where: { sku: data.sku, NOT: { id } } })
@@ -1175,12 +1187,16 @@ export async function updateProduct(
         heightCm: data.heightCm || null,
         depthCm: data.depthCm || null,
         ...status,
+        ...(giftCardChanged ? { giftCard: giftCardTicked } : {}),
         // Only touch the manual lead-time override when the form actually submitted the
         // field (blank → clear → null). A caller that omits it leaves the override as-is.
         ...(formData.has('leadTimeDays') ? { leadTimeDays: parseLeadTimeOverride(data.leadTimeDays) } : {}),
         ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
+
+    // The box applies to the variations too: each keeps its own copy.
+    if (giftCardChanged) await tx.product.updateMany({ where: { parentId: id }, data: { giftCard: giftCardTicked } })
 
     const followed = statusBefore.lifecycleStatus === status.lifecycleStatus ? [] : await rederiveChildren(tx, id)
     if (statusBefore.lifecycleStatus !== status.lifecycleStatus || ownStatusOf(statusBefore) !== status.ownLifecycleStatus) {
@@ -1275,7 +1291,8 @@ export async function updateProduct(
     tag: 'inventory',
     level: 'INFO',
     description: `Updated product ${data.sku} — ${data.name}`
-      + (previousType ? ` (type changed from ${PRODUCT_TYPE_NAMES[previousType]} to ${PRODUCT_TYPE_NAMES[data.type]})` : ''),
+      + (previousType ? ` (type changed from ${PRODUCT_TYPE_NAMES[previousType]} to ${PRODUCT_TYPE_NAMES[data.type]})` : '')
+      + (giftCardChanged ? (giftCardTicked ? ' (marked as a gift card)' : ' (marked as not a gift card)') : ''),
     metadata: {
       sku: data.sku,
       name: data.name,
@@ -1286,6 +1303,7 @@ export async function updateProduct(
       categoryNameChange,
       preferredSupplierId: data.preferredSupplierId ?? null,
       preferredSupplierLocked: data.preferredSupplierLocked,
+      ...(giftCardChanged ? { giftCard: giftCardTicked } : {}),
     },
   })
 
@@ -1891,7 +1909,8 @@ export async function generateVariantsFromOptions(
   productId: string,
   variantType: 'VARIANT' | 'KIT' | 'BOM' = 'VARIANT'
 ): Promise<{ created: number; skipped: number; blocked?: { combination: string; sku: string }[]; unmatched?: string[]; error?: string }> {
-  await requirePermission('inventory.edit')
+  const session = await requirePermission('inventory.edit')
+  const canEditPrices = hasPermission(session.user.role, 'inventory.prices')
   productIdSchema.parse(productId)
   if (variantType !== 'VARIANT' && variantType !== 'KIT' && variantType !== 'BOM') {
     return { created: 0, skipped: 0, error: 'Invalid variant type' }
@@ -2014,6 +2033,7 @@ export async function generateVariantsFromOptions(
           // never multiplied verbatim into new variant rows, bypassing productSchema.
           countryOfOrigin:    toIsoCountryCode(product.countryOfOrigin) ?? undefined,
           customsDescription: product.customsDescription ?? undefined,
+          ...(await giftCardMarkForNewVariation(tx, productId, canEditPrices)).data,
         },
       })
     }, PARENT_LOCK_TX)
@@ -2045,13 +2065,14 @@ export async function generateVariantsFromOptions(
     created++
   }
 
+  const leftUnmarked = created > 0 && (await giftCardMarkForNewVariation(db, productId, canEditPrices)).unmarked
   await logActivity({
     entityType: 'PRODUCT',
     entityId: productId,
     action: 'created',
     tag: 'inventory',
-    level: failure ? 'ERROR' : 'INFO',
-    description: `Generated ${created} variants for SKU ${product.sku}${failure ? `. ${failure}` : ''}`,
+    level: failure ? 'ERROR' : leftUnmarked ? 'WARNING' : 'INFO',
+    description: `Generated ${created} variants for SKU ${product.sku}${failure ? `. ${failure}` : ''}${leftUnmarked ? `. For each new variant: ${UNMARKED_GIFT_CARD_VARIATION}` : ''}`,
     metadata: { created, skipped, blocked, unmatched: existing.unmatched },
   })
 

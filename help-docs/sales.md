@@ -50,6 +50,8 @@ To create a new order manually:
 5. Add notes if needed
 6. Save the order
 
+A product ticked **Gift card** is recorded on the line as a gift card: its sale posts to the gift card liability account, not Sales, and the line must be on a No VAT rate (see *Gift Card Products* in the Inventory help).
+
 A Draft can be changed afterwards with **Edit order** (see *Editing an order* below).
 
 The order form shows an estimated **COGS** per line, **Est. COGS** and **Est. Margin** to Admin, Manager and Finance users only; other roles do not see unit costs.

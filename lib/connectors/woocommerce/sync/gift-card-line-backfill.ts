@@ -6,6 +6,7 @@ import { db } from '@/lib/db'
 import { wcFetch } from '@/lib/connectors/woocommerce/api'
 import { readWcGiftCardFlag } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { currentGiftCardStoreIdentity, loadGiftCardLineResolutions } from '@/lib/connectors/woocommerce/sync/gift-card-line-resolution'
+import { rememberGiftCardProducts } from '@/lib/domain/sales/gift-card-product'
 import type { WcLineItem } from '@/lib/connectors/woocommerce/sync/types'
 
 export type GiftCardLineBackfillRow = {
@@ -30,7 +31,7 @@ export async function backfillGiftCardLines(options: { apply: boolean; fetch?: G
       ...(options.sku ? { sku: options.sku } : {}),
       order: { shoppingLinks: { some: { connector: 'woocommerce', handLinked: false } }, ...(options.orderIds ? { id: { in: options.orderIds } } : {}) },
     },
-    select: { id: true, sku: true, externalLineItemId: true, order: { select: { shoppingLinks: { where: { connector: 'woocommerce', handLinked: false }, select: { externalOrderId: true }, take: 1 } } } },
+    select: { id: true, sku: true, productId: true, externalLineItemId: true, order: { select: { shoppingLinks: { where: { connector: 'woocommerce', handLinked: false }, select: { externalOrderId: true }, take: 1 } } } },
     orderBy: [{ orderId: 'asc' }, { id: 'asc' }],
   })
   const storeIdentity = await currentGiftCardStoreIdentity()
@@ -55,6 +56,7 @@ export async function backfillGiftCardLines(options: { apply: boolean; fetch?: G
     if (row.giftCard === null || !options.apply) continue
     const updated = await db.salesOrderLine.updateMany({ where: { id: line.id, giftCard: null }, data: { giftCard: row.giftCard } })
     written += updated.count
+    if (updated.count > 0 && row.giftCard) await rememberGiftCardProducts(db, [line.productId])
   }
   return { rows, written }
 }

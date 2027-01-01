@@ -244,6 +244,19 @@ test('an exchange adds linked replacement lines on the same order; the return si
   assert.ok(await db.activityLog.findFirst({ where: { entityId: withExchange, action: 'return_exchange' } }))
 })
 
+test('a gift card given as a replacement is marked as one, so its sale is not posted to Sales', SKIP, async (t) => {
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const { db, actions } = await loadDeps()
+  await db.product.update({ where: { id: w.p2.id }, data: { giftCard: true } })
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 2 }])
+  const result = await actions.createRefund(id, await returnLines(w, id, 1), 'swap', undefined, { exchange: { lines: [replacement(w, 'p2', 1)] } })
+  assert.equal(result.success, true, result.error)
+  const lines = await db.salesOrderLine.findMany({ where: { orderId: id }, select: { productId: true, giftCard: true } })
+  assert.equal(lines.find((l) => l.productId === w.p2.id)?.giftCard, true)
+  assert.equal(lines.find((l) => l.productId === w.p1.id)?.giftCard, null)
+})
+
 test('an even exchange moves no money in IMS; a difference is shown and never charged or refunded', SKIP, async (t) => {
   const w = await seedWorld()
   t.after(() => w.teardown())
