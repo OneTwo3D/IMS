@@ -38,7 +38,8 @@ function parseJsonLine<T>(output: string): T {
 }
 
 async function uploadCsv(page: Page, csv: string, inputIndex = 0) {
-  await expect(page.getByRole('button', { name: 'Import CSV' }).first()).toBeVisible()
+  // The page is ready once it shows its "CSV" menu or an "Import CSV" button; the file input stands outside the menu.
+  await expect(page.getByRole('button', { name: /^(Import CSV|CSV actions)$/ }).first()).toBeVisible()
   await page.locator('input[type="file"][accept=".csv,text/csv"]').nth(inputIndex).setInputFiles(csvFile(csv))
   await expect(page.getByRole('dialog', { name: 'Review CSV Import' })).toBeVisible({ timeout: 20000 })
 }
