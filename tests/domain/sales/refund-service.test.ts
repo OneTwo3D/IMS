@@ -1066,7 +1066,7 @@ test('createSalesOrderRefund creates a partial refund record', async () => {
   assert.equal(result.success, true)
   assert.equal(state.orders[0].status, 'SHIPPED') // lifecycle status is left untouched
   assert.equal(state.orders[0].refundStatus, 'PARTIAL')
-  assert.equal(state.refunds[0].creditNoteNumber, 'CN-2026-00001')
+  assert.match(String(state.refunds[0].creditNoteNumber), /^CN-\d{4}-00001$/) // the number carries the current year
   assert.equal(state.refundLines[0].qty, 1)
   assert.equal(state.refundLines[0].unitPriceBase, 50)
   assert.equal(state.refundLines[0].salesOrderLineId, 'line-1')
@@ -11008,7 +11008,8 @@ test('[in transit] ON: one document, NO movement / stock level / cost layer, COG
   assert.equal(state.returnExpectations?.length, 1)
   const expectation = state.returnExpectations![0]
   assert.equal(expectation.refundId, 'refund-1')
-  assert.equal(expectation.reference, 'RX-CN-2026-00001')
+  assert.match(String(state.refunds[0].creditNoteNumber), /^CN-\d{4}-00001$/)
+  assert.equal(expectation.reference, `RX-${state.refunds[0].creditNoteNumber}`)
   assert.equal(expectation.expectedWarehouseId, 'warehouse-returns')
   assert.equal(expectation.lines.length, 1)
   assert.equal(expectation.lines[0].refundLineId, 'refund-line-1')
