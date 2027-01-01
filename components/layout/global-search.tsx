@@ -81,7 +81,10 @@ export function GlobalSearch({ entries }: { entries: readonly QuickEntry[] }) {
           if (href) go(href)
         }
       } catch (err) {
-        if ((err as Error).name !== 'AbortError') setSettled({ q, groups: [], error: 'failed' })
+        if (controller.signal.aborted || (err as Error).name === 'AbortError') return
+        // The Enter belonged to the request that failed: a later "Try again" must not open a result by itself.
+        enterFor.current = null
+        setSettled({ q, groups: [], error: 'failed' })
       }
     }, 250)
     return () => {
