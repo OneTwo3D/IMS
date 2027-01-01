@@ -440,6 +440,11 @@ export type SupplierCreditNoteRow = {
 }
 
 export type PoDetail = PoRow & {
+  /** Dates and the creator's name for the order's timeline (display only; null when not recorded). */
+  rfqSentAt: string | null
+  poSentAt: string | null
+  receivedAt: string | null
+  createdByName: string | null
   lines: PoLineRow[]
   receipts: {
     id: string
@@ -1024,6 +1029,9 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     where: { id },
     select: {
       ...PO_SELECT,
+      rfqSentAt: true,
+      poSentAt: true,
+      receivedAt: true,
       receipts: {
         select: {
           id: true,
@@ -1287,6 +1295,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     const approver = await db.user.findUnique({ where: { id: po.approvedById }, select: { name: true, email: true } })
     row.approvedByName = approver ? (approver.name || approver.email) : 'a former user'
   }
+  const creator = po.createdById ? await db.user.findUnique({ where: { id: po.createdById }, select: { name: true, email: true } }) : null
   const historyWarehouseIds = [...new Set(
     [...po.receipts.flatMap((r) => r.lines), ...po.returns.flatMap((r) => r.lines)]
       .map((l) => l.warehouseId)
@@ -1298,6 +1307,10 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
   const warehouseNamesById = new Map(historyWarehouses.map((w) => [w.id, w.name]))
   const detail: PoDetail = {
     ...row,
+    rfqSentAt: po.rfqSentAt?.toISOString() ?? null,
+    poSentAt: po.poSentAt?.toISOString() ?? null,
+    receivedAt: po.receivedAt?.toISOString() ?? null,
+    createdByName: po.createdById ? (creator ? creator.name || creator.email : 'a former user') : null,
     lines: mappedLines,
     receipts: po.receipts.map((r) => ({
       id: r.id,

@@ -123,14 +123,15 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
   const { products: lineProducts } = await getPickerProductsByIds({ ids: po.lines.map((l) => l.productId), withFigures: false })
 
   return (
-    <div className="space-y-4">
+    // On a phone the order's next action is fixed to the bottom of the screen: the padding keeps it off the last card.
+    <div className="space-y-4 max-sm:pb-20">
       <div className="flex items-center gap-2">
         <Link href="/purchase-orders" className="text-muted-foreground hover:text-foreground">
           <ChevronLeft className="h-4 w-4" />
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>
       </div>
-      <PoDetailClient po={po} shortClosing={shortClosing} suppliers={suppliers} lineProducts={lineProducts} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canListSupplierReturns={!!session && hasPermission(session.user.role, 'purchasing.receive')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} isAdmin={session?.user.role === 'ADMIN'} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} savedColumns={await readSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrderLines)} />
+      <PoDetailClient po={po} shortClosing={shortClosing} suppliers={suppliers} lineProducts={lineProducts} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canListSupplierReturns={!!session && hasPermission(session.user.role, 'purchasing.receive')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} isAdmin={session?.user.role === 'ADMIN'} canReceive={!!session && hasPermission(session.user.role, 'purchasing.receive')} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} savedColumns={await readSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrderLines)} />
       {/* Same readable width as the text blocks above; the order lines are what use the full width. */}
       <div className="max-w-6xl space-y-4">
         {showPrepaymentFx && (

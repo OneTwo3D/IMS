@@ -7,11 +7,11 @@ import test from 'node:test'
  * dialogs sit in a portal behind server actions), so this pins the responsive classes that make them
  * usable at 360-414 px; the visual check is a manual / e2e one.
  */
-const po = readFileSync('app/(dashboard)/purchase-orders/[id]/po-detail-client.tsx', 'utf8')
+const po = readFileSync('app/(dashboard)/purchase-orders/[id]/receive-dialog.tsx', 'utf8')
 const transfer = readFileSync('app/(dashboard)/stock-control/transfers/transfer-form.tsx', 'utf8')
 
 const receiveStart = po.indexOf('function ReceiveDialog(')
-const receive = po.slice(receiveStart, po.indexOf('\nfunction ', receiveStart + 10))
+const receive = po.slice(receiveStart)
 
 test('receive dialog is full-screen on a phone and keeps the desktop width', () => {
   for (const c of ['max-sm:h-dvh', 'max-sm:max-w-none', 'max-sm:rounded-none', 'sm:max-w-4xl']) assert.ok(receive.includes(c), c)
