@@ -61,6 +61,8 @@ import {
   isFeeLine,
   isGiftCardLine,
   refundOrderFacts,
+  giftCardRefundFacts,
+  isGiftCardRefundLine,
   allocateRefundRows,
   unattributedRefundReach,
   type PeriodRefundLineRow,
@@ -366,8 +368,8 @@ type SalesOrderLineRow = {
   description: string
   qty: DecimalInput
   /** With `sku` and `productId`, what tells a duty or fee line from goods (order-figures.ts). */
-  externalLineItemId?: number | null
-  wclcFeeKind?: string | null
+  externalLineItemId: number | null
+  wclcFeeKind: string | null
   /** The line sold a gift card (not a sale); null = not recorded, an ordinary line. */
   giftCard: boolean | null
   /**
@@ -529,7 +531,7 @@ type RefundLineRow = {
   product: { id: string; sku: string; name: string } | null
   lineKind?: string | null
   salesOrderLineId?: string | null
-  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard?: boolean | null } | null
+  salesOrderLine?: { productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard: boolean | null } | null
   refund: {
     id: string
     reason: string | null
@@ -541,7 +543,7 @@ type RefundLineRow = {
     exchangeLines?: Array<{ qty: DecimalInput }>
     order: {
       customerName: string | null
-      lines: Array<{ productId: string | null; qty: DecimalInput }>
+      lines: Array<{ id: string; productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard: boolean | null; qty: DecimalInput }>
     }
   }
 }
@@ -2255,7 +2257,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       // The sales line the credit reverses. Its product is the bucket the revenue was booked into;
       // for a KIT it differs from the refund line's own product, exactly as in marginCogsBucket.
       salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
-      refund: { select: { totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } } },
+      refund: { select: { totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as MarginRefundLineRow[]
@@ -2263,7 +2265,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   // A refund with an amount and no lines is credit of the period too.
   const creditsWithoutLines = await client.salesOrderRefund.findMany({
     where: { AND: [refundDateClause({ gte: window.dateFrom, lt: window.dateToExclusive }), { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } }] },
-    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
+    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } } },
     take: SOURCE_ROW_LIMIT + 1,
   }) as Array<NonNullable<Parameters<typeof allocateRefundRows>[1]>[number]>
   assertSourceLimit(creditsWithoutLines.length, SOURCE_ROW_LIMIT, 'Margin analytics refund source rows')
@@ -2528,14 +2530,18 @@ function addToBasis(sums: BasisSums, totalsBasis: string | null | undefined, amo
 }
 
 /** What a refund line gives back that is not goods: shipping, or a duty or fee line. */
-function isGoodsRefundLine(line: Pick<RefundLineRow, 'salesOrderLineId' | 'productId' | 'totalBase' | 'lineKind' | 'salesOrderLine'>): boolean {
+type GiftCardJudgedRefundLine = Pick<RefundLineRow, 'salesOrderLineId' | 'productId' | 'salesOrderLine'> & { refund: { order?: { lines?: Parameters<typeof giftCardRefundFacts>[0] } | null } }
+
+function isGoodsRefundLine(line: GiftCardJudgedRefundLine & Pick<RefundLineRow, 'totalBase' | 'lineKind'>): boolean {
   const feeLineIds = new Set(line.salesOrderLineId && line.salesOrderLine && isFeeLine(line.salesOrderLine) ? [line.salesOrderLineId] : [])
   return !isGiftCardSalesRefundLine(line) && refundLinePart(line, feeLineIds) === 'goods'
 }
 
 /** A refund line of a gift card: neither goods nor shipping, duty or a fee. */
-function isGiftCardSalesRefundLine(line: Pick<RefundLineRow, 'salesOrderLine'>): boolean {
-  return line.salesOrderLine?.giftCard === true
+function isGiftCardSalesRefundLine(line: GiftCardJudgedRefundLine): boolean {
+  if (line.salesOrderLine) return line.salesOrderLine.giftCard === true
+  // A line with no link to a sales line: a product the order sold only as a gift card.
+  return isGiftCardRefundLine(line, giftCardRefundFacts(line.refund.order?.lines ?? []))
 }
 
 type ShippedUnits = { orderId: string | null; line: NonNullable<NonNullable<DispatchMovementRow['shipmentLine']>['line']> | null; productId: string; qty: Prisma.Decimal }
@@ -2660,7 +2666,7 @@ export async function getReturnsAnalyticsReport(filters: SalesAnalyticsFilters =
             refundedAt: true,
             // An exchange recorded with the return adds replacement lines linked to this refund.
             exchangeLines: { select: { qty: true } },
-            order: { select: { customerName: true, lines: { select: { productId: true, qty: true } } } },
+            order: { select: { customerName: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true } } } },
           },
         },
       },
@@ -3006,10 +3012,10 @@ export async function getReturnsByReasonReport(filters: SalesAnalyticsFilters = 
       lineKind: true,
       salesOrderLineId: true,
       salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } },
-      refund: { select: { totalsBasis: true, returnReasonId: true, returnReason: { select: { name: true } } } },
+      refund: { select: { totalsBasis: true, returnReasonId: true, returnReason: { select: { name: true } }, order: { select: { lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
-  }) as unknown as Array<Pick<RefundLineRow, 'productId' | 'lineKind' | 'salesOrderLineId' | 'salesOrderLine'> & { refundId: string; qty: DecimalInput; totalBase: DecimalInput; refund: { totalsBasis: string | null; returnReasonId: string | null; returnReason: { name: string } | null } }>
+  }) as unknown as Array<Pick<RefundLineRow, 'productId' | 'lineKind' | 'salesOrderLineId' | 'salesOrderLine'> & { refundId: string; qty: DecimalInput; totalBase: DecimalInput; refund: { totalsBasis: string | null; returnReasonId: string | null; returnReason: { name: string } | null; order?: { lines?: Parameters<typeof giftCardRefundFacts>[0] } } }>
   assertSourceLimit(lines.length, SOURCE_ROW_LIMIT, 'Returns-by-reason source rows')
   type Group = { reasonId: string | null; reason: string; refundIds: Set<string>; returned: Prisma.Decimal; net: Prisma.Decimal; gross: Prisma.Decimal; unknown: Prisma.Decimal }
   const groups = new Map<string, Group>()

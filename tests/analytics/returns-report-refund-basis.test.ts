@@ -226,3 +226,11 @@ test('more refund headers than the report can read are refused, not cut off', as
   const headers = Array.from({ length: 50001 }, (_, i) => ({ id: `r${i}`, totalBase: decimal('1'), totalsBasis: 'NET' }))
   await assert.rejects(reportWithHeaders(headers), /Returns analytics source rows/)
 })
+
+test('a gift card refunded on a line with no link to its sales line is not a return of goods', async () => {
+  const card = refundLine({ productId: 'gift', sku: 'GIFT', refundId: 'r1', totalsBasis: 'NET', qty: '1', totalBase: '25' })
+  card.refund.order.lines = [{ id: 'l1', productId: 'gift', giftCard: true, qty: decimal('1') } as never]
+  const widget = refundLine({ productId: 'p1', sku: 'SKU-1', refundId: 'r2', totalsBasis: 'NET', qty: '1', totalBase: '100' })
+  const result = await report([card, widget], [{ productId: 'p1', qty: '10' }])
+  assert.deepEqual(result.rows.map((row) => row.productId), ['p1'])
+})

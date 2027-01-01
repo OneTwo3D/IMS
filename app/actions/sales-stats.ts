@@ -11,7 +11,7 @@ import { REFUND_TURNOVER_SELECT, type TurnoverBound } from '@/lib/domain/sales/c
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause, refundDate, refundDateClause, type DateRange } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines, type UnlinkedLineCandidate } from '@/lib/domain/sales/order-figures'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -168,7 +168,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       id: true, refundStatus: true, totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
       ...HISTORICAL_ORDER_MARKER_SELECT,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
+      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, taxBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
       // o3d-iigc: the basis was not even fetched before, so the report could not have respected it.
       refunds: { where: { deletedAt: null }, select: { totalsBasis: true, totalBase: true, totalForeign: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
@@ -223,8 +223,8 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // Goods sales excluding VAT after every discount, the order's own included (order-figures.ts).
     const split = orderSplit(order)
     dutyAndFees += Number(split.fees)
-    // A goods line whose shop product is gone has no product id: its row is keyed by name and labelled "Deleted product".
-    const rowKey = (line: { productId: string | null; sku: string | null; description: string }) =>
+    // A goods line with no product (gone from the shop, or a SKU that matches none) is keyed by name and labelled "Deleted product".
+    const rowKey = (line: UnlinkedLineCandidate & { description: string }) =>
       line.productId ?? (isDeletedProductLine(line) ? `deleted:${line.description}` : null)
     const keyByLineId = new Map(order.lines.map((line) => [line.id, rowKey(line)]))
     const orderFacts = refundOrderFacts(order)
@@ -599,7 +599,7 @@ export async function getInvoiceStats(dateFrom?: string, dateTo?: string): Promi
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, invoiceNumber: true, accountingInvoiceId: true, customerName: true, salesRep: true,
       invoicedAt: true, createdAt: true, externalCreatedAt: true, status: true, totalBase: true, totalForeign: true, currency: true, paidAt: true, paymentRemovedForeign: true, paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } },
-      lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true } },
+      lines: { select: { productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true } },
       payments: { select: { amount: true, currency: true, paidAt: true, refundId: true, settlementRateToBase: true } },
       refunds: { where: { deletedAt: null }, select: { ...REFUND_TURNOVER_SELECT.select, refundedAt: true } },
     },
