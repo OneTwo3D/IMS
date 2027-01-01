@@ -82,6 +82,7 @@ async function createReceivedPoWithBill(page: Page) {
 
   await page.getByRole('button', { name: /receive goods/i }).click()
   const receiveDialog = page.getByRole('dialog', { name: /Receive Goods/ })
+  await receiveDialog.getByRole('button', { name: 'Receive all remaining' }).click()
   await receiveDialog.getByRole('button', { name: /confirm receipt/i }).click()
   await expect(receiveDialog).toBeHidden()
   await expect(page.getByText(/^Received$/).first()).toBeVisible()

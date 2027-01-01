@@ -299,8 +299,11 @@ export async function receiveGoods(
     const confirmBox = dialog.getByRole('checkbox')
     if (await confirmBox.count()) await confirmBox.first().check().catch(() => {})
   }
+  // The quantity boxes start empty: with no quantity given, receive everything outstanding.
   if (opts.qty !== undefined) {
     await dialog.locator('input[type="number"]').first().fill(opts.qty)
+  } else {
+    await dialog.getByRole('button', { name: 'Receive all remaining' }).click()
   }
   await dialog.getByRole('button', { name: /confirm receipt/i }).click()
   await expect(dialog).toBeHidden({ timeout: 30_000 })
