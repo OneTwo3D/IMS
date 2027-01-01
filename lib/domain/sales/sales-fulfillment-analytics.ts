@@ -2255,7 +2255,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       // The sales line the credit reverses. Its product is the bucket the revenue was booked into;
       // for a KIT it differs from the refund line's own product, exactly as in marginCogsBucket.
       salesOrderLine: { select: { productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true } },
-      refund: { select: { totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } } },
+      refund: { select: { totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } } } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as MarginRefundLineRow[]
@@ -2263,7 +2263,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   // A refund with an amount and no lines is credit of the period too.
   const creditsWithoutLines = await client.salesOrderRefund.findMany({
     where: { AND: [refundDateClause({ gte: window.dateFrom, lt: window.dateToExclusive }), { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } }] },
-    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
+    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } } },
     take: SOURCE_ROW_LIMIT + 1,
   }) as Array<NonNullable<Parameters<typeof allocateRefundRows>[1]>[number]>
   assertSourceLimit(creditsWithoutLines.length, SOURCE_ROW_LIMIT, 'Margin analytics refund source rows')

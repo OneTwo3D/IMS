@@ -418,11 +418,13 @@ test('products: a NEGATIVE-only unplaced credit is a floor, and no published num
 
 test('products: a whole-order VAT-inclusive refund over several lines is converted before it is shared to products', async () => {
   const base = productOrder({ id: 'o-two', lineTotalBase: 60, cogsBase: 10, refunds: [] })
+  // Each line's VAT is stored, at one rate.
+  const lines = [{ ...base.lines[0]!, taxBase: 12 }, { ...base.lines[0]!, productId: 'p2', sku: 'SKU-2', description: 'Gadget', totalBase: 40, taxBase: 8 }]
   PRODUCT_ORDERS = [{
     ...base,
     totalBase: 120,
     taxBase: 20,
-    lines: [base.lines[0]!, { ...base.lines[0]!, productId: 'p2', sku: 'SKU-2', description: 'Gadget', totalBase: 40 }],
+    lines,
     refunds: [{ totalBase: 120, totalsBasis: 'GROSS', lines: [{ productId: 'p1', qty: 1, totalBase: 72 }, { productId: 'p2', qty: 1, totalBase: 48 }] }],
   }]
   const { getProductSalesStats } = await import('@/app/actions/sales-stats')

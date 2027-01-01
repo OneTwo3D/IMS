@@ -2025,7 +2025,7 @@ async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<{ lin
       refund: {
         select: {
           orderId: true, totalsBasis: true, totalBase: true, totalForeign: true,
-          order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } },
+          order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } },
         },
       },
     },
@@ -2037,7 +2037,7 @@ async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<{ lin
   // A refund with an amount and no lines is credit of the period too.
   const withoutLines = await db.salesOrderRefund.findMany({
     where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive).refund, { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } }] },
-    select: { id: true, orderId: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
+    select: { id: true, orderId: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } } },
     take: COGS_REFUND_SOURCE_ROW_LIMIT + 1,
   })
   assertSourceLimit(withoutLines.length, COGS_REFUND_SOURCE_ROW_LIMIT, 'COGS report refund source rows')

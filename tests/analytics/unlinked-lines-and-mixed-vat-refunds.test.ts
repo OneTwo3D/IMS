@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
-/** Sales Statistics and Product Profitability: goods on a line with no product are sales under "Deleted product". */
+/**
+ * Sales Statistics and Product Profitability: goods on a line with no product are sales under "Deleted product", and a refund of a whole order of
+ * mixed VAT rates gives each product its own VAT back, or is not marked exact.
+ */
 
 mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }) } })
 
@@ -61,4 +64,29 @@ test('the invoice lines: an unlinked goods line reads "Deleted product"; a duty 
   ORDERS = [order(220, 30, [line('b', null, 50, 10), fee, line('card', null, 25, 0, { giftCard: true, description: 'Gift card' })])]
   const rows = await (await import('@/app/actions/sales-stats')).getInvoiceStats()
   assert.deepEqual(rows.map((r) => [r.sku, r.productName]), [['', 'Deleted product: Old part'], ['', 'EU Import Duty'], ['SHOP-ABC', 'Gift card']])
+})
+
+/** 100 + 20 VAT on p1, 20 zero-rated on p2, both credited in full, stated including VAT and with no VAT stored on the refund lines. */
+const fullRefund = (ids: Array<string | null>) => [{
+  totalsBasis: 'GROSS', totalBase: 140,
+  lines: [['p1', 120], ['p2', 20]].map(([productId, totalBase], i) => ({ productId, qty: 1, totalBase, totalForeign: totalBase, salesOrderLineId: ids[i], lineKind: 'sale', chargedTaxForeign: null, postedTaxRate: null })),
+}]
+const mixedLines = () => [line('a', 'p1', 100, 20), line('b', 'p2', 20, 0)]
+
+test('a refund of a whole order of mixed rates takes each product its own VAT', async () => {
+  ORDERS = [order(140, 20, mixedLines(), fullRefund(['a', 'b']))]
+  const { rows, summary } = await stats()
+  assert.deepEqual(rows.map((r) => [r.productId, r.refunds, r.netRevenue, r.netRevenueBound]), [['p1', 100, 0, 'exact'], ['p2', 20, 0, 'exact']])
+  assert.equal(summary.totalNetRevenue, 0)
+  assert.equal(summary.refundBasisComplete, true)
+  const report = await profitability()
+  assert.deepEqual(report.rows.map((r) => r.currentFy.revenue), [0, 0])
+})
+
+test('with no VAT to be had for the refund lines, no product share is published as exact', async () => {
+  ORDERS = [order(140, 20, mixedLines(), fullRefund([null, null]))]
+  const { rows, summary } = await stats()
+  assert.deepEqual(rows.map((r) => [r.productId, r.refunds, r.refundsGrossBasis, r.netRevenueBound]), [['p1', 0, 120, 'upper'], ['p2', 0, 20, 'upper']])
+  assert.equal(summary.refundBasisComplete, false)
+  assert.equal(summary.netRevenueBound, 'upper')
 })

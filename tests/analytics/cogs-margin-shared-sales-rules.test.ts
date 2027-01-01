@@ -33,7 +33,9 @@ function order(id: string, total: number, tax: number, lines: LineSpec[], credit
     storeCreditForeign: D(credit), storeCreditAssessment: credit ? 'ASSESSED' : null, fxRateToBase: D(1), shoppingLinks: [],
     lines: lines.map((line) => ({
       id: line.id, productId: line.productId, sku: line.productId.toUpperCase(), description: line.productId, externalLineItemId: 1, wclcFeeKind: null,
-      giftCard: line.giftCard ?? null, qty: D(line.qty ?? 1), totalForeign: D(line.total), totalBase: D(line.total), taxForeign: D(0), taxBase: D(0),
+      giftCard: line.giftCard ?? null, qty: D(line.qty ?? 1), totalForeign: D(line.total), totalBase: D(line.total),
+      // The order's VAT, on its goods lines by value.
+      taxForeign: D(0), taxBase: D(line.giftCard ? 0 : tax * line.total / lines.filter((l) => !l.giftCard).reduce((sum, l) => sum + l.total, 0)),
       discountAmount: D(0), fulfillmentRequirements: null, product: product(line.productId),
     })),
   }

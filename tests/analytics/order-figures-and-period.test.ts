@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { shopRefundInstant } from '@/lib/connectors/woocommerce/sync/refund-sync'
-import { isDeletedProductLine, isFeeLine, isGiftCardOnlyOrder, lineLabel, orderSplit, refundOrderFacts, splitRefund } from '@/lib/domain/sales/order-figures'
+import { allocateRefund, isDeletedProductLine, isFeeLine, isGiftCardOnlyOrder, lineLabel, orderSplit, refundOrderFacts, splitRefund } from '@/lib/domain/sales/order-figures'
 import { orderDate, orderDateClause, refundDate, refundDateClause } from '@/lib/domain/sales/order-period'
 
-const goods = { productId: 'p1', sku: 'A', externalLineItemId: 1, wclcFeeKind: null, giftCard: null, totalBase: 100 }
+const goods = { productId: 'p1', sku: 'A', externalLineItemId: 1, wclcFeeKind: null, giftCard: null, totalBase: 100, taxBase: null }
 const deleted = { productId: null, sku: 'wc-42', description: 'Old part', externalLineItemId: 2, wclcFeeKind: null, giftCard: null, totalBase: 50 }
 const fee = { productId: null, sku: null, externalLineItemId: null, wclcFeeKind: null, giftCard: null, totalBase: 15 }
 /** Goods 150 less a 15 order discount, 15 duty, 8 shipping, 20 % VAT on goods and shipping. */
@@ -70,7 +70,7 @@ test('a gift card sold is not goods; the order paid with a card is, in full', ()
   const card = { ...goods, id: 'card', productId: 'gift', giftCard: true, totalBase: 25 }
   const bought = { ...goods, id: 'goods', totalBase: 100 }
   // Goods 100 and a card 25, less a 10 order discount (borne by the goods), 20 % VAT on the goods.
-  const mixed = { totalBase: 133, taxBase: 18, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null, fxRateToBase: 1 }
+  const mixed = { totalBase: 133, taxBase: 18, shippingBase: 0, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null, fxRateToBase: 1 }
   const split = orderSplit(mixed)
   assert.equal(split.goods.toString(), '90')
   assert.equal(split.giftCards.toString(), '25')
@@ -78,7 +78,7 @@ test('a gift card sold is not goods; the order paid with a card is, in full', ()
   assert.deepEqual(split.lineGoods.map(String), ['90', '0'])
   assert.equal(split.goods.add(split.giftCards).add(split.vat).add(split.shipping).add(split.fees).toString(), split.total.toString())
 
-  const alone = { totalBase: 25, taxBase: 0, lines: [card, { ...fee, totalBase: 0 }], storeCreditForeign: 0, storeCreditAssessment: null }
+  const alone = { totalBase: 25, taxBase: 0, shippingBase: 0, lines: [card, { ...fee, totalBase: 0 }], storeCreditForeign: 0, storeCreditAssessment: null }
   assert.equal(isGiftCardOnlyOrder(alone), true)
   assert.equal(orderSplit(alone).goods.toString(), '0')
   assert.equal(orderSplit(alone).giftCards.toString(), '25')
@@ -113,8 +113,50 @@ test("the shop's refund time is read as UTC, and an absent or unreadable one is 
   assert.equal(shopRefundInstant({ date_created_gmt: 'not a date' }), null)
 })
 
+test('a refund of the whole order takes each line its own VAT, and shares out nothing it cannot', () => {
+  // 100 + 20 VAT, 20 zero-rated and 10 of zero-rated shipping.
+  const lines = [{ ...goods, id: 'a', taxBase: 20 }, { ...goods, id: 'b', totalBase: 20, taxBase: 0 }]
+  const order = { totalBase: 150, taxBase: 20, shippingBase: 10, fxRateToBase: 1, lines, storeCreditForeign: 0, storeCreditAssessment: null }
+  const line = (salesOrderLineId: string | null, totalBase: number, lineKind = 'sale') => ({ salesOrderLineId, totalBase, productId: salesOrderLineId ? 'p1' : null, lineKind })
+  const refund = { totalBase: 150, totalsBasis: 'GROSS', lines: [line('a', 120), line('b', 20), line(null, 10, 'shipping')] }
+  const own = allocateRefund(refund, refundOrderFacts(order))
+  assert.deepEqual(own.lines.map((share) => [share.amount.toString(), share.unconverted.toString()]), [['100', '0'], ['20', '0'], ['10', '0']])
+  // The same from excluding to including VAT.
+  const gross = allocateRefund({ totalBase: 130, totalsBasis: 'NET', lines: [line('a', 100), line('b', 20), line(null, 10, 'shipping')] }, refundOrderFacts(order), 'GROSS')
+  assert.deepEqual(gross.lines.map((share) => share.amount.toString()), ['120', '20', '10'])
+
+  // One line of unknown VAT is what is left of the order.
+  const one = allocateRefund({ ...refund, lines: [line('a', 120), line('b', 20), line(null, 10, 'sale')] }, refundOrderFacts(order))
+  assert.deepEqual(one.lines.map((share) => share.amount.toString()), ['100', '20', '10'])
+
+  // Two lines of unknown VAT, both goods: neither has a share, and together they are exact.
+  const goodsOnly = { ...order, totalBase: 140, shippingBase: 0, lines: lines.map((l) => ({ ...l, taxBase: null })) }
+  const two = { totalBase: 140, totalsBasis: 'GROSS', lines: [line('a', 120), line('b', 20)] }
+  const unknown = allocateRefund(two, refundOrderFacts(goodsOnly))
+  assert.deepEqual(unknown.lines.map((share) => [share.amount.toString(), share.unconverted.toString()]), [['0', '120'], ['0', '20']])
+  const split = splitRefund(two, refundOrderFacts(goodsOnly))
+  assert.equal(split.goods.toString(), '120')
+  assert.equal(split.unconverted.toString(), '0')
+
+  // Goods and shipping both unknown: nothing says how much of the credit is goods.
+  const blind = splitRefund(refund, refundOrderFacts({ ...order, lines: lines.map((l) => ({ ...l, taxBase: null })) }))
+  assert.equal(blind.goods.toString(), '0')
+  assert.equal(blind.unconverted.toString(), '150')
+
+  // Stored rates that do not add back to the order total are not used.
+  const off = allocateRefund(two, refundOrderFacts({ ...goodsOnly, lines: [{ ...lines[0]!, taxBase: 5 }, { ...lines[1]!, taxBase: 0 }] }))
+  assert.deepEqual(off.lines.map((share) => share.unconverted.toString()), ['120', '20'])
+})
+
+test('a refund of the whole order at one rate is shared out by value, as before', () => {
+  const order = { totalBase: 180, taxBase: 30, shippingBase: 0, fxRateToBase: 1, storeCreditForeign: 0, storeCreditAssessment: null, lines: [{ ...goods, id: 'a', taxBase: 20 }, { ...goods, id: 'b', totalBase: 50, taxBase: 10 }] }
+  const line = (totalBase: number) => ({ productId: 'p1', salesOrderLineId: null, totalBase, lineKind: 'sale' })
+  const whole = allocateRefund({ totalBase: 180, totalsBasis: 'GROSS', lines: [line(120), line(60)] }, refundOrderFacts(order))
+  assert.deepEqual(whole.lines.map((share) => share.amount.toString()), ['100', '50'])
+})
+
 test('a full refund of an order partly paid with store credit is converted: the credit is part of what was sold', () => {
-  const order = { totalBase: 70, taxBase: 20, fxRateToBase: 1, lines: [{ ...goods, id: 'goods', totalBase: 100 }], storeCreditForeign: 50, storeCreditAssessment: 'ASSESSED' }
+  const order = { totalBase: 70, taxBase: 20, shippingBase: 0, fxRateToBase: 1, lines: [{ ...goods, id: 'goods', totalBase: 100 }], storeCreditForeign: 50, storeCreditAssessment: 'ASSESSED' }
   const refund = { totalBase: 120, totalsBasis: 'GROSS', lines: [{ salesOrderLineId: 'goods', totalBase: 120, productId: null, lineKind: 'sale' }] }
   const split = splitRefund(refund, refundOrderFacts(order))
   assert.equal(split.goods.toString(), '100')
