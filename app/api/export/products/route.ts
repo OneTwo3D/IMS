@@ -101,8 +101,8 @@ export async function GET(req: Request) {
   const includeCostLayers = hasPermission(session.user.role, 'inventory.prices')
   const loadBatch = async (afterId: string | null) => {
     const batch = (await db.product.findMany({
-      // AND, not a spread: the selection has its own OR.
-      where: { AND: [...(selected ? [selected] : []), ...(afterId === null ? [] : [{ id: { gt: afterId } }])] },
+      // The selection goes under AND, so nothing in it can replace the id condition that moves the export forward.
+      where: { ...(afterId === null ? {} : { id: { gt: afterId } }), ...(selected ? { AND: [selected] } : {}) },
       include: includeCostLayers ? PRODUCT_INCLUDE_WITH_COSTS : BASE_PRODUCT_INCLUDE,
       orderBy: { id: 'asc' },
       take: EXPORT_BATCH_SIZE,
