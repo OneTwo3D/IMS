@@ -61,8 +61,9 @@ function blockHtml(block: EmailBlock, color: string, hosts: readonly string[]): 
     case 'heading':
       return `<h2 style="margin:22px 0 8px;color:#111111;font-size:15px;">${safe(block.text)}</h2>`
     case 'list':
-      return `<ul style="margin:0 0 14px;padding-left:20px;color:#333333;font-size:15px;line-height:1.6;">${block.items.map((item) => `<li>${safe(item)}</li>`).join('')}</ul>`
+      return `<ul style="margin:0 0 14px;padding-left:20px;color:#333333;font-size:15px;line-height:1.6;">${block.items.map((item) => `<li>${safe(item)}</li>`).join('')}</ul>` // wms-connector-boundary-ok: 2027-01-01: email markup around escaped values, names no connector
     case 'rows':
+      // wms-connector-boundary-ok: 2027-01-01: email markup around escaped values, names no connector
       return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;">${block.rows.map((row) => {
         const style = `padding:4px 0;font-size:15px;color:#333333;${row.strong ? 'font-weight:700;border-top:1px solid #dddddd;' : ''}`
         return `<tr><td style="${style}">${safe(row.label)}</td><td align="right" style="${style}padding-left:12px;white-space:nowrap;">${safe(row.value)}</td></tr>`
