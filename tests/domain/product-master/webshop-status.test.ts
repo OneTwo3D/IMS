@@ -72,3 +72,25 @@ test('a variation whose own status hides it says so', async () => {
   assert.deepEqual(reasons('DRAFT', 'ARCHIVED'), [{ code: 'archived', why: 'its own status in the IMS is Archived' }])
   assert.deepEqual(reasons('EOL', 'DRAFT'), [])
 })
+
+/**
+ * THE VARIATION CORRECTION SCRIPT (scripts/rederive-variation-statuses.ts) switches off in the shop what `wantedShopStatus` says to hide. The webshop
+ * hides every such variation too, also on a row not yet corrected. What the webshop hides beyond it sits under a parent that hides or covers it.
+ */
+test('the webshop hides every variation the shop switch-off names', async () => {
+  const { webshopStatus } = await import('@/lib/products/lifecycle')
+  const { effectiveStatus } = await import('@/lib/products/effective-status')
+  const { wantedShopStatus } = await import('@/lib/products/shop-status')
+  for (const own of Object.keys(TABLE) as (keyof typeof TABLE)[]) {
+    for (const parent of PARENTS) {
+      const shown = effectiveStatus(own, parent)
+      const hide = wantedShopStatus({ isVariation: true, own, shown, parentShown: parent, hiddenByIms: false }) === 'hide'
+      // The corrected row, and one saved before the rule, which still shows the parent's status.
+      for (const lifecycleStatus of [shown, parent]) {
+        const { hidden } = webshopStatus({ lifecycleStatus, ownLifecycleStatus: own })
+        if (hide) assert.notEqual(hidden, null, `own ${own}, parent ${parent}, stored ${lifecycleStatus}`)
+        else if (hidden !== null) assert.ok(['DRAFT', 'ARCHIVED', 'COMPONENT'].includes(parent), `own ${own}, parent ${parent}, stored ${lifecycleStatus}: hidden with no cover from the parent`)
+      }
+    }
+  }
+})

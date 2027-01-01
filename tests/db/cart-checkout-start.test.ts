@@ -373,6 +373,20 @@ test('starting a checkout', { skip }, async (t) => {
     started(await start(cart))
   })
 
+  await t.test('an archived kit inside a kit, or an archived part inside that one, leaves the outer kit no figure, here as on the IMS screens', async () => {
+    const { loadBundleAvailability } = await import('@/lib/products/bundle-availability')
+    for (const archive of ['kit', 'part'] as const) {
+      const part = await stocked(`deep-${archive}-part`, 9)
+      const inner = await kit(`deep-${archive}-inner`, [[part, '1']])
+      const outer = await kit(`deep-${archive}-outer`, [[inner, '1']], { salesPriceBase: '13.73' })
+      await db.product.update({ where: { id: archive === 'kit' ? inner : part }, data: { lifecycleStatus: 'ARCHIVED' } })
+      assert.equal(String((await loadBundleAvailability(db, [outer])).get(outer)!.available), '0')
+      const cart = await basket([{ productId: outer, quantity: 2 }])
+      assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: outer, available: '0', lineIndexes: [0] }], archive)
+      assert.equal((await checkouts(cart.id)).length, 0)
+    }
+  })
+
   /** A part with stock `n` in each warehouse named, and nowhere else. */
   const spread = async (name: string, at: [string, number][]) => {
     const id = await product(name, { salesPriceBase: '10.00' })
