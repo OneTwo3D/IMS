@@ -338,8 +338,9 @@ jobs:
             test-results/
           retention-days: 14
 
-  # The product editor's browser spec, in a job of its own so that it adds no time to the one above. It switches instance settings, so it lives in the
-  # wc-isolated project, whose configuration runs the whole chromium suite first: --no-deps keeps this to the sign-in and the one spec (one worker, in this order).
+  # The browser specs of the product editor and of the translation review screen, in a job of their own so that they add no time to the one above. They switch
+  # instance settings, so they live in the wc-isolated project, whose configuration runs the whole chromium suite first: --no-deps keeps this to the sign-in and
+  # the two specs. One worker (E2E_WORKERS) and no parallelism inside the project: each file switches on what it needs and clears it before the next starts.
   e2e-product-editor:
     needs: classify_changes
     if: needs.classify_changes.outputs.run_expensive == 'true'
@@ -393,11 +394,11 @@ jobs:
             playwright-${{ runner.os }}-
       - run: npx playwright install --with-deps chromium
       - run: mkdir -p "$PRODUCT_MEDIA_STORAGE_DIR"
-      - name: Run the product editor spec
+      - name: Run the product editor and translation specs
         env:
           NODE_OPTIONS: --import tsx
         # No trace: recording one on the retry hung every test for 30 s after it had ended, and left the trace files cut off.
-        run: npx playwright test auth.setup product-editor --project=setup --project=wc-isolated --no-deps --trace off
+        run: npx playwright test auth.setup product-editor product-translations --project=setup --project=wc-isolated --no-deps --trace off
       - name: Upload Playwright report
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
