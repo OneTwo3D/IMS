@@ -1,0 +1,45 @@
+# Customer emails and documents in the order's language
+
+What a customer reads from IMS, in English, German, French and Spanish.
+
+**Nothing here is in use yet.** The emails IMS sends and the PDFs it prints are unchanged: no route, job or email calls this code, and there is no setting for it.
+
+## Where it is
+
+| Part | Place |
+|---|---|
+| Texts (emails and document labels) | `lib/domain/shop-emails/messages/{en,de,fr,es}.json` |
+| Language choice, money, dates, country names | `lib/domain/shop-emails/locale.ts` |
+| Email kinds (one template each, listed in `templates/index.ts`) | `lib/domain/shop-emails/templates/` |
+| Email renderer: subject, HTML and plain text | `lib/domain/shop-emails/render.ts` |
+| Invoice and credit note: content, then PDF | `lib/domain/customer-documents/model.ts`, `render.ts` |
+| VAT sentences (**proposals, not approved**) | `lib/domain/customer-documents/vat-wording.ts` |
+
+## Rules
+
+- The caller passes the language (the order's `SalesOrder.language`). Empty or unknown reads as English.
+- German and Spanish address the customer informally, French formally.
+- A missing message key or value throws; it is never printed.
+- The renderers read no database and no setting. Shop name, legal footer, allowed link hosts and every figure are passed in.
+- Emails have no images and no tracking pixel. A link is written as given, and only to an allowed host.
+- A document does not work out VAT: it prints the figures it is given, and refuses figures that do not add up. UK VAT in another currency also needs the figures in pounds sterling.
+
+## Adding an email kind
+
+1. Add a template file in `templates/`.
+2. Add its message keys to all four message files.
+3. Add one line to `EMAIL_TEMPLATES` in `templates/index.ts`.
+
+## Samples
+
+```
+npx tsx scripts/customer-text-samples.ts --out <folder outside the repository>
+```
+
+Writes every email (HTML and text) and document (PDF) in the four languages, with an `index.html`. All data is invented.
+
+## Before any of it is used
+
+- The accountant approves the VAT sentences.
+- A native reader checks the German, French and Spanish texts.
+- The code that wires a document to an order must refuse the orders no invoice may be shown for (`lib/domain/accounting/store-credit-invoice-refusal.ts`).
