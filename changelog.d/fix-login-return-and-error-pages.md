@@ -1,0 +1,3 @@
+- fix: signing in (with or without a two-factor code) now returns you to the page you asked for, filters included, instead of always to the dashboard.
+- fix: an unknown address or a deleted record now shows "Page not found" inside the app with a button back to the section's list; an unknown `/api` address answers 404.
+- fix: the Activity page no longer fails to hydrate when a relative time or a large count renders differently in the browser than on the server; stock quantities on the product page are formatted the same way on both.

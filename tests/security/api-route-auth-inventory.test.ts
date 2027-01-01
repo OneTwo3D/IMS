@@ -38,6 +38,7 @@ test('public and internal routes document why they can be reached without a norm
 
 test('public-webhook policy entries are tracked for executable behavior coverage', () => {
   const routesWithBehaviorFixtures = new Set([
+    '/api/[...missing]',
     '/api/auth/[...nextauth]',
     '/api/health',
     '/api/invoices/[id]',

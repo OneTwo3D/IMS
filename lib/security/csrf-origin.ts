@@ -22,6 +22,8 @@ const EXEMPT_ACCESS: ReadonlySet<ApiRouteAccess> = new Set<ApiRouteAccess>([
 
 // Catch-all patterns (`[...nextauth]`) go last so a specific route such as /api/auth/totp is never read as one.
 const routeMatchers = Object.entries(apiRouteAuthPolicy)
+  // The 404 catch-all matches every path; counting it would make an unlisted route exempt instead of checked.
+  .filter(([pattern]) => pattern !== '/api/[...missing]')
   .sort(([a], [b]) => Number(a.includes('[...')) - Number(b.includes('[...')))
   .map(([pattern, entry]) => {
     const source = pattern

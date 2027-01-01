@@ -56,6 +56,8 @@ test('signed webhook, cron, shop HMAC and OAuth routes are exempt', async () => 
 
 test('every policy route that is not cookie-authenticated is exempt and every other one is checked', () => {
   for (const [pattern, entry] of Object.entries(apiRouteAuthPolicy)) {
+    // The 404 catch-all is deliberately left out of the matchers: it would otherwise exempt every unlisted path.
+    if (pattern === '/api/[...missing]') continue
     const concrete = pattern.replace(/\[\.\.\.[^\]]+\]/g, 'a/b').replace(/\[[^\]]+\]/g, 'x')
     assert.ok(resolveApiRouteAccess(concrete), `${pattern} resolves`)
     const exempt = ['public-webhook', 'cron-secret', 'xero-oauth', 'internal-dev-only', 'mobile-device'].includes(entry.access)
