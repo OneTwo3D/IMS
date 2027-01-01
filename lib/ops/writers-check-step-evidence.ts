@@ -156,7 +156,7 @@ export function bridgeAttestationReading(row: { attestedAt: Date; payload?: unkn
 /**
  * NATIVE_EMAIL_EXCLUSIVE: WooCommerce native customer e-mail and the IMS storefront e-mail switch are mutually exclusive, JUDGED PER E-MAIL: every e-mail kind
  * IMS replaces needs EXACTLY ONE sender. The IMS switch covers both the confirmation (WooCommerce's customer_processing_order) and the dispatched e-mail
- * (customer_completed_order), so with the switch ON each native one must be OFF (else a duplicate), and with it OFF each must be ON (else nobody sends that
+ * (customer_completed_order), and the refund e-mail (customer_refunded_order), so with the switch ON each native one must be OFF (else a duplicate), and with it OFF each must be ON (else nobody sends that
  * kind: a mixed state, such as processing off with completed on, is a violation, not a pass).
  * BEFORE STEP W (no live WooCommerce live-from: unset, unreadable or in the future) nothing is read from the store, but the IMS switch being ON is itself a
  * violation: it would start IMS e-mail to live customers beside WooCommerce's, and no phase before W requires this evidence, so it is reported in every phase.

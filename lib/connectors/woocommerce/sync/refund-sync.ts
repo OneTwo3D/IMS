@@ -1182,7 +1182,7 @@ export async function syncWcRefund(
         orderId: so.id, wcRefundId: wcRefund.id,
         // An amount that cannot be read is asked about on the case, not thrown on and fetched again for ever.
         amount: Number.isFinite(Number(statedAmount)) ? parseDecimalAbs(statedAmount) : toDecimal(0),
-        amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
+        amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created, paidAt: shopRefundInstant(wcRefund),
         ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
         park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
       })

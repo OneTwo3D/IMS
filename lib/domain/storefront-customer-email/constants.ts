@@ -6,11 +6,12 @@
  * missed e-mail (which can be re-sent) is the risk and a duplicate (which cannot be unsent) is not. The two must never both be on: `writers:check` in phase
  * P2-W reads the store's native e-mail settings against this switch (evidence NATIVE_EMAIL_EXCLUSIVE) and fails when both or neither send.
  *
- * ONE SWITCH, `storefront_customer_email_enabled`, DEFAULT OFF, for the four e-mails of a storefront order:
+ * ONE SWITCH, `storefront_customer_email_enabled`, DEFAULT OFF, for the five e-mails of a storefront order:
  *   order confirmation   queued when IMS imports the order               kind STOREFRONT_ORDER_CONFIRMATION     once per order
  *   dispatched           queued when the order reaches SHIPPED           kind SHIPMENT_DISPATCHED               once per order (the kind direct orders use)
  *   partial shipment     queued when ONE shipment of several despatches  kind STOREFRONT_PARTIAL_SHIPMENT:<id>   once per shipment
  *   delivered            queued when the order is marked DELIVERED       kind STOREFRONT_ORDER_DELIVERED        once per order
+ *   refund               queued when a refund is really PAID             kind STOREFRONT_REFUND:<refund id>      once per refund
  *
  * SINGLE SEND. Every kind is queued at most once per (kind, order): the existence check looks at ANY status of that kind and runs under the order row
  * lock, and the outbox's partial unique index backs it in the database. A row that ended FAILED (including an unknown outcome) is NOT queued again by
@@ -56,9 +57,22 @@ export function shipmentIdOfPartialKind(kind: string): string | null {
   return id.length > 0 ? id : null
 }
 
+export const STOREFRONT_REFUND_KIND_PREFIX = 'STOREFRONT_REFUND'
+
+export function storefrontRefundKind(refundId: string): string {
+  return `${STOREFRONT_REFUND_KIND_PREFIX}:${refundId}`
+}
+
+/** The refund id inside a refund kind, or null when the kind is not one. */
+export function refundIdOfRefundKind(kind: string): string | null {
+  if (!kind.startsWith(`${STOREFRONT_REFUND_KIND_PREFIX}:`)) return null
+  const id = kind.slice(STOREFRONT_REFUND_KIND_PREFIX.length + 1)
+  return id.length > 0 ? id : null
+}
+
 /** Kinds whose recipient is a storefront customer and whose single-send outcome is recorded on the order. */
 export function isStorefrontCustomerEmailKind(kind: string): boolean {
-  return kind === STOREFRONT_CONFIRMATION_KIND || kind === STOREFRONT_DELIVERED_KIND || shipmentIdOfPartialKind(kind) !== null
+  return kind === STOREFRONT_CONFIRMATION_KIND || kind === STOREFRONT_DELIVERED_KIND || shipmentIdOfPartialKind(kind) !== null || refundIdOfRefundKind(kind) !== null
 }
 
 /**
@@ -76,6 +90,51 @@ export const STOREFRONT_SHIPMENT_EMAIL_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
 export const STOREFRONT_DISPATCHED_MAX_AGE_MS = STOREFRONT_SHIPMENT_EMAIL_MAX_AGE_MS
 
 export type StorefrontEmailKindName = 'confirmation' | 'partial' | 'delivered'
+
+/** When the shop says it made a refund (`date_created_gmt` of a stored WooCommerce refund), or null. */
+export function shopPaidAt(payload: unknown): Date | null {
+  const raw = (payload as { date_created_gmt?: unknown } | null)?.date_created_gmt
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const at = new Date(`${raw.trim().replace(/Z$/, '')}Z`)
+  return Number.isNaN(at.getTime()) ? null : at
+}
+
+/** A refund paid longer ago than this is not announced (the same bound as the shipment e-mails). */
+export const STOREFRONT_REFUND_MAX_AGE_MS = STOREFRONT_SHIPMENT_EMAIL_MAX_AGE_MS
+
+export type RefundPaidFacts = {
+  deletedAt: Date | null
+  chargeback: boolean
+  paymentState: string | null
+  externalRefundId: number | null
+  shopRefundedAt: Date | null
+  settledAt: Date | null
+  settledBy: string | null
+}
+
+const DAY_STAMPED_ROUTES: ReadonlySet<string> = new Set(['WOOCOMMERCE', 'PROVIDER', 'BY_HAND'])
+
+/**
+ * IS THIS REFUND REALLY PAID? On a storefront order two things say so: the shop's own refund (an `externalRefundId`, imported or linked) and a recorded
+ * payment (`paymentState` SETTLED). A refund recorded in IMS with neither is money the shop still has to pay back ("Refund in WooCommerce"), and a
+ * waiting one is not paid whatever else it carries. A chargeback is money the payment provider took, not a refund the shop made.
+ */
+export function isRefundPaidToCustomer(refund: RefundPaidFacts): boolean {
+  if (refund.deletedAt || refund.chargeback || refund.paymentState === 'WAITING') return false
+  return refund.externalRefundId != null || refund.paymentState === 'SETTLED'
+}
+
+/**
+ * WHEN it was paid, or null when that is not known (then nothing is sent). `paidAt` is what the caller knows; else the shop's own time of its refund;
+ * else the recorded payment. A payment recorded by a person or a shop carries only a DAY (stored at noon), so it counts from the start of that day:
+ * on the switch-on day the customer is rather not mailed than mailed twice.
+ */
+export function refundPaidAt(refund: RefundPaidFacts, paidAt?: Date | null): Date | null {
+  if (paidAt) return paidAt
+  if (refund.shopRefundedAt) return refund.shopRefundedAt
+  if (!refund.settledAt) return null
+  return DAY_STAMPED_ROUTES.has(refund.settledBy ?? '') ? new Date(refund.settledAt.getTime() - 12 * 60 * 60 * 1000) : refund.settledAt
+}
 export type StorefrontEmailEligibilityInput = {
   kind: StorefrontEmailKindName
   settingValue: string | null

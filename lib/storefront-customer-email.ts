@@ -1,5 +1,5 @@
 /**
- * Customer e-mail for STOREFRONT orders, queued by IMS (o3d-zvec.24): order confirmation, partial shipment and delivered. (The "dispatched" e-mail is
+ * Customer e-mail for STOREFRONT orders, queued by IMS (o3d-zvec.24): order confirmation, partial shipment, delivered and refund. (The "dispatched" e-mail is
  * `lib/dispatch-email.ts`, which now also covers a storefront order when the switch is on.) The rules, the switch and the single-send contract are in
  * `lib/domain/storefront-customer-email/constants.ts`; this file is the database side. NOT 'use server': it cannot be called from the client.
  *
@@ -16,6 +16,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { isUndeliveredEmailCollision } from '@/lib/email-outbox'
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { isStorefrontCustomerEmailEnabled, readStorefrontCustomerEmailEnabledAt } from '@/lib/domain/storefront-customer-email/switch'
 import {
@@ -26,6 +27,10 @@ import {
   STOREFRONT_DELIVERED_KIND,
   evaluateStorefrontEmailEligibility,
   storefrontPartialKind,
+  storefrontRefundKind,
+  isRefundPaidToCustomer,
+  refundPaidAt,
+  STOREFRONT_REFUND_MAX_AGE_MS,
   type StorefrontEmailKindName,
 } from '@/lib/domain/storefront-customer-email/constants'
 
@@ -121,7 +126,7 @@ async function decideAndQueueUnderLock(tx: Prisma.TransactionClient, params: Ema
   return { queued: true, ref }
 }
 
-async function recordQueued(name: StorefrontEmailKindName, kind: string, orderId: string, ref: string): Promise<void> {
+async function recordQueued(name: StorefrontEmailKindName | 'refund', kind: string, orderId: string, ref: string): Promise<void> {
   await logActivity({
     entityType: 'SALES_ORDER',
     entityId: orderId,
@@ -241,7 +246,7 @@ export async function releaseStorefrontConfirmationOnPaid(orderId: string, optio
  * run of the same step (a despatch retry re-runs the partial-shipment and dispatched hooks and heals a crashed enqueue); otherwise the customer
  * misses this one e-mail and an operator can send it by hand.
  */
-async function recordQueueFailure(name: StorefrontEmailKindName, orderId: string, error: unknown): Promise<void> {
+async function recordQueueFailure(name: StorefrontEmailKindName | 'refund', orderId: string, error: unknown): Promise<void> {
   console.error(`Failed to queue storefront ${name} e-mail for order ${orderId}`, error)
   await logActivity({
     entityType: 'SALES_ORDER',
@@ -309,4 +314,64 @@ export async function queueStorefrontPartialShipmentEmailIfEligible(shipmentId: 
 /** After the order is marked DELIVERED. */
 export function queueStorefrontDeliveredEmailIfEligible(orderId: string): Promise<QueueResult> {
   return queueStorefrontEmail({ name: 'delivered', kind: STOREFRONT_DELIVERED_KIND, orderId })
+}
+
+/**
+ * THE REFUND E-MAIL, ONE PER REFUND, once the refund is really paid (`isRefundPaidToCustomer`). Every path that learns of a payment calls this: the
+ * refund follow-ups (a shop refund), the settlement of a waiting refund, and a person linking a shop refund to an IMS one; a payment provider is one
+ * more such caller. The kind carries the refund id, so a repeat or a second path finds the row and queues nothing. `paidAt` is the moment of payment
+ * where the caller knows it better than the refund row does. Never throws.
+ */
+export async function queueStorefrontRefundEmailIfEligible(refundId: string, options?: { paidAt?: Date | null }): Promise<QueueResult> {
+  let orderIdOfRefund: string | null = null
+  try {
+    if (!(await isStorefrontCustomerEmailEnabled())) return { queued: false, reason: 'disabled' }
+    const enabledAt = await readStorefrontCustomerEmailEnabledAt()
+    const owner = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { orderId: true } })
+    if (!owner) return { queued: false, reason: 'refund_not_found' }
+    const orderId = owner.orderId
+    orderIdOfRefund = orderId
+    const kind = storefrontRefundKind(refundId)
+
+    const outcome = await db.$transaction(async (tx): Promise<InTxOutcome> => {
+      await lockSalesOrder(tx, orderId)
+      const refund = await tx.salesOrderRefund.findUnique({
+        where: { id: refundId },
+        select: { deletedAt: true, chargeback: true, paymentState: true, externalRefundId: true, shopRefundedAt: true, settledAt: true, settledBy: true, totalForeign: true },
+      })
+      const order = await tx.salesOrder.findUnique({
+        where: { id: orderId },
+        select: { isQuote: true, erasedAt: true, customer: { select: { gdprAnonymisedAt: true } }, customerEmail: true, orderNumber: true, externalOrderNumber: true, _count: { select: { shoppingLinks: true } } },
+      })
+      if (!refund || !order) return { queued: false, reason: 'refund_not_found' }
+      if (order.erasedAt || order.customer?.gdprAnonymisedAt) return { queued: false, reason: 'recipient_erased' }
+      if (order._count.shoppingLinks <= 0) return { queued: false, reason: 'not_storefront_order' }
+      if (order.isQuote) return { queued: false, reason: 'quote' }
+      if (!order.customerEmail?.trim()) return { queued: false, reason: 'no_customer_email' }
+      if (await refundPaymentHold(tx, refundId) || !isRefundPaidToCustomer(refund)) return { queued: false, reason: 'not_paid' }
+      if (!(Number(refund.totalForeign) > 0)) return { queued: false, reason: 'nothing_paid' }
+      if (enabledAt === null) return { queued: false, reason: 'switch_time_unknown' }
+      const at = refundPaidAt(refund, options?.paidAt)
+      if (at === null) return { queued: false, reason: 'paid_time_unknown' }
+      if (at.getTime() < enabledAt.getTime()) return { queued: false, reason: 'before_switch_on' }
+      if (Date.now() - at.getTime() > STOREFRONT_REFUND_MAX_AGE_MS) return { queued: false, reason: 'too_old' }
+      // ANY status of this refund's kind counts, as for the other storefront e-mails: a FAILED row is not queued again automatically.
+      const existing = await tx.emailOutbox.findFirst({ where: { kind, referenceType: 'SalesOrder', referenceId: orderId }, select: { id: true } })
+      if (existing) return { queued: false, reason: 'already_queued' }
+      const ref = order.orderNumber ?? order.externalOrderNumber ?? orderId.slice(0, 8)
+      await tx.emailOutbox.create({
+        data: { kind, toEmail: order.customerEmail.trim().toLowerCase(), subject: `Your refund for order ${ref}`, html: 'queued', referenceType: 'SalesOrder', referenceId: orderId },
+      })
+      return { queued: true, ref }
+    })
+    if (!outcome.queued) return outcome
+
+    await recordQueued('refund', kind, orderId, outcome.ref)
+    return { queued: true }
+  } catch (error) {
+    if (isUndeliveredEmailCollision(error)) return { queued: false, reason: 'already_queued' }
+    if (orderIdOfRefund) await recordQueueFailure('refund', orderIdOfRefund, error)
+    else console.error(`Failed to queue storefront refund e-mail for refund ${refundId}`, error)
+    return { queued: false, reason: 'error' }
+  }
 }

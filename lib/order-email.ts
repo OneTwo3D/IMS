@@ -3,7 +3,10 @@ import { db } from '@/lib/db'
 import { EmailRecipientErasedError } from '@/lib/domain/erasure/email-recipient'
 import { assertNoStoreCreditInvoiceDocument } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { renderEmailHtml } from '@/lib/email-template'
-import { loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { loadCurrentCreditNotePdf, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
+import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
 import { isInvoiceDocumentPublishingEnabled } from '@/lib/domain/invoice-documents/publishing-switch'
 import { formatCountryDisplay } from '@/lib/countries'
 import {
@@ -32,6 +35,8 @@ import {
   STOREFRONT_CUSTOMER_EMAIL_DISABLED_REASON,
   STOREFRONT_DELIVERED_KIND,
   shipmentIdOfPartialKind,
+  isRefundPaidToCustomer,
+  refundIdOfRefundKind,
 } from '@/lib/domain/storefront-customer-email/constants'
 import { buildSalesQuoteEmail } from '@/lib/sales-quote-email'
 import { buildPurchaseOrderEmail, PURCHASE_ORDER_EMAIL_KIND, PURCHASE_ORDER_EMAIL_REFERENCE_TYPE } from '@/lib/purchase-order-email'
@@ -495,6 +500,64 @@ async function buildStorefrontDeliveredEmail(orderId: string): Promise<PreparedE
   return { to: so.customerEmail, subject, html, ...STOREFRONT_SINGLE_SEND }
 }
 
+/**
+ * THE REFUND E-MAIL (one per paid refund). Always the translated template: in the order's language with `customer_language_enabled` on, else English.
+ * It never carries the reason a person typed, nor a refund line's own text (a person may have typed that too): the items are named by the order's lines.
+ */
+async function buildStorefrontRefundEmail(orderId: string, refundId: string): Promise<PreparedEmail> {
+  await assertStorefrontEmailOn()
+  const refund = await db.salesOrderRefund.findUnique({
+    where: { id: refundId },
+    select: {
+      orderId: true, deletedAt: true, chargeback: true, paymentState: true, externalRefundId: true, shopRefundedAt: true, settledAt: true, settledBy: true,
+      creditNoteNumber: true, refundedViaGateway: true, storeCreditRefund: true, paidGrossForeign: true, statedGrossForeign: true, storefrontAmountForeign: true,
+      lines: { select: { salesOrderLineId: true, qty: true, lineKind: true } },
+      order: {
+        select: {
+          customerName: true, customerEmail: true, orderNumber: true, externalOrderNumber: true, language: true, currency: true, accountingInvoiceId: true,
+          _count: { select: { shoppingLinks: true } },
+          lines: { select: { id: true, description: true, customerDescription: true, sku: true } },
+        },
+      },
+    },
+  })
+  if (!refund || refund.orderId !== orderId) throw new Error('Refund not found on this order')
+  if (await refundPaymentHold(db, refundId) || !isRefundPaidToCustomer(refund)) throw new Error('The refund is not paid (or was deleted); no refund e-mail is sent')
+  const so = refund.order
+  if (so._count.shoppingLinks === 0) throw new Error('Order is not a storefront order; the refund e-mail is not sent')
+  if (!so.customerEmail) throw new Error('No customer email address')
+
+  // What was paid, VAT included: as recorded or as the shop stated it, else what the refund's lines come to. Unknown: the e-mail states no figure.
+  const recorded = refund.paidGrossForeign ?? refund.statedGrossForeign ?? refund.storefrontAmountForeign
+  const gross = recorded ?? await readRefundGrossForeign(db, refundId, await readPostedInvoiceTaxCodes(db, orderId, so.accountingInvoiceId))
+  const items = refund.lines.flatMap((line) => {
+    const ordered = so.lines.find((l) => l.id === line.salesOrderLineId)
+    return ordered && line.lineKind === 'sale' && Number(line.qty) > 0 ? itemsOf([{ ...ordered, qty: line.qty }]) : []
+  })
+
+  // The stored credit note, where the customer may see one and it is ready now; the e-mail never waits for it.
+  const creditNote = refund.creditNoteNumber && await isInvoiceDocumentPublishingEnabled() ? await loadCurrentCreditNotePdf(orderId, refundId) : null
+  const branding = await getBranding()
+  const language = await isCustomerLanguageEnabled() ? so.language : 'en'
+  const email = await renderCustomerEmail('refund', language, {
+    customerName: so.customerName,
+    orderNumber: so.orderNumber ?? so.externalOrderNumber ?? orderId.slice(0, 8),
+    currency: so.currency,
+    amount: gross != null && Number(gross) > 0 ? String(gross) : null,
+    items,
+    storeCredit: refund.storeCreditRefund,
+    // Said only where the money went back the way it came (through the payment service); a manual refund or store credit may not have.
+    toPaymentAccount: !refund.storeCreditRefund && (refund.refundedViaGateway === true || refund.settledBy === 'PROVIDER'),
+    attachedCreditNoteNumber: creditNote ? refund.creditNoteNumber : null,
+  }, branding)
+  return {
+    to: so.customerEmail,
+    ...email,
+    ...(creditNote ? { attachments: [{ filename: `CreditNote-${refund.creditNoteNumber!.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`, content: creditNote }] } : {}),
+    ...STOREFRONT_SINGLE_SEND,
+  }
+}
+
 export async function getSalesOrderConfirmationQueueData(orderId: string): Promise<QueueEmailData> {
   const so = await db.salesOrder.findUnique({
     where: { id: orderId },
@@ -551,6 +614,8 @@ export async function prepareQueuedEmail(kind: string, referenceType: string | n
   if (kind === STOREFRONT_DELIVERED_KIND) return buildStorefrontDeliveredEmail(referenceId)
   const partialShipmentId = shipmentIdOfPartialKind(kind)
   if (partialShipmentId !== null) return buildStorefrontPartialShipmentEmail(referenceId, partialShipmentId)
+  const refundId = refundIdOfRefundKind(kind)
+  if (refundId !== null) return buildStorefrontRefundEmail(referenceId, refundId)
   if (kind === 'SALES_QUOTE') return buildSalesQuoteEmail(referenceId) // SALES_QUOTE_EMAIL_KIND, spelled out so the document census sees the kind
   return null
 }

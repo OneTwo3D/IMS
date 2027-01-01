@@ -89,7 +89,7 @@ export const PHASE_OF_LIVE_STEP: Readonly<Record<LiveWriterStep, WritersCheckPha
  *   STOCK_DRIFT               a WooCommerce stock change not explained by an order or refund after the confirmation
  *   QOBLEX_XERO_STOPPED       the owner's confirmation (a WriterAttestation) that Qoblex's native Xero posting is stopped
  *   XEROOM_NOTE               Xeroom's order note is still on (the probe reads the option o3d_xeroom_order_note_off, which must be on at step X)
- *   NATIVE_EMAIL_EXCLUSIVE    WooCommerce's native customer e-mails (processing, completed) and IMS's storefront customer e-mail switch are mutually exclusive, JUDGED PER E-MAIL:
+ *   NATIVE_EMAIL_EXCLUSIVE    WooCommerce's native customer e-mails (processing, completed, refunded) and IMS's storefront customer e-mail switch are mutually exclusive, JUDGED PER E-MAIL:
  *                             each needs exactly one sender (not both on = duplicate, not both off = nobody sends). The IMS switch on before step W is flagged in every
  *                             phase. Read from the store's e-mail settings; a store that does not answer is `unreadable`
  */

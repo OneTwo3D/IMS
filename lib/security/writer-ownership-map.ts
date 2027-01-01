@@ -382,7 +382,7 @@ export const WRITER_OWNERSHIP_MAP = [
   row('customer-email', 'refund', { P1: 'woocommerce-native', P2: 'IMS' }, {
     step: 'woocommerce',
     obligationTime: 'not-applicable',
-    note: 'Mapped only. Owner ruling 2026-11-20 (d): IMS will send the refund / credit-note e-mail, replacing WooCommerce\'s customer_refunded_order, in a later slice behind the same switch. IMS has no writer for it yet, and NATIVE_EMAIL_EXCLUSIVE does not read customer_refunded_order until then.',
+    note: 'Mapped only (as despatch). Owner ruling 2026-11-20 (d): the refund e-mail (one per paid refund) is sent by WooCommerce (customer_refunded_order) in P1 and by IMS in P2, behind the step W switch `storefront_customer_email_enabled`; NATIVE_EMAIL_EXCLUSIVE reads the Woo e-mail as off.',
   }),
   row('customer-email', 'account-new', { P1: 'woocommerce-native', P2: 'woocommerce-native' }, {
     step: 'never',
