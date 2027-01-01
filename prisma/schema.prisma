@@ -7960,6 +7960,8 @@ model PrestartRefund {
   /// The user who closed it (no foreign key). Null when IMS closed it itself.
   closedByUserId      String?             @map("closed_by_user_id")
   closedAt            DateTime?           @map("closed_at")
+  /// Set when the shop no longer has the refund after goods were booked from it: nothing more is booked. Cleared if the shop has it again.
+  shopDeletedAt       DateTime?           @map("shop_deleted_at")
   createdAt           DateTime            @default(now()) @map("created_at")
 
   lines PrestartRefundLine[]

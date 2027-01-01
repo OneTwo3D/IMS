@@ -195,6 +195,9 @@ test('[db] a return is booked by a stock adjustment: movement, cost layer, booki
     const refused = await w.book(rec.id, [w.came(line, place.id)], extra)
     assert.match(refused.success ? 'booked' : refused.error, refusal)
   }
+  // Booked earlier on the counting day itself: only the date is known, so IMS cannot tell whether the count included it.
+  const countingDay = await w.book(rec.id, [w.came(line, place.id)], { returnDate: '2026-12-19' })
+  assert.match(countingDay.success ? 'booked' : countingDay.error, /cannot tell whether the opening stock count of 2026-12-19 already included .*"Already corrected".*stock adjustment.*"Goods booked in by hand"/)
   assert.equal((await w.movements(item.id)).length, 0)
 
   const done = await w.book(rec.id, [w.came(line, place.id)], { returnDate: '2026-12-27' })
@@ -321,6 +324,31 @@ test('[db] two order lines of one product: refunds are booked up to their sum, a
   assert.equal((await w.movements(other.id)).length, 0)
   const ticked = await w.book(blind.id, [{ ...w.came(blind.lines[0]!.id, place.id, '2'), quantityChecked: true }])
   assert.equal(ticked.success, true, JSON.stringify(ticked))
+})
+
+test('[db] the quantity of one order line is never the ceiling: a record with no order total asks for the check, unless another record of the goods has one', { skip }, async (t) => {
+  const w = await world(t)
+  const place = await w.warehouse()
+  const item = await w.product('A')
+  await w.layer(item.id, place.id, 1, '1')
+  // Order lines of 1 and 2; these records name one line each and were made without the order's total.
+  const line = { productId: item.id, sku: item.sku, limit: null }
+  const first = await w.record([{ ...line, qty: 1, ordered: 1 }])
+  const second = await w.record([{ ...line, qty: 2, ordered: 2 }])
+  const silent = await w.book(first.id, [w.came(first.lines[0]!.id, place.id, '1')])
+  assert.match(silent.success ? 'booked' : silent.error, /does not know how many/)
+  assert.equal((await w.actions.getPrestartRefundBookingForm(first.id))!.lines[0]!.limit, null)
+  assert.equal((await w.book(first.id, [{ ...w.came(first.lines[0]!.id, place.id, '1'), quantityChecked: true }])).success, true)
+  const rest = await w.book(second.id, [{ ...w.came(second.lines[0]!.id, place.id, '2'), quantityChecked: true }])
+  assert.equal(rest.success, true, JSON.stringify(rest))
+  assert.equal(await w.onHand(item.id, place.id), 3)
+
+  // A record that does hold the order's total supplies it, to the line and to its ceiling.
+  const order = `500${w.shopOrderId}`
+  const blind = await w.record([{ ...line, qty: 3, ordered: 1 }], { order })
+  await w.record([{ ...line, qty: 1, limit: 2 }], { order })
+  const over = await w.book(blind.id, [w.came(blind.lines[0]!.id, place.id, '3')])
+  assert.match(over.success ? 'booked' : over.error, /the order had 2 of this product/)
 })
 
 test('[db] a double submit and two people at once book once', { skip }, async (t) => {

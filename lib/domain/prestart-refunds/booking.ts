@@ -6,7 +6,7 @@ import { canAddStock } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { readDefaultReturnWarehouses } from '@/lib/domain/inventory/default-return-warehouse'
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { closePrestartRefundTask, lockShopRefund, PRESTART_REFUND_ACTION, PRESTART_REFUND_CLOSE_LABELS, PRESTART_REFUND_ENTITY } from './task'
+import { closePrestartRefundTask, lockShopRefund, PRESTART_REFUND_ACTION, PRESTART_REFUND_CLOSE_LABELS, PRESTART_REFUND_ENTITY, PRESTART_REFUND_OUTCOMES } from './task'
 
 /**
  * BOOKING THE GOODS OF A SHOP REFUND IMS COULD NOT BOOK BY ITSELF (switch `prestart_refund_booking_enabled`, off by default).
@@ -112,21 +112,21 @@ function lineProgress(kind: PrestartLineKind, refunded: Decimal, bookings: Reado
 const goodsKey = (line: { id: string; sku: string; productId: string | null }) => line.sku || line.productId || `line:${line.id}`
 
 type Amount = { toString(): string } | null
-type LimitLine = { id: string; sku: string; productId: string | null; orderedQuantity: Amount; orderQuantityLimit: Amount }
+type LimitLine = { id: string; sku: string; productId: string | null; orderQuantityLimit: Amount }
 
 /** The most of a line's goods its order had, from the line or another refund's record of the same goods. Null: not known. */
 function orderLimit(line: LimitLine, orderLines: readonly LimitLine[]): Decimal | null {
-  const stated = (row: LimitLine) => row.orderQuantityLimit ?? row.orderedQuantity
-  const own = stated(line)
+  // Never `orderedQuantity`: it is the quantity of ONE order line, and the order may have more of the product on others.
+  const own = line.orderQuantityLimit
   if (own !== null) return toDecimal(own.toString())
-  const others = orderLines.filter((row) => goodsKey(row) === goodsKey(line)).flatMap((row) => { const value = stated(row); return value === null ? [] : [toDecimal(value.toString())] })
+  const others = orderLines.filter((row) => goodsKey(row) === goodsKey(line)).flatMap((row) => (row.orderQuantityLimit === null ? [] : [toDecimal(row.orderQuantityLimit.toString())]))
   return others.length > 0 ? others.reduce((most, value) => (value.gt(most) ? value : most)) : null
 }
 
 const orderLinesOf = (client: Pick<Prisma.TransactionClient, 'prestartRefundLine'>, record: { connector: string; externalOrderId: string }) =>
   client.prestartRefundLine.findMany({
     where: { record: { connector: record.connector, externalOrderId: record.externalOrderId } },
-    select: { id: true, sku: true, productId: true, orderedQuantity: true, orderQuantityLimit: true, bookings: { select: { productId: true, quantity: true } } },
+    select: { id: true, sku: true, productId: true, orderQuantityLimit: true, bookings: { select: { productId: true, quantity: true } } },
   })
 
 const recordInclude = { lines: { orderBy: { lineNo: 'asc' as const }, include: { bookings: true } } }
@@ -147,10 +147,11 @@ const readTask = (client: Pick<Prisma.TransactionClient, 'refusedAction'>, shopR
 /** Why this record cannot be booked from here, or null. */
 async function bookingRefusal(
   client: Pick<Prisma.TransactionClient, 'shoppingOrderLink'>,
-  record: { state: string; connector: string; externalOrderId: string },
+  record: { state: string; shopDeletedAt: Date | null; connector: string; externalOrderId: string },
   task: TaskRow | null,
 ): Promise<string | null> {
   if (record.state !== 'OPEN' || !task || task.resolvedAt) return 'This task is closed. Nothing more can be booked from it.'
+  if (record.shopDeletedAt) return 'The refund no longer exists in the shop, so nothing more can be booked from it. Check what was booked (the stock history of the product names the order and refund), correct it with a stock adjustment if it is wrong, then close the task with its buttons on Sync > Exceptions.'
   if (task.gate === 'ORDER_NOT_HELD') return 'This order was not settled before IMS started: import the order instead of booking goods here.'
   if (task.gate !== 'ORDER_BEFORE_START') return 'IMS could not tell whether this order was sent before it started, so nothing can be booked here.'
   const link = await client.shoppingOrderLink.findUnique({
@@ -315,8 +316,12 @@ function externalReturn(input: PrestartBookingInput, facts: { saleSettledOn: Dat
   if (!at || Number.isNaN(at.getTime()) || at.toISOString().slice(0, 10) !== date) refuse('Enter the date of the Qoblex return.')
   if (date > businessDateYmd(facts.now)) refuse('The Qoblex return date is in the future.')
   if (facts.saleSettledOn && date < facts.saleSettledOn.toISOString().slice(0, 10)) refuse('The Qoblex return date is before the sale.')
-  // A return Qoblex booked before the opening stock was counted is already in that count.
-  if (facts.openingStockCutoff && date < businessDateYmd(facts.openingStockCutoff)) refuse('A return booked before the opening stock was counted is already in IMS. Close the task as already corrected.')
+  // A return Qoblex booked before the opening stock was counted is already in that count. Only its date is known, so the counting day itself is refused too.
+  const countedOn = facts.openingStockCutoff ? businessDateYmd(facts.openingStockCutoff) : null
+  if (countedOn && date < countedOn) refuse('A return booked before the opening stock was counted is already in IMS. Close the task as already corrected.')
+  if (countedOn && date === countedOn) {
+    refuse(`IMS cannot tell whether the opening stock count of ${countedOn} already included a return booked that day. Compare it with the count. If it was included, close the task on Sync > Exceptions with "${PRESTART_REFUND_OUTCOMES.ALREADY_CORRECTED}". If not, add it with a stock adjustment and close the task with "${PRESTART_REFUND_OUTCOMES.BOOKED_BY_HAND}".`)
+  }
   return { number, date }
 }
 

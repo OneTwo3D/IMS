@@ -419,11 +419,12 @@ async function sweepHistoricalRefunds(sweep: Sweep): Promise<boolean> {
 }
 
 /** Said on an open task whose refund is gone from the shop after goods were booked from it: IMS reverses nothing by itself. */
-const DELETED_AFTER_BOOKING = 'The shop has since deleted this refund. Goods are booked in from it: check that stock, and correct it by a stock adjustment if it is wrong.'
+const DELETED_AFTER_BOOKING = 'The shop has since deleted this refund. Goods are booked in from it and no more can be: check that stock, correct it by a stock adjustment if it is wrong, then close this task.'
 
 /**
  * An open task whose refund was deleted in the shop is closed as such, while nothing is booked from it (switch `prestart_refund_booking_enabled`; off: nothing
- * is read). With goods booked it stays open and says so. Only the shop's explicit "no such refund" on an order that still exists counts. A bounded batch per run.
+ * is read). With goods booked it stays open, says so, and its record is marked so that no more is booked; a refund the shop answers with again loses the mark.
+ * Only the shop's explicit "no such refund" on an order that still exists counts. A bounded batch per run.
  */
 async function closeDeletedRefundTasks(sweep: Sweep): Promise<boolean> {
   if (!(await readPrestartRefundBookingEnabled(db))) return true
@@ -438,12 +439,13 @@ async function closeDeletedRefundTasks(sweep: Sweep): Promise<boolean> {
     const done = await sweepItem(sweep, `refund ${task.entityId}`, async () => {
       const shopOrderId = textOr(intentRecord(task.intent).shopOrderId)
       if (!shopOrderId) return
-      if (await readShopRefund(shopOrderId, Number(task.entityId), sweep.signal)) return
+      if (await readShopRefund(shopOrderId, Number(task.entityId), sweep.signal)) return unmarkDeletedRefund(task.entityId, task.id)
       if (!(await readShopOrderIfThere(shopOrderId, sweep.signal))) return
       await db.$transaction(async (tx) => {
         // The booking holds the same lock, so what is booked cannot change under this check.
         await lockShopRefund(tx, task.entityId)
         if (await tx.prestartRefundBooking.count({ where: { line: { record: { connector: CONNECTOR, externalRefundId: task.entityId } } } })) {
+          await tx.prestartRefund.updateMany({ where: { connector: CONNECTOR, externalRefundId: task.entityId, state: 'OPEN', shopDeletedAt: null }, data: { shopDeletedAt: new Date() } })
           if (!task.detail?.includes(DELETED_AFTER_BOOKING)) {
             await tx.refusedAction.updateMany({ where: { id: task.id, resolvedAt: null }, data: { detail: `${task.detail ?? ''} ${DELETED_AFTER_BOOKING}`.trim() } })
           }
@@ -466,6 +468,20 @@ async function closeDeletedRefundTasks(sweep: Sweep): Promise<boolean> {
   }
   if (tasks.length < WC_PRESTART_REFUND_SWEEP_BATCH) await writeSetting(WC_PRESTART_REFUND_DELETED_CURSOR_KEY, '')
   return true
+}
+
+/** The shop answers with a refund marked as deleted (an earlier "no such refund" was wrong): take the mark and its warning off again. */
+async function unmarkDeletedRefund(shopRefundId: string, taskId: string): Promise<void> {
+  const marked = { connector: CONNECTOR, externalRefundId: shopRefundId, shopDeletedAt: { not: null } }
+  if ((await db.prestartRefund.count({ where: marked })) === 0) return
+  await db.$transaction(async (tx) => {
+    await lockShopRefund(tx, shopRefundId)
+    await tx.prestartRefund.updateMany({ where: marked, data: { shopDeletedAt: null } })
+    const task = await tx.refusedAction.findUnique({ where: { id: taskId }, select: { detail: true } })
+    if (task?.detail?.includes(DELETED_AFTER_BOOKING)) {
+      await tx.refusedAction.updateMany({ where: { id: taskId, resolvedAt: null }, data: { detail: task.detail.replace(DELETED_AFTER_BOOKING, '').trim() } })
+    }
+  })
 }
 
 export type PrestartRefundReadResult = {
