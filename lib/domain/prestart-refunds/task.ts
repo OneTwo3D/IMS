@@ -50,6 +50,8 @@ export type PrestartRefundFacts = {
   neverCompleted: boolean
   /** Set only for an order IMS holds as history. */
   salesOrderId?: string
+  /** The refund is left to this task: it is not recorded on the order. */
+  diverted?: boolean
 }
 
 /**
@@ -68,12 +70,14 @@ export function classifyPrestartRefund(input: { openingStockCutoff: Date | null;
 const BOOK_IF_OWED = 'Check whether the stock was already corrected; if goods came back and it was not, book them into stock by hand.'
 
 /** Fixed wording: what the task asks of the person. */
-export function describePrestartRefundTask(gate: PrestartRefundGate, facts: Pick<PrestartRefundFacts, 'neverCompleted' | 'salesOrderId'>, hasGiftCard = false): string {
+export function describePrestartRefundTask(gate: PrestartRefundGate, facts: Pick<PrestartRefundFacts, 'neverCompleted' | 'salesOrderId' | 'diverted'>, hasGiftCard = false): string {
   const text = gate === 'CUTOFF_MISSING'
     ? 'The opening-stock date is not recorded, so IMS cannot tell whether this order was sent before it started. Check the order before booking anything into stock.'
     : gate === 'ORDER_NOT_HELD'
       ? 'This order was not settled before IMS started, so it should be in IMS. Import the order instead of booking goods from this task, then check the refund on it. IMS closes this task once it holds the order with the refund recorded on it, unless it took the order in as history with no stock back.'
-      : facts.salesOrderId
+      : facts.diverted
+        ? 'IMS holds this order as history only, so the refund is not recorded on the order and IMS asks for no credit note. ' + BOOK_IF_OWED
+        : facts.salesOrderId
         ? 'IMS holds this order as history only. The refund is recorded on it, but the units were counted as cancelled before sending, so no stock came back. ' + BOOK_IF_OWED
         : 'This order was sent before IMS started, so IMS does not hold it. ' + BOOK_IF_OWED
   const sent = facts.neverCompleted ? `${text} The shop never marked this order as sent, so probably nothing needs to come back.` : text

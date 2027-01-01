@@ -535,6 +535,12 @@ export async function surfaceWcOrderDivergence(orderId: string, wcOrder: WcFullO
     if (recordable && !isOlderThanSeen(previousSeen, seen) && (previousSeen?.digest !== seen.digest || previousSeen?.at !== seen.at)) {
       await recordWcSeenLines(orderId, seen)
     }
+    // A refund of a historical order left to its task is never recorded as an IMS refund: it must not defer the comparison for ever.
+    const diverted = await db.prestartRefund.findMany({
+      where: { connector: 'woocommerce', externalOrderId: String(wcOrder.id), divertedAt: { not: null } },
+      select: { externalRefundId: true },
+    })
+    recordedExternalRefundIds.push(...diverted.map((row) => Number(row.externalRefundId)))
     const verdict = compareWcOrderWithIms(wcOrder, stored, { recordedExternalRefundIds, refundedQtyByLineId })
     if (verdict.kind === 'deferred') {
       // Remembered durably, so a run that sweeps no refunds (the poll) still repeats the comparison. A row already there keeps its age and attempt count.

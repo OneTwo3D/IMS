@@ -38,6 +38,7 @@ mock.module('@/lib/auth/server', {
     requirePermission: async () => ({ user: { id: actingUserId } }),
     requireFreshPermission: async () => ({ user: { id: actingUserId } }),
     freshAuthFailureResult: () => null,
+    requireInternalUser: async () => ({ user: { id: actingUserId, role: 'ADMIN' } }),
   },
 })
 let actingUserId: string | null = null
@@ -104,12 +105,14 @@ type Env = Awaited<ReturnType<typeof load>>
 let loaded: Promise<Env> | null = null
 const env = () => (loaded ??= load())
 
+const DIVERT = 'prestart_refund_divert_historical_enabled'
+const DIVERGENCE = 'wc_order_divergence_detection_enabled'
 const SETTINGS: Record<string, string> = {
   wc_initial_import_completed: 'true',
   wc_url: 'https://shop.example.com',
   wc_sync_order_statuses: JSON.stringify(['processing']),
 }
-const TOUCHED_KEYS = [...Object.keys(SETTINGS), 'wc_prestart_refund_tasks_enabled', 'wc_prestart_refund_read_cursor', 'wc_prestart_refund_read_last_run_at', 'wc_prestart_refund_historical_cursor']
+const TOUCHED_KEYS = [...Object.keys(SETTINGS), 'wc_prestart_refund_tasks_enabled', 'wc_prestart_refund_read_cursor', 'wc_prestart_refund_read_last_run_at', 'wc_prestart_refund_historical_cursor', DIVERT, DIVERGENCE]
 
 /** The settings and the opening-stock instant this test needs; everything it touched is put back afterwards. */
 async function world(t: { after: (fn: () => Promise<void>) => void }, options: { on?: boolean; cutoff?: string | null } = {}) {
@@ -741,4 +744,148 @@ test('[db] a refund deleted in the shop after a partial booking takes no more, u
   const closed = await w.actions.closePrestartRefundTaskAction((await state()).task.id, 'BOOKED_BY_HAND')
   assert.equal((closed as Any).success, true, JSON.stringify(closed))
   assert.deepEqual([(await state()).record.state, (await state()).record.closeOutcome], ['CLOSED', 'BOOKED_BY_HAND'])
+})
+
+/** Switched on after the world is made: the world's clean-up removes it. */
+const divertOn = (w: Awaited<ReturnType<typeof world>>) => w.db.setting.create({ data: { key: DIVERT, value: 'true' } })
+/** Nothing recorded on the order: no refund row (so no credit note owed), no ledger row, no movement. */
+async function assertNothingRecorded(w: Awaited<ReturnType<typeof world>>, orderId: string, productId: string) {
+  assert.equal(await w.db.salesOrderRefund.count({ where: { orderId } }), 0)
+  assert.equal(await w.db.accountingSyncLog.count({ where: { referenceId: orderId } }), 0)
+  assert.equal((await w.db.salesOrder.findUnique({ where: { id: orderId }, select: { refundStatus: true } })).refundStatus, 'NONE')
+  assert.equal(await w.db.stockMovement.count({ where: { productId } }), 0)
+}
+const divertedNotes = (w: Awaited<ReturnType<typeof world>>, orderId: string) => w.db.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: 'prestart_refund_diverted' } })
+
+test('[db] with the divert switch on, a refund of a historical order gets the task and record and nothing else, once over every delivery, and stays so', { skip }, async (t) => {
+  const w = await world(t)
+  await divertOn(w)
+  await actor(w, t)
+  const { product, importHeld } = await holding(w, t)
+  const { getShopRefundsLeftToTasks } = await import('../../app/actions/prestart-refunds')
+  const o = w.order({ refunds: [{ sku: product.sku }] })
+  const orderId = await importHeld(o)
+  const refund = o.refunds[0]!
+
+  const both = await Promise.all([w.syncWcRefund(o.id, refund as Any), w.syncWcRefund(o.id, refund as Any)])
+  assert.deepEqual(both.map((result) => result.outcome), ['handled-unapplied-terminal', 'handled-unapplied-terminal'], JSON.stringify(both))
+  await w.deliverRefundCreated(refund)
+  await w.deliverRefundResource(refund)
+  await assertNothingRecorded(w, orderId, product.id)
+  const [row] = await w.tasks(ids(o.refunds))
+  assert.deepEqual([row.gate, row.intent.salesOrderId, row.resolvedAt], ['ORDER_BEFORE_START', orderId, null])
+  assert.match(row.detail, /not recorded on the order/)
+  const [record] = await records(w, o.refunds)
+  assert.notEqual(record.divertedAt, null)
+  const notes = await divertedNotes(w, orderId)
+  assert.equal(notes.length, 1)
+  assert.match(notes[0].description, new RegExp(`Shop refund ${refund.id} \\(GBP 10\\.00\\).*not recorded as an IMS refund`))
+  // The switch itself: off by default, ADMIN, and only together with the tasks.
+  const { findSwitch } = await import('../../lib/domain/settings/system-switches')
+  const definition = findSwitch(w.prestart.PRESTART_REFUND_DIVERT_HISTORICAL_KEY)!
+  assert.deepEqual([w.prestart.PRESTART_REFUND_DIVERT_HISTORICAL_KEY, definition.defaultValue, definition.adminOnly, definition.requires?.map((row) => row.key)], [DIVERT, 'false', true, ['wc_prestart_refund_tasks_enabled']])
+  // The order-change comparison does not wait for a refund that will never be recorded on the order.
+  await w.db.setting.create({ data: { key: DIVERGENCE, value: 'true' } })
+  t.after(async () => {
+    await w.db.wcOrderDivergenceRecheck.deleteMany({ where: { orderId } })
+    await w.db.refusedAction.deleteMany({ where: { entityId: orderId } })
+  })
+  const { surfaceWcOrderDivergence } = await import('../../lib/connectors/woocommerce/sync/order-divergence')
+  await surfaceWcOrderDivergence(orderId, { ...o.payload, status: 'completed' })
+  assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), 0)
+  const shown = await getShopRefundsLeftToTasks(orderId)
+  assert.deepEqual(shown.map((entry) => [entry.recordId, entry.shopRefundId, entry.open]), [[record.id, String(refund.id), true]])
+
+  // Switched off again: a person may have booked the goods, so this refund is still not recorded.
+  await w.db.setting.deleteMany({ where: { key: DIVERT } })
+  assert.equal((await w.syncWcRefund(o.id, refund as Any)).outcome, 'handled-unapplied-terminal')
+  await assertNothingRecorded(w, orderId, product.id)
+})
+
+test('[db] a task raised before the order was held stays the one task when the order arrives as history and its refund is diverted', { skip }, async (t) => {
+  const w = await world(t)
+  await divertOn(w)
+  const { product, importHeld } = await holding(w, t)
+  const o = w.order({ refunds: [{ sku: product.sku }] })
+  await w.deliverRefundCreated(o.refunds[0])
+  assert.equal((await w.tasks(ids(o.refunds))).length, 1)
+  const orderId = await importHeld(o)
+  assert.equal((await w.syncWcRefund(o.id, o.refunds[0] as Any)).outcome, 'handled-unapplied-terminal')
+  await assertNothingRecorded(w, orderId, product.id)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 1)
+  assert.equal((await divertedNotes(w, orderId)).length, 1)
+})
+
+test('[db] the divert leaves every other refund as it was: task switch off, a despatch or cost on record, settled after the start, refunded before it, already recorded', { skip }, async (t) => {
+  const w = await world(t)
+  const { product, warehouse, importHeld } = await holding(w, t)
+  const applied = async (o: Any, orderId: string) => {
+    const result = await w.syncWcRefund(o.id, o.refunds[0] as Any)
+    assert.equal(result.outcome, 'applied', JSON.stringify(result))
+    assert.equal(await w.db.salesOrderRefund.count({ where: { orderId } }), 1)
+    assert.equal((await divertedNotes(w, orderId)).length, 0)
+  }
+  const make = async (input: Parameters<typeof w.order>[0] = {}) => {
+    const o = w.order({ ...input, refunds: [{ sku: product.sku, ...input.refunds?.[0] }] })
+    return { o, orderId: await importHeld(o) }
+  }
+
+  // Divert on but the task switch off: as before.
+  await divertOn(w)
+  await w.db.setting.deleteMany({ where: { key: 'wc_prestart_refund_tasks_enabled' } })
+  const noTasks = await make()
+  await applied(noTasks.o, noTasks.orderId)
+  await w.db.setting.create({ data: { key: 'wc_prestart_refund_tasks_enabled', value: 'true' } })
+  // Already recorded: left alone.
+  assert.equal((await w.syncWcRefund(noTasks.o.id, noTasks.o.refunds[0] as Any)).outcome, 'already-applied')
+
+  // The marker says history, a shipped shipment or a booked line cost says IMS despatched it.
+  const shipped = await make()
+  await w.db.shipment.create({ data: { orderId: shipped.orderId, warehouseId: warehouse.id, status: 'SHIPPED' } })
+  await applied(shipped.o, shipped.orderId)
+  const costed = await make()
+  await w.db.salesOrderLine.updateMany({ where: { orderId: costed.orderId }, data: { cogsBase: 1 } })
+  await applied(costed.o, costed.orderId)
+
+  // Refunded before the opening stock was counted: already in the count, not this route.
+  const early = await make({ refunds: [{ at: '2026-12-18T09:00:00' }] })
+  await applied(early.o, early.orderId)
+
+  // The shop says it was settled after the start: not a pre-start order, although IMS holds it as history.
+  const later = await make()
+  Object.assign(shop.orders.get(later.o.id), { date_completed_gmt: '2026-12-20T09:00:00', date_paid_gmt: '2026-12-20T09:00:00' })
+  await applied(later.o, later.orderId)
+})
+
+test('[db] a refund that cannot be left to its task is not recorded either, and the daily read does it later, as it does one that was never delivered', { skip }, async (t) => {
+  const w = await world(t)
+  await divertOn(w)
+  const { product, importHeld } = await holding(w, t)
+  const o = w.order({ refunds: [{ sku: product.sku }] })
+  const orderId = await importHeld(o)
+  shop.failPaths.add(`/orders/${o.id}`)
+  const failed = await w.syncWcRefund(o.id, o.refunds[0] as Any)
+  assert.equal(failed.outcome, 'retryable-failure', JSON.stringify(failed))
+  await assertNothingRecorded(w, orderId, product.id)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 0)
+
+  // The daily read has the order from its list; a refund read that fails keeps the read owed.
+  shop.failPaths.clear()
+  shop.failPaths.add(`/orders/${o.id}/refunds`)
+  const stillFailing = await nextDailyRead(w)
+  assert.ok(stillFailing!.errors.some((error) => error.startsWith(`order ${o.id}:`)), JSON.stringify(stillFailing))
+  assert.equal(await w.db.setting.findUnique({ where: { key: 'wc_prestart_refund_read_last_run_at' } }), null)
+  shop.failPaths.clear()
+  await nextDailyRead(w)
+  await assertNothingRecorded(w, orderId, product.id)
+  assert.equal((await w.tasks(ids(o.refunds))).length, 1)
+  assert.equal((await divertedNotes(w, orderId)).length, 1)
+
+  // Never delivered at all.
+  const silent = w.order({ refunds: [{ sku: product.sku }] })
+  const silentId = await importHeld(silent)
+  await w.db.setting.deleteMany({ where: { key: 'wc_prestart_refund_read_cursor' } })
+  await nextDailyRead(w)
+  await assertNothingRecorded(w, silentId, product.id)
+  assert.equal((await w.tasks(ids(silent.refunds))).length, 1)
 })

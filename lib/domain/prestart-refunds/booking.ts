@@ -20,7 +20,8 @@ import { closePrestartRefundTask, lockShopRefund, PRESTART_REFUND_ACTION, PRESTA
  * against the shop order.
  *
  * ONCE ONLY. One transaction under the order's and the refund's advisory locks: the booking rows are read, the ceilings are checked, and the movements
- * and booking rows are written together. A repeated submission is recognised by its token.
+ * and booking rows are written together. A repeated submission is recognised by its token and answers with what that submission booked, so the caller's
+ * follow-ups (backorders, shop stock) still run when the first attempt stopped after its commit; they are safe to run twice.
  */
 
 export const PRESTART_REFUND_BOOKING_SETTING_KEY = 'prestart_refund_booking_enabled'
@@ -207,7 +208,10 @@ export type PrestartBookingForm = {
     ordered: string | null
     /** The most of this product the order had, over all its lines: what can be booked. Null: not known, so the person confirms. */
     limit: string | null
-    booked: string
+    /** Units of the line booked so far (0 for a kit line, which is answered once). */
+    bookedUnits: number
+    /** What is booked so far, in words: a kit's parts are listed, never summed (they are not kits). */
+    progress: string
     done: boolean
     items: Array<{ productId: string; label: string; quantity: string; costs: Record<string, string | null> }>
   }>
@@ -234,6 +238,13 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
     const shape = await lineShape(db, line)
     const refunded = toDecimal(line.refundedQuantity.toString())
     const { booked, done } = lineProgress(shape.kind, refunded, line.bookings)
+    let progress = `booked ${booked.toString()}`
+    if (shape.kind === 'kit') {
+      const parts = new Map<string, Decimal>()
+      for (const row of line.bookings) parts.set(row.productId, toDecimal(row.quantity.toString()).plus(parts.get(row.productId) ?? 0))
+      const named = parts.size === 0 ? [] : await db.product.findMany({ where: { id: { in: [...parts.keys()] } }, select: { id: true, sku: true }, orderBy: { sku: 'asc' } })
+      progress = named.length === 0 ? 'no parts booked' : `parts booked: ${named.map((row) => `${parts.get(row.id)!.toString()} x ${row.sku}`).join(', ')}`
+    }
     const items: PrestartBookingForm['lines'][number]['items'] = []
     for (const item of shape.items) {
       productIds.add(item.productId)
@@ -251,7 +262,8 @@ export async function loadPrestartRefundBookingForm(db: PrismaClient, recordId: 
       refunded: refunded.toString(),
       ordered: line.orderedQuantity?.toString() ?? null,
       limit: orderLimit(line, orderLines, goods)?.toString() ?? null,
-      booked: booked.toString(),
+      bookedUnits: shape.kind === 'kit' ? 0 : booked.toNumber(),
+      progress,
       done,
       items,
     })
@@ -313,8 +325,11 @@ export type PrestartBookingInput = {
   lines: Array<{ lineId: string; answer: PrestartLineAnswer; keepOpen?: boolean; quantityChecked?: boolean; items?: PrestartBookingItemInput[] }>
 }
 
+/** One stock addition of a submission: what the follow-ups of a stock adjustment need. */
+export type PrestartBookedItem = { productId: string; warehouseId: string; warehouseName: string; quantity: number }
+
 export type PrestartBookingResult =
-  | { success: true; replayed: boolean; closed: boolean; booked: Array<{ productId: string; warehouseId: string; warehouseName: string; quantity: number }> }
+  | { success: true; replayed: boolean; closed: boolean; booked: PrestartBookedItem[] }
   | { success: false; error: string }
 
 class BookingRefused extends Error {}
@@ -374,7 +389,10 @@ export async function bookPrestartRefund(
         where: { entityType: 'SYNC', entityId: head.externalRefundId, action: PRESTART_REFUND_BOOKED_ACTION, metadata: { path: ['submission'], equals: token } },
         select: { metadata: true },
       })
-      if (repeat) return { success: true, replayed: true, closed: (repeat.metadata as { closed?: boolean }).closed === true, booked: [] }
+      if (repeat) {
+        const saved = repeat.metadata as { closed?: boolean; booked?: PrestartBookedItem[] }
+        return { success: true, replayed: true, closed: saved.closed === true, booked: saved.booked ?? [] }
+      }
 
       const record = await tx.prestartRefund.findUniqueOrThrow({ where: { id: input.recordId }, include: recordInclude })
       const task = await readTask(tx, record.externalRefundId)
@@ -496,7 +514,7 @@ export async function bookPrestartRefund(
 
       // One order of stock-level locks for every booking.
       planned.sort((a, b) => `${a.productId}/${a.warehouseId}`.localeCompare(`${b.productId}/${b.warehouseId}`))
-      const booked: Extract<PrestartBookingResult, { success: true }>['booked'] = []
+      const booked: PrestartBookedItem[] = []
       for (const item of planned) {
         const applied = await applyStockAdjustment({
           tx,
@@ -559,7 +577,7 @@ export async function bookPrestartRefund(
         action: PRESTART_REFUND_BOOKED_ACTION,
         tag: 'stock',
         description: `Saved the goods answer for shop refund ${record.externalRefundId} (order ${record.externalOrderNumber}): ${planned.length} stock booking(s).`,
-        metadata: { submission: token, closed, answers: answered, ...(returned ? { externalReturnNumber: returned.number, returnDate: returned.date } : {}) },
+        metadata: { submission: token, closed, booked, answers: answered, ...(returned ? { externalReturnNumber: returned.number, returnDate: returned.date } : {}) },
       })
       return { success: true, replayed: false, closed, booked }
     }, TX_OPTIONS)
