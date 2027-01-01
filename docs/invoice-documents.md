@@ -144,3 +144,8 @@ approval: do not switch on before it.
 **Before switching on.** The `invoice_documents` cron and its sweep floor must be set, or invoices another system posted are made only when
 someone asks. **Before rolling back** to a release without the switch, turn that cron off, blank `invoice_documents_sweep_floor` and switch
 `invoice_documents_lazy_fetch_enabled` off: the older release does not know the mark and its recheck would put Xero's PDF in place of IMS's.
+
+**Erased customers.** An issued IMS invoice is a statutory record, kept like the stored Xero PDFs: the erasure does not touch the stored PDF or the
+facts it was rendered from (retention: six years). After an erasure IMS keeps that version as issued, whatever the order or the entry then says;
+a missing or damaged file is rendered again from the stored facts only. A voided or deleted entry still withdraws it. If the customer was erased
+before IMS had made the invoice, none is made: the activity log says so once and nothing is retried.

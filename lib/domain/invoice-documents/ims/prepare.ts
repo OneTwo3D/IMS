@@ -25,9 +25,11 @@ export type ImsDocumentFacts = { ledgerKey: string; input: CustomerDocumentInput
 export type ImsPreparation =
   /** The stored version still states the entry and the order, and its file is intact. */
   | { kind: 'unchanged' }
-  | { kind: 'render'; bytes: Buffer; facts: ImsDocumentFacts; language: string | null; fingerprint: string }
+  | { kind: 'render'; bytes: Buffer; facts: ImsDocumentFacts; language: string | null; fingerprint: string; /** A re-render of what was frozen, for an erased customer. */ afterErasure?: true }
   /** The ledger's figures and IMS's differ, or the entry cannot be stated: store nothing, a person looks. */
   | { kind: 'refused'; reason: string }
+  /** The customer was erased and IMS holds no version of its own: none is ever made from the anonymised order. */
+  | { kind: 'erased-without-document' }
   /** Nothing can be decided now (the tax-rate list is not readable). */
   | { kind: 'wait'; reason: string }
 
@@ -37,6 +39,7 @@ async function loadOrder(orderId: string) {
     select: {
       ...IMS_ORDER_EVIDENCE_SELECT,
       paidAt: true,
+      erasedAt: true, customer: { select: { gdprAnonymisedAt: true } },
       euVatRegime: true, euVatLineAccount: true, euVatRegimeBasis: true,
       lines: { select: { sku: true, description: true, customerDescription: true }, orderBy: { id: 'asc' } },
     },
@@ -69,14 +72,35 @@ async function loadSeller(): Promise<{ seller: CustomerDocumentInput['seller']; 
   }
 }
 
+type CurrentImsVersion = { facts: unknown; evidenceKey: string | null; fileIntact: boolean; withdrawn: boolean }
+
+/**
+ * AFTER AN ERASURE THE ISSUED INVOICE STAYS AS IT WAS ISSUED: it is the statutory record, and the order no longer names the buyer. Nothing is
+ * read from the order. A missing or damaged file is rendered again from exactly what was frozen; without a frozen version there is no invoice.
+ */
+async function prepareAfterErasure(current: CurrentImsVersion | null, document: PostedLedgerDocument, fallbackKey: () => string): Promise<ImsPreparation> {
+  const stored = current?.facts as ImsDocumentFacts | null | undefined
+  if (!current || !stored) return { kind: 'erased-without-document' }
+  // A withdrawn version is served again only for the very entry it was made from.
+  if (current.withdrawn ? stored.ledgerKey !== ledgerDocumentKey(document) : current.fileIntact) return { kind: 'unchanged' }
+  const { look } = await loadSeller()
+  try {
+    const bytes = await renderCustomerDocumentPdf(stored.input, look)
+    return { kind: 'render', bytes, facts: stored, language: stored.input.language ?? null, fingerprint: current.evidenceKey ?? fallbackKey(), afterErasure: true }
+  } catch (error) {
+    return { kind: 'refused', reason: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 export async function prepareImsInvoice(params: {
   orderId: string
   document: PostedLedgerDocument
   /** The stored current version when IMS made it, with whether its file is intact. */
-  current: { facts: unknown; evidenceKey: string | null; fileIntact: boolean; withdrawn: boolean } | null
+  current: CurrentImsVersion | null
   readRates: () => Promise<LedgerTaxRatesRead>
 }): Promise<ImsPreparation> {
   const order = await loadOrder(params.orderId)
+  if (order.erasedAt || order.customer?.gdprAnonymisedAt) return prepareAfterErasure(params.current, params.document, () => imsEvidenceFingerprint(order, null))
   if (storeCreditBlock(order)) return { kind: 'refused', reason: 'the order carries store credit (or is held for store-credit review), so IMS renders no invoice for it' }
   const gross = expectedInvoiceGross(order)
   if (!gross.ok) return { kind: 'refused', reason: gross.reason }

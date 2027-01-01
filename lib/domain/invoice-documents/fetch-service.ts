@@ -37,6 +37,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { INVOICE_DOCUMENT_PROMOTION_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
 
 import { db } from '@/lib/db'
+import { orderIsErasedInTx } from '@/lib/domain/erasure/order-state'
 import { logActivity } from '@/lib/activity-log'
 import { invoiceDocumentStoredPath, loadInvoiceDocumentFile, saveInvoiceDocumentFile } from '@/lib/invoice-pdf'
 import type { PostedDocumentRead } from '@/lib/connectors/xero/posted-document-read'
@@ -96,7 +97,8 @@ export type EnsureInvoiceDocumentOutcome =
   | { status: 'busy' }
   | { status: 'waiting'; reason: string }
   | { status: 'needs-attention'; reason: string }
-  | { status: 'not-applicable'; reason: string }
+  /** `final`: there will never be a document, so whatever waits for this one is not retried. */
+  | { status: 'not-applicable'; reason: string; final?: true }
   | { status: 'failed'; reason: string; stop: boolean }
 
 export function invoiceDocumentSubjectKey(orderId: string, kind: InvoiceDocumentKindName, refundId?: string | null): string {
@@ -301,7 +303,7 @@ async function ensureUnderLease(
   }
   const existingCurrent = await db.salesOrderInvoiceDocument.findFirst({
     where: { orderId: input.orderId, kind: input.kind, refundId: input.refundId ?? null, supersededAt: null },
-    select: { id: true, source: true, sha256: true, facts: true, evidenceKey: true, withdrawnAt: true, documentNumber: true },
+    select: { id: true, source: true, externalDocumentId: true, sha256: true, facts: true, evidenceKey: true, withdrawnAt: true, documentNumber: true },
   })
   // Who makes this PDF. Credit notes are the ledger's.
   let makesOwn = input.kind === 'INVOICE' && (await resolveInvoicePdfSource(input.orderId)) === 'IMS'
@@ -369,12 +371,24 @@ async function ensureUnderLease(
 
   if (grossUnderivable) return needsAttention(`${label}: ${grossUnderivable}`)
 
+  // AN ERASED CUSTOMER (ims/prepare.ts): an issued IMS invoice is kept as it is, and none is ever made from the anonymised order.
+  const erased = makesOwn && await orderIsErasedInTx(db, input.orderId)
+  const refusedAfterErasure = async (): Promise<EnsureInvoiceDocumentOutcome> => {
+    const reason = `${label}: the customer's personal data was erased before IMS had made this invoice, so none is made from the anonymised order`
+    await recordState(input, subjectKey, token, { status: 'DONE', error: reason, nextAttemptAt: null, attempted: true }, now)
+    if (state?.lastError !== reason) await escalate(input, reason, 'made')
+    return { status: 'not-applicable', reason, final: true }
+  }
+  if (erased && existingCurrent?.source !== 'IMS') return refusedAfterErasure()
+
   // The entry: the one IMS posted (named by its id), or the one found under the number and shown to be this order's.
   let claim: DocumentClaim
   let connection: RequiredXeroConnection | undefined
   let matched: string[] = ['ledger-id']
-  if (makesOwn && order.accountingInvoiceId) {
-    claim = { documentId: order.accountingInvoiceId, documentNumber: number, status: 'UNKNOWN' }
+  // After an erasure the ledger's customer no longer matches the order's, so the entry already recorded on the version is read by its id.
+  const knownId = erased ? existingCurrent!.externalDocumentId : order.accountingInvoiceId
+  if (makesOwn && knownId) {
+    claim = { documentId: knownId, documentNumber: number, status: 'UNKNOWN' }
   } else {
     const lookup = input.kind === 'INVOICE' ? await deps.lookupInvoiceClaims(number) : await deps.lookupCreditNoteClaims(number)
     if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
@@ -410,6 +424,8 @@ async function ensureUnderLease(
   let fingerprint = fingerprintAtStart
   /** What only an IMS-made version carries. */
   let own: { source: 'IMS'; language: string | null; facts: ImsDocumentFacts } | null = null
+  /** The version is a re-render of frozen facts for an erased customer: the order is not what it is checked against. */
+  let keptAfterErasure = false
 
   if (makesOwn) {
     if (!deps.readPostedInvoice || !deps.readLedgerTaxRates) return defer(`${label}: IMS cannot read the posted entry here`, 'failed')
@@ -437,6 +453,7 @@ async function ensureUnderLease(
       : null
     const prepared = await prepareImsInvoice({ orderId: input.orderId, document: read.document, current, readRates: deps.readLedgerTaxRates })
     if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
+    if (prepared.kind === 'erased-without-document') return refusedAfterErasure()
     if (prepared.kind === 'wait') return defer(`${label}: ${prepared.reason}`, 'waiting')
     if (prepared.kind === 'refused') return conflictNeedsAttention(`${label}: ${prepared.reason}`)
     if (prepared.kind === 'unchanged') {
@@ -448,6 +465,7 @@ async function ensureUnderLease(
     documentNumber = read.document.number
     fingerprint = prepared.fingerprint
     own = { source: 'IMS', language: prepared.language, facts: prepared.facts }
+    keptAfterErasure = prepared.afterErasure === true
   } else {
     // The download is built from the connection that answered the lookup (a change refuses it before it is sent)...
     const download = await deps.downloadPdf(input.kind, claim.documentId, connection)
@@ -506,7 +524,9 @@ async function ensureUnderLease(
     }
     if (!nowOrder || orderEvidenceKey(nowOrder, nowCreditNote) !== evidenceKeyAtStart) return { kind: 'order-changed' as const }
     // An IMS document also prints the language and addresses it was rendered with.
-    if (own && imsEvidenceFingerprint(await tx.salesOrder.findUniqueOrThrow({ where: { id: input.orderId }, select: IMS_ORDER_EVIDENCE_SELECT }), nowCreditNote) !== fingerprint) {
+    // An erasure that committed after the order was read wins too: the share lock above keeps a later one out until this commits.
+    if (own && !keptAfterErasure && (await orderIsErasedInTx(tx, input.orderId)
+      || imsEvidenceFingerprint(await tx.salesOrder.findUniqueOrThrow({ where: { id: input.orderId }, select: IMS_ORDER_EVIDENCE_SELECT }), nowCreditNote) !== fingerprint)) {
       return { kind: 'order-changed' as const }
     }
     // AND THE NUMBER IS STILL ONLY THIS ORDER'S: another order may have been given it since the uniqueness check at the start.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -199,6 +199,92 @@ test('with the switch off, and for an invoice posted before the start, the ledge
     await withSwitch(s.db, new Date(Date.now() + DAY), async () => {
       assert.equal(await s.source.resolveInvoicePdfSource(seeded.orderId), 'LEDGER')
       assert.equal(await s.db.invoiceDocumentFetchState.count({ where: { orderId: seeded.orderId } }), 0)
+    })
+  } finally {
+    await cleanup(s.db, seeded.orderId)
+  }
+})
+
+// ── Erased customers ─────────────────────────────────────────────────────────────
+
+/** What the erasure does to the order (lib/domain/erasure/erase-personal-data.ts). It does not touch the stored documents. */
+const erase = (db: Setup['db'], orderId: string) => db.salesOrder.update({
+  where: { id: orderId },
+  data: { customerName: '[erased]', billingAddress: Prisma.JsonNull, shippingAddress: Prisma.JsonNull, customerVatNumber: null, erasedAt: new Date() },
+})
+
+const storedFile = (storedPath: string) => path.join(process.env.INVOICE_PDF_STORAGE_DIR!, storedPath.replace(/^invoice-pdfs\//, ''))
+
+test('after an erasure the issued invoice is kept as issued, still served, and a damaged file is rendered again from the frozen facts', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  try {
+    await withSwitch(s.db, new Date(Date.now() - DAY), async () => {
+      assert.equal((await ensure(s, seeded.orderId, imsDeps(() => entry(seeded)))).status, 'stored')
+      const [issued] = await versions(s.db, seeded.orderId)
+      const bytes = readFileSync(storedFile(issued.storedPath))
+      // Posted by another system from here on: the entry is then found by what the version recorded, not by a lookup that compares names.
+      await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { accountingInvoiceId: null } })
+      await erase(s.db, seeded.orderId)
+      assert.deepEqual(await s.current.loadCurrentInvoicePdf(seeded.orderId), bytes, 'an erasure is not a correction of the order')
+
+      const amended = () => entry(seeded, { lines: [{ ...entry(seeded).lines[0], description: 'Widget, revised' }] })
+      const again = await ensure(s, seeded.orderId, imsDeps(amended))
+      assert.equal(again.status === 'stored' && again.created, false, JSON.stringify(again))
+      assert.equal((await versions(s.db, seeded.orderId)).length, 1, 'no invoice to an anonymised buyer replaces the record')
+
+      writeFileSync(storedFile(issued.storedPath), 'damaged')
+      const repaired = await ensure(s, seeded.orderId, imsDeps(amended, '0.25'))
+      assert.equal(repaired.status, 'stored', JSON.stringify(repaired))
+      const rows = await versions(s.db, seeded.orderId)
+      assert.equal(rows.length, 1)
+      assert.deepEqual(rows[0].facts, issued.facts)
+      assert.deepEqual(await s.current.loadCurrentInvoicePdf(seeded.orderId), bytes)
+    })
+  } finally {
+    await cleanup(s.db, seeded.orderId)
+  }
+})
+
+test('a customer erased before the invoice was made gets none: refused once, with the reason, and not retried', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  const customer = await s.db.customer.create({ data: { firstName: 'Example', gdprAnonymisedAt: new Date() }, select: { id: true } })
+  try {
+    await withSwitch(s.db, new Date(Date.now() - DAY), async () => {
+      await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { customerId: customer.id } })
+      const { makeImsInvoiceDocument } = await import('../../lib/domain/invoice-documents/ims/after-posting')
+      const noRead = { ...imsDeps(() => entry(seeded)), readPostedInvoice: async (): Promise<never> => { throw new Error('nothing is read for a refusal') } }
+      const outcome = await ensure(s, seeded.orderId, noRead)
+      assert.equal(outcome.status, 'not-applicable', JSON.stringify(outcome))
+      assert.match(outcome.status === 'not-applicable' ? outcome.reason : '', /erased before IMS had made this invoice/)
+      assert.deepEqual(await makeImsInvoiceDocument(seeded.orderId, noRead), { success: true }, 'the posting follow-up is not retried')
+      const state = await s.db.invoiceDocumentFetchState.findFirstOrThrow({ where: { orderId: seeded.orderId } })
+      assert.deepEqual([state.status, state.nextAttemptAt], ['DONE', null])
+      assert.equal(await s.db.activityLog.count({ where: { entityId: seeded.orderId, action: 'invoice_document_needs_attention' } }), 1)
+      assert.equal((await versions(s.db, seeded.orderId)).length, 0)
+    })
+  } finally {
+    await cleanup(s.db, seeded.orderId)
+    await s.db.customer.delete({ where: { id: customer.id } })
+  }
+})
+
+test('an erasure that lands between reading the order and storing the document wins', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  try {
+    await withSwitch(s.db, new Date(Date.now() - DAY), async () => {
+      const deps = imsDeps(() => entry(seeded))
+      const readRates = deps.readLedgerTaxRates!
+      // Only the mark: nothing else the document is compared by changes, so only reading the mark can stop it.
+      deps.readLedgerTaxRates = async () => {
+        await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { erasedAt: new Date() } })
+        return readRates()
+      }
+      const outcome = await ensure(s, seeded.orderId, deps)
+      assert.equal(outcome.status, 'failed', JSON.stringify(outcome))
+      assert.equal((await versions(s.db, seeded.orderId)).length, 0)
     })
   } finally {
     await cleanup(s.db, seeded.orderId)

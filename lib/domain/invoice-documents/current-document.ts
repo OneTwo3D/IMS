@@ -31,7 +31,9 @@ async function markDue(orderId: string): Promise<void> {
 async function orderChangedSince(orderId: string, current: { source: string; evidenceKey: string | null; order: Parameters<typeof orderEvidenceFingerprint>[0] }): Promise<boolean> {
   if (!current.evidenceKey) return false
   if (current.source !== 'IMS') return current.evidenceKey !== orderEvidenceFingerprint(current.order, null)
-  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: IMS_ORDER_EVIDENCE_SELECT })
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { ...IMS_ORDER_EVIDENCE_SELECT, erasedAt: true, customer: { select: { gdprAnonymisedAt: true } } } })
+  // AN ERASURE IS NOT A CORRECTION of the order: the issued invoice stays as issued.
+  if (order.erasedAt || order.customer?.gdprAnonymisedAt) return false
   return current.evidenceKey !== imsEvidenceFingerprint(order, null)
 }
 
