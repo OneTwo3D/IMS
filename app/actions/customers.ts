@@ -288,6 +288,13 @@ export async function getCustomerDetail(id: string): Promise<CustomerDetail | nu
   }
 }
 
+/** A CHANGED email must be well formed. One stored before this check (an import, the shop) may be saved again unchanged with other edits. */
+async function changesToInvalidEmail(customerId: string, { email: next }: Partial<CustomerInput>): Promise<boolean> {
+  if (next === undefined || isAcceptableCustomerEmail(next)) return false
+  const stored = await db.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+  return textKey(stored?.email) !== textKey(next)
+}
+
 export type CustomerDuplicate = { id: string; fullName: string; company: string | null; matchedOn: 'email' | 'name-and-postcode' }
 
 const postcodeKey = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, '').toUpperCase()
@@ -365,11 +372,7 @@ export async function createCustomer(input: CustomerInput): Promise<{ success: b
 export async function updateCustomer(id: string, input: Partial<CustomerInput> & { active?: boolean }): Promise<{ success: boolean; error?: string }> {
   const session = await requirePermission('sales.create')
   try {
-    // A CHANGED email must be well formed. One stored before this check (an import, the shop) may be saved again unchanged with other edits.
-    if (input.email !== undefined && !isAcceptableCustomerEmail(input.email)) {
-      const stored = await db.customer.findUnique({ where: { id }, select: { email: true } })
-      if (textKey(stored?.email) !== textKey(input.email)) return { success: false, error: INVALID_CUSTOMER_EMAIL_ERROR }
-    }
+    if (await changesToInvalidEmail(id, input)) return { success: false, error: INVALID_CUSTOMER_EMAIL_ERROR }
     // CONDITIONAL WRITE: an anonymised customer is never written to, and the condition is part of the statement, so a
     // read that went stale between the page load and this save cannot slip through.
     // THE CONDITIONAL UPDATE AND THE NAME-BEARING ACTIVITY ROW COMMIT TOGETHER. The update takes the customer row lock and holds

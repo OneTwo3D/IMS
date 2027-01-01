@@ -302,21 +302,23 @@ export function SupplierFormDialog({
           </div>
 
           <div className="space-y-1.5">
-            <label className="flex items-start gap-2 text-sm">
+            <div className="flex items-start gap-2 text-sm">
               <input
+                id="supplier-prepaid"
                 type="checkbox"
                 checked={form.prepaid}
                 onChange={(e) => set('prepaid', e.target.checked)}
+                aria-describedby="supplier-prepaid-help"
                 className="mt-0.5 h-4 w-4"
               />
-              <span>
-                <span className="font-medium">Prepaid / deposit supplier</span>
-                <span className="block text-xs text-muted-foreground">
+              <div>
+                <label htmlFor="supplier-prepaid" className="font-medium">Prepaid / deposit supplier</label>
+                <p id="supplier-prepaid-help" className="text-xs text-muted-foreground">
                   Allow bills for this supplier to be raised before goods are received. Pay-on-receipt
                   suppliers (default) can only be billed up to the net received quantity.
-                </span>
-              </span>
-            </label>
+                </p>
+              </div>
+            </div>
           </div>
 
           <div className="space-y-1.5">
