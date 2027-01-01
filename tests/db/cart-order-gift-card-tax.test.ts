@@ -666,6 +666,38 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   }
 
+  await t.test('a goods line ticked since stays goods when its order is cloned and the draft is edited', async () => {
+    const { cloneSalesOrder, updateSalesOrder } = await import('@/app/actions/sales')
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    let cloneId = ''
+    try {
+      const made = await ordered({ country: 'GB', beforeCompletion: answer('goods', true) })
+      const goodsOf = async (orderId: string) => (await db.salesOrderLine.findMany({ where: { orderId, productId: made.goods.productId } })).map((l) => [l.giftCard, Number(l.taxForeign)])
+      assert.deepEqual(await goodsOf(made.order.id), [[false, 4]], 'PRECONDITION')
+      const cloned = await cloneSalesOrder(made.order.id)
+      assert.ok(cloned.success, cloned.error)
+      cloneId = cloned.newId!
+      assert.deepEqual(await goodsOf(cloneId), [[false, 4]], 'the clone')
+      const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: cloneId }, include: { lines: { orderBy: { id: 'asc' } } } })
+      const address = stored.shippingAddress as Record<string, string>
+      const saved = await updateSalesOrder(stored.id, {
+        customerName: stored.customerName!, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
+        billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: true, shippingForeign: Number(stored.shippingForeign),
+        ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+        lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })),
+      } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+      assert.equal(saved.success, true, saved.error)
+      assert.deepEqual(await goodsOf(cloneId), [[false, 4]], 'the edited draft')
+    } finally {
+      if (cloneId) {
+        await db.activityLog.deleteMany({ where: { entityId: cloneId } })
+        await db.salesOrderLine.deleteMany({ where: { orderId: cloneId } })
+        await db.salesOrder.delete({ where: { id: cloneId } })
+      }
+      await db.user.deleteMany({ where: { id: STAFF } })
+    }
+  })
+
   await t.test('a card sent by post is no goods for customs: the order of a basket with goods, and of cards alone', async () => {
     for (const [country, ddp, shippingVat] of [['US', ['US'], 0], ['DE', [], 0.79]] as const) {
       const mixed = await ordered({ country, ddp: [...ddp], posted: true })
@@ -677,6 +709,13 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       assert.deepEqual(alone.order.lines.map((l) => [l.productId === alone.card.productId, l.giftCard, Number(l.taxForeign)]), [[true, true, 0]], `${country}: no fee line`)
       assert.equal(Number(alone.order.taxForeign), shippingVat, `${country}: the shipping at the standard rate of the destination`)
       assert.deepEqual(findSalesDocumentTaxTypeProblems(alone.payload as never), [], country)
+    }
+    // To Norway the shipping bears its rate; an EU business is charged no VAT on it.
+    for (const [which, spec, shippingVat] of [['NO', { country: 'NO' }, 0.79], ['EU business', { country: 'DE', ...business }, 0]] as const) {
+      const alone = await ordered({ ...spec, posted: true, cardsOnly: true })
+      assert.deepEqual(alone.order.lines.map((l) => [l.productId === alone.card.productId, l.giftCard, Number(l.taxForeign)]), [[true, true, 0]], `${which}: no fee line`)
+      assert.equal(Number(alone.order.taxForeign), shippingVat, `${which}: the VAT of the shipping`)
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(alone.payload as never), [], which)
     }
   })
 
