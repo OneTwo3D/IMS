@@ -148,6 +148,14 @@ export type PrestartRefundRecordView = {
   }>
 }
 
+/** A stated amount at the precision of its currency, with more places when the shop stated more. */
+function formatStatedAmount(amount: { decimalPlaces(): number; toFixed(places: number): string }, currency: string | null): string {
+  let places = 2
+  // The stored code is three capital letters or nothing, so Intl answers for any of them.
+  if (currency) places = new Intl.NumberFormat('en-GB', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2
+  return amount.toFixed(Math.max(places, amount.decimalPlaces()))
+}
+
 /** The record of one shop refund IMS cannot book, for its read-only page. Null when there is none. */
 export async function getPrestartRefundRecord(recordId: string): Promise<PrestartRefundRecordView | null> {
   await requirePermission('sync')
@@ -166,7 +174,7 @@ export async function getPrestartRefundRecord(recordId: string): Promise<Prestar
     shopRefundId: record.externalRefundId,
     refundedOn: record.refundedOn?.toISOString().slice(0, 10) ?? null,
     saleSettledOn: record.saleSettledOn?.toISOString().slice(0, 10) ?? null,
-    amount: record.amount?.toFixed(2) ?? null,
+    amount: record.amount ? formatStatedAmount(record.amount, record.currency) : null,
     currency: record.currency,
     open: record.state === 'OPEN',
     outcome: record.closeOutcome ? PRESTART_REFUND_CLOSE_LABELS[record.closeOutcome] ?? record.closeOutcome : null,

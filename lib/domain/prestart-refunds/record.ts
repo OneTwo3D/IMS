@@ -48,7 +48,8 @@ const fits = (value: number | null): value is number => value !== null && Number
 /** The outcome and person of a close made before the refund had a record (the activity log is the only note of it). */
 async function closeFromActivity(tx: Prisma.TransactionClient, shopRefundId: string): Promise<{ closeOutcome: string | null; closedByUserId: string | null }> {
   const entry = await tx.activityLog.findFirst({
-    where: { entityType: 'SYNC', entityId: shopRefundId, action: 'prestart_refund_task_closed' },
+    // A person's close, or IMS's own when the order arrived.
+    where: { entityType: 'SYNC', entityId: shopRefundId, action: { in: ['prestart_refund_task_closed', 'prestart_refund_task_order_imported'] } },
     orderBy: { createdAt: 'desc' },
     select: { userId: true, metadata: true },
   })

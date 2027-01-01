@@ -640,3 +640,39 @@ test('[db] a shop request still in flight at the deadline is aborted, and what w
   await nextDailyRead(w)
   assert.equal((await w.tasks(orders.flatMap((o) => ids(o.refunds)))).length, 2)
 })
+
+test('[db] review follow-ups: the automatic close is read back onto a late record, the amount keeps its currency precision, and two lines of a product give no ordered quantity', { skip }, async (t) => {
+  const w = await world(t)
+  const { insertPrestartRefundTask, closePrestartRefundTask } = await import('../../lib/domain/prestart-refunds/task')
+  const suffix = randomUUID().slice(0, 8)
+  const refundId = 900_000_000 + Math.floor(Math.random() * 90_000_000)
+  w.trackRefund(refundId)
+  const facts = { shopRefundId: String(refundId), shopOrderId: '1', orderNumber: '1', refundedOn: '2026-12-29', lines: [], amount: '1.234', currency: 'KWD', neverCompleted: false }
+  const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [] }
+  await insertPrestartRefundTask(w.db, 'ORDER_NOT_HELD', facts, record)
+  const [row] = await w.tasks([refundId])
+  await w.db.$transaction(async (tx: Any) => {
+    await closePrestartRefundTask(tx, { taskId: row.id, shopRefundId: String(refundId), outcome: 'ORDER_IMPORTED', userId: null })
+    await tx.activityLog.create({ data: { entityType: 'SYNC', entityId: String(refundId), action: 'prestart_refund_task_order_imported', tag: 'sync', description: 'test', metadata: { outcome: 'ORDER_IMPORTED' } } })
+  })
+  await w.db.prestartRefund.deleteMany({ where: { externalRefundId: String(refundId) } })
+  await insertPrestartRefundTask(w.db, 'ORDER_NOT_HELD', facts, record)
+  const [made] = await records(w, [{ id: refundId }])
+  assert.deepEqual([made.state, made.closeOutcome], ['CLOSED', 'ORDER_IMPORTED'])
+  const amountShown = async () => (await w.actions.getPrestartRefundRecord(made.id))!.amount
+  assert.equal(await amountShown(), '1.234')
+  await w.db.prestartRefund.update({ where: { id: made.id }, data: { currency: 'JPY', amount: '500' } })
+  assert.equal(await amountShown(), '500')
+  await w.db.prestartRefund.update({ where: { id: made.id }, data: { currency: 'GBP', amount: '20' } })
+  assert.equal(await amountShown(), '20.00')
+
+  const product = await w.db.product.create({ data: { sku: `PSR-TWO-${suffix}`, name: `psr two ${suffix}` }, select: { id: true, sku: true } })
+  t.after(async () => { await purge(w.db, 'products', 'id', [product.id]) })
+  const o = w.order({ refunds: [{ sku: product.sku }] })
+  const line = o.refunds[0]!.line_items[0]!
+  o.payload.line_items = [1, 2].map((n) => ({ id: o.id + 20 + n, name: 'x', product_id: line.product_id, variation_id: 0, quantity: 2, sku: product.sku, meta_data: [], taxes: [], subtotal: '0', total: '0', total_tax: '0', subtotal_tax: '0', price: 0 }))
+  await w.deliverOrder(o.payload)
+  const [two] = await records(w, o.refunds)
+  assert.equal(two.lines[0].orderedQuantity, null)
+})
+

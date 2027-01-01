@@ -106,7 +106,8 @@ async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<Pre
         sku: shopToken(line.sku),
         name: typeof line.name === 'string' ? line.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200) || null : null,
         refundedQuantity: quantity,
-        orderedQuantity: ordered.length > 0 ? ordered.reduce((sum, item) => sum + Number(item.quantity), 0) : null,
+        // With several order lines of the product and no named one, which was refunded is not known, so neither is its ordered quantity.
+        orderedQuantity: ordered.length === 1 ? Number(ordered[0]!.quantity) : null,
         productId: product?.id ?? null,
         isGiftCard: said ?? product?.giftCard === true,
         isKit: product?.type === 'KIT',
