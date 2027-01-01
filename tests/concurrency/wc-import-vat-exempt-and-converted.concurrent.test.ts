@@ -49,7 +49,7 @@ test('VAT-exempt zero-tax order and converted shipping rounding, through importW
     await db.currency.create({ data: { code, name: code, symbol } })
     addedCurrencies.push(code)
   }
-  const fx = []
+  const fx: Array<{ id: string }> = []
   for (const [toCurrency, rate] of [['EUR', 1.17], ['NOK', 13.4]] as const) {
     fx.push(await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency, rate, fetchedAt: new Date('2026-11-01T00:00:00Z'), source: 'manual', manualOverride: true } }))
   }

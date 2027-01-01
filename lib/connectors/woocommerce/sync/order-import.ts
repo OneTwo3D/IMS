@@ -1173,11 +1173,12 @@ export function reconcileWcDocumentTax(
         modelledTax: roundDecimalNumber(modelled, money),
         reportedTax: roundDecimalNumber(reported, money),
         difference: roundDecimalNumber(modelled.sub(reported), money),
-        allowed: component.allowanceForeign != null && modelled.sub(reported).abs().lte(component.allowanceForeign),
+        gap: modelled.sub(reported).abs(),
+        allowanceForeign: component.allowanceForeign,
       }
     })
-    .filter((d) => !d.allowed && toDecimal(d.difference).abs().gt(tolerance))
-    .map(({ allowed: _allowed, ...d }) => d)
+    .filter((d) => !(d.allowanceForeign != null && d.gap.lte(d.allowanceForeign)) && toDecimal(d.difference).abs().gt(tolerance))
+    .map(({ label, modelledTax, reportedTax, difference }) => ({ label, modelledTax, reportedTax, difference }))
     .sort((a, b) => Math.abs(b.difference) - Math.abs(a.difference))
   return { reconciles: disagreements.length === 0, disagreements }
 }
