@@ -2,7 +2,7 @@
 
 What a customer reads from IMS, in English, German, French and Spanish.
 
-**Nothing here is in use yet.** The emails IMS sends and the PDFs it prints are unchanged: no route, job or email calls this code, and there is no setting for it.
+**The emails are switched off by default.** With `customer_language_enabled` on, the order, invoice and quotation emails are rendered from here (`lib/localized-customer-email.ts`); the refund email always is (English while the setting is off). The document renderer is not in use: the PDFs IMS prints are unchanged.
 
 ## Where it is
 
@@ -21,7 +21,7 @@ What a customer reads from IMS, in English, German, French and Spanish.
 - German and Spanish address the customer informally, French formally.
 - A missing message key or value throws; it is never printed.
 - The renderers read no database and no setting. Shop name, legal footer, allowed link hosts and every figure are passed in.
-- Emails have no images and no tracking pixel. A link is written as given, and only to an allowed host.
+- Emails have no remote images and no tracking pixel. The one image is the shop logo, which the caller attaches to the mail and names by Content-ID (`EmailShop.logo`). A link is written as given, and only to an allowed host.
 - A document does not work out VAT: it prints the figures it is given, and refuses figures that do not add up. UK VAT in another currency also needs the figures in pounds sterling.
 
 ## Adding an email kind

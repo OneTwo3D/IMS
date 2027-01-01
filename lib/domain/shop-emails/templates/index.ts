@@ -4,6 +4,7 @@ import { dispatched } from './dispatched'
 import { invoice } from './invoice'
 import { orderConfirmation } from './order-confirmation'
 import { partShipment } from './part-shipment'
+import { quotation } from './quotation'
 import { refund } from './refund'
 
 export const EMAIL_TEMPLATES = {
@@ -13,6 +14,7 @@ export const EMAIL_TEMPLATES = {
   delivered,
   refund,
   invoice,
+  quotation,
 } as const
 
 export type EmailKind = keyof typeof EMAIL_TEMPLATES

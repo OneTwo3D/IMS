@@ -40,7 +40,8 @@ function refund(id: string, over: Record<string, unknown> = {}) {
 }
 
 const tx = {
-  salesOrderRefund: { findUnique: async ({ where }: { where: { id: string } }) => { const row = refunds.get(where.id); return row ? { ...row, order } : null } },
+  taxRate: { findMany: async () => [{ accountingTaxType: 'OUTPUT2', rate: 0.2 }] },
+  salesOrderRefund: { findUniqueOrThrow: async ({ where }: { where: { id: string } }) => ({ ...refunds.get(where.id)!, returnCaseId: null, order: { currency: 'EUR' } }), findUnique: async ({ where }: { where: { id: string } }) => { const row = refunds.get(where.id); return row ? { ...row, order } : null } },
   salesOrder: { findUnique: async () => order },
   emailOutbox: {
     findFirst: async ({ where }: { where: { kind: string } }) => outbox.find((r) => r.kind === where.kind) ?? null,
@@ -100,7 +101,7 @@ test('only a PAID refund: not a held one, not one the shop still has to pay, not
     ['recorded in IMS, the shop has not paid', { externalRefundId: null, shopRefundedAt: null }, 'not_paid'],
     ['chargeback', { chargeback: true }, 'not_paid'],
     ['deleted', { deletedAt: new Date() }, 'not_paid'],
-    ['nothing paid', { totalForeign: 0 }, 'nothing_paid'],
+    ['nothing paid', { totalForeign: 0, paidGrossForeign: 0 }, 'nothing_paid'],
   ] as const) {
     reset(); refund('r1', over)
     assert.deepEqual(await queue('r1'), { queued: false, reason }, name)
@@ -170,4 +171,40 @@ test('send time: a refund that is held or deleted by now, or a switch turned off
   reset(); refund('r1'); delete settings.storefront_customer_email_enabled
   const { EmailKindDisabledError } = await import('../lib/email-kind-disabled')
   await assert.rejects(() => build('r1'), EmailKindDisabledError)
+})
+
+test('a refund with money back and no net figure is e-mailed: the paid amount decides, not the net one', async () => {
+  for (const over of [{ paidGrossForeign: 5 }, { paidGrossForeign: null, statedGrossForeign: 5 }, { paidGrossForeign: null, storefrontAmountForeign: 5 }]) {
+    reset(); refund('r1', { totalForeign: 0, ...over })
+    assert.deepEqual(await queue('r1'), { queued: true })
+  }
+  reset(); refund('r1', { totalForeign: 0, paidGrossForeign: 0 })
+  assert.deepEqual(await queue('r1'), { queued: false, reason: 'nothing_paid' })
+  // The recorded payment of an order with store credit is the money part only: all of it credit, the refund is still e-mailed.
+  reset(); refund('r1', { totalForeign: 10, paidGrossForeign: 0, storeCreditRefund: true })
+  assert.deepEqual(await queue('r1'), { queued: true })
+})
+
+test('a price-only refund lists the item without a quantity', async () => {
+  reset(); refund('r1', { lines: [{ salesOrderLineId: 'l1', qty: 0, lineKind: 'sale' }] })
+  const email = await build('r1')
+  assert.match(plain(email.text), /REFUND RELATING TO\n\n- Werkzeugkopfplatine \(TB-1\)/)
+  assert.doesNotMatch(email.text ?? '', /REFUNDED ITEMS|× /)
+  // With units returned as well, each line stands once.
+  order = { ...order, lines: [...(order.lines as object[]), { id: 'l2', description: 'Nozzle', sku: 'NZ-1' }] }
+  refund('r2', { lines: [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale' }, { salesOrderLineId: 'l1', qty: 0, lineKind: 'sale' }, { salesOrderLineId: 'l2', qty: 0, lineKind: 'sale' }] })
+  const both = plain((await build('r2')).text)
+  assert.match(both, /1 × Werkzeugkopfplatine \(TB-1\)\n\nREFUND RELATING TO\n\n- Nozzle \(NZ-1\)/)
+})
+
+test('a shop refund whose amount nobody stated or typed states no figure (a recomputed one can be a penny off)', async () => {
+  reset(); refund('r1', { paidGrossForeign: null })
+  const email = await build('r1')
+  assert.match(plain(email.text), /We have made a refund for your order SO-1\./)
+  assert.doesNotMatch(email.text ?? '', /€/)
+})
+
+test('a refund made in IMS and later linked to the shop refund still says what its lines come to', async () => {
+  reset(); refund('r1', { paidGrossForeign: null, shopRefundedAt: null, lines: [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale', totalForeign: 10, accountingTaxType: 'OUTPUT2', reverseCharge: false, postedTaxRate: 0.2 }] })
+  assert.match(plain((await build('r1')).text), /We have refunded €12\.00/)
 })

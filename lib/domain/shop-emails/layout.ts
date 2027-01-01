@@ -1,7 +1,7 @@
 /**
  * HOW A CUSTOMER EMAIL LOOKS. A template hands over plain strings; this file alone writes HTML and escapes every one of them, so no template and
- * no value (a name, a product, a tracking number) can put markup in a mail. No images, no tracking pixel, and a link is written as given (never
- * rewritten) and only to a host the caller allows. Pure.
+ * no value (a name, a product, a tracking number) can put markup in a mail. No remote image and no tracking pixel: the one image there can be
+ * is the shop's logo, which travels inside the mail (`cid:`). A link is written as given (never rewritten) and only to a host the caller allows. Pure.
  */
 export type EmailBlock =
   | { type: 'text'; text: string }
@@ -12,6 +12,9 @@ export type EmailBlock =
   /** Lines that belong together, such as a postal address. */
   | { type: 'lines'; lines: string[] }
   | { type: 'button'; label: string; url: string }
+
+/** The shop's logo: an image the caller attaches to the mail under this Content-ID. Nothing is fetched when the mail is read. */
+export type EmailLogo = { cid: string; width: number; height: number }
 
 export type EmailLayoutInput = {
   language: string
@@ -25,6 +28,7 @@ export type EmailLayoutInput = {
   legalFooter: string[]
   allowedLinkHosts: readonly string[]
   primaryColor?: string
+  logo?: EmailLogo
 }
 
 const DEFAULT_COLOR = '#1a1a2e'
@@ -49,6 +53,13 @@ export function assertAllowedLink(url: string, allowedHosts: readonly string[]):
   if (!allowedHosts.some((host) => host.toLowerCase() === parsed.host)) throw new Error(`Email link host "${parsed.host}" is not allowed`)
   // The parsed form: nothing a mail client could read differently from the host that was checked.
   return parsed.href
+}
+
+/** The logo on white, above the coloured header: a logo drawn for paper would be lost on the colour. */
+function logoRow(logo: EmailLogo, alt: string): string {
+  if (!/^[A-Za-z0-9._-]+(@[A-Za-z0-9.-]+)?$/.test(logo.cid)) throw new Error(`Not a Content-ID: ${JSON.stringify(logo.cid)}`)
+  const size = (value: number) => String(Math.max(1, Math.round(value)))
+  return `<tr><td style="background:#ffffff;padding:18px 28px;"><img src="cid:${logo.cid}" width="${size(logo.width)}" height="${size(logo.height)}" alt="${alt}" style="display:block;border:0;"></td></tr>\n`
 }
 
 const P = 'margin:0 0 14px;color:#333333;font-size:15px;line-height:1.5;'
@@ -104,7 +115,7 @@ export function layoutEmail(input: EmailLayoutInput): { html: string; text: stri
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f5;">
 <tr><td align="center" style="padding:24px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:8px;overflow:hidden;">
-<tr><td style="background:${color};padding:22px 28px;">
+${input.logo ? logoRow(input.logo, safe(input.shopName)) : ''}<tr><td style="background:${color};padding:22px 28px;">
 <p style="margin:0 0 4px;color:#ffffff;font-size:14px;">${safe(input.shopName)}</p>
 <h1 style="margin:0;color:#ffffff;font-size:20px;line-height:1.3;">${safe(input.subject)}</h1>
 </td></tr>

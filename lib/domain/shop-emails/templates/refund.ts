@@ -12,6 +12,8 @@ export type RefundData = OrderEmailData & {
   /** False when it is not known that the money went back to a card or account: the e-mail then does not say it will show there. */
   toPaymentAccount?: boolean
   items?: ItemData[]
+  /** Items money was given back on with no quantity counted (a price-only refund): named alone, so that no returned unit is implied. */
+  adjustedItems?: string[]
   /** Where the money went, as the payment service names itself ("PayPal"). */
   paidTo?: string | null
   /** The credit note that goes with the mail, when it is ready. */
@@ -29,6 +31,7 @@ export const refund: EmailTemplate<RefundData> = (data, context) => {
     ...(data.paidTo ? [{ type: 'text', text: t('refund.paidTo', { method: data.paidTo }) } as const] : []),
     ...(data.storeCredit || data.toPaymentAccount === false ? [] : [{ type: 'text', text: t('refund.timing') } as const]),
     ...itemBlocks(data.items ?? [], t('refund.items'), context),
+    ...(data.adjustedItems?.length ? [{ type: 'heading', text: t('refund.adjustedItems') } as const, { type: 'list', items: data.adjustedItems } as const] : []),
     ...(data.attachedCreditNoteNumber ? [{ type: 'text', text: t('refund.attached', { number: data.attachedCreditNoteNumber }) } as const] : []),
     ...orderLinkBlocks(data, context),
   ]

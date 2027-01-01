@@ -136,7 +136,7 @@ export function sellerIdentityLines(branding: Pick<Branding, 'vatNumber' | 'comp
  * static bundled logos.
  * Returns null if the file doesn't exist or isn't a supported format.
  */
-async function loadLogoBuffer(logoUrl: string | null): Promise<Buffer | null> {
+export async function loadLogoBuffer(logoUrl: string | null): Promise<Buffer | null> {
   if (!logoUrl) return null
   try {
     const brandingFilename = filenameFromBrandingUploadUrl(logoUrl)
