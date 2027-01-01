@@ -194,9 +194,9 @@ function draw(doc: PDFKit.PDFDocument, model: CustomerDocumentModel, logo: Buffe
     })
   }
   pairs(model.totals)
-  if (model.sterling.length) {
+  if (model.information.length) {
     y += 8
-    pairs(model.sterling)
+    pairs(model.information)
   }
 
   for (const notice of model.notices) {

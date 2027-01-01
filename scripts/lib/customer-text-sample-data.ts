@@ -49,6 +49,17 @@ export function sampleEmails(language: ShopLanguage): { [Kind in EmailKind]: Ema
 
 type LineSpec = { kind?: DocumentLine['kind']; description?: string; sku?: string; quantity: string; unitPrice: string }
 
+/** Goods and delivery at 0% with the import VAT and duty paid for the buyer as a charge of its own (DDP). */
+function withImportCharges(specs: LineSpec[], charge: string): ReturnType<typeof figures> {
+  const base = figures(specs, '0')
+  const amount = new Prisma.Decimal(charge)
+  const net = amount.add(base.totals.net).toFixed(2)
+  return {
+    lines: [...base.lines, { kind: 'import-charges', quantity: null, unitPrice: null, vatRate: null, net: amount.toFixed(2), vat: '0.00', gross: amount.toFixed(2) }],
+    totals: { net, vat: '0.00', gross: net },
+  }
+}
+
 /** Lines and totals at one VAT rate, worked out in Decimal, so that every sample adds up. */
 function figures(specs: LineSpec[], rate: string): { lines: DocumentLine[]; totals: { net: string; vat: string; gross: string } } {
   let net = new Prisma.Decimal(0)
@@ -69,8 +80,8 @@ function figures(specs: LineSpec[], rate: string): { lines: DocumentLine[]; tota
 }
 
 export const SAMPLE_DOCUMENT_CASES = [
-  'invoice-uk', 'invoice-eu-ioss', 'invoice-eu-ddp', 'invoice-norway-voec', 'invoice-eu-business',
-  'invoice-export', 'invoice-foreign-currency', 'credit-note-part',
+  'invoice-uk', 'invoice-eu-ioss', 'invoice-eu-ioss-gbp', 'invoice-eu-ddp', 'invoice-norway-voec', 'invoice-eu-business',
+  'invoice-export', 'credit-note-part', 'credit-note-eu-ioss', 'credit-note-eu-ddp',
 ] as const
 export type SampleDocumentCase = (typeof SAMPLE_DOCUMENT_CASES)[number]
 
@@ -110,26 +121,35 @@ export function sampleDocument(name: SampleDocumentCase, language: ShopLanguage)
         ], '0.2'),
       }
     case 'invoice-eu-ioss':
-      return { ...base, vatCase: 'eu-ioss', currency: 'EUR', buyer: buyer('DE'), delivery: buyer('DE', { addressLines: ['Packstation 000', '00000 Sampletown'] }), schemeNumber: 'IM0000000000 (example)', ...figures([...goods('21.00', '14.40'), delivery('8.90')], '0.19') }
+      return { ...base, vatCase: 'eu-ioss', currency: 'EUR', buyer: buyer('DE'), delivery: buyer('DE', { addressLines: ['Packstation 000', '00000 Sampletown'] }), ...figures([...goods('21.00', '14.40'), delivery('8.90')], '0.19') }
+    case 'invoice-eu-ioss-gbp':
+      // The shop recorded 1 GBP = 1.17 EUR at the sale: goods of 48.90 GBP are 57.21 EUR.
+      return { ...base, vatCase: 'eu-ioss', currency: 'GBP', buyer: buyer('DE'), goodsValueEur: '57.21', ...figures([...goods('18.20', '12.50'), delivery('7.60')], '0.19') }
     case 'invoice-eu-ddp':
-      return { ...base, vatCase: 'eu-ddp', currency: 'EUR', buyer: buyer('FR'), ...figures([{ description: kit, sku: 'KIT-ENCL-350', quantity: '1', unitPrice: '1190.00' }, delivery('24.00')], '0.2') }
+      return { ...base, vatCase: 'eu-ddp', currency: 'EUR', buyer: buyer('FR'), ...withImportCharges([{ description: kit, sku: 'KIT-ENCL-350', quantity: '1', unitPrice: '1190.00' }, delivery('24.00')], '242.80') }
     case 'invoice-norway-voec':
-      return { ...base, vatCase: 'no-voec', currency: 'NOK', buyer: buyer('NO'), schemeNumber: '2000000 (example)', ...figures([...goods('249.00', '169.00'), delivery('129.00')], '0.25') }
+      return { ...base, vatCase: 'no-voec', currency: 'NOK', buyer: buyer('NO'), ...figures([...goods('249.00', '169.00'), delivery('129.00')], '0.25') }
     case 'invoice-eu-business':
       return { ...base, vatCase: 'eu-business', currency: 'EUR', paid: false, dueDate: '2027-01-31', buyer: { ...buyer('ES', { vatNumber: 'ES X0000000X (example)' }), name: 'Example Ingeniería S.L.' }, ...figures([{ description: kit, sku: 'KIT-ENCL-350', quantity: '12', unitPrice: '1190.00' }, delivery('180.00')], '0') }
     case 'invoice-export':
       return { ...base, vatCase: 'export', currency: 'USD', buyer: buyer('US'), ...figures([...goods('23.10', '15.80'), delivery('32.00')], '0') }
-    case 'invoice-foreign-currency':
-      return {
-        ...base, vatCase: 'uk', currency: 'EUR', buyer: buyer('GB'),
-        sterling: { rate: '1.17', net: '56.79', vat: '11.36' },
-        ...figures([...goods('21.00', '14.40'), delivery('10.04')], '0.2'),
-      }
     case 'credit-note-part':
       return {
         ...base, kind: 'credit-note', vatCase: 'uk', currency: 'GBP', number: 'CN-EXAMPLE-0007', creditsInvoiceNumber: 'INV-EXAMPLE-0042',
         buyer: buyer('GB'), supplyDate: null,
         ...figures([{ description: nozzle, sku: 'NOZ-HS-040', quantity: '1', unitPrice: '12.50' }], '0.2'),
+      }
+    case 'credit-note-eu-ioss':
+      return {
+        ...base, kind: 'credit-note', vatCase: 'eu-ioss', currency: 'EUR', number: 'CN-EXAMPLE-0008', creditsInvoiceNumber: 'INV-EXAMPLE-0042',
+        buyer: buyer('DE'), supplyDate: null,
+        ...figures([{ description: nozzle, sku: 'NOZ-HS-040', quantity: '1', unitPrice: '14.40' }], '0.19'),
+      }
+    case 'credit-note-eu-ddp':
+      return {
+        ...base, kind: 'credit-note', vatCase: 'eu-ddp', currency: 'EUR', number: 'CN-EXAMPLE-0009', creditsInvoiceNumber: 'INV-EXAMPLE-0042',
+        buyer: buyer('FR'), supplyDate: null,
+        ...withImportCharges([{ description: kit, sku: 'KIT-ENCL-350', quantity: '1', unitPrice: '1190.00' }], '238.00'),
       }
   }
 }

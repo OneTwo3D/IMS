@@ -130,16 +130,29 @@ storefront download serve that document or nothing.
 
 **Nothing is stored** and a warning is written to the activity log (`invoice_document_needs_attention`) when the entry's number, currency,
 total or VAT differ from the order's, when its lines do not add up, when the rate of a line cannot be told, for an order with store credit, for
-a scheme (IOSS, VOEC, DDP) order whose VAT line names no single rate (mixed rates are not supported), and for a foreign-currency UK sale
-without a rate or with a base currency other than GBP. Put the cause right and retry the failed `INVOICE_PDF` row, or release the document.
+an IOSS or VOEC order whose VAT line names no single rate (mixed rates are not supported), for a DDP entry that states VAT on its lines, and
+for a UK sale with VAT in a currency other than pounds ("UK sale in another currency: a person must check ..."). Put the cause right and retry the failed `INVOICE_PDF` row, or release the document.
 
 **Versions.** A changed entry, language or address makes a new version; the previous one is kept. The download name carries `-v2`, `-v3` and so
 on. A payment alone makes none. A voided or deleted entry withdraws the document, also on a cancelled order.
 
 **Wording.** `doc.thanks`, the due date on an unpaid invoice, and the VAT sentence of the case: none for a UK supply; its own text for IOSS,
 VOEC, DDP and reverse charge; the zero-rated export text for an EU business and for any other export. Free notes and terms, which exist in one
-language only, are left out. IOSS and VOEC registration numbers are not printed. The VAT sentences are still awaiting the accountant's
-approval: do not switch on before it.
+language only, are left out. The owner approved the VAT sentences on 1 January 2027 after a check against official sources. Invoices and credit
+notes say the same.
+
+**What the schemes print.**
+
+* **IOSS and VOEC:** the one scheme VAT line of the entry is shown as the VAT of the goods and delivery, per rate. The registration numbers are
+  never printed. No VAT figure in pounds is printed on any document.
+* **IOSS invoice not in euro:** one further line beside the totals, the goods value without VAT in euro. It is the figure the shop recorded at
+  the sale (`_o3d_ioss_threshold_value`, kept in the order's regime stamp as `euVatRegimeBasis.scheme.pluginFx`, pair "GBP>EUR" = euro per
+  pound). Nothing is converted by IMS: where the shop recorded nothing, or the entry's goods are no longer the goods it was recorded for (the
+  lines with a product code and the discounts), the line is left out. Never on a credit note.
+* **DDP:** the scheme line is not VAT of the sale. Goods and delivery are printed at 0% with VAT 0, and the amount is a line of its own,
+  "Import VAT and duty, paid for you", with no rate and VAT 0. It is still compared with the order's tax exactly as before.
+
+Labels for the DDP line and the euro figure are in the order's language with English beneath.
 
 **Before switching on.** The `invoice_documents` cron and its sweep floor must be set, or invoices another system posted are made only when
 someone asks. **Before rolling back** to a release without the switch, turn that cron off, blank `invoice_documents_sweep_floor` and switch
@@ -181,5 +194,5 @@ without it. The e-mail never waits.
 **Versions, voiding, erasure** are as for the invoice.
 
 **Before switching on.** Set the `invoice_documents` cron and its sweep floor: without them a credit note that could not be made at posting is
-not tried again. The VAT sentences await the accountant. The Xero fields read from `CreditNotes/{id}` are assumed and still to be checked in a
+not tried again. The Xero fields read from `CreditNotes/{id}` are assumed and still to be checked in a
 demo company. **Before rolling back** to a release without the switch, follow the invoice steps above.

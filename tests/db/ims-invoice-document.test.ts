@@ -140,6 +140,57 @@ test('an IMS invoice is rendered from the posted entry, and a recheck never take
   }
 })
 
+/** Stamps the seeded order as a scheme order in `currency`, and returns its posted entry: one goods line of 100 and the scheme line of 19. */
+async function asSchemeOrder(db: Setup['db'], seeded: Awaited<ReturnType<typeof seed>>, regime: 'IOSS' | 'DDP') {
+  await db.salesOrder.update({
+    where: { id: seeded.orderId },
+    data: {
+      taxForeign: new Prisma.Decimal('19'), totalForeign: new Prisma.Decimal('119'), taxBase: new Prisma.Decimal('19'), totalBase: new Prisma.Decimal('119'),
+      billingAddress: { line1: 'Beispielweg 1', city: 'Beispiel', postcode: '10000', country: 'DE' },
+      euVatRegime: regime, euVatLineAccount: '820', euVatRegimeStampedAt: new Date(),
+      euVatRegimeBasis: {
+        version: 1, outcome: 'SCHEME', warnings: [],
+        scheme: { thresholdCurrency: 'EUR', intrinsicValue: '100', schemePostingTaxType: 'ZERORATEDOUTPUT', pluginFx: { recorded: true, rate: '1.17', pair: 'GBP>EUR', thresholdValue: '117.00' } },
+      },
+    },
+  })
+  const goods = { description: 'Widget', quantity: '1', lineAmount: '100', taxAmount: '0', taxType: 'ZERORATEDOUTPUT', accountCode: '200', itemCode: 'W-1' }
+  return entry(seeded, {
+    subTotal: '119', totalTax: '0', total: '119', amountDue: '119',
+    lines: [goods, { ...goods, description: `${regime} VAT collected — DE 19%`, lineAmount: '19', taxType: 'NONE', accountCode: '820', itemCode: '' }],
+  })
+}
+
+const frozenInput = async (db: Setup['db'], orderId: string) => ((await versions(db, orderId))[0]!.facts as { input: import('../../lib/domain/customer-documents/model').CustomerDocumentInput }).input
+
+test('a DDP invoice is still the same document on a recheck, and an IOSS one keeps the euro value of the goods from the regime stamp', { skip }, async () => {
+  const s = await setup()
+  for (const regime of ['DDP', 'IOSS'] as const) {
+    const seeded = await seed(s.db)
+    try {
+      await withSwitch(s.db, new Date(Date.now() - DAY), async () => {
+        const posted = await asSchemeOrder(s.db, seeded, regime)
+        const first = await ensure(s, seeded.orderId, imsDeps(() => posted))
+        assert.equal(first.status, 'stored', JSON.stringify(first))
+        const input = await frozenInput(s.db, seeded.orderId)
+        if (regime === 'DDP') {
+          assert.deepEqual(input.lines.map((l) => l.kind), ['item', 'import-charges'])
+          assert.deepEqual(input.totals, { net: '119.00', vat: '0.00', gross: '119.00' })
+        } else {
+          assert.equal(input.goodsValueEur, '117.00')
+        }
+        // The stored version is compared with the order again: its VAT and import charges together are the order's tax.
+        const again = await ensure(s, seeded.orderId, imsDeps(() => posted))
+        assert.equal(again.status === 'stored' && again.created, false, `${regime} ${JSON.stringify(again)}`)
+        await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { taxForeign: new Prisma.Decimal('18') } })
+        assert.equal((await ensure(s, seeded.orderId, imsDeps(() => posted))).status, 'needs-attention')
+      })
+    } finally {
+      await cleanup(s.db, seeded.orderId)
+    }
+  }
+})
+
 test('figures that differ from IMS store nothing and raise one warning', { skip }, async () => {
   const s = await setup()
   const seeded = await seed(s.db)

@@ -4,7 +4,7 @@ import test from 'node:test'
 import { parsePostedInvoice, readPostedXeroInvoice } from '@/lib/connectors/xero/posted-document-read'
 import { buildCustomerDocument } from '@/lib/domain/customer-documents/model'
 import { renderCustomerDocumentPdf } from '@/lib/domain/customer-documents/render'
-import { buildImsDocumentInput, ledgerDocumentKey, type ImsDocumentContext, type ImsDocumentOrder } from '@/lib/domain/invoice-documents/ims/build-input'
+import { buildImsDocumentInput, ledgerDocumentKey, recordedEuroGoods, statedTax, type ImsDocumentContext, type ImsDocumentOrder } from '@/lib/domain/invoice-documents/ims/build-input'
 import type { PostedLedgerDocument, PostedLedgerLine } from '@/lib/domain/invoice-documents/ims/ledger-document'
 import { imsEvidenceFingerprint, type ImsOrderEvidenceRow } from '@/lib/domain/invoice-documents/order-fingerprint'
 import { sampleDocument } from '@/scripts/lib/customer-text-sample-data'
@@ -68,7 +68,7 @@ const schemeOrder = (regime: string) => order({
   scheme: { regime, vatAccount: '820', postingTaxType: 'ZERORATEDOUTPUT' },
 })
 
-for (const [regime, vatCase] of [['IOSS', 'eu-ioss'], ['VOEC', 'no-voec'], ['DDP', 'eu-ddp']] as const) {
+for (const [regime, vatCase] of [['IOSS', 'eu-ioss'], ['VOEC', 'no-voec']] as const) {
   test(`a ${regime} order prints the one scheme VAT line as the VAT of the goods`, () => {
     const input = built(schemeDoc(`${regime} VAT collected — DE 19%`), schemeOrder(regime))
     assert.equal(input.vatCase, vatCase)
@@ -93,9 +93,65 @@ test('reverse charge is read from the posted tax type, not from any live tax rat
   assert.ok(buildCustomerDocument(input).notices.length > 0)
 })
 
-test('UK VAT in another currency is stated in pounds at the posted rate, and refused without one', () => {
-  assert.deepEqual(built(posted({ currency: 'EUR', currencyRate: '1.25' }), order({ currency: 'EUR' })).sterling, { rate: '1.25', net: '80.00', vat: '16.00' })
-  assert.match(refused(posted({ currency: 'EUR', currencyRate: null }), order({ currency: 'EUR' })), /pounds/)
+test('a UK sale with VAT in another currency is refused for a person, whatever rate the entry carries', () => {
+  for (const currencyRate of ['1.25', null]) {
+    assert.match(refused(posted({ currency: 'EUR', currencyRate }), order({ currency: 'EUR' })), /^UK sale in another currency: a person must check/)
+  }
+})
+
+test('a DDP invoice prints goods at 0% and the scheme line as import VAT and duty, compared with the order tax', () => {
+  const input = built(schemeDoc('DDP VAT collected — DE 19%'), schemeOrder('DDP'))
+  assert.equal(input.vatCase, 'eu-ddp')
+  assert.deepEqual(input.lines.map((l) => [l.kind, l.net, l.vat, l.gross, l.vatRate]), [['item', '100.00', '0.00', '100.00', '0'], ['import-charges', '19.00', '0.00', '19.00', null]])
+  assert.deepEqual(input.totals, { net: '119.00', vat: '0.00', gross: '119.00' })
+  assert.equal(statedTax(input).toFixed(2), '19.00')
+  assert.match(refused(schemeDoc('DDP VAT collected — DE 19%'), { ...schemeOrder('DDP'), expectedVat: '18' }), /states VAT of 19\.00 and IMS has 18\.00/)
+  assert.match(refused(schemeDoc('DDP VAT collected — DE 19%'), { ...schemeOrder('DDP'), expectedGross: '118' }), /totals 119\.00 and IMS has 118\.00/)
+  // Several rates, and an amount that is no single percentage of the goods, are the same charge.
+  for (const text of ['DDP VAT collected — DE mixed', 'DDP VAT collected — DE 7%']) assert.equal(built(schemeDoc(text), schemeOrder('DDP')).lines[1].net, '19.00')
+  // VAT stated on a line of the entry contradicts the scheme.
+  const taxed = posted({ currency: 'EUR', subTotal: '100', totalTax: '20', total: '120', lines: [line()] })
+  assert.match(refused(taxed, { ...schemeOrder('DDP'), expectedGross: '120', expectedVat: '20' }), /states VAT on its lines/)
+})
+
+const euroBasis = (over: Record<string, unknown> = {}, fx: Record<string, unknown> = {}) => ({
+  version: 1, outcome: 'SCHEME',
+  scheme: { thresholdCurrency: 'EUR', intrinsicValue: '100', fx: { rate: '9', sameCurrency: false }, pluginFx: { recorded: true, rate: '1.17', pair: 'GBP>EUR', thresholdValue: '117.00', ...fx }, ...over },
+})
+
+test('the euro value of the goods is only what the shop recorded at the sale, never a conversion', () => {
+  assert.deepEqual(recordedEuroGoods(euroBasis(), 'GBP'), { eur: '117.00', goods: '100' })
+  // IMS's own rate (scheme.fx) is not the shop's record.
+  assert.equal(recordedEuroGoods(euroBasis({ pluginFx: { recorded: false, note: 'not recorded by the plugin' } }), 'GBP'), null)
+  assert.equal(recordedEuroGoods(euroBasis(), 'USD'), null, 'the recorded pair is another currency')
+  assert.equal(recordedEuroGoods(euroBasis({}, { pair: 'EUR>GBP' }), 'GBP'), null, 'the other direction')
+  assert.equal(recordedEuroGoods(euroBasis({}, { pair: 'EUR>EUR' }), 'EUR'), null, 'an order in euro')
+  assert.equal(recordedEuroGoods(euroBasis({ thresholdCurrency: 'NOK' }), 'GBP'), null)
+  assert.equal(recordedEuroGoods(euroBasis({}, { thresholdValue: 'x' }), 'GBP'), null)
+  assert.equal(recordedEuroGoods(null, 'GBP'), null)
+})
+
+test('an IOSS invoice not in euro carries the recorded euro value, while the entry still states those goods', () => {
+  const doc = (goodsNet: string, fee = false) => {
+    const net = Number(goodsNet) // test data only
+    const lines = [line({ taxType: 'ZERORATEDOUTPUT', taxAmount: '0', lineAmount: goodsNet }),
+      ...(fee ? [line({ description: 'EU Customs Fee', quantity: '1', lineAmount: '2', taxAmount: '0', taxType: 'ZERORATEDOUTPUT', itemCode: '' })] : [])]
+    const taxed = net + (fee ? 2 : 0)
+    const vat = (taxed * 0.19).toFixed(2)
+    const total = (taxed + Number(vat)).toFixed(2)
+    return {
+      doc: posted({ currency: 'GBP', subTotal: total, totalTax: '0', total, lines: [...lines, line({ description: 'IOSS VAT collected — DE 19%', quantity: '1', lineAmount: vat, taxAmount: '0', taxType: 'NONE', accountCode: '820', itemCode: '' })] }),
+      order: { ...schemeOrder('IOSS'), currency: 'GBP', expectedGross: total, expectedVat: vat, scheme: { ...schemeOrder('IOSS').scheme!, euroGoods: recordedEuroGoods(euroBasis(), 'GBP') } },
+    }
+  }
+  const same = doc('100')
+  assert.equal(built(same.doc, same.order).goodsValueEur, '117.00')
+  const withFee = doc('100', true)
+  assert.equal(built(withFee.doc, withFee.order).goodsValueEur, '117.00', 'a fee is not goods')
+  const amended = doc('90')
+  assert.equal(built(amended.doc, amended.order).goodsValueEur, undefined)
+  assert.equal(built(same.doc, same.order, context({ kind: 'credit-note', creditsInvoiceNumber: 'INV-1' })).goodsValueEur, undefined)
+  assert.equal(built(same.doc, { ...same.order, scheme: { ...same.order.scheme, euroGoods: null } }).goodsValueEur, undefined)
 })
 
 test('an amendment changes the entry key and a payment does not', () => {

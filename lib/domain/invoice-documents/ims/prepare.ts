@@ -14,7 +14,7 @@ import { predictedPostedTotal, schemePostedPayloadLines, type PostedPayloadLine 
 import { getBranding, loadLogoBuffer, type Branding } from '@/lib/pdf'
 import { expectedInvoiceGross } from '../order-evidence'
 import { IMS_ORDER_EVIDENCE_SELECT, imsEvidenceFingerprint } from '../order-fingerprint'
-import { buildImsDocumentInput, documentParties, FIGURE_TOLERANCE, ledgerDocumentKey, netApartFromRounding, netTolerance, type ImsDocumentOrder } from './build-input'
+import { buildImsDocumentInput, documentParties, FIGURE_TOLERANCE, ledgerDocumentKey, netApartFromRounding, netTolerance, recordedEuroGoods, statedTax, type ImsDocumentOrder } from './build-input'
 import type { PostedLedgerDocument } from './ledger-document'
 
 const REVERSE_CHARGE_TAX_TYPE_SETTING = 'accounting_reverse_charge_sales_tax_type'
@@ -208,7 +208,7 @@ export async function prepareImsDocument(params: {
     shippingAddress: order.shippingAddress,
     lines: order.lines,
     scheme: order.euVatRegime && order.euVatLineAccount
-      ? { regime: order.euVatRegime, vatAccount: order.euVatLineAccount, postingTaxType: basis?.scheme?.schemePostingTaxType ?? '', rate: schemeRate }
+      ? { regime: order.euVatRegime, vatAccount: order.euVatLineAccount, postingTaxType: basis?.scheme?.schemePostingTaxType ?? '', rate: schemeRate, euroGoods: recordedEuroGoods(order.euVatRegimeBasis, order.currency) }
       : null,
   }
 
@@ -217,9 +217,9 @@ export async function prepareImsDocument(params: {
   const frozen = stored?.ledgerKey === ledgerKey ? stored.input : null
   if (frozen) {
     const differs = (a: string, b: string) => toDecimal(a).sub(toDecimal(b)).abs().gt(FIGURE_TOLERANCE)
-    if (number.toLowerCase() !== params.document.number.toLowerCase() || order.currency.toUpperCase() !== frozen.currency || differs(frozen.totals.gross, facts.expectedGross) || (facts.expectedVat !== undefined && differs(frozen.totals.vat, facts.expectedVat))
+    if (number.toLowerCase() !== params.document.number.toLowerCase() || order.currency.toUpperCase() !== frozen.currency || differs(frozen.totals.gross, facts.expectedGross) || (facts.expectedVat !== undefined && differs(statedTax(frozen).toFixed(2), facts.expectedVat))
       || (facts.expectedNet != null && netApartFromRounding(frozen.lines).sub(toDecimal(facts.expectedNet)).abs().gt(netTolerance(frozen.lines.length)))) {
-      return { kind: 'refused', reason: `the ledger entry totals ${frozen.totals.gross} ${frozen.currency} with VAT ${frozen.totals.vat} and the ${params.refundId ? 'refund' : 'order'} no longer agrees (${facts.expectedGross} ${order.currency}${facts.expectedVat === undefined ? '' : `, VAT ${facts.expectedVat}`})` }
+      return { kind: 'refused', reason: `the ledger entry totals ${frozen.totals.gross} ${frozen.currency} with VAT ${statedTax(frozen).toFixed(2)} and the ${params.refundId ? 'refund' : 'order'} no longer agrees (${facts.expectedGross} ${order.currency}${facts.expectedVat === undefined ? '' : `, VAT ${facts.expectedVat}`})` }
     }
     if (params.current!.evidenceKey === fingerprint && params.current!.fileIntact && !params.current!.withdrawn) return { kind: 'unchanged' }
   }

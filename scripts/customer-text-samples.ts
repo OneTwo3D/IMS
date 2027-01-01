@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 /**
  * Writes one folder of SAMPLE customer emails (HTML and text) and invoice / credit note PDFs in every language, with an index.html listing them,
- * for the owner and the accountant to read. Invented data only; no database, no settings, nothing is sent.
+ * for the owner to read. Invented data only; no database, no settings, nothing is sent.
  *
  *   tsx scripts/customer-text-samples.ts --out <folder outside the repository>
  */
@@ -44,8 +44,7 @@ async function main() {
     for (const name of SAMPLE_DOCUMENT_CASES) {
       const input = sampleDocument(name, language)
       write(`pdf/${language}/${name}.pdf`, await renderCustomerDocumentPdf(input))
-      const note = input.vatCase === 'uk' ? '' : ' <strong>(VAT sentence not approved)</strong>'
-      rows.push(`<li>${link(`pdf/${language}/${name}.pdf`, name)}${note}</li>`)
+      rows.push(`<li>${link(`pdf/${language}/${name}.pdf`, name)}</li>`)
     }
     rows.push('</ul>')
   }
@@ -56,13 +55,13 @@ async function main() {
 
   write('index.html', `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Customer text samples</title>
-<style>body{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 12px}th{text-align:left;vertical-align:top;padding-right:8px}.warn{border:2px solid #b91c1c;padding:12px}</style></head>
+<style>body{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 12px}th{text-align:left;vertical-align:top;padding-right:8px}</style></head>
 <body>
 <h1>Customer emails and documents: samples</h1>
 <p>Invented data. Nothing here was sent to anyone and no number is a real registration.</p>
-<p class="warn"><strong>VAT sentences: ${VAT_WORDING_APPROVED ? 'approved' : 'PROPOSALS, NOT APPROVED by the accountant'}.</strong> See the list at the end.</p>
+<p>VAT sentences: ${VAT_WORDING_APPROVED ? 'approved' : 'not approved'}. See the list at the end.</p>
 ${rows.join('\n')}
-<h2>Proposed VAT sentences (${VAT_WORDING_APPROVED ? 'approved' : 'not approved'})</h2>
+<h2>VAT sentences</h2>
 ${wording}
 </body></html>
 `)

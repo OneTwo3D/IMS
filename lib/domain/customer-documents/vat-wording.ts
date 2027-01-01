@@ -1,12 +1,12 @@
 /**
  * THE VAT SENTENCES OF A CUSTOMER DOCUMENT, ALL IN ONE PLACE.
  *
- * PROPOSALS, NOT APPROVED. The accountant decides every sentence before any document carrying one reaches a customer. The document prints the
- * sentence in the order's language with the English beneath it. `source` is the official text each one rests on.
+ * APPROVED by the owner on 1 January 2027 after a check against official sources. The document prints the sentence in the order's language with
+ * the English beneath it. `source` is the official text each one rests on. A changed sentence needs a new approval.
  */
 import type { ShopLanguage } from '@/lib/domain/shop-emails/locale'
 
-export const VAT_WORDING_APPROVED = false
+export const VAT_WORDING_APPROVED = true
 
 export const VAT_CASES = ['uk', 'eu-ioss', 'eu-ddp', 'no-voec', 'eu-business', 'export', 'reverse-charge'] as const
 export type VatCase = (typeof VAT_CASES)[number]

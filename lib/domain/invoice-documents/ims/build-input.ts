@@ -33,7 +33,14 @@ export type ImsDocumentOrder = {
   shippingAddress: unknown
   lines: { sku: string | null; description: string; customerDescription: string | null }[]
   /** The regime stamp: 'IOSS', 'VOEC', 'DDP' or null, with the account of the one VAT line and the zero-rated type goods post on. `rate` is used where that line names none. */
-  scheme: { regime: string; vatAccount: string; postingTaxType: string; rate?: string | null } | null
+  scheme: {
+    regime: string
+    vatAccount: string
+    postingTaxType: string
+    rate?: string | null
+    /** IOSS: what the shop recorded at the sale about the goods in euro (recordedEuroGoods). */
+    euroGoods?: RecordedEuroGoods | null
+  } | null
   /**
    * CREDIT NOTE ONLY. The refund's lines. A posted line is then named by the ORDER line of the refund line that carries its text, or by its kind,
    * and never by its own text: a person may have typed that, or it may be the reason of the refund.
@@ -58,6 +65,26 @@ export type ImsDocumentBuild = { ok: true; input: CustomerDocumentInput } | { ok
 
 /** Rounding difference between the ledger and IMS that is still the same figure. */
 export const FIGURE_TOLERANCE = 0.02
+
+/** The goods value without VAT as the shop recorded it at the sale: in euro, and the same goods in the order currency. */
+export type RecordedEuroGoods = { eur: string; goods: string }
+
+const PLAIN_DECIMAL = /^\d+(\.\d+)?$/
+
+/**
+ * FROM THE REGIME STAMP (`euVatRegimeBasis`), the storefront's own conversion at checkout and nothing else: `scheme.pluginFx`
+ * (`_o3d_ioss_fx_rate`, `_o3d_ioss_fx_pair` "GBP>EUR" = euro per one pound, `_o3d_ioss_threshold_value` = the goods in euro at that rate,
+ * lib/domain/accounting/eu-vat-regime.ts). The recorded euro figure is printed as it is: nothing is converted here. `scheme.fx`, IMS's own
+ * order-date rate, is not what the shop recorded and is never used. Null where the shop recorded nothing, or for another pair.
+ */
+export function recordedEuroGoods(basis: unknown, currency: string): RecordedEuroGoods | null {
+  const scheme = (basis as { scheme?: { thresholdCurrency?: unknown; intrinsicValue?: unknown; pluginFx?: { recorded?: unknown; pair?: unknown; thresholdValue?: unknown } } } | null)?.scheme
+  const fx = scheme?.pluginFx
+  if (scheme?.thresholdCurrency !== 'EUR' || fx?.recorded !== true || fx.pair !== `${currency.toUpperCase()}>EUR` || currency.toUpperCase() === 'EUR') return null
+  const eur = clean(fx.thresholdValue)
+  const goods = clean(scheme.intrinsicValue)
+  return PLAIN_DECIMAL.test(eur) && PLAIN_DECIMAL.test(goods) && toDecimal(eur).gt(0) ? { eur: toDecimal(eur).toFixed(2), goods } : null
+}
 
 const ZERO = () => new Prisma.Decimal(0)
 const clean = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
@@ -126,9 +153,23 @@ function vatCaseOf(order: ImsDocumentOrder, doc: PostedLedgerDocument, context: 
   return isExportDestination(destination) ? 'export' : 'uk'
 }
 
-/** The amounts without VAT that are not a rounding line: what IMS's own net figure is compared with. */
+/** The goods' amounts without VAT that are not a rounding line or an import charge: what IMS's own net figure is compared with. */
 export function netApartFromRounding(lines: DocumentLine[]): Decimal {
-  return lines.reduce((sum, line) => (line.kind === 'rounding' ? sum : sum.add(toDecimal(line.net))), ZERO())
+  return lines.reduce((sum, line) => (line.kind === 'rounding' || line.kind === 'import-charges' ? sum : sum.add(toDecimal(line.net))), ZERO())
+}
+
+/**
+ * What the document states as the tax collected, as the order holds it (`taxForeign`): its VAT, plus the import VAT and duty a DDP document
+ * prints as a charge of its own.
+ */
+export function statedTax(input: Pick<CustomerDocumentInput, 'lines' | 'totals'>): Decimal {
+  return input.lines.reduce((sum, line) => (line.kind === 'import-charges' ? sum.add(toDecimal(line.net)) : sum), toDecimal(input.totals.vat))
+}
+
+/** A goods line of a scheme entry, or a discount on goods, as the ledger writer words them. Fees, delivery and rounding are not goods. */
+function isGoodsValueLine(line: PostedLedgerLine): boolean {
+  const text = clean(line.description)
+  return Boolean(clean(line.itemCode)) || text === 'Order discount' || text.startsWith('Coupon discount: ')
 }
 
 /** Rounding per line: half a minor unit each, and never less than the tolerance of one figure. */
@@ -195,21 +236,30 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
 
   let goods = figures
   let schemeVat = ZERO()
+  // DDP: the scheme line is NOT VAT of this sale. It is import VAT and duty paid for the buyer, printed as a charge of its own beside goods at 0%.
+  let importCharge: PostedLedgerLine | null = null
   if (order.scheme) {
     const vatLines = figures.filter((f) => isSchemeVatLine(f.line, order.scheme!))
     if (vatLines.length > 1) return refuse(`the ledger entry has ${vatLines.length} ${order.scheme.regime} VAT lines, not one`)
-    goods = figures.filter((f) => !vatLines.includes(f))
-    if (vatLines.length === 1) {
-      schemeVat = toDecimal(vatLines[0]!.line.lineAmount)
-      const problem = shareSchemeVat(goods, vatLines[0]!.line, order.scheme)
-      if (problem) return refuse(problem)
+    if (order.scheme.regime === 'DDP') {
+      importCharge = vatLines[0]?.line ?? null
+      if (figures.some((f) => !f.vat.isZero())) return refuse('the DDP ledger entry states VAT on its lines, and a DDP sale carries none')
+      for (const figure of figures) if (figure.line !== importCharge && figure.line.taxType === order.scheme.postingTaxType) figure.rate = '0'
+    } else {
+      goods = figures.filter((f) => !vatLines.includes(f))
+      if (vatLines.length === 1) {
+        schemeVat = toDecimal(vatLines[0]!.line.lineAmount)
+        const problem = shareSchemeVat(goods, vatLines[0]!.line, order.scheme)
+        if (problem) return refuse(problem)
+      }
     }
   }
 
   const total = toDecimal(doc.total)
   const totalVat = toDecimal(doc.totalTax).add(schemeVat)
+  const tax = importCharge ? totalVat.add(toDecimal(importCharge.lineAmount)) : totalVat
   if (!close(total, toDecimal(order.expectedGross))) return refuse(`the ledger entry totals ${total.toFixed(2)} and IMS has ${toDecimal(order.expectedGross).toFixed(2)}`)
-  if (order.expectedVat !== undefined && !close(totalVat, toDecimal(order.expectedVat))) return refuse(`the ledger entry states VAT of ${totalVat.toFixed(2)} and IMS has ${toDecimal(order.expectedVat).toFixed(2)}`)
+  if (order.expectedVat !== undefined && !close(tax, toDecimal(order.expectedVat))) return refuse(`the ledger entry states VAT of ${tax.toFixed(2)} and IMS has ${toDecimal(order.expectedVat).toFixed(2)}`)
 
   for (const figure of goods) {
     if (figure.rate !== null) continue
@@ -244,6 +294,9 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
     const credit = order.refundLines ? creditLineName(description, rounding, order.refundLines) : null
     const quantity = toDecimal(line.quantity)
     const priced = (credit?.kind ?? kind) === 'item' && !quantity.isZero()
+    if (line === importCharge) {
+      return { kind: 'import-charges', quantity: null, unitPrice: null, vatRate: null, net: net.toFixed(2), vat: vat.toFixed(2), gross: net.add(vat).toFixed(2) }
+    }
     return {
       kind,
       ...(kind === 'item' ? { description: texts?.size === 1 ? [...texts][0] : description, sku: item || null } : {}),
@@ -265,14 +318,12 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
   const vatCase = vatCaseOf(order, doc, context, destination, totalVat)
   const net = toDecimal(doc.subTotal).sub(schemeVat)
 
-  const foreignUkVat = vatCase === 'uk' && doc.currency.toUpperCase() !== 'GBP' && !totalVat.isZero()
-  let sterling: CustomerDocumentInput['sterling'] = null
-  if (foreignUkVat) {
-    if (context.baseCurrency.toUpperCase() !== 'GBP' || !doc.currencyRate || !toDecimal(doc.currencyRate).gt(0)) {
-      return refuse('the VAT must also be stated in pounds and the ledger entry gives no rate to do it with')
-    }
-    sterling = { rate: doc.currencyRate, net: cents(net.div(doc.currencyRate)).toFixed(2), vat: cents(totalVat.div(doc.currencyRate)).toFixed(2) }
-  }
+  // The shop's recorded euro figure describes the goods as sold: printed only while the entry still states those very goods.
+  const euroGoods = context.kind === 'invoice' && vatCase === 'eu-ioss' ? order.scheme?.euroGoods : null
+  const entryGoods = goods
+    .filter((f) => f.line.taxType === order.scheme?.postingTaxType && isGoodsValueLine(f.line))
+    .reduce((sum, f) => sum.add(f.net), ZERO())
+  const goodsValueEur = euroGoods && close(entryGoods, toDecimal(euroGoods.goods), netTolerance(goods.length)) ? euroGoods.eur : null
 
   const input: CustomerDocumentInput = {
     kind: context.kind,
@@ -289,7 +340,7 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
     currency: doc.currency.toUpperCase(),
     lines,
     totals: { net: net.toFixed(2), vat: totalVat.toFixed(2), gross: total.toFixed(2) },
-    sterling,
+    ...(goodsValueEur ? { goodsValueEur } : {}),
   }
   // The renderer's own refusals (figures that do not add up), asked before anything is stored.
   try {
