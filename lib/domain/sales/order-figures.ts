@@ -223,6 +223,16 @@ export type RefundOrderFacts = {
   shippingVat?: ValueAndVat
 } & GiftCardRefundFacts
 
+/** The order's gift card lines, and the products it sold only as a gift card: what `isGiftCardRefundLine` reads. */
+export function giftCardRefundFacts(lines: Array<FeeLineCandidate & { id: string; giftCard: boolean | null }>) {
+  const products = (card: boolean) => new Set(lines.flatMap((line) => (line.productId && !isFeeLine(line) && isGiftCardLine(line) === card ? [line.productId] : [])))
+  const goodsProducts = products(false)
+  return {
+    giftCardLineIds: new Set(lines.filter(isGiftCardLine).map((line) => line.id)),
+    giftCardProductIds: new Set([...products(true)].filter((id) => !goodsProducts.has(id))),
+  }
+}
+
 /**
  * The facts of an order as its refunds are split: its value (store credit that counts is part of it), its duty, fee and gift card lines, and the
  * VAT of each line and of the shipping. The store credit, shipping and line VAT fields are required: a query that does not select them does not
@@ -236,8 +246,6 @@ export function refundOrderFacts(order: StoreCreditFacts & {
   lines?: Array<FeeLineCandidate & { id: string; giftCard: boolean | null; totalBase: DecimalInput; taxBase: DecimalInput | null }>
 }) {
   const lines = order.lines ?? []
-  const products = (card: boolean) => new Set(lines.flatMap((line) => (line.productId && !isFeeLine(line) && isGiftCardLine(line) === card ? [line.productId] : [])))
-  const goodsProducts = products(false)
   // The VAT of each part, where every line's is stored: what the lines do not carry of the order's VAT is the shipping's.
   const known = lines.every((line) => line.totalBase != null && line.taxBase != null)
   const lineVat = new Map(known ? lines.filter((line) => !isGiftCardLine(line)).map((line) => [line.id, { net: toDecimal(line.totalBase), vat: toDecimal(line.taxBase!) }]) : [])
@@ -250,8 +258,7 @@ export function refundOrderFacts(order: StoreCreditFacts & {
     totalBase: toDecimal(order.totalBase).add(storeCreditBase(order)),
     taxBase: order.taxBase,
     feeLineIds: new Set(lines.filter((line) => isFeeLine(line)).map((line) => line.id)),
-    giftCardLineIds: new Set(lines.filter(isGiftCardLine).map((line) => line.id)),
-    giftCardProductIds: new Set([...products(true)].filter((id) => !goodsProducts.has(id))),
+    ...giftCardRefundFacts(lines),
     giftCardOnly: isGiftCardOnlyOrder({ lines }),
   }
 }
