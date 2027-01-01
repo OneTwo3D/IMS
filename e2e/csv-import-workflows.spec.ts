@@ -192,6 +192,7 @@ test.describe.serial('CSV import workflows', () => {
 
     await page.getByRole('button', { name: /receive goods/i }).click()
     const receiveDialog = page.getByRole('dialog', { name: /Receive Goods/i })
+    await receiveDialog.getByRole('button', { name: 'Receive all remaining' }).click()
     await receiveDialog.getByRole('button', { name: /confirm receipt/i }).click()
     await expect(receiveDialog).toBeHidden()
     await expect(page.getByText(/^Received$/).first()).toBeVisible()

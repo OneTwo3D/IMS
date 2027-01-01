@@ -110,6 +110,17 @@ Purchase orders use the canonical purchase workflow documented in `docs/workflow
 
 On a request in **RFQ Sent** the supplier enters a price for each item. The price boxes start empty. Every item on the request must be quoted, once, with a unit price above 0. A supplier who is giving an item at no cost ticks **Free of charge** on that line; a zero or empty price without the tick is refused and names the item, so a forgotten price cannot replace your cost with 0.00. A request with no items cannot be quoted. A quote that is refused changes nothing on the order.
 
+A quote never changes your **Notes (visible to supplier)**. What the supplier adds (shipping method, notes, and a note per item) is shown on the order as **Supplier's quote**, and under each item. Where the supplier offered a different quantity the item is marked, for example **Requested 10 → Quoted 8**. On an item ordered in purchase units the number of packs follows the quoted quantity (a part pack is possible, as on the order form). If the quoted quantity cannot be written as a number of packs with four decimal places (100 units in packs of 3), the item is held in stock units without the purchase unit; the price per unit and the totals are the quoted ones either way. If the supplier gave a delivery date it becomes the order's Expected Delivery and your requested date is shown beside the quote; if they gave none, your date stays. Quotes entered before this change wrote the shipping method into Notes; those orders are left as they are.
+
+### What a supplier sees in the portal
+
+- **RFQs:** requests you have sent, including the ones already quoted. Each shows your Notes, requested delivery date and the destination warehouse's address.
+- **Purchase Orders:** orders past the quotation stage, each with a detail page giving the items, quantities, agreed prices, totals, delivery address, required date and Notes, as the purchase order PDF does. Internal Notes, line notes, base-currency amounts and landed costs are never shown.
+- **After a change of supplier:** if you move an order to another supplier after a quote, the new supplier is not shown the supplier reference or delivery date that came with that quote, and sees the quantities you asked for, or a dash where that figure was not recorded. A quote from the new supplier never takes over the earlier one's reference or delivery date: a blank reference is cleared, and a blank date goes back to the date you had asked for before the earlier quote. The same applies to a quoted order whose sender is not recorded (quotes entered before this change, or marked Quote Received by hand).
+- **Closed and cancelled requests:** a request that was closed or cancelled without becoming an order is not listed under Purchase Orders.
+- **Branding:** your company name and logo from **Settings > Company**, the supplier's own name, and a contact link to the purchasing e-mail address (the company e-mail address if none is set).
+- **Help:** the [Supplier Portal](supplier-portal.md) page only. The rest of this manual is closed to supplier logins.
+
 ## Purchase Order Approval
 
 An optional gate on large orders. It is **off by default**: until an administrator sets a threshold, nothing about sending a purchase order changes.
@@ -213,9 +224,16 @@ Every purchase order page has an **Attachments** card under the order, for the s
 - Uploading, deleting and refused uploads are recorded in the order's activity log (who and when, the document type, file type and size; never the file name and never a price). The activity log is visible to roles that cannot see priced documents, so a Warehouse or Read-only user can see *that* a quote or pro-forma was attached to an order, and its type and size, but not its name or content.
 - **Backups:** the files are stored in the server's upload folder (`UPLOAD_STORAGE_DIR`, under `order-attachments`), **not** in the database. A database backup does not contain them. Make sure that folder is in your file backup, restored together with the database. See [Backup & Restore](backup-restore.md).
 
+## The purchase order page
+
+- **Next step.** The order's actions are at the top. One of them is filled and at the right-hand end: the usual next step for the order's status and your permissions. That is **Approve** while an order awaits your approval; **Confirm & Send PO** for a Draft or a received quote; **Quote Received** after an RFQ was sent; **Receive Goods** while goods are due; **Create Bill** once there is something to bill and nothing to receive; and **Close PO** when nothing is left to receive or bill. Every other action is still there, drawn as an outlined button. Some orders have no next step for you (for example one awaiting somebody else's approval), and then none is filled.
+- **Timeline.** Beside the order details (below them on a narrower screen): when the order was created and by whom, when an RFQ was sent, approval, when the PO was sent, each receipt, return, supplier bill, bill marked paid and posted credit note. It lists only dates IMS has stored, so shipping, closing and cancelling do not appear; see the Activity log for those.
+- **Outstanding.** The **Outstanding** column of the order lines shows how many units of each line are still due, with a bar for how much has arrived. It is highlighted while the order can be received.
+- **On a phone** the order lines are shown as one card per line with every figure labelled, and the next-step button stays at the bottom of the screen.
+
 ## Receiving a Purchase Order
 
-When goods arrive, open the PO and click **Receive Goods**. You can receive all lines at once or partially receive individual lines. You cannot receive more than the line's ordered quantity less what has already landed (including anything the warehouse has booked in or aligned). The **Received** and **Remaining** columns of the dialog use the same figures, so units the warehouse stock sync booked in show as received and are not offered again.
+When goods arrive, open the PO and click **Receive Goods**. The **Receive Now** boxes start empty: type what you counted for each line, and leave a line empty if none of it came. If everything outstanding arrived, press **Receive all remaining** to fill every box, check it, then **Confirm Receipt**. You cannot receive more than the line's ordered quantity less what has already landed (including anything the warehouse has booked in or aligned). The **Received** and **Remaining** columns of the dialog use the same figures, so units the warehouse stock sync booked in show as received and are not offered again.
 
 The warehouse list in **Receive Goods** leaves out warehouses marked **Restricted** ("Available in Purchase Orders" off), and the server refuses them. The one exception is the order's own destination: an order that was placed before its warehouse was restricted can still be received into it, with a warning. Receipts booked in by the warehouse system (ASN book-in) are not affected by this setting.
 

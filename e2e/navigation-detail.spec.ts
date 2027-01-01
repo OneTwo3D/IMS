@@ -67,6 +67,14 @@ test.describe('detail navigation coverage', () => {
       await page.setViewportSize({ width: 390, height: 844 })
       const cancel = (await page.getByRole('button', { name: 'Cancel PO' }).boundingBox())!
       expect(cancel.x + cancel.width).toBeLessThanOrEqual(390)
+
+      // The next step is a bar at the bottom of the screen, and the line's figures are on it, not off to the side.
+      const primary = (await page.getByRole('button', { name: /confirm & send po/i }).boundingBox())!
+      expect(primary.y + primary.height).toBeGreaterThan(844 - 40)
+      for (const cell of [page.getByTestId('po-line-outstanding'), page.getByTestId('po-line-eta')]) {
+        const box = (await cell.boundingBox())!
+        expect(box.x + box.width).toBeLessThanOrEqual(390)
+      }
     } finally {
       await db.purchaseOrderLine.deleteMany({ where: { poId: po.id } })
       await db.purchaseOrder.delete({ where: { id: po.id } })

@@ -1,4 +1,6 @@
 import type { Metadata } from 'next'
+import { Suspense } from 'react'
+import { ListSkeleton } from '@/components/loading/page-skeletons'
 import { listProductCategories, listProductSupplierOptions, listProducts, getVariableProducts } from '@/app/actions/products'
 import type { SortField, SortDir } from '@/app/actions/products'
 import { countPendingHsProposals } from '@/app/actions/hs-proposals'
@@ -6,7 +8,7 @@ import { getStockUnitOptions } from '@/app/actions/settings'
 import { ProductFilters } from './product-filters'
 import { ProductTable } from '@/components/inventory/product-table'
 import { InventoryHeader } from './inventory-header'
-import { getSession } from '@/lib/auth/server'
+import { getSession, requireInternalUser } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import Link from 'next/link'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
@@ -35,7 +37,20 @@ type SearchParams = {
   create?: string
 }
 
-export default async function InventoryPage({
+/**
+ * The gate first, then the skeleton while the list is read. Not a loading.tsx: that would also wrap the record
+ * pages below this folder and turn their 404 into a 200.
+ */
+export default async function InventoryPage(props: { searchParams: Promise<SearchParams> }) {
+  await requireInternalUser()
+  return (
+    <Suspense fallback={<ListSkeleton />}>
+      <InventoryList {...props} />
+    </Suspense>
+  )
+}
+
+async function InventoryList({
   searchParams,
 }: {
   searchParams: Promise<SearchParams>

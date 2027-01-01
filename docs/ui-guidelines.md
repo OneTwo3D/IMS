@@ -42,7 +42,7 @@ One colour means one thing everywhere. The meanings are defined once, in `lib/ui
 ## 3. Readability
 
 - Base font 16 px, line height at least 1.5, a clear type scale (page title, section title, body, small).
-- Money and quantities use tabular figures and are right-aligned (the `.num` class, or `tabular-nums text-right`). One money, date and number formatter per concern (`lib/utils` `formatMoney`, `useFormatDateTime`); do not format inline.
+- Money and quantities use tabular figures and are right-aligned (the `.num` class, or `tabular-nums text-right`). One money, date and number formatter per concern (`lib/utils` `formatMoney`, `useFormatDateTime`); do not format inline. The currency symbol goes where its currency puts it, by the one rule in `lib/money-symbol.ts`: £, $, C$ and ¥ in front without a space (`£1,190.00`); €, kr and the other postfix symbols behind with a no-break space (`1,190.00 €`, negative `-1,190.00 €`). A symbol beside an amount input follows the same rule (`symbolPosition`).
 - Line length about 80 characters for running text.
 - Dense tables keep adequate row padding; use zebra rows only when the table is wide.
 

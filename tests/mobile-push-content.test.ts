@@ -8,7 +8,7 @@ import { outboundWriteRefusal } from '../lib/security/outbound-write-grant.ts'
 
 test('the order value: the sales page format, a real zero shown, an unknown value never', () => {
   assert.equal(orderValueText('1234.5', '£'), '£1,234.50')
-  assert.equal(orderValueText('89', '€'), '€89.00')
+  assert.equal(orderValueText('89', '€'), '89.00\u00a0€')
   assert.equal(orderValueText(0, '£'), '£0.00')
   for (const unknown of [null, undefined, '', 'NaN', 'Infinity', 'n/a', '-1'] as const) assert.equal(orderValueText(unknown, '£'), '', String(unknown))
 })

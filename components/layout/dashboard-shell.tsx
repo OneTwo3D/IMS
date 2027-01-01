@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { Sidebar } from './sidebar'
 import { Topbar } from './topbar'
+import { NavigationProgress } from './navigation-progress'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { PageTitleProvider } from '@/lib/page-title'
 import type { ShellStatusSummary } from '@/lib/shell/status-summary'
+import type { SupplierPortalBranding } from '@/lib/domain/purchasing/supplier-portal-branding'
 
 interface DashboardShellProps {
   companyName?: string
@@ -20,6 +22,8 @@ interface DashboardShellProps {
   cartEngineEnabled?: boolean
   returnCasesEnabled?: boolean
   statusSummary: ShellStatusSummary
+  /** Set for a supplier session only. */
+  supplierPortal?: SupplierPortalBranding
   children: React.ReactNode
 }
 
@@ -53,7 +57,7 @@ function subscribePhone(cb: () => void) {
 
 export function DashboardShell({
   companyName, logoUrl, userRole, userName, userEmail, userPictureUrl,
-  shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, cartEngineEnabled, returnCasesEnabled, statusSummary, children,
+  shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, cartEngineEnabled, returnCasesEnabled, statusSummary, supplierPortal, children,
 }: DashboardShellProps) {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const collapsed = useSyncExternalStore(subscribeCollapsed, readCollapsed, () => false)
@@ -78,7 +82,7 @@ export function DashboardShell({
   const sidebarOpen = isPhone ? drawerOpen : !collapsed
 
   const sidebarProps = {
-    companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, cartEngineEnabled, returnCasesEnabled,
+    companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, cartEngineEnabled, returnCasesEnabled, supplierPortal,
   }
 
   return (
@@ -94,6 +98,7 @@ export function DashboardShell({
       >
         Skip to content
       </a>
+      <NavigationProgress />
       {/* `relative` makes the shell the containing block for absolutely positioned descendants (sr-only inputs and
           labels, skip links). Without it they are placed against the initial containing block at their static
           position inside <main>'s scrolled content, which stretches the *document* past the viewport so the whole

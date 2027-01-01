@@ -1,3 +1,5 @@
+import { Suspense } from 'react'
+import { ReportSkeleton } from '@/components/loading/page-skeletons'
 import type { Metadata } from 'next'
 import { ProductLink } from '@/components/inventory/product-link'
 import {
@@ -162,7 +164,17 @@ function urgencyLabel(urgency: ReorderReportRow['urgency']): string {
   return urgency === 'critical' ? 'Critical' : urgency === 'reorder' ? 'Reorder' : 'Watch'
 }
 
-export default async function ReorderPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
+/** The gate first, then the skeleton: a loading.tsx here would also wrap the product page below and lose its 404. */
+export default async function ReorderPage(props: { searchParams: Promise<SearchParams> }) {
+  await requireReplenishmentReportAccess()
+  return (
+    <Suspense fallback={<ReportSkeleton />}>
+      <ReorderReport {...props} />
+    </Suspense>
+  )
+}
+
+async function ReorderReport({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const session = await requireReplenishmentReportAccess()
   // The historical-sales import writes data (StockMovement) and reuses the WC sync
   // pipeline, so it's gated on `sync` (ADMIN/MANAGER) — FINANCE can read the report

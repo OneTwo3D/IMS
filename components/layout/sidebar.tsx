@@ -19,6 +19,7 @@ import { INVENTORY_ALSO_ACTIVE_FOR } from './nav-active'
 import { NavGroup } from './nav-group'
 import { hasPermission, type Permission } from '@/lib/permissions'
 import { getSidebarAnalyticsChildren } from '@/lib/sidebar/analytics-access'
+import type { SupplierPortalBranding } from '@/lib/domain/purchasing/supplier-portal-branding'
 
 const STOCK_CONTROL_CHILDREN = [
   { href: '/stock-control/goods-in', label: 'Goods in' },
@@ -82,6 +83,7 @@ type SidebarProps = {
   /** The cart engine's switch: the test quote page is linked only while it is on. */
   cartEngineEnabled?: boolean
   returnCasesEnabled?: boolean
+  supplierPortal?: SupplierPortalBranding
   onNavigate?: () => void
   /** The desktop copy keeps `app-sidebar`; the phone drawer copy passes its own id so ids stay unique. */
   id?: string
@@ -96,6 +98,7 @@ export function Sidebar({
   wmsIntegrationEnabled,
   cartEngineEnabled = false,
   returnCasesEnabled = false,
+  supplierPortal,
   onNavigate,
   id = 'app-sidebar',
 }: SidebarProps) {
@@ -120,7 +123,18 @@ export function Sidebar({
         {SUPPLIER_NAV.map((item) => (
           <NavItem key={item.href} {...item} onNavigate={onNavigate} />
         ))}
-        <NavItem href="/help" label="Help" icon={HelpCircle} onNavigate={onNavigate} />
+        <NavItem href="/supplier/help" label="Help" icon={HelpCircle} onNavigate={onNavigate} />
+        {supplierPortal && (
+          <div className="mt-3 space-y-1 border-t px-2.5 pt-3 text-sm break-words">
+            <p className="font-semibold">Supplier portal{companyName ? ` for ${companyName}` : ''}</p>
+            {supplierPortal.supplierName && <p className="text-muted-foreground">Signed in for {supplierPortal.supplierName}</p>}
+            {supplierPortal.contactEmail && (
+              <a href={`mailto:${supplierPortal.contactEmail}`} className="inline-block text-primary underline underline-offset-2">
+                Contact {companyName || 'the buyer'}
+              </a>
+            )}
+          </div>
+        )}
       </SidebarFrame>
     )
   }

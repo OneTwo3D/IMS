@@ -1,5 +1,7 @@
 'use server'
 
+import { orderMarginPercent } from '@/lib/domain/sales/order-margin'
+import type { FigureOrder } from '@/lib/domain/sales/order-figures'
 import { carriedCustomerWording, withCarriedWording } from '@/lib/domain/sales/line-wording'
 import { countedStoreCredit } from '@/lib/domain/sales/refund-remaining'
 import { refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
@@ -248,7 +250,7 @@ import { WMS_PRE_CUTOVER_NOTICE, WMS_PRE_CUTOVER_PUSH_STATE, wmsPushIsPreCutover
 import { findSalesOrderDeleteBlocker } from '@/lib/domain/sales/order-delete-guard'
 import { Prisma, type ProductType, type TaxCategory } from '@/app/generated/prisma/client'
 import {
-  ORDER_LIST_PAGE_SIZE, isShortListQuery, SO_COMPLETED_STATUSES, SO_INVOICING_FILTERS, SO_STATUSES, buildListPage, buildSalesOrderListWhere,
+  ORDER_LIST_PAGE_SIZE, isShortListQuery, SO_COMPLETED_STATUSES, SO_INVOICING_FILTERS, SO_STATUSES, buildListPage, buildSalesOrderListOrderBy, normaliseSoSort, buildSalesOrderListWhere,
   normaliseListQuery, normalisePage, normaliseStatuses, soListHides,
   type ListPage, type SoListFilter, type SoListHidden,
 } from '@/lib/domain/lists/order-list-query'
@@ -747,7 +749,11 @@ const SO_SELECT = {
   shipments: { where: { releaseOnly: false }, select: { status: true }, orderBy: { createdAt: 'asc' } },
   // `shoppingLinks` above is only the oldest link; any later imported one still makes the order a shop order (awaiting-payment.ts).
   _count: { select: { lines: true, shoppingLinks: { where: { handLinked: false } } } },
-  lines: { select: { cogsBase: true } },
+  // What the margin's revenue basis reads (order-margin.ts).
+  taxBase: true,
+  shippingBase: true,
+  storeCreditAssessment: true,
+  lines: { select: { cogsBase: true, totalBase: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } },
 } as const
 
 function mapSoRow(so: {
@@ -766,7 +772,7 @@ function mapSoRow(so: {
   withdrawalApprovedAt: Date | null
   withdrawalHoldGeneration: number
   currency: string
-  fxRateToBase: unknown
+  fxRateToBase: DecimalInput
   customerName: string | null
   customerEmail: string | null
   subtotalForeign: unknown
@@ -778,7 +784,7 @@ function mapSoRow(so: {
   taxForeign: unknown
   pricesIncludeVat: boolean
   totalForeign: unknown
-  totalBase: unknown
+  totalBase: DecimalInput
   shipFromWarehouseId: string | null
   shipFromWarehouse: { name: string } | null
   expectedDelivery: Date | null
@@ -799,7 +805,10 @@ function mapSoRow(so: {
   externalCreatedAt: Date | null
   createdAt: Date
   _count: { lines: number; shoppingLinks: number }
-  lines: { cogsBase: unknown }[]
+  taxBase: DecimalInput
+  shippingBase: DecimalInput | null
+  storeCreditAssessment: unknown
+  lines: Array<FigureOrder['lines'][number] & { cogsBase: unknown }>
   wmsOrderStatus: {
     connector: string
     connectorLabel: string
@@ -818,13 +827,10 @@ function mapSoRow(so: {
   wmsOrderPush: { state: string; lastError: string | null; connector?: string; attempts?: number; dispatchedCallFloor?: number; externalOrderId?: string | null } | null
   shipments?: { status: string }[]
 }): SoRow {
-  const totalBase = Number(so.totalBase)
   const lineCogs = so.lines.map((l) => l.cogsBase != null ? Number(l.cogsBase) : null)
   const hasAnyCogs = lineCogs.some((c) => c !== null)
   const cogsBase = hasAnyCogs ? lineCogs.reduce((s: number, c) => s + (c ?? 0), 0) : null
-  const profitMarginPercent = cogsBase != null && totalBase > 0
-    ? ((totalBase - cogsBase) / totalBase) * 100
-    : null
+  const profitMarginPercent = orderMarginPercent(so, cogsBase)
   const externalLink = so.shoppingLinks[0] ?? null
   const hasExternalSource = !!externalLink
   const wms = so.wmsOrderStatus
@@ -991,6 +997,9 @@ export type SoListParams = {
   /** Filter by a custom field (a dropdown or yes / no field): its key and the chosen value. Unknown keys and values are ignored. */
   customFieldKey?: string
   customFieldValue?: string
+  /** Sort column and direction from the address (SO_SORT_FIELDS); anything else means newest first. */
+  sort?: string
+  dir?: string
 }
 
 export type SoListResult = ListPage & {
@@ -1012,6 +1021,12 @@ export type SoListResult = ListPage & {
  * A search covers order number, external order number, customer name and email, tracking number
  * and line SKU, and always includes completed and archived orders.
  */
+/** No margin while an order is partly shipped, as on the order page: its cost is that of the units sent, its revenue the whole order's. */
+async function withholdPartlyShippedMargin(row: SoRow): Promise<void> {
+  if (row.profitMarginPercent === null || !row.shipmentStatuses.includes('SHIPPED')) return
+  if (await isOrderPartlyShipped(db, row.id)) row.profitMarginPercent = null
+}
+
 /** The fulfilment chip needs the order's remaining quantity only when every parcel has left yet the order has not advanced. */
 async function attachShipmentOutstanding(row: SoRow): Promise<void> {
   if (!['ALLOCATED', 'PICKING', 'PACKING'].includes(row.status) && !FINISH_THROUGH_ALLOCATED_STATUSES.has(row.status)) return
@@ -1063,7 +1078,7 @@ export async function getSalesOrders(params: SoListParams = {}): Promise<SoListR
     db.salesOrder.findMany({
       where,
       select: SO_SELECT,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      orderBy: buildSalesOrderListOrderBy(normaliseSoSort(params.sort, params.dir)),
       skip: (page - 1) * pageSize,
       take: pageSize,
     }),
@@ -1083,6 +1098,7 @@ export async function getSalesOrders(params: SoListParams = {}): Promise<SoListR
     return row
   })
   await Promise.all(rows.map(attachShipmentOutstanding))
+  await Promise.all(rows.map(withholdPartlyShippedMargin))
   const quoteToday = await quoteTodayYmd()
   for (const row of rows) row.quoteExpired = isQuoteExpired(row, quoteToday)
   return {
@@ -1166,6 +1182,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
           cogsBase: true,
           taxRateId: true,
           giftCard: true,
+          externalLineItemId: true,
+          wclcFeeKind: true,
           exchangeForRefundId: true,
           taxRate: { select: { id: true, name: true, rate: true, taxCategory: true, accountingTaxType: true, reverseCharge: true } },
           product: { select: { imageUrl: true, type: true, oversellAllowed: true, parent: { select: { imageUrl: true } } } },

@@ -2036,8 +2036,17 @@ model PurchaseOrder {
   trackingNumber  String?
   shippingProvider String?
 
+  /// The buyer's note for the supplier (printed on the RFQ and PO PDFs, shown in the supplier portal). A supplier's quote never writes it.
   notes           String?
   internalNotes   String?
+  /// The supplier's own quote, written by the supplier portal only. `supplierQuoteSupplierId` records who sent it: the quote fields (here and on the
+  /// lines) are shown only while it still equals `supplierId`, so a reassigned order never shows one supplier another's words.
+  supplierQuoteSupplierId     String?
+  supplierQuotedAt            DateTime?
+  /// The buyer's requested delivery date as it stood when the quote arrived (the quoted date replaces `expectedDelivery`).
+  supplierRequestedDelivery   DateTime?
+  supplierQuoteShippingMethod String?
+  supplierQuoteNotes          String?
   supplierRef     String?            // supplier's own PO/invoice reference
   skipPreferredSupplierUpdate Boolean @default(false)
   expectedDelivery DateTime?
@@ -2120,6 +2129,11 @@ model PurchaseOrderLine {
   expectedDelivery DateTime?
   /// Internal remark on this line (colourway, substitute accepted, chase this one). Never printed on the supplier PO PDF or sent in the supplier email.
   notes           String?
+  /// The supplier's quote for this line: what the buyer had asked for, what the supplier offered, and the supplier's note (see
+  /// PurchaseOrder.supplierQuoteSupplierId for who may be shown them).
+  supplierRequestedQty Decimal? @db.Decimal(12, 4)
+  supplierQuotedQty    Decimal? @db.Decimal(12, 4)
+  supplierQuoteNote    String?
   qtyReceived     Decimal   @db.Decimal(12, 4) @default(0)
   qtyReturned     Decimal   @db.Decimal(12, 4) @default(0)
   /// Returned units the supplier is to replace, and how many of those have arrived again. Database check: 0 <= qtyReplaced <= qtyReopened.

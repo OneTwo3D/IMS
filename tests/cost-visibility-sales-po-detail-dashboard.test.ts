@@ -89,6 +89,38 @@ test('getSalesOrders: COGS and margin withheld (null, costsHidden) for WAREHOUSE
   }
 })
 
+test('getSalesOrders: margin is on goods excluding VAT, and none while the order is partly shipped', async () => {
+  const row = () => ({
+    ...soRow(), totalBase: '130', taxBase: '20', shippingBase: '10', storeCreditAssessment: null, status: 'SHIPPED', shipments: [{ status: 'SHIPPED' }],
+    lines: [{ cogsBase: '40', totalBase: '100', productId: 'p1', sku: 'SKU-1', externalLineItemId: null, wclcFeeKind: null, giftCard: false }],
+  })
+  let shippedQty = 2
+  fixtures.salesOrder = { findMany: () => [row()], count: () => 1 }
+  fixtures.shipmentLine = { findMany: () => [{ lineId: 'sl1', productId: 'p1', qty: String(shippedQty) }] }
+  fixtures.salesOrderLine = { findMany: () => [{ id: 'sl1', productId: 'p1', qty: '2', fulfillmentRequirements: null, product: { type: 'SIMPLE' } }] }
+  fixtures.product = { findMany: () => [{ id: 'p1', type: 'SIMPLE', sku: 'SKU-1', oversellAllowed: true, productComponents: [], components: [] }] }
+  fixtures.salesOrderRefundLine = { findMany: () => [] }
+  const { getSalesOrders } = await import('../app/actions/sales.ts')
+  role = 'ADMIN'
+  assert.equal((await getSalesOrders({})).rows[0]!.profitMarginPercent, 60)
+  shippedQty = 1
+  assert.equal((await getSalesOrders({})).rows[0]!.profitMarginPercent, null)
+  for (const name of ['shipmentLine', 'salesOrderLine', 'product', 'salesOrderRefundLine']) delete fixtures[name]
+})
+
+test('getAllocatableWarehouseIds: the filter the allocator uses, with the shop rule for a shop order', async () => {
+  const asked: unknown[] = []
+  fixtures.warehouse = { findMany: (args) => { asked.push((args as { where: unknown }).where); return [{ id: 'w1' }] } }
+  let links: Array<{ id: string }> = []
+  fixtures.salesOrder = { findUnique: () => ({ shoppingLinks: links }) }
+  const { getAllocatableWarehouseIds } = await import('../app/actions/allocation.ts')
+  role = 'ADMIN'
+  assert.deepEqual(await getAllocatableWarehouseIds(), ['w1'])
+  links = [{ id: 'link' }]
+  await getAllocatableWarehouseIds('so1')
+  assert.deepEqual(asked, [{ active: true, availableForSale: true }, { active: true, availableForSale: true, syncToStore: true }])
+})
+
 function soDetailRow() {
   return {
     ...soRow(),

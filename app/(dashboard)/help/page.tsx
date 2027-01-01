@@ -1,10 +1,13 @@
 import type { Metadata } from 'next'
 import { redirect } from 'next/navigation'
+import { requireAuth } from '@/lib/auth/server'
 import { getHelpDocs } from '@/app/actions/help'
 
 export const metadata: Metadata = { title: 'Help' }
 
 export default async function HelpPage() {
+  // The manual is internal. Suppliers have their own page.
+  if ((await requireAuth()).user.role === 'SUPPLIER') redirect('/supplier/help')
   const docs = await getHelpDocs()
   if (docs.length > 0) {
     redirect(`/help/${docs[0].slug}`)
