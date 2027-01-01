@@ -83,6 +83,7 @@ test('the webshop hides every variation the shop switch-off names', async () => 
   const { wantedShopStatus } = await import('@/lib/products/shop-status')
   for (const own of Object.keys(TABLE) as (keyof typeof TABLE)[]) {
     for (const parent of PARENTS) {
+      if (parent === null) continue // no parent: not a variation
       const shown = effectiveStatus(own, parent)
       const hide = wantedShopStatus({ isVariation: true, own, shown, parentShown: parent, hiddenByIms: false }) === 'hide'
       // The corrected row, and one saved before the rule, which still shows the parent's status.
