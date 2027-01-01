@@ -502,3 +502,24 @@ test('[gift card liability] a card added by an order edit, and a clone of a card
   const money = await w.db.salesOrder.findUniqueOrThrow({ where: { id: clone.newId! } })
   assert.deepEqual([money.subtotalForeign, money.taxForeign, money.totalForeign].map(Number), [60, 0, 60])
 })
+
+test('[gift card liability] a clone writes the replacement of a re-keyed No VAT rate, not the retired row', SKIP, async (t) => {
+  const w = await rig(t)
+  const [noVat] = await noVatRates(t, w, ['No VAT'])
+  const { createSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const taxed = await createSalesOrder(handInput(w, [w.card], { taxRateName: w.rate.name, taxRateValue: 0.2, isDraft: true, lines: [{ productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60, taxRateId: w.rate.id }] }) as never)
+  assert.equal(taxed.success, true, taxed.error)
+  w.orderIds.push(taxed.order!.id)
+  // The row is still active, so the look-up finds it; only the check under the lock follows the replacement.
+  const replacement = await w.db.taxRate.create({ data: { name: `No VAT replacement ${w.tag}`, rate: '0', usedFor: 'BOTH', accountingTaxType: 'ZERORATEDOUTPUT', active: true } })
+  await w.db.taxRate.update({ where: { id: noVat }, data: { replacedById: replacement.id } })
+  t.after(async () => {
+    await w.db.salesOrderLine.updateMany({ where: { taxRateId: replacement.id }, data: { taxRateId: null } })
+    await w.db.taxRate.updateMany({ where: { id: noVat }, data: { replacedById: null } })
+    await w.db.taxRate.deleteMany({ where: { id: replacement.id } })
+  })
+  const clone = await cloneSalesOrder(taxed.order!.id)
+  assert.equal(clone.success, true, clone.error)
+  w.orderIds.push(clone.newId!)
+  assert.equal((await orderLines(w, clone.newId!)).card!.rate, replacement.id)
+})
