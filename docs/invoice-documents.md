@@ -158,7 +158,10 @@ system posted, by its Xero date, a day), and so is a refund made after it that i
 mark is never taken back, and such a credit note never falls back to the ledger's PDF.
 
 **How it is made.** As the invoice is (above), from the posted credit note read back from Xero: straight after IMS posts it, and otherwise by
-the `invoice_documents` sweep, which also retries and rechecks it, whatever `invoice_documents_credit_notes_enabled` says. The document names
+the `invoice_documents` sweep, which also retries and rechecks it, whatever `invoice_documents_credit_notes_enabled` says. The sweep picks
+credit notes by when they were posted, so a refund made before the start and posted after it is included. A failure straight after posting is
+written on the order as a warning. The stored note is withheld if the order is later given store credit or held for store-credit review, and a
+corrected invoice number is printed when it is rendered again. The document names
 the invoice it corrects. A product line is named by the order's line in the customer's wording, delivery and discount by the document, and
 anything else as "Adjustment": **no text a person typed for the refund, and not its reason, is printed**.
 

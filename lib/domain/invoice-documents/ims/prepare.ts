@@ -215,11 +215,11 @@ export async function prepareImsDocument(params: {
   const { seller, look } = await loadSeller()
   let input: CustomerDocumentInput
   if (frozen) {
-    // The same entry: REPAIR (exactly what was rendered before), or the same document in another language or to a corrected address.
-    // No rate is read: only those two change.
+    // The same entry: REPAIR (exactly what was rendered before), or the same document in another language, to a corrected address or
+    // naming the corrected number of the invoice it credits. No rate is read: only those change.
     input = params.current!.evidenceKey === fingerprint
       ? frozen
-      : { ...frozen, language: order.language, ...documentParties(facts, params.document.contactName, frozen.vatCase) }
+      : { ...frozen, language: order.language, ...documentParties(facts, params.document.contactName, frozen.vatCase), ...(params.refundId ? { creditsInvoiceNumber: order.invoiceNumber!.trim() } : {}) }
   } else {
     const rates = await params.readRates()
     if (!rates.ok) return { kind: 'wait', reason: rates.error }

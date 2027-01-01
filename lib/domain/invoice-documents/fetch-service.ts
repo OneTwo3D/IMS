@@ -394,7 +394,7 @@ async function ensureUnderLease(
   let connection: RequiredXeroConnection | undefined
   let matched: string[] = ['ledger-id']
   // After an erasure the ledger's customer no longer matches the order's, so the entry already recorded on the version is read by its id.
-  const knownId = erased ? existingCurrent!.externalDocumentId : input.kind === 'INVOICE' ? order.accountingInvoiceId : creditNoteLedgerId
+  const knownId = erased ? existingCurrent!.externalDocumentId : input.kind === 'CREDIT_NOTE' ? creditNoteLedgerId : order.accountingInvoiceId
   if (makesOwn && knownId) {
     claim = { documentId: knownId, documentNumber: number, status: 'UNKNOWN' }
   } else {

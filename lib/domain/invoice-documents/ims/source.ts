@@ -36,6 +36,31 @@ export function creditNoteSubjectKeyFor(orderId: string, refundId: string): stri
   return `${orderId}:CREDIT_NOTE:${refundId}`
 }
 
+/**
+ * The refunds whose credit note was first posted at or after `startedAt`, whenever the refund itself was made: the same instant
+ * resolveCreditNotePdfSource judges by (the first row carrying a ledger id, its confirmation time else its creation).
+ */
+export async function refundsWithCreditNotePostedSince(startedAt: Date): Promise<string[]> {
+  const rows = await db.accountingSyncLog.findMany({
+    where: {
+      connector: 'xero', type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', externalTransactionId: { not: null },
+      OR: [{ syncedAt: { gte: startedAt } }, { syncedAt: null, createdAt: { gte: startedAt } }],
+    },
+    select: { referenceId: true },
+  })
+  const since = [...new Set(rows.map((row) => row.referenceId))]
+  if (since.length === 0) return []
+  const earlier = await db.accountingSyncLog.findMany({
+    where: {
+      connector: 'xero', type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: { in: since }, externalTransactionId: { not: null },
+      OR: [{ syncedAt: { lt: startedAt } }, { syncedAt: null, createdAt: { lt: startedAt } }],
+    },
+    select: { referenceId: true },
+  })
+  const postedBefore = new Set(earlier.map((row) => row.referenceId))
+  return since.filter((id) => !postedBefore.has(id))
+}
+
 async function markCreditNote(orderId: string, refundId: string): Promise<void> {
   const subjectKey = creditNoteSubjectKeyFor(orderId, refundId)
   await db.invoiceDocumentFetchState.createMany({ data: [{ subjectKey, orderId, refundId, kind: 'CREDIT_NOTE', source: 'IMS' }], skipDuplicates: true })

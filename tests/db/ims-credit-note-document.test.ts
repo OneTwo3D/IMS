@@ -288,3 +288,80 @@ test('after an erasure the issued credit note is kept; none is made for a custom
     await cleanup(s.db, never)
   }
 })
+
+test('an order with store credit gets no IMS credit note, and a stored one is withheld once the order is held for review', { skip }, async () => {
+  const s = await setup()
+  const credit = await seed(s.db)
+  const held = await seed(s.db)
+  try {
+    await s.db.salesOrder.update({ where: { id: credit.orderId }, data: { storeCreditForeign: new Prisma.Decimal('12'), storeCreditAssessment: 'ASSESSED' } })
+    await withSwitch(s.db, on(), async () => {
+      const refused = await ensure(s, credit, imsDeps(() => entry(credit)))
+      assert.equal(refused.status, 'needs-attention', JSON.stringify(refused))
+      assert.equal((await versions(s.db, credit.orderId)).length, 0)
+
+      assert.equal((await ensure(s, held, imsDeps(() => entry(held)))).status, 'stored')
+      const stored = await s.current.loadCurrentCreditNotePdf(held.orderId, held.refundId)
+      assert.ok(stored)
+      await s.db.salesOrder.update({ where: { id: held.orderId }, data: { storeCreditAssessment: 'REVIEW_REQUIRED' } })
+      assert.equal(await s.current.loadCurrentCreditNotePdf(held.orderId, held.refundId), null, 'the customer is not given it')
+      assert.equal((await staffPdf(held.refundId)).draft, true)
+      assert.equal((await ensure(s, held, imsDeps(() => entry(held)))).status, 'needs-attention')
+      const [row] = await versions(s.db, held.orderId)
+      assert.notEqual(row.withdrawnAt, null)
+    })
+  } finally {
+    await cleanup(s.db, credit)
+    await cleanup(s.db, held)
+  }
+})
+
+test('the sweep selects by when the credit note was posted, not when the refund was made', { skip }, async () => {
+  const s = await setup()
+  const after = await seed(s.db)
+  const before = await seed(s.db)
+  try {
+    for (const seeded of [after, before]) {
+      await s.db.salesOrderRefund.update({ where: { id: seeded.refundId }, data: { createdAt: new Date(Date.now() - 5 * DAY) } })
+    }
+    await s.db.accountingSyncLog.updateMany({ where: { referenceId: before.refundId }, data: { syncedAt: new Date(Date.now() - 2 * DAY) } })
+    await withSwitch(s.db, on(), async () => {
+      assert.equal(await candidate(s, after), true, 'made before the start, posted after it')
+      assert.equal(await candidate(s, before), false, 'posted before the start')
+    })
+  } finally {
+    await cleanup(s.db, after)
+    await cleanup(s.db, before)
+  }
+})
+
+test('a corrected invoice number is on the credit note when it is rendered again', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  try {
+    await withSwitch(s.db, on(), async () => {
+      assert.equal((await ensure(s, seeded, imsDeps(() => entry(seeded)))).status, 'stored')
+      const corrected = `INV-C-${randomUUID().slice(0, 8)}`
+      await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { invoiceNumber: corrected } })
+      assert.equal((await ensure(s, seeded, imsDeps(() => entry(seeded)))).status, 'stored')
+      const rows = await versions(s.db, seeded.orderId)
+      assert.equal(rows.length, 2)
+      assert.equal((rows[1]!.facts as { input: { creditsInvoiceNumber: string } }).input.creditsInvoiceNumber, corrected)
+    })
+  } finally {
+    await cleanup(s.db, seeded)
+  }
+})
+
+test('a failure straight after posting is written on the order and does not throw', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  try {
+    await withSwitch(s.db, on(), async () => {
+      await s.after.makeImsCreditNoteAfterPosting(seeded.refundId, async () => { throw new Error('no connection') })
+      assert.equal(await s.db.activityLog.count({ where: { entityId: seeded.orderId, action: 'credit_note_pdf_not_made', level: 'WARNING' } }), 1)
+    })
+  } finally {
+    await cleanup(s.db, seeded)
+  }
+})
