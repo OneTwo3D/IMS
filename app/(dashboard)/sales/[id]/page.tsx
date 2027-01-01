@@ -31,6 +31,7 @@ import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments 
 import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
 import { getSalesOrderPegs } from '@/app/actions/pegging'
 import { ReturnCasesCard } from '@/components/returns/return-cases-card'
+import { ShopRefundsCard } from '@/components/sales/shop-refunds-card'
 import { SoDetailClient } from './so-detail-client'
 import { VerifyAbsentCard } from './verify-absent-card'
 import { getVerifyAbsentCandidates } from '@/lib/domain/accounting/verify-absent-candidates'
@@ -150,6 +151,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
         invoiceDeleteState={invoiceDeleteState}
         pegs={pegs}
       />
+      <ShopRefundsCard orderId={so.id} />
       <ReturnCasesCard orderId={so.id} />
       <VerifyAbsentCard candidates={verifyAbsentCandidates} />
       <CustomFieldsCard
