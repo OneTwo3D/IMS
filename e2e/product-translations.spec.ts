@@ -67,7 +67,7 @@ test('list, open, edit, approve and send back', async ({ page }) => {
   const suffix = uniqueSuffix()
   const mediaId = `e2e-media-${suffix}`
   psql(`insert into product_media (id, "productId", kind, "storageKey", "bytesSha256", mime, bytes, title) values ('${mediaId}', '${second.productId}', 'download', 'e2e/${suffix}/manual.pdf', '${suffix}', 'application/pdf', 1, '{"en": "Manual"}');`)
-  psql(`update product_copies set "mediaTexts" = '[{"mediaId": "${mediaId}", "field": "title", "text": "Anleitung"}]' where "productId" = '${second.productId}' and locale = 'de';`)
+  psql(`update product_copies set media_texts = '[{"mediaId": "${mediaId}", "field": "title", "source": "Manual", "text": "Anleitung"}]' where "productId" = '${second.productId}' and locale = 'de';`)
 
   // The editor says that it is a machine draft, and leads to the screen.
   await page.goto(`/inventory/${first.productId}/editor`)
