@@ -14,7 +14,7 @@ export type OrderListUrlState = {
   /** Sales-order list only: a custom field key and the chosen value (lib/custom-fields/filter.ts). */
   customFieldKey?: string
   customFieldValue?: string
-  /** Purchase-order list only: the sort column and direction (omitted = newest first). */
+  /** The sort column and direction (omitted = newest first). */
   sort?: string
   dir?: string
 }

@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation'
 import { ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { LucideIcon } from 'lucide-react'
+import { NavPending } from './nav-pending'
 
 type NavLink = { href: string; label: string }
 type NavHeading = { heading: string }
@@ -126,11 +127,12 @@ function ChildLink({ link, isActive, onNavigate }: { link: NavLink; isActive: bo
       onClick={onNavigate}
       aria-current={isActive ? 'page' : undefined}
       className={cn(
-        'rounded-lg px-2.5 py-2 text-[0.9375rem] transition-colors',
+        'flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[0.9375rem] transition-colors has-[[data-pending]]:bg-muted',
         isActive ? 'bg-sidebar-accent text-sidebar-accent-foreground font-semibold' : 'text-sidebar-foreground hover:bg-muted',
       )}
     >
       {link.label}
+      <NavPending />
     </Link>
   )
 }

@@ -43,6 +43,37 @@ export type SoInvoicingFilter = (typeof SO_INVOICING_FILTERS)[number]
 
 export const SO_COMPLETED_STATUSES = ['COMPLETED', 'DELIVERED'] as const satisfies readonly SoListStatus[]
 
+/** The columns the sales order list can sort by. An allow-list: nothing else from the address reaches the database. */
+export const SO_SORT_FIELDS = ['order', 'customer', 'status', 'total', 'warehouse', 'created', 'items', 'shippedDate', 'payment', 'shipping'] as const
+export type SoSortField = (typeof SO_SORT_FIELDS)[number]
+
+/** The sales order list opens newest first. */
+export const DEFAULT_SO_SORT: { sort: SoSortField; dir: 'asc' | 'desc' } = { sort: 'created', dir: 'desc' }
+
+/** Reads `sort` and `dir` from the address; anything unknown falls back to the default. */
+export function normaliseSoSort(sort: string | null | undefined, dir: string | null | undefined): { sort: SoSortField; dir: 'asc' | 'desc' } {
+  const field = (SO_SORT_FIELDS as readonly string[]).includes(sort ?? '') ? (sort as SoSortField) : DEFAULT_SO_SORT.sort
+  const fallbackDir = field === DEFAULT_SO_SORT.sort ? DEFAULT_SO_SORT.dir : 'asc'
+  return { sort: field, dir: dir === 'asc' || dir === 'desc' ? dir : fallbackDir }
+}
+
+/** The database order for the whole list (not just the page shown). Blank values go last; id breaks every tie, so pages never overlap. */
+export function buildSalesOrderListOrderBy({ sort, dir }: { sort: SoSortField; dir: 'asc' | 'desc' } = DEFAULT_SO_SORT): Prisma.SalesOrderOrderByWithRelationInput[] {
+  const blanksLast = { sort: dir, nulls: 'last' as const }
+  if (sort === 'created') return [{ createdAt: dir }, { id: dir }]
+  const primary: Prisma.SalesOrderOrderByWithRelationInput[] =
+    sort === 'order' ? [{ orderNumber: blanksLast }, { externalOrderNumber: blanksLast }]
+    : sort === 'customer' ? [{ customerName: blanksLast }]
+    : sort === 'status' ? [{ status: dir }]
+    : sort === 'total' ? [{ totalBase: dir }]
+    : sort === 'warehouse' ? [{ shipFromWarehouse: { name: dir } }]
+    : sort === 'items' ? [{ lines: { _count: dir } }]
+    : sort === 'shippedDate' ? [{ shippedAt: blanksLast }]
+    : sort === 'payment' ? [{ paymentMethodTitle: blanksLast }]
+    : [{ shippingService: blanksLast }]
+  return [...primary, { createdAt: 'desc' }, { id: 'desc' }]
+}
+
 export const PO_STATUSES = [
   'DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED',
   'CLOSED', 'INVOICED', 'PARTIALLY_RETURNED', 'RETURNED', 'CANCELLED',
