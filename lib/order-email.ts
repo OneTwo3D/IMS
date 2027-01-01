@@ -514,7 +514,7 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
   const refund = await db.salesOrderRefund.findUnique({
     where: { id: refundId },
     select: {
-      orderId: true, deletedAt: true, chargeback: true, paymentState: true, externalRefundId: true, shopRefundedAt: true, settledAt: true, settledBy: true,
+      orderId: true, deletedAt: true, chargeback: true, paymentState: true, externalRefundId: true, shopRefundedAt: true, settledAt: true, settledBy: true, source: true,
       creditNoteNumber: true, refundedViaGateway: true, storeCreditRefund: true, paidGrossForeign: true, statedGrossForeign: true, storefrontAmountForeign: true,
       lines: { select: { salesOrderLineId: true, qty: true, lineKind: true } },
       order: {
@@ -534,6 +534,8 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
 
   // What was paid, VAT included: as recorded or as the shop stated it. A refund imported from the shop with neither states no figure, because one
   // recomputed from its lines can be a penny off what the shop paid; a refund made in IMS says what its lines come to. Unknown: no figure is stated.
+  // Where the refund was made is `source`, written once when the row is: linking an IMS refund to its shop refund later sets `externalRefundId` and
+  // can back-date `shopRefundedAt`, so neither says it. A row written before the column has none and counts as unknown.
   const recorded = refund.paidGrossForeign ?? refund.statedGrossForeign ?? refund.storefrontAmountForeign
   // Loaded only when a figure has to be recomputed: these modules reach the accounting side, and a static import of them from this file closes an import cycle (return hold -> storefront e-mail -> e-mail outbox -> here).
   const recompute = async () => {
@@ -541,7 +543,7 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
     const { readPostedInvoiceTaxCodes } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
     return readRefundGrossForeign(db, refundId, await readPostedInvoiceTaxCodes(db, orderId, so.accountingInvoiceId))
   }
-  const gross = recorded ?? (refund.shopRefundedAt == null ? await recompute() : null)
+  const gross = recorded ?? (refund.source === 'MANUAL_UI' ? await recompute() : null)
   const goods = refund.lines.flatMap((line) => {
     const ordered = so.lines.find((l) => l.id === line.salesOrderLineId)
     return ordered && line.lineKind === 'sale' ? [{ ...ordered, qty: line.qty }] : []
