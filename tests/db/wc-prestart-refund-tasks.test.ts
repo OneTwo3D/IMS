@@ -676,3 +676,23 @@ test('[db] review follow-ups: the automatic close is read back onto a late recor
   assert.equal(two.lines[0].orderedQuantity, null)
 })
 
+
+test('[db] a refund deleted in the shop closes its open task only with the booking switch on, and not while only the list leaves it out', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order({ refunds: [{}, {}] })
+  await w.deliverOrder(o.payload)
+  const [gone, kept] = await w.tasks(ids(o.refunds))
+  shop.refunds.set(o.id, o.refunds.filter((refund) => String(refund.id) === kept.entityId))
+  await nextDailyRead(w)
+  assert.equal((await w.tasks(ids(o.refunds)))[0].resolvedAt, null, 'switch off: as before')
+
+  const keys = ['prestart_refund_booking_enabled', 'wc_prestart_refund_deleted_cursor']
+  await w.db.setting.create({ data: { key: keys[0], value: 'true' } })
+  t.after(async () => { await w.db.setting.deleteMany({ where: { key: { in: keys } } }) })
+  const read = await nextDailyRead(w)
+  assert.deepEqual(read!.errors, [])
+  const [first, second] = await w.tasks(ids(o.refunds))
+  assert.deepEqual([first.id, first.resolution, first.resolvedAt !== null, second.resolvedAt], [gone.id, 'REFUND_DELETED', true, null])
+  const [record] = await records(w, o.refunds)
+  assert.deepEqual([record.state, record.closeOutcome, record.closedByUserId], ['CLOSED', 'REFUND_DELETED', null])
+})

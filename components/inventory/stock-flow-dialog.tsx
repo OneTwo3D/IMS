@@ -53,6 +53,7 @@ const REFERENCE_URLS: Record<string, string> = {
   SalesOrder: '/sales/',
   StockTransfer: '/stock-control/transfers',
   ProductionOrder: '/manufacturing/',
+  PrestartRefund: '/sync/exceptions/shop-refunds/',
 }
 
 // ---------------------------------------------------------------------------

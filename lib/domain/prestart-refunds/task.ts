@@ -29,8 +29,11 @@ export const PRESTART_REFUND_OUTCOMES = {
 } as const
 export type PrestartRefundOutcome = keyof typeof PRESTART_REFUND_OUTCOMES
 
-/** Every outcome a record can hold: the ones a person chooses, and the one IMS sets itself when a missing order has arrived. */
-export const PRESTART_REFUND_CLOSE_LABELS: Record<string, string> = { ...PRESTART_REFUND_OUTCOMES, ORDER_IMPORTED: 'Order imported' }
+/** Every outcome a record can hold: the ones a person chooses with the buttons, the guided booking's, and the ones IMS sets itself. */
+export const PRESTART_REFUND_CLOSE_LABELS: Record<string, string> = { ...PRESTART_REFUND_OUTCOMES, BOOKED: 'Goods booked into stock', ORDER_IMPORTED: 'Order imported', REFUND_DELETED: 'Refund deleted in the shop' }
+
+/** Decided by the owner: IMS never credits an invoice it did not make. */
+export const PRESTART_REFUND_CREDIT_NOTE_REMINDER = 'IMS makes no credit note for this refund. Check that Xero has one: Xeroom makes it while it is installed; after that finance makes it by hand in Xero.'
 
 export const PRESTART_REFUND_GIFT_CARD_REMINDER = 'A gift card was on this refund: check that the card was cancelled.'
 
@@ -82,7 +85,8 @@ type TaskClient = { $transaction<T>(fn: (tx: Prisma.TransactionClient) => Promis
 type TaskKey = { entityType: string; entityId: string; action: string }
 const taskKey = (shopRefundId: string): TaskKey => ({ entityType: PRESTART_REFUND_ENTITY, entityId: shopRefundId, action: PRESTART_REFUND_ACTION })
 
-const lockShopRefund = (tx: Prisma.TransactionClient, shopRefundId: string) =>
+/** Also the lock of the guided booking (booking.ts). */
+export const lockShopRefund = (tx: Prisma.TransactionClient, shopRefundId: string) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(${PRESTART_REFUND_TASK_LOCK_NAMESPACE}::int4, hashtext(${shopRefundId}))`
 
 /**

@@ -1,0 +1,11 @@
+### Guided booking of refunds of orders sent before IMS started (WooCommerce, switched off)
+
+- Two new switches, both off by default. While off, nothing changes. No migration.
+- `prestart_refund_booking_enabled`: on a shop refund task's record page a person says per line whether the goods came back; what did is added by stock adjustment (warehouse, quantity, unit cost), kits as their components. Never more than was refunded; a double submit books once. No sales order, invoice or credit note is made, and the task reminds you who makes the credit note.
+- `prestart_refund_ims_is_master`: while off, the Qoblex return number, date and warehouse are asked and the journal takes the Qoblex date; once on, journals are dated today and goods default to the default return warehouse.
+- The operator adds the adjustment reason "Return of an order sent before IMS" (cost of goods sold account); IMS does not create it.
+- With booking on, an open task whose refund was deleted in the shop is closed.
+
+### Fixed
+
+- A record made late for a task IMS had closed itself now shows that outcome; the refunded amount shows in its currency's own precision; the ordered quantity is "not known", not a sum, when the refund does not name which of several order lines of a product it gives back.

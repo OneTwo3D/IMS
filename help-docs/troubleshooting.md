@@ -97,6 +97,10 @@ When something goes wrong, three places hold the information you need:
 - A product set to EOL, Archived or Component in IMS keeps that status. Change it in IMS.
 
 
+### A returned item of an old order cannot be booked from its task
+
+The form on the refund record says why. The usual causes: the adjustment reason **Return of an order sent before IMS** is missing, inactive, removes stock only or has no account (add or correct it under Settings → Inventory → Stock Adjustment Reasons); the Qoblex return number or date is empty; IMS holds no cost for the product (type one); or the quantity is more than was refunded, or than the order had over all its refunds. No form at all means the switch `prestart_refund_booking_enabled` is off or you may not adjust stock. See [Returns](returns.md#booking-the-goods-from-the-task-guided-booking-off-by-default).
+
 ## Sales orders
 
 ### Auto-allocation skipped a warehouse

@@ -6,7 +6,8 @@ import { revalidatePath } from 'next/cache'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { resolveAsnCancelRequest } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
-import { PRESTART_REFUND_ACTION, PRESTART_REFUND_CLOSE_LABELS, PRESTART_REFUND_OUTCOMES, closePrestartRefundTask, prestartRefundSummary, type PrestartRefundOutcome } from '@/lib/domain/prestart-refunds/task'
+import { readPrestartRefundBookingEnabled } from '@/lib/domain/prestart-refunds/booking'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_CLOSE_LABELS, PRESTART_REFUND_CREDIT_NOTE_REMINDER, PRESTART_REFUND_OUTCOMES, closePrestartRefundTask, prestartRefundSummary, type PrestartRefundOutcome } from '@/lib/domain/prestart-refunds/task'
 import { isStoreCreditMarkHandledRow, STORE_CREDIT_MARK_HANDLED_GATES, refusedActionLabel, refusedActionSubject, type RefusedActionPermanence, type RefusedActionSeverity } from '@/lib/domain/refused-actions'
 
 /**
@@ -46,6 +47,8 @@ export type RefusedActionRow = {
   refundSummary: string | null
   /** A shop refund task: a person closes it by saying what happened. */
   canClosePrestartRefund: boolean
+  /** Who makes the credit note, on a shop refund task while the guided booking is on; null otherwise. */
+  creditNoteReminder: string | null
   /** The refund record a shop refund task opens; null until IMS has written it, and for every other row. */
   refundRecordId: string | null
   /** What the page showed (attempts and last-seen time): Mark handled closes the row only while it still holds this, so a warning raised since the page loaded is never closed unseen. */
@@ -92,6 +95,7 @@ function toRefusedActionRow(row: RefusedActionDbRow): RefusedActionRow {
     wantedLines: row.action === PRESTART_REFUND_ACTION ? null : wantedLinesOf(row.intent),
     refundSummary: row.action === PRESTART_REFUND_ACTION ? prestartRefundSummary(row.entityId, row.intent) : null,
     canClosePrestartRefund: row.action === PRESTART_REFUND_ACTION,
+    creditNoteReminder: null,
     refundRecordId: null,
     attempts: row.attempts,
     firstSeenAt: row.firstSeenAt.toISOString(),
@@ -111,7 +115,12 @@ export async function listRefusedActions(): Promise<RefusedActionPage> {
     db.refusedAction.findMany({ where, orderBy: [{ severity: 'desc' }, { firstSeenAt: 'asc' }, { id: 'asc' }], take: REFUSED_ACTION_PAGE_SIZE }),
   ])
   const records = await refundRecordIds(found)
-  const rows = found.map((row) => ({ ...toRefusedActionRow(row), refundRecordId: row.action === PRESTART_REFUND_ACTION ? records.get(row.entityId) ?? null : null }))
+  const reminder = records.size > 0 && (await readPrestartRefundBookingEnabled(db)) ? PRESTART_REFUND_CREDIT_NOTE_REMINDER : null
+  const rows = found.map((row) => ({
+    ...toRefusedActionRow(row),
+    refundRecordId: row.action === PRESTART_REFUND_ACTION ? records.get(row.entityId) ?? null : null,
+    creditNoteReminder: row.action === PRESTART_REFUND_ACTION ? reminder : null,
+  }))
   return { rows, total, shown: rows.length }
 }
 
@@ -136,6 +145,8 @@ export type PrestartRefundRecordView = {
   closedAt: string | null
   /** The task's own wording: what is asked of the person. */
   task: string | null
+  /** Only while the guided booking is on; null otherwise. */
+  creditNoteReminder: string | null
   hasGiftCard: boolean
   lines: Array<{
     sku: string
@@ -181,6 +192,7 @@ export async function getPrestartRefundRecord(recordId: string): Promise<Prestar
     closedBy: closer?.name ?? null,
     closedAt: record.closedAt?.toISOString() ?? null,
     task: task?.detail ?? null,
+    creditNoteReminder: (await readPrestartRefundBookingEnabled(db)) ? PRESTART_REFUND_CREDIT_NOTE_REMINDER : null,
     hasGiftCard: record.lines.some((line) => line.isGiftCard),
     lines: record.lines.map((line) => ({
       sku: line.sku,

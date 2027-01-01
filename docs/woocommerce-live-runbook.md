@@ -558,4 +558,6 @@ X rollback does NOT undo: documents already posted to Xero (bills, journals, bat
 
 **Gate: no open shop refund tasks.** While `wc_prestart_refund_tasks_enabled` is on, check Sync > Exceptions before step W, before step X and before Qoblex is made read-only: every task for a refund of an order sent before IMS started must be closed. From step X the IMS stock journals are live, so goods already booked and posted by Qoblex must not be booked in IMS with a posting journal as well.
 
+**Guided booking of those tasks** (switch `prestart_refund_booking_enabled`): before switching it on, add the adjustment reason "Return of an order sent before IMS" (adds stock, cost of goods sold account, agreed with the accountant). While Qoblex is the stock master leave `prestart_refund_ims_is_master` off. **When Qoblex is made read-only:** first close every open task, then set `prestart_refund_ims_is_master=true`.
+
 Record the dates of M, W and X and their soak results on o3d-hcx4c.2. Then o3d-hcx4c.3 (disable the incumbent plugins) and o3d-hcx4c.4 (Qoblex to read-only, the point of no return) follow. Switch virus scanning on (o3d-2ypv4). Remove the rollback keys only after the last step has soaked.
