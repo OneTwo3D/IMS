@@ -337,11 +337,14 @@ export async function queueStorefrontRefundEmailIfEligible(refundId: string, opt
       await lockSalesOrder(tx, orderId)
       const refund = await tx.salesOrderRefund.findUnique({
         where: { id: refundId },
-        select: { deletedAt: true, chargeback: true, paymentState: true, externalRefundId: true, shopRefundedAt: true, settledAt: true, settledBy: true, totalForeign: true },
+        select: {
+          deletedAt: true, chargeback: true, paymentState: true, externalRefundId: true, shopRefundedAt: true, settledAt: true, settledBy: true, totalForeign: true,
+          paidGrossForeign: true, statedGrossForeign: true, storefrontAmountForeign: true,
+        },
       })
       const order = await tx.salesOrder.findUnique({
         where: { id: orderId },
-        select: { isQuote: true, erasedAt: true, customer: { select: { gdprAnonymisedAt: true } }, customerEmail: true, orderNumber: true, externalOrderNumber: true, _count: { select: { shoppingLinks: true } } },
+        select: { isQuote: true, erasedAt: true, customer: { select: { gdprAnonymisedAt: true } }, customerEmail: true, orderNumber: true, externalOrderNumber: true, accountingInvoiceId: true, _count: { select: { shoppingLinks: true } } },
       })
       if (!refund || !order) return { queued: false, reason: 'refund_not_found' }
       if (order.erasedAt || order.customer?.gdprAnonymisedAt) return { queued: false, reason: 'recipient_erased' }
@@ -349,7 +352,18 @@ export async function queueStorefrontRefundEmailIfEligible(refundId: string, opt
       if (order.isQuote) return { queued: false, reason: 'quote' }
       if (!order.customerEmail?.trim()) return { queued: false, reason: 'no_customer_email' }
       if (await refundPaymentHold(tx, refundId) || !isRefundPaidToCustomer(refund)) return { queued: false, reason: 'not_paid' }
-      if (!(Number(refund.totalForeign) > 0)) return { queued: false, reason: 'nothing_paid' }
+      // A refund of VAT or another amount with no net figure is money back all the same: then what was paid, VAT included, decides (as recorded,
+      // else what the lines come to). A positive net figure is enough by itself: the recorded payment of an order with store credit is the money part only.
+      if (!(Number(refund.totalForeign) > 0)) {
+        let paidGross: unknown = refund.paidGrossForeign ?? refund.statedGrossForeign ?? refund.storefrontAmountForeign
+        if (paidGross === null) {
+          // Loaded only here: these modules reach the accounting side, and a static import of them from this file closes an import cycle.
+          const { readRefundGrossForeign } = await import('@/lib/domain/sales/shop-refund-tasks')
+          const { readPostedInvoiceTaxCodes } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
+          paidGross = await readRefundGrossForeign(tx, refundId, await readPostedInvoiceTaxCodes(tx, orderId, order.accountingInvoiceId))
+        }
+        if (!(Number(paidGross) > 0)) return { queued: false, reason: 'nothing_paid' }
+      }
       if (enabledAt === null) return { queued: false, reason: 'switch_time_unknown' }
       const at = refundPaidAt(refund, options?.paidAt)
       if (at === null) return { queued: false, reason: 'paid_time_unknown' }

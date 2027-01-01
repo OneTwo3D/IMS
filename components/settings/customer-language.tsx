@@ -8,7 +8,7 @@ import { setSetting } from '@/app/actions/settings'
 
 const OPTIONS = [
   { value: 'false', label: 'Off (default)', description: 'Order e-mails are sent in English with the layout they have always had.' },
-  { value: 'true', label: 'On', description: 'Order confirmation, invoice, dispatch, part-shipment and delivered e-mails are written in the language of the order (English, German, French or Spanish; English when unknown), in a new layout without the header and footer notes of the document templates. PDF attachments stay in English. Staff and supplier e-mails do not change.' },
+  { value: 'true', label: 'On', description: 'Order confirmation, invoice, dispatch, part-shipment, delivered and quotation e-mails are written in the language of the order (English, German, French or Spanish; English when unknown), in a new layout with the shop logo and without the header and footer notes of the document templates. PDF attachments stay in English. Staff and supplier e-mails do not change.' },
 ]
 
 type Props = { currentValue: string }
