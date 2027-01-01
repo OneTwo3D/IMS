@@ -40,10 +40,12 @@ type Where = {
   rfqSentAt?: null
   poSentAt?: null
   NOT?: Where
+  AND?: Where[]
 }
 
 function matches(row: Row, where: Where | undefined): boolean {
   if (!where) return true
+  if (where.AND && !where.AND.every((w) => matches(row, w))) return false
   if (where.id !== undefined && row.id !== where.id) return false
   if (where.supplierId !== undefined && row.supplierId !== where.supplierId) return false
   if (where.rfqSentAt === null && row.rfqSentAt !== null) return false
@@ -85,7 +87,7 @@ function readHook<T>(value: T): T {
 }
 const LINE = {
   id: 'line-1', totalForeign: new Prisma.Decimal('0'), totalBase: new Prisma.Decimal('0'),
-  taxForeign: new Prisma.Decimal('0'), taxBase: new Prisma.Decimal('0'), taxRate: null, product: { sku: 'SKU-1', name: 'Product 1' },
+  taxForeign: new Prisma.Decimal('0'), taxBase: new Prisma.Decimal('0'), taxRate: null, qty: new Prisma.Decimal('2'), product: { sku: 'SKU-1', name: 'Product 1' },
 }
 const tx = {
   $queryRaw: async () => [],
@@ -143,16 +145,16 @@ const QUOTE = {
   shippingMethod: '',
 }
 
-test('getSupplierRfqs lists only sent, unanswered RFQs: no DRAFT, no other supplier, nothing later', async () => {
+test('getSupplierRfqs lists only sent RFQs, answered or not: no DRAFT, no other supplier, nothing later', async () => {
   const { getSupplierRfqs } = await import('@/app/actions/supplier-portal')
   const refs = (await getSupplierRfqs()).map((r) => r.reference)
-  assert.deepEqual(refs, ['PO-RFQ'])
+  assert.deepEqual(refs, ['PO-RFQ', 'PO-QUOTED'])
 })
 
-test('getSupplierOrders never lists a DRAFT or a cancelled order that was never sent', async () => {
+test('getSupplierOrders lists orders only: no DRAFT, no quotation, no cancelled order that was never sent as one', async () => {
   const { getSupplierOrders } = await import('@/app/actions/supplier-portal')
   const refs = (await getSupplierOrders()).map((r) => r.reference).sort()
-  assert.deepEqual(refs, ['PO-CANC-POSENT', 'PO-CANC-SENT', 'PO-QUOTED', 'PO-RFQ', 'PO-SENT'])
+  assert.deepEqual(refs, ['PO-CANC-POSENT', 'PO-SENT'])
 })
 
 test('getSupplierRfqDetail refuses a DRAFT and a cancelled draft, and serves a sent RFQ', async () => {
