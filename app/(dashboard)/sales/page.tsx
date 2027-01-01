@@ -3,6 +3,7 @@ import { getSalesOrders } from '@/app/actions/sales'
 import { getWarehouses, getAvgCogsMap } from '@/app/actions/stock'
 import { getCurrencies } from '@/app/actions/currencies'
 import { getTaxRates, getUsers } from '@/app/actions/settings'
+import { getAllocatableWarehouseIds } from '@/app/actions/allocation'
 import { getCustomers } from '@/app/actions/customers'
 import { getOrganisation } from '@/app/actions/company'
 import { auth } from '@/lib/auth'
@@ -16,7 +17,7 @@ type SearchParams = { q?: string; status?: string; invoicing?: string; page?: st
 
 export default async function SalesPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const sp = await searchParams
-  const [list, warehouses, currencies, taxRates, customers, avgCogs, users, session, organisation] = await Promise.all([
+  const [list, warehouses, currencies, taxRates, customers, avgCogs, users, session, organisation, allocatableWarehouseIds] = await Promise.all([
     getSalesOrders({ q: sp.q, status: sp.status, invoicing: sp.invoicing, page: sp.page, showCompleted: sp.completed === '1', includeArchived: sp.archived === '1', quotes: sp.quotes === '1', customFieldKey: sp.cf, customFieldValue: sp.cfv }),
     getWarehouses(),
     getCurrencies(true),
@@ -28,12 +29,14 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
     getUsers(),
     auth(),
     getOrganisation(),
+    getAllocatableWarehouseIds(),
   ])
 
   return (
     <SalesPageClient
       list={list}
       warehouses={warehouses}
+      allocatableWarehouseIds={allocatableWarehouseIds}
       currencies={currencies}
       taxRates={taxRates}
       customers={customers}

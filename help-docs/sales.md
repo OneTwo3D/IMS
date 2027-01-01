@@ -56,6 +56,10 @@ A gift card line added by hand starts on the **No VAT** rate: on the order form,
 
 A Draft can be changed afterwards with **Edit order** (see *Editing an order* below).
 
+The totals at the foot of the form read from top to bottom: **Subtotal** (quantity times price, before any discount), **Line discounts**, **Order Discount**, **Shipping**, **Fees** and **Total**. With prices without VAT, the VAT lines are added above **Total**; with prices that include VAT they are listed under it as "of which VAT".
+
+The **Ship From** warehouse is only the first choice for allocation. When a line asks for more than it has available, a note under the product name says so. If the other warehouses that can fill the order hold the rest, the note says the rest can be allocated from another warehouse. Only when all of them together are short does it say how many units are short and whether they will be **Backorder** (the product is set to "Continue selling") or stay **Unallocated** ("Stop selling"). The warehouses counted are the ones allocation uses: active and available for sale, for a shop order also synced to the shop, and no quarantine warehouse while the condition check on returns is on. For a kit, the figure is the whole kits each warehouse can build from its parts. The note looks at each line on its own. A VAT rate warning is written in the same place.
+
 The order form shows an estimated **COGS** per line, **Est. COGS** and **Est. Margin** to Admin, Manager and Finance users only; other roles do not see unit costs.
 
 The **Ship From** warehouse is pre-selected with your default warehouse (the first warehouse if none is marked default); change it if the order ships from elsewhere. The stock figures beside each product are for the selected warehouse.
@@ -240,8 +244,21 @@ Start Picking to fail on.
 The order detail page includes an allocation panel that shows:
 
 - **Allocations grouped by warehouse** -- see which warehouse fulfils which lines
-- **Backorder items** -- lines where insufficient stock is available (shows remaining qty, not full order qty, when partial shipments exist)
-- **Manual edit** -- override allocations manually if needed
+- **Units not allocated** -- each short line says how many units are short and why (shows remaining qty, not full order qty, when partial shipments exist):
+  - **Unallocated** (grey): stock is free but not allocated to this order, for example because you reduced an allocation to ship part now
+  - **Backorder** (yellow): not enough free stock, and the product is set to "Continue selling"
+  - **Unallocated** (red): not enough free stock, and the product is set to "Stop selling"
+
+  Free stock is counted only in the warehouses allocation uses for the order, and a kit only where one warehouse holds all its parts. When it cannot cover the units, the top of the order page also shows **Backorder: N units short** or **Unallocated: N units short**, counting only the units no free stock can cover.
+- **Manual edit** -- override allocations manually if needed; the warehouse list shows what each warehouse has available
+
+Units already on a shipment that is past Pending are marked **Already in a shipment**. **Create Shipments** is disabled when every allocated unit is on one.
+
+While an order is partly shipped, the page shows **COGS (shipped units only)** and no margin, and the order list shows no margin for it; the margin appears once every unit has shipped.
+
+The order's **Margin** (order page and order list) is worked out on the goods sold excluding VAT, after discounts: shipping, duty and fee charges (also those collected under IOSS, VOEC or DDP), gift cards and VAT are not counted as revenue. It is the same basis as **Est. Margin** on the order form. Refunds are not taken off this per-order figure.
+
+In the line table, **Shipped** is the units of each line on shipments marked Shipped (an order marked shipped with no shipment recorded shows the ordered quantity), and **Returned** is the units refunded against that line. A refund recorded without its order line is counted only where the order has one line of that product.
 
 The panel is **refund-aware**: units that have been refunded are no longer outstanding demand, so a refunded line is not offered for allocation and does not show as a backorder.
 
@@ -502,7 +519,7 @@ treats those units as returned, and the rest of the order still ships. See *Whic
 To process a refund:
 
 1. Open the sales order and select **Refund**
-2. Choose the items and quantities being returned
+2. Choose the items and quantities being returned. The **Refundable** column shows what is left on each line; a larger quantity is refused in the dialog
 3. Select the **return warehouse** where the stock will be received back (it starts as the default warehouse, or the first active one when none is flagged; with the condition check on, quarantine warehouses are skipped)
 4. Optionally pick a **Return reason** (the dialog shows the field only when return reasons are configured in Settings > Inventory), and type the free-text **Reason**, which stays required
 5. Confirm the refund

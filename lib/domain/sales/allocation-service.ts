@@ -9,7 +9,8 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { randomUUID } from 'node:crypto'
 import { isAwaitingShopPayment, DEMOTION_FACTS_SELECT, demotionBlocker, demotionFactsOf } from '@/lib/domain/sales/awaiting-payment'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
-import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
+import { readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
+import { allocatableWarehouseWhere } from '@/lib/domain/sales/allocatable-warehouses'
 
 import { Prisma } from '@/app/generated/prisma/client'
 import type { db } from '@/lib/db'
@@ -4554,11 +4555,9 @@ export async function allocateSalesOrder(
   const orderRef = so.orderNumber ?? so.externalOrderNumber ?? so.id.slice(0, 8)
   const allWarehouses = await client.warehouse.findMany({
     where: {
-      active: true,
-      availableForSale: true,
-      ...(isShoppingOrder ? { syncToStore: true } : {}),
-      // Switch return_condition_check_enabled: quarantine stock is never allocated (an empty filter with the switch off).
-      ...sellableWarehouseWhere(await readReturnConditionCheckEnabled(client)),
+      // The one rule for which warehouses can fill an order, shared with what the order screens say about free stock.
+      // Switch return_condition_check_enabled: quarantine stock is never allocated.
+      ...allocatableWarehouseWhere({ isShoppingOrder, conditionCheckEnabled: await readReturnConditionCheckEnabled(client) }),
     },
     select: { id: true, code: true, name: true, isDefault: true, syncToStore: true },
     orderBy: { isDefault: 'desc' },
