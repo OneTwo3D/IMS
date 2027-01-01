@@ -733,6 +733,10 @@ This applies when WooCommerce reports zero tax everywhere on the order: the orde
 
 Orders imported earlier are not rewritten.
 
+### Shipping tax on orders in another currency
+
+The shop rounds tax in pence and then converts it, so on an order in another currency the shipping tax can be a little further from *net x rate* than the currency's own rounding allows. IMS accepts a gap of up to half a penny times the order's exchange rate, plus the currency's own rounding, when the line's own rate or the order's default rate is the only rate that fits. The sales invoice is then made to total the order with one **Rounding adjustment** line, so the **Rounding difference account** has to be set in the Xero settings; without it the invoice is refused at posting. Orders in the base currency are unaffected. Tax on product and fee lines is not given this wider allowance.
+
 ### WooCommerce status changes, cancellations and edits after import
 
 - **A WooCommerce status never moves an IMS order backwards.** IMS applies a status WooCommerce reports only where the IMS order status flow allows it. A shipped, completed or delivered order stays where it is when a late or repeated update still says `processing`, `on-hold` or `pending`, and an order IMS has already allocated, picked or packed keeps that progress while WooCommerce still says `processing` (IMS pushes `processing` only to release a hold it put there itself, never as fulfilment progress). The skip is recorded in the activity log as `status_sync_skipped_backwards`.

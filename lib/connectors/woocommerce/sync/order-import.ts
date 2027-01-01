@@ -2,6 +2,7 @@
  * WooCommerce → IMS order import.
  */
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, eligibleExportZeroRates, isExportDestination, pickExportZeroRate, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { getFxRateToBase as getFxRateToBaseFromTable } from '@/lib/currencies/fx-lookup'
 import { readShopOrderLanguage } from '@/lib/domain/sales/line-wording'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
@@ -89,7 +90,7 @@ import { buildEuVatRegimeInputFromSettings, readEuVatRegimeMode } from './eu-vat
 import { EU27, resolveEuVatRegime, type RegimeWarning } from '@/lib/domain/accounting/eu-vat-regime'
 import { readEuVatRegimeStamp } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY, routeFor } from '@/lib/domain/accounting/eu-vat-treatment'
-import { invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { invoiceReconciliationProblem, reconciliationBound } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { directCreateMarker, isFulfilmentStatus, resolveDirectCreateMarker } from '@/lib/fulfillment/pre-fulfilment-reallocation'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
@@ -513,6 +514,8 @@ export type WcShippingTaxResolution = {
    * sum to a rate we hold — see `resolveWcShippingTaxRate`.
    */
   contributingRateCount?: number
+  /** Resolved only on the converted-rounding allowance: the document then has to be made to total the order. */
+  convertedRounding?: true
 }
 
 /**
@@ -548,6 +551,18 @@ function componentTaxTolerance(currency: string): Decimal {
 
 function reproducesTax(netForeign: Decimal, rateValue: number, reportedTax: Decimal, currency: string): boolean {
   return netForeign.mul(toDecimal(rateValue)).sub(reportedTax).abs().lte(componentTaxTolerance(currency))
+}
+
+/** Half a penny: the most the shop's own rounding of a tax figure in its base currency (GBP) can move it. */
+const SHOP_BASE_TAX_ROUNDING = '0.005'
+
+/**
+ * THE TAX GAP A CONVERTED ORDER CAN CARRY. The shop rounds tax in GBP pence and converts the result, so in the order currency the reported tax can sit up to half a penny times the
+ * order's own exchange rate away from net x rate, plus the order currency's own rounding (half a minor unit). `fxRateToBase` is order-currency units per one base unit.
+ */
+export function wcConvertedTaxAllowance(currency: string, fxRateToBase: number): Decimal | null {
+  if (!Number.isFinite(fxRateToBase) || fxRateToBase <= 0) return null
+  return toDecimal(SHOP_BASE_TAX_ROUNDING).mul(toDecimal(fxRateToBase)).add(toDecimal(10).pow(-currencyMinorUnits(currency)).div(2))
 }
 
 /**
@@ -597,6 +612,11 @@ export function resolveWcShippingTaxRate(input: {
    * Two different accounting types among them is the ambiguous case and stays unresolved. Absent: nothing changes.
    */
   namedZeroRates?: ReadonlyArray<WcResolvedRateForDocument>
+  /**
+   * The converted-rounding allowance of this order (`wcConvertedTaxAllowance`), used only when nothing reproduces the tax to the order currency's own tolerance, and only when every candidate
+   * inside it is the same rate on the same accounting type. Absent: nothing changes.
+   */
+  convertedTaxAllowance?: Decimal | null
   /**
    * The ORDER currency (o3d-cyn r4). It sets the minor unit every comparison below is measured in —
    * "reproduces the tax Woo charged" means "to within one amount either system can post", and that
@@ -677,6 +697,14 @@ export function resolveWcShippingTaxRate(input: {
       contributingRateCount: contributing.size,
     }
   }
+  // CONVERTED ROUNDING. Nothing reproduces the tax to the order currency's own tolerance: one rate (the line's own or the order default) within the shop's GBP-penny rounding is the answer; two different ones are not.
+  if (input.convertedTaxAllowance && reportedTax.gt(0) && contributing.size <= 1) {
+    const within = [...named.values(), input.orderDefault].filter((rate) => net.mul(toDecimal(rate.taxRateValue)).sub(reportedTax).abs().lte(input.convertedTaxAllowance!))
+    const only = within[0]
+    if (only && only.taxRateValue > 0 && new Set(within.map((rate) => `${rate.taxRateValue}|${rate.accountingTaxType}`)).size === 1) {
+      return { taxType: only.accountingTaxType, taxRateId: only.taxRateId ?? null, rateValue: only.taxRateValue, resolved: true, contributingRateCount: contributing.size, convertedRounding: true }
+    }
+  }
   // UNTAXED SHIPPING THAT NAMES NO RATE, ON AN ORDER WHOSE DEFAULT IS A TAXED RATE: the goods lines name ONE mapped 0% rate (rate 182 "Taxes & Duties"), so that rate is the answer, not a reason to hold the invoice.
   // Only when WooCommerce charged no shipping tax and the shipping line named nothing; two different 0% types among the goods rates is a tie and stays unresolved.
   // The shipping line must name NO WooCommerce rate id at all (an unmapped id leaves `named` empty but is still a named rate, and stays unresolved).
@@ -726,6 +754,8 @@ export type WcDocumentTaxComponent = {
   rateValue: number
   /** The tax WooCommerce itself charged on this component. */
   reportedTaxForeign: DecimalInput
+  /** A wider allowance for this component alone (a converted order's shipping, `wcConvertedTaxAllowance`). */
+  allowanceForeign?: Decimal | null
 }
 
 export type WcDocumentTaxReconciliation = {
@@ -869,6 +899,19 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     }
   }
 
+  // The order's own exchange rate, dated as the importer dates it; read only when shipping was taxed. No rate: no wider allowance.
+  let convertedTaxAllowance: Decimal | null = null
+  const orderCurrency = (wcOrder.currency ?? '').trim().toUpperCase()
+  if (orderCurrency !== '' && wcOrder.shipping_lines.some((line) => Number(line.total_tax ?? 0) > 0)) {
+    try {
+      const raw = wcOrder.date_created_gmt || wcOrder.date_created
+      const { rate } = await getFxRateToBaseFromTable(db, { currency: orderCurrency, asOf: raw ? parseWcGmtInstant(raw) : new Date() })
+      convertedTaxAllowance = wcConvertedTaxAllowance(orderCurrency, rate.toNumber())
+    } catch {
+      // The importer refuses a missing rate itself; without one the order keeps the ordinary tolerance.
+    }
+  }
+
   const orderDefaultCtx = {
     id: orderDefaultTaxRateId,
     name: taxRateName,
@@ -986,7 +1029,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   // What the resolver had to choose between, on the lines it priced (a fallback line is in `taxFallbackLines`). Recorded on the order; never a reason to block or hold it.
   const taxChoiceWarnings = [...new Set(lineTaxResolved.flatMap((resolved, idx) =>
     lineSources[idx] === 'category' && 'warning' in resolved && resolved.warning ? [resolved.warning] : []))]
-  return { taxChoiceWarnings, zeroTaxUnresolved, wcResolvedById, moneyCheckRates, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource, taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
+  return { taxChoiceWarnings, zeroTaxUnresolved, convertedTaxAllowance, wcResolvedById, moneyCheckRates, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource, taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }
 
 export type WcOrderTaxResolution = Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>
@@ -1023,6 +1066,7 @@ export async function resolveWcInvoiceTaxTypes(params: {
     orderDefault: { accountingTaxType, taxRateValue, taxRateId: orderDefaultTaxRateId },
     exportZeroRate: resolution.exportZeroRate,
     namedZeroRates: resolution.namedZeroRates,
+    convertedTaxAllowance: resolution.convertedTaxAllowance,
     currency: params.currency,
   })
   const lineIds = mappedLines.map((_, idx) => params.lineRateIds?.[idx] ?? lineTaxResolved[idx]?.taxRateId)
@@ -1129,9 +1173,11 @@ export function reconcileWcDocumentTax(
         modelledTax: roundDecimalNumber(modelled, money),
         reportedTax: roundDecimalNumber(reported, money),
         difference: roundDecimalNumber(modelled.sub(reported), money),
+        allowed: component.allowanceForeign != null && modelled.sub(reported).abs().lte(component.allowanceForeign),
       }
     })
-    .filter((d) => toDecimal(d.difference).abs().gt(tolerance))
+    .filter((d) => !d.allowed && toDecimal(d.difference).abs().gt(tolerance))
+    .map(({ allowed: _allowed, ...d }) => d)
     .sort((a, b) => Math.abs(b.difference) - Math.abs(a.difference))
   return { reconciles: disagreements.length === 0, disagreements }
 }
@@ -2366,6 +2412,7 @@ export function reconcileWcDocumentWithOrder(
     orderDefault: { accountingTaxType, taxRateValue, taxRateId: orderDefaultTaxRateId },
     exportZeroRate: resolution.exportZeroRate,
     namedZeroRates: resolution.namedZeroRates,
+    convertedTaxAllowance: resolution.convertedTaxAllowance,
     currency,
   })
   const documentTaxReconciliation = reconcileWcDocumentTax([
@@ -2386,6 +2433,7 @@ export function reconcileWcDocumentWithOrder(
         (sum, line) => addMoney(sum, toDecimal(line.total_tax ?? 0)),
         toDecimal(0),
       ),
+      ...(shippingTax.convertedRounding ? { allowanceForeign: resolution.convertedTaxAllowance } : {}),
     },
   ], currency)
   // A rate that moved money and is unmapped or inactive (lib/domain/accounting/wc-rate-money-refusal.ts) stamps the document as surely as a tax
@@ -2617,7 +2665,7 @@ async function heldUntreatedTotalDifference(payload: Record<string, unknown>, wc
   const resolution = await resolveWcOrderTaxResolution(wcOrder, mappedLines)
   const shippingTax = resolveWcShippingTaxRate({
     shippingLines: wcOrder.shipping_lines, shippingNetForeign: mapWcShipping(wcOrder).shippingForeign, rateById: resolution.wcResolvedById,
-    orderDefault: { accountingTaxType: resolution.accountingTaxType, taxRateValue: resolution.taxRateValue, taxRateId: resolution.orderDefaultTaxRateId }, exportZeroRate: resolution.exportZeroRate, namedZeroRates: resolution.namedZeroRates, currency,
+    orderDefault: { accountingTaxType: resolution.accountingTaxType, taxRateValue: resolution.taxRateValue, taxRateId: resolution.orderDefaultTaxRateId }, exportZeroRate: resolution.exportZeroRate, namedZeroRates: resolution.namedZeroRates, convertedTaxAllowance: resolution.convertedTaxAllowance, currency,
   })
   const num = (v: unknown): number => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)) ? Number(v) : Number.NaN
   const reconcilable = lines.map((raw, idx) => {
@@ -2632,7 +2680,10 @@ async function heldUntreatedTotalDifference(payload: Record<string, unknown>, wc
     lineAmountsIncludeTax: payload.lineAmountsIncludeTax === true, headerRate: Number(resolution.taxRateValue ?? 0), lines: reconcilable,
     shippingRate: shippingTax.resolved ? Number(shippingTax.rateValue) : null, discountRate: Number(resolution.taxRateValue ?? 0), shippingAmount, discountAmount,
   }, orderTotal)
-  if (problem !== null) return `the parked invoice totals ${problem.expected.toFixed(2)} and the order total is ${orderTotal.toFixed(2)} now`
+  // Accepted on converted rounding, the document is made to total the order (a rounding line), so a gap that rounding explains is not a difference.
+  const explained = shippingTax.convertedRounding === true && payload.orderTotalRequired === true && resolution.convertedTaxAllowance !== null
+    ? reconciliationBound(reconcilable.length) + resolution.convertedTaxAllowance.toNumber() : 0
+  if (problem !== null && Math.abs(problem.difference) > explained) return `the parked invoice totals ${problem.expected.toFixed(2)} and the order total is ${orderTotal.toFixed(2)} now`
   if (payload._paymentAmount !== undefined && payload._paymentAmount !== null) {
     const paid = num(payload._paymentAmount)
     if (Number.isNaN(paid) || Math.abs(paid - orderTotal) > 0.005 + 1e-9) return `the payment the parked invoice would register (${String(payload._paymentAmount)}) is not the order total (${orderTotal.toFixed(2)}) now`
@@ -2712,7 +2763,7 @@ async function buildFreshWcSalesInvoice(p: {
     wcOrder, mappedLines, lineRateIds: resolution.lineTaxResolved.map((r) => r.taxRateId), ratesNow, invoiceTaxTypes: types, shippingRateId: rec.shippingTax.taxRateId, orderDefaultTaxRateId: resolution.orderDefaultTaxRateId, settings,
     amounts: { lineAmountsIncludeTax: amounts.lineAmountsIncludeTax, shippingAmount: amounts.shippingAmount, orderLevelDiscountAmount: amounts.discountAmount }, documentTotalsToTheOrder: rec.documentTotalsToTheOrder, hasStoreCredit: false, unreconciledReason: rec.unreconciledReason,
     // The import's own verdict, from the order row: never re-decided, so a hold parked before the allowance existed compares as it was built.
-    ...(stored?.ledgerTotalPinned ? { pinnedLedgerTotal: wcPinnedLedgerTotal(toDecimal(String(wcOrder.total)), coupons.storeCreditForeign) } : {}),
+    ...(stored?.ledgerTotalPinned || rec.shippingTax.convertedRounding ? { pinnedLedgerTotal: wcPinnedLedgerTotal(toDecimal(String(wcOrder.total)), coupons.storeCreditForeign) } : {}),
   }),
   }
   if (!withTreatment) return { ok: true, payload: core }
@@ -2933,7 +2984,9 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     if (marker?.applied === true) return await refuseChanged('it was held and treated while its tax did not reconcile, and now does')
     const { [UNRECONCILED_TAX_PAYLOAD_KEY]: _stamp, ...clean } = held.accountingPayload
     void _stamp
-    parkedPayload = { ...clean, _registerPayment: !!wcOrder.date_paid_gmt, _paymentAmount: resolveWcInvoicePaymentAmount(wcOrder, { totalsToTheOrder: true }) }
+    parkedPayload = { ...clean, _registerPayment: !!wcOrder.date_paid_gmt, _paymentAmount: resolveWcInvoicePaymentAmount(wcOrder, { totalsToTheOrder: true }),
+      // As the fresh build states it: accepted on converted rounding, the document must total the order.
+      ...(now.shippingTax.convertedRounding ? { orderTotal: wcPinnedLedgerTotal(toDecimal(String(wcOrder.total)), coupons.storeCreditForeign), orderTotalRequired: true as const } : {}) }
   }
   // A REVERSE-CHARGE LINE PARKED ON A TYPE THAT IS NOT THE CURRENT SWAP. Decided from the data, not from a marker, so every untreated hold is covered: one parked because the swap was empty, one parked while the Sales Invoices switch was off, a `_taxUnreconciled` hold, or one parked before the swap hold existed.
   // The swap is a setting, not a fact about the order, so setting it, or changing it, while the hold waits is never an order change: a line the order's own function resolves to exactly the swap now is moved to it, whatever type it was parked on (the taxable code of the empty-swap park, or an earlier swap). That is what a fresh import builds.
@@ -4875,7 +4928,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
             wcOrder, mappedLines, lineRateIds: lineData.map((l) => l.taxRateId), ratesNow, invoiceTaxTypes, shippingRateId: shippingTax.taxRateId, orderDefaultTaxRateId, settings,
             amounts: { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount }, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason,
             ...(storeCreditSettlementPlan !== null ? { storeCreditSettled: true } : {}),
-            ...(ledgerTotalPinned ? { pinnedLedgerTotal: wcPinnedLedgerTotal(totalForeign, storeCreditForeign) } : {}),
+            // Shipping accepted on converted rounding: the accounting system computes net x rate, so the document is made to total the order (one rounding line).
+            ...(ledgerTotalPinned || shippingTax.convertedRounding ? { pinnedLedgerTotal: wcPinnedLedgerTotal(totalForeign, storeCreditForeign) } : {}),
             couponDiscountToAccount: await readCouponDiscountShapeEffective(db),
             warrantyCouponCodes: warrantySettings.codes,
       })
