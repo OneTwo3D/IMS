@@ -113,7 +113,7 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   invoice_gift_card_taxed: {
-    text: 'The order could not be made: a gift card line carries VAT, and a gift card is invoiced without VAT. Refund the payment at the payment provider, or make the order by hand.',
+    text: 'The order could not be made: a gift card line carries VAT, and a gift card is invoiced without VAT. It was priced that way, so trying again does not help. Refund the payment at the payment provider, or make the order by hand.',
     retry: false,
   },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },

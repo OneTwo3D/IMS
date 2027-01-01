@@ -72,6 +72,7 @@ export function orderWriteFromQuote(args: {
   paidAt: Date | null
   taxRateName: string | null // of `headerTaxRate`
   warrantyCouponCodes: ReadonlyArray<string> // the configured ones (`readWarrantySettings`)
+  tickedSince: ReadonlySet<string> // products of lines quoted as goods that are ticked as a gift card by now
 }): NewOrderWrite {
   const { quote, input, orderNumber, baseCurrency, paidAt, taxRateName } = args
   const codes = couponCodes(quote, input)
@@ -111,9 +112,10 @@ export function orderWriteFromQuote(args: {
     productId: quoted.productId, sku: quoted.sku, description: quoted.description, quantity: quoted.quantity,
     ...priceOf(quoted, requireDecimal(nets[i]!)),
     couponDiscount: quoted.couponDiscount, net: nets[i]!, tax: taxes[i]!, taxRateId: quoted.taxRateId,
-    // The quote's one mark of a gift card: it puts the line on the gift card liability account with No VAT, and the reports leave it out of sales. Any other line says nothing, never no:
-    // `createSalesOrderInTx` gives it its product's mark, as for every new line, so a product marked since the basket was priced is still posted as a card (or refused, where VAT was charged).
-    ...(quoted.voucher ? { giftCard: true } : {}),
+    // WHETHER THE LINE IS A GIFT CARD was decided when the checkout started, and is the quote's one mark: a card goes on the gift card liability account with No VAT, and the reports leave it
+    // out of sales. What the product says by now never overrules it (`giftCardDecided`). A line of goods says nothing, never an unasked no; where its product has been ticked since, it says
+    // no, as it was sold, so that nothing later takes the product's mark for it.
+    ...(quoted.voucher ? { giftCard: true } : args.tickedSince.has(quoted.productId) ? { giftCard: false } : {}),
   }))
   const fees = quote.fees.map((fee, i) => line({
     productId: null, sku: '', description: fee.label, wclcFeeKind: fee.kind, quantity: 1, unitPrice: requireDecimal(fee.net), discount: toDecimal(0),
@@ -134,6 +136,7 @@ export function orderWriteFromQuote(args: {
     taxRateName,
     allowMissingTaxRate: false,
     queueInvoice: false,
+    giftCardDecided: true,
     lines: [...goods, ...fees],
     data: {
       status: paidAt ? 'PROCESSING' : 'PENDING_PAYMENT',

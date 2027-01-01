@@ -139,7 +139,8 @@ async function customerOf(tx: Prisma.TransactionClient, input: FrozenInput): Pro
 /**
  * An export's and an EU business order's lines are quoted without a rate (there is no VAT). The order stands them on the store's zero-rated output rate, which its
  * documents need for a tax code: without one a credit note has no VAT identity to post under. An export line takes the rate an imported one would, by the same
- * resolver. An EU business order, whose destination charges VAT of its own, takes the zero rate of the business tax type, on the shipping too. No amount changes.
+ * resolver. An EU business order, whose destination charges VAT of its own, takes the zero rate of the business tax type, on the shipping too. An export of posted gift cards alone has no goods
+ * line for the invoice to take the shipping's code from (lib/tax/export-order-zero-rate.ts), so its shipping takes the zero-rated output rate here. No amount changes.
  */
 async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote, input: FrozenInput): Promise<CompleteQuote> {
   if (quote.treatment?.scheme === 'eu_business' && quote.treatment.vatRemoved) return onBusinessZeroRate(tx, quote)
@@ -154,9 +155,12 @@ async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote,
   )
   // The resolver can answer a reverse-charge rate without a country, which no export is sold on, or find no rate at all (an EXEMPT product, which an export
   // zero-rates like any other goods): the line takes the store's zero-rated output rate then. Without a rate the invoice could not be posted.
-  const fallback = [...rates.values()].some((rate) => rate.reverseCharge || rate.taxRateId === null) ? await storeZeroRate(tx, EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE) : null
+  const cardsAlone = quote.lines.every((line) => line.voucher)
+  const fallback = cardsAlone || [...rates.values()].some((rate) => rate.reverseCharge || rate.taxRateId === null) ? await storeZeroRate(tx, EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE) : null
+  const shippingOn = cardsAlone && fallback && quote.shipping?.taxRateId === null && requireDecimal(quote.shipping.tax!).isZero() ? { ...quote.shipping, taxRateId: fallback.id } : quote.shipping
   return {
     ...quote,
+    shipping: shippingOn,
     lines: quote.lines.map((line) => {
       // A gift card is not a sale of goods: it keeps no rate.
       if (line.voucher) return line
@@ -331,6 +335,23 @@ async function noteNotRecorded(row: Row, now: Date) {
   }
 }
 
+/** The products of the quote whose Gift card answer has changed what it says since the checkout was priced. The order is written as priced all the same; staff are told of these. */
+async function giftCardAnswersChanged(tx: Prisma.TransactionClient, quote: CompleteQuote) {
+  const products = await tx.product.findMany({ where: { id: { in: quote.lines.map((line) => line.productId) } }, select: { id: true, sku: true, giftCard: true }, orderBy: { sku: 'asc' } })
+  const lineOf = new Map(quote.lines.map((line) => [line.productId, line]))
+  return {
+    tickedSince: products.filter((product) => product.giftCard === true && !lineOf.get(product.id)!.voucher).map((product) => ({ ...product, taxed: requireDecimal(lineOf.get(product.id)!.tax!).gt(0) })),
+    answeredNoSince: products.filter((product) => product.giftCard === false && lineOf.get(product.id)!.voucher),
+  }
+}
+
+/** One entry on the order, naming each such product and what its line is booked as. */
+function giftCardChangedSentence(reference: string, changed: Awaited<ReturnType<typeof giftCardAnswersChanged>>): string {
+  const ticked = changed.tickedSince.map((product) => `${product.sku} was ticked as a gift card after the checkout was priced; its line is booked as it was sold, as goods ${product.taxed ? 'with VAT' : 'with no VAT'}.`)
+  const unticked = changed.answeredNoSince.map((product) => `${product.sku} was answered as no gift card after the checkout was priced; its line is booked as it was sold, as a gift card with no VAT.`)
+  return `Sales order ${reference}: ${[...ticked, ...unticked].join(' ')} Where that is wrong, the order and its invoice need correcting by hand.`
+}
+
 /** The one transaction. */
 async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, baseCurrency: string, shop: RegimeShop, now: Date, given: PaymentProvider | null | undefined) {
   return db.$transaction(async (tx) => {
@@ -351,7 +372,10 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
     const rateId = headerTaxRate(quote).taxRateId
     const rate = rateId === null ? null : await tx.taxRate.findUnique({ where: { id: rateId }, select: { name: true } })
     const { codes: warrantyCouponCodes } = await readWarrantySettings(tx)
-    const write = orderWriteFromQuote({ quote, input: frozen, orderNumber, baseCurrency, paidAt, taxRateName: rate?.name ?? null, warrantyCouponCodes })
+    const giftCards = await giftCardAnswersChanged(tx, quote)
+    const write = orderWriteFromQuote({
+      quote, input: frozen, orderNumber, baseCurrency, paidAt, taxRateName: rate?.name ?? null, warrantyCouponCodes, tickedSince: new Set(giftCards.tickedSince.map((product) => product.id)),
+    })
     // As the import: the order ships from the default storefront warehouse.
     const warehouse = await tx.warehouse.findFirst({
       where: { active: true, syncToStore: true, ...sellableWarehouseWhere(await readReturnConditionCheckEnabled(tx)) },
@@ -394,6 +418,13 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       description: `Created sales order ${reference} from a webshop checkout`,
       metadata: { orderNumber: reference, totalBase: Number(order.totalBase), currency: order.currency, source: 'webshop', checkoutId: locked.id },
     })
+    if (giftCards.tickedSince.length + giftCards.answeredNoSince.length > 0) {
+      await logActivityInTransaction(tx, {
+        userId: null, entityType: 'SALES_ORDER', entityId: order.id, action: 'cart_order_gift_card_changed', tag: 'sales', level: 'WARNING',
+        description: giftCardChangedSentence(reference, giftCards),
+        metadata: { checkoutId: locked.id, orderNumber: reference, tickedSince: giftCards.tickedSince.map((p) => p.sku), answeredNoSince: giftCards.answeredNoSince.map((p) => p.sku) },
+      })
+    }
     // Only an EORI is accepted unchecked. Sync > Exceptions lists the order until a person has checked the number.
     if (quote.businessIdUnverified) {
       await logActivityInTransaction(tx, {
@@ -430,7 +461,7 @@ function failureCode(error: unknown): CheckoutCode {
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceTreatmentRefusedError && error.missing) return SETUP_CODES[error.missing]
   // Before the reconciliation refusal: all are kinds of it.
-  // A card that carries VAT (the quote never taxes one) has a code of its own: the quote is frozen, so no try changes it.
+  // A card that carries VAT has a code of its own. The order takes which lines are cards from the quote alone, and the quote never taxes one: it is frozen, so no try changes it.
   if (error instanceof SalesInvoiceGiftCardError) return error.blocker === 'taxed' ? 'invoice_gift_card_taxed' : 'invoice_gift_card_account_missing'
   if (error instanceof SalesInvoiceExtraNotMappedError) return error.which === 'shipping' ? 'invoice_shipping_account_missing' : 'invoice_discount_account_missing'
   if (error instanceof SalesInvoiceReverseChargeSwapNotSetError) return 'invoice_reverse_charge_type_missing'

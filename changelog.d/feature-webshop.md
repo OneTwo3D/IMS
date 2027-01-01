@@ -259,10 +259,10 @@
 - The checks of a machine draft catch more added web addresses and unseen characters. A part refused before is asked again after the checks or the model change, and its finding says that it was not asked. A settings read that fails is no longer reported as a missing setting.
 - A draft also proposes the alt texts and download titles a language lacks. They are written only when approved on the translations screen. One migration (`product_copies.media_texts`).
 - New screen **Inventory > Translations** (only while both switches are on): the English beside the draft, what the checks found, approve, edit, send back and draft again. A draft with findings is approved only after they are ticked as looked at, here and in the product editor.
+- Translations screen, after review: findings of picture texts go with their proposals and never refuse a person's own text; the editor leads to the screen wherever there are findings or proposed texts; typed picture texts are asked about before they would be lost; save and send to review are one step; at most two drafts by hand at once; the list says when a text last changed.
 
 ### Gift cards in the webshop go by the product's Gift card box
 
-- The webshop knows a gift card by the **Gift card** box of the product, no longer by "virtual and zero-rated". A card sent by post is a card too, and is not counted in the customs threshold values.
+- The webshop knows a gift card by the **Gift card** box of the product, no longer by "virtual and zero-rated". A card sent by post is a card too: it is no goods for customs (threshold values, duty request, flat EU fees) and has no say in the VAT rate of the shipping.
 - A virtual product in the Zero tax category that nobody has answered for, and a marked card that is not in the Zero category, are refused before payment; the activity log names the product.
-- A webshop order line of any other product takes its product's mark when the order is written, and says nothing where nobody has said. The same holds for a line added in an order edit.
-- Translations screen, after review: findings of picture texts go with their proposals and never refuse a person's own text; the editor leads to the screen wherever there are findings or proposed texts; typed picture texts are asked about before they would be lost; save and send to review are one step; at most two drafts by hand at once; the list says when a text last changed.
+- Which lines are gift cards is decided when the checkout starts. A product ticked or answered differently between the start and the completion does not change the order; the activity log tells staff. A line added in an order edit takes its product's mark.

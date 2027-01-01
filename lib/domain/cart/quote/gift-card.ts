@@ -7,8 +7,10 @@ import type { TaxCategory } from '@/app/generated/prisma/client'
  *   otherwise it would be taxed, so it is not sold (`tax_category`).
  * - no: goods like any other.
  * - nobody has said (null): never read as no. A virtual product in the ZERO category may be a card or a zero-rated download, and the two are booked
- *   differently: it is priced as a card and not sold until the box is answered (`unmarked`). Anything else is goods here, and the order line says
- *   nothing, so the product's mark still decides when the order is written.
+ *   differently: it is priced as a card and not sold until the box is answered (`unmarked`). Anything else is goods.
+ *
+ * The answer is taken ONCE, when the checkout starts, and kept in the frozen quote (`voucher`): the order is written from it, whatever the product
+ * says by then (checkout/order-from-quote.ts).
  */
 export type GiftCardReading = { voucher: boolean; unsettled: 'unmarked' | 'tax_category' | null }
 

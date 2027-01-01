@@ -16,7 +16,7 @@ const method = { id: 'free_shipping:127', labels: { en: 'Free delivery', de: 'x'
 const FREE_SHIPPING = { shippingId: method.id, facts: { freeShipping: { ok: true as const, methods: [method] }, shipping: { ok: true as const, value: [] } } }
 
 const write = ({ quote, input }: ReturnType<typeof quoted>, paidAt: Date | null = PAID_AT, warrantyCouponCodes: string[] = []) =>
-  orderWriteFromQuote({ quote, input, orderNumber: 'SO-1', baseCurrency: 'GBP', paidAt, taxRateName: 'VAT GB', warrantyCouponCodes })
+  orderWriteFromQuote({ quote, input, orderNumber: 'SO-1', baseCurrency: 'GBP', paidAt, taxRateName: 'VAT GB', warrantyCouponCodes, tickedSince: new Set() })
 const of = (spec: QuoteSpec) => write(quoted(spec))
 const text = (value: unknown) => String(value)
 const money = (value: unknown) => Number(value).toFixed(2)

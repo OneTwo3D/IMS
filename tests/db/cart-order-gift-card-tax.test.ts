@@ -41,6 +41,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
   const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
   const { createRefund } = await import('@/app/actions/sales')
+  const { rememberGiftCardProducts } = await import('@/lib/domain/sales/gift-card-product')
   const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const { predictedUntaxedTotal } = await import('@/lib/domain/accounting/eu-vat-treatment')
   const { findSalesDocumentTaxTypeProblems } = await import('@/lib/domain/accounting/sales-document-tax-types')
@@ -80,17 +81,18 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await world.cleanUp()
   })
 
-  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions>; cardsOnly?: boolean; beforeCompletion?: () => Promise<void> }
+  /** `goodsMark`: the Gift card answer of the goods. `posted`: the card is sent by post. */
+  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions>; cardsOnly?: boolean; goodsMark?: boolean | null; posted?: boolean; beforeCompletion?: (ids: { goods: string; card: string }) => Promise<unknown> }
   /** A basket of goods and a card, priced, and what starting its checkout answers. */
-  async function starting({ country, price = '10.00', ddp = [], patch = {}, deps: over = {}, cardsOnly = false }: Spec) {
-    const goods = await item(price, 1000)
-    const card = await item('25.00', 0, { taxCategory: 'ZERO', giftCard: true })
+  async function starting({ country, price = '10.00', ddp = [], patch = {}, deps: over = {}, cardsOnly = false, goodsMark = null, posted = false }: Spec) {
+    const goods = await item(price, 1000, { giftCard: goodsMark })
+    const card = await item('25.00', posted ? 1000 : 0, { taxCategory: 'ZERO', giftCard: true })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
     const cart = await basket([...(cardsOnly ? [] : [{ productId: goods.id, quantity: 2 }]), { productId: card.id, quantity: 2 }], { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
     const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
     const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
     const now = new Date()
-    const using = deps({ overrides: { dutyConfig: dutyConfig(ddp), euFeeConfig: {}, duty: DUTY }, virtual: [card.id], ...over })
+    const using = deps({ overrides: { dutyConfig: dutyConfig(ddp), euFeeConfig: {}, duty: DUTY }, virtual: posted ? [] : [card.id], ...over })
     const priced = await quote(cartToQuoteInput(cart.view, now), using)
     assert.equal(priced.status, 'complete', JSON.stringify(priced))
     const start = () => startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
@@ -102,7 +104,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
     const paid = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
     assert.ok(paid.ok && paid.status === 'PAID', JSON.stringify(paid))
-    await spec.beforeCompletion?.()
+    await spec.beforeCompletion?.({ goods: goods.id, card: card.id })
     const completed = await completeCheckout(started.checkout.id, new Date(), { provider })
     assert.ok(completed.ok, JSON.stringify(completed))
     const order = await db.salesOrder.findUniqueOrThrow({ where: { id: completed.orderId }, include: { lines: true } })
@@ -620,19 +622,62 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   })
 
-  await t.test('a product marked a gift card after its checkout was priced as goods makes no order that books VAT on it', async () => {
-    let id = ''
-    let sold = ''
-    await assert.rejects(ordered({ country: 'GB', beforeCompletion: async () => {
-      const row = await db.cartCheckout.findFirstOrThrow({ where: { status: 'PAID' }, orderBy: { createdAt: 'desc' } })
-      id = row.id
-      const lines = (row.frozenQuote as unknown as { lines: { productId: string; voucher?: boolean }[] }).lines
-      sold = lines.find((line) => !line.voucher)!.productId
-      await db.product.update({ where: { id: sold }, data: { giftCard: true } })
-    } }))
-    const waiting = await db.cartCheckout.findUniqueOrThrow({ where: { id } })
-    assert.deepEqual([waiting.status, waiting.salesOrderId, waiting.lastErrorCode], ['PAID', null, 'invoice_gift_card_taxed'])
-    await db.product.update({ where: { id: sold }, data: { giftCard: null } })
+  // Whether a line is a gift card is decided when the checkout starts. What the product says by the time the order is written never overrules it.
+  const answer = (which: 'goods' | 'card', giftCard: boolean | null) => (ids: { goods: string; card: string }) => db.product.update({ where: { id: ids[which] }, data: { giftCard } })
+  const shopImportTicks = async (ids: { goods: string }) => rememberGiftCardProducts(db, [ids.goods])
+  const told = (orderId: string) => db.activityLog.findMany({ where: { entityId: orderId, action: 'cart_order_gift_card_changed' }, select: { level: true, description: true } })
+
+  /** The order, its lines, the stamp and the queued invoice say the same of both lines, and staff were told where a product's answer no longer does. */
+  async function agree(made: Ordered, goodsLine: boolean | null, vatOnGoods: number, entry: 'ticked' | 'unticked' | null, which: string) {
+    assert.deepEqual([made.goods.giftCard, Number(made.goods.taxForeign)], [goodsLine, vatOnGoods], `${which}: the goods line`)
+    assert.deepEqual([made.card.giftCard, Number(made.card.taxForeign)], [true, 0], `${which}: the card line`)
+    const basis = made.order.euVatRegimeBasis as { giftCardProductIds?: string[] }
+    assert.deepEqual(basis.giftCardProductIds, [made.card.productId], `${which}: the stamp names the card and no other line`)
+    onNoVat(made.payload, [50])
+    assert.equal(made.payload.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax').length, 1, `${which}: one line of the invoice is the card's`)
+    assert.deepEqual(findSalesDocumentTaxTypeProblems(made.payload as never), [], which)
+    const entries = await told(made.order.id)
+    assert.deepEqual(entries.map((e) => e.level), entry ? ['WARNING'] : [], which)
+    if (entry) {
+      const line = entry === 'ticked' ? made.goods : made.card
+      const { sku } = await db.product.findUniqueOrThrow({ where: { id: line.productId! }, select: { sku: true } })
+      assert.match(entries[0]!.description!, entry === 'ticked' ? /was ticked as a gift card/ : /was answered as no gift card/, which)
+      assert.ok(entries[0]!.description!.includes(sku), `${which}: the entry names the product`)
+    }
+  }
+
+  // GB charges VAT on the goods (4.00 on two at 10.00), an export to the US charges none.
+  const decided: [string, Partial<Spec>, boolean | null, 'ticked' | 'unticked' | null][] = [
+    ['not marked, ticked since', { goodsMark: null, beforeCompletion: answer('goods', true) }, false, 'ticked'],
+    ['not marked, ticked by a shop import since', { goodsMark: null, beforeCompletion: shopImportTicks }, false, 'ticked'],
+    ['answered no, ticked since', { goodsMark: false, beforeCompletion: answer('goods', true) }, false, 'ticked'],
+    ['a card, answered no since', { beforeCompletion: answer('card', false) }, null, 'unticked'],
+    ['not marked and unchanged', { goodsMark: null }, null, null],
+    ['answered no and unchanged', { goodsMark: false }, null, null],
+    ['not marked, answered no since', { goodsMark: null, beforeCompletion: answer('goods', false) }, null, null],
+    // As a checkout priced before this rule: its quote says card, and nobody has answered for the product.
+    ['a card whose product is not answered', { beforeCompletion: answer('card', null) }, null, null],
+  ]
+  for (const [name, spec, goodsLine, entry] of decided) {
+    for (const [country, vatOnGoods] of [['GB', 4], ['US', 0]] as const) {
+      await t.test(`${name} (${country}): the order is made as it was priced`, async () => {
+        await agree(await ordered({ country, ...spec }), goodsLine, vatOnGoods, entry, `${name} ${country}`)
+      })
+    }
+  }
+
+  await t.test('a card sent by post is no goods for customs: the order of a basket with goods, and of cards alone', async () => {
+    for (const [country, ddp, shippingVat] of [['US', ['US'], 0], ['DE', [], 0.79]] as const) {
+      const mixed = await ordered({ country, ddp: [...ddp], posted: true })
+      assert.deepEqual([mixed.card.giftCard, Number(mixed.card.taxForeign)], [true, 0], country)
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(mixed.payload as never), [], country)
+      assert.ok(mixed.order.lines.some((l) => l.productId === null), `${country}: PRECONDITION: the goods owe a duty or customs fee`)
+
+      const alone = await ordered({ country, ddp: [...ddp], posted: true, cardsOnly: true })
+      assert.deepEqual(alone.order.lines.map((l) => [l.productId === alone.card.productId, l.giftCard, Number(l.taxForeign)]), [[true, true, 0]], `${country}: no fee line`)
+      assert.equal(Number(alone.order.taxForeign), shippingVat, `${country}: the shipping at the standard rate of the destination`)
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(alone.payload as never), [], country)
+    }
   })
 
   await t.test('an invoice built again keeps the card on No VAT', async () => {

@@ -34,6 +34,8 @@ export type NewOrderWrite = {
   lines: NewOrderLine[]
   /** True for a live order, false for a draft. */
   queueInvoice: boolean
+  /** The lines already say which of them are gift cards, as decided earlier (a webshop checkout, when it started): the product's mark as it is now is not asked, and a line that says nothing stays so. */
+  giftCardDecided?: true
 }
 
 /** The order, its lines and, for a live order, its queued invoice, all in the caller's transaction (run it with ORDER_TX_OPTIONS): everything commits together or nothing is saved. */
@@ -63,8 +65,8 @@ export async function createSalesOrderInTx<S extends Prisma.SalesOrderSelect>(
   await lockOrderNamedTaxRate(tx, write.taxRateName, { lineRateIds: write.lines.map((l) => l.taxRateId), allowMissing: write.allowMissingTaxRate })
   // A supplied rate id that a tax re-key retired is resolved to its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts), under the row share lock the apply waits on.
   await resolveLinesTaxRates(tx, write.lines)
-  // A line that does not say whether it sold a gift card takes its product's mark (lib/domain/sales/gift-card-product.ts). After the line above, which writes on the objects given.
-  const lines = await withProductGiftCardMark(tx, write.lines)
+  // A line that does not say whether it sold a gift card takes its product's mark (lib/domain/sales/gift-card-product.ts), unless the writer has decided already. After the line above, which writes on the objects given.
+  const lines = write.giftCardDecided ? write.lines : await withProductGiftCardMark(tx, write.lines)
   // An erased customer is never linked to a new order (lock + re-read; see lib/domain/erasure/customer-link.ts).
   await lockCustomerForOrderLink(tx, write.customerId)
   return tx.salesOrder.create({

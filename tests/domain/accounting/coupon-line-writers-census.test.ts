@@ -60,7 +60,10 @@ test('the shared create takes the coupon part from its caller, whose line type r
   assert.match(creation, /export type NewOrderLine = Prisma\.SalesOrderLineUncheckedCreateWithoutOrderInput & \{\n\s*couponDiscountAmount: NonNullable<Prisma\.SalesOrderLineUncheckedCreateWithoutOrderInput\['couponDiscountAmount'\]>\n\}/)
   assert.match(creation, /\n  lines: NewOrderLine\[\]\n/)
   // The gift card mark is added by spreading the line, so the coupon part goes with it.
-  assert.match(creation, /const lines = await withProductGiftCardMark\(tx, write\.lines\)\n/)
+  // Only a webshop order says its lines' gift card marks are decided (from its frozen quote); every other one takes the product's mark.
+  const sales = sources.find((s) => s.path === 'app/actions/sales.ts')!.text
+  assert.match(creation, /const lines = write\.giftCardDecided \? write\.lines : await withProductGiftCardMark\(tx, write\.lines\)\n/)
+  assert.doesNotMatch(sales, /giftCardDecided/)
   assert.match(creation, /lines: \{ create: lines \},/)
   // The same for the type checker (tsc reads the tests): this stops compiling if the field becomes optional or nullable.
   const required: undefined extends NewOrderWrite['lines'][number]['couponDiscountAmount'] ? never : null extends NewOrderWrite['lines'][number]['couponDiscountAmount'] ? never : true = true
