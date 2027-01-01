@@ -1005,9 +1005,10 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     return lineSources[idx] === 'woo-rate' && mappedLines[idx]?.isFeeLine !== true && resolved && resolved.taxRateValue === 0 && !resolved.reverseCharge ? [resolved] : []
   })
   // EXEMPT, BUT NO ZERO RATE DECIDES IT: held, also when some other 0% rate happens to make the tax agree, because that rate was a fallback and not a treatment anyone chose.
-  // Not held when every goods line names a mapped 0% rate of its own. A zero-tax order WITHOUT the exempt mark is left to the ordinary document check.
-  const goodsLineCount = mappedLines.filter((l) => l.isFeeLine !== true).length
-  const everyGoodsLineNamesItsZeroRate = goodsLineCount > 0 && namedZeroRates.length === goodsLineCount
+  // Not held when every goods line names a mapped 0% or reverse-charge rate of its own: that is a decision. A zero-tax order WITHOUT the exempt mark is left to the
+  // ordinary document check.
+  const goodsLineSources = mappedLines.flatMap((l, idx) => l.isFeeLine === true ? [] : [lineSources[idx] === 'woo-rate' && (lineTaxResolved[idx]?.taxRateValue === 0 || lineTaxResolved[idx]?.reverseCharge === true)])
+  const everyGoodsLineNamesItsZeroRate = goodsLineSources.length > 0 && goodsLineSources.every(Boolean)
   const zeroTaxUnresolved = !vatExempt || exemptZeroRate || everyGoodsLineNamesItsZeroRate ? null
     : `WooCommerce charged no tax on order ${wcOrder.number} and marked it VAT exempt, but `
       + (!exemptDestination ? `its destination (${destCountry ? destCountry.toUpperCase() : 'unknown'}) is neither in the EU nor an export`
