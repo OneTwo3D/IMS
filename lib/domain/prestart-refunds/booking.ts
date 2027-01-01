@@ -73,10 +73,12 @@ type ProductClient = Pick<Prisma.TransactionClient, 'product'>
 async function kitComponents(client: ProductClient, productId: string, factor: Decimal, into: Map<string, ItemProduct>, depth: number): Promise<void> {
   const kit = await client.product.findUnique({
     where: { id: productId },
-    select: { productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true, type: true } } } } },
+    select: { productComponents: { orderBy: { sortOrder: 'asc' }, select: { qty: true, component: { select: { id: true, sku: true, name: true, type: true, giftCard: true } } } } },
   })
   for (const { qty, component } of kit?.productComponents ?? []) {
     const perUnit = factor.times(qty.toString())
+    // A gift card is never stock, also as a part of a kit: it is neither offered nor accepted.
+    if (component.giftCard) continue
     if (component.type === 'KIT') {
       if (depth < 5) await kitComponents(client, component.id, perUnit, into, depth + 1)
     } else if (STOCKED.has(component.type)) {

@@ -147,7 +147,7 @@ async function world(t: { after: (fn: () => Promise<void>) => void }, options: {
           sku: line.sku ?? '', name: 'thing', refundedQuantity: line.qty ?? 1, orderedQuantity: line.ordered === undefined ? null : line.ordered,
           // A record with its order read: the limit is the order's total of the product. `limit: null` is a record made without the order.
           orderQuantityLimit: line.limit === undefined ? (line.ordered ?? 100) : line.limit,
-          productId: line.productId ?? null, isGiftCard: line.giftCard === true, isKit: false,
+          productId: line.productId ?? null, externalLineItemId: null, isGiftCard: line.giftCard === true, isKit: false,
         })),
       },
     )
@@ -458,6 +458,29 @@ test('[db] a kit books its components by today\'s recipe and never itself; a war
   assert.deepEqual([done.success, done.success && done.closed], [true, true], JSON.stringify(done))
   assert.deepEqual([await w.onHand(bolt.id, thirdParty.id), await w.onHand(nut.id, quarantine.id)], [8, 3])
   assert.equal((await w.movements(kit.id)).length, 0)
+})
+
+test('[db] a gift card inside a refunded kit is neither offered nor booked; a kit of only gift cards books nothing', { skip }, async (t) => {
+  const w = await world(t)
+  const place = await w.warehouse()
+  const bolt = await w.product('BOLT')
+  const card = await w.product('CARD', { giftCard: true })
+  const kit = await w.product('KIT', { type: 'KIT' })
+  const cardsOnly = await w.product('CARDKIT', { type: 'KIT' })
+  await w.db.productComponent.createMany({ data: [{ productId: kit.id, componentId: bolt.id, qty: 4 }, { productId: kit.id, componentId: card.id, qty: 1 }, { productId: cardsOnly.id, componentId: card.id, qty: 1 }] })
+  await w.layer(bolt.id, place.id, 1, '1')
+  await w.layer(card.id, place.id, 1, '1')
+  const rec = await w.record([{ productId: kit.id, sku: kit.sku, ordered: 1 }, { productId: cardsOnly.id, sku: cardsOnly.sku, ordered: 1 }])
+  const [kitLine, cardLine] = rec.lines.map((line) => line.id)
+  const form = await w.booking.loadPrestartRefundBookingForm(w.db, rec.id, { showCosts: false })
+  assert.deepEqual(form!.lines.map((line) => [line.kind, line.items.map((item) => item.productId)]), [['kit', [bolt.id]], ['no_stock', []]])
+
+  const later = { lineId: cardLine, answer: 'LATER' }
+  const asPart = await w.book(rec.id, [{ lineId: kitLine, answer: 'CAME_BACK', items: [{ productId: card.id, warehouseId: place.id, quantity: '1' }] }, later])
+  assert.match(asPart.success ? 'booked' : asPart.error, /not part of this line/)
+  const booked = await w.book(rec.id, [{ lineId: kitLine, answer: 'CAME_BACK', items: [{ productId: bolt.id, warehouseId: place.id, quantity: '4' }] }, later])
+  assert.ok(booked.success, JSON.stringify(booked))
+  assert.deepEqual([(await w.movements(bolt.id)).length, (await w.movements(card.id)).length], [1, 0])
 })
 
 test('[db] a kit line shows which parts are booked, never a sum of them', { skip }, async (t) => {

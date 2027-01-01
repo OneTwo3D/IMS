@@ -7999,6 +7999,8 @@ model PrestartRefundLine {
   orderQuantityLimit Decimal? @map("order_quantity_limit") @db.Decimal(12, 4)
   /// The IMS product the line matched when the record was written. Null: not matched.
   productId        String?  @map("product_id")
+  /// The shop's id of the order line this refunds, when the refund names it (matches `SalesOrderLine.externalLineItemId`). Null: not named.
+  externalLineItemId Int?   @map("external_line_item_id")
   isGiftCard       Boolean  @default(false) @map("is_gift_card")
   isKit            Boolean  @default(false) @map("is_kit")
 

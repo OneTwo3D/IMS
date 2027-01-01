@@ -495,9 +495,12 @@ export async function isWcOrderDivergenceDetectionEnabled(): Promise<boolean> {
 
 type PlaceableLine = { id: string; externalLineItemId: number | null; sku: string | null; productId: string | null }
 
-/** The order line each line of a diverted refund's record gave back, by SKU, else by product. Null when one matches no shop line, or more than one. */
+/**
+ * The order line each line of a diverted refund's record gave back: the line the refund names, else (a refund that names none) the only line with its SKU,
+ * else with its product. Null when a named line is not on the order, or an unnamed one matches no shop line or more than one: a line is never guessed.
+ */
 function placeDivertedRefund(
-  refunded: ReadonlyArray<{ sku: string; productId: string | null; refundedQuantity: { toString(): string } }>,
+  refunded: ReadonlyArray<{ sku: string; productId: string | null; externalLineItemId: number | null; refundedQuantity: { toString(): string } }>,
   lines: ReadonlyArray<PlaceableLine>,
 ): Array<{ lineId: string; qty: Decimal }> | null {
   const shopLines = lines.filter((line) => line.externalLineItemId !== null)
@@ -505,7 +508,9 @@ function placeDivertedRefund(
   for (const row of refunded) {
     const wanted = row.sku.trim().toLowerCase()
     const bySku = wanted === '' ? [] : shopLines.filter((line) => (line.sku ?? '').trim().toLowerCase() === wanted)
-    const matched = bySku.length > 0 ? bySku : shopLines.filter((line) => row.productId !== null && line.productId === row.productId)
+    const matched = row.externalLineItemId !== null
+      ? shopLines.filter((line) => line.externalLineItemId === row.externalLineItemId)
+      : bySku.length > 0 ? bySku : shopLines.filter((line) => row.productId !== null && line.productId === row.productId)
     if (new Set(matched.map((line) => line.externalLineItemId)).size !== 1) return null
     placed.push({ lineId: matched[0]!.id, qty: toDecimal(row.refundedQuantity.toString()) })
   }
@@ -558,7 +563,7 @@ export async function surfaceWcOrderDivergence(orderId: string, wcOrder: WcFullO
     // lines cannot be placed on the order stays unrecorded here, so the comparison waits rather than report the refund as an edit.
     const diverted = await db.prestartRefund.findMany({
       where: { connector: 'woocommerce', externalOrderId: String(wcOrder.id), divertedAt: { not: null } },
-      select: { externalRefundId: true, lines: { select: { sku: true, productId: true, refundedQuantity: true } } },
+      select: { externalRefundId: true, lines: { select: { sku: true, productId: true, externalLineItemId: true, refundedQuantity: true } } },
     })
     for (const record of diverted) {
       const placed = placeDivertedRefund(record.lines, stored.lines)
