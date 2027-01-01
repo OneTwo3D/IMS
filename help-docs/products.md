@@ -66,12 +66,13 @@ The webshop refuses a product with a price of 0 unless the product is marked **S
 
 **Inventory > Translations** is where machine drafts of German, French and Spanish product texts are reviewed. It is there only while the webshop page and machine translation are both switched on, for people with the permission to edit products.
 
-- The list is ordered by product name and shows the SKU, the language, the number of findings and since when the draft waits. The flags narrow it to one language; **Sent back** shows the drafts that were set back to draft.
+- The list is ordered by product name and shows the SKU, the language, the number of findings and when the text last changed. Archived and Component products are not listed. The flags narrow it to one language; **Sent back** shows the drafts that were set back to draft.
 - A translation is shown with the English beside it. What the checks found is listed at the top and at each field. The checks cannot tell whether the meaning is right, so the whole text needs reading.
 - **Approve** accepts the draft, and where there are findings, only with the tick that they have been looked at. **Approving does not publish**: the page changes with **Publish** on the product's **Webshop** tab.
 - **Edit** changes the text. It then counts as typed by a person and no machine draft replaces it.
 - **Send back** sets it to draft. **Draft again** replaces the text with a new machine draft, after a confirmation, and is paid from the daily translation budget.
-- Proposed picture texts and download titles are written to the pictures only by an approval on this screen.
+- Proposed picture texts and download titles are written to the pictures only by an approval on this screen. What is typed over a proposal is asked about before **Send back** or **Draft again** would lose it.
+- At most two drafts are made by hand at the same time.
 
 ## Brands and attributes (switched off)
 
@@ -95,7 +96,7 @@ The product editor is built but switched off. While it is off, a product has no 
 - The webshop goes by the status a variation shows (see [Variations follow their parent](inventory.md#variations-follow-their-parent)), with one thing more: a variation set to **Component** under a **Draft** or **Archived** parent shows the parent's status and is still not shown or sold. The **Webshop** tab names this.
 - The product list's **Shop** column says **Not shown** for an archived product or a Component, whatever is published of it. Neither can be chosen as a new successor of a discontinued product; one already saved stays.
 - **Hide from the webshop** hides the page in every language until somebody shows it again. **Take off the page** removes one translation from the published page; the confirmation lists what else is published at the same time.
-- A machine draft in review is named as such under the language flags, with what its checks found and a link to the Translations screen (see below).
+- Under the language flags, a machine draft in review and any translation with findings of the checks or with proposed picture texts has a link to the Translations screen (see below), with what the checks found.
 - A downloaded file is kept as it was uploaded, with the data the file itself carries, such as its author and dates.
 - The **Webshop** tab is laid out in two columns (one on a narrow screen, publishing and languages first): the name, the address, the descriptions and **Product data** in the middle; languages, publishing, pictures, categories, tags and brand at the side. Each box opens and closes by its heading and stays as it was left in that browser; a closed box says what in it is not saved or refused.
 - **Product data** has the tabs **From the product tab** (to look at only, changed on the **Product** tab), **Search engines (SEO)** with a preview of the search result, **Specifications**, **Attributes**, **Downloads** and **When discontinued**.

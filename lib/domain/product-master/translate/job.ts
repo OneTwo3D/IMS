@@ -19,7 +19,7 @@ import { getTranslationConfig, translationSwitchesOn } from './settings'
 export const DEFAULT_DRAFTS_PER_RUN = 10
 /**
  * THE LONGEST A RUN TAKES: every call starts before RUN_MS is over and is cut off at it (draft.ts), so RUN_MS (240 s) plus the saving of one draft and of the failure record (database only,
- * seconds): below 300 s, and so below the 600 s a proxy in front of the route waits. No call starts with less than MIN_CALL_MS (90 s) left, so none starts after 150 s; how long a real call
+ * seconds): below the 300 s the shortest proxy set-up in front of the route waits (others wait 600 s). No call starts with less than MIN_CALL_MS (90 s) left, so none starts after 150 s; how long a real call
  * takes is not measured yet.
  *
  * A LOST LOCK is noticed between calls only, so up to one call (CALL_MS) late, and a second run may pay for the same draft in that time. Saving stays safe through the copy's version.

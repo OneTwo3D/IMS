@@ -204,13 +204,16 @@ export type DraftRequest = {
   expectedVersion?: number
 }
 
-/** One draft of one copy at a time, whoever asks: a second would pay for the same texts. Two copies that share a number only wait for each other. */
+/**
+ * One draft of one copy at a time, whoever asks: a second would pay for the same texts. The lock is tried once: two copies that happen to share a number refuse each other with `busy`.
+ * Whether it is still held is looked at before every call.
+ */
 export async function draftTranslation(request: DraftRequest): Promise<DraftResult> {
   const id = createHash('sha256').update(`${request.productId}:${request.locale}`).digest().readInt32BE(0)
   const lock = await acquirePinnedAdvisoryLockOrNull(id, PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE)
   if (!lock) return failure('busy', 'A draft of this translation is already being made.')
   try {
-    return await draftUnderLock(request)
+    return await draftUnderLock({ ...request, stop: () => lock.lost || (request.stop?.() ?? false) })
   } finally {
     await lock.release()
   }

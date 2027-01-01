@@ -6,6 +6,7 @@ import { config } from 'dotenv'
 import type { CopyFields } from '@/lib/domain/product-master/copy/types'
 import { PRODUCT_MASTER_GROUPS, type ProductMasterGroup } from '@/lib/domain/product-master/groups'
 import type { TranslateClient, TranslateRequest } from '@/lib/domain/product-master/translate/client'
+import type { ReviewRow } from '@/lib/domain/product-master/translate/review'
 import type { Role } from '@/lib/permissions'
 
 /**
@@ -73,13 +74,16 @@ test('the translation review actions', { skip }, async (t) => {
   mock.module('next/cache', { namedExports: { revalidatePath: () => {}, unstable_cache: (f: unknown) => f, revalidateTag: () => {} } })
   const real = await import('@/lib/domain/product-master/translate/client')
   let answer = client()
-  mock.module('@/lib/domain/product-master/translate/client', { namedExports: { ...real, createTranslateClient: () => (request: TranslateRequest) => answer(request) } })
+  const clientArgs: { timeoutMs?: number }[] = []
+  mock.module('@/lib/domain/product-master/translate/client', { namedExports: { ...real, createTranslateClient: (given: { timeoutMs?: number }) => (clientArgs.push(given), (request: TranslateRequest) => answer(request)) } })
   const { db } = await import('@/lib/db')
   const settings = await import('@/lib/settings-store')
   const { saveCopyDraft, setCopyState, saveImportedCopy } = await import('@/lib/domain/product-master/copy/service')
   const { draftTranslation } = await import('@/lib/domain/product-master/translate/draft')
   const actions = await import('@/app/actions/product-translations')
   const editorActions = await import('@/app/actions/product-master')
+  const { getProductEditor, saveProductCopyForReview } = await import('@/lib/domain/product-master/editor')
+  const { PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
 
   const RUN = `rv-${process.pid}-${randomUUID().slice(0, 8)}`.toLowerCase()
   state.userId = (await db.user.create({ data: { email: `${RUN}@example.test`, name: 'Reviewer', passwordHash: 'x' }, select: { id: true } })).id
@@ -174,18 +178,177 @@ test('the translation review actions', { skip }, async (t) => {
     for (const result of [await actions.approveTranslation(on), await actions.saveTranslation(on), await actions.sendTranslationBack(on), await actions.draftTranslationAgain(on)]) refused(result, 'invalid')
   })
 
+  /** This test's rows of every page of the list. */
+  const ofMine = async (input: { locale?: string; view?: string }) => {
+    const found: ReviewRow[] = []
+    for (let page = 1; ; page++) {
+      const list = ok(await actions.listTranslationReviews({ ...input, page }))
+      found.push(...list.rows.filter((row) => productIds.includes(row.productId)))
+      if (page >= list.pages) return found
+    }
+  }
+  const media = (productId: string, alt: string) => db.productMedia.create({
+    data: { productId, kind: 'image', storageKey: `p/${productId}/t/${randomUUID()}_01.png`, bytesSha256: randomUUID(), mime: 'image/png', bytes: 1, alt: { en: alt } }, select: { id: true },
+  }).then((row) => row.id)
+  const altOf = async (id: string) => (await db.productMedia.findUniqueOrThrow({ where: { id }, select: { alt: true } })).alt as Record<string, string>
+  /** A drafted product with one picture whose text is proposed and one whose draft is refused (an added address). */
+  const withPictures = async () => {
+    count += 1
+    const id = (await db.product.create({ data: { sku: `${RUN}-${count}`, name: `Stock name ${count}` }, select: { id: true } })).id
+    productIds.push(id)
+    assert.ok((await saveCopyDraft({ productId: id, locale: 'en', fields: fields({ slug: `${RUN}-${count}` }), expectedVersion: 0, userId: 'u1' })).ok)
+    assert.ok((await setCopyState({ productId: id, locale: 'en', to: 'APPROVED', expectedVersion: 1, userId: 'u1' })).ok)
+    const proposed = await media(id, 'The fitting from above')
+    const bad = await media(id, 'The fitting from below')
+    const drafted = await draftTranslation({ productId: id, locale: 'de', client: client((text) => (text.includes('below') ? `${text} evil.com` : `DE ${text}`)) })
+    assert.ok(drafted.ok, JSON.stringify(drafted))
+    state.calls = []
+    return { id, proposed, bad }
+  }
+  const mediaFindings = async (id: string) => ((await copy(id)).findings as { mediaId?: string }[] | null ?? []).filter((finding) => finding.mediaId).length
+
+  await t.test('the findings of picture texts live as long as their proposal, and never refuse a person’s own text', async () => {
+    const { id, proposed, bad } = await withPictures()
+    const review = await read(id)
+    assert.deepEqual(review.proposals.map((each) => each.mediaId), [proposed])
+    assert.deepEqual(review.refused.map((each) => each.mediaId), [bad])
+    assert.equal(await mediaFindings(id), 1)
+    const on = await ref(id)
+    ok(await actions.approveTranslation({ ...on, acceptFindings: true, mediaTexts: review.proposals.map(({ mediaId, field, text }) => ({ mediaId, field, text: `${text}!` })) }))
+    assert.equal((await altOf(proposed)).de, 'DE The fitting from above!')
+    assert.equal((await altOf(bad)).de, undefined)
+    assert.equal((await copy(id)).mediaTexts, null)
+    assert.equal(await mediaFindings(id), 0, 'the proposals are gone, and so are their findings')
+    // Later somebody edits the text and approves it in the editor: no tick is asked for.
+    const stored = await ref(id)
+    ok(await actions.saveTranslation({ ...stored, fields: { ...stored.fields, name: 'Von Hand' } }))
+    ok(await editorActions.approveCopy(await ref(id)))
+  })
+
+  await t.test('a person’s write keeps only the findings whose proposal is still on the copy, and an approval in the editor leaves the proposals', async () => {
+    const { id, proposed } = await withPictures()
+    // A proposal with a finding of its own, beside the one that was refused.
+    const findings = (await copy(id)).findings as object[]
+    await db.productCopy.update({ where: { productId_locale: { productId: id, locale: 'de' } }, data: { findings: [...findings, { field: 'alt', mediaId: proposed, code: 'length_ratio', detail: 'kept' }] } })
+    assert.equal(await mediaFindings(id), 2)
+    const on = await ref(id)
+    ok(await actions.saveTranslation({ ...on, fields: { ...on.fields, name: 'Von Hand' } }))
+    assert.deepEqual(((await copy(id)).findings as { mediaId?: string }[]).map((finding) => finding.mediaId), [proposed])
+    // The person's text is approved in the editor although a finding of a proposal stands; the proposals stay.
+    ok(await editorActions.approveCopy(await ref(id)))
+    assert.equal(((await copy(id)).mediaTexts as unknown[]).length, 1)
+    assert.equal((await altOf(proposed)).de, undefined)
+    const read = await getProductEditor(id)
+    assert.ok(read.ok)
+    assert.equal(read.value.copies.de!.proposedTexts, 1)
+    assert.equal(read.value.copies.en!.proposedTexts, 0)
+  })
+
+  await t.test('with translation switched off the editor approves a draft with findings', async () => {
+    const id = await product({}, (text) => `${text} evil.com`)
+    const on = await ref(id)
+    await set('product_translation_enabled', 'false')
+    ok(await editorActions.approveCopy(on))
+  })
+
+  await t.test('save and sending to review are one step: where the second fails nothing is saved', async () => {
+    const id = await product()
+    const on = await ref(id)
+    const before = await copy(id)
+    const args = { ...on, fields: { ...on.fields, name: 'Verloren' }, userId: state.userId }
+    const refusedSubmit = await saveProductCopyForReview(args, { submit: async () => ({ ok: false, code: 'conflict', message: 'Moved on.' }) })
+    refused(refusedSubmit, 'conflict')
+    await assert.rejects(saveProductCopyForReview(args, { submit: async () => { throw new Error('gone') } }), /gone/)
+    assert.deepEqual(await copy(id), before)
+    assert.equal((await entries(id)).length, 0)
+  })
+
+  await t.test('a save that changes nothing: a sent-back draft goes to review, an approved text stays approved', async () => {
+    const id = await product()
+    ok(await actions.sendTranslationBack(await ref(id)))
+    assert.equal(ok(await actions.saveTranslation(await ref(id))).state, 'IN_REVIEW')
+    ok(await actions.approveTranslation(await ref(id)))
+    assert.equal(ok(await actions.saveTranslation(await ref(id))).state, 'APPROVED')
+    assert.equal((await copy(id)).state, 'APPROVED')
+  })
+
+  await t.test('the list: products of one name by SKU, no product the webshop does not show, and when the copy last changed', async () => {
+    const name = `${RUN} Twin`
+    const first = await product({ name })
+    const second = await product({ name })
+    const archived = await product({ name })
+    await db.product.update({ where: { id: archived }, data: { lifecycleStatus: 'ARCHIVED' } })
+    const rows = (await ofMine({})).filter((row) => row.name === name)
+    assert.deepEqual(rows.map((row) => row.productId), [first, second].sort((a, b) => rows.find((row) => row.productId === a)!.sku.localeCompare(rows.find((row) => row.productId === b)!.sku)))
+    assert.deepEqual(rows.map((row) => row.sku), rows.map((row) => row.sku).sort((a, b) => a.localeCompare(b)))
+    assert.equal(rows.find((row) => row.productId === first)!.changedAt, (await copy(first)).updatedAt.toISOString())
+  })
+
+  await t.test('draft again is refused for a product the webshop does not show, before any call', async () => {
+    const id = await product()
+    const on = await ref(id)
+    await db.product.update({ where: { id }, data: { lifecycleStatus: 'ARCHIVED' } })
+    assert.match(refused(await actions.draftTranslationAgain(on), 'not_found').message, /Archived or Component/)
+    assert.equal(state.calls.length, 0)
+  })
+
+  await t.test('draft again: one call may take 120 s, and no call starts with less than 90 s of the 240 s left', async () => {
+    const id = await product()
+    const on = await ref(id)
+    const real = Date.now
+    let passed = 0
+    const clock = mock.method(Date, 'now', () => real() + passed)
+    try {
+      // The first answer adds an address, so the part is asked again: 160 s later, when less than 90 s are left.
+      answer = async (request) => {
+        passed = 160_000
+        return client((text) => `${text} evil.com`)(request)
+      }
+      refused(await actions.draftTranslationAgain(on), 'stopped')
+    } finally {
+      clock.mock.restore()
+    }
+    assert.equal(state.calls.length, 1)
+    assert.equal(clientArgs.at(-1)!.timeoutMs, 120_000)
+    assert.ok(state.calls[0]!.timeoutMs! <= 240_000)
+  })
+
+  await t.test('at most two drafts at once are made by hand', async () => {
+    const refs = []
+    for (let n = 0; n < 3; n++) refs.push(await ref(await product()))
+    let release = () => {}
+    state.gate = new Promise((resolve) => { release = resolve })
+    const running = [actions.draftTranslationAgain(refs[0]!), actions.draftTranslationAgain(refs[1]!)]
+    while (state.calls.length < 2) await new Promise((resolve) => setTimeout(resolve, 10))
+    // Let go on a timer as well: where the third is let through it waits for the same answer.
+    const timer = setTimeout(release, 5000)
+    const third = await actions.draftTranslationAgain(refs[2]!)
+    clearTimeout(timer)
+    release()
+    assert.match(refused(third, 'busy').message, /Two drafts/)
+    for (const result of await Promise.all(running)) ok(result)
+    assert.equal(state.calls.length, 2)
+    ok(await actions.draftTranslationAgain(refs[2]!))
+  })
+
+  await t.test('a draft whose hold on the copy is lost makes no further call', async () => {
+    const id = await product()
+    const on = await ref(id)
+    const before = await copy(id)
+    answer = async (request) => {
+      await db.$executeRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = ${PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE}::bigint::oid AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      return client((text) => `${text} evil.com`)(request)
+    }
+    refused(await actions.draftTranslationAgain(on), 'stopped')
+    assert.equal(state.calls.length, 1)
+    assert.deepEqual(await copy(id), before)
+  })
+
   await t.test('the list: in review, by English name then SKU, by language, no translated text, with the number of findings', async () => {
     const b = await product({ name: `${RUN} Bravo` })
     const a = await product({ name: `${RUN} Alpha` }, (text) => `${text} evil.com`)
-    const ofMine = async (input: { locale?: string; view?: string }) => {
-      const found: { productId: string; name: string; findings: number; locale: string }[] = []
-      for (let page = 1; ; page++) {
-        const list = ok(await actions.listTranslationReviews({ ...input, page }))
-        found.push(...list.rows.filter((row) => productIds.includes(row.productId) && row.name.startsWith(RUN)))
-        if (page >= list.pages) return found
-      }
-    }
-    const rows = await ofMine({})
+    const rows = (await ofMine({})).filter((row) => row.name.startsWith(RUN))
     assert.deepEqual(rows.map((row) => row.productId).filter((id) => id === a || id === b), [a, b])
     assert.equal(rows.find((row) => row.productId === b)!.findings, 0)
     assert.ok(rows.find((row) => row.productId === a)!.findings > 0)
@@ -260,7 +423,7 @@ test('the translation review actions', { skip }, async (t) => {
     refused(await actions.sendTranslationBack(on), 'conflict')
     assert.equal((await entries(id)).length, 1)
     const list = ok(await actions.listTranslationReviews({ view: 'sent_back' }))
-    assert.ok(list.total >= 1)
+    assert.ok((await ofMine({ view: 'sent_back' })).some((row) => row.productId === id), 'this product is in the list of the sent back')
     answer = client((text) => text.replace(/^(?:⟦\d+⟧)*/u, (start) => `${start}NEU `))
     ok(await actions.draftTranslationAgain(await ref(id)))
     const stored = await copy(id)

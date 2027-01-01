@@ -1,5 +1,5 @@
 import { WEBSHOP_STATUS_NOT_HIDDEN } from '@/lib/products/lifecycle'
-import { compareText } from '@/lib/ui/by-product-name'
+import { compareNameSkuId } from '@/lib/ui/by-product-name'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { sanitiseDescriptionHtml } from '../copy/sanitise'
@@ -18,12 +18,15 @@ import type { QaFinding } from './qa'
 
 export type ReviewView = 'in_review' | 'sent_back'
 export const REVIEW_PAGE_SIZE = 50
-/** A draft a person asks for: as long as a run of the job, so that the request ends within the 600 s a proxy waits. No call starts with less than 90 s of it left. */
+/** A draft a person asks for: as long as a run of the job, so that the request ends within the 300 s the shortest proxy set-up waits. No call starts with less than 90 s of it left. */
 export const DRAFT_AGAIN_MS = 4 * 60_000
 const CALL_MS = 120_000
+/** Drafts asked for by hand at once, in this process: each holds a lock connection for its whole length, and the pool of those is shared. */
+const HAND_DRAFTS = 2
+let byHand = 0
 
 /** One row of the list. English only: the translated text is shown where a copy is opened. */
-export type ReviewRow = { productId: string; locale: TargetLocale; sku: string; name: string; findings: number; waitingSince: string }
+export type ReviewRow = { productId: string; locale: TargetLocale; sku: string; name: string; findings: number; changedAt: string }
 export type ReviewList = { rows: ReviewRow[]; total: number; page: number; pages: number }
 
 export async function listTranslationReviews({ locale, view = 'in_review', page = 1 }: { locale?: TargetLocale | null; view?: ReviewView; page?: number }): Promise<ReviewList> {
@@ -39,7 +42,8 @@ export async function listTranslationReviews({ locale, view = 'in_review', page 
   const named = found
     .map((copy) => ({ copy, name: copy.product.copies[0]?.name ?? copy.product.name }))
     // The product's name as the other lists sort it, then the SKU, then the language.
-    .sort((a, b) => compareText(a.name, b.name) || a.copy.product.sku.localeCompare(b.copy.product.sku) || TARGET_LOCALES.indexOf(a.copy.locale as TargetLocale) - TARGET_LOCALES.indexOf(b.copy.locale as TargetLocale))
+    .map((row) => ({ ...row, sku: row.copy.product.sku, id: `${row.copy.productId} ${TARGET_LOCALES.indexOf(row.copy.locale as TargetLocale)}` }))
+    .sort(compareNameSkuId)
   const pages = Math.max(1, Math.ceil(named.length / REVIEW_PAGE_SIZE))
   const at = Math.min(Math.max(1, Math.trunc(page) || 1), pages)
   const shown = named.slice((at - 1) * REVIEW_PAGE_SIZE, at * REVIEW_PAGE_SIZE)
@@ -48,7 +52,7 @@ export async function listTranslationReviews({ locale, view = 'in_review', page 
       .map((row) => [row.id, ((row.findings ?? []) as unknown[]).length]),
   )
   return {
-    rows: shown.map(({ copy, name }) => ({ productId: copy.productId, locale: copy.locale as TargetLocale, sku: copy.product.sku, name, findings: findings.get(copy.id) ?? 0, waitingSince: copy.updatedAt.toISOString() })),
+    rows: shown.map(({ copy, name }) => ({ productId: copy.productId, locale: copy.locale as TargetLocale, sku: copy.product.sku, name, findings: findings.get(copy.id) ?? 0, changedAt: copy.updatedAt.toISOString() })),
     total: named.length,
     page: at,
     pages,
@@ -56,6 +60,7 @@ export async function listTranslationReviews({ locale, view = 'in_review', page 
 }
 
 export type ReviewProposal = ProposedMediaText & { name: string; thumb: string | null }
+export type ReviewRefused = { mediaId: string; field: 'alt' | 'title'; name: string; thumb: string | null }
 export type TranslationReview = {
   editor: ProductEditor
   locale: TargetLocale
@@ -63,6 +68,8 @@ export type TranslationReview = {
   published: CopyFields | null
   /** The proposed texts an approval would write now. */
   proposals: ReviewProposal[]
+  /** The pictures and downloads whose text the checks found something in and no proposal is there for. */
+  refused: ReviewRefused[]
   /** Why no machine draft replaces this copy, as a sentence; null where "draft again" can. */
   held: string | null
 }
@@ -79,6 +86,8 @@ function heldBecause(copy: { lockedByPerson: boolean; editedHere: boolean; origi
 
 /** The smallest stored copy of a picture, by the route that serves it to staff (as the editor's boxes do). */
 const thumbnailOf = (media: { id: string; width: number | null }): string => `/api/product-media/${encodeURIComponent(media.id)}${(media.width ?? 0) >= 320 ? '?width=320' : ''}`
+
+const shownAs = (row: { id: string; kind: string; storageKey: string; width: number | null }) => ({ name: row.storageKey.slice(row.storageKey.lastIndexOf('/') + 1), thumb: row.kind === 'image' ? thumbnailOf(row) : null })
 
 const shownHtml = (html: string | null): string | null => (html === null ? null : sanitiseDescriptionHtml(html))
 
@@ -97,8 +106,16 @@ export async function getTranslationReview(productId: string, locale: TargetLoca
     const texts = row?.[proposal.field] as Partial<Record<string, string>> | undefined
     // As writeMediaTexts judges it: the language still has none, and the English one is the one the proposal was made from.
     if (!row || texts?.[locale] || texts?.[SOURCE_LOCALE] !== proposal.source) return []
-    return [{ ...proposal, name: row.storageKey.slice(row.storageKey.lastIndexOf('/') + 1), thumb: row.kind === 'image' ? thumbnailOf(row) : null }]
+    return [{ ...proposal, ...shownAs(row) }]
   })
+  const listed = new Set(proposals.map((each) => `${each.mediaId} ${each.field}`))
+  const refused: ReviewRefused[] = []
+  for (const finding of (copy.findings ?? []) as QaFinding[]) {
+    const row = finding.mediaId ? media.find((each) => each.id === finding.mediaId) : undefined
+    if (!row || (finding.field !== 'alt' && finding.field !== 'title') || listed.has(`${row.id} ${finding.field}`)) continue
+    listed.add(`${row.id} ${finding.field}`)
+    refused.push({ mediaId: row.id, field: finding.field, ...shownAs(row) })
+  }
   return {
     ok: true,
     value: {
@@ -106,6 +123,7 @@ export async function getTranslationReview(productId: string, locale: TargetLoca
       locale,
       published: published && { ...published, shortDescription: shownHtml(published.shortDescription), description: shownHtml(published.description) },
       proposals,
+      refused,
       held: heldBecause(copy),
     },
   }
@@ -127,7 +145,7 @@ export const DRAFT_AGAIN_REFUSALS: Readonly<Record<DraftFailureCode, string>> = 
   conflict: 'The copy has changed since it was opened. Nothing was saved.',
   budget_spent: 'The translation budget of today does not hold this draft.',
   model_error: 'The translation service gave no usable answer. The text is as it was.',
-  stopped: 'The draft took too long and was stopped. The text is as it was; what was already paid for is remembered for the next draft.',
+  stopped: 'The draft was stopped before it was finished: it took too long, or its hold on the copy was lost. The text is as it was; what was already paid for is remembered for the next draft.',
 }
 const TOO_LARGE = 'This product costs more in one call than the whole budget of a day, so it cannot be drafted with that budget.'
 
@@ -138,6 +156,10 @@ export async function draftTranslationAgain(args: { productId: string; locale: T
   if (!copy) return { ok: false, code: 'not_found', message: DRAFT_AGAIN_REFUSALS.not_found }
   const held = heldBecause(copy)
   if (held) return { ok: false, code: 'locked', message: held }
+  // As the list: a product the webshop does not show by its status is not paid for.
+  if ((await db.product.count({ where: { AND: [{ id: productId }, WEBSHOP_STATUS_NOT_HIDDEN] } })) === 0) {
+    return { ok: false, code: 'not_found', message: 'This product is Archived or Component, so the webshop does not show it and no draft is made.' }
+  }
   const configured = await getTranslationConfig()
   if (!configured.ok) {
     const code = configured.unreadable ? 'settings_unreadable' : 'not_configured'
@@ -145,7 +167,14 @@ export async function draftTranslationAgain(args: { productId: string; locale: T
   }
   const { config } = configured
   const client = createTranslateClient({ apiKey: config.apiKey, model: config.model, timeoutMs: CALL_MS })
-  const result = await draftTranslation({ productId, locale, client, config, fresh: true, asked: true, expectedVersion, deadline: Date.now() + DRAFT_AGAIN_MS })
+  if (byHand >= HAND_DRAFTS) return { ok: false, code: 'busy', message: 'Two drafts are already being made by hand. This one can be started once one of them has finished.' }
+  byHand += 1
+  let result
+  try {
+    result = await draftTranslation({ productId, locale, client, config, fresh: true, asked: true, expectedVersion, deadline: Date.now() + DRAFT_AGAIN_MS })
+  } finally {
+    byHand -= 1
+  }
   if (!result.ok) return { ok: false, code: result.code, message: result.tooLarge ? TOO_LARGE : DRAFT_AGAIN_REFUSALS[result.code] }
   const [product, saved] = await Promise.all([
     db.product.findUnique({ where: { id: productId }, select: { sku: true } }),

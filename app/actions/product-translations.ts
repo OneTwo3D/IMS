@@ -5,7 +5,7 @@ import { revalidatePath } from 'next/cache'
 import { requirePermission } from '@/lib/auth/server'
 import { db } from '@/lib/db'
 import type { ApprovedMediaText, CopyFields, CopyResult, ProductCopyView } from '@/lib/domain/product-master/copy/types'
-import { approveProductCopy, returnCopyToDraft, saveProductCopy, submitProductCopy } from '@/lib/domain/product-master/editor'
+import { approveProductCopy, returnCopyToDraft, saveProductCopyForReview } from '@/lib/domain/product-master/editor'
 import type { SeoFinding } from '@/lib/domain/product-master/seo/checks'
 import { TARGET_LOCALES, type TargetLocale } from '@/lib/domain/product-master/translate/glossary'
 import {
@@ -59,15 +59,9 @@ export async function approveTranslation(input: CopyRef & { sourceHash: string |
   return change(await userOf(), input, (copy) => approveProductCopy({ ...copy, sourceHash: input?.sourceHash ?? null, acceptFindings: input?.acceptFindings === true, mediaTexts }))
 }
 
-/** A person's own edit, saved as the editor saves it (which locks the copy), and sent on to review so that it stays on this screen. */
+/** A person's own edit, saved as the editor saves it (which locks the copy) and sent on to review in one step, so that it stays on this screen. */
 export async function saveTranslation(input: CopyRef & { fields: CopyFields; sourceHash: string | null }): Promise<CopyResult<ProductCopyView>> {
-  return change(await userOf(), input, async (copy): Promise<CopyResult<ProductCopyView>> => {
-    const saved = await saveProductCopy({ ...copy, fields: input?.fields, sourceHash: input?.sourceHash ?? null })
-    if (!saved.ok || saved.value.version === copy.expectedVersion) return saved
-    const sent = await submitProductCopy({ productId: copy.productId, locale: copy.locale, expectedVersion: saved.value.version, userId: copy.userId })
-    // The text is saved whatever came of sending it on: the answer is the saved copy, and the page is read anew.
-    return sent.ok ? sent : saved
-  })
+  return change(await userOf(), input, (copy) => saveProductCopyForReview({ ...copy, fields: input?.fields, sourceHash: input?.sourceHash ?? null }))
 }
 
 export async function sendTranslationBack(input: CopyRef): Promise<CopyResult<ProductCopyView>> {

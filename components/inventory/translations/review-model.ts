@@ -46,17 +46,20 @@ export function reviewFields({ english, draft, published, changedSourceFields, f
   })
 }
 
+/** While fields are edited, the address stands in the block of the name and every search field in one block. */
+const EDITED_IN: Partial<Record<string, string>> = { slug: 'name', 'seo.description': 'seo.titleOverride' }
+
 export type ListedFinding = { key: string; href: string; where: string; detail: string }
 
 /** Every finding together, each with where it is and what its jump link goes to. */
-export function listedFindings(findings: readonly QaFinding[], pictures: readonly { mediaId: string; name: string }[]): ListedFinding[] {
+export function listedFindings(findings: readonly QaFinding[], pictures: readonly { mediaId: string; name: string }[], editing = false): ListedFinding[] {
   return findings.map((finding, index) => {
     const picture = finding.mediaId ? pictures.find((each) => each.mediaId === finding.mediaId) : null
     const where = finding.mediaId
       ? `${finding.field === 'title' ? 'Download title' : 'Picture text'}${picture ? ` of ${picture.name}` : ''}`
       : `${FIELD_LABELS[finding.field] ?? finding.field}${finding.row ? `, row ${finding.row}` : ''}`
     // A proposal that was refused has no box of its own: its link goes to the block of the proposals.
-    const target = finding.mediaId ? (picture ? `review-media-${finding.mediaId}` : 'review-media') : fieldId(finding.field)
+    const target = finding.mediaId ? (picture ? `review-media-${finding.mediaId}` : 'review-media') : fieldId(editing ? EDITED_IN[finding.field] ?? finding.field : finding.field)
     return { key: `${index} ${finding.code}`, href: `#${target}`, where, detail: finding.detail }
   })
 }
@@ -88,3 +91,25 @@ export function screenAddress(filter: ListFilter, open?: Listed): string {
 }
 
 export const languageName = (locale: ShopLocale): string => LANGUAGE_NAMES[locale]
+
+/** A picture text the person has typed: `over` is the proposal it was typed over, `name` what its box was labelled. */
+export type TypedText = { text: string; over: string; name: string }
+export type OutdatedText = { key: string; text: string; name: string; proposal: string | null }
+
+/**
+ * WHAT IS TYPED AGAINST WHAT IS PROPOSED NOW. Typed over the proposal that is still there: it is what the box holds and what an approval sends. Typed over a proposal that has changed or
+ * gone (`proposal` null): shown apart, for the person to use or drop, and never laid over the new one.
+ */
+export function typedPictureTexts(typed: Readonly<Record<string, TypedText>>, proposals: readonly { mediaId: string; field: string; text: string }[]): { current: Record<string, string>; outdated: OutdatedText[]; names: string[] } {
+  const proposed = new Map(proposals.map((each) => [`${each.mediaId} ${each.field}`, each.text]))
+  const current: Record<string, string> = {}
+  const outdated: OutdatedText[] = []
+  for (const [key, entry] of Object.entries(typed)) {
+    if (proposed.get(key) === entry.over) current[key] = entry.text
+    else outdated.push({ key, text: entry.text, name: entry.name, proposal: proposed.get(key) ?? null })
+  }
+  return { current, outdated, names: Object.values(typed).map((entry) => entry.name) }
+}
+
+/** Whether the screen reads again after a refusal (`code`) or after no answer at all: the server may have moved on. */
+export const readsAgain = (code?: string): boolean => code === undefined || ['conflict', 'findings_open', 'busy', 'stopped'].includes(code)

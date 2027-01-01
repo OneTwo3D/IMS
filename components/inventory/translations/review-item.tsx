@@ -26,9 +26,9 @@ import { SOURCE_LOCALE, type CopyFields } from '@/lib/domain/product-master/copy
 import type { QaFinding } from '@/lib/domain/product-master/translate/qa'
 import type { TranslationReview } from '@/lib/domain/product-master/translate/review'
 
-import { fieldId, fieldLabel, listedFindings, reviewFields, type ReviewField, type ReviewFieldKey } from './review-model'
+import { fieldId, fieldLabel, listedFindings, readsAgain, reviewFields, typedPictureTexts, type ReviewField, type ReviewFieldKey, type TypedText } from './review-model'
 
-const NO_ANSWER = 'The action did not get an answer, and what is typed here is still here. Where you have been signed out, signing in again in another tab and repeating it here works.'
+const NO_ANSWER = 'The action did not get an answer in time, and what is typed here is still here. It may still finish on the server; the page has been read again. Where you have been signed out, signing in again in another tab and repeating it here works.'
 
 /** As the editor's text field draws a formatted text. */
 const FORMATTED = 'leading-relaxed [&_a]:underline [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold [&_h4]:font-semibold [&_img]:max-w-full [&_ol]:list-decimal [&_ol]:pl-6 [&_p]:my-2 [&_table]:border-collapse [&_td]:border [&_td]:px-2 [&_th]:border [&_th]:px-2 [&_ul]:list-disc [&_ul]:pl-6'
@@ -79,7 +79,7 @@ function Found({ findings }: { findings: readonly QaFinding[] }) {
 /** ONE TRANSLATION: the English beside the draft, what the checks found, and what can be done with it. */
 export function ReviewItem({ review, onDone }: { review: TranslationReview; onDone: (said: string) => void }) {
   const router = useRouter()
-  const { editor, locale, published, proposals, held } = review
+  const { editor, locale, published, proposals, refused, held } = review
   const productId = editor.product.id
   const copy = editor.copies[locale]!
   const english = editor.copies[SOURCE_LOCALE]
@@ -88,7 +88,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
   const [draft, setDraft] = useState<Draft | undefined>(undefined)
   const [editing, setEditing] = useState(false)
   /** What is typed into a proposed picture text, by picture and kind. */
-  const [typed, setTyped] = useState<Record<string, string>>({})
+  const [typed, setTyped] = useState<Record<string, TypedText>>({})
   /** The version whose findings the person has ticked as looked at. */
   const [accepted, setAccepted] = useState<number | null>(null)
   const [pending, startTransition] = useTransition()
@@ -96,7 +96,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
   const busy = useRef(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [asking, setAsking] = useState(false)
+  const [asking, setAsking] = useState<'draft' | 'back' | null>(null)
 
   const inConflict = conflicting(draft, copy)
   const fields = draft?.fields ?? fieldsOfCopy(copy)
@@ -105,7 +105,8 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
 
   const textPictures = editor.media.items.filter((item) => item.kind === 'image')
   const rows = english ? reviewFields({ english, draft: copy, published, changedSourceFields: copy.stale ? copy.changedSourceFields : [], findings: copy.findings }) : []
-  const findings = listedFindings(copy.findings, proposals)
+  const findings = listedFindings(copy.findings, [...proposals, ...refused], editing)
+  const pictureTexts = typedPictureTexts(typed, proposals)
   const open = copy.findings.length > 0
   const approved = copy.state === 'APPROVED'
   const warning = approveWarning(editor, locale)
@@ -124,11 +125,12 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
         if (result.ok) done(result.value)
         else {
           setError(result.code === 'invalid' ? plainRefusal(result.message) : result.message)
-          // The data moved under the screen: it is read again, and what is typed stays.
-          if (result.code === 'conflict' || result.code === 'findings_open') router.refresh()
+          // The data may have moved under the screen: it is read again, and what is typed stays.
+          if (readsAgain(result.code)) router.refresh()
         }
       } catch {
         setError(NO_ANSWER)
+        router.refresh()
       } finally {
         busy.current = false
         setRunning(null)
@@ -141,7 +143,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
     'approve',
     () => approveTranslation({
       ...at, sourceHash: copy.currentSourceHash, acceptFindings: open && accepted === copy.version,
-      mediaTexts: proposals.map(({ mediaId, field, text }) => ({ mediaId, field, text: typed[proposalKey(mediaId, field)] ?? text })),
+      mediaTexts: proposals.map(({ mediaId, field, text }) => ({ mediaId, field, text: pictureTexts.current[proposalKey(mediaId, field)] ?? text })),
     }),
     () => {
       setTyped({})
@@ -161,10 +163,10 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
   })
   const save = () => {
     if (!draft || inConflict) return
-    run('save', () => saveTranslation({ productId, locale, expectedVersion: draft.baseVersion, fields: draft.fields, sourceHash: draft.sourceHash }), () => {
+    run('save', () => saveTranslation({ productId, locale, expectedVersion: draft.baseVersion, fields: draft.fields, sourceHash: draft.sourceHash }), (saved) => {
       setDraft(undefined)
       setEditing(false)
-      setMessage('Saved as your own text. It waits here for approval.')
+      setMessage(saved.state === 'APPROVED' ? 'Nothing had changed; the text stays approved.' : 'Saved as your own text. It waits here for approval.')
     })
   }
   const edit = (next: CopyFields) => setDraft((current) => draftAfter(current, copy, english, next))
@@ -172,8 +174,8 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
 
   /** The right-hand side of a field while it is edited. */
   function editorOf(field: ReviewFieldKey): ReactNode {
-    if (field === 'name' || field === 'slug') return <NameAndAddress {...section} shopHost={editor.shopHost} />
-    if (field === 'specs') return <SectionSpecs {...section} />
+    if (field === 'name' || field === 'slug') return <NameAndAddress {...section} shopHost={editor.shopHost} narrow />
+    if (field === 'specs') return <SectionSpecs {...section} narrow />
     if (field === 'shortDescription' || field === 'description') {
       const label = field === 'description' ? 'Product description' : 'Product short description'
       const pictures = textPictures.map((item) => ({ id: item.id, name: item.name, alt: item.alt[locale] ?? '', thumb: thumbnail(item), src: item.publicUrl }))
@@ -252,15 +254,29 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
       {editing && english ? (
         <section id={fieldId('seo.titleOverride')} tabIndex={-1} aria-label="Search engines (SEO)" className="space-y-2 rounded-lg border bg-card p-3">
           <h3 className="text-sm font-semibold">Search engines (SEO)</h3>
-          <Pair language={language} english={<div className="space-y-2"><Value field="seo.titleOverride" fields={english} lang="en" /><Value field="seo.description" fields={english} lang="en" /></div>} other={editorOf('seo.titleOverride')} />
+          <Pair
+            language={language}
+            english={(
+              <dl className="space-y-2">
+                {(['seo.titleOverride', 'seo.description'] as const).map((field) => <div key={field}><dt className="text-xs font-medium">{fieldLabel(field)}</dt><dd><Value field={field} fields={english} lang="en" /></dd></div>)}
+              </dl>
+            )}
+            other={editorOf('seo.titleOverride')}
+          />
           <Found findings={searchRows.flatMap((row) => row.findings)} />
         </section>
       ) : null}
 
-      {proposals.length > 0 || copy.findings.some((finding) => finding.mediaId) ? (
+      {editing ? (
+        <p className="text-sm text-muted-foreground">
+          A field that is empty in both languages is not shown here. The <Link className="underline" href={`/inventory/${productId}/editor`}>Webshop tab of the product</Link> has every field.
+        </p>
+      ) : null}
+
+      {proposals.length > 0 || refused.length > 0 || pictureTexts.outdated.length > 0 || copy.findings.some((finding) => finding.mediaId) ? (
         <section id="review-media" tabIndex={-1} aria-labelledby="review-media-title" className="space-y-3 rounded-lg border bg-card p-3">
           <h3 id="review-media-title" className="text-sm font-semibold">Picture texts and download titles</h3>
-          <p className="text-sm text-muted-foreground">Proposed with this draft. An approval on this screen writes them to the pictures; an emptied box is not written.</p>
+          <p className="text-sm text-muted-foreground">Proposed with this draft. An approval on this screen writes each to its picture or download where that still has no text; an emptied box is not written.</p>
           <ul className="space-y-3">
             {proposals.map((proposal) => {
               const key = proposalKey(proposal.mediaId, proposal.field)
@@ -275,8 +291,8 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
                     <p className="wrap-anywhere"><span className="text-muted-foreground">English:</span> <span lang="en">{proposal.source}</span></p>
                     <label className="block">
                       <span className="wrap-anywhere">{label}</span>
-                      <Input lang={locale} className="mt-1" maxLength={500} value={typed[key] ?? proposal.text} disabled={approved} onChange={(event) => setTyped((current) => {
-                        const next = { ...current, [key]: event.target.value }
+                      <Input lang={locale} className="mt-1" maxLength={500} value={pictureTexts.current[key] ?? proposal.text} disabled={approved || pending || pictureTexts.outdated.some((each) => each.key === key)} onChange={(event) => setTyped((current) => {
+                        const next = { ...current, [key]: { text: event.target.value, over: proposal.text, name: label } }
                         if (event.target.value === proposal.text) delete next[key]
                         return next
                       })} />
@@ -286,7 +302,39 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
                 </li>
               )
             })}
+            {refused.map((each) => (
+              <li key={`${each.mediaId} ${each.field}`} id={`review-media-${each.mediaId}`} tabIndex={-1} className="flex flex-wrap items-start gap-3">
+                {each.thumb ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={each.thumb} alt="" width={64} height={64} className="h-16 w-16 shrink-0 rounded border bg-muted object-contain" />
+                ) : null}
+                <div className="min-w-0 flex-1 basis-64 space-y-1 text-sm">
+                  <p className="wrap-anywhere">{language} {each.field === 'alt' ? 'alt text' : 'title'} of {each.name}</p>
+                  <p className="text-muted-foreground">No text is proposed for it.</p>
+                  <Found findings={copy.findings.filter((finding) => finding.mediaId === each.mediaId)} />
+                </div>
+              </li>
+            ))}
           </ul>
+          {pictureTexts.outdated.length > 0 ? (
+            <ul role="alert" className="space-y-2 rounded-md border bg-warning-soft p-3 text-sm text-warning-ink">
+              {pictureTexts.outdated.map((each) => (
+                <li key={each.key} className="space-y-1">
+                  <p className="wrap-anywhere">
+                    {each.name}: <q lang={locale}>{each.text}</q> was typed over a proposal that has {each.proposal === null ? 'gone' : 'changed'}. It is not applied, and approval waits until it is used or dropped.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {each.proposal === null ? null : <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => setTyped((current) => ({ ...current, [each.key]: { text: each.text, over: each.proposal!, name: each.name } }))}>Use what was typed</Button>}
+                    <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => setTyped((current) => {
+                      const next = { ...current }
+                      delete next[each.key]
+                      return next
+                    })}>Drop what was typed</Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </section>
       ) : null}
 
@@ -300,7 +348,7 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
         {warning && !approved ? <p id="approve-warning" className="text-sm">{warning}</p> : null}
         <div className="flex flex-wrap gap-2">
           {approved ? null : (
-            <Button type="button" disabled={pending || editing || !english || (open && accepted !== copy.version)} aria-describedby={warning ? 'approve-warning' : undefined} onClick={approve}>
+            <Button type="button" disabled={pending || editing || !english || pictureTexts.outdated.length > 0 || (open && accepted !== copy.version)} aria-describedby={warning ? 'approve-warning' : undefined} onClick={approve}>
               {running === 'approve' ? 'Approving…' : 'Approve'}
             </Button>
           )}
@@ -310,12 +358,13 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
               <Button type="button" variant="outline" disabled={pending} onClick={() => { setDraft(undefined); setEditing(false) }}>Stop editing, discard changes</Button>
             </>
           ) : <Button type="button" variant="outline" disabled={pending} onClick={() => setEditing(true)}>Edit</Button>}
-          {copy.state === 'DRAFT' || approved ? null : <Button type="button" variant="outline" disabled={pending || editing} onClick={back}>{running === 'back' ? 'Sending back…' : 'Send back'}</Button>}
-          <Button type="button" variant="outline" disabled={pending || editing || held !== null || editor.masters.translations !== 'ims'} aria-describedby={held ? 'draft-held' : undefined} onClick={() => setAsking(true)}>
+          {copy.state === 'DRAFT' || approved ? null : <Button type="button" variant="outline" disabled={pending || editing} onClick={() => (pictureTexts.names.length > 0 ? setAsking('back') : back())}>{running === 'back' ? 'Sending back…' : 'Send back'}</Button>}
+          <Button type="button" variant="outline" disabled={pending || editing || held !== null || editor.masters.translations !== 'ims'} aria-describedby={held ? 'draft-held' : undefined} onClick={() => setAsking('draft')}>
             {running === 'draft' ? 'Drafting, which can take a few minutes…' : 'Draft again'}
           </Button>
         </div>
         {held ? <p id="draft-held" className="text-sm text-muted-foreground">{held}</p> : null}
+        {!held && english && english.state !== 'APPROVED' ? <p className="text-sm text-muted-foreground">The English text is not approved. A new draft is made from it as it stands.</p> : null}
         {editor.masters.translations !== 'ims' ? <p className="text-sm text-muted-foreground">WooCommerce is the master of translations, so no text is changed or drafted here.</p> : null}
         <p className="text-sm">
           Approving does not publish. The page changes when the product is published in the <Link className="underline" href={`/inventory/${productId}/editor#box-publish-title`}>publish box of the Webshop tab</Link>.
@@ -324,12 +373,19 @@ export function ReviewItem({ review, onDone }: { review: TranslationReview; onDo
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
       </section>
       <ConfirmDialog
-        open={asking}
-        onOpenChange={setAsking}
-        title="Draft this translation again?"
-        description={<p>The present {language} text is replaced by a new machine draft, which waits here for approval. It is paid for out of the day’s translation budget.</p>}
-        confirmLabel="Draft again"
-        onConfirm={() => { setAsking(false); again() }}
+        open={asking !== null}
+        onOpenChange={(next) => { if (!next) setAsking(null) }}
+        title={asking === 'back' ? 'Send this translation back?' : 'Draft this translation again?'}
+        description={(
+          <>
+            {asking === 'back'
+              ? <p>The {language} text is set back to draft.</p>
+              : <p>The present {language} text is replaced by a new machine draft, which waits here for approval. It is paid for out of the day’s translation budget.{english && english.state !== 'APPROVED' ? ' The English text is not approved; the draft is made from it as it stands.' : ''}</p>}
+            {pictureTexts.names.length > 0 ? <p className="wrap-anywhere">What was typed here and is not saved will be lost: {pictureTexts.names.join(', ')}.</p> : null}
+          </>
+        )}
+        confirmLabel={asking === 'back' ? 'Send back' : 'Draft again'}
+        onConfirm={() => { const which = asking; setAsking(null); if (which === 'back') back(); else again() }}
       />
     </article>
   )

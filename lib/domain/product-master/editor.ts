@@ -3,6 +3,7 @@ import { compareNameSkuId } from '@/lib/ui/by-product-name'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
+import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { planPublication, planTakeOff, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff, type TakeOffPlan } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type ApprovedMediaText, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
@@ -21,6 +22,8 @@ export type CopyLock = null | 'edited_here' | 'edited_in_shop' | 'origin_unknown
 export type EditorCopy = ProductCopyView & {
   /** A slug an earlier import left while swapping two: it is not published like this. */
   temporarySlug: boolean
+  /** Of a translation: the picture texts and download titles a machine draft proposes and nobody has written yet. */
+  proposedTexts: number
   /**
    * Where the text comes from, where that keeps machine drafts off it: typed by a person here (the import does not replace that), edited in the shop's translation, or the shop could not say
    * where the translation comes from. An approval changes none of it.
@@ -149,6 +152,7 @@ async function readEditor(tx: Prisma.TransactionClient, productId: string): Prom
       version: copy.version,
       findings: (copy.findings ?? []) as ProductCopyView['findings'],
       temporarySlug: isTemporarySlug(copy.slug),
+      proposedTexts: locale === SOURCE_LOCALE ? 0 : ((copy.mediaTexts ?? []) as unknown[]).length,
       lock: copy.editedHere ? 'edited_here' : !copy.lockedByPerson ? null : copy.originUnknown ? 'origin_unknown' : 'edited_in_shop',
       touchedHere: copy.updatedById !== null,
       changedSourceFields: !copy.stale ? [] : englishFields ? changedSourceFields(copy.sourceParts, englishFields) : null,
@@ -259,6 +263,49 @@ export async function saveProductCopy(args: { productId: string; locale: ShopLoc
 }
 
 type StateArgs = { productId: string; locale: ShopLocale; expectedVersion: number; userId: string }
+
+/** Rolls the transaction of `saveProductCopyForReview` back with the answer the second step gave. */
+class NotSentToReview extends Error {
+  constructor(readonly refusal: Extract<CopyResult<ProductCopyView>, { ok: false }>) {
+    super(refusal.message)
+  }
+}
+
+/**
+ * The translations screen's save: a person's save, and the copy sent to review, IN ONE TRANSACTION. Where the second step fails nothing is saved. A save that changes nothing sends a draft
+ * on to review and leaves a text that is in review or approved as it is.
+ */
+export async function saveProductCopyForReview(
+  args: StateArgs & { fields: CopyFields; sourceHash?: string | null },
+  deps: { submit: typeof setCopyState } = { submit: setCopyState },
+): Promise<CopyResult<ProductCopyView>> {
+  const { productId, locale, fields, expectedVersion, sourceHash, userId } = args
+  let changed: string[] = []
+  let savedVersion = expectedVersion
+  let submitted = false
+  let result: CopyResult<ProductCopyView>
+  try {
+    result = await db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
+      const saved = await saveCopyDraft({ productId, locale, fields, expectedVersion, sourceHash, userId, tx, report: (names) => { changed = names } })
+      if (!saved.ok) return saved
+      savedVersion = saved.value.version
+      if (saved.value.state !== 'DRAFT') return saved
+      const sent = await deps.submit({ productId, locale, expectedVersion: savedVersion, userId, to: 'IN_REVIEW', tx })
+      if (!sent.ok) throw new NotSentToReview(sent)
+      submitted = true
+      return sent
+    })
+  } catch (error) {
+    if (error instanceof NotSentToReview) return error.refusal
+    // Another product took the slug between the check and the write: the two hold different product locks.
+    if (isUniqueConstraintViolation(error)) return { ok: false, code: 'slug_taken', message: `Another product already uses the slug ${fields.slug} in this language.` }
+    throw error
+  }
+  if (!result.ok) return result
+  if (savedVersion !== expectedVersion) await record(productId, userId, 'copy_saved', 'Saved the webshop text', { locale, version: savedVersion, fields: changed })
+  if (submitted) await record(productId, userId, 'copy_submitted', 'Sent the webshop text to review', { locale, version: result.value.version })
+  return result
+}
 
 export async function submitProductCopy(args: StateArgs): Promise<CopyResult<ProductCopyView>> {
   const { productId, locale, expectedVersion, userId } = args

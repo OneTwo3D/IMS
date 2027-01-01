@@ -265,4 +265,4 @@
 - The webshop knows a gift card by the **Gift card** box of the product, no longer by "virtual and zero-rated". A card sent by post is a card too, and is not counted in the customs threshold values.
 - A virtual product in the Zero tax category that nobody has answered for, and a marked card that is not in the Zero category, are refused before payment; the activity log names the product.
 - A webshop order line of any other product takes its product's mark when the order is written, and says nothing where nobody has said. The same holds for a line added in an order edit.
-
+- Translations screen, after review: findings of picture texts go with their proposals and never refuse a person's own text; the editor leads to the screen wherever there are findings or proposed texts; typed picture texts are asked about before they would be lost; save and send to review are one step; at most two drafts by hand at once; the list says when a text last changed.

@@ -236,6 +236,12 @@ async function writeMediaTexts(tx: Prisma.TransactionClient, copy: ProductCopy, 
   return written
 }
 
+/** The findings of the picture texts the copy still proposes. */
+function findingsOfProposals(copy: ProductCopy): QaFinding[] {
+  const proposed = new Set(((copy.mediaTexts ?? []) as ProposedMediaText[]).map((each) => `${each.mediaId} ${each.field}`))
+  return ((copy.findings ?? []) as QaFinding[]).filter((finding) => finding.mediaId && proposed.has(`${finding.mediaId} ${finding.field}`))
+}
+
 /** Marks the translations that were not made from this English text, and unmarks those that were. Their versions stay. */
 async function markTranslations(tx: Prisma.TransactionClient, productId: string, current: string): Promise<void> {
   const translations = { productId, locale: { not: SOURCE_LOCALE } }
@@ -326,8 +332,8 @@ async function writeCopy(args: {
       ...(current && sourceHash !== current.sourceHash ? { sourceParts: Prisma.DbNull } : {}),
       // A draft made from English that moved during the call keeps the parts of what was sent, so that the next draft redoes only what differs.
       ...(machine ? { sourceParts: machine.sourceHash === english ? Prisma.DbNull : machine.sourceParts } : {}),
-      // Findings are of one text: a later write that changes it empties them, a change of state does not. Those of the proposed picture texts are of the proposals, and stay with them.
-      ...(machine ? { findings: storedList(machine.findings), mediaTexts: storedList(machine.mediaTexts) } : worked && current?.findings ? { findings: storedList((current.findings as QaFinding[]).filter((finding) => finding.mediaId)) } : {}),
+      // Findings are of one text: a later write that changes it empties them, a change of state does not. Those of a picture text live exactly as long as its proposal on the copy.
+      ...(machine ? { findings: storedList(machine.findings), mediaTexts: storedList(machine.mediaTexts) } : worked && current?.findings ? { findings: storedList(findingsOfProposals(current)) } : {}),
       originUnknown: args.originUnknown ?? false,
       // A text written anew is no longer the one that was sent back.
       ...(worked || machine ? { sentBackSourceHash: null } : {}),
@@ -366,7 +372,11 @@ async function writeCopy(args: {
  * A person's edit. `expectedVersion` is the version that was edited, 0 where there was no copy yet. A change to a field whose group WooCommerce still masters is refused.
  * `sourceHash`, required for every language but English: the `currentSourceHash` of the view that was worked from.
  */
-export async function saveCopyDraft(args: { productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; sourceHash?: string | null; report?: (changed: string[]) => void }): Promise<CopyResult<ProductCopyView>> {
+export async function saveCopyDraft(args: {
+  productId: string; locale: ShopLocale; fields: CopyFields; expectedVersion: number; userId: string; sourceHash?: string | null; report?: (changed: string[]) => void
+  /** As `writeCopy`'s: the caller's transaction. */
+  tx?: Prisma.TransactionClient
+}): Promise<CopyResult<ProductCopyView>> {
   const parsed = draftSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, fields, expectedVersion, userId, sourceHash } = parsed.data
@@ -378,6 +388,7 @@ export async function saveCopyDraft(args: { productId: string; locale: ShopLocal
     userId,
     origin: 'person',
     sourceHash,
+    tx: args.tx,
     judge: (current) => {
       if ((current?.version ?? 0) !== expectedVersion) return MOVED_ON
       const changed = changedFields(current ? fieldsOf(current) : EMPTY_FIELDS, fields)
@@ -594,15 +605,17 @@ export async function setCopyState(args: {
   wroteMediaTexts?: (written: string[]) => void
   /**
    * Of a person's approval of a translation while the translations screen is on: refused (`findings_open`) where the checks of a machine draft left findings, unless the approver accepts
-   * them (`acceptFindings`), having them in front of them for the version named (R328).
+   * them (`acceptFindings`), having them in front of them for the version named (R328). The findings of picture texts never hold back a text that is not the machine's.
    */
   guardFindings?: boolean
   acceptFindings?: boolean
+  /** Written as part of this transaction, which the caller commits or rolls back. */
+  tx?: Prisma.TransactionClient
 }): Promise<CopyResult<ProductCopyView>> {
   const parsed = stateSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
   const { productId, locale, to, expectedVersion, userId, sourceHash, sourceHashMustBeCurrent } = parsed.data
-  return db.$transaction(async (tx): Promise<CopyResult<ProductCopyView>> => {
+  const work = async (tx: Prisma.TransactionClient): Promise<CopyResult<ProductCopyView>> => {
     if (!(await lockProductRow(tx, productId))) return NO_PRODUCT
     const current = await copyOf(tx, productId, locale)
     if (!current) return refuse('not_found', 'There is no copy in this language yet.')
@@ -614,7 +627,7 @@ export async function setCopyState(args: {
     }
     const seen = approving && locale !== SOURCE_LOCALE && sourceHash !== undefined && sourceHash !== current.sourceHash ? sourceHash : null
     if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
-    const open = ((current.findings ?? []) as unknown[]).length
+    const open = ((current.findings ?? []) as QaFinding[]).filter((finding) => !finding.mediaId || current.origin === 'machine').length
     if (approving && args.guardFindings && !args.acceptFindings && locale !== SOURCE_LOCALE && open > 0 && (await translationSwitchesOn(tx))) {
       return refuse('findings_open', 'Not approved: the checks of this machine draft left open findings. The Translations screen shows them and approves with them accepted.')
     }
@@ -625,7 +638,8 @@ export async function setCopyState(args: {
     const saved = await tx.productCopy.update({
       where: { id: current.id },
       data: {
-        ...(written ? { mediaTexts: Prisma.DbNull } : {}),
+        // The proposals are used up, and their findings with them.
+        ...(written ? { mediaTexts: Prisma.DbNull, findings: storedList(((current.findings ?? []) as QaFinding[]).filter((finding) => !finding.mediaId)) } : {}),
         state: to,
         approvedById: approving ? userId : null,
         approvedAt: approving ? new Date() : null,
@@ -636,7 +650,8 @@ export async function setCopyState(args: {
       },
     })
     return { ok: true, value: viewOf(saved, english) }
-  })
+  }
+  return args.tx ? work(args.tx) : db.$transaction(work)
 }
 
 /**

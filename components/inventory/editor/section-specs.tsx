@@ -9,7 +9,10 @@ import { Input } from '@/components/ui/input'
 import type { SectionProps } from './section-description'
 
 /** Label and value rows, in the order shown; moved with buttons, so that the keyboard can do it. */
-export function SectionSpecs({ fields, onChange, readOnly, disabled = false }: SectionProps) {
+export function SectionSpecs({ fields, onChange, readOnly, disabled = false, narrow = false }: SectionProps & {
+  /** In half a column: the name and the value of a row stand under each other, so that both are seen whole. */
+  narrow?: boolean
+}) {
   const off = disabled || readOnly.has('specs')
   const { specs } = fields
   const [announcement, setAnnouncement] = useState('')
@@ -26,8 +29,8 @@ export function SectionSpecs({ fields, onChange, readOnly, disabled = false }: S
         <ol className="space-y-2">
           {specs.map((row, index) => (
             <li key={index} className="flex flex-wrap items-center gap-2">
-              <Input aria-label={`Label of row ${index + 1}`} className="w-full sm:w-56" value={row.label} disabled={off} onChange={(event) => set(specs.map((each, at) => (at === index ? { ...each, label: event.target.value } : each)))} />
-              <Input aria-label={`Value of row ${index + 1}`} className="min-w-0 flex-1" value={row.value} disabled={off} onChange={(event) => set(specs.map((each, at) => (at === index ? { ...each, value: event.target.value } : each)))} />
+              <Input aria-label={`Label of row ${index + 1}`} className={narrow ? 'w-full' : 'w-full sm:w-56'} value={row.label} disabled={off} onChange={(event) => set(specs.map((each, at) => (at === index ? { ...each, label: event.target.value } : each)))} />
+              <Input aria-label={`Value of row ${index + 1}`} className={narrow ? 'w-full' : 'min-w-0 flex-1'} value={row.value} disabled={off} onChange={(event) => set(specs.map((each, at) => (at === index ? { ...each, value: event.target.value } : each)))} />
               <Button type="button" size="icon" variant="ghost" aria-label={`Move row ${index + 1} up`} disabled={off || index === 0} onClick={() => move(index, index - 1)}><ArrowUp className="h-4 w-4" /></Button>
               <Button type="button" size="icon" variant="ghost" aria-label={`Move row ${index + 1} down`} disabled={off || index === specs.length - 1} onClick={() => move(index, index + 1)}><ArrowDown className="h-4 w-4" /></Button>
               <Button type="button" size="icon" variant="ghost" aria-label={`Remove row ${index + 1}`} disabled={off} onClick={() => set(specs.filter((_, at) => at !== index))}><Trash2 className="h-4 w-4" /></Button>

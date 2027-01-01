@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import type { CopyFields } from '@/lib/domain/product-master/copy/types'
 
 export type SectionProps = {
@@ -15,7 +16,11 @@ export type SectionProps = {
 }
 
 /** The name, large, and under it the address the page has, edited on request. */
-export function NameAndAddress({ fields, onChange, readOnly, disabled = false, shopHost }: SectionProps & { shopHost: string | null }) {
+export function NameAndAddress({ fields, onChange, readOnly, disabled = false, shopHost, narrow = false }: SectionProps & {
+  shopHost: string | null
+  /** In half a column: the name wraps, so that the whole of it is seen. It stays one line of text. */
+  narrow?: boolean
+}) {
   const off = (field: string) => disabled || readOnly.has(field)
   // Open where there is no address yet, decided once: typing the address must not close what is being typed in.
   const [editing, setEditing] = useState(!fields.slug)
@@ -28,7 +33,9 @@ export function NameAndAddress({ fields, onChange, readOnly, disabled = false, s
   return (
     <div className="space-y-2">
       <Label htmlFor="copy-name" className="sr-only">Name</Label>
-      <Input id="copy-name" placeholder="Name" className="h-12 text-xl font-semibold md:text-xl" value={fields.name} disabled={off('name')} onChange={(event) => onChange({ ...fields, name: event.target.value })} />
+      {narrow
+        ? <Textarea id="copy-name" placeholder="Name" rows={2} className="field-sizing-content text-lg font-semibold md:text-lg" value={fields.name} disabled={off('name')} onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault() }} onChange={(event) => onChange({ ...fields, name: event.target.value.replace(/[\r\n]+/g, ' ') })} />
+        : <Input id="copy-name" placeholder="Name" className="h-12 text-xl font-semibold md:text-xl" value={fields.name} disabled={off('name')} onChange={(event) => onChange({ ...fields, name: event.target.value })} />}
       {editing ? (
         <div className="space-y-1">
           <Label htmlFor="copy-slug">Address (slug)</Label>

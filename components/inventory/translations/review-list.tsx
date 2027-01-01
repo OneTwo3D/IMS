@@ -50,7 +50,7 @@ export function ReviewRows({ list, filter }: { list: ReviewList; filter: ListFil
               <span className="text-sm">
                 {row.findings > 0 ? <ToneBadge tone="warning">{row.findings} {row.findings === 1 ? 'finding' : 'findings'}</ToneBadge> : <span className="text-muted-foreground">No findings</span>}
               </span>
-              <span className="text-sm text-muted-foreground">{filter.view === 'sent_back' ? 'Sent back' : 'Waiting since'} {formatDateTime(row.waitingSince, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+              <span className="text-sm text-muted-foreground">Last changed {formatDateTime(row.changedAt, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
             </Link>
           </li>
         ))}
