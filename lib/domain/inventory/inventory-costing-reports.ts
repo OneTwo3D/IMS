@@ -1282,7 +1282,7 @@ export function aggregateCogsReport(
         const equalPart = ExactFigure.of(1)
         const equalWhole = ExactFigure.of(groupCountByRevenueKey.get(revKey)!)
         shares.push(degenerate ? line.revenue.mulDiv(equalPart, equalWhole) : line.revenue.mulDiv(groupQty, denominator))
-        // The credit raised in this period is subtracted IN FULL across the line's groups, shared by the quantity
+        // The credit of this period's refunds is subtracted IN FULL across the line's groups, shared by the quantity
         // dispatched in the window (not by the revenue denominator): the denominator already excludes refunded
         // units, so prorating the credit by it as well would take a never-shipped unit off twice.
         // The share is an exact quotient too (review H1: a Decimal share of it made an exactly-equal credit
@@ -1917,7 +1917,7 @@ export type CogsRefundLineInput = {
  *
  * It is the set of product ids the filter ADMITS, resolved from `productWhere` — not the set of
  * products with a row in this window, which is a different and much smaller set. The difference is
- * load-bearing: a credit raised in this period against a product whose only dispatch was LAST period
+ * load-bearing: a credit of this period against a product whose only dispatch was LAST period
  * has no row here and must still be loaded, because it is real credit against this view's subject
  * matter that this view's figures do not reflect. That is the other half of Codex's finding.
  */
@@ -2407,7 +2407,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
         ? 'Revenue and margin are shown only where every COGS movement in a row can be matched to a sales order line for the same product; otherwise the row reads Unmatched. The Gross margin total covers only those matched rows: it is the revenue total less the COGS of the matched rows, not less the whole COGS total. Credit against a line such a row did match still appears in that row\u2019s credit columns, with no revenue to come off; credit naming a line or product the report has no revenue for is shown in the off-report credit totals.'
         : '',
       // o3d-rv4a: this report is no longer refund-blind. Revenue is the dispatch's ex-VAT sales-line
-      // revenue LESS the net-basis credit raised in the period; the gross-basis and unproven-basis
+      // revenue LESS the net-basis credit of the period's refunds; the gross-basis and unproven-basis
       // credit is published beside it and bounds the figures rather than being converted or guessed.
       unattributedRefundNote(
         unattributedRest.net.sign() === 0 ? null : unattributedRest.net.exactString(),
