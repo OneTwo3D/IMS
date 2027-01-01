@@ -281,3 +281,20 @@ test('o3d-hqvrp.86: each event in a batch is claimed with its own clock, not the
   assert.ok(claims[1].now - claims[0].now >= 30, 'the second claim is stamped when it happens')
   assert.equal(claims[1].stale - claims[0].stale, claims[1].now - claims[0].now, 'and its stale cutoff moves with it')
 })
+
+test('a WooCommerce fee line is not reported as matching no IMS product; a goods line beside it still is', async () => {
+  const { mapWcLineItems, mapWcFeeLines, logWcUnmatchedLines } = await import('../lib/connectors/woocommerce/sync/field-mapping.ts')
+  products.length = 0
+  const fees = mapWcFeeLines([
+    { id: 91, name: 'EU Import Duty', tax_class: '', total: '3.00', total_tax: '0.60', taxes: [], meta_data: [] },
+    { id: 92, name: 'EU Customs Fee', tax_class: '', total: '2.00', total_tax: '0.40', taxes: [], meta_data: [] },
+  ] as never)
+  assert.equal(fees.length, 2)
+  logged.length = 0
+  await logWcUnmatchedLines(fees, { orderId: 7004, orderNumber: '7004' })
+  assert.equal(logged.length, 0)
+  const goods = await mapWcLineItems([line({ id: 5, sku: 'NOPE', product_id: 99 }) as never], 1)
+  await logWcUnmatchedLines([...goods, ...fees], { orderId: 7005, orderNumber: '7005' })
+  assert.equal(logged.length, 1)
+  assert.match(String(logged[0].description), /1 line\(s\) matched no IMS product and will reserve no stock: NOPE$/)
+})
