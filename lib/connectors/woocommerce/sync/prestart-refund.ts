@@ -18,7 +18,7 @@ import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { wcSaleSettledInstant } from './outside-ims-despatch'
 import { WC_KEYSET_OVERLAP_MS, walkWcModifiedKeyset } from './modified-keyset-walk'
 import { wcPartialAdvanceCursor, wcPullCursorCandidate, advancePullCursor } from './read-cursor'
-import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, lockShopRefund, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, lockShopRefund, prestartRefundTaskIds, retellDivertedPrestartRefundTask, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
 import type { PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
 import { readPrestartRefundBookingEnabled } from '@/lib/domain/prestart-refunds/booking'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
@@ -278,6 +278,7 @@ export async function divertHistoricalShopRefund(externalOrderId: number, shopRe
     await lockShopRefund(tx, shopRefundId)
     const { count } = await tx.prestartRefund.updateMany({ where: { connector: CONNECTOR, externalRefundId: shopRefundId, divertedAt: null }, data: { divertedAt: new Date() } })
     if (count === 0) return
+    await retellDivertedPrestartRefundTask(tx, shopRefundId, order.id)
     await logActivityInTransaction(tx, {
       userId: null,
       entityType: 'SALES_ORDER',

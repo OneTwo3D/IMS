@@ -793,6 +793,17 @@ test('[db] with the divert switch on, a refund of a historical order gets the ta
   const { surfaceWcOrderDivergence } = await import('../../lib/connectors/woocommerce/sync/order-divergence')
   await surfaceWcOrderDivergence(orderId, { ...o.payload, status: 'completed' })
   assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), 0)
+  // WooCommerce lowers the line by what was refunded: the record explains it, so it is not reported as an edit of the order.
+  const lowered = { ...o.payload, status: 'completed', total: '0.00', date_modified_gmt: '2026-12-30T10:00:00', line_items: [{ id: o.id + 2_000_000, sku: product.sku, quantity: 0, subtotal: '0' }] }
+  await surfaceWcOrderDivergence(orderId, lowered)
+  t.after(async () => { await w.db.wcOrderDivergence.deleteMany({ where: { orderId } }) })
+  assert.deepEqual(await w.db.wcOrderDivergence.findMany({ where: { orderId, resolvedAt: null }, select: { differences: true } }), [])
+  assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), 0)
+  // A record line that cannot be placed on the order: the comparison waits.
+  await w.db.prestartRefundLine.updateMany({ where: { recordId: record.id }, data: { sku: 'PSR-ELSEWHERE', productId: null } })
+  await surfaceWcOrderDivergence(orderId, lowered)
+  assert.equal(await w.db.wcOrderDivergenceRecheck.count({ where: { orderId } }), 1)
+  assert.equal(await w.db.wcOrderDivergence.count({ where: { orderId, resolvedAt: null } }), 0)
   const shown = await getShopRefundsLeftToTasks(orderId)
   assert.deepEqual(shown.map((entry) => [entry.recordId, entry.shopRefundId, entry.open]), [[record.id, String(refund.id), true]])
 
@@ -808,12 +819,30 @@ test('[db] a task raised before the order was held stays the one task when the o
   const { product, importHeld } = await holding(w, t)
   const o = w.order({ refunds: [{ sku: product.sku }] })
   await w.deliverRefundCreated(o.refunds[0])
-  assert.equal((await w.tasks(ids(o.refunds))).length, 1)
+  const [before] = await w.tasks(ids(o.refunds))
+  assert.match(before.detail, /so IMS does not hold it/)
+  // Something added to the text since the task was made.
+  await w.db.refusedAction.update({ where: { id: before.id }, data: { detail: `${before.detail} Added later.` } })
   const orderId = await importHeld(o)
   assert.equal((await w.syncWcRefund(o.id, o.refunds[0] as Any)).outcome, 'handled-unapplied-terminal')
   await assertNothingRecorded(w, orderId, product.id)
-  assert.equal((await w.tasks(ids(o.refunds))).length, 1)
+  const [after, ...others] = await w.tasks(ids(o.refunds))
+  assert.equal(others.length, 0)
+  assert.doesNotMatch(after.detail, /does not hold/)
+  assert.match(after.detail, /^IMS holds this order as history only, so the refund is not recorded on the order.* Added later\.$/)
+  assert.deepEqual([after.id, after.gate, after.resolvedAt, after.intent.salesOrderId, after.intent.shopOrderId], [before.id, 'ORDER_BEFORE_START', null, orderId, String(o.id)])
   assert.equal((await divertedNotes(w, orderId)).length, 1)
+
+  // A task a person has closed keeps its text and stays closed.
+  const closed = w.order({ refunds: [{ sku: product.sku }] })
+  await w.deliverRefundCreated(closed.refunds[0])
+  const [open] = await w.tasks(ids(closed.refunds))
+  const resolvedAt = new Date('2026-12-30T00:00:00Z')
+  await w.db.refusedAction.update({ where: { id: open.id }, data: { resolvedAt, resolution: 'OPERATOR_CONFIRMED' } })
+  await importHeld(closed)
+  assert.equal((await w.syncWcRefund(closed.id, closed.refunds[0] as Any)).outcome, 'handled-unapplied-terminal')
+  const [kept] = await w.tasks(ids(closed.refunds))
+  assert.deepEqual([kept.detail, kept.resolvedAt, kept.intent.salesOrderId], [open.detail, resolvedAt, undefined])
 })
 
 test('[db] the divert leaves every other refund as it was: task switch off, a despatch or cost on record, settled after the start, refunded before it, already recorded', { skip }, async (t) => {
