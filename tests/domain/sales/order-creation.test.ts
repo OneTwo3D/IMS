@@ -12,6 +12,7 @@ test('a column that arrives inside data never replaces the number, customer, tax
   const tx = {
     $executeRaw: async () => 1,
     $queryRaw: async () => [],
+    product: { findMany: async () => [] },
     salesOrder: {
       findFirst: async () => null,
       findUnique: async () => null,
