@@ -49,6 +49,7 @@ import { normaliseWcOrderStatus, WC_DEFAULT_SYNC_ORDER_STATUSES } from '@/lib/co
 import { STOCK_TRACKED_PRODUCT_TYPES } from '@/lib/domain/inventory/backorder-policy'
 import { AccountingSyncStatus, AccountingSyncType, ProductType, PurchaseOrderStatus, SalesOrderStatus } from '@/app/generated/prisma/enums'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { typesWithRule } from '@/lib/reconciliation-pack/xero-switch'
 import { LONDON_DAY_CUTIN_SETTING_KEY, QOBLEX_BASE_CURRENCY, TRANSIT_COVERAGE_SETTING_KEY } from '@/lib/reconciliation-pack/constants'
 
 /** The slice of a `pg` client this module needs. A test double implements it; `pg.Client` satisfies it. */
@@ -108,6 +109,7 @@ export type ImsSnapshots = { asOf: string; run: { stockLevelCount: number; snaps
  * log row of the Xero connector that could be a write to Xero (of ANY type: a posting, an attachment, an e-mail, a tax-rate push):
  * SYNCED, PROCESSING (the write may have happened), or carrying an external document id. `at` is when it happened: the sync time,
  * else the time processing started, else the time the row was created. The row's own status is kept so a reader can see why it is in.
+ * With `xeroLiveFrom` set (R10 at P2 once Xero is live) `rows` is instead only the rows that break the claim (see the reader).
  */
 export type XeroPostingRow = { id: string; type: string; status: string; at: string }
 export type XeroPostings = { p0: { state: 'absent' } | { state: 'unverified' } | { state: 'verified'; startedAt: string }; rows: XeroPostingRow[] }
@@ -278,8 +280,10 @@ export type ImsRead =
 
 export type ImsReadOptions = {
   sections: readonly ImsSectionId[]
-  /** The cycle date (YYYY-MM-DD); required by the `snapshots` section and by nothing else. */
+  /** The cycle date (YYYY-MM-DD); required by the `snapshots` section, and by `xeroPostings` with `xeroLiveFrom`. */
   asOf?: string
+  /** Xero is live from this instant (UTC, with Z): `xeroPostings` then returns only the rows that break R10's claim (ledger-items.ts). Absent = every row that could be a write. */
+  xeroLiveFrom?: string
   /** The `vat` section's window: invoice instants from `from` (inclusive) to `toExclusive`, plain dates (UTC). Required by that section and by nothing else. */
   vatWindow?: { from: string; toExclusive: string }
   rowCap?: number
@@ -363,7 +367,7 @@ function closedReason(error: unknown): PackReasonCode {
   return code === '57014' ? 'READ_INCOMPLETE' : 'SOURCE_UNREADABLE'
 }
 
-type Tx = { query: (sql: string, values?: unknown[]) => Promise<Array<Record<string, unknown>>>; cap: number; asOf: string | undefined; vatWindow: { from: string; toExclusive: string } | undefined }
+type Tx = { query: (sql: string, values?: unknown[]) => Promise<Array<Record<string, unknown>>>; cap: number; asOf: string | undefined; xeroLiveFrom: string | undefined; vatWindow: { from: string; toExclusive: string } | undefined }
 
 async function readCapped(tx: Tx, sql: string, values?: unknown[]): Promise<Array<Record<string, unknown>>> {
   const rows = await tx.query(`${sql} LIMIT ${tx.cap + 1}`, values)
@@ -589,7 +593,30 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
     // row's sync time, processing start and creation time (GREATEST skips nulls; creation time is never null): the sync and
     // processing times can come from an application host's clock, so preferring one of them could place a row created after
     // the first load began before it. Taking the latest only ever moves a row INTO the population.
-    const rows = await readCapped(tx, `SELECT id, type::text AS type, status::text AS status, ${UTC('GREATEST("syncedAt", "processingStartedAt", "createdAt")')} AS at FROM accounting_sync_logs WHERE connector = 'xero' AND (status::text IN ('SYNCED', 'PROCESSING') OR "externalTransactionId" IS NOT NULL) ORDER BY id`)
+    const at = 'GREATEST("syncedAt", "processingStartedAt", "createdAt")'
+    const columns = `SELECT id, type::text AS type, status::text AS status, ${UTC(at)} AS at FROM accounting_sync_logs WHERE connector = 'xero'`
+    const couldBeWrite = `(status::text IN ('SYNCED', 'PROCESSING') OR "externalTransactionId" IS NOT NULL)`
+    let rows: Array<Record<string, unknown>>
+    if (tx.xeroLiveFrom === undefined) {
+      rows = await readCapped(tx, `${columns} AND ${couldBeWrite} ORDER BY id`)
+    } else {
+      // Xero is live (R10 at P2): ONLY the rows that break the claim, never every posting ever made. Split on CREATION at the
+      // live-from instant, the writer-side cut-off (IMS never delivers a row created before it). Before it: any write since the
+      // first load began. From it: a SYNCED row that must name a Xero document and does not, and a row PROCESSING since before the
+      // cycle date ended.
+      const liveFrom = tx.xeroLiveFrom
+      const asOf = tx.asOf
+      if (!ISO_UTC_RE.test(liveFrom) || Number.isNaN(Date.parse(liveFrom))) throw new Unreadable('SOURCE_UNREADABLE')
+      if (asOf === undefined || !ASOF_RE.test(asOf) || Number.isNaN(Date.parse(`${asOf}T00:00:00Z`))) throw new Unreadable('STALE_BASIS')
+      if (p0.state !== 'verified') return { p0, rows: [] }
+      const cycleEnd = new Date(Date.parse(`${asOf}T00:00:00Z`) + 86_400_000).toISOString()
+      rows = await readCapped(tx, `${columns} AND (
+          ("createdAt" < $1::timestamp AND ${at} >= $2::timestamp AND ${couldBeWrite})
+          OR ("createdAt" >= $1::timestamp AND status::text = 'SYNCED' AND btrim(COALESCE("externalTransactionId", '')) = ''
+            AND (type::text = ANY($4::text[]) OR (type::text = ANY($5::text[]) AND payload->>'operation' = 'REFUND_PAYMENT')))
+          OR ("createdAt" >= $1::timestamp AND status::text = 'PROCESSING' AND COALESCE("processingStartedAt", "createdAt") < $3::timestamp)
+        ) ORDER BY id`, [liveFrom, p0.startedAt, cycleEnd, typesWithRule('document'), typesWithRule('refund-payment')])
+    }
     const postings = rows.map((row): XeroPostingRow => {
       const at = instantOrNull(row.at)
       if (at === null) throw new Unreadable('SOURCE_UNREADABLE')
@@ -844,7 +871,7 @@ export async function readImsSnapshot(client: ImsQueryClient, options: ImsReadOp
     const start = await run(`SELECT pg_current_snapshot()::text AS snapshot, current_setting('transaction_read_only') AS read_only, current_setting('transaction_isolation') AS isolation`)
     const first = start[0]
     if (start.length !== 1 || first!.read_only !== 'on' || first!.isolation !== 'repeatable read' || typeof first!.snapshot !== 'string' || first!.snapshot === '') return { ok: false, reason: 'SOURCE_UNREADABLE' }
-    const tx: Tx = { query: run, cap, asOf: options.asOf, vatWindow: options.vatWindow }
+    const tx: Tx = { query: run, cap, asOf: options.asOf, xeroLiveFrom: options.xeroLiveFrom, vatWindow: options.vatWindow }
     const sections: ImsSections = {}
     for (const id of options.sections) {
       try {

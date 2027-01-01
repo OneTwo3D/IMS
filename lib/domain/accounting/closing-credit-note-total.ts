@@ -15,7 +15,8 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-tre
 import { invoiceToReverse, refusedCreditNoteError } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { LEDGER_STANDING_SELECT, ledgerStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/store-credit-settlement'
-import { currencyMinorUnits, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { typedRefundGross } from '@/lib/domain/sales/refund-remaining'
 
 export type ClosingCreditNoteReader = {
   salesOrder: {
@@ -145,8 +146,10 @@ export async function closingCreditNoteTotal(
       target = target.sub(total)
     }
     const inclusive = payload.lineAmountsIncludeTax === true
-    const previous = statedOrderTotal(payload)
-    const own = documentTotal(payload.lines, [], inclusive, previous, rates.rateOf)
+    const stated = statedOrderTotal(payload)
+    // What the writer falls back to. A typed refund's own target (`typedRefundCreditNoteTotal`) is no safer than this one, so it is skipped over.
+    const previous = payload.closingTarget ? (payload.closingTarget as { previous: number | null }).previous : stated
+    const own = documentTotal(payload.lines, [], inclusive, stated, rates.rateOf)
     // A gap of zero is not carried: the document already comes to it, and the payload stays exactly what it was.
     if (own === null || target.lte(toDecimal(0)) || roundQuantity(target, 2).eq(own)) return payload
     const orderTotal = roundQuantity(target, 2).toNumber()
@@ -154,6 +157,47 @@ export async function closingCreditNoteTotal(
     const planned = documentTotal(payload.lines, [], inclusive, orderTotal, rates.rateOf)
     if (planned === null || !planned.eq(roundQuantity(target, 2))) return payload
     return { ...payload, orderTotal, closingTarget: { previous } }
+  } catch {
+    return payload
+  }
+}
+
+export type TypedRefundCreditNoteReader = {
+  salesOrderRefund: {
+    findUnique(args: { where: { id: string }; select: { storefrontAmountForeign: true; easFeeGapForeign: true } }): Promise<{ storefrontAmountForeign: DecimalInput | null; easFeeGapForeign: DecimalInput | null } | null>
+  }
+}
+
+/**
+ * THE CREDIT NOTE OF A REFUND TYPED WITH ITS VAT INCLUDED TOTALS THAT FIGURE. The stored line is net, and Xero adds VAT to it rounded to 2dp, which
+ * misses some figures by a penny (0.15 at 20% becomes 0.16, and no 2dp net gives 0.15). Where it does, the typed figure travels in `orderTotal` and
+ * the writer posts the difference as its Rounding line; where the lines already total it, the payload is left alone. The same rule as above: never
+ * stops a credit note, and a difference past a minor unit per line is not this rounding and changes nothing. Never throws.
+ */
+export async function typedRefundCreditNoteTotal(
+  client: TypedRefundCreditNoteReader,
+  input: { refundId: string; connector: string | null; currency: string; roundingAccount: string | null | undefined; payload: Payload },
+  deps: ClosingCreditNoteDeps,
+): Promise<Payload> {
+  const { payload } = input
+  try {
+    if (input.connector !== 'xero' || !input.roundingAccount?.trim() || currencyMinorUnits(input.currency) > 2) return payload
+    // A stated order total (the whole invoice reversed) is the ledger's figure and stands.
+    if (statedOrderTotal(payload) !== null || refusedCreditNoteError(payload) !== null || euSchemeShaped(payload)) return payload
+    const refund = await client.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { storefrontAmountForeign: true, easFeeGapForeign: true } })
+    const typed = refund ? typedRefundGross(refund) : null
+    if (typed === null) return payload
+    const rates = await deps.loadRates()
+    if (!rates.ok) return payload
+    const inclusive = payload.lineAmountsIncludeTax === true
+    const target = roundQuantity(toDecimal(typed), 2)
+    const own = documentTotal(payload.lines, [], inclusive, null, rates.rateOf)
+    const lineCount = (payload.lines as unknown[]).length
+    if (own === null || own.eq(target) || target.lte(toDecimal(0)) || own.sub(target).abs().gt(toDecimal('0.01').mul(lineCount))) return payload
+    const orderTotal = target.toNumber()
+    const planned = documentTotal(payload.lines, [], inclusive, orderTotal, rates.rateOf)
+    if (planned === null || !planned.eq(target)) return payload
+    return { ...payload, orderTotal, closingTarget: { previous: null } }
   } catch {
     return payload
   }

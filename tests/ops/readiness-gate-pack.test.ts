@@ -11,8 +11,12 @@ import { decideVerdict, type CheckResult } from '../../lib/ops/readiness-gate.ts
 import { PACK_CADENCE_MAX_AGE_MS, PACK_ITEM_IDS, getPackItem, itemApplicability, type PackItemId } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
 import type { ItemInput } from '../../lib/reconciliation-pack/report.ts'
-import { APPLY_RUN, APPLY_SYSTEM_ID, ALL_CONSTRAINTS, DAY, GATE_BUILD, GATE_ARTEFACT, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenApplyReport, greenRehearsal, packPass, packRecord, packStreams } from '../helpers/readiness-gate-fixtures.ts'
+import { APPLY_RUN, APPLY_SYSTEM_ID, ALL_CONSTRAINTS, DAY, GATE_BUILD, GATE_ARTEFACT, NOW, NO_ACCEPTANCES, allPassing, cleanInvariant, cleanOutbound, greenApplyReport, greenRehearsal, packPass, packRecord, packStreams } from '../helpers/readiness-gate-fixtures.ts'
 import { scratchRoot } from '../helpers/scratch-root'
+import { readAsOfBasis, settleAsOfBasis } from '../../lib/reconciliation-pack/basis.ts'
+import type { XeroPostings } from '../../lib/reconciliation-pack/ims-readers.ts'
+import { runLedgerItem } from '../../lib/reconciliation-pack/ledger-items.ts'
+import { D, cleanBracket, fakeRun, goodState } from '../reconciliation-pack/basis-fixtures.ts'
 
 /**
  * THE GATE READS THE PACK'S NEWEST REPORT (lib/ops/readiness-gate-pack.ts): the mapping, every trust rule, and the two-way
@@ -601,4 +605,39 @@ test('mirror on disk: the directory replaced by another one during the chain rea
   })
   assert.ok('untrusted' in replacedBare && /changed while it was being read/.test(replacedBare.untrusted), JSON.stringify(replacedBare))
   assert.ok(PACK_ITEM_IDS.every((id) => assessPackItems(replacedBare, ctx({ phase: 'P0' }))[id].kind !== 'pass'))
+})
+
+// ---- the gate at P2 with R10 decided ---------------------------------------------------------------
+
+/** Item R10 as the pack itself decides it at P2 (the real runner over the basis fixtures), so the gate is fed what a run would publish. */
+async function r10AtP2(env: Record<string, string>, rows: XeroPostings['rows']): Promise<ItemInput> {
+  const fake = fakeRun(goodState())
+  const basis = await settleAsOfBasis(await readAsOfBasis(D, { run: fake.run }), cleanBracket(), { run: fake.run })
+  return runLedgerItem('R10', basis, {
+    phase: 'P2', asOf: D, producerEnv: env, now: () => new Date('2026-10-20T12:00:00.000Z'),
+    ims: async () => ({ ok: true, snapshotId: '1:1:', sections: { xeroPostings: { ok: true, value: { p0: { state: 'verified', startedAt: '2026-10-01T09:00:00.000Z' }, rows } } } }),
+  })
+}
+
+test('at P2 the gate can be GO: every applicable pack item passing (R10 decided by its own runner, Xero held or live) - and a failed or inconclusive R10 is NO-GO', async () => {
+  const now = new Date('2026-10-20T12:00:00.000Z')
+  const held = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }
+  const live = { ...held, XERO_WRITE_ALLOWED_TENANT: 'tenant', XERO_WRITES_LIVE_FROM: '2026-10-10T00:00:00Z' }
+  const verdictWith = (r10: ItemInput) => {
+    const items = Object.fromEntries(PACK_ITEM_IDS.filter((id) => itemApplicability(id, 'P2') !== 'not-applicable').map((id) => [id, packPass(id)]))
+    const record = packRecord('P2', { asOf: D, finishedAt: new Date(now.getTime() - 3600_000), items: { ...items, R10: r10 } })
+    const pack = assessPackItems({ record }, ctx({ phase: 'P2', now }))
+    const results = { ...allPassing(), ...Object.fromEntries(PACK_ITEM_IDS.map((id) => [`pack-${id}`, pack[id]])) }
+    return decideVerdict({ phase: 'P2', results, acceptances: NO_ACCEPTANCES, now })
+  }
+  for (const env of [held, live]) {
+    const go = verdictWith(await r10AtP2(env, []))
+    assert.deepEqual([go.verdict, go.blockingReasons], ['GO', []])
+  }
+  const failed = verdictWith(await r10AtP2(live, [{ id: 'cposting0000000000000001a', type: 'SALES_INVOICE', status: 'SYNCED', at: '2026-10-12T10:00:00.000Z' }]))
+  assert.equal(failed.verdict, 'NO-GO')
+  assert.ok(failed.blockingReasons.length > 0 && failed.blockingReasons.every((reason) => reason.startsWith('pack-R10:')), failed.blockingReasons.join(' | '))
+  const unclear = verdictWith(await r10AtP2({}, []))
+  assert.equal(unclear.verdict, 'NO-GO')
+  assert.ok(unclear.blockingReasons.length > 0 && unclear.blockingReasons.every((reason) => reason.startsWith('pack-R10:')), unclear.blockingReasons.join(' | '))
 })

@@ -65,6 +65,7 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
     const byProduct = { productId: { in: ids } }
     await db.activityLog.deleteMany({ where: { OR: [{ entityId: { in: ids } }, { description: { contains: RUN } }] } })
     await db.shoppingSyncLog.deleteMany({ where: { entityId: { in: ids } } })
+    for (const id of ids) await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['productId'], equals: id } } })
     await db.stockLevel.deleteMany({ where: byProduct })
     await db.productSyncMark.deleteMany({ where: byProduct })
     await db.productOption.deleteMany({ where: byProduct })
@@ -318,6 +319,34 @@ test('variations follow a parent that is not Active', { skip }, async (t) => {
     assert.match(out, new RegExp(`${parent.sku}\\tEOL\\t${stale!.sku}\\tARCHIVED`))
     assert.ok(!out.includes(right!.sku), 'a Draft variation under an End of life parent is right as it is')
     assert.equal(await read(stale!.id), 'EOL/ARCHIVED/off', 'the dry run writes nothing')
+  })
+
+  await t.test('the correction script queues the shop switch-off of a variation whose status is already right, once', async () => {
+    const { parent, children: [component, plain] } = await family('COMPONENT', 'ACTIVE')
+    await edit(parent, 'COMPONENT')
+    // As saved by the earlier rule: the status is right and no shop job was queued for the variation.
+    await db.shoppingSyncLog.deleteMany({ where: { entityId: component!.id } })
+    const jobs = () => db.integrationOutbox.count({ where: { payloadJson: { path: ['productId'], equals: component!.id } } })
+    await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['productId'], equals: component!.id } } })
+    // Without a shop address nothing is queued. Never removed or replaced where another test has set one.
+    const hadShop = await db.setting.findUnique({ where: { key: 'wc_url' } })
+    if (!hadShop) await db.setting.create({ data: { key: 'wc_url', value: 'https://shop.invalid' } })
+    try {
+      const run = (...args: string[]) => execFileSync(process.execPath, ['--import', 'tsx', 'scripts/rederive-variation-statuses.ts', ...args], { encoding: 'utf8', env: process.env })
+      const listed = new RegExp(`${parent.sku}\\tCOMPONENT\\t${component!.sku}\\tstatus stays COMPONENT, shop would be hidden`)
+      const dry = run()
+      assert.match(dry, listed)
+      assert.ok(!dry.includes(plain!.sku), 'a variation that only follows its parent owes the shop nothing')
+      assert.equal(await jobs(), 0, 'the dry run queues nothing')
+      // --apply is not scoped to this run's rows: it corrects whatever else the shared database holds.
+      assert.match(run('--apply'), listed)
+      assert.equal(await jobs(), 1)
+      assert.ok(!run('--apply').includes(component!.sku), 'the second run has nothing to do for it')
+      assert.equal(await jobs(), 1)
+    } finally {
+      await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['productId'], equals: component!.id } } })
+      if (!hadShop) await db.setting.deleteMany({ where: { key: 'wc_url' } })
+    }
   })
 
   await t.test('a shop order for a variation that now shows Archived still imports', async () => {

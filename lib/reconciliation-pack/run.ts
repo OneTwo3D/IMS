@@ -28,6 +28,7 @@ import type { ImsRead, ImsReadOptions } from '@/lib/reconciliation-pack/ims-read
 import { isLedgerItem, runLedgerItem, type LedgerItemId } from '@/lib/reconciliation-pack/ledger-items'
 import { bracketLiveness, itemLivenessVerdict, publishedStreamBrackets, type LivenessBracket, type LivenessRead } from '@/lib/reconciliation-pack/liveness'
 import { buildReport, type ItemInput, type StreamBracket } from '@/lib/reconciliation-pack/report'
+import type { XeroSwitchEnv } from '@/lib/reconciliation-pack/xero-switch'
 import { runXeroRateItem } from '@/lib/reconciliation-pack/xero-rate-item'
 import { runVatItem } from '@/lib/reconciliation-pack/vat-item'
 import { runVendorItem, type VendorPorts } from '@/lib/reconciliation-pack/vendor-items'
@@ -66,6 +67,8 @@ export type RunContext = {
   vendorReads?: boolean
   /** The vendor ports (WooCommerce, the stored Xero rate list). Only ever touched by an item that needs them, and only when vendorReads is true. */
   vendor?: VendorPorts
+  /** The Xero switch variables as the command was started with them (xero-switch.ts); R10 reads them at P2. Absent = unreadable. */
+  producerEnv?: XeroSwitchEnv
   /** Test seam for the vendor walks' pacing and budget. */
   wooOptions?: WooSourceOptions
   /** The Qoblex export the run was pointed at (--qoblex-export); absent = none was named, and R2, R5 and R14 read nothing (QOBLEX_EXPORT_OFF). */
@@ -130,7 +133,7 @@ export function builtInRunners(): Partial<Record<PackItemId, ItemRunner>> {
 
 /** R6, R10 and R11 read the settled as-of basis (ledger-items.ts). */
 export function builtInLedgerRunners(): Record<LedgerItemId, LedgerRunner> {
-  const run = (id: LedgerItemId): LedgerRunner => (context, basis) => runLedgerItem(id, basis, { phase: context.phase, asOf: context.asOf, ims: context.ims })
+  const run = (id: LedgerItemId): LedgerRunner => (context, basis) => runLedgerItem(id, basis, { phase: context.phase, asOf: context.asOf, ims: context.ims, producerEnv: context.producerEnv, now: context.now })
   return { R6: run('R6'), R10: run('R10'), R11: run('R11') }
 }
 

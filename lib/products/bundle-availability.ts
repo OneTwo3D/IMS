@@ -97,6 +97,20 @@ export async function loadBundleRecipes(client: BundleClient, bundleIds: readonl
   return { recipes, graph }
 }
 
+/** Every product in a bundle's recipe, nested bundles and their parts included; non-inventory parts are left out. */
+export function recipeComponentIds(bundleId: string, graph: ReadonlyMap<string, FulfillmentGraphNode>): Set<string> {
+  const found = new Set<string>()
+  const queue = [bundleId]
+  while (queue.length > 0) {
+    for (const component of graph.get(queue.pop()!)?.productComponents ?? []) {
+      if (component.componentType === 'NON_INVENTORY' || found.has(component.componentId)) continue
+      found.add(component.componentId)
+      queue.push(component.componentId)
+    }
+  }
+  return found
+}
+
 /**
  * THE figure for every screen that shows a bundle. The rule follows the shop stock push: per warehouse, the whole number of
  * bundles the free stock (quantity minus reserved, never below 0) of every part allows; an archived part allows none; then
@@ -141,25 +155,9 @@ export async function loadBundleAvailability(client: BundleClient, bundleIds: re
   }
 
   const archivedIds = new Set(archived.map((row) => row.id))
-  /** An archived part anywhere in the recipe, a nested bundle included. */
-  const usesArchived = (bundleId: string): boolean => {
-    const seen = new Set<string>()
-    const queue = [bundleId]
-    while (queue.length > 0) {
-      for (const component of graph.get(queue.pop()!)?.productComponents ?? []) {
-        if (component.componentType === 'NON_INVENTORY') continue
-        if (archivedIds.has(component.componentId)) return true
-        if (!seen.has(component.componentId)) {
-          seen.add(component.componentId)
-          queue.push(component.componentId)
-        }
-      }
-    }
-    return false
-  }
-
   for (const [bundleId, recipe] of recipes) {
-    const blocked = recipe.parts.length === 0 || usesArchived(bundleId)
+    // An archived part anywhere in the recipe, a nested bundle included.
+    const blocked = recipe.parts.length === 0 || [...recipeComponentIds(bundleId, graph)].some((id) => archivedIds.has(id))
     const counted = (warehouse: (typeof warehouses)[number]) => warehouse.availableForSale && !(conditionCheck && isQuarantineWarehouseType(warehouse.type))
     const buildableAt = (warehouseId: string, levelOf: ReadonlyMap<string, Prisma.Decimal>) => {
       let buildable: Prisma.Decimal | null = null

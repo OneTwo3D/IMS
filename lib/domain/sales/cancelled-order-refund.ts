@@ -9,7 +9,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { isRefundParityHold, SETTLED_OUTSIDE_IMS_NOTE_PREFIX } from '@/lib/domain/sales/refund-cn-parity'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
-import { countedStoreCredit, orderRefundTotals } from '@/lib/domain/sales/refund-remaining'
+import { countedStoreCredit, orderRefundTotals, recordedRefundGross } from '@/lib/domain/sales/refund-remaining'
 
 export const CANCELLED_ORDER_REFUND_REFUSAL = withLedgerCheck(
   'This order is cancelled, so IMS cannot refund it. Nothing was saved. If its invoice is in the accounting system, credit there by hand whatever is not credited yet; if the order has a task for that under Sync > Exceptions, the task says how. If the customer paid and has not had all of it back, return the rest the way it was paid (in the shop, for an order from a shop).',
@@ -157,7 +157,7 @@ export async function readCancelledInvoiceCredit(tx: Prisma.TransactionClient, o
       orderNumber: true, externalOrderNumber: true, currency: true, totalForeign: true, storeCreditForeign: true, storeCreditAssessment: true, taxForeign: true, status: true, refundStatus: true,
       refunds: {
         where: { deletedAt: null }, orderBy: { createdAt: 'asc' },
-        select: { id: true, creditNoteNumber: true, totalForeign: true, statedGrossForeign: true, paidGrossForeign: true, lines: { select: { totalForeign: true, reverseCharge: true, postedTaxRate: true } } },
+        select: { id: true, creditNoteNumber: true, totalForeign: true, statedGrossForeign: true, paidGrossForeign: true, storefrontAmountForeign: true, easFeeGapForeign: true, lines: { select: { totalForeign: true, reverseCharge: true, postedTaxRate: true } } },
       },
     },
   })
@@ -166,7 +166,7 @@ export async function readCancelledInvoiceCredit(tx: Prisma.TransactionClient, o
   const tax = Number(order.taxForeign)
   const grossOf = (refund: (typeof order.refunds)[number]): number => {
     // With store credit the recorded payment is only the money part of the credit note, so it does not say what was credited.
-    const stated = refund.statedGrossForeign ?? (countedStoreCredit(order).gt(0) ? null : refund.paidGrossForeign)
+    const stated = recordedRefundGross(order, refund)
     if (stated != null) return Number(stated)
     if (tax === 0) return Number(refund.totalForeign)
     if (refund.lines.length > 0 && refund.lines.every((line) => line.reverseCharge === true || line.postedTaxRate != null)) {

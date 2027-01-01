@@ -5355,6 +5355,8 @@ export async function createSalesOrderRefund(
     acknowledgeRemovalCreditNote?: boolean
     /** The money the storefront refund states, order currency. Internal callers only: every storefront refund carries it, whatever switches are on. */
     shopRefundAmountForeign?: number
+    /** A shop refund typed with its VAT included: the amount, stored as `storefrontAmountForeign` so the credit note can total it. */
+    typedGrossForeign?: number
     /** The figure of money paid back that the person recording a parked storefront refund was shown (see `RefundMoneyCheck`). Internal callers only. */
     moneyAboveTotalSeenForeign?: number
     /** Active accounting connector (scopes the prior-reversal guard); resolved by the caller. */
@@ -7042,6 +7044,8 @@ export async function createSalesOrderRefund(
         // Written here, in the refund's own transaction: the obligation exists exactly when the refund does. Cleared (queued)
         // by lib/connectors/woocommerce/sync/refund-stock-correction.ts once the stock job is durably recorded.
         stockCorrectionRequired: storefrontRefund && refundLines.some((line) => line.qty > 0 && Boolean(line.productId)),
+        // What the credit note has to total (typedRefundGross); never given beside a fee gap.
+        ...(Number.isFinite(input.typedGrossForeign) ? { storefrontAmountForeign: input.typedGrossForeign } : {}),
         reason: input.reason || null,
         // Written at INSERT: a refund that waits never exists without its state.
         ...(stampsBefore ? { paymentState: REFUND_PAYMENT_WAITING, heldEntries: refundHeldEntries({ unearned: [], stampsBefore }) } : {}),

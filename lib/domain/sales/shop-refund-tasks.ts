@@ -85,7 +85,7 @@ function storedGrossExact(lines: ReadonlyArray<{ totalForeign: Money; postedTaxR
 
 const CASE_GROSS_SELECT = {
   id: true, orderId: true, returnCaseId: true, createdAt: true, deletedAt: true,
-  totalForeign: true, totalsBasis: true, schemeTreatedAt: true, statedGrossForeign: true, paidGrossForeign: true,
+  totalForeign: true, totalsBasis: true, schemeTreatedAt: true, statedGrossForeign: true, paidGrossForeign: true, storefrontAmountForeign: true, easFeeGapForeign: true,
   order: { select: { ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true } },
   lines: { select: { totalForeign: true, reverseCharge: true, postedTaxRate: true } },
 } satisfies Prisma.SalesOrderRefundSelect

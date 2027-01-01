@@ -258,7 +258,7 @@ export async function getProductProfitability(): Promise<{
     refundsGrossBasis: number; refundsUnknownBasis: number
     refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number
   }
-  function aggregateOrders(orders: typeof currentFyOrders, costedOnly = false): Map<string, FyAgg> {
+  function aggregateOrders(orders: typeof currentFyOrders): Map<string, FyAgg> {
     const map = new Map<string, FyAgg>()
     for (const order of orders) {
       // Goods sales excluding VAT, after every discount (order-figures.ts).
@@ -271,8 +271,6 @@ export async function getProductProfitability(): Promise<{
         if (!key) continue
         keyByLineId.set(line.id, key)
         if (deleted) deletedProducts.set(key, lineLabel(line).name)
-        // A deleted product with no cost booked would count as profit at zero cost.
-        if (costedOnly && deleted && line.cogsBase == null) continue
         const agg = map.get(key) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
         const goods = split.lineGoods[lineIndex]!
         const estimate = estimatedLineCost(estimates, order.id, line.id)
@@ -322,8 +320,8 @@ export async function getProductProfitability(): Promise<{
   // Profit and COGS are taken over the orders whose cost is on record (historical orders have none); revenue and quantity keep every order.
   const currentFyCostedOrders = currentFyWithCost.filter((order) => !hasUnknownCost(estimates, order.id))
   const previousFyCostedOrders = previousFyWithCost.filter((order) => !hasUnknownCost(estimates, order.id))
-  const currentFyCostedMap = aggregateOrders(currentFyCostedOrders, true)
-  const previousFyCostedMap = aggregateOrders(previousFyCostedOrders, true)
+  const currentFyCostedMap = aggregateOrders(currentFyCostedOrders)
+  const previousFyCostedMap = aggregateOrders(previousFyCostedOrders)
   const orderCounts = (all: typeof currentFyOrders, withCost: typeof currentFyOrders) => {
     const counts = countCostEstimates(estimates, withCost)
     return { profitExcludedOrders: all.length - withCost.length, estimatedCostOrders: counts.estimated, unknownCostOrders: counts.unknown }

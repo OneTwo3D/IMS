@@ -32,7 +32,7 @@ import { getSettingValue } from '@/lib/settings-store'
 import { liveRemovalCreditNotes, orderHasRemovalPendingChargeback, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
-import type { ClosingCreditNoteReader } from '@/lib/domain/accounting/closing-credit-note-total'
+import type { ClosingCreditNoteReader, TypedRefundCreditNoteReader } from '@/lib/domain/accounting/closing-credit-note-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
@@ -3506,8 +3506,12 @@ async function queueRefundAccountingActions(input: {
           : builtCreditNotePayload
       // The refund that closes the order is told what is left of the invoice (never a refused, hand-posted row). Anything unsure leaves it as built.
       if (preparedCreditNote !== null && creditNoteTreatment.kind !== 'refused') {
-        const { closingCreditNoteTotal } = await import('@/lib/domain/accounting/closing-credit-note-total')
-        preparedCreditNote = await closingCreditNoteTotal(db as unknown as ClosingCreditNoteReader, { orderId: input.orderId, refundId: input.refundId, connector: settings.connector, currency: orderForCN?.currency ?? baseCurrency, roundingAccount: settings.roundingDifferenceAccount, payload: preparedCreditNote }, { loadRates: async () => (await import('@/lib/connectors/xero/tax-rate-lookup')).loadStoredXeroRateOf() })
+        const { closingCreditNoteTotal, typedRefundCreditNoteTotal } = await import('@/lib/domain/accounting/closing-credit-note-total')
+        const target = { orderId: input.orderId, refundId: input.refundId, connector: settings.connector, currency: orderForCN?.currency ?? baseCurrency, roundingAccount: settings.roundingDifferenceAccount }
+        const rateDeps = { loadRates: async () => (await import('@/lib/connectors/xero/tax-rate-lookup')).loadStoredXeroRateOf() }
+        // A typed shop refund first totals what was typed; the refund that closes the order then totals what is left of the invoice instead.
+        preparedCreditNote = await typedRefundCreditNoteTotal(db as unknown as TypedRefundCreditNoteReader, { ...target, payload: preparedCreditNote }, rateDeps)
+        preparedCreditNote = await closingCreditNoteTotal(db as unknown as ClosingCreditNoteReader, { ...target, payload: preparedCreditNote }, rateDeps)
       }
     }
   }
@@ -4015,6 +4019,8 @@ export async function createRefund(
     acknowledgeRemovalCreditNote?: boolean
     /** The money a storefront refund states (internal callers only; see `createSalesOrderRefund`). */
     shopRefundAmountForeign?: number
+    /** The shop refund's amount, where IMS worked the VAT out of a typed figure: kept, and the credit note totals it. */
+    typedGrossForeign?: number
     /** The money figure shown to the person recording a parked storefront refund (internal callers only; see `createSalesOrderRefund`). */
     moneyAboveTotalSeenForeign?: number
     /** A person records a parked storefront refund on a cancelled order (internal callers only; see `createSalesOrderRefund`). */
@@ -4216,6 +4222,7 @@ export async function createRefund(
       paymentRemovalRecordId: options?.paymentRemovalRecordId,
       acknowledgeRemovalCreditNote: options?.acknowledgeRemovalCreditNote === true,
       ...(isInternal && options?.shopRefundAmountForeign !== undefined ? { shopRefundAmountForeign: options.shopRefundAmountForeign } : {}),
+      ...(isInternal && options?.typedGrossForeign !== undefined ? { typedGrossForeign: options.typedGrossForeign } : {}),
       ...(isInternal && options?.moneyAboveTotalSeenForeign !== undefined ? { moneyAboveTotalSeenForeign: options.moneyAboveTotalSeenForeign } : {}),
       // o3d-j625: derived from the chart read above, NOT resolved a second time. Staging stamps this
       // value onto the allocation pin (`allocationProvedOnConnector`) and stamps the chart's own
