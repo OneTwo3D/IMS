@@ -258,7 +258,7 @@ import { findSalesOrderDeleteBlocker } from '@/lib/domain/sales/order-delete-gua
 import { queueSalesInvoiceUpdateForExistingAccountingInvoice } from '@/lib/domain/sales/sales-invoice-update-sync'
 import { Prisma, type ProductType, type TaxCategory } from '@/app/generated/prisma/client'
 import {
-  ORDER_LIST_PAGE_SIZE, isShortListQuery, SO_COMPLETED_STATUSES, SO_INVOICING_FILTERS, SO_STATUSES, buildListPage, buildSalesOrderListWhere,
+  ORDER_LIST_PAGE_SIZE, isShortListQuery, SO_COMPLETED_STATUSES, SO_INVOICING_FILTERS, SO_STATUSES, buildListPage, buildSalesOrderListOrderBy, normaliseSoSort, buildSalesOrderListWhere,
   normaliseListQuery, normalisePage, normaliseStatuses, soListHides,
   type ListPage, type SoListFilter, type SoListHidden,
 } from '@/lib/domain/lists/order-list-query'
@@ -1000,6 +1000,9 @@ export type SoListParams = {
   /** Filter by a custom field (a dropdown or yes / no field): its key and the chosen value. Unknown keys and values are ignored. */
   customFieldKey?: string
   customFieldValue?: string
+  /** Sort column and direction from the address (SO_SORT_FIELDS); anything else means newest first. */
+  sort?: string
+  dir?: string
 }
 
 export type SoListResult = ListPage & {
@@ -1078,7 +1081,7 @@ export async function getSalesOrders(params: SoListParams = {}): Promise<SoListR
     db.salesOrder.findMany({
       where,
       select: SO_SELECT,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      orderBy: buildSalesOrderListOrderBy(normaliseSoSort(params.sort, params.dir)),
       skip: (page - 1) * pageSize,
       take: pageSize,
     }),

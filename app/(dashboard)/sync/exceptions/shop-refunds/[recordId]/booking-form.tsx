@@ -30,7 +30,7 @@ function answersFor(kind: Line['kind']): PrestartLineAnswer[] {
 function initialLine(line: Line, defaultWarehouseId: string | null): LineState {
   const warehouseId = defaultWarehouseId ?? ''
   const items = line.kind === 'unmatched'
-    ? [{ sku: '', warehouseId, quantity: String(Number(line.refunded) - Number(line.booked)), unitCost: '' }]
+    ? [{ sku: '', warehouseId, quantity: String(Number(line.refunded) - line.bookedUnits), unitCost: '' }]
     : line.items.map((item) => ({ sku: '', warehouseId, quantity: item.quantity, unitCost: '' }))
   return { answer: '', keepOpen: false, quantityChecked: false, items }
 }
@@ -100,7 +100,7 @@ export function PrestartRefundBookingForm({ recordId, form }: { recordId: string
           <div key={line.id} className="space-y-2 rounded-lg border p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium">{line.label}</span>
-              <span className="text-xs text-muted-foreground">{`Refunded ${line.refunded}, ordered ${line.ordered ?? 'not known'}, booked ${line.booked}`}</span>
+              <span className="text-xs text-muted-foreground">{`Refunded ${line.refunded}, ordered ${line.ordered ?? 'not known'}, ${line.progress}`}</span>
             </div>
             {line.done ? <p className="text-sm">Booked.</p> : (
               <>
