@@ -295,15 +295,18 @@ export async function receiveGoods(
     for (let i = 0; i < (await selects.count()); i++) {
       await selects.nth(i).selectOption(opts.warehouseId)
     }
-    // A non-destination warehouse needs an explicit confirmation before the receipt is accepted.
-    const confirmBox = dialog.getByRole('checkbox')
-    if (await confirmBox.count()) await confirmBox.first().check().catch(() => {})
   }
   // The quantity boxes start empty: with no quantity given, receive everything outstanding.
   if (opts.qty !== undefined) {
     await dialog.locator('input[type="number"]').first().fill(opts.qty)
   } else {
     await dialog.getByRole('button', { name: 'Receive all remaining' }).click()
+  }
+  // A non-destination warehouse needs an explicit confirmation before the receipt is accepted. The box is drawn only for
+  // a line with a quantity, and a quantity change clears the tick, so this comes after the quantities.
+  if (opts.warehouseId !== undefined) {
+    const confirmBox = dialog.getByRole('checkbox')
+    if (await confirmBox.count()) await confirmBox.first().check()
   }
   await dialog.getByRole('button', { name: /confirm receipt/i }).click()
   await expect(dialog).toBeHidden({ timeout: 30_000 })
