@@ -3,6 +3,8 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { Card } from '@/components/ui/card'
 import { getPrestartRefundRecord } from '@/app/actions/refused-actions'
+import { getPrestartRefundBookingForm } from '@/app/actions/prestart-refunds'
+import { PrestartRefundBookingForm } from './booking-form'
 
 export const metadata: Metadata = {
   title: 'Shop refund record',
@@ -10,11 +12,12 @@ export const metadata: Metadata = {
 
 export const dynamic = 'force-dynamic'
 
-/** What the shop stated about one refund IMS cannot book. Read-only: nothing is booked here. */
+/** What the shop stated about one refund IMS cannot book, and (switch `prestart_refund_booking_enabled`) the form that books what came back. */
 export default async function ShopRefundRecordPage({ params }: { params: Promise<{ recordId: string }> }) {
   const { recordId } = await params
   const record = await getPrestartRefundRecord(recordId)
   if (!record) notFound()
+  const booking = record.open ? await getPrestartRefundBookingForm(recordId) : null
   const closed = record.open
     ? 'Open'
     : `Closed${record.closedAt ? ` ${record.closedAt.slice(0, 16).replace('T', ' ')} UTC` : ''}${record.closedBy ? ` by ${record.closedBy}` : ''}: ${record.outcome ?? 'outcome not recorded'}`
@@ -30,7 +33,7 @@ export default async function ShopRefundRecordPage({ params }: { params: Promise
       <Link className="text-sm underline underline-offset-2" href="/sync/exceptions#refused-actions">Back to Sync Exceptions</Link>
       <Card className="p-4 space-y-3">
         <h1 className="text-sm font-semibold">{`Shop refund record: order ${record.orderNumber}`}</h1>
-        <p className="text-xs text-muted-foreground">What the shop stated about this refund. Nothing is booked from this page.</p>
+        <p className="text-xs text-muted-foreground">{booking ? 'What the shop stated about this refund.' : 'What the shop stated about this refund. Nothing is booked from this page.'}</p>
         <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
           {facts.map(([label, value]) => (
             <div key={label} className="contents">
@@ -40,6 +43,7 @@ export default async function ShopRefundRecordPage({ params }: { params: Promise
           ))}
         </dl>
         {record.task && <p className="text-xs text-muted-foreground">{record.task}</p>}
+        {record.creditNoteReminder && <p className="text-sm font-medium">{record.creditNoteReminder}</p>}
         {record.hasGiftCard && <p className="text-sm font-medium">Check that the gift card was cancelled.</p>}
         {record.lines.length === 0 ? <p className="text-sm">No items named (money only).</p> : (
           <div className="overflow-x-auto">
@@ -64,6 +68,12 @@ export default async function ShopRefundRecordPage({ params }: { params: Promise
           </div>
         )}
       </Card>
+      {booking && (
+        <Card className="p-4 space-y-3">
+          <h2 className="text-sm font-semibold">Book what came back</h2>
+          {booking.refusal ? <p className="text-sm">{booking.refusal}</p> : <PrestartRefundBookingForm recordId={recordId} form={booking} />}
+        </Card>
+      )}
     </div>
   )
 }
