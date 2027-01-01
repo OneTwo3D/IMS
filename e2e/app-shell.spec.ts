@@ -42,7 +42,7 @@ test.describe('app shell', () => {
     await page.goto('/dashboard')
     const search = page.getByRole('combobox', { name: /search orders, products and customers/i })
     await search.fill('ab')
-    await expect(page.getByText('Type at least 3 characters to search.')).toBeVisible()
+    await expect(page.getByText('Type at least 3 characters to search records.')).toBeVisible()
   })
 
   test('the Warnings pill filter (On Hold) can be seen and cleared in the sales list', async ({ page }) => {

@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { Plus, Ship } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { PoListResult } from '@/app/actions/purchase-orders'
@@ -36,6 +37,15 @@ export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, 
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
   const [showFreight, setShowFreight] = useState(false)
+  const router = useRouter()
+  // The top-bar search's "New purchase order" (?create=1); read from the address so it also works when already here.
+  const openCreate = useSearchParams().get('create') === '1'
+
+  function closeCreate() {
+    setShowCreate(false)
+    // Drop the parameter, or the dialog would stay open.
+    if (openCreate) router.replace('/purchase-orders')
+  }
 
   const currencySymbols: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
   const currencyPositions: Record<string, 'PREFIX' | 'POSTFIX'> = { [baseCurrency.code]: baseCurrency.symbolPosition }
@@ -58,7 +68,7 @@ export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, 
         </div>
       </div>
       <PoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
-      {showCreate && (
+      {(showCreate || openCreate) && (
         <PoFormDialog
           suppliers={suppliers}
           warehouses={warehouses}
@@ -67,7 +77,7 @@ export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, 
           purchaseUnits={purchaseUnits}
           companyHomeCountry={companyHomeCountry}
           showMargin={showMargin}
-          onClose={() => setShowCreate(false)}
+          onClose={closeCreate}
         />
       )}
       {showFreight && (

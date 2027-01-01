@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { SoListResult } from '@/app/actions/sales'
@@ -41,11 +41,13 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
   const [showCreate, setShowCreate] = useState(newOrderFor !== undefined)
+  // The top-bar search's "New sales order" (?create=1); read from the address so it also works when already here.
+  const openCreate = useSearchParams().get('create') === '1'
 
   function closeCreate() {
     setShowCreate(false)
     // Drop the parameter, so a reload or "New Order" starts empty.
-    if (newOrderFor !== undefined) router.replace('/sales')
+    if (newOrderFor !== undefined || openCreate) router.replace('/sales')
   }
 
   const currencySymbols: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
@@ -65,7 +67,7 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
         </div>
       </div>
       <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
-      {showCreate && (
+      {(showCreate || openCreate) && (
         <SoFormDialog
           warehouses={warehouses}
           allocatableWarehouseIds={allocatableWarehouseIds}

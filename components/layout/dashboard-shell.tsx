@@ -1,8 +1,9 @@
 'use client'
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { Sidebar } from './sidebar'
 import { Topbar } from './topbar'
+import { quickEntries } from './nav-model'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { PageTitleProvider } from '@/lib/page-title'
 import type { ShellStatusSummary } from '@/lib/shell/status-summary'
@@ -79,6 +80,13 @@ export function DashboardShell({
   }, [isPhone])
   const sidebarOpen = isPhone ? drawerOpen : !collapsed
 
+  const searchEntries = useMemo(
+    () => (isSupplier ? null : quickEntries(userRole ?? '', {
+      shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled: returnCasesEnabled ?? false,
+    })),
+    [isSupplier, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled],
+  )
+
   const sidebarProps = {
     companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled, supplierPortal,
   }
@@ -122,7 +130,7 @@ export function DashboardShell({
             sidebarOpen={sidebarOpen}
             sidebarControlsId={isPhone ? 'app-sidebar-drawer' : 'app-sidebar'}
             statusSummary={statusSummary}
-            showSearch={!isSupplier}
+            searchEntries={searchEntries}
           />
           <main id="main-content" tabIndex={-1} className="relative flex-1 overflow-auto p-3 sm:p-4 md:p-6">
             {children}

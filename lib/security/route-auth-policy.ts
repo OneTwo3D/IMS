@@ -590,7 +590,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/shell/search': {
     access: 'authenticated',
-    reason: 'Requires an authenticated internal user; read-only navigation search whose groups are each gated on the sales, inventory or purchasing permission.',
+    reason: 'Requires an authenticated internal user (POST, so typed text stays out of URLs); read-only navigation search whose groups are each gated on the sales, inventory or purchasing permission.',
   },
   '/api/shell/status': {
     access: 'authenticated',
