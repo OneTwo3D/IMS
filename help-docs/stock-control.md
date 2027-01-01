@@ -61,6 +61,8 @@ The adjustments CSV export gains a `reason` column while the setting is on, so a
 
 ### Adjustment Reasons
 
+The **Add reasons** and **Settings > Inventory** links in the adjustment forms open **Settings > Inventory** at **Stock Adjustment Reasons**.
+
 When adjustment reasons are configured, a single adjustment requires one (a bulk line can be saved without). With none configured the form shows a free-text **Reason / Note** box instead. Common reasons include:
 
 - Stocktake correction

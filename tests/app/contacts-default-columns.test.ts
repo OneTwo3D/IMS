@@ -17,7 +17,7 @@ mock.module('next/link', {
 mock.module('@/app/actions/customers', {
   namedExports: {
     createCustomer: async () => ({}),
-    updateCustomer: async () => ({}),
+    updateCustomer: async () => ({}), findCustomerDuplicates: async () => [],
     importContactsCsv: async () => ({}),
     anonymiseCustomer: async () => ({}),
   },

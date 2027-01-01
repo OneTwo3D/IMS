@@ -24,6 +24,8 @@ type SearchParams = {
   page?: string
   sort?: string
   dir?: string
+  /** `1` opens the Add Product dialog (the empty list's "Add one" link and /inventory/new). */
+  create?: string
 }
 
 export default async function InventoryPage({
@@ -65,7 +67,7 @@ export default async function InventoryPage({
 
   return (
     <div className="space-y-4">
-      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} listParams={{ ...sp }} />
+      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} listParams={{ ...sp }} openCreate={canEdit && sp.create === '1'} />
 
       <ProductFilters
         search={sp.search}

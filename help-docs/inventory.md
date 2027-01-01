@@ -184,6 +184,8 @@ Repair in every case is the same: re-import the affected products through the pr
 
 ## Creating a Product
 
+Click **Add Product** on the product list. On an empty list, the **Add one** link (shown to users who may edit products) opens the same form, as does the address `/inventory?create=1`.
+
 Click **New Product** to open the product form. (On an existing product, in edit mode, the **Save Product** button sits in the page header, next to the product name, so it stays in view however far down the form you are.) The following fields are available:
 
 | Field | Description |
