@@ -22,7 +22,7 @@ async function resolve(net: number, tax: string, over: Record<string, unknown> =
 
 test('the allowance is half a GBP penny at the order rate plus half an order-currency minor unit', async () => {
   const { wcConvertedTaxAllowance } = await orderImport()
-  assert.equal(wcConvertedTaxAllowance('NOK', NOK_RATE)?.toString(), '0.072')
+  assert.equal(wcConvertedTaxAllowance('EUR', 1.2)?.toString(), '0.011')
   assert.equal(wcConvertedTaxAllowance('NOK', 0), null)
 })
 
@@ -56,4 +56,29 @@ test('the component check accepts the same gap only where the allowance is given
   const component = { label: 'Shipping', netForeign: 124.34, rateValue: 0.25, reportedTaxForeign: '31.05' }
   assert.equal(reconcileWcDocumentTax([component], 'NOK').reconciles, false)
   assert.equal(reconcileWcDocumentTax([{ ...component, allowanceForeign: toDecimal('0.072') }], 'NOK').reconciles, true)
+})
+
+test('the allowance never exceeds the rounding line the poster can place on one goods line plus shipping', async () => {
+  const { wcConvertedTaxAllowance } = await orderImport()
+  const { planXeroRoundingLine } = await import('@/lib/connectors/xero/write-path')
+  const plan = (net: number, tax: string) => planXeroRoundingLine({
+    lines: [{ quantity: 1, unitAmount: 100.1, taxType: 'OUTPUT2' }], extraLines: [{ quantity: 1, unitAmount: net, taxType: 'OUTPUT2' }],
+    lineAmountsIncludeTax: false, rateOf: () => 25, account: 'rounding', orderTotal: Number((125.13 + net + Number(tax)).toFixed(2)), orderTotalRequired: true, what: 'The invoice',
+  })
+  let accepted = 0
+  for (const rate of [NOK_RATE, 150]) {
+    const convertedTaxAllowance = wcConvertedTaxAllowance('NOK', rate)
+    for (const net of [124, 124.01, 124.02, 124.03, 124.34]) {
+      for (let cents = -9; cents <= 9; cents += 1) {
+        const tax = (Math.round(net * 25) / 100 + cents / 100).toFixed(2)
+        const r = await resolve(net, tax, { convertedTaxAllowance })
+        if (!r.convertedRounding) continue
+        accepted += 1
+        assert.doesNotThrow(() => plan(net, tax), `net ${net}, tax ${tax}`)
+      }
+    }
+  }
+  assert.ok(accepted > 10)
+  assert.throws(() => plan(124, '30.93'), /beyond the reconciliation tolerance/)
+  assert.equal((await resolve(124, '30.93')).resolved, false)
 })

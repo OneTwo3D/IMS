@@ -138,3 +138,11 @@ test('US zero-tax order with two 0% tax lines and an untaxed duty fee: shipping 
   assert.equal(rec.shippingTax.taxType, 'ZERORATEDOUTPUT')
   assert.equal(rec.unreconciledReason, null)
 })
+
+test('exempt EU order whose tax line maps to NONE: untaxed shipping still gets a type the poster accepts', async () => {
+  zeroRows = [ZERO]
+  const { resolution, rec } = await run(order({ tax_lines: [{ id: 9, rate_id: 182, rate_code: 'DUTY', label: 'Taxes & Duties', rate_percent: 0, tax_total: '0.00', shipping_tax_total: '0.00' }] }))
+  assert.equal(resolution.accountingTaxType, 'ZERORATEDOUTPUT')
+  assert.equal(rec.shippingTax.taxType, 'ZERORATEDOUTPUT')
+  assert.equal(rec.unreconciledReason, null)
+})

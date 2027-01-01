@@ -559,10 +559,21 @@ const SHOP_BASE_TAX_ROUNDING = '0.005'
 /**
  * THE TAX GAP A CONVERTED ORDER CAN CARRY. The shop rounds tax in GBP pence and converts the result, so in the order currency the reported tax can sit up to half a penny times the
  * order's own exchange rate away from net x rate, plus the order currency's own rounding (half a minor unit). `fxRateToBase` is order-currency units per one base unit.
+ *
+ * NEVER MORE THAN THE POSTER CAN PLACE. The rounding line that makes the invoice total the order is capped (`planXeroRoundingLine`): on the smallest document that carries shipping, one goods line plus
+ * the shipping, at two minor units plus `reconciliationBound(2)`, less half a cent of per-line rounding on each of the two. A larger gap would be accepted here and then refused when the invoice posts.
  */
+const POSTABLE_TAX_GAP = toDecimal('0.02').add(toDecimal(reconciliationBound(2))).sub('0.01')
+
 export function wcConvertedTaxAllowance(currency: string, fxRateToBase: number): Decimal | null {
   if (!Number.isFinite(fxRateToBase) || fxRateToBase <= 0) return null
-  return toDecimal(SHOP_BASE_TAX_ROUNDING).mul(toDecimal(fxRateToBase)).add(toDecimal(10).pow(-currencyMinorUnits(currency)).div(2))
+  const explained = toDecimal(SHOP_BASE_TAX_ROUNDING).mul(toDecimal(fxRateToBase)).add(toDecimal(10).pow(-currencyMinorUnits(currency)).div(2))
+  return explained.gt(POSTABLE_TAX_GAP) ? POSTABLE_TAX_GAP : explained
+}
+
+/** Whether the poster accepts this tax type on a SHIPPING line (never `NONE`): its own check on a shipping-only probe, so the two cannot drift. */
+function postsOnShipping(taxType: string | null): boolean {
+  return findSalesDocumentTaxTypeProblems({ lines: [], shippingAmount: 1, shippingAccountCode: 'probe', shippingTaxType: taxType ?? undefined }).length === 0
 }
 
 /**
@@ -715,7 +726,6 @@ export function resolveWcShippingTaxRate(input: {
       return { taxType: exportZero.accountingTaxType, taxRateId: exportZero.taxRateId ?? null, rateValue: exportZero.taxRateValue, resolved: true, contributingRateCount: contributing.size }
     }
     // Only a type the POSTER accepts on a shipping line (shipping can never be on `NONE`): the poster's own check is run on a shipping-only probe, so the two cannot drift. Otherwise the invoice would be released as resolved and then refused.
-    const postsOnShipping = (taxType: string | null) => findSalesDocumentTaxTypeProblems({ lines: [], shippingAmount: 1, shippingAccountCode: 'probe', shippingTaxType: taxType ?? undefined }).length === 0
     const zeroTypes = new Map((input.namedZeroRates ?? []).filter((rate) => rate.source === 'mapped' && rate.taxRateValue === 0).map((rate) => [rate.accountingTaxType, rate] as const))
     // The tie is judged BEFORE the poster filter: two different 0% types on the goods are ambiguous whichever of them the poster would accept.
     if (zeroTypes.size === 1 && postsOnShipping([...zeroTypes.values()][0].accountingTaxType)) {
@@ -991,8 +1001,9 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     }
     return resolved
   })
-  // THE HEADER (and the discount) take the exempt order's zero rate too. A 0% rate the order's own tax lines name stays.
-  if (exemptZeroRate && !(orderDefaultSource === 'mapped' && taxRateValue === 0)) {
+  // THE HEADER (and the discount) take the exempt order's zero rate too. A 0% rate the order's own tax lines name stays, unless the poster
+  // refuses it on shipping (`NONE`): untaxed shipping that names no rate inherits the header's, and the invoice would be refused.
+  if (exemptZeroRate && !(orderDefaultSource === 'mapped' && taxRateValue === 0 && postsOnShipping(accountingTaxType))) {
     orderDefaultTaxRateId = exemptZeroRate.taxRateId ?? null
     taxRateName = exemptZeroRate.taxRateName
     taxRateValue = 0
