@@ -249,7 +249,7 @@ test('after an erasure the issued invoice is kept as issued, still served, and a
 test('a customer erased before the invoice was made gets none: refused once, with the reason, and not retried', { skip }, async () => {
   const s = await setup()
   const seeded = await seed(s.db)
-  const customer = await s.db.customer.create({ data: { firstName: 'Example', gdprAnonymisedAt: new Date() }, select: { id: true } })
+  const customer = await s.db.customer.create({ data: { firstName: 'Example', lastName: 'Buyer', gdprAnonymisedAt: new Date() }, select: { id: true } })
   try {
     await withSwitch(s.db, new Date(Date.now() - DAY), async () => {
       await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { customerId: customer.id } })
