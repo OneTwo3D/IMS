@@ -10,7 +10,7 @@ const read = (rel: string) => readFileSync(path.join(process.cwd(), rel), 'utf8'
 
 test('the Export CSV address carries every list filter, including one it does not know, and no view setting', () => {
   assert.equal(productExportHref({}), '/api/export/products')
-  assert.equal(productExportHref({ sort: 'sku', dir: 'desc', page: '3', search: undefined }), '/api/export/products')
+  assert.equal(productExportHref({ sort: 'sku', dir: 'desc', page: '3', template: '1', search: undefined }), '/api/export/products')
   assert.equal(productExportHref({ search: 'a b', categoryId: 'c1', laterFilter: 'x', sort: 'sku' }), '/api/export/products?search=a+b&categoryId=c1&laterFilter=x')
 })
 
@@ -30,4 +30,6 @@ test('"All Types" and "All Status" are no filter', () => {
   assert.equal(isUnfiltered({}), true)
   assert.equal(isUnfiltered({ type: 'ALL', lifecycleStatus: 'ALL' }), true)
   assert.equal(isUnfiltered({ supplierId: 's1' }), false)
+  assert.equal(isUnfiltered({ giftCard: 'unanswered' }), false)
+  assert.equal(isUnfiltered({ giftCard: 'something else' }), true)
 })

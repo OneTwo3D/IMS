@@ -4,7 +4,7 @@
  *
  * `Product.giftCard`: true a gift card, false staff said it is not one, null nobody said. The mark is each product's OWN: nothing is worked out
  * from the parent, so moving a product under another parent never changes it. A variation gets its own copy when it is created
- * (`giftCardMarkForNewVariation`) and when someone who may set the mark changes the parent's box.
+ * (`giftCardMarkForNewVariation`) and when someone who may set the mark changes the parent's answer.
  * Every writer of a new order line passes it through `withProductGiftCardMark`. A line that already says yes or no is left as it is, and
  * changing the product never touches lines already written.
  */
@@ -29,7 +29,7 @@ export async function giftCardMarkForNewVariation(
 }
 
 /** What a writer reports for a variation of a gift card it had to leave unmarked. */
-export const UNMARKED_GIFT_CARD_VARIATION = 'its parent is a gift card, but only a user with the price permission can set the Gift card mark, so it was created unmarked and its sales would post to Sales. Ask such a user to tick Gift card on it.'
+export const UNMARKED_GIFT_CARD_VARIATION = 'its parent is a gift card, but only a user with the price permission can set the Gift card mark, so it was created unmarked and its sales would post to Sales. Ask such a user to set Gift card to Yes on it.'
 
 /** The lines as given, with `giftCard: true` where the line does not yet say and its product is a gift card. */
 export async function withProductGiftCardMark<L extends { productId?: string | null; giftCard?: boolean | null }>(

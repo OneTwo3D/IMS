@@ -13,6 +13,8 @@ export type ProductListFilter = {
   lifecycleStatus?: ProductLifecycleStatus | 'ALL'
   categoryId?: string
   supplierId?: string
+  /** Only products on which, or on a variation of which, nobody has said whether it is a gift card. */
+  giftCard?: 'unanswered'
 }
 
 const PRODUCT_TYPES = new Set(['ALL', 'SIMPLE', 'VARIABLE', 'VARIANT', 'KIT', 'BOM', 'NON_INVENTORY'])
@@ -34,6 +36,7 @@ const FILTER_READERS: { [K in keyof Required<ProductListFilter>]: (value: unknow
   lifecycleStatus: (value) => str(value) as ProductLifecycleStatus | 'ALL' | undefined,
   categoryId: str,
   supplierId: str,
+  giftCard: (value) => (value === 'unanswered' ? 'unanswered' : undefined),
 }
 
 /** The list's filter as "Edit by CSV" and "Export CSV" receive it, or the reason it cannot be read. */
@@ -85,5 +88,9 @@ export function buildProductListWhere(params: ProductListFilter): Prisma.Product
       : {}),
     ...(params.categoryId ? { categoryId: params.categoryId } : {}),
     ...(params.supplierId ? { preferredSupplierId: params.supplierId } : {}),
+    // AND, not a second OR: the search above already uses OR.
+    ...(params.giftCard === 'unanswered'
+      ? { AND: [{ OR: [{ giftCard: null }, { variants: { some: { giftCard: null } } }] }] }
+      : {}),
   }
 }

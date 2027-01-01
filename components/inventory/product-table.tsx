@@ -172,6 +172,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
     if (searchParams.lifecycleStatus) params.set('lifecycleStatus', searchParams.lifecycleStatus)
     if (searchParams.categoryId) params.set('categoryId', searchParams.categoryId)
     if (searchParams.supplierId) params.set('supplierId', searchParams.supplierId)
+    if (searchParams.giftCard) params.set('giftCard', searchParams.giftCard)
     if (searchParams.sort) params.set('sort', searchParams.sort)
     if (searchParams.dir) params.set('dir', searchParams.dir)
     return params
@@ -190,6 +191,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
     if (searchParams.lifecycleStatus) params.set('lifecycleStatus', searchParams.lifecycleStatus)
     if (searchParams.categoryId) params.set('categoryId', searchParams.categoryId)
     if (searchParams.supplierId) params.set('supplierId', searchParams.supplierId)
+    if (searchParams.giftCard) params.set('giftCard', searchParams.giftCard)
     params.set('sort', field)
     params.set('dir', currentSort === field && currentDir === 'asc' ? 'desc' : 'asc')
     params.set('page', '1')
@@ -307,6 +309,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
             lifecycleStatus: searchParams.lifecycleStatus,
             categoryId: searchParams.categoryId,
             supplierId: searchParams.supplierId,
+            giftCard: searchParams.giftCard,
           }}
           filterTotal={total}
           canEditPrices={canEditPrices}

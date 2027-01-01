@@ -23,6 +23,7 @@ type Props = {
   lifecycleStatus?: string
   categoryId?: string
   supplierId?: string
+  giftCard?: string
   productCategories: { id: string; name: string; parentId: string | null; path: string }[]
   supplierOptions: { id: string; name: string }[]
   /** inventory.prices: offers the COGS Value column in the column picker. */
@@ -31,7 +32,7 @@ type Props = {
   savedColumns?: string | null
 }
 
-export function ProductFilters({ search, type, lifecycleStatus, categoryId, supplierId, productCategories, supplierOptions, canSeeStockValue = false, savedColumns = null }: Props) {
+export function ProductFilters({ search, type, lifecycleStatus, categoryId, supplierId, giftCard, productCategories, supplierOptions, canSeeStockValue = false, savedColumns = null }: Props) {
   const router = useRouter()
   const pathname = usePathname()
   const [isPending, startTransition] = useTransition()
@@ -53,13 +54,14 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
       if (key !== 'lifecycleStatus' && lifecycleStatus && lifecycleStatus !== 'ALL') params.set('lifecycleStatus', lifecycleStatus)
       if (key !== 'categoryId' && categoryId) params.set('categoryId', categoryId)
       if (key !== 'supplierId' && supplierId) params.set('supplierId', supplierId)
+      if (key !== 'giftCard' && giftCard) params.set('giftCard', giftCard)
       if (value) params.set(key, value)
       // reset page on filter change
       startTransition(() => {
         router.push(`${pathname}?${params.toString()}`)
       })
     },
-    [router, pathname, search, type, lifecycleStatus, categoryId, supplierId]
+    [router, pathname, search, type, lifecycleStatus, categoryId, supplierId, giftCard]
   )
 
   useEffect(() => {
@@ -153,6 +155,19 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
           {supplierOptions.map((supplier) => (
             <option key={supplier.id} value={supplier.id}>{supplier.name}</option>
           ))}
+        </Select>
+      </div>
+
+      <div className="w-full sm:w-52">
+        <label htmlFor="inventory-gift-card" className="sr-only">Filter by gift card answer</label>
+        <Select
+          id="inventory-gift-card"
+          className="w-full"
+          value={giftCard ?? ''}
+          onChange={(e) => update('giftCard', e.target.value)}
+        >
+          <option value="">Gift card: any</option>
+          <option value="unanswered">Gift card: not answered</option>
         </Select>
       </div>
 
