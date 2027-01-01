@@ -136,6 +136,7 @@ let COGS_ROWS: unknown[] = []
 let ORDERS: unknown[] = []
 let CREDIT_LINES: unknown[] = []
 let CREDIT_WHERE: Record<string, unknown> | null = null
+let CREDIT_WITHOUT_LINES_WHERE: unknown = null
 let PRODUCT_WHERE: Record<string, unknown> | null = null
 /**
  * THE PRODUCTS THE REPORT'S OWN FILTER ADMITS — what `db.product.findMany({ where: productWhere })`
@@ -158,7 +159,7 @@ mock.module('@/lib/db', {
           return cohort ? (ORDERS as Array<{ uninvoiced?: boolean }>).filter((o) => !o.uninvoiced) : (ORDERS as FixtureOrder[]).map(storedOrder)
         },
       },
-      salesOrderRefund: { findMany: async () => [] },
+      salesOrderRefund: { findMany: async (args?: { where?: unknown }) => { CREDIT_WITHOUT_LINES_WHERE = args?.where ?? null; return [] } },
       salesOrderRefundLine: {
         /**
          * THE STAND-IN HONOURS THE `WHERE` IT IS GIVEN, because the defect under test is IN the where.
@@ -632,21 +633,30 @@ test('a line split across two warehouses shares its credit by the same qty propo
 // period and the filter are two different questions and round 1 answered them with one clause.
 // ---------------------------------------------------------------------------------------------
 
-test('the credit window is the refund date, and nothing else narrows the query (o3d-rv4a, Codex r2 HIGH 1)', async () => {
-  // The period rule is the refund's own `refundedAt`, and it is now the ONLY clause: an order-id
-  // restriction here is the round-1 defect, so its absence is asserted universally rather than by
-  // listing the keys that happen to be present today.
+test('the credit window is the shop\u2019s refund date, and nothing else narrows the query (o3d-rv4a, Codex r2 HIGH 1)', async () => {
+  // The period rule is the one of lib/domain/sales/order-period.ts, and it is the ONLY clause: an order-id restriction here is the round-1
+  // defect, so its absence is asserted universally rather than by listing the keys that happen to be present today.
   workedExample([creditAgainstLine('L1', 'O1', 'p1', '100', 'NET')])
   await report()
   // The period clause is entry 0 of an AND; entry 1 is the invoiced-basis cohort (`refund.order`).
   const clauses = (CREDIT_WHERE as { AND: Array<{ refund: Record<string, unknown> }> }).AND
   assert.equal(clauses.length, 2)
-  assert.deepEqual(Object.keys(clauses[0]!.refund), ['refundedAt'])
   assert.deepEqual(Object.keys(clauses[1]!.refund), ['order'])
-  const where = clauses[0] as unknown as { refund: { refundedAt: { gte: Date; lt: Date } } }
   // June 2026 is BST: the London day starts at 23:00Z the evening before (o3d-bo89l, the same window the COGS entries use).
-  assert.equal(where.refund.refundedAt.gte.toISOString(), '2026-05-31T23:00:00.000Z')
-  assert.equal(where.refund.refundedAt.lt.toISOString(), '2026-06-30T23:00:00.000Z')
+  const window = { gte: new Date('2026-05-31T23:00:00.000Z'), lt: new Date('2026-06-30T23:00:00.000Z') }
+  assert.deepEqual(clauses[0], { refund: { deletedAt: null, AND: [{ OR: [{ shopRefundedAt: window }, { shopRefundedAt: null, refundedAt: window }] }] } })
+  // A refund with an amount and no lines is placed on the same day.
+  assert.deepEqual((CREDIT_WITHOUT_LINES_WHERE as { AND: unknown[] }).AND[0], { OR: [{ shopRefundedAt: window }, { shopRefundedAt: null, refundedAt: window }] })
+})
+
+test('a report with a refund in the period says that no cost comes off with it', async () => {
+  const { COGS_REFUND_COST_NOTICE } = await import('@/lib/analytics/refund-figure-surfaces')
+  workedExample([])
+  assert.ok(!(await report()).notices.includes(COGS_REFUND_COST_NOTICE), 'nothing to say without a refund')
+  workedExample([creditAgainstLine('L1', 'O1', 'p1', '100', 'NET')])
+  const { notices, totals } = await report()
+  assert.ok(notices.includes(COGS_REFUND_COST_NOTICE))
+  assert.equal(totals.cogsBase.exactString(), '40', 'the cost is the dispatch\u2019s, refund or no refund')
 })
 
 test('an in-period credit against an EARLIER period’s order is loaded, not dropped (Codex r2 HIGH 1)', async () => {
@@ -717,7 +727,7 @@ test('COGS and Gross Margin load credit for the SAME window, from the query each
   // Consistency with Gross Margin is the entire basis of this design, so where the two must agree it
   // is PROVED, not documented. Both wheres are captured from the queries the two reports really run,
   // over the same window, and compared whole. Re-adding an order-id restriction to either side — or
-  // moving one report's period anchor off `refundedAt` — turns this red; a comment claiming agreement
+  // moving one report off the shared period clause — turns this red; a comment claiming agreement
   // could not.
   workedExample([])
   await report()
@@ -747,12 +757,8 @@ test('COGS and Gross Margin load credit for the SAME window, from the query each
     now: () => new Date('2026-06-30T00:00:00.000Z'),
   } as unknown as Parameters<typeof getMarginAnalyticsReport>[1])
   assert.ok(marginWhere, 'the Gross Margin report issued no refund-line query')
-  // Gross Margin places a refund on the day the SHOP made it (`shopRefundedAt`, else `refundedAt`); the COGS report still places it on
-  // `refundedAt`. Same window on both, and nothing but the date column differs. When COGS moves to the shop date, make this an equality again.
-  const period = (cogsWhere as { AND: Array<{ refund: { refundedAt?: unknown } }> }).AND[0]!
-  const window = period.refund.refundedAt
-  assert.deepEqual(period, { refund: { refundedAt: window } })
-  assert.deepEqual((marginWhere as { AND: unknown[] }).AND[0], { refund: { deletedAt: null, AND: [{ OR: [{ shopRefundedAt: window }, { shopRefundedAt: null, refundedAt: window }] }] } })
+  const period = (cogsWhere as { AND: unknown[] }).AND[0]
+  assert.deepEqual((marginWhere as { AND: unknown[] }).AND[0], period)
 })
 
 // ---------------------------------------------------------------------------------------------

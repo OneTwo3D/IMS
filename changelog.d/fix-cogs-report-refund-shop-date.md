@@ -1,0 +1,1 @@
+- COGS report: a refund is now counted on the day the shop made it (else the day IMS recorded it), as on Gross Margin, instead of always on the day IMS recorded it. Figures for past periods can move where the two days differ. A refund takes revenue off the report and no cost, and the report now says so when the period has refunds.

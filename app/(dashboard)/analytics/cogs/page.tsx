@@ -161,7 +161,7 @@ export default async function CogsPage({ searchParams }: { searchParams: Promise
   return (
     <InventoryCostingReportPage
       title="COGS Report"
-      description="Cost of goods sold grouped by product, category, warehouse, customer, or channel. Revenue is the dispatch's ex-VAT sales-line revenue less the net-basis credit raised in the period, and is shown only where sales movement references match cleanly."
+      description="Cost of goods sold grouped by product, category, warehouse, customer, or channel. Revenue is the dispatch's ex-VAT sales-line revenue less the net-basis refunds made in the period, and is shown only where sales movement references match cleanly."
       reportKey="cogs"
       filters={inventoryCostingFiltersForUi({ ...filters, groupBy: report.groupBy })}
       filterOptions={filterOptions}
