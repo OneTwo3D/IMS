@@ -39,6 +39,16 @@ export type BundleAvailability = {
   problem: BundleRecipeProblem | null
 }
 
+/**
+ * Asks for the figure ONE BASKET of the shop can have, in place of the figure the IMS shows (`shortKits` in the cart's holds): only the warehouses
+ * that serve the shop, and less the units of each part that somebody else has a claim on. Where the claimed units lie is not known, so they are taken
+ * from the warehouses that could build the most of the bundle first: the figure may then be lower than what could be built, never higher.
+ */
+export type BundleShopView = {
+  warehouses: Prisma.WarehouseWhereInput
+  claimed: (bundleId: string) => ReadonlyMap<string, Prisma.Decimal>
+}
+
 type LoadedRecipes = { recipes: Map<string, BundleRecipe>; graph: Map<string, FulfillmentGraphNode> }
 
 /**
@@ -91,9 +101,9 @@ export async function loadBundleRecipes(client: BundleClient, bundleIds: readonl
  * summed. What the push takes off on top (location buffers, orders the shop has but IMS holds no reservation for) belongs to
  * the shop channel and is not applied here.
  *
- * Six queries for any number of bundles, plus one per level of nesting; none when there is no bundle.
+ * Six queries for any number of bundles, plus one per level of nesting; none when there is no bundle. Screens pass no `shop`.
  */
-export async function loadBundleAvailability(client: BundleClient, bundleIds: readonly string[]): Promise<Map<string, BundleAvailability>> {
+export async function loadBundleAvailability(client: BundleClient, bundleIds: readonly string[], shop?: BundleShopView): Promise<Map<string, BundleAvailability>> {
   const out = new Map<string, BundleAvailability>()
   const { recipes, graph } = await loadBundleRecipes(client, bundleIds)
   if (recipes.size === 0) return out
@@ -111,7 +121,7 @@ export async function loadBundleAvailability(client: BundleClient, bundleIds: re
   const [archived, warehouses, conditionCheck] = await Promise.all([
     client.product.findMany({ where: { id: { in: [...componentIds] }, lifecycleStatus: 'ARCHIVED' }, select: { id: true } }),
     client.warehouse.findMany({
-      where: { active: true },
+      where: { AND: [{ active: true }, shop?.warehouses ?? {}] },
       select: { id: true, code: true, name: true, type: true, availableForSale: true },
       orderBy: { code: 'asc' },
     }),
@@ -148,24 +158,51 @@ export async function loadBundleAvailability(client: BundleClient, bundleIds: re
 
   for (const [bundleId, recipe] of recipes) {
     const blocked = recipe.parts.length === 0 || usesArchived(bundleId)
-    const rows = warehouses.map((warehouse): BundleWarehouseStock => {
+    const counted = (warehouse: (typeof warehouses)[number]) => warehouse.availableForSale && !(conditionCheck && isQuarantineWarehouseType(warehouse.type))
+    const buildableAt = (warehouseId: string, levelOf: ReadonlyMap<string, Prisma.Decimal>) => {
       let buildable: Prisma.Decimal | null = null
       let limiting: string | null = null
       for (const part of blocked ? [] : recipe.parts) {
         const fromPart = part.qty.gt(0)
-          ? (free.get(`${part.productId}|${warehouse.id}`) ?? zero).div(part.qty).floor()
+          ? (levelOf.get(`${part.productId}|${warehouseId}`) ?? zero).div(part.qty).floor()
           : zero
         if (buildable === null || fromPart.lt(buildable)) {
           buildable = fromPart
           limiting = skuById.get(part.productId) ?? null
         }
       }
+      return { qty: buildable?.toNumber() ?? 0, limiting }
+    }
+
+    let left: ReadonlyMap<string, Prisma.Decimal> = free
+    if (shop && !blocked) {
+      const claimed = shop.claimed(bundleId)
+      const reduced = new Map(free)
+      // A stable sort: warehouses that could build as many keep the order of their codes.
+      const order = warehouses.filter(counted)
+        .map((warehouse) => ({ id: warehouse.id, qty: buildableAt(warehouse.id, free).qty }))
+        .sort((a, b) => b.qty - a.qty)
+      for (const part of recipe.parts) {
+        let claim = claimed.get(part.productId) ?? zero
+        for (const { id } of order) {
+          if (!claim.gt(0)) break
+          const key = `${part.productId}|${id}`
+          const taken = Prisma.Decimal.min(claim, reduced.get(key) ?? zero)
+          reduced.set(key, (reduced.get(key) ?? zero).minus(taken))
+          claim = claim.minus(taken)
+        }
+      }
+      left = reduced
+    }
+
+    const rows = warehouses.map((warehouse): BundleWarehouseStock => {
+      const { qty, limiting } = buildableAt(warehouse.id, left)
       return {
         warehouseId: warehouse.id,
         warehouseCode: warehouse.code,
         warehouseName: warehouse.name,
-        counted: warehouse.availableForSale && !(conditionCheck && isQuarantineWarehouseType(warehouse.type)),
-        calculatedQty: buildable?.toNumber() ?? 0,
+        counted: counted(warehouse),
+        calculatedQty: qty,
         limitingComponent: limiting,
       }
     })

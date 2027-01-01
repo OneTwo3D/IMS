@@ -250,5 +250,6 @@
 - The Webshop tab of a Component says **Not shown** for a page it already has and offers no changes to publish.
 - A basket with a gift card is refused before payment while the gift card liability account is not set or is the Sales account; a gift card line that carries VAT is flagged for staff at once under its own reason; a second line of a gift card added in the order form is a gift card line.
 - A checkout refused because gift cards cannot be sold at the moment answers its own code, `gift_card_unavailable`.
-- A checkout sells a kit no further than the figure the IMS shows for it: parts lying in different warehouses, or an archived part, make no kit.
+- A checkout sells a kit no further than the figure the IMS shows for it: parts lying in different warehouses, or an archived part, make no kit. Only warehouses synced to the shop count, what other baskets hold and what other lines of the basket need is taken off, and every shortage of a basket is named at once.
+- The publish bar names the product holding an address by name and SKU, the product editor orders variants like the other lists, the cart comparison shows a dash for an amount it cannot format, and a goods line added in an order edit is recorded as no gift card.
 - The webshop screens for staff (Webshop tab, product pickers, test quote, cart comparison) show a product name first with its SKU under it, list products by name, and show amounts as money, as the other screens do.

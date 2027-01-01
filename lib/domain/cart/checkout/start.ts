@@ -244,9 +244,9 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     const shortages = held
       .filter((product) => product.unmarkedLineIndexes.length > 0 && product.quantity.gt(available.get(product.productId)!))
       .map((product) => ({ productId: product.productId, available: available.get(product.productId)!.toFixed(), lineIndexes: product.unmarkedLineIndexes }))
-    // A kit whose short component already names its line is answered by that component.
-    const named = new Set(shortages.flatMap((shortage) => shortage.lineIndexes))
-    shortages.push(...(await shortKits(tx, locked.lines, virtual)).filter((kit) => !kit.lineIndexes.some((index) => named.has(index))))
+    // Every shortage at once: a part's and a kit's. A kit that is its own only component is named already.
+    const named = new Set(shortages.map((shortage) => shortage.productId))
+    shortages.push(...(await shortKits(tx, locked.lines, virtual, held, now, old?.id)).filter((kit) => !named.has(kit.productId)))
     if (shortages.length > 0) return { ok: false, code: 'out_of_stock', message: 'There is not enough stock for this basket.', shortages }
 
     if (old) await endCheckout(tx, old.id, ['STARTED'], old.holdExpiresAt <= now ? 'EXPIRED' : 'CANCELLED')

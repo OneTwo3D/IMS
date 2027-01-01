@@ -319,7 +319,8 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[part, '3']])
     // Five in stock and three held: a second such basket is short, on both lines that need the part.
     const other = await basket([{ productId: set, quantity: 1 }, { productId: part, quantity: 1 }])
-    assert.deepEqual(refused(await start(other), 'out_of_stock').shortages, [{ productId: part, available: '2', lineIndexes: [0, 1] }])
+    // The kit is named too: what is held and the loose line leave one part of the two that a kit takes.
+    assert.deepEqual(refused(await start(other), 'out_of_stock').shortages, [{ productId: part, available: '2', lineIndexes: [0, 1] }, { productId: set, available: '0', lineIndexes: [0] }])
   })
 
   await t.test('a marked kit with a short component starts; the same component bought by itself without the mark in the same basket refuses', async () => {
@@ -338,7 +339,7 @@ test('starting a checkout', { skip }, async (t) => {
     const part = await stocked('marked-part', 0, { webshopPreorder: true })
     const set = await kit('unmarked-set', [[part, '1']], { salesPriceBase: '13.73' })
     const cart = await basket([{ productId: set, quantity: 2 }])
-    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: part, available: '0', lineIndexes: [0] }])
+    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: part, available: '0', lineIndexes: [0] }, { productId: set, available: '0', lineIndexes: [0] }])
   })
 
   await t.test('a variant takes no mark from its parent', async () => {
@@ -370,6 +371,110 @@ test('starting a checkout', { skip }, async (t) => {
     // The pre-order mark lets a kit start short, as it does for any product.
     await db.product.update({ where: { id: split }, data: { webshopPreorder: true } })
     started(await start(cart))
+  })
+
+  /** A part with stock `n` in each warehouse named, and nowhere else. */
+  const spread = async (name: string, at: [string, number][]) => {
+    const id = await product(name, { salesPriceBase: '10.00' })
+    for (const [warehouseId, quantity] of at) await stock(id, quantity, 0, warehouseId)
+    return id
+  }
+  const set = (name: string, parts: string[], data: object = {}) => kit(name, parts.map((part) => [part, '1']), { salesPriceBase: '10.00', ...data })
+  /** Every product here costs 10.00 net: 12.00 a unit with VAT, and 4.74 shipping. */
+  const unitTotal = (units: number) => (units * 12 + 4.74).toFixed(2)
+  const shortagesOf = async (lines: { productId: string; quantity: number }[]) => {
+    const cart = await basket(lines)
+    const result = refused(await start(cart, unitTotal(lines.reduce((sum, line) => sum + line.quantity, 0))), 'out_of_stock')
+    assert.equal((await checkouts(cart.id)).length, 0)
+    return [...result.shortages!].sort((a, b) => a.productId.localeCompare(b.productId))
+  }
+  const sorted = (rows: { productId: string; available: string; lineIndexes: number[] }[]) => [...rows].sort((a, b) => a.productId.localeCompare(b.productId))
+
+  await t.test('the lines of one kit are added up, and so is a part a recipe uses twice', async () => {
+    const w = await warehouse()
+    const x = await spread('lines-x', [[w, 1]])
+    const y = await spread('lines-y', [[w, 1]])
+    const xy = await set('lines-set', [x, y])
+    const two = await shortagesOf([{ productId: xy, quantity: 1 }, { productId: xy, quantity: 1 }])
+    assert.equal(two.find((row) => row.productId === xy)!.available, '1')
+
+    // Three of the part: the kit holds one itself and one through the kit inside it, so one kit and no second.
+    const part = await spread('twice-part', [[w, 3]])
+    const inner = await set('twice-inner', [part])
+    const outer = await set('twice-outer', [part, inner])
+    assert.deepEqual(await shortagesOf([{ productId: outer, quantity: 2 }]), sorted([{ productId: part, available: '3', lineIndexes: [0] }, { productId: outer, available: '1', lineIndexes: [0] }]))
+  })
+
+  await t.test('every shortage of a basket is named at once, the part\'s and the kit\'s', async () => {
+    const [w, v] = [await warehouse(), await warehouse()]
+    const x = await spread('all-x', [[w, 4]])
+    const y = await spread('all-y', [[w, 1], [v, 3]])
+    const xy = await set('all-set', [x, y])
+    assert.deepEqual(await shortagesOf([{ productId: xy, quantity: 5 }]), sorted([
+      { productId: x, available: '4', lineIndexes: [0] }, { productId: y, available: '4', lineIndexes: [0] }, { productId: xy, available: '1', lineIndexes: [0] },
+    ]))
+  })
+
+  await t.test('a part on a line of its own and another kit of the same basket lower the figure of a kit', async () => {
+    const [w, v] = [await warehouse(), await warehouse()]
+    const a = await spread('share-a', [[w, 1], [v, 1]])
+    const b = await spread('share-b', [[w, 1]])
+    const c = await spread('share-c', [[w, 1]])
+    const ab = await set('share-ab', [a, b])
+    const ac = await set('share-ac', [a, c])
+    // Each alone can be built, and only one of the two: the one part B and C lie with serves one of them.
+    assert.deepEqual(await shortagesOf([{ productId: ab, quantity: 1 }, { productId: ac, quantity: 1 }]), sorted([
+      { productId: ab, available: '0', lineIndexes: [0] }, { productId: ac, available: '0', lineIndexes: [1] },
+    ]))
+
+    const one = await warehouse()
+    const p = await spread('own-part', [[one, 2]])
+    const q = await spread('own-other', [[one, 2]])
+    const pq = await set('own-set', [p, q])
+    assert.deepEqual(await shortagesOf([{ productId: pq, quantity: 2 }, { productId: p, quantity: 1 }]), sorted([
+      { productId: p, available: '2', lineIndexes: [0, 1] }, { productId: pq, available: '1', lineIndexes: [0] },
+    ]))
+  })
+
+  /** One kit fits: its two parts lie together in one warehouse only, and each lies once more on its own. */
+  const oneKit = async (name: string) => {
+    const [w, v, u] = [await warehouse(), await warehouse(), await warehouse()]
+    const a = await spread(`${name}-a`, [[w, 1], [v, 1]])
+    const b = await spread(`${name}-b`, [[w, 1], [u, 1]])
+    return { a, b, ab: await set(`${name}-set`, [a, b]) }
+  }
+
+  await t.test('what another basket holds lowers the figure of a kit', async () => {
+    const { ab } = await oneKit('held')
+    const [first, second] = [await basket([{ productId: ab, quantity: 1 }]), await basket([{ productId: ab, quantity: 1 }])]
+    started(await start(first, unitTotal(1)))
+    assert.deepEqual(refused(await start(second, unitTotal(1)), 'out_of_stock').shortages, [{ productId: ab, available: '0', lineIndexes: [0] }])
+  })
+
+  await t.test('of two baskets that ask for the one kit at once, one gets it', async () => {
+    const { ab } = await oneKit('race')
+    const carts = [await basket([{ productId: ab, quantity: 1 }]), await basket([{ productId: ab, quantity: 1 }])]
+    const results = await Promise.all(carts.map((cart) => start(cart, unitTotal(1))))
+    assert.deepEqual(results.map((result) => (result.ok ? 'ok' : result.code)).sort(), ['ok', 'out_of_stock'], JSON.stringify(results))
+  })
+
+  await t.test('only the warehouses that serve the shop make a kit', async () => {
+    const [w, v] = [await warehouse(), await warehouse()]
+    const away = await warehouse({ syncToStore: false })
+    const a = await spread('shop-a', [[w, 1], [away, 1]])
+    const b = await spread('shop-b', [[v, 1], [away, 1]])
+    const ab = await set('shop-set', [a, b])
+    // The IMS's own screens keep their figure.
+    const { loadBundleAvailability } = await import('@/lib/products/bundle-availability')
+    assert.equal((await loadBundleAvailability(db, [ab])).get(ab)!.available, 1)
+    assert.deepEqual(await shortagesOf([{ productId: ab, quantity: 1 }]), [{ productId: ab, available: '0', lineIndexes: [0] }])
+  })
+
+  // The IMS refuses to save such a kit and allocation cannot fill it: money would be taken for an order that never ships.
+  await t.test('a kit made only of parts without stock keeping is refused, and named once', async () => {
+    const service_ = await product('kit-service', { type: 'NON_INVENTORY', salesPriceBase: '10.00' })
+    const only = await set('service-set', [service_])
+    assert.deepEqual(await shortagesOf([{ productId: only, quantity: 1 }]), [{ productId: only, available: '0', lineIndexes: [0] }])
   })
 
   await t.test('a product without stock keeping gets no hold and never blocks', async () => {

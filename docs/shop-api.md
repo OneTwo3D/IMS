@@ -285,7 +285,7 @@ Every call can be sent again, also when its answer was lost; there are no retry 
 | `provider_unreachable` | 503 | Ask again later with the same call. Do not start a new payment or a new checkout. |
 | `failed` | 503 | The order could not be made yet. Do not pay again; complete again later, and tell staff if it stays. |
 
-`out_of_stock` answers `details.shortages`, one for each short product: `productId`, `available` and `lineIndexes` (positions in `cart.lines`, from 0). `available` is what is in stock for the product, and other lines of the basket may need it too, so lowering a named line alone may not help. A kit whose components are there but that cannot be put together from them (they lie in different warehouses, or one is archived) is named by its own `productId`, with the whole kits that can be built.
+`out_of_stock` answers `details.shortages`, one for each short product: `productId`, `available` and `lineIndexes` (positions in `cart.lines`, from 0). `available` is what is in stock for the product, and other lines of the basket may need it too, so lowering a named line alone may not help. A short kit is also named by its own `productId`, beside any short component, with the whole kits this basket can have: its components may lie in different warehouses or in one the shop does not sell from, one may be archived, or other baskets and other lines of this basket may have a claim on them. A kit made only of components without stock keeping is always short. All shortages come in one answer.
 
 The quote inside `total_changed` and `incomplete` is read like any other; a line refused with the `why` `zero_price` is explained under Why a line is refused.
 

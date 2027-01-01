@@ -2,7 +2,7 @@ import { Prisma, type CartCheckoutStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { loadBundleAvailability } from '@/lib/products/bundle-availability'
+import { loadBundleAvailability, loadBundleRecipes } from '@/lib/products/bundle-availability'
 import { lineFulfillmentRequirementQuantities } from '@/lib/products/fulfillment-requirement-snapshot'
 import {
   FulfillmentGraphCycleError,
@@ -163,6 +163,22 @@ export async function lockHeldProducts(tx: Prisma.TransactionClient, productIds:
   for (const { key } of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(${key})`
 }
 
+/** The warehouses `allocateSalesOrder` takes for a storefront order. */
+async function shopWarehouses(tx: Prisma.TransactionClient): Promise<Prisma.WarehouseWhereInput> {
+  return { active: true, availableForSale: true, syncToStore: true, ...sellableWarehouseWhere(await readReturnConditionCheckEnabled(tx)) }
+}
+
+/** What other checkouts hold of each product at `now`: the live holds. A product none holds is not in the map. */
+async function heldByOthers(tx: Prisma.TransactionClient, productIds: string[], now: Date, excludeCheckoutId?: string): Promise<Map<string, Decimal>> {
+  const holds = await tx.cartStockHold.findMany({
+    where: { productId: { in: productIds }, expiresAt: { gt: now }, ...(excludeCheckoutId ? { checkoutId: { not: excludeCheckoutId } } : {}) },
+    select: { productId: true, quantity: true },
+  })
+  const held = new Map<string, Decimal>()
+  for (const hold of holds) held.set(hold.productId, (held.get(hold.productId) ?? toDecimal(0)).add(toDecimal(hold.quantity)))
+  return held
+}
+
 /**
  * What a basket can still get of each product: `quantity - reservedQty`, never below 0 per warehouse, over the warehouses a storefront order is
  * allocated from, less the live holds of other checkouts; never below 0.
@@ -173,43 +189,59 @@ export async function availableForBaskets(
   now: Date,
   excludeCheckoutId?: string,
 ): Promise<Map<string, Decimal>> {
-  // The warehouses `allocateSalesOrder` takes for a storefront order.
-  const warehouse = { active: true, availableForSale: true, syncToStore: true, ...sellableWarehouseWhere(await readReturnConditionCheckEnabled(tx)) }
-  const levels = await tx.stockLevel.findMany({ where: { productId: { in: productIds }, warehouse }, select: { productId: true, quantity: true, reservedQty: true } })
-  const holds = await tx.cartStockHold.findMany({
-    where: { productId: { in: productIds }, expiresAt: { gt: now }, ...(excludeCheckoutId ? { checkoutId: { not: excludeCheckoutId } } : {}) },
-    select: { productId: true, quantity: true },
-  })
+  const levels = await tx.stockLevel.findMany({ where: { productId: { in: productIds }, warehouse: await shopWarehouses(tx) }, select: { productId: true, quantity: true, reservedQty: true } })
+  const held = await heldByOthers(tx, productIds, now, excludeCheckoutId)
   const zero = toDecimal(0)
   const available = new Map<string, Decimal>(productIds.map((id) => [id, zero]))
   for (const level of levels) {
     const free = toDecimal(level.quantity).sub(toDecimal(level.reservedQty))
     if (free.gt(0)) available.set(level.productId, available.get(level.productId)!.add(free))
   }
-  for (const hold of holds) available.set(hold.productId, available.get(hold.productId)!.sub(toDecimal(hold.quantity)))
+  for (const [id, quantity] of held) available.set(id, available.get(id)!.sub(quantity))
   for (const [id, quantity] of available) if (quantity.lt(0)) available.set(id, zero)
   return available
 }
 
 /**
- * THE KITS ASKED FOR BEYOND THE FIGURE THE IMS SHOWS FOR THEM (`loadBundleAvailability`, the one function for a bundle: whole kits per warehouse,
- * then summed; an archived part allows none). The components' own sums alone would put a kit together from parts in two warehouses, or out of an
- * archived one. It only ever refuses more: holds of other checkouts are counted on the components (`availableForBaskets`). A virtual line and a kit
- * with the pre-order mark are not asked.
+ * THE KITS ASKED FOR BEYOND WHAT THE BASKET CAN HAVE OF THEM. The components' own sums alone would put a kit together from parts in two
+ * warehouses, or out of an archived one. So the figure is that of `loadBundleAvailability` (whole kits per warehouse, then summed; an archived part
+ * allows none), over the warehouses a storefront order is allocated from, less what the live holds of other checkouts and the other lines of this
+ * basket (a part by itself, another kit) need of its parts. It only ever refuses more than the components do. A virtual line and a kit with the
+ * pre-order mark are not asked. `needed`: what `heldProducts` gave for these lines.
+ *
+ * LOCK ORDER: it takes no lock. The caller holds the customer's, the basket's and the checkout's rows and then the advisory locks of every product in
+ * `needed` (`lockHeldProducts`), the kits' parts among them, so the holds read here do not change until its transaction ends.
  */
 export async function shortKits(
   tx: Prisma.TransactionClient,
   lines: { productId: string; quantity: number }[],
-  virtualProductIds: ReadonlySet<string> = new Set(),
+  virtualProductIds: ReadonlySet<string>,
+  needed: readonly HeldProduct[],
+  now: Date,
+  excludeCheckoutId?: string,
 ): Promise<{ productId: string; available: string; lineIndexes: number[] }[]> {
   const shipped = lines.map((line, index) => ({ ...line, index })).filter((line) => !virtualProductIds.has(line.productId))
   const rows = await tx.product.findMany({ where: { id: { in: shipped.map((line) => line.productId) }, type: 'KIT', webshopPreorder: false }, select: { id: true } })
   if (rows.length === 0) return []
-  const bundles = await loadBundleAvailability(tx, rows.map((row) => row.id))
+  const ids = rows.map((row) => row.id)
+  const held = await heldByOthers(tx, needed.map((product) => product.productId), now, excludeCheckoutId)
+  const asked = (productId: string) => shipped.filter((line) => line.productId === productId).reduce((sum, line) => sum + line.quantity, 0)
+  const { recipes } = await loadBundleRecipes(tx, ids)
+  const bundles = await loadBundleAvailability(tx, ids, {
+    warehouses: await shopWarehouses(tx),
+    claimed: (bundleId) => {
+      const own = new Map(recipes.get(bundleId)!.parts.map((part) => [part.productId, part.qty.mul(asked(bundleId))]))
+      // The rest of the basket: all it needs of the part, less what the kit's own lines need of it.
+      return new Map(needed.map((product) => {
+        const rest = product.quantity.sub(own.get(product.productId) ?? 0)
+        return [product.productId, (held.get(product.productId) ?? toDecimal(0)).add(rest.gt(0) ? rest : 0)]
+      }))
+    },
+  })
   return [...bundles.keys()].sort().flatMap((productId) => {
-    const mine = shipped.filter((line) => line.productId === productId)
     const { available } = bundles.get(productId)!
-    return mine.reduce((sum, line) => sum + line.quantity, 0) > available ? [{ productId, available: String(available), lineIndexes: mine.map((line) => line.index) }] : []
+    const lineIndexes = shipped.filter((line) => line.productId === productId).map((line) => line.index)
+    return asked(productId) > available ? [{ productId, available: String(available), lineIndexes }] : []
   })
 }
 
