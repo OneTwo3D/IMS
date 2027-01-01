@@ -858,10 +858,10 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                     const discAmount = parseDiscount(line.discount, grossTotal)
                     const lineTotal = grossTotal - discAmount
                     const cogs = (avgCogs?.[line.productId] ?? 0) * line.qty
-                    // Not for a confirmed order (its own reservation is already out of Available), nor a kit (it holds no stock itself).
+                    // Not for a confirmed order (its own reservation is already out of Available).
                     const product = productById.get(line.productId)
-                    const stockNote = warehouseId && !editingConfirmed && product && (product.type === 'SIMPLE' || product.type === 'VARIANT' || product.type === 'BOM')
-                      ? orderFormStockNote({ qty: line.qty, warehouseId, stockByWarehouse: stockLevels[line.productId] ?? {}, allocatableWarehouseIds, oversellAllowed: product.oversellAllowed !== false })
+                    const stockNote = warehouseId && !editingConfirmed && product
+                      ? orderFormStockNote({ productType: product.type, qty: line.qty, warehouseId, stockByWarehouse: stockLevels[line.productId], allocatableWarehouseIds, oversellAllowed: product.oversellAllowed !== false })
                       : null
                     return (
                       <TableRow key={line.key}>

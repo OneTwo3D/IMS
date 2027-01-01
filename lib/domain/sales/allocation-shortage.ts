@@ -165,16 +165,23 @@ export const NOTHING_LEFT_TO_SHIP_REASON = 'All allocated lines are already cove
 /**
  * The line under a New Order row that asks for more than the chosen warehouse has free. The chosen warehouse is only the first
  * preference, so a shortage is stated only when all the warehouses that can fill the order are short together.
+ *
+ * A kit's figure is the whole kits each warehouse can build from its parts (the stock map supplies it); without that figure
+ * nothing is said.
  */
 export function orderFormStockNote(input: {
+  productType: string
   qty: number
   warehouseId: string
-  /** The product's stock per warehouse. */
-  stockByWarehouse: Readonly<Record<string, { available: number }>>
+  /** The product's stock per warehouse; undefined when there is no figure for it. */
+  stockByWarehouse: Readonly<Record<string, { available: number }>> | undefined
   allocatableWarehouseIds: ReadonlyArray<string>
   oversellAllowed: boolean
 }): string | null {
-  const freeIn = (id: string) => Math.max(0, input.stockByWarehouse[id]?.available ?? 0)
+  // Only goods that are stocked, or built from stocked parts. A stocked product with no stock rows has none; a kit with no figure is unknown.
+  if (!['SIMPLE', 'VARIANT', 'BOM', 'KIT'].includes(input.productType)) return null
+  if (input.productType === 'KIT' && !input.stockByWarehouse) return null
+  const freeIn = (id: string) => Math.max(0, input.stockByWarehouse?.[id]?.available ?? 0)
   const allocates = input.allocatableWarehouseIds.includes(input.warehouseId)
   const here = allocates ? freeIn(input.warehouseId) : 0
   if (allocates && input.qty <= here + EPSILON) return null

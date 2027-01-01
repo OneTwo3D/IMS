@@ -141,6 +141,7 @@ test('VAT names state the percentage once', () => {
 })
 
 const note = (qty: number, byWarehouse: Record<string, number>, oversellAllowed = false, allocatable = ['w1', 'w2']) => orderFormStockNote({
+  productType: 'SIMPLE',
   qty,
   warehouseId: 'w1',
   stockByWarehouse: Object.fromEntries(Object.entries(byWarehouse).map(([id, available]) => [id, { available }])),
@@ -208,4 +209,17 @@ test('free stock on the order screens comes from the warehouses the server says 
   assert.match(readFileSync('app/(dashboard)/sales/[id]/page.tsx', 'utf8'), /getAllocatableWarehouseIds\(id\),/)
   assert.match(readFileSync('app/(dashboard)/sales/page.tsx', 'utf8'), /getAllocatableWarehouseIds\(\),/)
   assert.match(readFileSync('lib/domain/sales/allocation-service.ts', 'utf8'), /where: allocatableWarehouseWhere\(\{ isShoppingOrder,|\.\.\.allocatableWarehouseWhere\(\{ isShoppingOrder,/)
+})
+
+test('order form: a kit is counted as the whole kits each warehouse can build, and nothing is said without that figure', () => {
+  const kit = (qty: number, stockByWarehouse: Record<string, { available: number }> | undefined) =>
+    orderFormStockNote({ productType: 'KIT', qty, warehouseId: 'w1', stockByWarehouse, allocatableWarehouseIds: ['w1', 'w2'], oversellAllowed: true })
+  const built = { w1: { available: 1 }, w2: { available: 2 }, shopless: { available: 9 } }
+  assert.equal(kit(3, built), '1 available in this warehouse. The rest can be allocated from another warehouse.')
+  assert.equal(kit(5, built), '1 available in this warehouse. 3 available in all warehouses that can fill this order: 2 short. The product is set to "Continue selling": the rest will be Backorder.')
+  assert.equal(kit(5, undefined), null)
+  assert.equal(orderFormStockNote({ productType: 'NON_INVENTORY', qty: 5, warehouseId: 'w1', stockByWarehouse: {}, allocatableWarehouseIds: ['w1'], oversellAllowed: true }), null)
+  // The form asks for every line with a product: kits are not filtered out before the note.
+  assert.match(FORM, /const stockNote = warehouseId && !editingConfirmed && product\n/)
+  assert.match(FORM, /orderFormStockNote\(\{ productType: product\.type, [^\n]*stockByWarehouse: stockLevels\[line\.productId\],/)
 })
