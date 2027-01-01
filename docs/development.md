@@ -938,7 +938,7 @@ The repo now enforces six rules:
 
 TOTP verification and setup, step-up, password reset, passkey and supplier quote throttling use the shared rate-limit backend in `lib/security/rate-limit.ts`. Password sign-in is throttled separately by `lib/auth/login-throttle.ts`: per-account failure counters kept in the `one_time_tokens` table (so they are shared by every process and survive a restart), with no cooldown for the first 5 failures, then 1 s doubling to a 15 minute cap.
 
-The top-bar search route (`/api/shell/search`) uses the same backend with a soft cap of 120 requests per 60 s per user, allowed all at once (a sliding window, not a smoothed rate). With the default in-memory backend the window is per process, so the effective cap is 120 times the number of Node processes (for example during a blue/green overlap), and a backend error lets the request through (fail-open). It is a cost guard, not a hard limit.
+The top-bar search route (`POST /api/shell/search`; the query is in the body, so it is not in access logs) uses the same backend with a soft cap of 120 requests per 60 s per user, allowed all at once (a sliding window, not a smoothed rate). With the default in-memory backend the window is per process, so the effective cap is 120 times the number of Node processes (for example during a blue/green overlap), and a backend error lets the request through (fail-open). It is a cost guard, not a hard limit.
 
 Local and single-process installs default to the in-memory backend:
 
