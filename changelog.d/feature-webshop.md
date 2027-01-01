@@ -257,3 +257,4 @@
 ### Product translation review (switched off)
 
 - The checks of a machine draft catch more added web addresses and unseen characters. A part refused before is asked again after the checks or the model change, and its finding says that it was not asked. A settings read that fails is no longer reported as a missing setting.
+- A draft also proposes the alt texts and download titles a language lacks. They are written only when approved on the translations screen. One migration (`product_copies.media_texts`).

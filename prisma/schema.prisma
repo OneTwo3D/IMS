@@ -1111,6 +1111,8 @@ model ProductCopy {
   sentBackSourceHash String?
   /// Of a machine draft: what the checks found (translate/qa.ts). Emptied by any later write that changes the text.
   findings         Json?
+  /// Of a machine draft: the picture texts and download titles it proposes. Written to the pictures only when a person approves with them on the screen.
+  mediaTexts       Json?     @map("media_texts")
   version          Int       @default(1)
   approvedById     String?
   approvedAt       DateTime?

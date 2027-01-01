@@ -13,6 +13,7 @@ import { getProductMasterMap, PRODUCT_MASTER_SETTING } from '../settings'
 import { lockProductRow } from '../copy/service'
 import { SHOP_LOCALES, SOURCE_LOCALE, type CopyResult, type LocaleTexts, type PublishedProduct, type ShopLocale } from '../copy/types'
 import { prepareImage, sniffMediaType, type MediaType, type PreparedImage } from './derivatives'
+import { cleanAlt } from './text'
 import { derivativeName, IMAGE_WIDTHS, mediaFileName, mediaSlug, mediaStorageRoot, nextMediaNumber } from './naming'
 import { withTurn } from './turn'
 
@@ -32,6 +33,7 @@ import { withTurn } from './turn'
  */
 
 export { publicMediaUrl, IMAGE_WIDTHS, mediaFileName } from './naming'
+export { cleanAlt }
 
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 export const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
@@ -368,12 +370,6 @@ export async function reorderMedia(productId: string, orderedIds: string[], expe
     await logActivity({ entityType: 'PRODUCT', entityId: productId, userId, tag: 'inventory', action: 'media_reordered', description: `Changed the order of the pictures and downloads of product ${sku}` })
   }
   return result
-}
-
-/** A picture's alt text as it may be stored: one line of at most 500 characters. Cut between characters, not between the two halves of one. */
-export function cleanAlt(alt: string | null | undefined): string {
-  const cleaned = alt?.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim() ?? ''
-  return /^[\s\S]{0,500}/u.exec(cleaned)![0]
 }
 
 /**

@@ -19,6 +19,11 @@ export type CopyFields = { name: string; slug: string; shortDescription: string 
 export const COPY_FIELD_KEYS = Object.keys({ name: 0, slug: 0, shortDescription: 0, description: 0, specs: 0, seo: 0 } satisfies Record<keyof CopyFields, 0>) as (keyof CopyFields)[]
 export const SEO_FIELD_KEYS = Object.keys({ titleOverride: 0, description: 0, shareImageMediaId: 0, noindex: 0, canonicalOverride: 0, focusKeyphrase: 0 } satisfies Record<keyof SeoFields, 0>) as (keyof SeoFields)[]
 
+/** A picture's alt text (`alt`) or a download's title (`title`) that a machine draft proposes, with the English text it was made from. */
+export type ProposedMediaText = { mediaId: string; field: 'alt' | 'title'; source: string; text: string }
+/** A proposed text as it was on the screen of whoever approves. */
+export type ApprovedMediaText = { mediaId: string; field: 'alt' | 'title'; text: string }
+
 export type CopyState = 'DRAFT' | 'IN_REVIEW' | 'APPROVED'
 export type CopyOrigin = 'person' | 'machine' | 'imported'
 

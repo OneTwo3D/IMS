@@ -11,9 +11,9 @@ export const QA_CODES = [
   'placeholder_lost', 'placeholder_invented', 'empty', 'unchanged_from_source', 'length_ratio', 'address_form', 'html_changed', 'glossary_term', 'number_changed', 'too_long',
 ] as const
 export type QaCode = (typeof QA_CODES)[number]
-export type QaField = 'name' | 'shortDescription' | 'description' | 'specs' | 'seo.titleOverride' | 'seo.description'
-/** `row`: of a specification, counted from 1. */
-export type QaFinding = { field: QaField; row?: number; code: QaCode; detail: string }
+export type QaField = 'name' | 'shortDescription' | 'description' | 'specs' | 'seo.titleOverride' | 'seo.description' | 'alt' | 'title'
+/** `row`: of a specification, counted from 1. `mediaId`: of a proposed picture text (`alt`) or download title (`title`). */
+export type QaFinding = { field: QaField; row?: number; mediaId?: string; code: QaCode; detail: string }
 export type Problem = { code: QaCode; detail: string }
 
 /** What a reader reads of a text: markup, names, SKUs, addresses and numbers with units are left out; picture texts are read too. */

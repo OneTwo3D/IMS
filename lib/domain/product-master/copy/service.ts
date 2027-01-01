@@ -6,6 +6,7 @@ import { isUniqueConstraintViolation } from '@/lib/db/prisma-unique-violation'
 import { canonicalJson, sha256Hex } from '@/lib/first-load/snapshot'
 import { groupOfField, type ProductMasterMap } from '../groups'
 import { getProductMasterMap, mastersIn } from '../settings'
+import { cleanAlt } from '../media/text'
 import type { TargetLocale } from '../translate/glossary'
 import type { QaFinding } from '../translate/qa'
 import { translationSwitchesOn } from '../translate/settings'
@@ -16,11 +17,13 @@ import {
   SEO_FIELD_KEYS,
   SHOP_LOCALES,
   SOURCE_LOCALE,
+  type ApprovedMediaText,
   type CopyFields,
   type CopyOrigin,
   type CopyResult,
   type CopyState,
   type ProductCopyView,
+  type ProposedMediaText,
   type ShopLocale,
   type SpecRow,
 } from './types'
@@ -200,12 +203,37 @@ async function englishHash(tx: Prisma.TransactionClient, productId: string): Pro
 }
 
 /** Of a write of texts. `typed`: a person typed them. `machine`: a machine draft, which is stored in review with its findings and the English text that was sent. */
-type Write = { fields: CopyFields; typed?: boolean; machine?: { sourceHash: string; sourceParts: Record<string, string>; findings: QaFinding[] } }
+type Write = { fields: CopyFields; typed?: boolean; machine?: { sourceHash: string; sourceParts: Record<string, string>; findings: QaFinding[]; mediaTexts: ProposedMediaText[] } }
 /**
  * Of a write that changes no text: the state to follow the shop with, the English text the translation was made from, and that its origin is now known. `release`: the state that goes was a
  * person's approval, which holds nothing (R287), so their mark goes with it.
  */
 type Adjust = { adjust: { restate: CopyState | null; release: boolean; rehash: boolean; known: boolean } }
+
+const storedList = <T extends object>(list: T[]) => (list.length > 0 ? (list as Prisma.InputJsonValue) : Prisma.DbNull)
+
+/**
+ * WRITES THE PROPOSED PICTURE TEXTS A PERSON APPROVED, in the approval's own transaction and under the product's lock: only those the copy proposes, as the approver had them (`given`), only
+ * where the language still has none and the English text is the one they were made from, and only while the IMS masters translations. The answer names what was written; null where this
+ * approval was not one of the proposals, which then stay on the copy.
+ */
+async function writeMediaTexts(tx: Prisma.TransactionClient, copy: ProductCopy, given: ApprovedMediaText[] | undefined): Promise<string[] | null> {
+  if (given === undefined || (await mastersIn(tx)).translations !== 'ims') return null
+  const written: string[] = []
+  for (const proposal of (copy.mediaTexts ?? []) as ProposedMediaText[]) {
+    const text = cleanAlt(given.find((each) => each.mediaId === proposal.mediaId && each.field === proposal.field)?.text)
+    if (!text) continue
+    const row = await tx.productMedia.findFirst({ where: { id: proposal.mediaId, productId: copy.productId, kind: proposal.field === 'alt' ? 'image' : 'download' }, select: { alt: true, title: true } })
+    if (!row) continue
+    const texts = { ...(row[proposal.field] as Partial<Record<ShopLocale, string>>) }
+    if (texts[copy.locale as ShopLocale] || texts[SOURCE_LOCALE] !== proposal.source) continue
+    texts[copy.locale as ShopLocale] = text
+    await tx.productMedia.update({ where: { id: proposal.mediaId }, data: { [proposal.field]: texts } })
+    written.push(`${proposal.field}.${copy.locale}:${proposal.mediaId}`)
+  }
+  if (written.length > 0) await tx.$executeRaw`UPDATE "products" SET "media_version" = "media_version" + 1 WHERE "id" = ${copy.productId}`
+  return written
+}
 
 /** Marks the translations that were not made from this English text, and unmarks those that were. Their versions stay. */
 async function markTranslations(tx: Prisma.TransactionClient, productId: string, current: string): Promise<void> {
@@ -297,8 +325,8 @@ async function writeCopy(args: {
       ...(current && sourceHash !== current.sourceHash ? { sourceParts: Prisma.DbNull } : {}),
       // A draft made from English that moved during the call keeps the parts of what was sent, so that the next draft redoes only what differs.
       ...(machine ? { sourceParts: machine.sourceHash === english ? Prisma.DbNull : machine.sourceParts } : {}),
-      // Findings are of one text: a later write that changes it empties them, a change of state does not.
-      ...(machine ? { findings: machine.findings.length > 0 ? machine.findings : Prisma.DbNull } : worked ? { findings: Prisma.DbNull } : {}),
+      // Findings are of one text: a later write that changes it empties them, a change of state does not. Those of the proposed picture texts are of the proposals, and stay with them.
+      ...(machine ? { findings: storedList(machine.findings), mediaTexts: storedList(machine.mediaTexts) } : worked && current?.findings ? { findings: storedList((current.findings as QaFinding[]).filter((finding) => finding.mediaId)) } : {}),
       originUnknown: args.originUnknown ?? false,
       // A text written anew is no longer the one that was sent back.
       ...(worked || machine ? { sentBackSourceHash: null } : {}),
@@ -395,6 +423,8 @@ export async function saveMachineDraft(args: {
   productId: string; locale: TargetLocale; text: MachineText; sent: CopyFields; expectedVersion: number; findings: QaFinding[]
   /** Saved only while the English copy is still approved. */
   approvedOnly?: boolean
+  /** The proposed picture texts and download titles, kept on the copy. */
+  mediaTexts?: ProposedMediaText[]
 }): Promise<{ ok: true; value: ProductCopyView } | MachineDraftRefusal> {
   const { productId, locale, text, sent, expectedVersion } = args
   const { titleOverride, seoDescription, ...texts } = text
@@ -427,7 +457,7 @@ export async function saveMachineDraft(args: {
         const share = (await shareImageRefusal(tx, productId, seo.shareImageMediaId)) ? null : seo.shareImageMediaId
         const fields = copyFieldsSchema.safeParse({ ...texts, slug: kept?.slug ?? free.slug, seo: { ...seo, shareImageMediaId: share, titleOverride, description: seoDescription } })
         if (!fields.success) return deny('invalid', invalid(fields.error).message)
-        return { fields: fields.data, machine: { sourceHash, sourceParts: sourcePartsOf(sent), findings: args.findings } }
+        return { fields: fields.data, machine: { sourceHash, sourceParts: sourcePartsOf(sent), findings: args.findings, mediaTexts: args.mediaTexts ?? [] } }
       },
     })
     if (result.ok) return result
@@ -553,6 +583,10 @@ export async function setCopyState(args: {
   productId: string; locale: ShopLocale; to: 'IN_REVIEW' | 'APPROVED' | 'DRAFT'; expectedVersion: number; userId: string; sourceHash?: string | null
   /** Of an approval of a translation: refused unless `sourceHash` is the English copy as it is now (null: there is none). */
   sourceHashMustBeCurrent?: boolean
+  /** Of an approval on a screen that showed the proposed picture texts: they as they were there. Without it none is written. */
+  mediaTexts?: ApprovedMediaText[]
+  /** Told what of them was written. */
+  wroteMediaTexts?: (written: string[]) => void
 }): Promise<CopyResult<ProductCopyView>> {
   const parsed = stateSchema.safeParse(args)
   if (!parsed.success) return invalid(parsed.error)
@@ -571,9 +605,12 @@ export async function setCopyState(args: {
     if (current.state === to && seen === null) return { ok: true, value: viewOf(current, english) }
     const noPicture = approving ? await shareImageRefusal(tx, productId, fieldsOf(current).seo.shareImageMediaId) : null
     if (noPicture) return noPicture
+    const written = approving && locale !== SOURCE_LOCALE ? await writeMediaTexts(tx, current, args.mediaTexts) : null
+    if (written) args.wroteMediaTexts?.(written)
     const saved = await tx.productCopy.update({
       where: { id: current.id },
       data: {
+        ...(written ? { mediaTexts: Prisma.DbNull } : {}),
         state: to,
         approvedById: approving ? userId : null,
         approvedAt: approving ? new Date() : null,

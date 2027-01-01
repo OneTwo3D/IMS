@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { copyFieldsSchema, fieldsOf, changedSourceFields, heldByPerson, saveMachineDraft, sourceHashOf } from '../copy/service'
-import { SOURCE_LOCALE, type CopyFields } from '../copy/types'
+import { SOURCE_LOCALE, type CopyFields, type ProposedMediaText, type ShopLocale } from '../copy/types'
 import { getProductMasterMap } from '../settings'
 import { releaseSpend, reserveSpend, settleSpend } from './budget'
 import { inputTokensUpperBound, TranslateFailure, type TranslateClient, type TranslateRequest } from './client'
@@ -36,7 +36,9 @@ export const MAX_CALLS = 24
 export const MIN_CALL_MS = 90_000
 
 type Field = QaField
-type Part = { field: Field; row?: number; where?: string; source: string; masked: string; tokens: Token[]; html: boolean; max: number }
+type Part = { field: Field; row?: number; mediaId?: string; where?: string; source: string; masked: string; tokens: Token[]; html: boolean; max: number }
+/** A picture that has an English alt text, or a download that has an English title, and none in the language drafted. */
+type MediaText = { mediaId: string; field: 'alt' | 'title'; source: string }
 /** `remembered`: refused before, so not asked this time. */
 type Outcome = { masked: string } | { failed: QaCode; remembered?: true }
 type Failure = Extract<DraftResult, { ok: false }>
@@ -125,8 +127,18 @@ function paidCaller(client: TranslateClient, config: TranslationConfig, locale: 
   }
 }
 
-/** The parts of the English copy in the fields to translate. */
-function partsOf(english: CopyFields, wanted: (field: Field) => boolean, words: MaskWords) {
+async function lackingMediaTexts(productId: string, locale: TargetLocale): Promise<MediaText[]> {
+  const rows = await db.productMedia.findMany({ where: { productId }, orderBy: [{ kind: 'desc' }, { position: 'asc' }, { id: 'asc' }], select: { id: true, kind: true, alt: true, title: true } })
+  return rows.flatMap((row) => {
+    const field = row.kind === 'image' ? 'alt' : 'title'
+    const texts = row[field] as Partial<Record<ShopLocale, string>>
+    const source = texts[SOURCE_LOCALE]
+    return source && !texts[locale] ? [{ mediaId: row.id, field, source }] : []
+  })
+}
+
+/** The parts of the English copy in the fields to translate, and of the picture texts the language lacks. */
+function partsOf(english: CopyFields, wanted: (field: Field) => boolean, words: MaskWords, media: readonly MediaText[]) {
   const parts: Part[] = []
   /** A text as it will be put together again: strings stay as they are, numbers name a part. */
   const assemble = (field: Field, text: string, html: boolean, max: number, row?: number, where?: string): (string | number)[] =>
@@ -153,7 +165,13 @@ function partsOf(english: CopyFields, wanted: (field: Field) => boolean, words: 
     titleOverride: plain('seo.titleOverride', english.seo.titleOverride, 500),
     seoDescription: plain('seo.description', english.seo.description, 2000),
   }
-  return { parts, plans }
+  const pictures = media.map((each) => {
+    const from = parts.length
+    const plan = assemble(each.field, each.source, false, 500)
+    for (const part of parts.slice(from)) part.mediaId = each.mediaId
+    return { ...each, plan }
+  })
+  return { parts, plans, pictures }
 }
 
 export type DraftRequest = {
@@ -202,7 +220,7 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   const changed = fresh || !current ? null : changedSourceFields(current.sourceParts, english)
   const wanted = (field: Field) => changed === null || changed.includes(field)
   const words: MaskWords = { keep: GLOSSARY_KEEP, skus: [product.sku, ...product.variants.map((variant) => variant.sku)] }
-  const { parts, plans } = partsOf(english, wanted, words)
+  const { parts, plans, pictures } = partsOf(english, wanted, words, await lackingMediaTexts(productId, locale))
 
   const outcomes = new Map<string, Outcome>()
   const units = [...new Map(parts.map((part) => [unitKey(part), part])).values()]
@@ -276,7 +294,7 @@ export async function draftTranslation({ productId, locale, client, clock = () =
     const part = parts[piece]!
     const outcome = outcomes.get(unitKey(part))!
     if ('failed' in outcome) {
-      failed.push({ field: part.field, ...(part.row === undefined ? {} : { row: part.row }), code: outcome.failed, detail: `${part.where ? `${part.where}: ` : ''}${DETAIL[outcome.failed]!}${outcome.remembered ? NOT_ASKED : ''}` })
+      failed.push({ field: part.field, ...(part.row === undefined ? {} : { row: part.row }), ...(part.mediaId ? { mediaId: part.mediaId } : {}), code: outcome.failed, detail: `${part.where ? `${part.where}: ` : ''}${DETAIL[outcome.failed]!}${outcome.remembered ? NOT_ASKED : ''}` })
       return part.source
     }
     const back = unmask(outcome.masked, part.tokens)
@@ -304,17 +322,29 @@ export async function draftTranslation({ productId, locale, client, clock = () =
   })
   if (!made.success) return failure('model_error', 'The answers do not make a copy that can be stored.')
 
-  const carried = changed === null ? [] : ((current!.findings ?? []) as QaFinding[]).filter((finding) => !wanted(finding.field) && KEPT_CODES.has(finding.code))
+  // A proposal only where the text was translated: one that stays English is no proposal, and its finding says why.
+  const proposals: ProposedMediaText[] = []
+  const proposalFindings: QaFinding[] = []
+  for (const { mediaId, field, source, plan } of pictures) {
+    const used = plan.filter((piece): piece is number => typeof piece === 'number')
+    const before = failed.length
+    const text = put(plan)
+    if (used.length === 0 || failed.length > before) continue
+    proposals.push({ mediaId, field, source, text })
+    proposalFindings.push(...checkText({ source, target: text, locale, glossary: words }).map((problem) => ({ field, mediaId, ...problem })))
+  }
+
+  const carried = changed === null ? [] : ((current!.findings ?? []) as QaFinding[]).filter((finding) => !finding.mediaId && !wanted(finding.field) && KEPT_CODES.has(finding.code))
   const seen = new Set<string>()
-  const findings = [...failed, ...carried, ...checkTranslation(english, made.data, locale, words)].filter((finding) => {
-    const key = JSON.stringify([finding.field, finding.row, finding.code, finding.detail])
+  const findings = [...failed, ...carried, ...checkTranslation(english, made.data, locale, words), ...proposalFindings].filter((finding) => {
+    const key = JSON.stringify([finding.field, finding.row, finding.mediaId, finding.code, finding.detail])
     if (seen.has(key)) return false
     seen.add(key)
     return true
   })
   const { name, shortDescription, description, specs, seo } = made.data
   const saved = await saveMachineDraft({
-    productId, locale, sent: english, findings, approvedOnly, expectedVersion: current?.version ?? 0,
+    productId, locale, sent: english, findings, mediaTexts: proposals, approvedOnly, expectedVersion: current?.version ?? 0,
     text: { name, shortDescription, description, specs, titleOverride: seo.titleOverride, seoDescription: seo.description },
   })
   if (!saved.ok) return failure(saved.code === 'invalid' ? 'model_error' : saved.code, saved.message)

@@ -5,7 +5,7 @@ import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { planPublication, planTakeOff, publicationDifferences, publishProducts, takeLanguageOff, whyNotShown, type PublicationDifference, type PublicationPlan, type Published, type TakenOff, type TakeOffPlan } from './copy/publish'
 import { changedSourceFields, fieldsOf, isTemporarySlug, markTranslationChecked, saveCopyDraft, setCopyState, sourceHashOf, unlockCopy } from './copy/service'
-import { SHOP_LOCALES, SOURCE_LOCALE, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
+import { SHOP_LOCALES, SOURCE_LOCALE, type ApprovedMediaText, type CopyFields, type CopyResult, type LocaleTexts, type NotShown, type ProductCopyView, type ShopLocale } from './copy/types'
 import { IMAGE_WIDTHS, publicMediaUrl } from './media/naming'
 import { setCatalogueVisible, setDiscontinued, setHiddenByPerson, type DiscontinuedRule } from './copy/visibility'
 import { groupOfField, PRODUCT_MASTER_FIELDS, PRODUCT_MASTER_GROUPS, type ProductMasterGroup, type ProductMasterMap } from './groups'
@@ -287,15 +287,16 @@ export async function confirmTranslationChecked(args: StateArgs & { sourceHash: 
  * Approves a copy unless the checks block it (seo/checks.ts). `sourceHash`, for a translation: the English text the approver had in front of them (the `currentSourceHash` of the copy that was
  * read); refused where the English text has changed since, and recorded as what the translation was made from. The version named holds the copy itself still between the checks and the write.
  */
-export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
-  const { productId, locale, expectedVersion, userId, sourceHash } = args
+export async function approveProductCopy(args: StateArgs & { sourceHash?: string | null; mediaTexts?: ApprovedMediaText[] }, deps: { checkSeo: typeof checkSeo } = { checkSeo }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
+  const { productId, locale, expectedVersion, userId, sourceHash, mediaTexts } = args
   if (!SHOP_LOCALES.includes(locale)) return { ok: false, code: 'invalid', message: 'This is not a language of the webshop.' }
   const findings = await deps.checkSeo({ kind: 'product', id: productId }, locale)
   const blocking = findings.filter((finding) => finding.severity === 'block')
   if (blocking.length > 0) return { ok: false, code: 'invalid', message: `Not approved: ${blocking.map((finding) => `${finding.code}: ${finding.detail}`).join('; ')}.`, findings }
-  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true })
+  let written: string[] = []
+  const result = await setCopyState({ productId, locale, expectedVersion, userId, to: 'APPROVED', sourceHash, sourceHashMustBeCurrent: true, mediaTexts, wroteMediaTexts: (names) => { written = names } })
   if (!result.ok) return result
-  if (result.value.version !== expectedVersion) await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version })
+  if (result.value.version !== expectedVersion) await record(productId, userId, 'copy_approved', 'Approved the webshop text', { locale, version: result.value.version, ...(written.length > 0 ? { mediaTexts: written } : {}) })
   return { ok: true, value: { ...result.value, warnings: findings } }
 }
 
