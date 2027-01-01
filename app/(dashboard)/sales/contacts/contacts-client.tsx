@@ -4,6 +4,7 @@ import { useState, useTransition, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Plus, Pencil, X, Check, Loader2, Search, ShieldAlert, Settings2 } from 'lucide-react'
+import { customerListMatches } from '@/lib/domain/lists/directory-search'
 import { useSavedColumns } from '@/lib/react/use-saved-columns'
 import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
@@ -191,11 +192,7 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
 
   const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key])
 
-  const filtered = initialCustomers.filter((c) => {
-    if (!search) return true
-    const q = search.toLowerCase()
-    return c.fullName.toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.company ?? '').toLowerCase().includes(q)
-  })
+  const filtered = initialCustomers.filter((c) => customerListMatches(c, search))
 
   const active = filtered.filter((c) => c.active)
   const inactive = filtered.filter((c) => !c.active)

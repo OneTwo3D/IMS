@@ -19,6 +19,7 @@ import {
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { createSupplier, updateSupplier, importSuppliersCsv, importSupplierProductsCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { supplierListMatches } from '@/lib/domain/lists/supplier-search'
 import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
 import type { TaxRateRow } from '@/app/actions/settings'
@@ -27,6 +28,8 @@ import { focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 
 type Props = {
+  /** From the address (`?search=`, the top-bar search's "See all"). */
+  initialSearch?: string
   initialSuppliers: SupplierRow[]
   /** purchasing.create and inventory.prices: the product costs file writes cost figures (enforced again on the server). */
   canImportCosts: boolean
@@ -373,7 +376,7 @@ export function SupplierFormDialog({
   )
 }
 
-export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImportCosts }: Props) {
+export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImportCosts, initialSearch = '' }: Props) {
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -410,10 +413,10 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
     })
   }
 
-  const [search, setSearch] = useState('')
-  const query = search.trim().toLowerCase()
+  const [search, setSearch] = useState(initialSearch)
+  const query = search.trim()
   const matching = query
-    ? initialSuppliers.filter((s) => [s.name, s.contactName, s.email].some((v) => (v ?? '').toLowerCase().includes(query)))
+    ? initialSuppliers.filter((s) => supplierListMatches(s, query))
     : initialSuppliers
   const active = matching.filter((s) => s.active)
   const inactive = matching.filter((s) => !s.active)

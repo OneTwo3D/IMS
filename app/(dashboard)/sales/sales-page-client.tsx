@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { AlertTriangle, Plus } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -51,11 +51,13 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
   const router = useRouter()
   const copy = clone && 'order' in clone ? clone : undefined
   const [showCreate, setShowCreate] = useState(newOrderFor !== undefined || copy !== undefined)
+  // The top-bar search's "New sales order" (?create=1); read from the address so it also works when already here.
+  const openCreate = useSearchParams().get('create') === '1'
 
   function closeCreate() {
     setShowCreate(false)
     // Drop the parameter, so a reload or "New Order" starts empty.
-    if (newOrderFor !== undefined || clone !== undefined) router.replace('/sales')
+    if (newOrderFor !== undefined || clone !== undefined || openCreate) router.replace('/sales')
   }
 
   const currencySymbols: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
@@ -84,7 +86,7 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
         </Alert>
       )}
       <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
-      {showCreate && (
+      {(showCreate || openCreate) && (
         <SoFormDialog
           key={copy?.order.id ?? 'new'}
           cloneFrom={copy?.order}

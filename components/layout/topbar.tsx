@@ -19,6 +19,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { usePageTitleOverride } from '@/lib/page-title'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { GlobalSearch } from './global-search'
+import type { QuickEntry } from './nav-model'
 import { StatusPills } from './status-pills'
 import type { ShellStatusSummary } from '@/lib/shell/status-summary'
 
@@ -32,7 +33,8 @@ interface TopbarProps {
   /** id of the sidebar element the toggle controls (the drawer copy on a phone). */
   sidebarControlsId: string
   statusSummary: ShellStatusSummary
-  showSearch: boolean
+  /** The search box's "New" and "Go to" entries; null for a user who gets no search (the supplier portal). */
+  searchEntries: QuickEntry[] | null
 }
 
 type Notification = {
@@ -160,7 +162,7 @@ function timeAgo(dateStr: string) {
   return `${days}d ago`
 }
 
-export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, sidebarOpen, sidebarControlsId, statusSummary, showSearch }: TopbarProps) {
+export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, sidebarOpen, sidebarControlsId, statusSummary, searchEntries }: TopbarProps) {
   const { setTheme, resolvedTheme } = useTheme()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -275,7 +277,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
         </Tooltip>
       )}
       <StatusPills initial={statusSummary} />
-      {showSearch && <GlobalSearch />}
+      {searchEntries && <GlobalSearch entries={searchEntries} />}
       <div className="flex-1 max-md:hidden compact:hidden" />
       {sectionTitle && (
         <h1 className="min-w-0 truncate text-lg font-bold max-2xl:order-50 max-2xl:basis-full max-2xl:text-xl compact:order-1 compact:flex-1 compact:basis-0 compact:text-base">{sectionTitle}</h1>

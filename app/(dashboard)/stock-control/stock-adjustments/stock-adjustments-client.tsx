@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { ChevronDown, Download, Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { CsvBar } from '@/components/ui/csv-bar'
@@ -117,6 +118,15 @@ function StockLevelsExportMenu({ warehouses }: { warehouses: Warehouse[] }) {
 
 export function StockAdjustmentsClient({ warehouses, reasons, history, reasonCostRequired = false }: Props) {
   const [showCreate, setShowCreate] = useState(false)
+  const router = useRouter()
+  // The top-bar search's "New stock adjustment" (?create=1); read from the address so it also works when already here.
+  const openCreate = useSearchParams().get('create') === '1'
+
+  function closeCreate() {
+    setShowCreate(false)
+    // Drop the parameter, or the dialog would stay open.
+    if (openCreate) router.replace('/stock-control/stock-adjustments')
+  }
 
   return (
     <div className="space-y-4">
@@ -139,12 +149,12 @@ export function StockAdjustmentsClient({ warehouses, reasons, history, reasonCos
         </div>
       </div>
       <AdjustmentHistory initialRows={history} />
-      {showCreate && (
+      {(showCreate || openCreate) && (
         <BulkAdjustmentDialog
           warehouses={warehouses}
           reasons={reasons}
           reasonCostRequired={reasonCostRequired}
-          onClose={() => setShowCreate(false)}
+          onClose={closeCreate}
         />
       )}
     </div>
