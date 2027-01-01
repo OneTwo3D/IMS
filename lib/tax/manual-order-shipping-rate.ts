@@ -16,6 +16,8 @@ export type ShippingRateLine = {
   rate: number
   accountingTaxType: string | null
   reverseCharge: boolean
+  /** A gift card on no VAT: money owed, not goods, so it says nothing about the shipping's rate. */
+  giftCard?: boolean
 }
 
 export type ShippingRateCandidate = {
@@ -59,12 +61,14 @@ export function decideManualShippingRate(args: {
   }))
 
   // The export rule, on the same facts the invoice builder reads it from.
-  const exportCovered = args.lines.length > 0
-    && args.lines.every((l) => l.rate === 0 && !l.reverseCharge && code(l.accountingTaxType) === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)
+  const goods = args.lines.filter((l) => !l.giftCard)
+  const exportCovered = goods.length > 0
+    && goods.every((l) => l.rate === 0 && !l.reverseCharge && code(l.accountingTaxType) === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)
     && pickExportZeroRateFor(args.destinationCountry, rates) !== null
   if (exportCovered) return { kind: 'not-needed', exportCovered: true }
 
-  const charged = args.lines.filter((l) => l.charged)
+  const charged = goods.filter((l) => l.charged)
+  if (charged.length === 0 && args.lines.some((l) => l.giftCard && l.charged)) return { kind: 'refused', message: `Shipping has no VAT rate: the only products charged are gift cards, which carry no VAT, so there is no goods rate for it to take. ${CHOOSE}` }
   if (charged.length === 0) return { kind: 'refused', message: `Shipping has no VAT rate: no product line on this order charges anything, so there is no goods rate for it to take. ${CHOOSE}` }
   if (charged.some((l) => !l.taxRateId)) return { kind: 'refused', message: `Shipping has no VAT rate: a product line has no VAT rate, so there is no single goods rate for shipping to take. ${CHOOSE}` }
 
