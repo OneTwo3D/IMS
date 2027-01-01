@@ -1,3 +1,4 @@
+import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import {
   ActivityEntityType,
   Prisma,
@@ -2258,6 +2259,13 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
     take: SOURCE_ROW_LIMIT + 1,
   }) as MarginRefundLineRow[]
   assertSourceLimit(marginRefundLines.length, SOURCE_ROW_LIMIT, 'Margin analytics refund source rows')
+  // A refund with an amount and no lines is credit of the period too.
+  const creditsWithoutLines = await client.salesOrderRefund.findMany({
+    where: { AND: [refundDateClause({ gte: window.dateFrom, lt: window.dateToExclusive }), { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } }] },
+    select: { id: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
+    take: SOURCE_ROW_LIMIT + 1,
+  }) as Array<NonNullable<Parameters<typeof allocateRefundRows>[1]>[number]>
+  assertSourceLimit(creditsWithoutLines.length, SOURCE_ROW_LIMIT, 'Margin analytics refund source rows')
   const { byLine: dispatchedQtyByLine } = await loadInWindowDispatchedQtyByLine(client, window, orders, 'Margin analytics')
   type MarginGroup = MarginReportRow & { revenue: Prisma.Decimal; cogs: Prisma.Decimal; credits: CreditBuckets; lineIds: Set<string> }
   const emptyMarginGroup = (productId: string, sku: string, productName: string, categoryName: string | null): MarginGroup => ({
@@ -2331,7 +2339,8 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   const refundsUnattributed = emptyCredits()
   const refundsOutsideReport = emptyCredits()
   // Each refund is converted as a whole (order-figures.ts), then read line by line.
-  for (const { row: refundLine, share } of allocateRefundRows(marginRefundLines)) {
+  const periodCredit = allocateRefundRows(marginRefundLines, creditsWithoutLines)
+  for (const { row: refundLine, share } of periodCredit.lines) {
     if (share.part !== 'goods') continue
     const goods = share.amount.add(share.unconverted)
     if (goods.isZero()) continue
@@ -2339,6 +2348,18 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
     const target = productId ? groups.get(productId) : undefined
     const buckets = target ? target.credits : productId ? refundsOutsideReport : refundsUnattributed
     addCredit(buckets, share.unconverted.isZero() ? 'NET' : refundLine.refund.totalsBasis, goods)
+  }
+  // Money no refund line carries: stated with the credit on no product, and it widens the bound of every row it could belong to.
+  const unattributedRest = { net: new Prisma.Decimal(0), unconverted: new Prisma.Decimal(0) }
+  const possibleByProduct = new Map<string, { lower: Prisma.Decimal; upper: Prisma.Decimal }>()
+  for (const rest of periodCredit.unattributed) {
+    addCredit(refundsUnattributed, rest.converted ? 'NET' : rest.totalsBasis, rest.value)
+    const key = rest.converted ? 'net' : 'unconverted'
+    unattributedRest[key] = unattributedRest[key].add(rest.value)
+    for (const productId of rest.productIds) {
+      const interval = possibleByProduct.get(productId) ?? { lower: new Prisma.Decimal(0), upper: new Prisma.Decimal(0) }
+      possibleByProduct.set(productId, { lower: interval.lower.add(Prisma.Decimal.min(rest.value, 0)), upper: interval.upper.add(Prisma.Decimal.max(rest.value, 0)) })
+    }
   }
   // Line revenue here is `SalesOrderLine.totalBase`, which is ex-VAT, so this report's basis is NET
   // and the NET-basis credit is the comparable one. Every net figure is computed from the UNROUNDED
@@ -2374,8 +2395,10 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
     .map(([key, row]) => {
       const netRevenue = netRevenueByKey.get(key)!
       const grossProfit = netRevenue.sub(row.cogs)
-      const basisComplete = creditBasisComplete(row.credits, MARGIN_FIGURE_BASIS)
-      const unplaced = unplacedCreditInterval(row.credits, MARGIN_FIGURE_BASIS)
+      const possible = possibleByProduct.get(key)
+      const basisComplete = !possible && creditBasisComplete(row.credits, MARGIN_FIGURE_BASIS)
+      const ownUnplaced = unplacedCreditInterval(row.credits, MARGIN_FIGURE_BASIS)
+      const unplaced = possible ? addUnplacedIntervals(ownUnplaced, possible) : ownUnplaced
       const linearBound = netLinearFigureBoundDecimal({ basisComplete, unplacedCredit: unplaced })
       const marginPctBound = marginFigureBoundDecimal({ netRevenue, cogs: row.cogs, unplacedCredit: unplaced, basisComplete })
       return {
@@ -2455,6 +2478,10 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       'Revenue is goods excluding VAT, after discounts. Shipping is not in it. Duty and fees charged on these orders are not sales and are shown separately.',
       GIFT_CARD_NOTICE,
       ...unsubtractedRefundNotice('Revenue', boundedMoneyString(totalRevenue, baseCurrency, totalLinearBound), reportCredits),
+      ...[unattributedRefundNote(
+        unattributedRest.net.isZero() ? null : moneyString(unattributedRest.net, baseCurrency),
+        unattributedRest.unconverted.isZero() ? null : moneyString(unattributedRest.unconverted, baseCurrency),
+      )].filter((note) => note != null),
       REFUND_BASIS_NOTICE_GROSS_MARGIN,
     ],
   }

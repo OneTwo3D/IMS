@@ -78,7 +78,7 @@ function props(rows: ReturnType<typeof row>[]) {
         totalProducts: rows.length,
         currentFy: fy(-999, -999, EXACT, { gross: 0, unknown: 0 }),
         previousFy: fy(-999, -999, EXACT, { gross: 0, unknown: 0 }),
-        fyLabel: 'FY26', prevFyLabel: 'FY25',
+        fyLabel: 'FY26', prevFyLabel: 'FY25', currentFyUnattributedRefunds: { net: 0, unconverted: 0 }, previousFyUnattributedRefunds: { net: 0, unconverted: 0 },
       },
     },
   }

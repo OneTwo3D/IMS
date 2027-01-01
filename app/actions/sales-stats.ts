@@ -11,7 +11,7 @@ import { REFUND_TURNOVER_SELECT, type TurnoverBound } from '@/lib/domain/sales/c
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause, refundDate, refundDateClause, type DateRange } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -140,6 +140,10 @@ export type SalesStatSummary = {
   totalDutyAndFees: number
   /** Gift cards sold: not sales. */
   totalGiftCards: number
+  /** Refunded money on no refund line (order-figures.ts): in no product row, so the totals are not exact. Excluding VAT. */
+  unattributedRefunds: number
+  /** As `unattributedRefunds`, for what stored figures cannot convert: on the basis it was recorded on. */
+  unattributedRefundsUnconverted: number
 }
 
 /** The picked days as a database date range; null when neither is picked. */
@@ -212,6 +216,9 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   }
 
   let dutyAndFees = 0
+  // Refunded money on no line: `total` and `positive` are the interval's endpoints, as for the unplaced buckets above.
+  const unattributed = { net: 0, unconverted: 0, total: 0, positive: 0 }
+  const possiblyUnattributed = new Map<string, { total: number; positive: number }>()
   for (const order of orders) {
     // Goods sales excluding VAT after every discount, the order's own included (order-figures.ts).
     const split = orderSplit(order)
@@ -263,6 +270,22 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     for (const refund of order.refunds) {
       // The whole refund is converted first, then attributed line by line.
       const allocation = allocateRefund(refund, orderFacts)
+      const rest = unattributedRefund(allocation.rest)
+      if (rest) {
+        const value = Number(rest.value)
+        const positive = Math.max(value, 0)
+        unattributed[rest.converted ? 'net' : 'unconverted'] += value
+        unattributed.total += value
+        unattributed.positive += positive
+        // It could belong to any product of the refund's goods lines, or of the order where the refund has none.
+        const keyOf = (rl: (typeof refund.lines)[number]) => rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
+        const ofLines = refund.lines.flatMap((rl, i) => (allocation.lines[i]!.part === 'goods' && keyOf(rl) ? [keyOf(rl)!] : []))
+        const ofOrder = order.lines.flatMap((line) => (rowKey(line) && !isGiftCardLine(line) ? [rowKey(line)!] : []))
+        for (const key of new Set(ofLines.length > 0 ? ofLines : ofOrder)) {
+          const possible = possiblyUnattributed.get(key) ?? { total: 0, positive: 0 }
+          possiblyUnattributed.set(key, { total: possible.total + value, positive: possible.positive + positive })
+        }
+      }
       for (const [refundLineIndex, rl] of refund.lines.entries()) {
         const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
         if (!key || isGiftCardRefundLine(rl, orderFacts)) continue
@@ -323,9 +346,12 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // negative, so both classifiers answered `upper` — a printed "at most" about a figure that can
     // sit 120 either side of the published one.
     const rowParts = unplacedPositive.get(row.productId) ?? { gross: 0, unknown: 0 }
+    const possible = possiblyUnattributed.get(row.productId)
+    if (possible) row.refundBasisComplete = false
     const rowUnplaced = linearFigureBoundFromUnplacedCredit([
       { total: row.refundsGrossBasis, positive: rowParts.gross },
       { total: row.refundsUnknownBasis, positive: rowParts.unknown },
+      ...(possible ? [possible] : []),
     ])
     row.marginPctBound = marginFigureBound({
       netRevenue: row.netRevenue,
@@ -356,6 +382,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   }
   rows.sort((a, b) => b.netRevenue - a.netRevenue)
 
+  if (unattributed.positive !== 0 || unattributed.total !== 0) period.refundBasisComplete = false
   const m2 = (v: number) => Math.round(v * 100) / 100
   const summary: SalesStatSummary = {
     totalOrders: orders.length, totalGrossRevenue: m2(period.grossRevenue),
@@ -371,6 +398,8 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     totalQtySold: period.netQty,
     totalDutyAndFees: m2(dutyAndFees + cardOnlySplits.reduce((sum, split) => sum + Number(split.fees), 0)),
     totalGiftCards: m2(giftCardsSold),
+    unattributedRefunds: m2(unattributed.net),
+    unattributedRefundsUnconverted: m2(unattributed.unconverted),
   }
   // The whole-period margin is the same ratio over the same two quantities, so it is classified the
   // same way — from the period's own COGS and its own unplaced credit, NOT by OR-ing the rows'
@@ -379,6 +408,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   const periodUnplaced = linearFigureBoundFromUnplacedCredit([
     { total: period.refundsGrossBasis, positive: period.refundsGrossBasisPositive },
     { total: period.refundsUnknownBasis, positive: period.refundsUnknownBasisPositive },
+    { total: unattributed.total, positive: unattributed.positive },
   ])
   summary.avgMarginPctBound = marginFigureBound({
     netRevenue: period.netRevenue,

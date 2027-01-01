@@ -19,6 +19,7 @@ import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
 import { boundSuffix, boundDisclosureSentence, receivableBoundPrefix, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { ProductIdentity } from '@/components/inventory/product-identity'
 
@@ -562,7 +563,11 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
   const summaryLinearBound: DerivedFigureBound = summary.netRevenueBound
   // The WIDTH — sound only while the linear verdict is `upper`; see SummaryCard.widthKnown.
   const summaryWidthKnown = summaryLinearBound === 'upper'
-  const summaryBoundedBy = fmtBase(Math.round((summary.totalRefundsGrossBasis + summary.totalRefundsUnknownBasis) * 100) / 100)
+  const summaryBoundedBy = fmtBase(Math.round((summary.totalRefundsGrossBasis + summary.totalRefundsUnknownBasis + summary.unattributedRefunds + summary.unattributedRefundsUnconverted) * 100) / 100)
+  const unattributedNote = unattributedRefundNote(
+    summary.unattributedRefunds ? fmtBase(summary.unattributedRefunds) : null,
+    summary.unattributedRefundsUnconverted ? fmtBase(summary.unattributedRefundsUnconverted) : null,
+  )
 
   // Filtered data per tab
   const filteredProducts = filterAndSort(rows)
@@ -772,6 +777,10 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
         <p className="text-xs text-muted-foreground" data-testid="estimated-cost-note">
           {estimatedCostNote(summary.estimatedCostOrders, summary.unknownCostOrders)}
         </p>
+      )}
+
+      {unattributedNote && (
+        <p className="text-xs text-orange-600" data-testid="unattributed-refund-note">{unattributedNote}</p>
       )}
 
       {/* Tabs + actions */}

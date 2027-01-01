@@ -158,6 +158,7 @@ mock.module('@/lib/db', {
           return cohort ? (ORDERS as Array<{ uninvoiced?: boolean }>).filter((o) => !o.uninvoiced) : (ORDERS as FixtureOrder[]).map(storedOrder)
         },
       },
+      salesOrderRefund: { findMany: async () => [] },
       salesOrderRefundLine: {
         /**
          * THE STAND-IN HONOURS THE `WHERE` IT IS GIVEN, because the defect under test is IN the where.
@@ -575,7 +576,7 @@ test('credit follows the BLENDED order:product key where revenue does (o3d-rv4a)
   // would publish 100 as exact with 100 of net credit sitting off-report.
   COGS_ROWS = [cogsEntry({ id: 'c1', orderId: 'O1', productId: 'p1', qty: '1', cost: '40' })]
   ORDERS = [order('O1', [{ productId: 'p1', totalBase: '100' }])]
-  CREDIT_LINES = [{ totalBase: D('100'), productId: 'p1', salesOrderLine: null, refund: { orderId: 'O1', totalsBasis: 'NET' } }]
+  CREDIT_LINES = [{ totalBase: D('100'), productId: 'p1', salesOrderLine: null, refund: { orderId: 'O1', totalsBasis: 'NET', totalBase: D('100') } }]
   const { rows, totals } = await report()
   assert.equal(rows[0]!.revenueBase!.exactString(), '0')
   assert.equal(rows[0]!.revenueBaseBound, 'exact')

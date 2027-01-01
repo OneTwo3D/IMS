@@ -15,6 +15,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { roundDecimalString, sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import type { ProfitabilityFyFigures, ProfitabilityRow, ProfitabilitySummary } from '@/app/actions/product-profitability'
 import { buildGuardedCsv } from '@/lib/csv-escape'
@@ -632,6 +633,12 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
           Revenue and quantity include them.
         </p>
       )}
+
+      {[{ label: summary.fyLabel, rest: summary.currentFyUnattributedRefunds }, { label: summary.prevFyLabel, rest: summary.previousFyUnattributedRefunds }].map(({ label, rest }) => {
+        const money = (value: number) => (value ? formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition) : null)
+        const note = unattributedRefundNote(money(rest.net), money(rest.unconverted))
+        return note && <p key={label} className="text-xs text-orange-600" data-testid="unattributed-refund-note">{label}: {note}</p>
+      })}
 
       {[{ label: summary.fyLabel, fy: summary.currentFy }, { label: summary.prevFyLabel, fy: summary.previousFy }].map(({ label, fy }) => {
         const note = estimatedCostNote(fy.estimatedCostOrders, fy.unknownCostOrders)

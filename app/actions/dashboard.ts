@@ -11,7 +11,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, allocateRefund, unattributedRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { countCostEstimates, estimatedLineCost, hasUnknownCost, type OrderCostEstimate } from '@/lib/analytics/unshipped-cost'
@@ -63,6 +63,8 @@ export type TopProduct = {
   refundsGrossBasis: number
   /** Refund value whose basis was never proved. Reported, never guessed at. */
   refundsUnknownBasis: number
+  /** Refunded money on no refund line that could be this product's: not subtracted, and it leaves the figure not exact. */
+  refundsUnattributed: number
   /** False when any of this product's credit could not be placed on the net basis. */
   refundBasisComplete: boolean
   /** Which way `netRevenue`'s error runs. `netRevenue - k` for non-negative k, so it is linear. */
@@ -294,6 +296,8 @@ export async function getDashboardData(
   kpi: KpiSummary
   chartData: ChartPoint[]
   topProducts: TopProduct[]
+  /** Refunded money on no refund line in the period: in no Best Sellers row. */
+  topProductsUnattributed: { net: number; unconverted: number }
   recentOrders: RecentOrder[]
   incomingPOs: IncomingPO[]
   periodLabel: string
@@ -660,7 +664,7 @@ export async function getDashboardData(
    * (o3d-7jfq). They stay OFF `TopProduct`: what a consumer needs is the verdict, and the verdict
    * is `netRevenueBound`.
    */
-  type TopProductWorking = { totalCogs: number; refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number }
+  type TopProductWorking = { totalCogs: number; refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number; refundsUnattributedPositive: number }
   const productLabels = new Map(products.map((p) => [p.id, p]))
   /**
    * The per-product accumulation over ONE order list. Run over every order for the ranking, revenue and units, and again over the orders whose cost
@@ -684,7 +688,7 @@ export async function getDashboardData(
       netRevenue: 0, refundsNetBasis: 0, refundsGrossBasis: 0, refundsUnknownBasis: 0,
       refundBasisComplete: true, netRevenueBound: 'exact',
       qtySold: 0, qtyRefunded: 0, netQty: 0, marginPct: 0, marginPctBound: 'exact', totalCogs: 0,
-      refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0,
+      refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0, refundsUnattributed: 0, refundsUnattributedPositive: 0,
     }
     productMap.set(productId, created)
     return created
@@ -716,6 +720,19 @@ export async function getDashboardData(
     for (const refund of o.refunds) {
       // The whole refund is converted first, then attributed line by line.
       const allocation = allocateRefund(refund, orderFacts)
+      const rest = unattributedRefund(allocation.rest)
+      if (rest) {
+        // It could belong to any product of the refund's goods lines, or of the order where the refund has none.
+        const keyOf = (rl: (typeof refund.lines)[number]) => rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
+        const ofLines = refund.lines.flatMap((rl, i) => (allocation.lines[i]!.part === 'goods' && keyOf(rl) ? [keyOf(rl)!] : []))
+        const ofOrder = o.lines.flatMap((l) => (lineKey(l) && !isGiftCardLine(l) ? [lineKey(l)!] : []))
+        for (const key of new Set(ofLines.length > 0 ? ofLines : ofOrder)) {
+          const row = topProductRow(key, '', '')
+          row.refundsUnattributed += Number(rest.value)
+          row.refundsUnattributedPositive += Math.max(Number(rest.value), 0)
+          row.refundBasisComplete = false
+        }
+      }
       for (const [refundLineIndex, rl] of refund.lines.entries()) {
         const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
         if (!key || isGiftCardRefundLine(rl, orderFacts)) continue
@@ -747,6 +764,7 @@ export async function getDashboardData(
       const unplaced = linearFigureBoundFromUnplacedCredit([
         { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
         { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
+        { total: p.refundsUnattributed, positive: p.refundsUnattributedPositive },
       ])
       const netRevenueBound = netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced })
       const marginPctBound = marginFigureBound({
@@ -763,6 +781,7 @@ export async function getDashboardData(
         refundsNetBasis: r2(p.refundsNetBasis),
         refundsGrossBasis: r2(p.refundsGrossBasis),
         refundsUnknownBasis: r2(p.refundsUnknownBasis),
+        refundsUnattributed: r2(p.refundsUnattributed),
         marginPct: marginPctOf(p.netRevenue, p.totalCogs, marginPctBound),
       }
     })
@@ -814,10 +833,21 @@ export async function getDashboardData(
     previous_period: 'Previous Period', previous_year: 'Previous Year', previous_fy: 'Previous FY',
   }
 
+  // Refunded money on no line, over the period's orders: in no product row, so the Best Sellers list states it.
+  const unattributed = { net: 0, unconverted: 0 }
+  for (const o of currentOrders) {
+    const facts = refundOrderFacts(o)
+    for (const refund of o.refunds) {
+      const rest = unattributedRefund(allocateRefund(refund, facts).rest)
+      if (rest) unattributed[rest.converted ? 'net' : 'unconverted'] += Number(rest.value)
+    }
+  }
+  const topProductsUnattributed = { net: r2(unattributed.net), unconverted: r2(unattributed.unconverted) }
+
   const safeTopProducts = topProducts.map(projectTopProduct) as TopProduct[]
   const visible = costFiguresVisible ? { kpi, chartData, topProducts: safeTopProducts } : redactDashboardCostFigures({ kpi, chartData, topProducts: safeTopProducts })
   // Purchase order values are supplier-cost figures too: withheld (0) with the other cost figures, and the page draws no amount for them.
   if (!costFiguresVisible) visible.kpi = { ...visible.kpi, openPOValue: 0 }
   const shownIncomingPOs = costFiguresVisible ? incomingPOs : incomingPOs.map((po) => ({ ...po, totalBase: 0 }))
-  return { ...visible, recentOrders, incomingPOs: shownIncomingPOs, periodLabel: periodLabels[period], compLabel: compLabels[compareMode], costFiguresVisible }
+  return { ...visible, topProductsUnattributed, recentOrders, incomingPOs: shownIncomingPOs, periodLabel: periodLabels[period], compLabel: compLabels[compareMode], costFiguresVisible }
 }

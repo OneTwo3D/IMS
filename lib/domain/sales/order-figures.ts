@@ -287,6 +287,20 @@ export function allocateRefund(refund: FigureRefund, order: RefundOrderFacts, to
   return { lines: shares, rest }
 }
 
+/** Refunded money that no line carries: `value` excludes VAT when `converted`, else it is on the refund's recorded basis. */
+export type UnattributedRefund = { value: Decimal; converted: boolean }
+
+/**
+ * `allocateRefund`'s `rest` as a report that attributes refunds to products has to account for it; null where there is none (or it is rounding).
+ * Such a report MUST state it and must not call a figure it could belong to exact: dropping it understates the credit.
+ */
+export function unattributedRefund(rest: RefundShare): UnattributedRefund | null {
+  if (rest.part !== 'goods') return null
+  const converted = rest.unconverted.isZero()
+  const value = converted ? rest.amount : rest.unconverted
+  return value.abs().lte(SAME_AMOUNT) ? null : { value, converted }
+}
+
 /** `allocateRefund`, summed into goods, shipping, fees and gift cards. */
 export function splitRefund(refund: FigureRefund, order: RefundOrderFacts, to: 'NET' | 'GROSS' = 'NET'): RefundSplit {
   const { lines, rest } = allocateRefund(refund, order, to)
@@ -301,29 +315,41 @@ export function splitRefund(refund: FigureRefund, order: RefundOrderFacts, to: '
 /** A refund line loaded by its own query (a period's credit), with its refund's header and order. */
 export type PeriodRefundLineRow = FigureRefundLine & {
   refundId: string
-  salesOrderLine?: FeeLineCandidate | null
-  refund: {
-    totalsBasis: string | null
-    totalBase: DecimalInput
-    totalForeign?: DecimalInput | null
-    order?: Parameters<typeof refundOrderFacts>[0] | null
-  }
+  salesOrderLine?: (FeeLineCandidate & { productId?: string | null }) | null
+  refund: PeriodRefundHeader
 }
 
+export type PeriodRefundHeader = {
+  totalsBasis: string | null
+  totalBase: DecimalInput
+  totalForeign?: DecimalInput | null
+  orderId?: string
+  order?: Parameters<typeof refundOrderFacts>[0] | null
+}
+
+/** A period's `UnattributedRefund`, with the products of the order it could belong to. */
+export type PeriodUnattributedRefund = UnattributedRefund & { refundId: string; orderId: string; totalsBasis: string | null; productIds: string[] }
+
 /**
- * Period refund lines converted as `allocateRefund` converts them, each refund as a whole, in the order given. The query MUST return every line of
- * a refund it returns (filter on the refund, never on the line), or a refund of the whole order is not recognised.
+ * Period refunds converted as `allocateRefund` converts them, each as a whole: `lines` in the order given, and in `unattributed` the money no line
+ * carries. `withoutLines` is the period's refunds that have no line at all. The line query MUST return every line of a refund it returns (filter on
+ * the refund, never on the line), or a refund of the whole order is not recognised.
  */
-export function allocateRefundRows<R extends PeriodRefundLineRow>(rows: R[], to: 'NET' | 'GROSS' = 'NET'): Array<{ row: R; share: RefundShare }> {
-  const byRefund = new Map<string, R[]>()
+export function allocateRefundRows<R extends PeriodRefundLineRow>(
+  rows: R[],
+  withoutLines: Array<PeriodRefundHeader & { id: string }> = [],
+  to: 'NET' | 'GROSS' = 'NET',
+): { lines: Array<{ row: R; share: RefundShare }>; unattributed: PeriodUnattributedRefund[] } {
+  const byRefund = new Map<string, { refund: PeriodRefundHeader; group: R[] }>()
   for (const row of rows) {
-    const group = byRefund.get(row.refundId)
-    if (group) group.push(row)
-    else byRefund.set(row.refundId, [row])
+    const entry = byRefund.get(row.refundId)
+    if (entry) entry.group.push(row)
+    else byRefund.set(row.refundId, { refund: row.refund, group: [row] })
   }
+  for (const refund of withoutLines) byRefund.set(refund.id, { refund, group: [] })
   const shares = new Map<R, RefundShare>()
-  for (const group of byRefund.values()) {
-    const { refund } = group[0]!
+  const unattributed: PeriodUnattributedRefund[] = []
+  for (const [refundId, { refund, group }] of byRefund) {
     // With no order to read, nothing is converted.
     const facts: RefundOrderFacts = refund.order ? refundOrderFacts(refund.order) : { totalBase: 0, taxBase: 1 }
     const feeLineIds = new Set(facts.feeLineIds)
@@ -332,6 +358,14 @@ export function allocateRefundRows<R extends PeriodRefundLineRow>(rows: R[], to:
     }
     const allocation = allocateRefund({ totalBase: refund.totalBase, totalForeign: refund.totalForeign, totalsBasis: refund.totalsBasis, lines: group }, { ...facts, feeLineIds }, to)
     group.forEach((row, index) => shares.set(row, allocation.lines[index]!))
+    const rest = unattributedRefund(allocation.rest)
+    if (!rest) continue
+    const ofLines = group.flatMap((row, index) => {
+      const productId = row.salesOrderLine?.productId ?? row.productId
+      return allocation.lines[index]!.part === 'goods' && productId ? [productId] : []
+    })
+    const ofOrder = (refund.order?.lines ?? []).flatMap((line) => (line.productId && !isFeeLine(line) && !isGiftCardLine(line) ? [line.productId] : []))
+    unattributed.push({ ...rest, refundId, orderId: refund.orderId ?? '', totalsBasis: refund.totalsBasis, productIds: [...new Set(ofLines.length > 0 ? ofLines : ofOrder)] })
   }
-  return rows.map((row) => ({ row, share: shares.get(row)! }))
+  return { lines: rows.map((row) => ({ row, share: shares.get(row)! })), unattributed }
 }

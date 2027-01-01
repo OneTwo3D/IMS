@@ -18,7 +18,8 @@ import { calculateInventoryTurnover, normalizeVelocityWindow } from '@/lib/domai
 import { currencyMinorUnit, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { bundleLineRevenue, bundleUnitKey, loadBundleLines, type BundleLine } from '@/lib/domain/inventory/cogs-bundle-loader'
 import { splitByCost, type BundleSplitUnit } from '@/lib/domain/inventory/cogs-bundle-split'
-import { allocateRefundRows, GIFT_CARD_NOTICE, isGiftCardLine, orderSplit, type FigureOrder } from '@/lib/domain/sales/order-figures'
+import { allocateRefundRows, GIFT_CARD_NOTICE, isGiftCardLine, orderSplit, type FigureOrder, type PeriodUnattributedRefund } from '@/lib/domain/sales/order-figures'
+import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { loadPoLineReportCosts } from '@/lib/domain/purchasing/po-line-report-costs'
 import { dateOnly as utcDateOnly, parseDateOnly as parseUtcDateOnly, subtractUtcDays } from '@/lib/domain/math/date-window'
 import { londonPeriod } from '@/lib/domain/math/london-period'
@@ -457,6 +458,8 @@ export type CogsAggregationInput = {
   bundle?: { productId: string; sku: string; name: string } | null
   /** A bundle component's share of the bundle line's revenue and credit, already split (cogs-bundle-split.ts). Takes the place of `revenueBase`. */
   bundleShare?: { revenue: ExactFigure; credit: ExactCredit | null } | null
+  /** Refunded money on no refund line that could belong to this dispatch: never subtracted, widens the row's bound. */
+  possibleUnattributed?: Array<{ refundId: string; amount: ExactFigure }>
 }
 
 export type LandedCostAggregationInput = {
@@ -1202,6 +1205,7 @@ export function aggregateCogsReport(
     movementIds: Set<string>
     bundleRevenue: ExactFigure[]
     bundleCredit: ExactCredit[]
+    possibleUnattributed: Map<string, ExactFigure>
   }>()
 
   for (const input of inputs) {
@@ -1216,7 +1220,9 @@ export function aggregateCogsReport(
       movementIds: new Set<string>(),
       bundleRevenue: [] as ExactFigure[],
       bundleCredit: [] as ExactCredit[],
+      possibleUnattributed: new Map<string, ExactFigure>(),
     }
+    for (const rest of input.possibleUnattributed ?? []) existing.possibleUnattributed.set(rest.refundId, rest.amount)
     existing.qty = existing.qty.add(ExactFigure.of(input.qty))
     existing.cogsBase = existing.cogsBase.add(ExactFigure.of(input.cogsBase))
     if (input.bundleShare) {
@@ -1302,11 +1308,16 @@ export function aggregateCogsReport(
         ? null
         : revenueBase.sign() === 1 ? new ExactRatio(grossMarginBase!, revenueBase, 100) : ExactFigure.zero()
       attributed.push(exactGroupCredits)
-      const basisComplete = exactBasisComplete(exactGroupCredits, COGS_FIGURE_BASIS)
-      const unplaced = exactUnplacedInterval(exactGroupCredits, COGS_FIGURE_BASIS)
+      const possible = [...group.possibleUnattributed.values()]
+      const basisComplete = possible.length === 0 && exactBasisComplete(exactGroupCredits, COGS_FIGURE_BASIS)
+      const ownUnplaced = exactUnplacedInterval(exactGroupCredits, COGS_FIGURE_BASIS)
+      const unplaced = {
+        lower: ExactFigure.sum([ownUnplaced.lower, ...possible.filter((amount) => amount.sign() < 0)]),
+        upper: ExactFigure.sum([ownUnplaced.upper, ...possible.filter((amount) => amount.sign() > 0)]),
+      }
       // There is no figure on an Unmatched row to subtract from, so even the same-basis credit is missing
       // from the period totals. `Unmatched` is the honest cell; a bounded zero would not be.
-      unaccounted.push(group.revenueCaptured ? unplaced : exactUnabsorbedInterval(exactGroupCredits, COGS_FIGURE_BASIS))
+      unaccounted.push(group.revenueCaptured ? ownUnplaced : exactUnabsorbedInterval(exactGroupCredits, COGS_FIGURE_BASIS))
       // EVERY VERDICT INPUT IS EXACT (review H1): revenue, COGS and both ends of the credit interval.
       const linearBound = netLinearFigureBoundExact({ basisComplete, unplacedLower: unplaced.lower, unplacedUpper: unplaced.upper })
       const pctBound = grossMarginPct == null
@@ -1995,7 +2006,7 @@ export function resolveCogsRefundCreditKeys(
  * filtered-out sibling product rides on an INCLUDED order; the product filter is applied separately,
  * by `cogsRefundLineInProductScope`, where it can actually see the product.
  */
-async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<CogsRefundLineInput[]> {
+async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<{ lines: CogsRefundLineInput[]; unattributed: PeriodUnattributedRefund[] }> {
   const owedDespatches = await loadOwedDespatchOrderIds()
   const rows = await db.salesOrderRefundLine.findMany({
     where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } } }] },
@@ -2023,14 +2034,23 @@ async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<CogsR
   // Refuse rather than silently truncate: a dropped credit line is a revenue figure that is too high
   // and a bound marker that says it is exact.
   assertSourceLimit(rows.length, COGS_REFUND_SOURCE_ROW_LIMIT, 'COGS report refund source rows')
+  // A refund with an amount and no lines is credit of the period too.
+  const withoutLines = await db.salesOrderRefund.findMany({
+    where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive).refund, { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } }] },
+    select: { id: true, orderId: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true } } } } },
+    take: COGS_REFUND_SOURCE_ROW_LIMIT + 1,
+  })
+  assertSourceLimit(withoutLines.length, COGS_REFUND_SOURCE_ROW_LIMIT, 'COGS report refund source rows')
   // The same split as Gross Margin (order-figures.ts): only refunds of goods, excluding VAT where the stored figures allow. Shipping, duty, fees
   // and gift cards are not sales. What cannot be converted keeps its recorded basis, and bounds the figures.
-  return allocateRefundRows(rows).flatMap(({ row, share }) => {
+  const allocation = allocateRefundRows(rows, withoutLines)
+  const lines = allocation.lines.flatMap(({ row, share }) => {
     const converted = share.unconverted.isZero()
     const amount = converted ? share.amount : share.unconverted
     if (share.part !== 'goods' || amount.isZero()) return []
     return [{ totalBase: amount, productId: row.productId, salesOrderLine: row.salesOrderLine, refund: { orderId: row.refund.orderId, totalsBasis: converted ? 'NET' : row.refund.totalsBasis } }]
   })
+  return { lines, unattributed: allocation.unattributed }
 }
 
 /**
@@ -2290,7 +2310,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   // o3d-rv4a: the period's credit, keyed through the SAME revenue keys the rows are built from, so a
   // credit lands in the bucket of the revenue it reverses. The PERIOD decides what is loaded and the
   // report's own product filter decides what is in scope — two questions, two mechanisms (Codex r2).
-  const [refundLines, productScope] = await Promise.all([
+  const [periodRefunds, productScope] = await Promise.all([
     loadCogsRefundLines(creditFrom, creditToExclusive),
     cogsRefundProductScope(filters),
   ])
@@ -2309,7 +2329,25 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   for (const line of sharedLines) reportRevenueKeys.add(`L:${line.lineId}`).add(revenueKey({ orderId: line.orderId, productId: line.productId }))
   // A view filtered to a component still takes that component's share of the bundle's refunds.
   const scope = productScope ? new Set([...productScope, ...sharedLines.map((line) => line.productId)]) : null
-  const credits = resolveCogsRefundCreditKeys(refundLines, reportRevenueKeys, scope)
+  const credits = resolveCogsRefundCreditKeys(periodRefunds.lines, reportRevenueKeys, scope)
+  // Money no refund line carries reaches no row: it is credit on no product, and it widens the bound of every dispatch it could belong to.
+  const unattributedRest = { net: ExactFigure.zero(), unconverted: ExactFigure.zero() }
+  const possibleByOrderProduct = new Map<string, Array<{ refundId: string; amount: ExactFigure }>>()
+  for (const rest of periodRefunds.unattributed) {
+    const amount = ExactFigure.of(rest.value)
+    addExactCredit(credits.unattributed, rest.converted ? 'NET' : rest.totalsBasis, rest.value)
+    const basis = rest.converted ? 'net' : 'unconverted'
+    unattributedRest[basis] = unattributedRest[basis].add(amount)
+    for (const productId of rest.productIds) {
+      const key = revenueKey({ orderId: rest.orderId, productId })
+      possibleByOrderProduct.set(key, [...(possibleByOrderProduct.get(key) ?? []), { refundId: rest.refundId, amount }])
+    }
+  }
+  inputs.forEach((input, index) => {
+    const movement = rows[index]!.movement
+    if (movement.referenceType !== 'SalesOrder' || !movement.referenceId) return
+    input.possibleUnattributed = possibleByOrderProduct.get(revenueKey({ orderId: movement.referenceId, productId: input.bundle?.productId ?? input.productId }))
+  })
   await shareBundleLines(inputs, bundleLineIdByRow, sharedLines.map((line) => ({ ...line, totalBase: goodsByLineId.get(line.lineId) ?? 0 })), refundedByLine, credits)
   // THE TOTALS COME UP UNROUNDED (Codex round 2 HIGH 2). They used to be rebuilt here by parsing the
   // rows' own six-decimal strings back into Decimals, so the amount was a sum of 300 roundings while
@@ -2372,6 +2410,10 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
       // o3d-rv4a: this report is no longer refund-blind. Revenue is the dispatch's ex-VAT sales-line
       // revenue LESS the net-basis credit raised in the period; the gross-basis and unproven-basis
       // credit is published beside it and bounds the figures rather than being converted or guessed.
+      unattributedRefundNote(
+        unattributedRest.net.sign() === 0 ? null : unattributedRest.net.exactString(),
+        unattributedRest.unconverted.sign() === 0 ? null : unattributedRest.unconverted.exactString(),
+      ) ?? '',
       REFUND_BASIS_NOTICE_COGS_MARGIN,
       GIFT_CARD_NOTICE,
       giftCardCost.sign() === 0 ? '' : `Cost of ${giftCardCost.exactString()} booked against dispatches of gift card lines is left out of this report.`,

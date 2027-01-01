@@ -232,7 +232,7 @@ test('profitability CSV: Profit gets its own bound column instead of borrowing R
           totalProducts: 1,
           currentFy: { revenue: 100, revenueExact: '100', profitExact: '60', cogs: 40, profit: 60, qtySold: 1, bound: { lower: -120, upper: 0 }, profitBound: { lower: -120, upper: 0 }, profitExcludedOrders: 0, refundsGrossBasis: 120, refundsUnknownBasis: 0 },
           previousFy: { revenue: 50, revenueExact: '50', profitExact: '30', cogs: 20, profit: 30, qtySold: 1, bound: { lower: 0, upper: 0 }, profitBound: { lower: 0, upper: 0 }, profitExcludedOrders: 0, refundsGrossBasis: 0, refundsUnknownBasis: 0 },
-          fyLabel: 'FY26', prevFyLabel: 'FY25',
+          fyLabel: 'FY26', prevFyLabel: 'FY25', currentFyUnattributedRefunds: { net: 0, unconverted: 0 }, previousFyUnattributedRefunds: { net: 0, unconverted: 0 },
         },
       },
     })
