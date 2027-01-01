@@ -55,7 +55,7 @@ mock.module('@/lib/db', {
       },
       user: { findMany: async () => state.admins.map((id) => ({ id })) },
       activityLog: { findFirst: async ({ where }: { where: Row }) => state.persistedActivity.find((row) => row.action === where.action) ?? null },
-      salesOrderLine: { findMany: async () => [] },
+      salesOrderLine: { count: async () => 1, findMany: async () => [] },
       shipmentLine: { findMany: async () => [] },
       salesOrderRefundLine: { findMany: async () => [] },
       stockMovement: { findMany: async () => [] },
