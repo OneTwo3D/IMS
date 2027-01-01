@@ -34,7 +34,7 @@ import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored,
 import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
 import { discountTextAmount, openedAfterConversion, readDiscountText, savedDiscountText, storedDiscountField, unreadableDiscountMessage, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
 import { ProductIdentity } from '@/components/inventory/product-identity'
-import { OrderFormTotals } from '@/components/sales/order-form-totals'
+import { OrderFormTotals, vatRowsOf } from '@/components/sales/order-form-totals'
 import { OrderLineNotes } from '@/components/sales/order-line-notes'
 import { orderFormStockNote } from '@/lib/domain/sales/allocation-shortage'
 import { taxPercentText, taxRateLabel } from '@/lib/tax/tax-rate-label'
@@ -45,6 +45,8 @@ type Props = {
   /** The products already on the order being edited (their tax category seeds the lines). The product search itself runs on the server. */
   lineProducts?: PickerProduct[]
   warehouses: Warehouse[]
+  /** The warehouses the allocator would use for this order (`getAllocatableWarehouseIds`). */
+  allocatableWarehouseIds: string[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
   customers: CustomerRow[]
@@ -213,7 +215,7 @@ function editShippingFromOrder(order: SoDetail): number {
   return Math.round(gross * 100) / 100
 }
 
-export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, onClose }: Props) {
+export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, onClose }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const baseCurrency = useBaseCurrency()
@@ -621,9 +623,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   }
   const otherVat = shippingVat + feesVat - orderDiscountVat
   if (otherVat !== 0) vatByRate.set(headerRate, (vatByRate.get(headerRate) ?? 0) + otherVat)
-  const vatRows = totalVat > 0
-    ? Array.from(vatByRate.entries()).filter(([, amount]) => Math.abs(amount) > 0.005).sort(([a], [b]) => b - a).map(([rate, amount]) => ({ rate, amount }))
-    : []
+  const vatRows = vatRowsOf(vatByRate)
 
   const filteredProducts = productPicker.results
   // The type and "When out of stock" answer of each product on a line: from the saved order's products or the search that added it.
@@ -861,7 +861,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                     // Not for a confirmed order (its own reservation is already out of Available), nor a kit (it holds no stock itself).
                     const product = productById.get(line.productId)
                     const stockNote = warehouseId && !editingConfirmed && product && (product.type === 'SIMPLE' || product.type === 'VARIANT' || product.type === 'BOM')
-                      ? orderFormStockNote({ qty: line.qty, available: stock.available, oversellAllowed: product.oversellAllowed !== false })
+                      ? orderFormStockNote({ qty: line.qty, warehouseId, stockByWarehouse: stockLevels[line.productId] ?? {}, allocatableWarehouseIds, oversellAllowed: product.oversellAllowed !== false })
                       : null
                     return (
                       <TableRow key={line.key}>

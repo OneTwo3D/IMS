@@ -10,7 +10,7 @@ import { getSetting, getTaxRates, getUsers } from '@/app/actions/settings'
 import { getPickerProductsByIds } from '@/app/actions/product-picker'
 import { getCustomers } from '@/app/actions/customers'
 import { getOrganisation } from '@/app/actions/company'
-import { getOrderAllocations, getOrderFulfillmentRequirements, getOrderShipments } from '@/app/actions/allocation'
+import { getAllocatableWarehouseIds, getOrderAllocations, getOrderFulfillmentRequirements, getOrderShipments } from '@/app/actions/allocation'
 import { getRejectedAccountingDocumentUpdateWarnings } from '@/app/actions/accounting-sync'
 import { getAccountingSettings } from '@/lib/accounting'
 import { isSalesQuoteEmailEnabled } from '@/lib/sales-quote-email'
@@ -42,7 +42,7 @@ type Props = { params: Promise<{ id: string }> }
 
 export default async function SalesOrderDetailPage({ params }: Props) {
   const { id } = await params
-  const [session, so, warehouses, currencies, externalOrderLinks, allocations, shipments, fulfillmentRequirements, carriersJson, deliveryTrackingEnabled, invoiceUrlTemplate, accountingSettings, accountingAvailable, rejectedAccountingSyncs, invoiceTrigger, wmsOrderStatus, wmsPushState, mergeCandidate, returnReasons, shopRefundDue, mergeHold, returnConditionCheckSetting, returnsInTransitSetting] = await Promise.all([
+  const [session, so, warehouses, currencies, externalOrderLinks, allocations, shipments, fulfillmentRequirements, carriersJson, deliveryTrackingEnabled, invoiceUrlTemplate, accountingSettings, accountingAvailable, rejectedAccountingSyncs, invoiceTrigger, wmsOrderStatus, wmsPushState, mergeCandidate, returnReasons, shopRefundDue, mergeHold, returnConditionCheckSetting, returnsInTransitSetting, allocatableWarehouseIds] = await Promise.all([
     requireAuth(),
     getSalesOrder(id),
     getWarehouses(),
@@ -66,6 +66,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
     getMergeHoldForSalesOrder(id),
     getSetting('return_condition_check_enabled'),
     getSetting('refund_returns_in_transit_enabled'),
+    getAllocatableWarehouseIds(id),
   ])
   let carriers: string[] = DEFAULT_CARRIERS
   try { if (carriersJson) carriers = JSON.parse(carriersJson) } catch { /* empty */ }
@@ -99,7 +100,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   // The Send quote button exists only while the Settings switch is on (default off).
   const quoteEmailEnabled = so.isQuote ? await isSalesQuoteEmailEnabled() : false
   const customFields = await getCustomFieldCardData('SALES_ORDER', id)
-  const editForm = so.status === 'DRAFT' ? await loadEditFormData(session, so) : undefined
+  const editForm = so.status === 'DRAFT' ? await loadEditFormData(session, so, allocatableWarehouseIds) : undefined
   // o3d-ngmt.21: the Delete control for a synced invoice — shown only for a user who may process sales, with the switch on, and for a document that reached Xero.
   const invoiceDeleteState = (await documentDeleteUiStates('SALES_INVOICE', [so.id], hasPermission(session.user.role, 'sales.process')))[so.id]
 
@@ -131,6 +132,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
         returnsInTransitEnabled={returnsInTransitSetting === 'true'}
         shopRefundDue={shopRefundDue}
         stockLevels={stockLevels}
+        allocatableWarehouseIds={allocatableWarehouseIds}
         initialAllocations={allocations}
         initialShipments={shipments}
         fulfillmentRequirements={fulfillmentRequirements}
@@ -160,7 +162,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   )
 }
 
-async function loadEditFormData(session: Awaited<ReturnType<typeof requireAuth>>, so: NonNullable<Awaited<ReturnType<typeof getSalesOrder>>>) {
+async function loadEditFormData(session: Awaited<ReturnType<typeof requireAuth>>, so: NonNullable<Awaited<ReturnType<typeof getSalesOrder>>>, allocatableWarehouseIds: string[]) {
   // Only the products already on the order are read here (tax category for the lines, stock and cost for the line table). The
   // form's product search runs on the server as the user types, so the catalogue is never loaded into the page.
   const lineProductIds = Array.from(new Set(so.lines.map((line) => line.productId).filter((productId): productId is string => Boolean(productId))))
@@ -173,6 +175,7 @@ async function loadEditFormData(session: Awaited<ReturnType<typeof requireAuth>>
     getOrganisation(),
   ])
   return {
+    allocatableWarehouseIds,
     lineProducts,
     taxRates,
     customers,

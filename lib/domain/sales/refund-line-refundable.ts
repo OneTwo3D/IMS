@@ -26,3 +26,19 @@ export function refundQtyProblem(qty: number, refundable: number, description: s
   if (qty <= refundable + 1e-9) return null
   return `Refund qty ${qty} for "${description}" exceeds the ${refundable} still refundable on that line.`
 }
+
+/**
+ * The dialog's quantity errors by order line. None once the refund is recorded and the dialog stays open on a warning: the
+ * quantities still in the fields are the ones just refunded, and the refreshed order would flag them.
+ */
+export function refundQtyProblems(input: {
+  recorded: boolean
+  lines: ReadonlyArray<{ id: string; qty: number; qtyRefund: number; description: string }>
+  refunds: Parameters<typeof refundedUnitsOfLine>[1]
+}): Map<string, string> {
+  if (input.recorded) return new Map()
+  return new Map(input.lines.flatMap((line) => {
+    const problem = refundQtyProblem(line.qtyRefund, refundableUnits(line.qty, refundedUnitsOfLine(line.id, input.refunds)), line.description)
+    return problem ? [[line.id, problem] as const] : []
+  }))
+}

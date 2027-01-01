@@ -1,5 +1,10 @@
 import type { ReactNode } from 'react'
 
+/** One VAT row per rate that has VAT, negative amounts (a credit line) included, so the rows add up to the total. */
+export function vatRowsOf(vatByRate: ReadonlyMap<number, number>): Array<{ rate: number; amount: number }> {
+  return Array.from(vatByRate.entries()).filter(([, amount]) => Math.abs(amount) > 0.005).sort(([a], [b]) => b - a).map(([rate, amount]) => ({ rate, amount }))
+}
+
 export type OrderFormTotalsProps = {
   money: (amount: number) => string
   pricesIncludeVat: boolean

@@ -47,8 +47,9 @@ import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accou
 import type { ProductType } from '@/app/generated/prisma/client'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
-import { allocationUnitsInShipments, calculateClientCoverageByLine, freeStockByProduct, NOTHING_LEFT_TO_SHIP_REASON, nothingLeftToShip, shortLineStatuses, stockShortageChips } from '@/lib/domain/sales/allocation-shortage'
-import { refundableUnits, refundedUnitsOfLine, refundQtyProblem } from '@/lib/domain/sales/refund-line-refundable'
+import { allocationUnitsInShipments, calculateClientCoverageByLine, freeStockByWarehouse, NOTHING_LEFT_TO_SHIP_REASON, nothingLeftToShip, shortLineStatuses, stockShortageChips } from '@/lib/domain/sales/allocation-shortage'
+import { returnedUnitsOfLine, shippedUnitsOfLine } from '@/lib/domain/sales/order-line-units'
+import { refundableUnits, refundedUnitsOfLine, refundQtyProblems } from '@/lib/domain/sales/refund-line-refundable'
 import { taxRateLabel } from '@/lib/tax/tax-rate-label'
 import { ShortLineBadge, SHORT_TONE_CLASS } from '@/components/sales/short-line-badge'
 import { OrderCostFigures } from '@/components/sales/order-cost-figures'
@@ -108,6 +109,8 @@ type Props = {
   returnReasons?: ReturnReason[]
   /** Switch return_condition_check_enabled: the refund dialog asks for the returned items' condition, and quarantine warehouses take no allocation. */
   returnConditionCheckEnabled?: boolean
+  /** The warehouses the allocator would use for this order. */
+  allocatableWarehouseIds: string[]
   /** Switch refund_returns_in_transit_enabled: a refund restocks nothing, so the dialog asks no condition and offers no quarantine warehouse. */
   returnsInTransitEnabled?: boolean
   currencies: CurrencyRow[]
@@ -252,10 +255,8 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const exchangeMatches = buildExchangeCatalogue(exchangePicker.results, { pricesIncludeVat: order.pricesIncludeVat, taxRatePercent: order.taxRatePercent, fxRateToBase: order.fxRateToBase })
     .filter((p) => !exchangeLines.some((l) => l.productId === p.id))
   const refundRoom = new Map(order.lines.map((l) => [l.id, refundableUnits(l.qty, refundedUnitsOfLine(l.id, order.refunds))]))
-  const qtyProblems = new Map(refundLines.flatMap((l) => {
-    const problem = refundQtyProblem(l.qtyRefund, refundRoom.get(l.id) ?? 0, l.description)
-    return problem ? [[l.id, problem] as const] : []
-  }))
+  // `warning` is set only after the refund was recorded.
+  const qtyProblems = refundQtyProblems({ recorded: Boolean(warning), lines: refundLines, refunds: order.refunds })
   function handleConfirm() {
     setError('')
     setWarning('')
@@ -1336,7 +1337,7 @@ function ShipmentsPanel({
 // ---------------------------------------------------------------------------
 // Main detail
 // ---------------------------------------------------------------------------
-export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, pegs = [], invoiceDeleteState }: Props) {
+export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, allocatableWarehouseIds, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, pegs = [], invoiceDeleteState }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -1502,7 +1503,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   const shortStatuses = shortLineStatuses(
     shortLines.map((l) => ({ lineId: l.id, productId: l.productId, short: l.short, oversellAllowed: l.oversellAllowed, isKit: l.productType === 'KIT' })),
     requirementsByLine,
-    freeStockByProduct(stockLevels, allocatableWarehouses.map((w) => w.id)),
+    freeStockByWarehouse(stockLevels, allocatableWarehouseIds),
   )
   const hasUnfulfilledLines = so.lines.some((l) => {
     if (!l.productId) return false
@@ -2226,9 +2227,9 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               const costIncomplete = so.partlyShipped === true && (shippedByLine.get(line.id) ?? 0) < line.qty
               const margin = revenueBase - cogs
               const marginPct = revenueBase > 0 ? (margin / revenueBase) * 100 : 0
-              const shipped = ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) ? line.qty : 0
+              const shipped = shippedUnitsOfLine({ coveredByShipments: shippedByLine.get(line.id) ?? 0, anyShippedShipment: shipments.some((shipment) => shipment.status === 'SHIPPED'), orderStatus: so.status, ordered: line.qty })
               const cancelled = so.status === 'CANCELLED' ? line.qty : 0
-              const returned = so.refunds?.reduce((s, r) => s + r.lines.filter((rl) => rl.productId === line.productId).reduce((s2, rl) => s2 + rl.qty, 0), 0) ?? 0
+              const returned = returnedUnitsOfLine(line, so.lines, so.refunds ?? [])
               const lineView = view.lines[so.lines.indexOf(line)]
               const lineTotalDisplay = lineView.total
               return (

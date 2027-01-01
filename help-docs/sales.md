@@ -58,7 +58,7 @@ A Draft can be changed afterwards with **Edit order** (see *Editing an order* be
 
 The totals at the foot of the form read from top to bottom: **Subtotal** (quantity times price, before any discount), **Line discounts**, **Order Discount**, **Shipping**, **Fees** and **Total**. With prices without VAT, the VAT lines are added above **Total**; with prices that include VAT they are listed under it as "of which VAT".
 
-When a **Ship From** warehouse is chosen and a line asks for more than it has available, a note under the product name says how many units are short and whether they will be **Backorder** (the product is set to "Continue selling") or stay **Unallocated** ("Stop selling"). A VAT rate warning is written in the same place.
+The **Ship From** warehouse is only the first choice for allocation. When a line asks for more than it has available, a note under the product name says so. If the other warehouses that can fill the order hold the rest, the note says the rest can be allocated from another warehouse. Only when all of them together are short does it say how many units are short and whether they will be **Backorder** (the product is set to "Continue selling") or stay **Unallocated** ("Stop selling"). The warehouses counted are the ones allocation uses: active and available for sale, for a shop order also synced to the shop, and no quarantine warehouse while the condition check on returns is on. The note looks at each line on its own. A VAT rate warning is written in the same place.
 
 The order form shows an estimated **COGS** per line, **Est. COGS** and **Est. Margin** to Admin, Manager and Finance users only; other roles do not see unit costs.
 
@@ -249,12 +249,16 @@ The order detail page includes an allocation panel that shows:
   - **Backorder** (yellow): not enough free stock, and the product is set to "Continue selling"
   - **Unallocated** (red): not enough free stock, and the product is set to "Stop selling"
 
-  When free stock cannot cover the units, the top of the order page also shows **Backorder: N units short** or **Unallocated: N units short**.
+  Free stock is counted only in the warehouses allocation uses for the order, and a kit only where one warehouse holds all its parts. When it cannot cover the units, the top of the order page also shows **Backorder: N units short** or **Unallocated: N units short**, counting only the units no free stock can cover.
 - **Manual edit** -- override allocations manually if needed; the warehouse list shows what each warehouse has available
 
 Units already on a shipment that is past Pending are marked **Already in a shipment**. **Create Shipments** is disabled when every allocated unit is on one.
 
-While an order is partly shipped, the page shows **COGS (shipped units only)** and no margin; the margin appears once every unit has shipped.
+While an order is partly shipped, the page shows **COGS (shipped units only)** and no margin, and the order list shows no margin for it; the margin appears once every unit has shipped.
+
+The order's **Margin** (order page and order list) is worked out on the goods sold excluding VAT, after discounts: shipping, duty and fee charges (also those collected under IOSS, VOEC or DDP), gift cards and VAT are not counted as revenue. It is the same basis as **Est. Margin** on the order form. Refunds are not taken off this per-order figure.
+
+In the line table, **Shipped** is the units of each line on shipments marked Shipped (an order marked shipped with no shipment recorded shows the ordered quantity), and **Returned** is the units refunded against that line. A refund recorded without its order line is counted only where the order has one line of that product.
 
 The panel is **refund-aware**: units that have been refunded are no longer outstanding demand, so a refunded line is not offered for allocation and does not show as a backorder.
 

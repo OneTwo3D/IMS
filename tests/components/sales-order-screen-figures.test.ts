@@ -4,13 +4,15 @@ import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { OrderCostFigures } from '../../components/sales/order-cost-figures.tsx'
-import { OrderFormTotals } from '../../components/sales/order-form-totals.tsx'
+import { OrderFormTotals, vatRowsOf } from '../../components/sales/order-form-totals.tsx'
 import { OrderLineNotes } from '../../components/sales/order-line-notes.tsx'
 import { ShortLineBadge } from '../../components/sales/short-line-badge.tsx'
 import {
-  allocationUnitsInShipments, freeStockByProduct, nothingLeftToShip, orderFormStockNote, shortLineStatuses, stockShortageChips,
+  allocationUnitsInShipments, freeStockByWarehouse, nothingLeftToShip, orderFormStockNote, shortLineStatuses, stockShortageChips,
 } from '../../lib/domain/sales/allocation-shortage.ts'
-import { refundableUnits, refundedUnitsOfLine, refundQtyProblem } from '../../lib/domain/sales/refund-line-refundable.ts'
+import { returnedUnitsOfLine, shippedUnitsOfLine } from '../../lib/domain/sales/order-line-units.ts'
+import { orderMarginPercent } from '../../lib/domain/sales/order-margin.ts'
+import { refundableUnits, refundedUnitsOfLine, refundQtyProblem, refundQtyProblems } from '../../lib/domain/sales/refund-line-refundable.ts'
 import { taxRateLabel } from '../../lib/tax/tax-rate-label.ts'
 
 const DETAIL = readFileSync('app/(dashboard)/sales/[id]/so-detail-client.tsx', 'utf8')
@@ -67,17 +69,21 @@ const requirements = new Map([
 ])
 const line = (lineId: string, productId: string, short: number, oversellAllowed = false, isKit = false) => ({ lineId, productId, short, oversellAllowed, isKit })
 
+/** One warehouse's free stock, by product. */
+const stock = (byProduct: Record<string, number>) => new Map(Object.entries(byProduct))
+
 test('short lines: units with free stock are plain Unallocated; only a stock shortage is Backorder or red', () => {
-  const free = freeStockByProduct({ a: { w1: { available: 6 }, w2: { available: 4 }, q: { available: 50 } }, b: { w1: { available: 2 } } }, ['w1', 'w2'])
-  assert.equal(free.get('a'), 10, 'only the warehouses that can be allocated from count')
-  const statuses = shortLineStatuses([line('held', 'a', 2), line('back', 'b', 5, true), line('stop', 'c', 7)], requirements, free)
-  assert.deepEqual([statuses.get('held')!.label, statuses.get('held')!.tone], ['Unallocated', 'neutral'])
+  const free = freeStockByWarehouse({ a: { w1: { available: 6 }, w2: { available: 4 }, q: { available: 50 } }, b: { w1: { available: 2 } } }, ['w1', 'w2'])
+  assert.deepEqual([...free.keys()], ['w1', 'w2'], 'only the warehouses that can be allocated from count')
+  const statuses = shortLineStatuses([line('held', 'a', 8), line('back', 'b', 5, true), line('stop', 'c', 7)], requirements, free)
+  assert.deepEqual([statuses.get('held')!.label, statuses.get('held')!.tone], ['Unallocated', 'neutral'], 'a line may take units from two warehouses')
   assert.deepEqual([statuses.get('back')!.label, statuses.get('back')!.tone], ['Backorder', 'warning'])
   assert.match(statuses.get('back')!.detail, /covers only 2 .*"Continue selling"/)
   assert.deepEqual([statuses.get('stop')!.label, statuses.get('stop')!.tone], ['Unallocated', 'danger'])
   assert.match(statuses.get('stop')!.detail, /No free stock\..*"Stop selling"/)
-  assert.deepEqual(stockShortageChips([{ lineId: 'held', short: 2 }, { lineId: 'back', short: 5 }, { lineId: 'stop', short: 1 }], statuses), [
-    { text: 'Backorder: 5 units short', tone: 'warning' },
+  // Short 5 with 2 free is 3 units no free stock can cover.
+  assert.deepEqual(stockShortageChips([{ lineId: 'held', short: 8 }, { lineId: 'back', short: 5 }, { lineId: 'stop', short: 1 }], statuses), [
+    { text: 'Backorder: 3 units short', tone: 'warning' },
     { text: 'Unallocated: 1 unit short', tone: 'danger' },
   ])
   const badge = renderToStaticMarkup(createElement(ShortLineBadge, { short: 2, remaining: 3, status: statuses.get('held')! }))
@@ -85,15 +91,21 @@ test('short lines: units with free stock are plain Unallocated; only a stock sho
   assert.doesNotMatch(badge, /red|destructive/)
 })
 
-test('short lines: lines share the free stock, and a kit is covered by its scarcest component', () => {
-  const statuses = shortLineStatuses(
-    [line('held', 'a', 8), line('kit', 'k', 3, true, true)],
-    requirements,
-    new Map([['a', 10], ['d', 5]]),
-  )
+test('short lines: lines of one product share the free stock and the chip counts it once', () => {
+  const short = [line('held', 'a', 4, true), { ...line('again', 'a', 4, true), lineId: 'again' }]
+  const statuses = shortLineStatuses(short, new Map(), new Map([['w1', stock({ a: 5 })]]))
   assert.equal(statuses.get('held')!.tone, 'neutral')
-  assert.equal(statuses.get('kit')!.label, 'Backorder (component-limited)')
-  assert.match(statuses.get('kit')!.detail, /covers only 1 /)
+  assert.equal(statuses.get('again')!.coverable, 1)
+  assert.deepEqual(stockShortageChips(short, statuses), [{ text: 'Backorder: 3 units short', tone: 'warning' }])
+})
+
+test('short lines: a kit needs all its components in one warehouse', () => {
+  const kit = [line('kit', 'k', 1, true, true)]
+  const apart = shortLineStatuses(kit, requirements, new Map([['w1', stock({ a: 2 })], ['w2', stock({ d: 1 })]]))
+  assert.equal(apart.get('kit')!.label, 'Backorder (component-limited)', 'components in different warehouses do not make a kit')
+  assert.match(apart.get('kit')!.detail, /No free stock\./)
+  const together = shortLineStatuses(kit, requirements, new Map([['w1', stock({ a: 2 })], ['w2', stock({ a: 2, d: 1 })]]))
+  assert.equal(together.get('kit')!.tone, 'neutral')
 })
 
 test('allocation rows already on a shipment cannot be shipped again', () => {
@@ -128,13 +140,72 @@ test('VAT names state the percentage once', () => {
   assert.doesNotMatch(FORM, /\(t\.rate \* 100\)\.toFixed/)
 })
 
+const note = (qty: number, byWarehouse: Record<string, number>, oversellAllowed = false, allocatable = ['w1', 'w2']) => orderFormStockNote({
+  qty,
+  warehouseId: 'w1',
+  stockByWarehouse: Object.fromEntries(Object.entries(byWarehouse).map(([id, available]) => [id, { available }])),
+  allocatableWarehouseIds: allocatable,
+  oversellAllowed,
+})
+
+test('order form: a shortage is stated only when all warehouses that can fill the order are short together', () => {
+  assert.equal(note(3, { w1: 3 }), null)
+  assert.equal(note(10, { w1: 3 }), '3 available in this warehouse, 7 short. The product is set to "Stop selling": the rest will stay Unallocated.')
+  assert.equal(note(10, { w1: 3, w2: 7 }), '3 available in this warehouse. The rest can be allocated from another warehouse.')
+  assert.equal(note(10, { w1: 3, w2: 5, q: 50 }), '3 available in this warehouse. 8 available in all warehouses that can fill this order: 2 short. The product is set to "Stop selling": the rest will stay Unallocated.')
+  assert.equal(note(2, { w1: 9, w2: 4 }, false, ['w2']), 'This warehouse is not used for allocation. The rest can be allocated from another warehouse.')
+  assert.match(note(2, { w1: -1 }, true)!, /^0 available .* 2 short\..*Backorder\.$/)
+})
+
 test('order form: a line warning and a stock shortage are written under the line', () => {
-  assert.equal(orderFormStockNote({ qty: 3, available: 3, oversellAllowed: false }), null)
-  assert.equal(orderFormStockNote({ qty: 10, available: 3, oversellAllowed: false }), '3 available in this warehouse, 7 short. The product is set to "Stop selling": the rest will stay Unallocated.')
-  assert.match(orderFormStockNote({ qty: 2, available: -1, oversellAllowed: true })!, /^0 available .* 2 short\..*Backorder\.$/)
   const html = renderToStaticMarkup(createElement(OrderLineNotes, { notes: ['Rate not found', null] }))
   assert.doesNotMatch(html, /<tr/, 'no extra table row: a line stays one row')
   assert.match(html, /Rate not found/)
   assert.equal(renderToStaticMarkup(createElement(OrderLineNotes, { notes: [null, null] })), '')
   assert.match(FORM, /<OrderLineNotes notes=\{\[line\.taxRateWarning, stockNote\]\}/)
+})
+
+test('refund dialog: no quantity error once the refund is recorded and the dialog stays open', () => {
+  const lines = [{ id: 'l1', qty: 2, qtyRefund: 2, description: 'Widget A' }]
+  const refunds = [{ lines: [{ salesOrderLineId: 'l1', qty: 2 }] }]
+  assert.equal(refundQtyProblems({ recorded: false, lines, refunds }).size, 1)
+  assert.equal(refundQtyProblems({ recorded: true, lines, refunds }).size, 0)
+  assert.match(DETAIL, /refundQtyProblems\(\{ recorded: Boolean\(warning\),/)
+})
+
+test('order form: a negative VAT total is still written as a row, so the rows add up', () => {
+  const vatRows = vatRowsOf(new Map([[0.05, 0.001], [0.2, -4]]))
+  assert.deepEqual(vatRows, [{ rate: 0.2, amount: -4 }])
+  const html = renderToStaticMarkup(createElement(OrderFormTotals, { ...totals, subtotal: -20, lineDiscounts: 0, shipping: 0, pricesIncludeVat: false, vatRows, total: -24 }))
+  assert.deepEqual(moneyRows(html), [['Subtotal (net)', -20], ['VAT @ 20%', -4], ['Total', -24]])
+  assert.match(FORM, /const vatRows = vatRowsOf\(vatByRate\)\n/)
+})
+
+const goodsLine = (totalBase: number, extra: Partial<{ productId: string | null; sku: string | null; externalLineItemId: number | null; wclcFeeKind: string | null; giftCard: boolean }> = {}) =>
+  ({ totalBase, productId: 'p', sku: 'SKU', externalLineItemId: null, wclcFeeKind: null, giftCard: false, ...extra })
+
+test('order margin: on goods excluding VAT, without shipping or duty and fee charges', () => {
+  const order = { totalBase: 150, taxBase: 25, shippingBase: 10, storeCreditForeign: 0, storeCreditAssessment: null, fxRateToBase: 1, lines: [goodsLine(100), goodsLine(15, { productId: null, sku: null })] }
+  assert.equal(orderMarginPercent(order, 40), 60)
+  assert.equal(orderMarginPercent(order, null), null)
+  assert.equal(orderMarginPercent({ ...order, totalBase: 50 }, 40), null, 'no goods revenue, no percentage')
+})
+
+test('order lines: Shipped from the shipments, Returned per order line', () => {
+  assert.equal(shippedUnitsOfLine({ coveredByShipments: 2, anyShippedShipment: true, orderStatus: 'ALLOCATED', ordered: 5 }), 2)
+  assert.equal(shippedUnitsOfLine({ coveredByShipments: 0, anyShippedShipment: true, orderStatus: 'SHIPPED', ordered: 5 }), 0)
+  assert.equal(shippedUnitsOfLine({ coveredByShipments: 0, anyShippedShipment: false, orderStatus: 'COMPLETED', ordered: 5 }), 5)
+  assert.equal(shippedUnitsOfLine({ coveredByShipments: 0, anyShippedShipment: false, orderStatus: 'PROCESSING', ordered: 5 }), 0)
+  const orderLines = [{ id: 'l1', productId: 'a' }, { id: 'l2', productId: 'a' }, { id: 'l3', productId: 'b' }]
+  const refunds = [{ lines: [{ salesOrderLineId: 'l1', productId: 'a', qty: 2 }, { salesOrderLineId: null, productId: 'a', qty: 7 }, { salesOrderLineId: null, productId: 'b', qty: 1 }] }]
+  assert.deepEqual(orderLines.map((orderLine) => returnedUnitsOfLine(orderLine, orderLines, refunds)), [2, 0, 1])
+  assert.match(DETAIL, /const shipped = shippedUnitsOfLine\(/)
+  assert.match(DETAIL, /const returned = returnedUnitsOfLine\(line, so\.lines, so\.refunds \?\? \[\]\)/)
+})
+
+test('free stock on the order screens comes from the warehouses the server says the allocator uses', () => {
+  assert.match(DETAIL, /freeStockByWarehouse\(stockLevels, allocatableWarehouseIds\)/)
+  assert.match(readFileSync('app/(dashboard)/sales/[id]/page.tsx', 'utf8'), /getAllocatableWarehouseIds\(id\),/)
+  assert.match(readFileSync('app/(dashboard)/sales/page.tsx', 'utf8'), /getAllocatableWarehouseIds\(\),/)
+  assert.match(readFileSync('lib/domain/sales/allocation-service.ts', 'utf8'), /where: allocatableWarehouseWhere\(\{ isShoppingOrder,|\.\.\.allocatableWarehouseWhere\(\{ isShoppingOrder,/)
 })

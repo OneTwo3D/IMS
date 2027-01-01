@@ -1,5 +1,6 @@
 'use server'
 
+import { allocatableWarehouseWhere } from '@/lib/domain/sales/allocatable-warehouses'
 import { hasOpenMovedStockTask, MOVED_STOCK_HOLD_REFUSAL } from '@/lib/domain/wms/moved-stock-hold'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import { findWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
@@ -2389,4 +2390,21 @@ export async function updateShipmentTracking(
   } catch (error) {
     return { success: false, error: String(error) }
   }
+}
+
+/**
+ * The warehouses the allocator would use for this order (a new order made here when no id is given). Read only, for what the
+ * order screens say about free stock.
+ */
+export async function getAllocatableWarehouseIds(salesOrderId?: string): Promise<string[]> {
+  await requireInternalUser()
+  const order = salesOrderId
+    ? await db.salesOrder.findUnique({ where: { id: salesOrderId }, select: { shoppingLinks: { select: { id: true }, take: 1 } } })
+    : null
+  const warehouses = await db.warehouse.findMany({
+    where: allocatableWarehouseWhere({ isShoppingOrder: (order?.shoppingLinks.length ?? 0) > 0, conditionCheckEnabled: await readReturnConditionCheckEnabled(db) }),
+    select: { id: true },
+    orderBy: { isDefault: 'desc' },
+  })
+  return warehouses.map((warehouse) => warehouse.id)
 }

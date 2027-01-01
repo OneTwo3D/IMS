@@ -22,6 +22,8 @@ type Props = {
   savedColumns?: string | null
   list: SoListResult
   warehouses: Warehouse[]
+  /** The warehouses the allocator would use for a new order. */
+  allocatableWarehouseIds: string[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
   customers: CustomerRow[]
@@ -32,7 +34,7 @@ type Props = {
   companyHomeCountry?: string | null
 }
 
-export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns }: Props) {
+export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns }: Props) {
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
 
@@ -56,6 +58,7 @@ export function SalesPageClient({ list, warehouses, currencies, taxRates, custom
       {showCreate && (
         <SoFormDialog
           warehouses={warehouses}
+          allocatableWarehouseIds={allocatableWarehouseIds}
           currencies={currencies}
           taxRates={taxRates}
           customers={customers}
