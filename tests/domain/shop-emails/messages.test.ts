@@ -4,6 +4,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { VAT_WORDING } from '@/lib/domain/customer-documents/vat-wording'
+import { RETURN_STATE_TEXTS, RETURN_STATE_TEXTS_WITHOUT_ADDRESS } from '@/lib/domain/returns/state-text'
 import { SHOP_LANGUAGES, SHOP_MESSAGES, formatDayIn, formatMoneyIn, formatRateIn, resolveShopLanguage, translator, type MessageKey } from '@/lib/domain/shop-emails/locale'
 
 const keys = Object.keys(SHOP_MESSAGES.en).sort()
@@ -46,7 +47,7 @@ test('tone: German and Spanish informal, French formal', () => {
     fr: /(?<![\p{L}])([Tt]u|[Tt]on|[Tt]a|[Tt]es|[Tt]oi)(?![\p{L}'’-])/u,
   }
   for (const [language, pattern] of Object.entries(forbidden) as ['de' | 'es' | 'fr', RegExp][]) {
-    const texts = [...Object.values(SHOP_MESSAGES[language]), ...Object.values(VAT_WORDING).map((entry) => entry.text[language])]
+    const texts = [...Object.values(SHOP_MESSAGES[language]), ...Object.values(VAT_WORDING).map((entry) => entry.text[language]), ...[...Object.values(RETURN_STATE_TEXTS), ...Object.values(RETURN_STATE_TEXTS_WITHOUT_ADDRESS)].map((entry) => entry![language])]
     for (const text of texts) assert.doesNotMatch(text, pattern, `${language}: ${text}`)
   }
   // The check can fail.

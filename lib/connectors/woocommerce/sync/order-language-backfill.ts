@@ -1,6 +1,7 @@
 /**
  * GIVING EXISTING SHOP ORDERS their language, and their translated lines an English staff text. IMS rows only; the shop is read, never written.
- * An order whose line text is held by anything posted, parked or owed to the accounting system, or by a refund, is skipped whole and listed.
+ * An order whose line text is held by anything posted, parked or owed to the accounting system, or by a refund, gets its language ALONE: no
+ * line of it is changed, and it is listed.
  */
 import { db } from '@/lib/db'
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -88,8 +89,8 @@ export async function planOrderLanguageBackfill(read: ShopRead): Promise<{ plans
     }
     const lines = planLines(order, shop, language)
     const held = lines.length > 0 ? await heldTextReason(db, order) : null
-    if (held) skipped.push({ orderId: order.id, reference, reason: `${held}; ${lines.length} line(s) would have changed` })
-    else plans.push({ orderId: order.id, reference, language, lines })
+    if (held) skipped.push({ orderId: order.id, reference, reason: `${held}; ${lines.length} line(s) would have changed, only the language is written` })
+    plans.push({ orderId: order.id, reference, language, lines: held ? [] : lines })
   }
   return { plans, skipped }
 }
@@ -97,7 +98,10 @@ export async function planOrderLanguageBackfill(read: ShopRead): Promise<{ plans
 /** A planned line was no longer as planned: the transaction is rolled back, so nothing of the order is written and it is planned again. */
 class PlannedLineMoved extends Error {}
 
-/** Writes one order at a time under its lock, asking again whether its texts are held. An order is written whole or not at all. */
+/**
+ * Writes one order at a time under its lock, asking again whether its texts are held (held by then: the language alone). Otherwise an order is
+ * written whole or not at all.
+ */
 export async function applyOrderLanguageBackfill(plans: OrderPlan[]): Promise<{ orders: number; lines: number; skipped: OrderSkip[] }> {
   let orders = 0
   let lines = 0
@@ -109,11 +113,9 @@ export async function applyOrderLanguageBackfill(plans: OrderPlan[]): Promise<{ 
         const order = await tx.salesOrder.findUnique({ where: { id: plan.orderId }, select: ORDER_SELECT })
         if (!order || order.language !== null) return null
         const held = plan.lines.length > 0 ? await heldTextReason(tx, order) : null
-        if (held) {
-          skipped.push({ orderId: plan.orderId, reference: plan.reference, reason: held })
-          return null
-        }
-        for (const change of plan.lines) {
+        if (held) skipped.push({ orderId: plan.orderId, reference: plan.reference, reason: `${held}; only the language was written` })
+        const changes = held ? [] : plan.lines
+        for (const change of changes) {
           const { count } = await tx.salesOrderLine.updateMany({
             where: { id: change.lineId, orderId: plan.orderId, description: change.from, customerDescription: null },
             data: { description: change.to, customerDescription: change.customerDescription },
@@ -122,7 +124,7 @@ export async function applyOrderLanguageBackfill(plans: OrderPlan[]): Promise<{ 
         }
         // updatedAt is kept: nothing about the order's goods changed, so the warehouse amendment sweep and an open edit form must not see a change.
         await tx.salesOrder.update({ where: { id: plan.orderId }, data: { language: plan.language, updatedAt: order.updatedAt } })
-        return plan.lines.length
+        return changes.length
       })
       // Counted only once committed.
       if (written === null) continue

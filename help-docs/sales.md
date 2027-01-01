@@ -95,7 +95,7 @@ Staff always read order lines in English. What goes to the customer uses the lan
 - Order and dispatch e-mails, and the order, quote, invoice and credit note documents IMS makes, print the customer's wording. The accounting system, the warehouse, picking, returns, exports and reports use the English text. The fixed texts of e-mails and documents are not translated.
 - Editing a line's text or product removes the stored wording for that line.
 
-Orders imported earlier can be given their language once with `tsx scripts/backfill-order-language.ts` (lists what would change; `--apply` writes). It reads the shop and never writes to it, and skips any order with an accounting invoice, a queued or held posting, or a refund.
+Orders imported earlier can be given their language once with `tsx scripts/backfill-order-language.ts` (lists what would change; `--apply` writes). It reads the shop and never writes to it. An order with an accounting invoice, a queued or held posting, or a refund gets its language only; none of its lines is changed.
 
 ## Quotations
 
