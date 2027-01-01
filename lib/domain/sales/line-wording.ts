@@ -54,3 +54,15 @@ export function withCarriedWording<T extends { productId?: string | null; descri
   const customerDescription = carriedCustomerWording(before, line)
   return customerDescription ? { ...line, customerDescription } : line
 }
+
+type OrderCustomer = { customerId?: string | null; customerName?: string | null; customerEmail?: string | null }
+
+/**
+ * Whether a cloned order is for the customer of its source, so that it keeps the order language and the customer's wording. Linked customers
+ * are compared by link. Two orders with no linked customer are the same customer only while the typed name and e-mail are unchanged.
+ */
+export function isSameOrderCustomer(source: OrderCustomer, clone: OrderCustomer): boolean {
+  if (source.customerId || clone.customerId) return (source.customerId || null) === (clone.customerId || null)
+  const key = (text: string | null | undefined) => (text ?? '').trim().toLowerCase()
+  return key(source.customerName) === key(clone.customerName) && key(source.customerEmail) === key(clone.customerEmail)
+}

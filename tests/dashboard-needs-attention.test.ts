@@ -89,6 +89,8 @@ test('the Open Orders and Open POs tiles are read with the filter their link ope
   const status = new URL(salesListHref(OPEN_SALES_STATUSES), 'http://x').searchParams.get('status')
   assert.ok(wheres('salesOrder').includes(JSON.stringify(buildSalesOrderListWhere({ statuses: normaliseStatuses(status, SO_STATUSES) }))))
   assert.ok(wheres('purchaseOrder').includes(JSON.stringify(buildPurchaseOrderListWhere({ statuses: [...INCOMING_PO_STATUSES] }))))
+  // The Incoming Purchase Orders card reads goods orders through the same filter, so it never shows an archived order the tile leaves out.
+  assert.ok(wheres('purchaseOrder').includes(JSON.stringify({ AND: [{ type: 'GOODS' }, buildPurchaseOrderListWhere({ statuses: [...INCOMING_PO_STATUSES] })] })))
 })
 
 test('the period and comparison round-trip through the address, and nonsense falls back to the default', () => {

@@ -37,6 +37,8 @@ import { discountTextAmount, openedAfterConversion, readDiscountText, savedDisco
 import { ProductIdentity } from '@/components/inventory/product-identity'
 import { OrderFormTotals, vatRowsOf } from '@/components/sales/order-form-totals'
 import { OrderLineNotes } from '@/components/sales/order-line-notes'
+import { CloneNotice } from '@/components/sales/clone-notice'
+import { clonedLineAmounts, clonedShippingAmount, unsellableLineNote } from '@/lib/domain/sales/clone-order'
 import { orderFormStockNote } from '@/lib/domain/sales/allocation-shortage'
 import { taxPercentText, taxRateLabel } from '@/lib/tax/tax-rate-label'
 
@@ -61,6 +63,8 @@ type Props = {
   order?: SoDetail
   /** A new order only: the customer to start with (one of `customers`). */
   initialCustomerId?: string
+  /** A new order only: the order to pre-fill from (Clone). Nothing is written until the form is saved. */
+  cloneFrom?: SoDetail
   onClose: () => void
 }
 
@@ -159,8 +163,12 @@ function shippingRateDecision(
   })
 }
 
-/** The form lines for a saved order. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited. */
-function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null): LineItem[] {
+/**
+ * The form lines for a saved order, edited or (`cloning`) copied to a new one. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited.
+ * A copy is a new, manual order: a rate that is no longer active is not carried, and a gift card line takes the No VAT rate (the price stays as typed).
+ * Any other copied line whose rate differs from the one it was sold at keeps its net price.
+ */
+function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null, cloning = false): LineItem[] {
   const selected = taxRates.find((t) => t.id === editSelectedRateId(order.taxRateName, taxRates))
   const orderDefault = formOrderDefault(selected)
   const country = salesDestinationCountryText(
@@ -171,16 +179,25 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
   return order.lines.map((l) => {
     const product = products.find((p) => p.id === l.productId)
     const category: TaxCategory = product?.taxCategory ?? 'STANDARD'
-    const giftCard = (l.giftCard ?? product?.giftCard) === true && !(!isManualOrder(order) && l.taxForeign > 0)
+    const giftCard = (l.giftCard ?? product?.giftCard) === true && !(!cloning && !isManualOrder(order) && l.taxForeign > 0)
     const resolved = resolveRateClientSide(category, country, taxRates, 'SALES', orderDefault, giftCard)
     // A line with no stored rate id sends none, so the server chooses its rate afresh: the form shows that choice, not the stored figure.
-    const unstored = !l.taxRateId
+    const retired = cloning && !!l.taxRateId && !taxRates.some((t) => t.id === l.taxRateId && t.active)
+    const unstored = !l.taxRateId || retired || (cloning && giftCard && findNoVatRate(taxRates).rate !== null)
     const auto = unstored || resolved.taxRateId === l.taxRateId
-    const stored = l.taxRatePercent ?? 0
-    const changed = unstored && resolved.taxRateValue !== stored
+    // A line that names no rate row but carries VAT was sold at the order's rate.
+    const stored = l.taxRatePercent ?? (cloning && l.taxForeign > 0 ? order.taxRatePercent ?? 0 : 0)
+    // The rate the line has here: a copy is priced at the rate as it is now.
+    const rate = unstored ? resolved.taxRateValue : cloning ? taxRates.find((t) => t.id === l.taxRateId)?.rate ?? stored : stored
+    const amounts = cloning && order.amountsIncludeVat && !giftCard
+      ? clonedLineAmounts({ unitPrice: l.unitPriceForeign, discountAmount: l.discountAmount, discountStr: l.discountStr }, stored, rate)
+      : { unitPrice: l.unitPriceForeign, discountAmount: l.discountAmount, discountStr: l.discountStr }
+    const changed = cloning && unstored && resolved.taxRateValue !== stored
+      ? `The original line had VAT at ${Number((stored * 100).toFixed(2))}%: this order uses ${Number((resolved.taxRateValue * 100).toFixed(2))}%.`
+      : unstored && resolved.taxRateValue !== stored
       ? `No VAT rate is stored on this line: saving applies ${Number((resolved.taxRateValue * 100).toFixed(2))}% (it was ${Number((stored * 100).toFixed(2))}%).`
       : null
-    const discount = storedDiscountField({ text: l.discountStr, amount: l.discountAmount, base: l.qty * l.unitPriceForeign })
+    const discount = storedDiscountField({ text: amounts.discountStr, amount: amounts.discountAmount, base: l.qty * amounts.unitPrice })
     return {
       key: makeKey(),
       orderLineId: l.id,
@@ -188,13 +205,13 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
       sku: l.sku,
       name: l.description,
       qty: l.qty,
-      unitPrice: l.unitPriceForeign,
+      unitPrice: amounts.unitPrice,
       discount,
-      openedDiscount: { field: discount, text: l.discountStr },
+      openedDiscount: { field: discount, text: amounts.discountStr },
       productCategory: category,
       giftCard,
       taxRateId: unstored ? resolved.taxRateId : l.taxRateId,
-      taxRateValue: unstored ? resolved.taxRateValue : stored,
+      taxRateValue: rate,
       taxRateName: unstored ? resolved.taxRateName : l.taxRateName,
       taxRateWarning: auto ? [changed, resolved.warning].filter(Boolean).join(' ') || null : null,
       taxRateAutoResolved: auto,
@@ -218,7 +235,19 @@ function editShippingFromOrder(order: SoDetail): number {
   return Math.round(gross * 100) / 100
 }
 
-export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, initialCustomerId, onClose }: Props) {
+/** Shipping of a copy: the source's net, at the rate the copy opens with (the chosen VAT Rate, else the products' one). */
+function cloneShippingFromOrder(order: SoDetail, lines: LineItem[], taxRates: TaxRateRow[], homeCountry: string | null): number {
+  const chosen = taxRates.find((t) => t.id === editSelectedRateId(order.taxRateName, taxRates))
+  const country = salesDestinationCountryText(
+    (order.shippingAddress as { country?: string | null } | null)?.country,
+    (order.billingAddress as { country?: string | null } | null)?.country,
+    homeCountry,
+  )
+  const goods = chosen ? null : shippingRateDecision(lines, taxRates, country, order.shippingForeign)
+  return clonedShippingAmount(order, chosen?.rate ?? (goods?.kind === 'goods-rate' ? goods.rate : 0))
+}
+
+export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, initialCustomerId, cloneFrom, onClose }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const baseCurrency = useBaseCurrency()
@@ -232,31 +261,34 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const [showDesyncConfirm, setShowDesyncConfirm] = useState(false)
   // A new order started from a customer page is filled in as if that customer had been picked from the list.
   const preset = order ? undefined : customers.find((c) => c.id === initialCustomerId)
-  const [customerId, setCustomerId] = useState(order?.customerId ?? preset?.id ?? '')
-  const [customerName, setCustomerName] = useState(order?.customerName ?? preset?.fullName ?? '')
-  const [customerEmail, setCustomerEmail] = useState(order?.customerEmail ?? preset?.email ?? '')
+  // The saved order the fields start from: the one being edited, or the one being cloned. Only `order` is ever written to.
+  const source = order ?? cloneFrom
+  const [customerId, setCustomerId] = useState(source?.customerId ?? preset?.id ?? '')
+  const [customerName, setCustomerName] = useState(source?.customerName ?? preset?.fullName ?? '')
+  const [customerEmail, setCustomerEmail] = useState(source?.customerEmail ?? preset?.email ?? '')
   const [showNewCustomer, setShowNewCustomer] = useState(false)
   const [newCustName, setNewCustName] = useState('')
   const [creatingCust, setCreatingCust] = useState(false)
-  const [billingAddr, setBillingAddr] = useState(order ? formatAddr((order.billingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.billingAddress) : '')
-  const [shippingAddr, setShippingAddr] = useState(order ? formatAddr((order.shippingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.shippingAddress) : '')
-  const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>((order?.billingAddress ?? preset?.billingAddress ?? null) as Record<string, string> | null)
-  const [shippingAddrObj, setShippingAddrObj] = useState<Record<string, string> | null>((order?.shippingAddress ?? preset?.shippingAddress ?? null) as Record<string, string> | null)
+  const [billingAddr, setBillingAddr] = useState(source ? formatAddr((source.billingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.billingAddress) : '')
+  const [shippingAddr, setShippingAddr] = useState(source ? formatAddr((source.shippingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.shippingAddress) : '')
+  const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>((source?.billingAddress ?? preset?.billingAddress ?? null) as Record<string, string> | null)
+  const [shippingAddrObj, setShippingAddrObj] = useState<Record<string, string> | null>((source?.shippingAddress ?? preset?.shippingAddress ?? null) as Record<string, string> | null)
 
   // Order
-  const [currency, setCurrency] = useState(order?.currency ?? baseCurrency.code)
+  const [currency, setCurrency] = useState(source?.currency ?? baseCurrency.code)
   // The rate comes from the fx_rates table through a server action; a missing rate blocks submit and is never replaced by 1.
   // Editing a foreign-currency order reads today's table rate on open (below); submit stays blocked until it arrives.
-  const { fx, load: loadFxRate } = useFormFxRate(order && order.currency !== baseCurrency.code ? null : { state: 'base' })
+  const { fx, load: loadFxRate } = useFormFxRate(source && source.currency !== baseCurrency.code ? null : { state: 'base' })
   const fxRate = fx ? usableRate(fx) : null // null while loading or when the currency has no rate: base-currency figures show a dash
   // The rate the line prices are currently expressed at (1 while in the base currency), so a currency change can re-price them.
   // An order being edited is priced at the rate it was saved at.
-  const pricedAtRate = useRef(order && order.currency !== baseCurrency.code ? order.fxRateToBase : 1)
+  const pricedAtRate = useRef(source && source.currency !== baseCurrency.code ? source.fxRateToBase : 1)
   const moneyAnchors = useRef(new Map<string, MoneyAnchor>())
   const latest = useRef({ lines: [] as LineItem[], orderDiscount: '', shippingAmount: 0, fees: [] as FeeLine[] })
   // Pre-select the default warehouse (falls back to the first one).
   const [warehouseId, setWarehouseId] = useState(
-    order ? (order.shipFromWarehouseId ?? '') : pickDefaultWarehouseId(warehouses),
+    order ? (order.shipFromWarehouseId ?? '')
+      : warehouses.find((w) => w.id === cloneFrom?.shipFromWarehouseId)?.id ?? pickDefaultWarehouseId(warehouses),
   )
   // A quote is a draft with a validity date (o3d-ngmt.16). Editing a quote keeps it a quote; a new order may be saved as one.
   const editingQuote = order?.isQuote === true
@@ -264,16 +296,16 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     order?.quoteValidUntil ?? addDaysYmd(ymdInZone(new Date(), Intl.DateTimeFormat().resolvedOptions().timeZone), DEFAULT_QUOTE_VALIDITY_DAYS),
   )
   const [expectedDelivery, setExpectedDelivery] = useState(order?.expectedDelivery ? order.expectedDelivery.slice(0, 10) : '')
-  const [salesRep, setSalesRep] = useState(order ? (order.salesRep ?? currentUserName) : currentUserName)
+  const [salesRep, setSalesRep] = useState(order ? (order.salesRep ?? currentUserName) : users.find((u) => u.name === cloneFrom?.salesRep)?.name ?? currentUserName)
   const [notes, setNotes] = useState(order?.notes ?? '')
   const [internalNotes, setInternalNotes] = useState(order?.internalNotes ?? '')
-  const [taxRateId, setTaxRateId] = useState(order ? editSelectedRateId(order.taxRateName, taxRates) : '')
+  const [taxRateId, setTaxRateId] = useState(source ? editSelectedRateId(source.taxRateName, taxRates) : '')
   // Whether the VAT Rate box was used in this session: "From the products" picked is not the same as nothing picked when the stored rate is gone.
   const [ratePicked, setRatePicked] = useState(false)
-  const [pricesIncludeVat, setPricesIncludeVat] = useState(order ? order.amountsIncludeVat : true)
+  const [pricesIncludeVat, setPricesIncludeVat] = useState(source ? source.amountsIncludeVat : true)
 
   // Lines
-  const [lines, setLines] = useState<LineItem[]>(() => (order ? editLinesFromOrder(order, lineProducts, taxRates, companyHomeCountry ?? null) : []))
+  const [lines, setLines] = useState<LineItem[]>(() => (source ? editLinesFromOrder(source, lineProducts, taxRates, companyHomeCountry ?? null, cloneFrom !== undefined) : []))
   const [productSearch, setProductSearch] = useState('')
   const [showSearch, setShowSearch] = useState(false)
   // Server-side search (debounced, capped at 20); stock and cost for each match arrive with it and are kept for the lines.
@@ -283,15 +315,20 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
 
   // Shipping, fees & discount
   // The order stores shipping (+ fees) NET and as one figure; the form shows it as entered (gross when prices include VAT) with no separate fee rows.
-  const [shippingAmount, setShippingAmount] = useState(() => (order ? editShippingFromOrder(order) : 0))
-  const [shippingService, setShippingService] = useState(order?.shippingService ?? '')
+  const [shippingAmount, setShippingAmount] = useState(() => (
+    cloneFrom ? cloneShippingFromOrder(cloneFrom, lines, taxRates, companyHomeCountry ?? null) : source ? editShippingFromOrder(source) : 0
+  ))
+  const [shippingService, setShippingService] = useState(source?.shippingService ?? '')
   const [fees, setFees] = useState<FeeLine[]>([])
-  const [openedOrderDiscount, setOpenedOrderDiscount] = useState(() => (order ? editOrderDiscountFromOrder(order) : undefined))
+  const [openedOrderDiscount, setOpenedOrderDiscount] = useState(() => (source ? editOrderDiscountFromOrder(source) : undefined))
   const [orderDiscount, setOrderDiscount] = useState(openedOrderDiscount?.field ?? '')
   useEffect(() => { latest.current = { lines, orderDiscount, shippingAmount, fees } }, [lines, orderDiscount, shippingAmount, fees])
-  // Editing: read the table rate of the order's foreign currency once. The lines stay as saved; the rate guards the write.
+  // Editing or cloning: read the table rate of the foreign currency once. The lines stay as saved; the rate guards the write.
   useEffect(() => {
-    if (order && order.currency !== baseCurrency.code) loadFxRate(order.currency, false)
+    // A copy is a new order: its prices stand at today's rate, from which a change of currency re-prices them.
+    if (source && source.currency !== baseCurrency.code) {
+      loadFxRate(source.currency, false, cloneFrom ? (r) => { const today = usableRate(r); if (today !== null) pricedAtRate.current = today } : undefined)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open
   }, [])
 
@@ -634,6 +671,9 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   // The type and "When out of stock" answer of each product on a line: from the saved order's products or the search that added it.
   const [addedProducts, setAddedProducts] = useState<PickerProduct[]>([])
   const productById = new Map([...lineProducts, ...addedProducts].map((p) => [p.id, p]))
+  // A copied line may carry a product that has since been archived or withdrawn from sale.
+  const unsellableNote = (productId: string) => (cloneFrom ? unsellableLineNote(productById.get(productId)?.lifecycleStatus) : null)
+  const unsellableLines = lines.filter((l) => unsellableNote(l.productId) !== null)
 
   function handleSubmit(isDraft: boolean = false, shopDesyncAcknowledged: boolean = false, asQuote: boolean = false) {
     setError('')
@@ -642,6 +682,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     if (!lines.length) { setError('Add at least one product'); return }
     if (fxBlocksSubmit(fx)) { setError(fx?.state === 'missing' ? fx.message : 'The exchange rate is still loading'); return }
     if (unreadableDiscount !== undefined) { setError(unreadableDiscountMessage(unreadableDiscount)); return }
+    if (cloneFrom && unsellableLines.length > 0) { setError(`Remove the lines that cannot be sold: ${unsellableLines.map((l) => l.sku).join(', ')}`); return }
     // The server refuses this too, with the same text. An order with a posted invoice is left to the server: it asks the export rule of the posted tax codes, which the form does not hold.
     if (shippingRefusal && !order?.accountingInvoiceId) { setError(shippingRefusal); return }
     // The server refuses this too; saying so here saves the round trip (see lib/domain/sales/sales-order-vat-basis.ts).
@@ -678,6 +719,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
         orderDiscountForeign: orderDiscountAmount,
         orderDiscountStr: savedDiscountText(orderDiscount, openedOrderDiscount),
         isDraft,
+        ...(cloneFrom ? { clonedFromOrderId: cloneFrom.id } : {}),
         ...(asQuote ? { isQuote: true, quoteValidUntil } : {}),
         lines: lines.map((l) => {
           const gross = l.qty * l.unitPrice
@@ -733,6 +775,15 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
         </DialogHeader>
 
         <div className="space-y-6">
+          {cloneFrom && (
+            <CloneNotice
+              sourceReference={cloneFrom.displayOrderNumber}
+              sourceTotal={formatMoney(cloneFrom.totalForeign, symbolMap[cloneFrom.currency] ?? cloneFrom.currency, positionMap[cloneFrom.currency] ?? 'PREFIX')}
+              goneRateName={cloneFrom.taxRateName && !editSelectedRateId(cloneFrom.taxRateName, taxRates) ? cloneFrom.taxRateName : null}
+              unlinkedCustomerName={allCustomers.some((c) => c.id === cloneFrom.customerId) ? null : cloneFrom.customerName}
+              unsellableSkus={unsellableLines.map((l) => l.sku)}
+            />
+          )}
           {/* Customer + Order details */}
           <div className="rounded-md border p-4 space-y-4">
             <h2 className="font-medium text-sm text-muted-foreground uppercase tracking-wide">Order Details</h2>
@@ -824,7 +875,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
               </div>
             </div>
             {/* Addresses */}
-            {customerId && (
+            {(customerId || cloneFrom) && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t">
                 <div className="text-xs">
                   <span className="text-muted-foreground">Billing:</span> {billingAddr || '—'}
@@ -872,6 +923,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                       <TableRow key={line.key}>
                         <TableCell>
                           <ProductLink productId={line.productId} sku={line.sku} name={line.name} />
+                          <OrderLineNotes notes={[unsellableNote(line.productId)]} />
                           <OrderLineNotes notes={[line.taxRateWarning, stockNote]} />
                         </TableCell>
                         {warehouseId && (
