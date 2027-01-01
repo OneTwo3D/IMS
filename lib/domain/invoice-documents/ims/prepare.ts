@@ -111,10 +111,17 @@ async function creditNoteFacts(orderId: string, refundId: string, postedId: stri
       lines: { select: { salesOrderLineId: true, description: true, lineKind: true, totalForeign: true, postedTaxRate: true }, orderBy: { id: 'asc' } },
     },
   })
-  const posting: Prisma.AccountingSyncLogWhereInput = { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, payload: { not: Prisma.DbNull } }
-  const latest = (where: Prisma.AccountingSyncLogWhereInput) => db.accountingSyncLog.findFirst({ where: { ...posting, ...where }, orderBy: { createdAt: 'desc' }, select: { payload: true } })
+  const posting = { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, payload: { not: Prisma.DbNull } } as const
   // What was sent for THIS credit note; a later attempt that failed or still waits says nothing about it.
-  const row = await latest({ externalTransactionId: postedId }) ?? await latest({ status: { not: 'CANCELLED' } })
+  const row = await db.accountingSyncLog.findFirst({
+    where: { ...posting, externalTransactionId: postedId },
+    orderBy: { createdAt: 'desc' },
+    select: { payload: true },
+  }) ?? await db.accountingSyncLog.findFirst({
+    where: { ...posting, status: { not: 'CANCELLED' } },
+    orderBy: { createdAt: 'desc' },
+    select: { payload: true },
+  })
   const payload = row?.payload && typeof row.payload === 'object' && !Array.isArray(row.payload) ? (row.payload as Record<string, unknown>) : null
   let gross: number | string | null = null
   if (payload && Array.isArray(payload.lines) && payload.lines.length > 0) {
