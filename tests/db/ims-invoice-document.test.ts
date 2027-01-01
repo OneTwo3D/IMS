@@ -181,7 +181,8 @@ test('a DDP invoice is still the same document on a recheck, and an IOSS one kee
         }
         // The stored version is compared with the order again: its VAT and import charges together are the order's tax.
         const again = await ensure(s, seeded.orderId, imsDeps(() => posted))
-        assert.equal(again.status === 'stored' && again.created, false, `${regime} ${JSON.stringify(again)}`)
+        assert.equal(again.status, 'stored', `${regime} ${JSON.stringify(again)}`)
+        assert.equal(again.status === 'stored' && again.created, false, regime)
         await s.db.salesOrder.update({ where: { id: seeded.orderId }, data: { taxForeign: new Prisma.Decimal('18') } })
         assert.equal((await ensure(s, seeded.orderId, imsDeps(() => posted))).status, 'needs-attention')
       })
