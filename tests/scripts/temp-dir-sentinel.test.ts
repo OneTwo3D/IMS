@@ -183,7 +183,7 @@ test('a leak fails the run, and the fixture itself does not', () => {
   // child's own private TMPDIR, so looking only for its name would pass while the private
   // directory itself, and everything in it, survived. Toolchain scratch is excluded by exact name
   // because tsx and Node create it lazily and it belongs to neither run.
-  const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+  const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
   const survivors = readdirSync(tmpdir())
     .filter((entry) => !before.has(entry) && !toolchain.test(entry))
     .sort()
@@ -270,7 +270,7 @@ test('a child given a replacement environment cannot escape the private /tmp', (
   // AND IT IS GONE. The half that stops the accumulation.
   assert.ok(!existsSync(announced), `the sentinel must have removed it, but ${announced} is still there`)
 
-  const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+  const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
   const survivors = readdirSync(tmpdir())
     .filter((entry) => !before.has(entry) && !toolchain.test(entry))
     .sort()
@@ -307,7 +307,7 @@ test('an unremovable leftover is repaired and removed, not swallowed', { skip: N
 
   // THE POINT. Either the repair worked and nothing survived, or the sentinel said out loud that
   // it could not remove the root — never a clean report over a directory that is still there.
-  const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+  const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
   const survivors = readdirSync(tmpdir())
     .filter((entry) => !before.has(entry) && !toolchain.test(entry))
     .sort()
@@ -359,7 +359,7 @@ test('an unreadable root fails the run rather than reporting it clean', { skip: 
 
   // AND THE ROOT IS STILL GONE: failing is the signal, repairing the mode is what stops the
   // accumulation, and the finding is that the first version did neither.
-  const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+  const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
   const survivors = readdirSync(tmpdir())
     .filter((entry) => !before.has(entry) && !toolchain.test(entry))
     .sort()
@@ -411,7 +411,7 @@ test('a leak is still swept when an exit listener throws', () => {
   assert.ok(announced !== undefined, `the fixture must announce what it abandoned:\n${run.output}`)
   assert.ok(!existsSync(announced), `the sentinel must have removed it, but ${announced} is still there`)
 
-  const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+  const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
   const survivors = readdirSync(tmpdir())
     .filter((entry) => !before.has(entry) && !toolchain.test(entry))
     .sort()
@@ -476,7 +476,7 @@ test('a child given a TMPDIR outside the private root cannot escape, and a conta
   assert.match(run.output, /\bims-fixture-outside-/, `and named:\n${run.output}`)
   assert.ok(!existsSync(escaped), `the sentinel must have removed it, but ${escaped} is still there`)
 
-  const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+  const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
   const survivors = readdirSync(tmpdir())
     .filter((entry) => !before.has(entry) && !toolchain.test(entry))
     .sort()
@@ -581,7 +581,7 @@ test('the repair does not follow a symlink swapped in after the type check', { s
 
     // Whatever the sweep could not remove while it was being rewritten is this test's to clear —
     // otherwise the sentinel watching THIS process would report it, correctly, as a leak.
-    const toolchain = /^(?:tsx-\d+|node-compile-cache)$/
+    const toolchain = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
     for (const entry of readdirSync(tmpdir())) {
       if (before.has(entry) || toolchain.test(entry)) continue
       const path = join(tmpdir(), entry)

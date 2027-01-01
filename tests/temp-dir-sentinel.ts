@@ -62,10 +62,11 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 /**
  * Created by the toolchain rather than by a harness, and therefore not a leak to report. Kept as
  * exact names rather than a pattern so that it cannot quietly grow into a way to hide one: tsx
- * writes `tsx-<uid>` for its transpile output and Node writes `node-compile-cache`, both lazily,
- * so both can appear after TMPDIR has been redirected. Anything else is the harness's.
+ * writes `tsx-cache-<uid>` for its transpile output (`tsx-<uid>` before tsx 4.23, and for its IPC
+ * pipe) and Node writes `node-compile-cache`, all lazily, so they can appear after TMPDIR has been
+ * redirected. Anything else is the harness's.
  */
-const TOOLCHAIN = /^(?:tsx-\d+|node-compile-cache)$/
+const TOOLCHAIN = /^(?:tsx-\d+|tsx-cache-\d+|node-compile-cache)$/
 
 // ---------------------------------------------------------------------------
 // A PATHNAME IS A LOOKUP, NOT A FILE
