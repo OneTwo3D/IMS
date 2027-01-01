@@ -7,15 +7,14 @@ import { Plus, Pencil, X, Check, Loader2, Search, ShieldAlert, Settings2 } from 
 import { useSavedColumns } from '@/lib/react/use-saved-columns'
 import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
-import { CountrySelect } from '@/components/ui/country-select'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { getCustomerIdentity } from '@/app/actions/customer-identity'
-import { createCustomer, updateCustomer, importContactsCsv, anonymiseCustomer, type CustomerRow, type CustomerInput, type AddressData } from '@/app/actions/customers'
+import { updateCustomer, importContactsCsv, anonymiseCustomer, type CustomerRow, type AddressData } from '@/app/actions/customers'
 import { CsvBar } from '@/components/ui/csv-bar'
+import { CustomerFormDialog } from './customer-form-dialog'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
@@ -59,144 +58,6 @@ function defaultVisibility(): Record<ColKey, boolean> {
 function formatAddr(a: AddressData | null): string {
   if (!a) return '—'
   return [a.line1, a.line2, a.city, a.postcode, formatCountryDisplay(a.country)].filter(Boolean).join(', ') || '—'
-}
-
-// ---------------------------------------------------------------------------
-// Address Fields (shared by form)
-// ---------------------------------------------------------------------------
-
-function AddressFields({ label, value, onChange, disabled }: { label: string; value: AddressData; onChange: (v: AddressData) => void; disabled?: boolean }) {
-  function set(field: keyof AddressData, val: string) { onChange({ ...value, [field]: val }) }
-  return (
-    <div className="space-y-2">
-      <Label className="text-xs font-medium text-muted-foreground uppercase">{label}</Label>
-      <Input value={value.line1 ?? ''} onChange={(e) => set('line1', e.target.value)} placeholder="Address line 1" className="h-8 text-sm" disabled={disabled} />
-      <Input value={value.line2 ?? ''} onChange={(e) => set('line2', e.target.value)} placeholder="Address line 2" className="h-8 text-sm" disabled={disabled} />
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-        <Input value={value.city ?? ''} onChange={(e) => set('city', e.target.value)} placeholder="City" className="h-8 text-sm" disabled={disabled} />
-        <Input value={value.county ?? ''} onChange={(e) => set('county', e.target.value)} placeholder="County" className="h-8 text-sm" disabled={disabled} />
-        <Input value={value.postcode ?? ''} onChange={(e) => set('postcode', e.target.value)} placeholder="Postcode" className="h-8 text-sm" disabled={disabled} />
-      </div>
-      <CountrySelect value={value.country ?? ''} onChange={(country) => set('country', country)} blankLabel="Country" className="h-8 text-sm" disabled={disabled} />
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Customer Form Dialog
-// ---------------------------------------------------------------------------
-
-function CustomerFormDialog({ customer, onClose }: { customer: CustomerRow | null; onClose: () => void }) {
-  const router = useRouter()
-  const [isPending, startTransition] = useTransition()
-  const [firstName, setFirstName] = useState(customer?.firstName ?? '')
-  const [lastName, setLastName] = useState(customer?.lastName ?? '')
-  const [email, setEmail] = useState(customer?.email ?? '')
-  const [phone, setPhone] = useState(customer?.phone ?? '')
-  const [company, setCompany] = useState(customer?.company ?? '')
-  const [taxNumber, setTaxNumber] = useState(customer?.taxNumber ?? '')
-  const [billing, setBilling] = useState<AddressData>(customer?.billingAddress ?? {})
-  const [shipping, setShipping] = useState<AddressData>(customer?.shippingAddress ?? {})
-  const [sameAddress, setSameAddress] = useState(false)
-  const [notes, setNotes] = useState(customer?.notes ?? '')
-  const [error, setError] = useState('')
-
-  function handleSameAddressToggle(checked: boolean) {
-    setSameAddress(checked)
-    if (checked) setShipping({ ...billing })
-  }
-
-  function handleBillingChange(v: AddressData) {
-    setBilling(v)
-    if (sameAddress) setShipping({ ...v })
-  }
-
-  function handleSave() {
-    setError('')
-    if (!firstName.trim()) { setError('First name is required'); return }
-    startTransition(async () => {
-      const input: CustomerInput = {
-        firstName, lastName: lastName || undefined,
-        email: email || undefined, phone: phone || undefined,
-        company: company || undefined, taxNumber: taxNumber || undefined,
-        billingAddress: billing,
-        shippingAddress: sameAddress ? billing : shipping,
-        notes: notes || undefined,
-      }
-      const result = customer ? await updateCustomer(customer.id, input) : await createCustomer(input)
-      if (result.success) { router.refresh(); onClose() }
-      else setError(result.error ?? 'Save failed')
-    })
-  }
-
-  return (
-    <Dialog open onOpenChange={() => {}}>
-      <DialogContent showCloseButton={false} className="max-w-2xl sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>{customer ? 'Edit Customer' : 'New Customer'}</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-4 text-sm">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label>First Name *</Label>
-              <Input value={firstName} onChange={(e) => setFirstName(e.target.value)} className="h-9" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Last Name</Label>
-              <Input value={lastName} onChange={(e) => setLastName(e.target.value)} className="h-9" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Email</Label>
-              <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="h-9" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Phone</Label>
-              <Input value={phone} onChange={(e) => setPhone(e.target.value)} className="h-9" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Company</Label>
-              <Input value={company} onChange={(e) => setCompany(e.target.value)} className="h-9" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Tax / VAT Number</Label>
-              <Input value={taxNumber} onChange={(e) => setTaxNumber(e.target.value)} placeholder="e.g. GB123456789" className="h-9 font-mono" />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <AddressFields label="Billing Address" value={billing} onChange={handleBillingChange} />
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <Label className="text-xs font-medium text-muted-foreground uppercase">Shipping Address</Label>
-                <label className="flex items-center gap-1.5 text-xs cursor-pointer">
-                  <input type="checkbox" checked={sameAddress} onChange={(e) => handleSameAddressToggle(e.target.checked)} className="rounded border-input" />
-                  Same as billing
-                </label>
-              </div>
-              {sameAddress ? (
-                <p className="text-xs text-muted-foreground italic py-2">Using billing address</p>
-              ) : (
-                <AddressFields label="" value={shipping} onChange={setShipping} />
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label>Notes</Label>
-            <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} className="text-sm resize-none" />
-          </div>
-          {error && <p className="text-destructive text-sm">{error}</p>}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-          <Button onClick={handleSave} disabled={isPending}>
-            {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-            {customer ? 'Save Changes' : 'Create Contact'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
 }
 
 // ---------------------------------------------------------------------------
@@ -351,7 +212,7 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
       case 'name':
         return (
           <>
-            <Link href={`/sales/contacts/${c.id}`} className="text-primary hover:underline" target="_blank">
+            <Link href={`/sales/contacts/${c.id}`} className="text-primary hover:underline">
               {c.fullName}
             </Link>
             {c.gdprAnonymisedAt && (
@@ -451,14 +312,14 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
                 ))}
                 <TableCell className="px-4">
                   <div className="flex items-center gap-1 justify-end">
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(c)}>
+                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(c)} aria-label={`Edit ${c.fullName}`} title={`Edit ${c.fullName}`}>
                       <Pencil className="h-3 w-3" />
                     </Button>
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => handleToggle(c)} disabled={isPending}>
+                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => handleToggle(c)} disabled={isPending} aria-label={`${c.active ? 'Deactivate' : 'Reactivate'} ${c.fullName}`} title={`${c.active ? 'Deactivate' : 'Reactivate'} ${c.fullName}`}>
                       {c.active ? <X className="h-3 w-3 text-muted-foreground" /> : <Check className="h-3 w-3 text-muted-foreground" />}
                     </Button>
                     {!c.gdprAnonymisedAt && (
-                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setGdprTarget(c)} title="GDPR Anonymise">
+                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setGdprTarget(c)} title="GDPR Anonymise" aria-label={`GDPR anonymise ${c.fullName}`}>
                         <ShieldAlert className="h-3 w-3 text-muted-foreground" />
                       </Button>
                     )}

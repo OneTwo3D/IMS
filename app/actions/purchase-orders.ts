@@ -921,6 +921,15 @@ export async function getPurchaseOrders(params: PoListParams = {}): Promise<PoLi
   return { ...buildListPage(page, pageSize, total), rows: pos.map((p) => { const row = mapPoRow(p, approvalThreshold); return canSeeCosts ? row : withholdPoRowCosts(row) }), hidesArchived, hiddenArchivedCount, queryTooShort: isShortListQuery(filter.q) }
 }
 
+/** The newest orders of one supplier, for the supplier page. Same gate and cost withholding as the order list. */
+export async function getSupplierRecentPurchaseOrders(supplierId: string): Promise<PoRow[]> {
+  const session = await requirePermission('purchasing')
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
+  const pos = await db.purchaseOrder.findMany({ where: { supplierId }, select: PO_SELECT, orderBy: { createdAt: 'desc' }, take: 20 })
+  const approvalThreshold = await readApprovalThreshold(db)
+  return pos.map((p) => { const row = mapPoRow(p, approvalThreshold); return canSeeCosts ? row : withholdPoRowCosts(row) })
+}
+
 /**
  * The latest BILL_PAYMENT sync row per bill — the ledger's side of "is this settled?" (o3d-lgo.15).
  *

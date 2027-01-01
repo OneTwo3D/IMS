@@ -179,7 +179,7 @@ export function StockAdjustmentForm({ productId, warehouses, reasons, reasonCost
         ) : reasonCostRequired ? (
           <p className="text-xs text-destructive">
             Every stock adjustment needs a reason. Add an adjustment reason (with its account) in{' '}
-            <a href="/settings" className="underline hover:no-underline">Settings</a> first.
+            <a href="/settings/inventory#adjustment-reasons" className="underline hover:no-underline">Settings &gt; Inventory</a> first.
           </p>
         ) : (
           <div className="space-y-1">
@@ -187,7 +187,7 @@ export function StockAdjustmentForm({ productId, warehouses, reasons, reasonCost
               Reason / Note{' '}
               <span className="text-muted-foreground text-xs font-normal">
                 — configure reasons in{' '}
-                <a href="/settings" className="underline hover:no-underline">Settings</a>
+                <a href="/settings/inventory#adjustment-reasons" className="underline hover:no-underline">Settings &gt; Inventory</a>
               </span>
             </Label>
             <Input

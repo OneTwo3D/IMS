@@ -175,7 +175,7 @@ export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostR
 
   return (
     <Dialog open onOpenChange={() => {}}>
-      <DialogContent showCloseButton={false} className="max-w-3xl sm:max-w-3xl">
+      <DialogContent showCloseButton={false} className="max-w-5xl sm:max-w-5xl">
         <DialogHeader>
           <DialogTitle>New Stock Adjustment</DialogTitle>
         </DialogHeader>
@@ -232,8 +232,8 @@ export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostR
             </div>
           ) : (
             <div className="border border-border rounded-lg overflow-x-auto">
-              <div className="min-w-[640px]">
-              <div className="grid grid-cols-[2fr_1fr_1fr_1.5fr_auto_auto_auto] gap-3 px-3 py-2 bg-muted/50 text-xs font-medium text-muted-foreground border-b border-border">
+              <div className="min-w-[56rem]">
+              <div className="grid grid-cols-[minmax(10rem,2fr)_minmax(8rem,1fr)_minmax(8rem,1fr)_minmax(7rem,1.5fr)_7rem_6rem_2rem] gap-3 px-3 py-2 bg-muted/50 text-xs font-medium text-muted-foreground border-b border-border">
                 <span>Product</span>
                 <span>Warehouse</span>
                 <span>Reason</span>
@@ -245,7 +245,7 @@ export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostR
               {lines.map((line) => {
                 const qtyNum = Number(line.qtyInput)
                 return (
-                <div key={line.key} className="grid grid-cols-[2fr_1fr_1fr_1.5fr_auto_auto_auto] gap-3 px-3 py-2.5 items-center border-b border-border/50 last:border-0 hover:bg-muted/20">
+                <div key={line.key} className="grid grid-cols-[minmax(10rem,2fr)_minmax(8rem,1fr)_minmax(8rem,1fr)_minmax(7rem,1.5fr)_7rem_6rem_2rem] gap-3 px-3 py-2.5 items-center border-b border-border/50 last:border-0 hover:bg-muted/20">
                   <div className="min-w-0">
                     <ProductLink productId={line.productId} sku={line.productSku} name={line.productName} />
                   </div>
@@ -258,7 +258,7 @@ export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostR
                       {reasons.map((r) => (<option key={r.id} value={r.id}>{r.name}</option>))}
                     </Select>
                   ) : (
-                    <span className="text-xs text-muted-foreground italic"><a href="/settings" className="underline">Add reasons</a></span>
+                    <span className="text-xs text-muted-foreground italic"><a href="/settings/inventory#adjustment-reasons" className="underline">Add reasons</a></span>
                   )}
                   <Input
                     value={line.note}

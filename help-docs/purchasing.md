@@ -14,6 +14,10 @@ The main purchasing page shows purchase orders in a searchable table, 50 per pag
 - **Export** -- Download the list as a CSV file (the CSV bar on the page also imports purchase orders from CSV).
 
 
+## Suppliers
+
+**Purchase Orders > Suppliers** lists your suppliers; the search box narrows the list by name, contact or email. Click a name (on the list or on a purchase order) to open the supplier's page: contact details, terms and the 20 newest purchase orders, with **Edit** for users who may create purchase orders. Order totals are shown only to users who may see purchase prices. The list has an edit button and a deactivate button for each supplier; deactivating asks you to confirm.
+
 ## Creating a Purchase Order
 
 1. Click **New Purchase Order**.
