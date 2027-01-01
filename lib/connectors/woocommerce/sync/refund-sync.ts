@@ -160,8 +160,10 @@ export type WcRefundSyncDependencies = {
   // states the VAT WooCommerce reported per refunded line and lets the fence there act on it.
   // `organisation` is read only when the order's stored FX rate is unusable (to tell a base-currency order, rate 1,
   // from a foreign one that must be refused): a refund on an order with a usable rate never touches it.
-  db?: Pick<typeof db, 'salesOrder' | 'salesOrderRefund' | 'warehouse' | 'shoppingSyncLog' | 'wmsOperatorTask' | '$transaction'> & Partial<Pick<typeof db, 'organisation' | 'returnReason' | 'setting'>>
+  db?: Pick<typeof db, 'salesOrder' | 'salesOrderRefund' | 'warehouse' | 'shoppingSyncLog' | 'wmsOperatorTask' | '$transaction'> & Partial<Pick<typeof db, 'organisation' | 'returnReason' | 'setting' | 'prestartRefund'>>
   createRefund?: CreateRefundAction
+  /** The shop order as the caller already read it, for the historical-order check (sync/prestart-refund.ts); else it is read when needed. */
+  prestartShopOrder?: import('./prestart-refund').ShopOrderFacts
   logActivity?: typeof logActivity
   /** o3d-k26m.17: whether `wc_refund_credit_note_parity_enabled` is on. Default: the setting, read from `db` (a `db` double without a `setting` delegate reads OFF). */
   parityEnabled?: () => Promise<boolean>
@@ -1267,6 +1269,17 @@ async function applyWcRefund(
         return { outcome: 'quarantined-refusal', error: decision.message }
       }
       // 'none': under the lock no task is open any more (a person resolved it): the import below runs as it always did.
+    }
+
+    // A REFUND OF AN ORDER HELD ONLY AS HISTORY, sent before IMS started (switch `prestart_refund_divert_historical_enabled`, off by default): it gets the
+    // task and record of sync/prestart-refund.ts and NOTHING is recorded here, so no credit note is asked for an invoice IMS did not make. A failure to
+    // write them is this delivery's failure (retryable), never a reason to record the refund after all.
+    if (client.setting && client.prestartRefund) {
+      const { divertHistoricalShopRefund } = await import('./prestart-refund')
+      if (await divertHistoricalShopRefund(externalOrderId, wcRefund, client as typeof db, dependencies.prestartShopOrder)) {
+        await resolveActionableParks(client, so.id, String(wcRefund.id))
+        return { outcome: 'handled-unapplied-terminal' }
+      }
     }
 
     // o3d-q0x56.8 - THE ORDER'S BOOKED RATE, OR THE REFUND IS PARKED WITH A NAMED REASON. A foreign order whose stored

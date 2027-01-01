@@ -60,6 +60,8 @@ Administrators also receive alerts from the scheduled checks (for example failed
 
 ## Navigation
 
+**While a page loads.** When you open a page, a thin bar runs along the top of the window and the menu entry you picked shows a spinner until the page is there. The Sales Orders, Purchase Orders and Products lists and the Analytics reports show grey placeholder rows while their figures are read. You do not need to click again.
+
 **The top bar.** From left to right it holds the sidebar button, three status pills, the search field, the notification bell, the light/dark switch and your user menu.
 
 - **Sidebar button** (the small panel icon). It hides the sidebar completely, so the page uses the full width, and shows it again. Your choice is remembered in this browser. On a phone the same button opens the menu as a drawer that closes when you pick a page or press Escape.

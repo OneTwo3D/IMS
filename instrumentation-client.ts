@@ -4,6 +4,7 @@ import { readBuildTimeBrowserErrorTracking, resolveBrowserErrorTracking } from '
 import { dataCollection } from '@/lib/observability/data-collection'
 import { dropContentCapturingIntegrations } from '@/lib/observability/integrations'
 import { scrubBreadcrumb, scrubEvent, scrubSpan } from '@/lib/observability/scrub'
+import { startNavigation } from '@/lib/ui/navigation-progress'
 
 // Browser error tracking (GlitchTip). Off unless NEXT_PUBLIC_SENTRY_DSN is set, at runtime (published on
 // <html> by app/layout.tsx) or at build time. No Replay, no profiling, no feedback widget.
@@ -30,4 +31,7 @@ Sentry.init({
   beforeBreadcrumb: scrubBreadcrumb,
 })
 
-export const onRouterTransitionStart = Sentry.captureRouterTransitionStart
+export function onRouterTransitionStart(url: string, navigationType: 'push' | 'replace' | 'traverse') {
+  Sentry.captureRouterTransitionStart(url, navigationType)
+  startNavigation(url, window.location.href)
+}

@@ -10,8 +10,8 @@ import { ensurePrestartRefundRecord, type PrestartRefundRecordInput } from './re
  * no stock back. Either way only a person knows whether goods arrived, so IMS raises one task per shop refund under Sync > Exceptions. It has no stock,
  * cost, invoice, credit note or ledger effect.
  *
- * ONE ROW PER SHOP REFUND, INSERTED ONCE. `recordRefusedAction` reopens a closed row when it is raised again; this writer never updates a row, so a task a
- * person closed stays closed however often the shop delivers the refund again.
+ * ONE ROW PER SHOP REFUND, INSERTED ONCE. `recordRefusedAction` reopens a closed row when it is raised again; this writer never reopens one, so a task a
+ * person closed stays closed however often the shop delivers the refund again. Only an OPEN task's wording is retold, when its refund is left to it.
  *
  * NO PERSONAL DATA AND NO SHOP FREE TEXT: order number, refund id, date, SKUs, quantities, amount and currency only.
  */
@@ -50,6 +50,8 @@ export type PrestartRefundFacts = {
   neverCompleted: boolean
   /** Set only for an order IMS holds as history. */
   salesOrderId?: string
+  /** The refund is left to this task: it is not recorded on the order. */
+  diverted?: boolean
 }
 
 /**
@@ -68,12 +70,14 @@ export function classifyPrestartRefund(input: { openingStockCutoff: Date | null;
 const BOOK_IF_OWED = 'Check whether the stock was already corrected; if goods came back and it was not, book them into stock by hand.'
 
 /** Fixed wording: what the task asks of the person. */
-export function describePrestartRefundTask(gate: PrestartRefundGate, facts: Pick<PrestartRefundFacts, 'neverCompleted' | 'salesOrderId'>, hasGiftCard = false): string {
+export function describePrestartRefundTask(gate: PrestartRefundGate, facts: Pick<PrestartRefundFacts, 'neverCompleted' | 'salesOrderId' | 'diverted'>, hasGiftCard = false): string {
   const text = gate === 'CUTOFF_MISSING'
     ? 'The opening-stock date is not recorded, so IMS cannot tell whether this order was sent before it started. Check the order before booking anything into stock.'
     : gate === 'ORDER_NOT_HELD'
       ? 'This order was not settled before IMS started, so it should be in IMS. Import the order instead of booking goods from this task, then check the refund on it. IMS closes this task once it holds the order with the refund recorded on it, unless it took the order in as history with no stock back.'
-      : facts.salesOrderId
+      : facts.diverted
+        ? 'IMS holds this order as history only, so the refund is not recorded on the order and IMS asks for no credit note. ' + BOOK_IF_OWED
+        : facts.salesOrderId
         ? 'IMS holds this order as history only. The refund is recorded on it, but the units were counted as cancelled before sending, so no stock came back. ' + BOOK_IF_OWED
         : 'This order was sent before IMS started, so IMS does not hold it. ' + BOOK_IF_OWED
   const sent = facts.neverCompleted ? `${text} The shop never marked this order as sent, so probably nothing needs to come back.` : text
@@ -130,6 +134,27 @@ export async function insertPrestartRefundTask(db: TaskClient, gate: PrestartRef
     })
     await ensurePrestartRefundRecord(tx, facts, record, { resolvedAt: null })
     return true
+  })
+}
+
+/**
+ * An OPEN task made before its order was held may say IMS does not hold it (or that it should be imported). Once the refund is left to the task, its opening
+ * sentences, gate and order id say so; whatever was added to the text since stays. A closed task is not touched. Call while holding the refund's task lock.
+ */
+export async function retellDivertedPrestartRefundTask(tx: Prisma.TransactionClient, shopRefundId: string, salesOrderId: string): Promise<void> {
+  const task = await tx.refusedAction.findFirst({ where: { ...taskKey(shopRefundId), resolvedAt: null }, select: { id: true, gate: true, detail: true, intent: true } })
+  if (!task) return
+  const opening = (gate: string, facts: { salesOrderId?: string; diverted?: boolean }) => describePrestartRefundTask(gate as PrestartRefundGate, { neverCompleted: false, ...facts })
+  const now = opening('ORDER_BEFORE_START', { diverted: true })
+  let detail = task.detail ?? ''
+  if (!detail.includes(now)) {
+    const before = [opening(task.gate, {}), opening(task.gate, { salesOrderId })].find((sentences) => detail.includes(sentences))
+    detail = before ? detail.replace(before, now) : `${now} ${detail}`.trim()
+  }
+  const intent = task.intent && typeof task.intent === 'object' && !Array.isArray(task.intent) ? task.intent as Prisma.JsonObject : {}
+  await tx.refusedAction.updateMany({
+    where: { id: task.id, resolvedAt: null },
+    data: { gate: 'ORDER_BEFORE_START', detail, intent: { ...intent, salesOrderId } as Prisma.InputJsonObject },
   })
 }
 
