@@ -9,7 +9,6 @@ import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { MobileRecordCard, MobileRecordField, MobileRecordList } from '@/components/ui/mobile-records'
 import { formatSupplierMoney } from '../../money'
-import { SUPPLIER_STATUS_LABELS } from '../status-labels'
 
 export const metadata: Metadata = { title: 'Purchase Order — Supplier Portal' }
 
@@ -35,7 +34,7 @@ export default async function SupplierOrderDetailPage({ params }: Props) {
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>
-        <StatusBadge domain="purchaseOrder" status={po.status} label={SUPPLIER_STATUS_LABELS[po.status]} />
+        <StatusBadge domain="supplierPurchaseOrder" status={po.status} />
       </div>
 
       <dl className="grid grid-cols-1 gap-4 rounded-md border p-4 text-sm sm:grid-cols-2">

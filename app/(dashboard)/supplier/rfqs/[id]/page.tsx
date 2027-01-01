@@ -6,7 +6,6 @@ import { requireAuth } from '@/lib/auth/server'
 import { getSupplierRfqDetail } from '@/app/actions/supplier-portal'
 import { SupplierRfqClient } from './rfq-client'
 import { StatusBadge } from '@/components/ui/status-badge'
-import { SUPPLIER_STATUS_LABELS } from '../../orders/status-labels'
 
 export const metadata: Metadata = { title: 'RFQ Detail — Supplier Portal' }
 
@@ -27,7 +26,7 @@ export default async function SupplierRfqDetailPage({ params }: Props) {
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{data.po.reference}</h1>
-        <StatusBadge domain="purchaseOrder" status={data.po.status} label={SUPPLIER_STATUS_LABELS[data.po.status]} />
+        <StatusBadge domain="supplierPurchaseOrder" status={data.po.status} />
       </div>
       <SupplierRfqClient po={data.po} lines={data.lines} />
     </div>

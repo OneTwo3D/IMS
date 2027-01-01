@@ -39,7 +39,7 @@ import {
 } from '@/lib/domain/inventory/stock-count-triage'
 import {
   STOCK_COUNT_KIND_LABEL, changedCountLines, countDraftKey, findLineForScan, initialCountFields, isReadyToCheck, parseCountDraft, resyncCountFields, serialiseCountDraft,
-  stockCountStatusLabel, unsavedCountEntries,
+  unsavedCountEntries,
 } from '@/lib/domain/inventory/stock-count-floor'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { formatMoney } from '@/lib/utils'
@@ -501,7 +501,7 @@ function StockCountRowView({
         <TableCell>{count.warehouseCode} — {count.warehouseName}</TableCell>
         <TableCell className="text-xs">{STOCK_COUNT_KIND_LABEL[count.kind]}</TableCell>
         <TableCell>
-          <StatusBadge domain="stockCount" status={count.status} label={stockCountStatusLabel(count.status)} size="sm" />
+          <StatusBadge domain="stockCount" status={count.status} size="sm" />
           {isReadyToCheck(count) && <div className="text-xs font-medium text-amber-800 dark:text-amber-300 mt-1">Counted, ready to check</div>}
         </TableCell>
         <TableCell className="text-right font-mono text-xs">{count.lineCount}</TableCell>

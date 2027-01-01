@@ -6,7 +6,7 @@ import { INVOICING_STATE_LABELS, INVOICING_STATES, type InvoicingState } from '@
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { useRouter, usePathname, useSearchParams } from 'next/navigation'
-import { summariseFulfilment, FULFILMENT_TONE_CLASS } from '@/lib/domain/sales/fulfilment-summary'
+import { summariseFulfilment } from '@/lib/domain/sales/fulfilment-summary'
 import type { SoListResult, SoRow, SoStatus } from '@/app/actions/sales'
 import { PaginationBar } from '@/components/ui/pagination-bar'
 import { ArchivedBadge, OrderListSummary } from '@/components/lists/order-list-summary'
@@ -26,25 +26,12 @@ import { formatMoney } from '@/lib/utils'
 import { countryName } from '@/lib/countries'
 import { SoBulkActionBar } from '@/components/sales/so-bulk-actions'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { STATUS_MAP, statusSpec } from '@/lib/ui/status'
 import { AwaitingPaymentBadge } from '@/components/sales/awaiting-payment-badge'
 
-const STATUS_LABELS: Record<SoStatus, string> = {
-  DRAFT: 'Draft',
-  PENDING_PAYMENT: 'Pending Payment',
-  ON_HOLD: 'On Hold',
-  PROCESSING: 'Processing',
-  ALLOCATED: 'Allocated',
-  PICKING: 'Picking',
-  PACKING: 'Packing',
-  SHIPPED: 'Shipped',
-  COMPLETED: 'Completed',
-  DELIVERED: 'Delivered',
-  CANCELLED: 'Cancelled',
-}
-
-
 const INVOICING_FILTERS: readonly InvoicingState[] = INVOICING_STATES
-const FILTER_STATUSES: SoStatus[] = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
+/** Every status of the central map, which the type check keeps complete. */
+const FILTER_STATUSES = Object.keys(STATUS_MAP.salesOrder) as SoStatus[]
 
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()
@@ -89,20 +76,6 @@ const ALL_COLUMNS: ColDef[] = [
   { key: 'wmsPush', label: 'WMS Dispatch' },
 ]
 
-const WMS_PUSH_TONE: Record<string, string> = {
-  SYNCED: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
-  PENDING_CREATE: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200',
-  HELD: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
-  CANCELLED: 'bg-muted text-muted-foreground',
-  DEAD_LETTER: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
-  PRE_CUTOVER: 'bg-muted text-muted-foreground',
-}
-const WMS_PUSH_LABEL: Record<string, string> = {
-  SYNCED: 'Pushed', PENDING_CREATE: 'Queued', PENDING_CANCEL: 'Cancelling', HELD: 'Held', CANCELLED: 'Cancelled', DEAD_LETTER: 'Failed', PRE_CUTOVER: 'Pre-cutover (bridge)',
-  // o3d-92fu: the payload could not be built from this order's own data — no push was attempted.
-  VALIDATION_FAILED: 'Payload invalid',
-}
-
 /** Columns the server can sort by (the sort runs in the database, across every order). */
 const SORT_FIELD_BY_COL: Partial<Record<ColKey, SoSortField>> = {
   order: 'order', customer: 'customer', status: 'status', total: 'total', warehouse: 'warehouse',
@@ -121,9 +94,7 @@ function FulfilmentChip({ so }: { so: SoRow }) {
   const f = summariseFulfilment(so.status, so.shipmentStatuses, so.shipmentOutstandingQty)
   if (!f) return null
   return (
-    <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${FULFILMENT_TONE_CLASS[f.tone]}`}>
-      {f.label}
-    </span>
+    <StatusBadge domain="fulfilment" status={f.tone} label={f.label} size="sm" />
   )
 }
 
@@ -143,14 +114,14 @@ function QuoteBadges({ so }: { so: SoRow }) {
   )
 }
 
-function invoiceStatus(so: SoRow): { label: string; cls: string } {
+function invoiceStatus(so: SoRow): { domain: 'refund' | 'orderPayment'; status: string; label: string } {
   // Refund state is orthogonal to the lifecycle status now — read refundStatus.
-  if (so.refundStatus === 'FULL') return { label: 'Refunded', cls: 'bg-red-100 text-red-800' }
-  if (so.refundStatus === 'PARTIAL') return { label: 'Part. Refunded', cls: 'bg-orange-100 text-orange-800' }
-  if (so.paidAt && so.paymentRemovedForeign) return { label: 'Part paid', cls: 'bg-amber-100 text-amber-800' }
-  if (so.paidAt) return { label: 'Paid', cls: 'bg-green-100 text-green-800' }
-  if (so.invoiceNumber) return { label: 'Invoiced', cls: 'bg-purple-100 text-purple-800' }
-  return { label: 'Pending', cls: 'bg-gray-100 text-gray-800' }
+  const at = (domain: 'refund' | 'orderPayment', status: string) => ({ domain, status, label: statusSpec(domain, status).label })
+  if (so.refundStatus === 'FULL' || so.refundStatus === 'PARTIAL') return at('refund', so.refundStatus)
+  if (so.paidAt && so.paymentRemovedForeign) return at('orderPayment', 'PART_PAID')
+  if (so.paidAt) return at('orderPayment', 'PAID')
+  if (so.invoiceNumber) return at('orderPayment', 'INVOICED')
+  return at('orderPayment', 'PENDING')
 }
 
 function stockStatus(status: SoStatus): string {
@@ -403,9 +374,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
         const inv = invoiceStatus(so)
         return (
           <TableCell key={key}>
-            <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${inv.cls}`}>
-              {inv.label}
-            </span>
+            <StatusBadge domain={inv.domain} status={inv.status} size="sm" />
           </TableCell>
         )
       }
@@ -435,11 +404,8 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
         return (
           <TableCell key={key}>
             {so.wmsPush ? (
-              <span
-                className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${WMS_PUSH_TONE[so.wmsPush.state] ?? 'bg-muted text-muted-foreground'}`}
-                title={so.wmsPush.lastError ?? undefined}
-              >
-                {WMS_PUSH_LABEL[so.wmsPush.state] ?? so.wmsPush.state}
+              <span title={so.wmsPush.lastError ?? undefined}>
+                <StatusBadge domain="wmsPush" status={so.wmsPush.state} size="sm" />
               </span>
             ) : (
               <span className="text-muted-foreground text-xs">—</span>
@@ -478,12 +444,12 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="h-8 text-xs" />}>
             <Filter className="h-3.5 w-3.5 mr-1.5" />
-            {statusFilters.size === 0 ? 'All Statuses' : statusFilters.size === 1 ? STATUS_LABELS[[...statusFilters][0]] : `${statusFilters.size} statuses`}
+            {statusFilters.size === 0 ? 'All Statuses' : statusFilters.size === 1 ? statusSpec('salesOrder', [...statusFilters][0]).label : `${statusFilters.size} statuses`}
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
             {FILTER_STATUSES.map((s) => (
               <DropdownMenuCheckboxItem key={s} checked={statusFilters.has(s)} onCheckedChange={() => toggleStatus(s)}>
-                {STATUS_LABELS[s]}
+                {statusSpec('salesOrder', s).label}
               </DropdownMenuCheckboxItem>
             ))}
           </DropdownMenuContent>

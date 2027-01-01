@@ -9,17 +9,16 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { statusSpec } from '@/lib/ui/status'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
 } from '@/components/ui/table'
 import { saveProductOptions, generateVariantsFromOptions, deleteOrDeactivateVariant } from '@/app/actions/products'
 import type { ProductOptionRow, ProductRow } from '@/app/actions/products'
-import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { MAX_VARIANT_COMBINATIONS, countVariantCombinations, parseOptionValues, variantCombinationLimitMessage } from '@/lib/products/variant-combinations'
 import { formatMoney } from '@/lib/utils'
 import { ProductStockFigure } from '@/components/inventory/bundle-stock'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Option = { name: string; values: string }
 
@@ -33,13 +32,6 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
   const baseCurrency = useBaseCurrency()
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   const router = useRouter()
-  const statusVariants: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
-    DRAFT: 'secondary',
-    ACTIVE: 'default',
-    EOL: 'secondary',
-    ARCHIVED: 'outline',
-    COMPONENT: 'secondary',
-  }
   const [options, setOptions] = useState<Option[]>(
     initialOptions.length > 0
       ? initialOptions.map((o) => ({ name: o.name, values: o.values }))
@@ -288,9 +280,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                     {v.salesPriceBase ? fmtBase(Number(v.salesPriceBase)) : '—'}
                   </TableCell>
                   <TableCell>
-                    <Badge variant={statusVariants[v.lifecycleStatus]} className="text-xs">
-                      {statusSpec('productLifecycle', v.lifecycleStatus).label}
-                    </Badge>
+                    <StatusBadge domain="productLifecycle" status={v.lifecycleStatus} size="sm" />
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-0.5">

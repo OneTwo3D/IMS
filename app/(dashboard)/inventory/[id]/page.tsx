@@ -21,6 +21,7 @@ import { DeleteVariantButton } from '@/components/inventory/delete-variant-butto
 import { ShoppingProductLinkButton } from '@/components/inventory/shopping-product-link-button'
 import { StockFlowButton } from '@/components/inventory/stock-flow-dialog'
 import { Badge } from '@/components/ui/badge'
+import { StatusBadge } from '@/components/ui/status-badge'
 import { statusSpec } from '@/lib/ui/status'
 import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
@@ -51,14 +52,6 @@ const TYPE_LABELS: Record<ProductType, string> = {
 }
 
 const statusLabel = (status: ProductLifecycleStatus) => statusSpec('productLifecycle', status).label
-
-const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
-  DRAFT: 'secondary',
-  ACTIVE: 'default',
-  EOL: 'secondary',
-  ARCHIVED: 'outline',
-  COMPONENT: 'secondary',
-}
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
@@ -163,9 +156,7 @@ export default async function ProductDetailPage({
         <div className={cn('flex items-center gap-3 flex-wrap', editMode && 'compact:contents')}>
           <div className={cn('contents', editMode && 'compact:mb-3 compact:flex compact:flex-wrap compact:items-center compact:gap-3')}>
             <h1 className="text-2xl font-semibold">{product.name}</h1>
-            <Badge variant={STATUS_VARIANTS[product.lifecycleStatus]}>
-              {statusLabel(product.lifecycleStatus)}
-            </Badge>
+            <StatusBadge domain="productLifecycle" status={product.lifecycleStatus} />
             <Badge variant="secondary">{TYPE_LABELS[product.type]}</Badge>
             {product.categoryName && <Badge variant="outline">{product.categoryName}</Badge>}
             {hasStoreLink && <ShoppingProductLinkButton sku={product.sku} />}

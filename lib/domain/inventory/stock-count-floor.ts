@@ -1,18 +1,13 @@
 // Pure helpers for counting on the warehouse floor (stock counts screen): status wording, scan/search matching and the local
-// "unsaved counts" draft. Client-safe: no database, no Prisma, no node:* imports.
+// "unsaved counts" draft. Client-safe: no database, no Prisma runtime, no node:* imports.
+
+import { statusSpec } from '@/lib/ui/status'
 
 export type StockCountStatusValue = 'DRAFT' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
 
-/** What a person sees instead of the raw status code. */
-export const STOCK_COUNT_STATUS_LABEL: Record<StockCountStatusValue, string> = {
-  DRAFT: 'Not started',
-  IN_PROGRESS: 'Counting in progress',
-  COMPLETED: 'Posted',
-  CANCELLED: 'Cancelled',
-}
-
+/** What a person sees instead of the raw status code: the words of the central status map. */
 export function stockCountStatusLabel(status: StockCountStatusValue): string {
-  return STOCK_COUNT_STATUS_LABEL[status] ?? status
+  return statusSpec('stockCount', status).label
 }
 
 export const STOCK_COUNT_KIND_LABEL: Record<'ROLLING' | 'WHOLE' | 'CHOSEN', string> = {

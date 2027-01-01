@@ -21,6 +21,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatCalendarDate } from '@/lib/format-datetime'
 import { formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { statusSpec } from '@/lib/ui/status'
 
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()
@@ -31,22 +32,6 @@ function timeAgo(iso: string): string {
   const days = Math.floor(hrs / 24)
   return `${days}d ago`
 }
-
-const STATUS_LABELS: Record<PoStatus, string> = {
-  DRAFT: 'Draft',
-  RFQ_SENT: 'RFQ Sent',
-  QUOTE_RECEIVED: 'Quote Received',
-  PO_SENT: 'PO Sent',
-  SHIPPED: 'Shipped',
-  PARTIALLY_RECEIVED: 'Partially received',
-  RECEIVED: 'Received',
-  CLOSED: 'Closed',
-  INVOICED: 'Invoiced',
-  PARTIALLY_RETURNED: 'Part. Returned',
-  RETURNED: 'Returned',
-  CANCELLED: 'Cancelled',
-}
-
 
 const ALL_STATUSES: PoStatus[] = ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'CLOSED', 'CANCELLED']
 
@@ -94,10 +79,11 @@ const FIXED_COLS: ColKey[] = ['reference']
 // Derivations
 // ---------------------------------------------------------------------------
 
-function invoiceStatusBadge(po: PoRow): { label: string; cls: string } | null {
-  if (po.isInvoiced) return { label: `Invoiced (${po.invoiceCount})`, cls: 'bg-purple-100 text-purple-800' }
-  if (po.status === 'RECEIVED') return { label: 'Awaiting Invoice', cls: 'bg-yellow-100 text-yellow-800' }
-  if (po.status === 'PARTIALLY_RECEIVED') return { label: 'Partial', cls: 'bg-orange-100 text-orange-800' }
+function invoiceStatusBadge(po: PoRow): { status: string; label: string } | null {
+  const at = (status: string, suffix = '') => ({ status, label: statusSpec('purchaseInvoice', status).label + suffix })
+  if (po.isInvoiced) return at('INVOICED', ` (${po.invoiceCount})`)
+  if (po.status === 'RECEIVED') return at('AWAITING')
+  if (po.status === 'PARTIALLY_RECEIVED') return at('PARTIAL')
   return null
 }
 
@@ -336,7 +322,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
         return (
           <TableCell key={key}>
             {inv
-              ? <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${inv.cls}`}>{inv.label}</span>
+              ? <StatusBadge domain="purchaseInvoice" status={inv.status} label={inv.label} size="sm" />
               : <span className="text-muted-foreground text-xs">—</span>}
           </TableCell>
         )
@@ -368,7 +354,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
             {statusFilters.size === 0 && !invoicedFilter && !returnedFilter
               ? 'All Statuses'
               : [
-                  statusFilters.size === 1 ? STATUS_LABELS[[...statusFilters][0]] : statusFilters.size > 1 ? `${statusFilters.size} statuses` : '',
+                  statusFilters.size === 1 ? statusSpec('purchaseOrder', [...statusFilters][0]).label : statusFilters.size > 1 ? `${statusFilters.size} statuses` : '',
                   invoicedFilter ? 'Invoiced' : '',
                   returnedFilter ? 'Returned' : '',
                 ].filter(Boolean).join(' + ')}
@@ -376,7 +362,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
           <DropdownMenuContent align="start">
             {ALL_STATUSES.map((s) => (
               <DropdownMenuCheckboxItem key={s} checked={statusFilters.has(s)} onCheckedChange={() => toggleStatus(s)}>
-                {STATUS_LABELS[s]}
+                {statusSpec('purchaseOrder', s).label}
               </DropdownMenuCheckboxItem>
             ))}
             <DropdownMenuSeparator />

@@ -6,9 +6,6 @@ import {
   Filter,
   ChevronLeft,
   ChevronRight,
-  Info,
-  AlertTriangle,
-  XCircle,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -22,6 +19,7 @@ import { actorLabel } from '@/lib/mobile/scanner-actor'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { minutesSince, useNow } from '@/lib/react/use-now'
 import { supersedingRemedyForStoredIncident } from '@/lib/domain/accounting/unrecorded-posted-document'
+import { statusSpec, TONE_CLASSES } from '@/lib/ui/status'
 
 const LEVEL_TABS = [
   { key: null, label: 'All' },
@@ -43,17 +41,15 @@ const TAG_COLOURS: Record<string, string> = {
   system: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
 }
 
-const LEVEL_ICON: Record<string, React.ReactNode> = {
-  INFO: <Info className="h-3.5 w-3.5 text-blue-500" />,
-  WARNING: <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />,
-  ERROR: <XCircle className="h-3.5 w-3.5 text-red-500" />,
+/** Icon and colour of a level come from the central status map. */
+function LevelIcon({ level }: { level: string }) {
+  const spec = statusSpec('activityLevel', level)
+  const Icon = spec.icon
+  return <Icon aria-hidden="true" className={`h-3.5 w-3.5 ${TONE_CLASSES[spec.tone].ink}`} />
 }
 
-const LEVEL_ROW_STYLE: Record<string, string> = {
-  INFO: '',
-  WARNING: 'bg-amber-50/50 dark:bg-amber-950/10',
-  ERROR: 'bg-red-50/50 dark:bg-red-950/10',
-}
+/** A light tint of the level's tone, weak enough to keep the muted text of the row readable. */
+const levelRowClass = (level: string) => (level === 'ERROR' ? 'bg-danger-soft/50' : level === 'WARNING' ? 'bg-warning-soft/50' : '')
 
 type Props = {
   initialRows: ActivityLogRow[]
@@ -236,7 +232,7 @@ export function ActivityClient({ initialRows, initialTotal, availableTags, rende
             rows.map((row) => (
               <Fragment key={row.id}>
                 <TableRow
-                  className={`cursor-pointer ${LEVEL_ROW_STYLE[row.level] ?? ''}`}
+                  className={`cursor-pointer ${levelRowClass(row.level)}`}
                   onClick={() => setExpandedId(expandedId === row.id ? null : row.id)}
                 >
                   <TableCell>
@@ -256,8 +252,8 @@ export function ActivityClient({ initialRows, initialTotal, availableTags, rende
                   </TableCell>
                   <TableCell>
                     <span className="flex items-center gap-1">
-                      {LEVEL_ICON[row.level]}
-                      <span className="text-xs">{row.level}</span>
+                      <LevelIcon level={row.level} />
+                      <span className="text-xs">{statusSpec('activityLevel', row.level).label}</span>
                     </span>
                   </TableCell>
                   <TableCell>

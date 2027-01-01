@@ -5,21 +5,13 @@ import { useState, useTransition } from 'react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { setPaymentMatchingMode, type PaymentMatchingOverview } from '@/app/actions/payment-matching'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 const MODES = [
   { value: 'off', label: 'Off', help: 'This matching step does nothing. The existing receipt sweep still registers receipts that were never queued.' },
   { value: 'shadow', label: 'Shadow', help: 'IMS lists what this step would post for receipts the existing receipt sweep leaves alone. This step sends nothing to Xero, but the sweep still registers its own receipts.' },
   { value: 'live', label: 'Live', help: 'IMS registers each matched payment against its open Xero invoice.' },
 ] as const
-
-const STATUS_LABEL = {
-  WOULD_POST: 'Would post',
-  UNMATCHED: 'Not matched',
-  BLOCKED: 'Held back',
-  CLAIMED: 'Being registered',
-  REGISTERED: 'Registered',
-  FAILED: 'Failed, will retry',
-} as const
 
 export function PaymentMatchingClient({ overview }: { overview: PaymentMatchingOverview }) {
   const [pending, start] = useTransition()
@@ -77,7 +69,7 @@ export function PaymentMatchingClient({ overview }: { overview: PaymentMatchingO
                 {rows.map((row) => (
                   <tr key={row.id} className="border-t align-top">
                     <td className="py-1 pr-3"><Link className="underline underline-offset-2" href={`/sales/${row.orderId}`}>{row.orderReference}</Link></td>
-                    <td className="py-1 pr-3">{STATUS_LABEL[row.status]}</td>
+                    <td className="py-1 pr-3"><StatusBadge domain="paymentMatch" status={row.status} size="sm" /></td>
                     <td className="py-1 pr-3">{`${row.currency} ${row.amount}${row.paymentDate ? ` on ${row.paymentDate}` : ''}`}</td>
                     <td className="py-1 pr-3">{row.amountDue === null ? 'unknown' : `${row.currency} ${row.amountDue}`}</td>
                     <td className="py-1 pr-3">{row.bankAccountId ?? 'none mapped'}</td>

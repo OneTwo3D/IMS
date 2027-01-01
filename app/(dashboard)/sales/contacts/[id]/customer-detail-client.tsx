@@ -285,7 +285,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
                   <TableCell className="px-4">
                     <StatusBadge domain="salesOrder" status={o.status} size="sm" />
                     {o.refundStatus !== 'NONE' && (
-                      <StatusBadge domain="salesOrder" status={o.refundStatus === 'FULL' ? 'REFUNDED' : 'PARTIALLY_REFUNDED'} label={o.refundStatus === 'FULL' ? 'Refunded' : 'Part. Refunded'} size="sm" className="ml-1" />
+                      <StatusBadge domain="refund" status={o.refundStatus} size="sm" className="ml-1" />
                     )}
                   </TableCell>
                   <TableCell className="px-4 text-right text-xs tabular-nums">{o.lineCount}</TableCell>

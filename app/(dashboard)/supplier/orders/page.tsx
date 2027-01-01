@@ -8,7 +8,6 @@ import { getSupplierOrders } from '@/app/actions/supplier-portal'
 import { formatCalendarDate, formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { StatusBadge } from '@/components/ui/status-badge'
-import { SUPPLIER_STATUS_LABELS } from './status-labels'
 
 export const metadata: Metadata = { title: 'Purchase Orders — Supplier Portal' }
 
@@ -37,7 +36,7 @@ export default async function SupplierOrdersPage() {
                 <MobileRecordCard key={o.id}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <Link href={`/supplier/orders/${o.id}`} className="inline-flex min-h-11 items-center font-mono text-primary underline underline-offset-2">{o.reference}</Link>
-                    <StatusBadge domain="purchaseOrder" status={o.status} label={SUPPLIER_STATUS_LABELS[o.status]} size="sm" />
+                    <StatusBadge domain="supplierPurchaseOrder" status={o.status} size="sm" />
                   </div>
                   <div className="mt-2 grid grid-cols-2 gap-2">
                     <MobileRecordField label="Your ref" value={o.supplierRef ?? '—'} className="break-words" />
@@ -69,7 +68,7 @@ export default async function SupplierOrdersPage() {
                     </TableCell>
                     <TableCell className="px-4 font-mono text-xs text-muted-foreground">{o.supplierRef ?? '—'}</TableCell>
                     <TableCell className="px-4">
-                      <StatusBadge domain="purchaseOrder" status={o.status} label={SUPPLIER_STATUS_LABELS[o.status]} size="sm" />
+                      <StatusBadge domain="supplierPurchaseOrder" status={o.status} size="sm" />
                     </TableCell>
                     <TableCell className="px-4 text-muted-foreground">{o.lineCount}</TableCell>
                     <TableCell className="px-4 text-muted-foreground text-xs">{expected(o.expectedDelivery)}</TableCell>

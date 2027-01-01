@@ -14,6 +14,7 @@ import {
 import { requireInventoryLedgerReportAccess } from '@/lib/security/inventory-ledger-access'
 import { canViewStockValue } from '@/lib/security/stock-position-policy'
 import { formatMoneyCode } from '@/lib/utils'
+import { StatusBadge } from '@/components/ui/status-badge'
 import {
   InventoryLedgerReportPage,
   type InventoryLedgerColumn,
@@ -35,7 +36,7 @@ export default async function StockCountsReportPage({ searchParams }: { searchPa
   const currency = organisation.baseCurrency
   const columns: Array<InventoryLedgerColumn<StockCountReportRow>> = [
     { key: 'reference', label: 'Count', render: (row) => <span className="font-medium">{row.reference}</span>, footer: 'Totals' },
-    { key: 'status', label: 'Status', render: (row) => row.status },
+    { key: 'status', label: 'Status', render: (row) => <StatusBadge domain="stockCount" status={row.status} size="sm" /> },
     { key: 'warehouse', label: 'Warehouse', render: (row) => row.warehouseCode },
     { key: 'sku', label: 'SKU', render: (row) => row.sku },
     { key: 'expected', label: 'Book qty', align: 'right', render: (row) => row.expectedQty, footer: report.totals.expectedQty },

@@ -3,6 +3,7 @@ import { requirePurchasingAnalyticsAccess } from '@/lib/security/purchasing-anal
 import { PurchasingAnalyticsReportPage, type PurchasingAnalyticsColumn } from '../_components/purchasing-analytics-report'
 import { loadOpenPurchaseOrdersReportForPage, purchasingAnalyticsFiltersForUi, purchasingAnalyticsFiltersFromSearch, type PurchasingAnalyticsSearchParams } from '../_components/purchasing-analytics-page-utils'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Props = {
   searchParams: Promise<PurchasingAnalyticsSearchParams>
@@ -11,7 +12,7 @@ type Props = {
 const columns: Array<PurchasingAnalyticsColumn<OpenPurchaseOrderReportRow>> = [
   { key: 'reference', label: 'PO', render: (row) => row.reference },
   { key: 'supplier', label: 'Supplier', render: (row) => row.supplierName },
-  { key: 'status', label: 'Status', render: (row) => row.status.replaceAll('_', ' ') },
+  { key: 'status', label: 'Status', render: (row) => <StatusBadge domain="purchaseOrder" status={row.status} size="sm" /> },
   { key: 'expected', label: 'Expected', render: (row) => row.expectedDelivery ?? 'Unscheduled' },
   { key: 'overdue', label: 'Overdue', render: (row) => row.overdue ? 'Yes' : 'No' },
   { key: 'days', label: 'Days sent', align: 'right', render: (row) => row.daysSinceSent },

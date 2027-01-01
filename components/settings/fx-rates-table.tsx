@@ -19,6 +19,7 @@ import {
 } from '@/app/actions/currencies'
 import { probeShoppingFxHelperPlugin } from '@/app/actions/shopping-sync'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 type Props = {
   baseCurrency: string
@@ -328,15 +329,7 @@ function PushLogSection({ rows, pushDisabledByAelia }: { rows: FxPushLogRow[]; p
                 <TableCell className="font-mono">{r.connector}</TableCell>
                 <TableCell className="text-right">{r.ratesCount}</TableCell>
                 <TableCell>
-                  <span
-                    className={
-                      r.status === 'OK'
-                        ? 'text-xs text-green-600 font-medium'
-                        : 'text-xs text-destructive font-medium'
-                    }
-                  >
-                    {r.status}
-                  </span>
+                  <ToneBadge tone={r.status === 'OK' ? 'success' : 'danger'} className="text-xs leading-5">{r.status}</ToneBadge>
                 </TableCell>
                 <TableCell className="text-xs text-muted-foreground max-w-md truncate" title={r.errorMessage ?? undefined}>
                   {r.errorMessage ?? ''}

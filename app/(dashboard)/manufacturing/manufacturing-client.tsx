@@ -41,6 +41,7 @@ import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, 
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { statusSpec } from '@/lib/ui/status'
 
 
 const STATUS_OPTIONS = ['ALL', 'DRAFT', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] as const
@@ -150,7 +151,7 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
             className="h-9 rounded-md border border-input bg-background px-2.5 text-sm"
           >
             {STATUS_OPTIONS.map((s) => (
-              <option key={s} value={s}>{s === 'ALL' ? 'All Statuses' : s.replace('_', ' ')}</option>
+              <option key={s} value={s}>{s === 'ALL' ? 'All Statuses' : statusSpec('manufacturing', s).label}</option>
             ))}
           </select>
           <select

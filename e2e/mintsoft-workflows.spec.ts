@@ -329,7 +329,7 @@ test.describe('Mintsoft integration workflows', () => {
       await expect(page.getByRole('heading', { name: 'Mintsoft ASN' })).toBeVisible()
       await expect(page.getByText('No Mintsoft ASN has been created for this purchase order yet.')).toHaveCount(0)
       await expect(
-        page.getByRole('row').filter({ has: page.getByText('1', { exact: true }) }).getByText('OPEN', { exact: true }),
+        page.getByRole('row').filter({ has: page.getByText('1', { exact: true }) }).getByText('Open', { exact: true }).first(),
       ).toBeVisible()
 
       const asnMapsResponse = await mintsoftE2eGet(page, `/api/e2e/mintsoft?sourcePoId=${encodeURIComponent(poId!)}`)
