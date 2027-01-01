@@ -60,7 +60,7 @@ import { useProductPickerSearch } from '@/components/inventory/use-product-picke
 import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
 import { SoFormDialog } from '../so-form'
 import { ShipParcelFields } from '@/components/sales/ship-parcel-fields'
-import { matchCarrier, orderTrackingEntries, parcelLabel } from '@/lib/domain/sales/shipment-display'
+import { matchCarrier, orderTrackingEntries, parcelLabel, trackingNumbers } from '@/lib/domain/sales/shipment-display'
 import { COMPLETED_NOTICE, COMPLETED_ORDERS_HREF, completeHint } from '@/lib/domain/sales/complete-order-text'
 import { cloneRefusal } from '@/lib/domain/sales/clone-order'
 import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
@@ -1221,16 +1221,16 @@ function ShipmentsPanel({
                 )}
                 <span className="text-sm font-medium">Shipment from <span className="font-mono">{s.warehouseCode}</span></span>
                 <StatusBadge domain="shipment" status={s.status} size="sm" />
-                {s.trackingNumber && (() => {
-                  const url = deliveryTrackingEnabled ? getTrackingUrl(s.shippingService, s.trackingNumber) : null
+                {trackingNumbers(s.trackingNumber).map((number) => {
+                  const url = deliveryTrackingEnabled ? getTrackingUrl(s.shippingService, number) : null
                   return url ? (
-                    <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-mono text-primary hover:underline">
-                      <ExternalLink className="h-3 w-3" />#{s.trackingNumber}
+                    <a key={number} href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-mono text-primary hover:underline">
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />#{number}
                     </a>
                   ) : (
-                    <span className="text-xs font-mono text-muted-foreground">#{s.trackingNumber}</span>
+                    <span key={number} className="text-xs font-mono text-muted-foreground">#{number}</span>
                   )
-                })()}
+                })}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {orderPackingSlipAvailable(orderStatus) && (

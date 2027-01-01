@@ -37,7 +37,7 @@ import { ProductIdentity } from '@/components/inventory/product-identity'
 import { OrderFormTotals, vatRowsOf } from '@/components/sales/order-form-totals'
 import { OrderLineNotes } from '@/components/sales/order-line-notes'
 import { CloneNotice } from '@/components/sales/clone-notice'
-import { unsellableLineNote } from '@/lib/domain/sales/clone-order'
+import { clonedLineAmounts, clonedShippingAmount, unsellableLineNote } from '@/lib/domain/sales/clone-order'
 import { orderFormStockNote } from '@/lib/domain/sales/allocation-shortage'
 import { taxPercentText, taxRateLabel } from '@/lib/tax/tax-rate-label'
 
@@ -165,6 +165,7 @@ function shippingRateDecision(
 /**
  * The form lines for a saved order, edited or (`cloning`) copied to a new one. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited.
  * A copy is a new, manual order: a rate that is no longer active is not carried, and a gift card line takes the No VAT rate (the price stays as typed).
+ * Any other copied line whose rate differs from the one it was sold at keeps its net price.
  */
 function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null, cloning = false): LineItem[] {
   const selected = taxRates.find((t) => t.id === editSelectedRateId(order.taxRateName, taxRates))
@@ -183,13 +184,19 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
     const retired = cloning && !!l.taxRateId && !taxRates.some((t) => t.id === l.taxRateId && t.active)
     const unstored = !l.taxRateId || retired || (cloning && giftCard && findNoVatRate(taxRates).rate !== null)
     const auto = unstored || resolved.taxRateId === l.taxRateId
-    const stored = l.taxRatePercent ?? 0
+    // A line that names no rate row but carries VAT was sold at the order's rate.
+    const stored = l.taxRatePercent ?? (cloning && l.taxForeign > 0 ? order.taxRatePercent ?? 0 : 0)
+    // The rate the line has here: a copy is priced at the rate as it is now.
+    const rate = unstored ? resolved.taxRateValue : cloning ? taxRates.find((t) => t.id === l.taxRateId)?.rate ?? stored : stored
+    const amounts = cloning && order.amountsIncludeVat && !giftCard
+      ? clonedLineAmounts({ unitPrice: l.unitPriceForeign, discountAmount: l.discountAmount, discountStr: l.discountStr }, stored, rate)
+      : { unitPrice: l.unitPriceForeign, discountAmount: l.discountAmount, discountStr: l.discountStr }
     const changed = cloning && unstored && resolved.taxRateValue !== stored
       ? `The original line had VAT at ${Number((stored * 100).toFixed(2))}%: this order uses ${Number((resolved.taxRateValue * 100).toFixed(2))}%.`
       : unstored && resolved.taxRateValue !== stored
       ? `No VAT rate is stored on this line: saving applies ${Number((resolved.taxRateValue * 100).toFixed(2))}% (it was ${Number((stored * 100).toFixed(2))}%).`
       : null
-    const discount = storedDiscountField({ text: l.discountStr, amount: l.discountAmount, base: l.qty * l.unitPriceForeign })
+    const discount = storedDiscountField({ text: amounts.discountStr, amount: amounts.discountAmount, base: l.qty * amounts.unitPrice })
     return {
       key: makeKey(),
       orderLineId: l.id,
@@ -197,13 +204,13 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
       sku: l.sku,
       name: l.description,
       qty: l.qty,
-      unitPrice: l.unitPriceForeign,
+      unitPrice: amounts.unitPrice,
       discount,
-      openedDiscount: { field: discount, text: l.discountStr },
+      openedDiscount: { field: discount, text: amounts.discountStr },
       productCategory: category,
       giftCard,
       taxRateId: unstored ? resolved.taxRateId : l.taxRateId,
-      taxRateValue: unstored ? resolved.taxRateValue : stored,
+      taxRateValue: rate,
       taxRateName: unstored ? resolved.taxRateName : l.taxRateName,
       taxRateWarning: auto ? [changed, resolved.warning].filter(Boolean).join(' ') || null : null,
       taxRateAutoResolved: auto,
@@ -225,6 +232,18 @@ function editShippingFromOrder(order: SoDetail): number {
   const vat = order.taxRatePercent ?? 0
   const gross = order.amountsIncludeVat && vat > 0 ? order.shippingForeign * (1 + vat) : order.shippingForeign
   return Math.round(gross * 100) / 100
+}
+
+/** Shipping of a copy: the source's net, at the rate the copy opens with (the chosen VAT Rate, else the products' one). */
+function cloneShippingFromOrder(order: SoDetail, lines: LineItem[], taxRates: TaxRateRow[], homeCountry: string | null): number {
+  const chosen = taxRates.find((t) => t.id === editSelectedRateId(order.taxRateName, taxRates))
+  const country = salesDestinationCountryText(
+    (order.shippingAddress as { country?: string | null } | null)?.country,
+    (order.billingAddress as { country?: string | null } | null)?.country,
+    homeCountry,
+  )
+  const goods = chosen ? null : shippingRateDecision(lines, taxRates, country, order.shippingForeign)
+  return clonedShippingAmount(order, chosen?.rate ?? (goods?.kind === 'goods-rate' ? goods.rate : 0))
 }
 
 export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehouseIds, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, initialCustomerId, cloneFrom, onClose }: Props) {
@@ -295,7 +314,9 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
 
   // Shipping, fees & discount
   // The order stores shipping (+ fees) NET and as one figure; the form shows it as entered (gross when prices include VAT) with no separate fee rows.
-  const [shippingAmount, setShippingAmount] = useState(() => (source ? editShippingFromOrder(source) : 0))
+  const [shippingAmount, setShippingAmount] = useState(() => (
+    cloneFrom ? cloneShippingFromOrder(cloneFrom, lines, taxRates, companyHomeCountry ?? null) : source ? editShippingFromOrder(source) : 0
+  ))
   const [shippingService, setShippingService] = useState(source?.shippingService ?? '')
   const [fees, setFees] = useState<FeeLine[]>([])
   const [openedOrderDiscount, setOpenedOrderDiscount] = useState(() => (source ? editOrderDiscountFromOrder(source) : undefined))

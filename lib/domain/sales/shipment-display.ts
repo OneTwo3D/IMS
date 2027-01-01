@@ -27,6 +27,11 @@ export function parcelLabel(index: number, count: number): string {
 
 export type TrackingEntry = { trackingNumber: string; carrier: string | null; parcel: string | null }
 
+/** The numbers in a tracking field, which may hold several, comma separated: each has a tracking page of its own. */
+export function trackingNumbers(field: string | null | undefined): string[] {
+  return [...new Set((field ?? '').split(',').map((part) => part.trim()).filter(Boolean))]
+}
+
 /**
  * Every tracking number of the order for the page header: each parcel's with its own carrier, then any number the order holds that no
  * parcel carries (the order stores them comma separated), under the order's shipping service.
@@ -44,11 +49,8 @@ export function orderTrackingEntries(
     entries.push({ trackingNumber, carrier, parcel })
   }
   shipments.forEach((s, index) => {
-    const number = s.trackingNumber?.trim()
-    if (number) add(number, s.shippingService, parcelLabel(index, shipments.length))
+    for (const number of trackingNumbers(s.trackingNumber)) add(number, s.shippingService, parcelLabel(index, shipments.length))
   })
-  // A parcel's own field may itself hold several numbers: those are already listed under the parcel.
-  for (const entry of entries) for (const part of entry.trackingNumber.split(',')) seen.add(part.trim())
-  for (const part of (orderTracking ?? '').split(',')) if (part.trim()) add(part.trim(), orderService, null)
+  for (const number of trackingNumbers(orderTracking)) add(number, orderService, null)
   return entries
 }

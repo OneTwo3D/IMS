@@ -5,9 +5,9 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { CloneNotice } from '../components/sales/clone-notice.tsx'
 import { noTrackingNotice, ShipParcelFields } from '../components/sales/ship-parcel-fields.tsx'
-import { cloneRefusal, ERASED_ORDER_CLONE_REFUSAL, unsellableLineNote } from '../lib/domain/sales/clone-order.ts'
+import { clonedLineAmounts, clonedShippingAmount, cloneRefusal, ERASED_ORDER_CLONE_REFUSAL, unsellableLineNote } from '../lib/domain/sales/clone-order.ts'
 import { COMPLETED_NOTICE, COMPLETED_ORDERS_HREF, completeHint } from '../lib/domain/sales/complete-order-text.ts'
-import { matchCarrier, orderTrackingEntries, parcelLabel } from '../lib/domain/sales/shipment-display.ts'
+import { matchCarrier, orderTrackingEntries, parcelLabel, trackingNumbers } from '../lib/domain/sales/shipment-display.ts'
 
 const DETAIL = readFileSync('app/(dashboard)/sales/[id]/so-detail-client.tsx', 'utf8')
 const FORM = readFileSync('app/(dashboard)/sales/so-form.tsx', 'utf8')
@@ -44,7 +44,15 @@ test('parcels are numbered and the header lists every tracking number once, each
       { trackingNumber: 'CCC', carrier: 'Royal Mail', parcel: null },
     ],
   )
-  assert.deepEqual(orderTrackingEntries([{ trackingNumber: 'A, B', shippingService: 'DHL' }], 'A, B', null), [{ trackingNumber: 'A, B', carrier: 'DHL', parcel: 'Parcel 1 of 1' }])
+  // A field holding several numbers gives one entry, and so one link, per number, each with its parcel's carrier.
+  assert.deepEqual(orderTrackingEntries([{ trackingNumber: 'A, B,A', shippingService: 'DHL' }, { trackingNumber: 'B', shippingService: 'FedEx' }], 'A, B', 'Royal Mail'), [
+    { trackingNumber: 'A', carrier: 'DHL', parcel: 'Parcel 1 of 2' },
+    { trackingNumber: 'B', carrier: 'DHL', parcel: 'Parcel 1 of 2' },
+  ])
+  assert.deepEqual(trackingNumbers(' A ,, B '), ['A', 'B'])
+  assert.deepEqual(trackingNumbers(null), [])
+  assert.match(DETAIL, /trackingNumbers\(s\.trackingNumber\)\.map\(/)
+  assert.doesNotMatch(DETAIL, /getTrackingUrl\(s\.shippingService, s\.trackingNumber\)/)
   assert.deepEqual(orderTrackingEntries([], null, null), [])
   assert.match(DETAIL, /orderTrackingEntries\(shipments, so\.trackingNumber, so\.shippingService\)/)
   assert.match(DETAIL, /parcelLabel\(/)
@@ -137,4 +145,18 @@ test('Clone opens the pre-filled new order form and calls no server action; noth
   // The references, notes and dates are taken from an EDITED order only (`order`), never from the source of a copy.
   assert.doesNotMatch(FORM, /cloneFrom\??\.(notes|internalNotes|expectedDelivery|externalOrderNumber|customerPo|trackingNumber|payments|quote)/)
   assert.doesNotMatch(FORM, /source\??\.(notes|internalNotes|expectedDelivery|externalOrderNumber|trackingNumber|quote)/)
+})
+
+test('a copy priced at another VAT rate keeps the net shipping and line prices of its source', () => {
+  // £10 net, sold with VAT included at 20% (shown as £12): at 10% it must open as £11, not £12 (which would save as £10.91).
+  assert.equal(clonedShippingAmount({ shippingForeign: 10, amountsIncludeVat: true }, 0.1), 11)
+  assert.equal(clonedShippingAmount({ shippingForeign: 10, amountsIncludeVat: true }, 0), 10)
+  assert.equal(clonedShippingAmount({ shippingForeign: 10, amountsIncludeVat: false }, 0.2), 10)
+  assert.deepEqual(clonedLineAmounts({ unitPrice: 12, discountAmount: 0, discountStr: null }, 0.2, 0.1), { unitPrice: 11, discountAmount: 0, discountStr: null })
+  assert.deepEqual(clonedLineAmounts({ unitPrice: 12, discountAmount: 2.4, discountStr: '2.40' }, 0.2, 0.1), { unitPrice: 11, discountAmount: 2.2, discountStr: null })
+  assert.deepEqual(clonedLineAmounts({ unitPrice: 12, discountAmount: 1.2, discountStr: '10%' }, 0.2, 0), { unitPrice: 10, discountAmount: 1, discountStr: '10%' })
+  const same = { unitPrice: 12, discountAmount: 1, discountStr: '1' }
+  assert.equal(clonedLineAmounts(same, 0.2, 0.2), same)
+  assert.match(FORM, /cloneFrom \? cloneShippingFromOrder\(cloneFrom, lines, taxRates/)
+  assert.match(FORM, /cloning && order\.amountsIncludeVat && !giftCard\s*\? clonedLineAmounts\(/)
 })

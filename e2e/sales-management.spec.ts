@@ -59,11 +59,25 @@ test.describe('sales management workflows', () => {
     await expect(page.getByText('Handle with care')).toBeVisible()
     await expect(page.getByText('Internal pack note')).toBeVisible()
 
+    // Clone writes nothing by itself: it opens the New Order form filled in from this order.
+    const originalId = new URL(originalUrl).pathname.split('/').pop()!
     await openMoreActions(page)
     await page.getByRole('menuitem', { name: /clone/i }).click()
-    await page.waitForURL(/\/sales\/.+/)
-    await expect(page).not.toHaveURL(originalUrl)
+    await page.waitForURL((url) => url.pathname === '/sales' && url.searchParams.get('cloneFrom') === originalId)
+    const form = page.getByRole('dialog', { name: 'New Sales Order' })
+    await expect(form.getByTestId('clone-notice')).toContainText('Nothing is created or reserved until you save')
+    await expect(form.locator('select').first().locator('option:checked')).toContainText(original.customerName)
+    await expect(form.getByText(product.sku, { exact: true })).toBeVisible()
+    const line = form.getByRole('row').filter({ hasText: product.sku })
+    await expect(line.locator('input[type="number"]').nth(0)).toHaveValue('1')
+    await expect(line.locator('input[type="number"]').nth(1)).toHaveValue('14.5')
+
+    await form.getByRole('button', { name: /save as draft/i }).click()
+    await page.waitForURL((url) => /^\/sales\/[^/]+$/.test(url.pathname) && url.pathname !== `/sales/${originalId}`)
     await expect(page.getByText(product.sku, { exact: true })).toBeVisible()
+    // The old order's notes are not copied.
+    await expect(page.getByText('Handle with care')).toHaveCount(0)
+    await expect(page.getByText('Internal pack note')).toHaveCount(0)
 
     await page.once('dialog', (dialogEvent) => dialogEvent.accept())
     await page.getByRole('button', { name: /delete/i }).click()
