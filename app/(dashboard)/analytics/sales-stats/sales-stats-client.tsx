@@ -12,6 +12,7 @@ import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { ProductLink } from '@/components/inventory/product-link'
+import { statusSpec } from '@/lib/ui/status'
 import { saveView, type SalesStatRow, type SalesStatSummary, type ShipmentRow, type DetailRow, type InvoiceRow, type RefundRow, type CustomerAgingRow, type SavedView } from '@/app/actions/sales-stats'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
@@ -26,7 +27,9 @@ import { ProductIdentity } from '@/components/inventory/product-identity'
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
 type FilterRule = { id: string; field: string; operator: string; value: string }
 type SortDir = 'asc' | 'desc'
-type FieldDef = { key: string; label: string; type: 'text' | 'number' | 'select'; options?: string[] }
+const lifecycleLabel = (status: string) => statusSpec('productLifecycle', status).label
+
+type FieldDef = { key: string; label: string; type: 'text' | 'number' | 'select'; options?: string[]; optionLabel?: (option: string) => string }
 
 type Props = {
   productStats: { rows: SalesStatRow[]; summary: SalesStatSummary }
@@ -59,7 +62,7 @@ const PRODUCT_FIELDS: FieldDef[] = [
   { key: 'stockUnit', label: 'Stock Unit', type: 'text' },
   { key: 'barcode', label: 'Barcode', type: 'text' },
   { key: 'mpn', label: 'MPN', type: 'text' },
-  { key: 'lifecycleStatus', label: 'Status', type: 'select', options: ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'] },
+  { key: 'lifecycleStatus', label: 'Status', type: 'select', options: ['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED', 'COMPONENT'], optionLabel: lifecycleLabel },
   { key: 'qtySold', label: 'Qty Sold', type: 'number' },
   { key: 'qtyRefunded', label: 'Qty Refunded', type: 'number' },
   { key: 'netQty', label: 'Net Qty', type: 'number' },
@@ -368,7 +371,7 @@ function FilterDialog({ fields, rules, onApply, onClose }: { fields: FieldDef[];
                 <select value={rule.value} onChange={(e) => updateRule(rule.id, { value: e.target.value })}
                   className="flex-1 h-8 rounded-md border border-input bg-background px-2 text-xs">
                   <option value="">Select…</option>
-                  {options.map((o) => <option key={o} value={o}>{o}</option>)}
+                  {options.map((o) => <option key={o} value={o}>{fields.find((f) => f.key === rule.field)?.optionLabel?.(o) ?? o}</option>)}
                 </select>
               ) : (
                 <Input value={rule.value} onChange={(e) => updateRule(rule.id, { value: e.target.value })}
@@ -595,7 +598,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
     stockUnit: { label: 'Unit', align: 'left', render: (r) => <span className="text-xs">{r.stockUnit}</span> },
     barcode: { label: 'Barcode', align: 'left', render: (r) => <span className="text-xs font-mono">{r.barcode ?? '—'}</span> },
     mpn: { label: 'MPN', align: 'left', render: (r) => <span className="text-xs font-mono">{r.mpn ?? '—'}</span> },
-    lifecycleStatus: { label: 'Status', align: 'left', render: (r) => <span className="text-xs">{r.lifecycleStatus}</span> },
+    lifecycleStatus: { label: 'Status', align: 'left', render: (r) => <span className="text-xs">{lifecycleLabel(r.lifecycleStatus)}</span> },
     qtySold: { label: 'Sold', align: 'right', render: (r) => <span className="tabular-nums text-xs">{r.qtySold}</span>, footer: () => <span className="tabular-nums">{summary.totalQtySold}</span> },
     qtyRefunded: { label: 'Refunded', align: 'right', render: (r) => <span className="tabular-nums text-xs text-orange-600">{r.qtyRefunded > 0 ? r.qtyRefunded : '—'}</span> },
     netQty: { label: 'Net Qty', align: 'right', render: (r) => <span className="tabular-nums text-xs font-medium">{r.netQty}</span> },

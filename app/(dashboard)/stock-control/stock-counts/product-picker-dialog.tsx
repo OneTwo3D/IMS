@@ -5,6 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
+import { StatusBadge } from '@/components/ui/status-badge'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import {
   getStockCountProductCategories,
@@ -129,7 +130,7 @@ export function ProductPickerDialog({
                     <td className="px-3 py-1">
                       <span className="font-semibold break-words">{r.name}</span>
                       {r.inCount && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Already on this count</span>}
-                      {r.lifecycleStatus === 'ARCHIVED' && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Archived</span>}
+                      {r.lifecycleStatus !== 'ACTIVE' && <StatusBadge domain="productLifecycle" status={r.lifecycleStatus} size="sm" className="ml-2" />}
                     </td>
                     <td className="px-3 py-1 font-mono text-xs">{r.sku}</td>
                     <td className="px-3 py-1 text-xs text-muted-foreground">{r.categoryName ?? '—'}</td>
