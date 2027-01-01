@@ -341,6 +341,9 @@ test('[reconciliation pack] xeroPostings with a live-from instant reads ONLY the
     await insert('refund-no-id', 'CREDIT_NOTE_ALLOCATION', 'SYNCED', null, '2026-10-12 10:00:00', { payload: '{"operation":"REFUND_PAYMENT"}' })
     await insert('stuck', 'INVOICE_PDF', 'PROCESSING', null, '2026-10-12 10:00:00', { processingStartedAt: '2026-10-19 23:59:59' })
     await insert('stuck-unclaimed', 'SALES_INVOICE', 'PROCESSING', null, '2026-10-12 10:00:00')
+    // The processing start comes from the application's clock, which can lag the database's: the later of the two instants is the row's age.
+    await insert('ok-lagging-claim', 'SALES_INVOICE', 'PROCESSING', null, '2026-10-20 00:00:00', { processingStartedAt: '2026-10-19 23:59:00' })
+    await insert('stuck-lagging-claim', 'SALES_INVOICE', 'PROCESSING', null, '2026-10-19 23:00:00', { processingStartedAt: '2026-10-19 22:59:00' })
 
     const read = await withClient((client) => readers.readImsSnapshot(client, { sections: ['xeroPostings'], asOf: '2026-10-19', xeroLiveFrom: '2026-10-10T00:00:00.000Z' }))
     assert.ok(read.ok && read.sections.xeroPostings!.ok, JSON.stringify(read))
@@ -348,7 +351,7 @@ test('[reconciliation pack] xeroPostings with a live-from instant reads ONLY the
     const value = read.sections.xeroPostings!.value
     assert.equal(value.p0.state, 'verified')
     assert.deepEqual(value.rows.filter((r) => r.id.startsWith(XL)).map((r) => r.id.slice(XL.length + 1)).sort(),
-      ['blank-id', 'held-row-sent-later', 'held-write', 'no-id', 'refund-no-id', 'stuck', 'stuck-unclaimed'])
+      ['blank-id', 'held-row-sent-later', 'held-write', 'no-id', 'refund-no-id', 'stuck', 'stuck-lagging-claim', 'stuck-unclaimed'])
   } finally {
     await db.$executeRawUnsafe(`DELETE FROM accounting_sync_logs WHERE id LIKE '${XL}%'`)
     await db.$executeRawUnsafe(`DELETE FROM first_load_apply_runs WHERE id LIKE '${XL}%'`)
