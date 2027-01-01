@@ -224,3 +224,41 @@ test('a name that differs from the shop only by the shop\'s encoding is not writ
   assert.equal(await sentName('Kit – A & B', 'Kit &#8211; A &amp; <em>B</em>'), undefined)
   assert.equal(await sentName('Kit – C', 'Kit &#8211; A'), 'Kit – C')
 })
+
+test('the name is sent HTML-encoded once, and is not written while the shop already reads as the IMS name', async () => {
+  const on = [{ key: 'wc_sync_product_enabled', value: 'true' }, { key: 'wc_sync_product_direction', value: 'to_wc' }]
+  const { cleanShopName } = await import('@/lib/products/shop-name')
+  const sentName = async (imsName: string, shopName: string) => {
+    state.imsName = imsName
+    state.shopName = shopName
+    try {
+      const result = await push(on)
+      assert.equal(result.success, true, result.error)
+      return (JSON.parse(writes()[0].body) as { name?: string }).name
+    } finally {
+      state.imsName = 'Widget'
+      state.shopName = undefined
+    }
+  }
+  const cases: Array<[ims: string, encoded: string]> = [
+    ['A & B', 'A &amp; B'],
+    ['a < b', 'a &lt; b'],
+    ['<b>x', '&lt;b&gt;x'],
+    ['5 > 4', '5 &gt; 4'],
+    // Plain text that looks like a code stays that text.
+    ['A &amp; B', 'A &amp;amp; B'],
+  ]
+  for (const [ims, encoded] of cases) {
+    assert.equal(await sentName(ims, 'Another name'), encoded, `renamed: ${ims}`)
+    // What was sent reads back as the IMS name, so the next pull matches and the next push writes no name.
+    assert.equal(cleanShopName(encoded), ims, `pull: ${ims}`)
+    assert.equal(await sentName(ims, encoded), undefined, `second push: ${ims}`)
+  }
+  // An unchanged name is not written, however the shop stores it.
+  assert.equal(await sentName('Widget', 'Widget'), undefined)
+  assert.equal(await sentName('a < b', 'a < b'), undefined)
+  assert.equal(await sentName('A & B', 'A & B'), undefined)
+  // The shop's markup was removed once when the name came in: the IMS text is not cleaned a second time.
+  assert.equal(await sentName('<b>x', '<b><b>x'), '&lt;b&gt;x', 'the shop reads as "x", not as the IMS text')
+  assert.equal(await sentName('x', '<b>x'), undefined)
+})

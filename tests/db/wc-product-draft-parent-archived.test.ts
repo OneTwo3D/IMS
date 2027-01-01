@@ -203,6 +203,34 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
     }
   })
 
+  await t.test('page walk: a draft edit of an archived product records no conflict; a published one is reported', async () => {
+    for (const shopStatus of ['draft', 'private', 'trash']) {
+      const f = await family({ parent: 'ARCHIVED', children: ['ARCHIVED'], foreign: true })
+      const night = await reconcile([f.shop(shopStatus, `${f.sku} renamed`)])
+      assert.deepEqual(night.permanentErrors, [], shopStatus)
+      assert.equal(night.synced, 0)
+      assert.equal(night.skipped, 1)
+      assert.deepEqual(await stored(), [], shopStatus)
+      assert.equal(await inbox(f.wcId), 0, shopStatus)
+      assert.equal((await db.product.findUniqueOrThrow({ where: { id: f.parent.id } })).name, f.sku, 'not imported')
+
+      const published = await reconcile([f.shop('publish')])
+      assert.equal(published.permanentErrors.length, 1)
+      assert.deepEqual(await stored(), [f.wcId])
+      assert.equal(await inbox(f.wcId), 1)
+      await db.setting.deleteMany({ where: { key: CONFLICTS } })
+    }
+  })
+
+  await t.test('page walk: a draft product that is not archived is imported and reported', async () => {
+    const f = await family({ parent: 'DRAFT', children: ['ACTIVE'], foreign: true })
+    const night = await reconcile([f.shop('draft', `${f.sku} renamed`)])
+    assert.equal(night.permanentErrors.length, 1)
+    assert.equal(await inbox(f.wcId), 1)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: f.parent.id } })).name, `${f.sku} renamed`, 'imported')
+    await db.setting.deleteMany({ where: { key: CONFLICTS } })
+  })
+
   await t.test('re-attempt: nothing is dropped when the shop could not be read', async () => {
     const f = await family({ parent: 'ARCHIVED', children: ['ARCHIVED'], foreign: true })
     await bury(f, f.shop('draft'))
