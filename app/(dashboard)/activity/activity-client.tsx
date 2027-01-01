@@ -59,11 +59,13 @@ type Props = {
   initialRows: ActivityLogRow[]
   initialTotal: number
   availableTags: string[]
+  /** When the server rendered the page, so that "5m ago" hydrates to the same text. */
+  renderedAt: number
 }
 
-export function ActivityClient({ initialRows, initialTotal, availableTags }: Props) {
+export function ActivityClient({ initialRows, initialTotal, availableTags, renderedAt }: Props) {
   const formatDateTime = useFormatDateTime()
-  const now = useNow()
+  const now = useNow(renderedAt)
   const [rows, setRows] = useState(initialRows)
   const [total, setTotal] = useState(initialTotal)
   const [isPending, startTransition] = useTransition()
@@ -151,7 +153,7 @@ export function ActivityClient({ initialRows, initialTotal, availableTags }: Pro
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-semibold">Activity Log</h1>
-          <p className="text-sm text-muted-foreground mt-1">{total.toLocaleString()} entries</p>
+          <p className="text-sm text-muted-foreground mt-1">{total.toLocaleString('en-GB')} entries</p>
         </div>
       </div>
 
@@ -313,7 +315,7 @@ export function ActivityClient({ initialRows, initialTotal, availableTags }: Pro
       {totalPages > 1 && (
         <div className="flex items-center justify-between">
           <p className="text-sm text-muted-foreground">
-            Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)} of {total.toLocaleString()}
+            Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)} of {total.toLocaleString('en-GB')}
           </p>
           <div className="flex items-center gap-1">
             <Button variant="outline" size="icon" className="h-8 w-8" disabled={page <= 1 || isPending} onClick={() => handlePage(page - 1)}>

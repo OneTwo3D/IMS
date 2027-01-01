@@ -77,8 +77,8 @@ export function LocationBuffer({ data, canEdit }: { data: LocationBuffers; canEd
                 <span className="font-mono font-medium">{w.warehouseCode}</span>
                 {!w.syncsToStore && <span className="ml-2 text-[10px] text-muted-foreground" title="This warehouse does not sync stock to the store, so a buffer here changes nothing on the store.">not synced</span>}
               </span>
-              <span className="font-mono text-right text-xs">{Number(w.onHand).toLocaleString()}</span>
-              <span className="font-mono text-right text-xs">{Number(w.available).toLocaleString()}</span>
+              <span className="font-mono text-right text-xs">{Number(w.onHand).toLocaleString('en-GB')}</span>
+              <span className="font-mono text-right text-xs">{Number(w.available).toLocaleString('en-GB')}</span>
               <div>
                 <Input
                   inputMode="decimal"

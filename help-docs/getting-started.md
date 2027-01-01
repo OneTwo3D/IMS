@@ -21,7 +21,7 @@ Whether you manage a single warehouse or multiple locations, One Two Inventory g
 
 ### 1. Log In
 
-Use the credentials provided by your administrator. If you have forgotten your password, click **Forgot password?** on the login page (see [User Management & Security](user-management.md#forgotten-password)). If you are the first user, follow the **Setup Wizard** (`/onboarding`) to configure the system.
+Use the credentials provided by your administrator. If you have forgotten your password, click **Forgot password?** on the login page (see [User Management & Security](user-management.md#forgotten-password)). If you are the first user, follow the **Setup Wizard** (`/onboarding`) to configure the system. If you open a link to a page while signed out (or your session has ended), you are taken to that page after you sign in.
 
 ### 2. Set Up Company Details
 
