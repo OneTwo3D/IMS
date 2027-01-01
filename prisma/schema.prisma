@@ -902,6 +902,14 @@ model Product {
   /// ({"US": "3921905050", "CA": "..."}). Owned by the Woo product import; separate from the IMS-owned `hsCode`.
   wcDutifyHsCodes Json?       @map("wc_dutify_hs_codes")
   countryOfOrigin String?     // 2-letter ISO code
+  /// Where `countryOfOrigin` came from, for the printed product label. True: the WooCommerce import stored the default because the shop
+  /// had none (never printed). False: a real origin (the shop's, or a person's). Null: not recorded. A database trigger sets false when a
+  /// write changes `countryOfOrigin` without saying otherwise. Customs and warehouse code do not read it.
+  countryOfOriginStandIn Boolean?
+  /// MIRRORED from the WooCommerce product attributes `pa_manufacturer` / `pa_manufacturer-city` (English copy). The Woo product import
+  /// owns them; IMS never edits them or writes them to the shop.
+  manufacturer     String?
+  manufacturerCity String?
   /// The customs fields (IMS names: hsCode / countryOfOrigin / customsDescription) of a VARIATION whose value came from its parent at the last
   /// WooCommerce import rather than from the variation itself. A parent whose field WooCommerce cleared clears exactly these variations.
   customsInherited String[]   @default([])

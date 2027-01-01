@@ -6,6 +6,7 @@ import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from
 import type { PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import type { AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import type { StockCountKindValue } from '@/lib/domain/inventory/stock-count-plan'
+import { labelCountryName } from '@/lib/products/label-origin'
 
 /**
  * The scanner API's response shapes (docs/mobile-api.md). The app is built against these exact keys, and none of them carries
@@ -24,9 +25,13 @@ export type CatalogueItem = {
 
 export type ProductCard = CatalogueItem & {
   hsCode: string | null
+  /** For the printed product label. A variant takes each field it has none of from its parent. */
+  label: ProductLabel
   stock: { warehouseId: string; code: string; name: string; qty: string; available: string }[]
   openPos: { id: string; reference: string; supplier: string; qtyOpen: string; expectedDelivery: string | null }[]
 }
+
+export type ProductLabel = { countryOfOrigin: string | null; manufacturer: string | null; manufacturerCity: string | null }
 
 export type Meta = {
   apiVersion: 1
@@ -235,6 +240,25 @@ async function outstandingFor<T extends LineForOutstanding>(lines: T[]) {
   return Object.assign((lineId: string) => of(lineId).total, { awaiting: (lineId: string) => of(lineId).awaitingReplacement })
 }
 
+const LABEL_SELECT = { countryOfOrigin: true, countryOfOriginStandIn: true, manufacturer: true, manufacturerCity: true } as const
+
+type LabelSource = { countryOfOrigin: string | null; countryOfOriginStandIn: boolean | null; manufacturer: string | null; manufacturerCity: string | null }
+
+function toLabel(product: LabelSource, parent: LabelSource | null): ProductLabel {
+  const own = (p: LabelSource) => ({
+    countryOfOrigin: labelCountryName(p.countryOfOrigin, p.countryOfOriginStandIn),
+    manufacturer: p.manufacturer?.trim() || null,
+    manufacturerCity: p.manufacturerCity?.trim() || null,
+  })
+  const mine = own(product)
+  const theirs = parent ? own(parent) : null
+  return {
+    countryOfOrigin: mine.countryOfOrigin ?? theirs?.countryOfOrigin ?? null,
+    manufacturer: mine.manufacturer ?? theirs?.manufacturer ?? null,
+    manufacturerCity: mine.manufacturerCity ?? theirs?.manufacturerCity ?? null,
+  }
+}
+
 /** Product cards in the order of `ids`; ids that do not exist are left out. */
 export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
   if (ids.length === 0) return []
@@ -245,6 +269,8 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
         ...CATALOGUE_SELECT,
         type: true,
         hsCode: true,
+        ...LABEL_SELECT,
+        parent: { select: LABEL_SELECT },
         stockLevels: {
           select: { quantity: true, reservedQty: true, warehouse: { select: { id: true, code: true, name: true, active: true } } },
           orderBy: { warehouse: { code: 'asc' } },
@@ -290,6 +316,7 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
     return [{
       ...toCatalogueItem(product),
       hsCode: product.hsCode,
+      label: toLabel(product, product.parent),
       // A bundle (KIT) holds no stock: `qty` (on hand, which the scanner's stock change starts from) stays "0", and only
       // `available` carries the whole bundles that warehouse's parts allow.
       stock: product.type === 'KIT'

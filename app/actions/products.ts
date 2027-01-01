@@ -14,6 +14,7 @@ import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { toIsoCountryCode } from '@/lib/countries'
+import { labelCountryName } from '@/lib/products/label-origin'
 import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger'
 import { Prisma, ProductType } from '@/app/generated/prisma/client'
 import { scheduleWmsProductSync, isAnyWmsConnectorEnabled } from '@/lib/domain/wms/product-sync-dispatch'
@@ -149,6 +150,11 @@ export type ProductDetail = ProductRow & {
   depthCm: string | null
   hsCode: string | null
   countryOfOrigin: string | null
+  /** False where a label may not state the stored origin because nobody gave it (lib/products/label-origin.ts). */
+  originOnLabel: boolean
+  /** Mirrored from the shop; a variant without its own shows its parent's, as the label does. */
+  manufacturer: string | null
+  manufacturerCity: string | null
   customsDescription: string | null
   variants: ProductRow[]
   stockByWarehouse: {
@@ -408,7 +414,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       where: { id },
       include: {
         category: { select: { id: true, name: true } },
-        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true } },
+        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true, manufacturer: true, manufacturerCity: true } },
         preferredSupplier: { select: { id: true, name: true } },
         variants: {
           include: {
@@ -591,6 +597,9 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     mpn: p.mpn,
     hsCode: p.hsCode ?? null,
     countryOfOrigin: p.countryOfOrigin ?? null,
+    originOnLabel: labelCountryName(p.countryOfOrigin, p.countryOfOriginStandIn) !== null,
+    manufacturer: p.manufacturer?.trim() || p.parent?.manufacturer?.trim() || null,
+    manufacturerCity: p.manufacturerCity?.trim() || p.parent?.manufacturerCity?.trim() || null,
     customsDescription: p.customsDescription ?? null,
     leadTimeDays: p.leadTimeDays ?? null,
     observedLeadTimeDays: p.observedLeadTimeDays ?? null,
@@ -889,6 +898,7 @@ export async function createProduct(
         // unchanged: the WMS/customs push resolves the CN fallback at send time
         // (resolveMintsoftCountryOfManufacture), so only provenance is preserved. wms-connector-boundary-ok: o3d-vj5: prose reference to the connector-side resolver; no connector behaviour is taken here.
         countryOfOrigin: data.countryOfOrigin || null,
+        countryOfOriginStandIn: data.countryOfOrigin ? false : null,
         customsDescription: data.customsDescription || null,
         weight: data.weight ? data.weight : null,
         // inventory.prices gates the price and tax-category fields: without it a new product starts unpriced.
@@ -1918,7 +1928,7 @@ export async function generateVariantsFromOptions(
   const [product, options] = await Promise.all([
     db.product.findUnique({
       where: { id: productId },
-      select: { sku: true, name: true, type: true, weight: true, widthCm: true, heightCm: true, depthCm: true, hsCode: true, countryOfOrigin: true, customsDescription: true },
+      select: { sku: true, name: true, type: true, weight: true, widthCm: true, heightCm: true, depthCm: true, hsCode: true, countryOfOrigin: true, countryOfOriginStandIn: true, customsDescription: true },
     }),
     db.productOption.findMany({ where: { productId }, orderBy: { sortOrder: 'asc' } }),
   ])
@@ -2032,6 +2042,8 @@ export async function generateVariantsFromOptions(
           // bhdm.7: normalise the inherited origin so a legacy reserved/noncanonical parent value (EU/ZZ/'ad') is
           // never multiplied verbatim into new variant rows, bypassing productSchema.
           countryOfOrigin:    toIsoCountryCode(product.countryOfOrigin) ?? undefined,
+          // The copy keeps what is known about the parent's origin, so a stand-in does not become a declared one.
+          countryOfOriginStandIn: product.countryOfOriginStandIn,
           customsDescription: product.customsDescription ?? undefined,
           ...(await giftCardMarkForNewVariation(tx, productId, canEditPrices)).data,
         },
