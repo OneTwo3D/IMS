@@ -2,7 +2,10 @@
 
 import { requirePermission } from '@/lib/auth/server'
 import { getExceptionInboxSummary } from '@/app/actions/sync-exceptions'
+import { db } from '@/lib/db'
 import { loadNeedsAttentionView } from '@/lib/domain/needs-attention/loader'
+import { loadWorkRows } from '@/lib/domain/needs-attention/work-counts'
+import type { WorkRow } from '@/lib/domain/needs-attention/work-items'
 import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories'
 
 /**
@@ -13,4 +16,10 @@ import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories
 export async function getNeedsAttentionView(): Promise<NeedsAttentionView> {
   const session = await requirePermission('dashboard')
   return loadNeedsAttentionView(session.user.role, getExceptionInboxSummary)
+}
+
+/** The card's work-waiting rows (orders to allocate and ship, stock counts in progress), for the queues the caller's role can open. */
+export async function getDashboardWorkRows(): Promise<WorkRow[]> {
+  const session = await requirePermission('dashboard')
+  return loadWorkRows(db, session.user.role)
 }

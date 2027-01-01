@@ -25,7 +25,7 @@ import {
   type StockCountRow,
 } from '@/app/actions/stock-counts'
 import type { AdjustmentReasonOption } from '@/app/actions/stock'
-import { canAuthorisePost, filterCountsByStatus, RECONCILE_AGAIN_SUFFIX, RECONCILE_FIRST_HINT, type StockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
+import { canAuthorisePost, filterCountsByStatus, parseStockCountListFilter, RECONCILE_AGAIN_SUFFIX, RECONCILE_FIRST_HINT, type StockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
 import {
   VARIANCE_SORTS,
   VARIANCE_TABS,
@@ -86,12 +86,13 @@ export function StockCountsClient({
   const [varianceTab, setVarianceTabState] = useState<VarianceTab>(initialVarianceTab)
   const [varianceSort, setVarianceSortState] = useState<VarianceSort>(initialVarianceSort)
   // The triage choice lives in the URL (?vtab=&vsort=&count=), so a refresh or a shared link shows the same view.
-  function writeUrl(next: { tab?: VarianceTab; sort?: VarianceSort; count?: string | null }) {
+  function writeUrl(next: { tab?: VarianceTab; sort?: VarianceSort; count?: string | null; status?: StockCountListFilter }) {
     const params = new URLSearchParams(searchParams.toString())
     const set = (k: string, v: string | null, empty: string) => { if (v == null || v === empty) params.delete(k); else params.set(k, v) }
     if (next.tab !== undefined) set('vtab', next.tab.toLowerCase(), 'all')
     if (next.sort !== undefined) set('vsort', next.sort.toLowerCase(), 'default')
     if (next.count !== undefined) set('count', next.count, '')
+    if (next.status !== undefined) set('status', next.status, 'ALL')
     const qs = params.toString()
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
   }
@@ -103,7 +104,7 @@ export function StockCountsClient({
   const [showNew, setShowNew] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [statusFilter, setStatusFilter] = useState<StockCountListFilter>('ALL')
+  const [statusFilter, setStatusFilter] = useResyncedState<StockCountListFilter>(parseStockCountListFilter(searchParams.get('status')))
   const visibleCounts = filterCountsByStatus(counts, statusFilter)
 
   // Called by a row on a successful action (success message, not an error).
@@ -121,7 +122,7 @@ export function StockCountsClient({
           <p className="text-sm text-muted-foreground">Snapshot a location&apos;s book quantities, or choose exactly which products to count, enter the physical count, then post the variances as stock adjustments.</p>
         </div>
         <div className="flex items-center gap-2">
-          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as StockCountListFilter)} className="h-8 text-xs w-40" aria-label="Filter by status">
+          <Select value={statusFilter} onChange={(e) => { const next = e.target.value as StockCountListFilter; setStatusFilter(next); writeUrl({ status: next }) }} className="h-8 text-xs w-40" aria-label="Filter by status">
             <option value="ALL">All statuses</option>
             <option value="DRAFT">Not started</option>
             <option value="IN_PROGRESS">Counting in progress</option>

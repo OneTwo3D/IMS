@@ -84,7 +84,7 @@ Each adjustment reason can be mapped to a Xero account. When adjustments are syn
 
 ### The count list
 
-The list shows every count with its **Date** (when it was created), **Reference**, **Location**, **Type** (Whole location, Prepared or Rolling), **Status**, number of **Lines** and a **Counted / lines** tally. An open count whose every line has a figure also says **Counted, ready to check** under its status. The **Status** reads **Not started** (nothing counted yet), **Counting in progress**, **Posted** (variances booked) or **Cancelled**; use the status filter at the top right to show only counts in one of those states.
+The list shows every count with its **Date** (when it was created), **Reference**, **Location**, **Type** (Whole location, Prepared or Rolling), **Status**, number of **Lines** and a **Counted / lines** tally. An open count whose every line has a figure also says **Counted, ready to check** under its status. The **Status** reads **Not started** (nothing counted yet), **Counting in progress**, **Posted** (variances booked) or **Cancelled**; use the status filter at the top right to show only counts in one of those states. The chosen state is kept in the page address. A count still in progress is listed however old it is.
 
 ### Running a count
 
