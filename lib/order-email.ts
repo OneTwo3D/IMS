@@ -41,7 +41,7 @@ import { buildSalesQuoteEmail } from '@/lib/sales-quote-email'
 import { buildPurchaseOrderEmail, PURCHASE_ORDER_EMAIL_KIND, PURCHASE_ORDER_EMAIL_REFERENCE_TYPE } from '@/lib/purchase-order-email'
 import { buildRfqEmail, RFQ_EMAIL_KIND } from '@/lib/rfq-email'
 
-type EmailAttachment = { filename: string; content: Buffer; contentType?: string }
+type EmailAttachment = { filename: string; content: Buffer; contentType?: string; cid?: string }
 export type SendGuardOutcome<T> = { refused: string; unknown?: undefined } | { unknown: string; refused?: undefined } | { refused?: undefined; unknown?: undefined; value: T }
 /**
  * Optional hook on a prepared email: the drain runs its send INSIDE this, so a kind switched off by a setting can be re-checked at the delivery
@@ -187,8 +187,8 @@ async function buildSalesOrderConfirmationEmail(orderId: string): Promise<Prepar
       totals: confirmationTotals(so),
       ...deliveryAddressOf(address),
       pdfAttached: true,
-    }, branding)
-    return { to: so.customerEmail, ...email, attachments }
+    }, branding, attachments)
+    return { to: so.customerEmail, ...email }
   }
   const tz = await getDisplayTimeZone()
   const date = formatDateTime(so.createdAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz)
@@ -272,8 +272,8 @@ async function buildInvoiceEmail(orderId: string, options?: { accountingPdf?: bo
       paid: !!so.paidAt,
       // The same 30 days the English e-mail states; the template prints a due date only on an unpaid invoice.
       dueDate: so.paidAt ? null : daysAfter(invoiceDate, 30),
-    }, branding)
-    return { to: so.customerEmail, ...email, attachments }
+    }, branding, attachments)
+    return { to: so.customerEmail, ...email }
   }
   const html = await renderEmailHtml(branding, {
     recipientName: so.customerName ?? 'Customer',
@@ -532,7 +532,8 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
   if (so._count.shoppingLinks === 0) throw new Error('Order is not a storefront order; the refund e-mail is not sent')
   if (!so.customerEmail) throw new Error('No customer email address')
 
-  // What was paid, VAT included: as recorded or as the shop stated it, else what the refund's lines come to. Unknown: the e-mail states no figure.
+  // What was paid, VAT included: as recorded or as the shop stated it. A refund imported from the shop with neither states no figure, because one
+  // recomputed from its lines can be a penny off what the shop paid; a refund made in IMS says what its lines come to. Unknown: no figure is stated.
   const recorded = refund.paidGrossForeign ?? refund.statedGrossForeign ?? refund.storefrontAmountForeign
   // Loaded only when a figure has to be recomputed: these modules reach the accounting side, and a static import of them from this file closes an import cycle (return hold -> storefront e-mail -> e-mail outbox -> here).
   const recompute = async () => {
@@ -540,11 +541,16 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
     const { readPostedInvoiceTaxCodes } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
     return readRefundGrossForeign(db, refundId, await readPostedInvoiceTaxCodes(db, orderId, so.accountingInvoiceId))
   }
-  const gross = recorded ?? await recompute()
-  const items = refund.lines.flatMap((line) => {
+  const gross = recorded ?? (refund.shopRefundedAt == null ? await recompute() : null)
+  const goods = refund.lines.flatMap((line) => {
     const ordered = so.lines.find((l) => l.id === line.salesOrderLineId)
-    return ordered && line.lineKind === 'sale' && Number(line.qty) > 0 ? itemsOf([{ ...ordered, qty: line.qty }]) : []
+    return ordered && line.lineKind === 'sale' ? [{ ...ordered, qty: line.qty }] : []
   })
+  const returned = goods.filter((line) => Number(line.qty) > 0)
+  const items = itemsOf(returned)
+  // Money back on a line with no quantity counted (a price-only refund): named without one, and once.
+  const adjusted = goods.filter((line) => Number(line.qty) === 0 && !returned.some((other) => other.id === line.id))
+  const adjustedItems = [...new Set(itemsOf(adjusted).map((item) => item.name))]
 
   // The stored credit note, where the customer may see one and it is ready now; the e-mail never waits for it.
   const creditNote = refund.creditNoteNumber && await isInvoiceDocumentPublishingEnabled() ? await loadCurrentCreditNotePdf(orderId, refundId) : null
@@ -556,17 +562,13 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
     currency: so.currency,
     amount: gross != null && Number(gross) > 0 ? String(gross) : null,
     items,
+    adjustedItems,
     storeCredit: refund.storeCreditRefund,
     // Said only where the money went back the way it came (through the payment service); a manual refund or store credit may not have.
     toPaymentAccount: !refund.storeCreditRefund && (refund.refundedViaGateway === true || refund.settledBy === 'PROVIDER'),
     attachedCreditNoteNumber: creditNote ? refund.creditNoteNumber : null,
-  }, branding)
-  return {
-    to: so.customerEmail,
-    ...email,
-    ...(creditNote ? { attachments: [{ filename: `CreditNote-${refund.creditNoteNumber!.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`, content: creditNote }] } : {}),
-    ...STOREFRONT_SINGLE_SEND,
-  }
+  }, branding, creditNote ? [{ filename: `CreditNote-${refund.creditNoteNumber!.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`, content: creditNote }] : [])
+  return { to: so.customerEmail, ...email, ...STOREFRONT_SINGLE_SEND }
 }
 
 export async function getSalesOrderConfirmationQueueData(orderId: string): Promise<QueueEmailData> {

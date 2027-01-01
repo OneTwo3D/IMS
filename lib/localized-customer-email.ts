@@ -58,15 +58,47 @@ function allowedLink(url: string | null | undefined, hosts: readonly string[]): 
   }
 }
 
-export async function renderCustomerEmail<Kind extends EmailKind>(kind: Kind, language: string | null, data: EmailData<Kind>, branding: Branding): Promise<RenderedEmail> {
+export type CustomerEmailAttachment = { filename: string; content: Buffer; contentType?: string; cid?: string }
+
+const LOGO_CID = 'shop-logo'
+
+/**
+ * The shop's logo as an inline attachment, never a remote address: the document logo, else the icon, as a PNG no bigger than twice the size it
+ * is shown at (200 x 50). None, or one that cannot be read, and the e-mail goes without it.
+ */
+async function emailLogo(branding: Branding): Promise<{ logo: NonNullable<EmailShop['logo']>; attachment: CustomerEmailAttachment } | null> {
+  const url = branding.documentLogoUrl ?? branding.logoUrl
+  if (!url) return null
+  try {
+    const { loadLogoBuffer } = await import('@/lib/pdf')
+    const source = await loadLogoBuffer(url)
+    if (!source) return null
+    const { default: sharp } = await import('sharp')
+    const { data, info } = await sharp(source).resize({ width: 400, height: 100, fit: 'inside', withoutEnlargement: true }).png().toBuffer({ resolveWithObject: true })
+    const scale = Math.min(1, 200 / info.width, 50 / info.height)
+    return {
+      logo: { cid: LOGO_CID, width: info.width * scale, height: info.height * scale },
+      attachment: { filename: 'logo.png', content: data, contentType: 'image/png', cid: LOGO_CID },
+    }
+  } catch (error) {
+    console.warn('Customer e-mail: the logo was left out:', error instanceof Error ? error.message : error)
+    return null
+  }
+}
+
+/** The mail as it is to be sent: `attachments` is the caller's files, with the logo after them. */
+export async function renderCustomerEmail<Kind extends EmailKind>(kind: Kind, language: string | null, data: EmailData<Kind>, branding: Branding, files: CustomerEmailAttachment[] = []): Promise<RenderedEmail & { attachments?: CustomerEmailAttachment[] }> {
   const shop = await emailShop(resolveShopLanguage(language), branding)
+  const logo = await emailLogo(branding)
   const linked = data as EmailData<Kind> & { tracking?: { url?: string | null }[]; orderUrl?: string | null }
   const safe = {
     ...linked,
     ...(linked.tracking ? { tracking: linked.tracking.map((parcel) => ({ ...parcel, url: allowedLink(parcel.url, shop.allowedLinkHosts) })) } : {}),
     orderUrl: allowedLink(linked.orderUrl, shop.allowedLinkHosts),
   }
-  return renderShopEmail(kind, language, safe, shop)
+  const email = renderShopEmail(kind, language, safe, { ...shop, ...(logo ? { logo: logo.logo } : {}) })
+  const attachments = [...files, ...(logo ? [logo.attachment] : [])]
+  return { ...email, ...(attachments.length ? { attachments } : {}) }
 }
 
 export function itemsOf(lines: ReadonlyArray<{ description: string; customerDescription?: string | null; sku: string | null; qty: unknown }>): { name: string; quantity: string }[] {
@@ -83,24 +115,24 @@ export function deliveryAddressOf(address: Record<string, string> | null): { del
 
 /**
  * The figures of the confirmation, from the same view of the order as the attached PDF. The parts are shown only when, as printed (rounded to the
- * currency's minor unit), they add up to the order's total; otherwise, and for an order with store credit (no text for it), the total stands alone.
+ * currency's minor unit), they add up to the order's total; otherwise the total stands alone.
  */
 export function confirmationTotals(order: OrderDocumentMoneyInput & { currency: string }): OrderConfirmationData['totals'] {
   const { view } = orderDocumentMoney(order)
   const places = currencyMinorUnits(order.currency)
   const round = (amount: number) => toDecimal(String(amount)).toDecimalPlaces(places)
   const total = String(view.total)
-  if (view.storeCredit > 0) return { total }
   const added = view.vatIsAdditional ? view.vat : 0
-  const sum = round(view.subtotal).minus(round(view.orderDiscount)).plus(round(view.shipping)).plus(round(added))
+  const sum = round(view.subtotal).minus(round(view.orderDiscount)).plus(round(view.shipping)).plus(round(added)).minus(round(view.storeCredit))
+  if (!view.reconciles || !sum.equals(round(view.total))) return { total }
   const vat = view.vat > 0 ? String(view.vat) : null
-  if (!view.reconciles || !sum.equals(round(view.total))) return { total, vatIncluded: vat }
   return {
     goods: String(view.subtotal),
     discount: view.orderDiscount > 0 ? String(view.orderDiscount) : null,
     delivery: view.shipping > 0 ? String(view.shipping) : null,
+    storeCredit: view.storeCredit > 0 ? String(view.storeCredit) : null,
     total,
-    ...(view.vatIsAdditional ? { vatAdded: vat } : { vatIncluded: vat }),
+    ...(view.vatIsAdditional ? { exclVat: true, vatAdded: vat } : { vatIncluded: vat }),
   }
 }
 

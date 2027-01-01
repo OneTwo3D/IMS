@@ -233,11 +233,13 @@ When a sales invoice has been posted to the accounting system, IMS queues the in
 **Settings > Sales > Customer e-mail language** (`customer_language_enabled`, or `npm run settings:set`) is **off by default**. Turn it on only once the wording has been approved.
 
 - **Off** — every e-mail is in English, as before.
-- **On** — the order confirmation, invoice, dispatch, part-shipment and delivered e-mails (sent by hand or automatically, direct and storefront orders) are written in the language of the order: English, German, French or Spanish, and English when the order has none or another one. Subject, dates, amounts, country names and a plain-text version follow. The layout is new and has no logo, and the header and footer notes of the document templates are **not** included (they exist in English only).
+- **On** — the order confirmation, invoice, dispatch, part-shipment and delivered e-mails (sent by hand or automatically, direct and storefront orders) are written in the language of the order: English, German, French or Spanish, and English when the order has none or another one. The quotation e-mail is too. Subject, dates, amounts, country names and a plain-text version follow. The layout is new.
+- **Logo** — the document logo (else the icon logo) from **Settings > Company** goes inside the e-mail as an inline image, on a white band above the heading; nothing is fetched from a server when the customer reads it. With no logo, or a file that cannot be read, the e-mail is sent without one.
+- **Template notes** — the header and footer notes of the document templates are **not** included, because they exist only as typed. The quotation e-mail always states, in the customer's language, that a quotation is not an order or an invoice.
 - **Invoice e-mail** — an unpaid invoice states a due date, 30 days after the invoice date; a paid one states that it is paid.
-- **Confirmation figures** — items, discount, delivery and VAT are listed when they add up to the total; otherwise (and for an order with store credit) only the total is shown.
+- **Confirmation figures** — items, discount, delivery, VAT and store credit used are listed when they add up to the total; otherwise only the total is shown. Figures without VAT are labelled "excl. VAT". With store credit, VAT that is inside the prices is stated as the VAT of the order, not of the amount left to pay.
 - **Links** — only tracking pages of the listed carriers and the universal tracker are linked; a link to anywhere else is left out and the e-mail is still sent.
-- **Not changed** — the attached PDFs (English), the quotation e-mail, and every staff and supplier e-mail.
+- **Not changed** — the attached PDFs (English), and every staff and supplier e-mail.
 - **Waiting e-mails** — the setting is read when an e-mail is sent, so e-mails already queued follow it. The subject listed for a queued e-mail stays the English one.
 - **Older orders** have no language until `scripts/backfill-order-language.ts` has been run; run it before turning the setting on.
 
@@ -269,7 +271,8 @@ Until the WooCommerce step of the switchover, WooCommerce (with its partial-ship
 
 - **One per refund, only once it is paid.** A refund made in WooCommerce is e-mailed when IMS imports it. A refund recorded in IMS on a WooCommerce order is not paid yet: it is e-mailed when the payment is recorded (the WooCommerce refund is linked to it, or a person records the payment). A refund waiting for its payment, a chargeback and a removed payment are never e-mailed. Direct (non-storefront) orders get none.
 - **Not old refunds.** Only a refund paid after the switch-on, and not more than 14 days ago. A payment recorded with only a day counts from the start of that day.
-- **Wording.** The amount paid, the refunded items, and nothing a person typed (no refund reason). Store credit is named as store credit (a WooCommerce store-credit refund is recognised only while `wc_refund_credit_note_parity_enabled` is on). "It can take a few working days to show in your account" is said only when the money went back through the payment service.
+- **Who gets it for how much.** A refund with money back is e-mailed even when its net figure is zero (a refund of VAT alone). A refund imported from WooCommerce for which no amount was stated or typed states no amount, because one recomputed from its lines could be a penny off.
+- **Wording.** The amount paid, the refunded items (an item refunded in price only, with no quantity, is named under "Refund relating to"), and nothing a person typed (no refund reason). Store credit is named as store credit (a WooCommerce store-credit refund is recognised only while `wc_refund_credit_note_parity_enabled` is on). "It can take a few working days to show in your account" is said only when the money went back through the payment service.
 - **Language** — the order's language when **Customer e-mail language** is on, otherwise English.
 - **Credit note** — the stored accounting credit note is attached when it is already there and invoice documents are published; the e-mail never waits for it.
 

@@ -58,6 +58,20 @@ export async function buildSalesQuoteEmail(orderId: string) {
   const { money } = await getCurrencyFormat(so.currency)
   const pdf = await renderSalesOrderPdf(so, branding, { variant: 'quote' })
   const validUntil = quoteDateToYmd(so.quoteValidUntil ?? null)
+  const attachments = [{ filename: `Quote-${ref}.pdf`, content: pdf }]
+  // Loaded only when the e-mail is built: this file is also imported by the actions that only read and save the switch.
+  const { isCustomerLanguageEnabled } = await import('@/lib/domain/customer-email/language-switch')
+  if (await isCustomerLanguageEnabled()) {
+    const { renderCustomerEmail } = await import('@/lib/localized-customer-email')
+    const email = await renderCustomerEmail('quotation', so.language ?? null, {
+      customerName: so.customerName,
+      orderNumber: ref,
+      currency: so.currency,
+      total: String(so.totalForeign),
+      validUntil,
+    }, branding, attachments)
+    return { to: so.customerEmail, ...email }
+  }
   const longDate = { day: 'numeric', month: 'long', year: 'numeric' } as const
   const subject = `Quotation ${ref}`
   const html = await renderEmailHtml(branding, {
@@ -72,5 +86,5 @@ export async function buildSalesQuoteEmail(orderId: string) {
       'If you would like to go ahead, or have any questions, please reply to this email.',
     ],
   }, 'quote')
-  return { to: so.customerEmail, subject, html, attachments: [{ filename: `Quote-${ref}.pdf`, content: pdf }] }
+  return { to: so.customerEmail, subject, html, attachments }
 }

@@ -8,6 +8,7 @@ import test, { mock } from 'node:test'
 const settings: Record<string, string> = {}
 const order: Record<string, unknown> = {}
 const shipment: Record<string, unknown> = {}
+const organisationLogo: { documentLogoUrl?: string | null; logoUrl?: string | null } = {}
 
 function reset(overrides: Record<string, unknown> = {}, values: Record<string, string> = {}) {
   for (const key of Object.keys(settings)) delete settings[key]
@@ -45,7 +46,7 @@ mock.module('@/lib/db', {
       // No document is marked as IMS's own, and IMS-made invoice PDFs are switched off.
       invoiceDocumentFetchState: { findUnique: async () => null },
       salesOrderInvoiceDocument: { findFirst: async () => null },
-      organisation: { findFirst: async () => ({ name: 'Example Ltd', legalName: 'Example Limited', addressLine1: '1 Example Street', city: 'Exampletown', postcode: 'EX1 1EX', country: 'GB', vatNumber: 'GB000000000', companyNumber: '00000000', email: 'info@example.test', phone: '01000 000000' }) },
+      organisation: { findFirst: async () => ({ ...organisationLogo, name: 'Example Ltd', legalName: 'Example Limited', addressLine1: '1 Example Street', city: 'Exampletown', postcode: 'EX1 1EX', country: 'GB', vatNumber: 'GB000000000', companyNumber: '00000000', email: 'info@example.test', phone: '01000 000000' }) },
       documentTemplate: { findUnique: async () => ({ headerNote: 'English header note', footerNote: 'English footer note' }) },
       currency: { findUnique: async () => null },
     },
@@ -130,17 +131,25 @@ test('the language is the order\'s at send time: French, and English when missin
   }
 })
 
-test('the confirmation figures add up: VAT is a row of its own on figures without it, and an order that does not add up shows the total alone', async () => {
+test('the confirmation figures add up, and figures without VAT say so; an order that does not add up shows the total alone', async () => {
   reset({}, on)
-  assert.match(plain((await prepare('SALES_ORDER_CONFIRMATION')).text!), /Artikel: 20,00 €\nVersand: 5,00 €\nMwSt\.: 5,00 €\nGesamtbetrag: 30,00 €\n\n/)
+  assert.match(plain((await prepare('SALES_ORDER_CONFIRMATION')).text!), /Artikel ohne MwSt\.: 20,00 €\nVersand ohne MwSt\.: 5,00 €\nMwSt\.: 5,00 €\nGesamtbetrag: 30,00 €\n\n/)
+  reset({ discountAmount: 2, totalForeign: 28 }, on)
+  assert.match(plain((await prepare('SALES_ORDER_CONFIRMATION')).text!), /Rabatt ohne MwSt\.: -2,00 €/)
   reset({ pricesIncludeVat: true, totalForeign: 30, shippingForeign: 5 }, on)
   assert.match(plain((await prepare('SALES_ORDER_CONFIRMATION')).text!), /Artikel: 24,00 €\nVersand: 6,00 €\nGesamtbetrag: 30,00 €\nDarin enthaltene MwSt\.: 5,00 €/)
-  for (const overrides of [{ totalForeign: 31 }, { storeCreditForeign: 10, totalForeign: 20 }]) {
-    reset(overrides, on)
-    const text = plain((await prepare('SALES_ORDER_CONFIRMATION')).text!)
-    assert.doesNotMatch(text, /Artikel:|Versand:/)
-    assert.match(text, /Gesamtbetrag: (31|20),00 €/)
-  }
+  reset({ totalForeign: 31 }, on)
+  const text = plain((await prepare('SALES_ORDER_CONFIRMATION')).text!)
+  assert.doesNotMatch(text, /Artikel|Versand|MwSt\.:|Darin enthaltene/)
+  assert.match(text, /Gesamtbetrag: 31,00 €/)
+})
+
+test('store credit used on the order is a line of its own, so the figures add up', async () => {
+  reset({ storeCreditForeign: 10, totalForeign: 20 }, on)
+  assert.match(plain((await prepare('SALES_ORDER_CONFIRMATION')).text!), /Artikel ohne MwSt\.: 20,00 €\nVersand ohne MwSt\.: 5,00 €\nMwSt\.: 5,00 €\nEingelöstes Shop-Guthaben: -10,00 €\nGesamtbetrag: 20,00 €\n\n/)
+  // Figures with VAT inside them: the VAT is that of the order, not of what is left to pay.
+  reset({ pricesIncludeVat: true, storeCreditForeign: 28, totalForeign: 2 }, on)
+  assert.match(plain((await prepare('SALES_ORDER_CONFIRMATION')).text!), /Eingelöstes Shop-Guthaben: -28,00 €\nGesamtbetrag: 2,00 €\nMwSt\. im Bestellwert vor Abzug des Guthabens: 5,00 €/)
 })
 
 test('invoice: a due date, 30 days after the invoice date in the shop\'s time zone, on an unpaid invoice only', async () => {
@@ -167,4 +176,40 @@ test('a tracking link to a host that is not allowed is left out; the e-mail is s
 test('an unlisted carrier links to the universal tracker, which is allowed', async () => {
   reset({ shipments: [{ trackingNumber: 'TRK 9', shippingService: 'Flat rate' }] }, on)
   assert.match((await prepare('SHIPMENT_DISPATCHED')).html, /href="https:\/\/t\.17track\.net\/en#nums=TRK%209"/)
+})
+
+test('the shop logo travels with the e-mail as an inline attachment, beside the document; no remote image; without a logo the e-mail is as before', async (t) => {
+  organisationLogo.documentLogoUrl = '/window.svg'
+  t.after(() => { delete organisationLogo.documentLogoUrl })
+  reset({}, on)
+  const email = await prepare('SALES_ORDER_CONFIRMATION')
+  assert.match(email.html, /<img src="cid:shop-logo" width="50" height="50" alt="Example Shop"/)
+  assert.equal(email.html.match(/<img|\ssrc=/g)!.length, 2, 'one image, one source')
+  assert.deepEqual(email.attachments?.map((a) => [a.filename, a.contentType, a.cid]), [['Order-SO-TEST-1.pdf', undefined, undefined], ['logo.png', 'image/png', 'shop-logo']])
+  assert.equal(email.attachments![1].content.subarray(1, 4).toString(), 'PNG')
+  reset({}, on)
+  assert.deepEqual((await prepare('SHIPMENT_DISPATCHED')).attachments?.map((a) => a.cid), ['shop-logo'])
+  // A logo that cannot be read, or a path outside the public folder, is left out.
+  for (const url of ['/no-such-logo.png', '/../package.json']) {
+    organisationLogo.documentLogoUrl = url
+    reset({}, on)
+    const without = await prepare('SHIPMENT_DISPATCHED')
+    assert.doesNotMatch(without.html, /<img/)
+    assert.equal(without.attachments, undefined)
+  }
+})
+
+test('a quotation is in the order\'s language with the language switch on, and as it was with it off', async () => {
+  const quote = { isQuote: true, status: 'DRAFT', quoteValidUntil: new Date('2027-01-31T00:00:00Z') }
+  reset(quote, { sales_quote_email_enabled: 'true' })
+  const english = await prepare('SALES_QUOTE')
+  assert.equal(english.subject, 'Quotation SO-TEST-1')
+  assert.match(english.html, /Thank you for your enquiry\. Please find our quotation SO-TEST-1 attached, for/)
+  reset(quote, { sales_quote_email_enabled: 'true', ...on })
+  const german = await prepare('SALES_QUOTE')
+  assert.equal(german.subject, 'Dein Angebot SO-TEST-1')
+  assert.match(plain(german.text!), /Angebotsnummer: SO-TEST-1\nPreise gültig bis: 31\. Januar 2027\nGesamtbetrag: 30,00 €/)
+  assert.match(german.text!, /keine Bestellung und keine Rechnung/)
+  assert.doesNotMatch(german.html, /English (header|footer) note/)
+  assert.deepEqual(german.attachments?.map((a) => a.filename), ['Quote-SO-TEST-1.pdf'])
 })
