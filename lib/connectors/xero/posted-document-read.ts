@@ -1,5 +1,5 @@
 /**
- * Read ONE posted sales invoice back from Xero, as data, for the PDF IMS renders itself. READ ONLY: one GET, through the client's budget,
+ * Read ONE posted sales invoice or credit note back from Xero, as data, for the PDF IMS renders itself. READ ONLY: one GET, through the client's budget,
  * egress authorisation and tenant pinning. Fails closed: a field the document depends on that is missing or unreadable is a failure, never a
  * guessed value.
  */
@@ -69,6 +69,26 @@ export async function readPostedXeroInvoice(
   if (!row || text(row.Type) !== 'ACCREC') return { ok: false, error: 'the invoice read did not return one sales invoice' }
   const document = parsePostedInvoice(row)
   if (!document || document.id.toLowerCase() !== invoiceId.toLowerCase()) return { ok: false, error: 'the invoice came back without the fields IMS needs to state it' }
+  const tenantId = text(res.tenantId)
+  return { ok: true, document, connection: tenantId ? { tenantId, connectionGeneration: res.connectionGeneration ?? null } : undefined }
+}
+
+/** A sales credit note in the same shape: its own id and number, and nothing due. */
+export async function readPostedXeroCreditNote(
+  creditNoteId: string,
+  deps: { get: <T>(path: string) => Promise<{ ok: boolean; status: number; data?: T; error?: string; tenantId?: string; connectionGeneration?: string | null }> } = { get: (path) => xeroGet(path) },
+): Promise<PostedDocumentRead> {
+  let res: Awaited<ReturnType<typeof deps.get<{ CreditNotes?: Row[] }>>>
+  try {
+    res = await deps.get<{ CreditNotes?: Row[] }>(`CreditNotes/${encodeURIComponent(creditNoteId)}`)
+  } catch (error) {
+    return { ok: false, error: `the credit note read threw: ${String(error)}` }
+  }
+  if (!res.ok) return { ok: false, error: res.error ?? `the credit note read failed with HTTP ${res.status}`, stop: [0, 401, 403, 429].includes(res.status) }
+  const row = res.data?.CreditNotes?.length === 1 ? res.data.CreditNotes[0] : undefined
+  if (!row || text(row.Type) !== 'ACCRECCREDIT') return { ok: false, error: 'the credit note read did not return one sales credit note' }
+  const document = parsePostedInvoice({ ...row, InvoiceID: row.CreditNoteID, InvoiceNumber: row.CreditNoteNumber, DueDate: undefined, DueDateString: undefined, AmountDue: undefined })
+  if (!document || document.id.toLowerCase() !== creditNoteId.toLowerCase()) return { ok: false, error: 'the credit note came back without the fields IMS needs to state it' }
   const tenantId = text(res.tenantId)
   return { ok: true, document, connection: tenantId ? { tenantId, connectionGeneration: res.connectionGeneration ?? null } : undefined }
 }

@@ -137,7 +137,10 @@ export function postedCreditNoteModel(input: {
   if (unprovable.length > 0) throw new CreditNoteRateUnprovableError(unprovable)
 
   // The untaxed "Rounding adjustment" line the writer adds when 4-decimal unit prices change a line amount or the note has an order total to reach: sized by the writer's own planner on the
-  // frozen rates, so the document's total is the one the posting produces. A document the planner would refuse is refused here.
+  // frozen rates, so the document's total is the one the posting produces. A document whose lines cannot be priced that way is refused here. An
+  // `orderTotal` that a Rounding line cannot reach is NOT refused: planCreditNoteRounding falls back (to a closing note's previous target, else the
+  // lines' own total), which for a note the writer refused is a total no ledger holds. So this is never the customer's copy where IMS makes that
+  // one (ims_credit_note_pdf_enabled): it comes from the posted entry, and what is drawn from a payload is then titled as a staff draft.
   const ratePercentByType = new Map<string, number>()
   input.payloadLines.forEach((l) => {
     const r = postedLineVatRate(l)

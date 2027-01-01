@@ -12,6 +12,8 @@ const refunds = new Map<string, Record<string, unknown>>()
 let order: Record<string, unknown> = {}
 let outbox: Row[] = []
 let creditNotePdf: Buffer | null = null
+/** Set where IMS makes this refund's credit note itself. */
+let imsMakesCreditNote = false
 
 const ago = (ms: number) => new Date(Date.now() - ms)
 
@@ -22,6 +24,7 @@ function reset(enabledAt: Date | null = ago(DAY)) {
   refunds.clear()
   outbox = []
   creditNotePdf = null
+  imsMakesCreditNote = false
   order = {
     isQuote: false, erasedAt: null, customer: null, customerEmail: 'Buyer@Example.test', customerName: 'Kim', orderNumber: 'SO-1', externalOrderNumber: '501',
     language: 'de', currency: 'EUR', accountingInvoiceId: null, _count: { shoppingLinks: 1 },
@@ -50,6 +53,7 @@ const tx = {
 }
 const dbDouble = {
   ...tx,
+  invoiceDocumentFetchState: { findUnique: async () => (imsMakesCreditNote ? { source: 'IMS' } : null) },
   setting: {
     findUnique: async ({ where }: { where: { key: string } }) => (where.key in settings ? { key: where.key, value: settings[where.key] } : null),
     findMany: async () => [],
@@ -61,7 +65,7 @@ const dbDouble = {
 mock.module('@/lib/db', { namedExports: { db: dbDouble, prisma: dbDouble } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined, logActivityPersisted: async () => true, logActivityInTransaction: async () => undefined } })
 mock.module('@/lib/domain/sales/allocation-service', { namedExports: { lockSalesOrder: async () => undefined } })
-mock.module('@/lib/domain/invoice-documents/current-document', { namedExports: { loadCurrentCreditNotePdf: async () => creditNotePdf, loadCurrentInvoicePdf: async () => null } })
+mock.module('@/lib/domain/invoice-documents/current-document', { namedExports: { loadCurrentCreditNotePdf: async () => creditNotePdf, loadCurrentInvoicePdf: async () => null, currentInvoiceFileSuffix: async () => '', currentCreditNoteFileSuffix: async () => '' } })
 
 const queue = async (id: string, options?: { paidAt?: Date | null }) => (await import('../lib/storefront-customer-email')).queueStorefrontRefundEmailIfEligible(id, options)
 async function build(id: string) {
@@ -207,4 +211,14 @@ test('a shop refund whose amount nobody stated or typed states no figure (a reco
 test('a refund made in IMS and later linked to the shop refund still says what its lines come to', async () => {
   reset(); refund('r1', { paidGrossForeign: null, shopRefundedAt: null, lines: [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale', totalForeign: 10, accountingTaxType: 'OUTPUT2', reverseCharge: false, postedTaxRate: 0.2 }] })
   assert.match(plain((await build('r1')).text), /We have refunded €12\.00/)
+})
+
+test('a credit note IMS makes is attached when stored, publishing off or on; without one the e-mail goes at once', async () => {
+  reset(); refund('r1')
+  imsMakesCreditNote = true
+  assert.equal((await build('r1')).attachments, undefined, 'not stored: sent without waiting')
+  creditNotePdf = Buffer.from('%PDF-1.4')
+  assert.deepEqual((await build('r1')).attachments?.map((a) => a.filename), ['CreditNote-CN-1.pdf'])
+  imsMakesCreditNote = false
+  assert.equal((await build('r1')).attachments, undefined, 'switch off: only while documents are published')
 })

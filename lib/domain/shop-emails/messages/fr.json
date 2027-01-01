@@ -78,6 +78,7 @@
   "doc.line.delivery": "Frais de livraison",
   "doc.line.discount": "Remise",
   "doc.line.rounding": "Arrondi",
+  "doc.line.adjustment": "Ajustement",
   "doc.total.net": "Total HT",
   "doc.total.vatAtRate": "TVA {rate} sur {net}",
   "doc.total.vat": "Total TVA",

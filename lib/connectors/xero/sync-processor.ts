@@ -10568,6 +10568,11 @@ async function enqueueFollowUps(
   }
 
   if (type === 'CREDIT_NOTE') {
+    // THE CREDIT NOTE IMS MAKES ITSELF (lib/domain/invoice-documents/ims): made now so the refund e-mail can carry it. Switch off: one settings read. Never fails the follow-ups.
+    if (referenceType === 'SalesOrderRefund' && syncResult.externalId) {
+      const { makeImsCreditNoteAfterPosting } = await import('@/lib/domain/invoice-documents/ims/after-posting')
+      await makeImsCreditNoteAfterPosting(referenceId, async () => (await import('./invoice-document-deps')).xeroInvoiceDocumentDeps())
+    }
     return {
       ...await enqueueCreditNoteSettlementFollowUp(entryId, referenceType, referenceId, payload, syncResult, origin),
       deferredReceiptsSettled: true,

@@ -28,19 +28,29 @@ async function markDue(orderId: string): Promise<void> {
 }
 
 /** Has the order moved on from what the stored version was judged against? An IMS-made one also prints language and addresses. */
-async function orderChangedSince(orderId: string, current: { source: string; evidenceKey: string | null; order: Parameters<typeof orderEvidenceFingerprint>[0] }): Promise<boolean> {
+async function orderChangedSince(orderId: string, current: { source: string; evidenceKey: string | null; order: Parameters<typeof orderEvidenceFingerprint>[0] }, creditNoteNumber: string | null = null): Promise<boolean> {
   if (!current.evidenceKey) return false
-  if (current.source !== 'IMS') return current.evidenceKey !== orderEvidenceFingerprint(current.order, null)
+  if (current.source !== 'IMS') return current.evidenceKey !== orderEvidenceFingerprint(current.order, creditNoteNumber)
   const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { ...IMS_ORDER_EVIDENCE_SELECT, erasedAt: true, customer: { select: { gdprAnonymisedAt: true } } } })
-  // AN ERASURE IS NOT A CORRECTION of the order: the issued invoice stays as issued.
+  // AN ERASURE IS NOT A CORRECTION of the order: the issued document stays as issued.
   if (order.erasedAt || order.customer?.gdprAnonymisedAt) return false
-  return current.evidenceKey !== imsEvidenceFingerprint(order, null)
+  return current.evidenceKey !== imsEvidenceFingerprint(order, creditNoteNumber)
 }
 
 /** What a download name of the current invoice carries after the number: nothing, or "-v2", "-v3"... for an amended invoice IMS made. */
 export async function currentInvoiceFileSuffix(orderId: string): Promise<string> {
   const current = await db.salesOrderInvoiceDocument.findFirst({
     where: { orderId, kind: 'INVOICE', refundId: null, supersededAt: null },
+    select: { version: true },
+    orderBy: { fetchedAt: 'desc' },
+  })
+  return current && current.version > 1 ? `-v${current.version}` : ''
+}
+
+/** The same for the refund's current credit note. */
+export async function currentCreditNoteFileSuffix(refundId: string): Promise<string> {
+  const current = await db.salesOrderInvoiceDocument.findFirst({
+    where: { refundId, kind: 'CREDIT_NOTE', supersededAt: null },
     select: { version: true },
     orderBy: { fetchedAt: 'desc' },
   })
@@ -136,7 +146,7 @@ export async function loadCurrentCreditNotePdf(orderId: string, refundId: string
   if (!refund) return null
   const current = await db.salesOrderInvoiceDocument.findFirst({
     where: { orderId, refundId, kind: 'CREDIT_NOTE', supersededAt: null },
-    select: { sha256: true, documentNumber: true, withdrawnAt: true, evidenceKey: true, order: { select: ORDER_EVIDENCE_SELECT } },
+    select: { sha256: true, documentNumber: true, withdrawnAt: true, evidenceKey: true, source: true, order: { select: ORDER_EVIDENCE_SELECT } },
     orderBy: { fetchedAt: 'desc' },
   })
   if (!current) return null
@@ -152,7 +162,7 @@ export async function loadCurrentCreditNotePdf(orderId: string, refundId: string
     await markCreditNoteDue()
     return null
   }
-  if (current.evidenceKey && current.evidenceKey !== orderEvidenceFingerprint(current.order, refund.creditNoteNumber ?? '')) {
+  if (await orderChangedSince(orderId, current, refund.creditNoteNumber ?? '')) {
     await markCreditNoteDue()
     return null
   }
