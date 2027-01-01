@@ -428,6 +428,10 @@ Historical demand can still be imported for forecasting, from the **Import histo
 - **Data retention** — demand records older than the retention period (months) set in the same dialog are purged automatically.
 
 
+## Refunds of orders sent before IMS started
+
+These refunds, and the sales they belong to, are **not** in any IMS sales, refund or margin report: IMS holds no sales order for them and makes none when the goods are booked in. Only the stock shows up, as an adjustment in the inventory ledger and in the value under the reason **Return of an order sent before IMS**.
+
 ## Troubleshooting
 
 | Problem | Where to look |

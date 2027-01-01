@@ -208,6 +208,11 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // Shop refunds IMS cannot book (orders sent before it started) are listed as tasks under Sync > Exceptions. Reads the shop only; no stock, money or ledger effect. Literal, not an import
   // of lib/connectors/woocommerce/sync/prestart-refund.ts (it imports the database client); tests hold it equal to WC_PRESTART_REFUND_TASKS_SETTING_KEY.
   booleanSwitch('wc_prestart_refund_tasks_enabled'),
+  // The guided booking on such a task: a person says what came back and IMS adds it by stock adjustment. ADMIN: it writes stock and cost. Literals, not imports of
+  // lib/domain/prestart-refunds/booking.ts (it imports server code); tests hold them equal to its keys.
+  booleanSwitch('prestart_refund_booking_enabled', undefined, true),
+  // OFF: the old stock system books returns first (its return number and warehouse are asked). ON: IMS is the stock master; journals are dated today and posted.
+  booleanSwitch('prestart_refund_ims_is_master', undefined, true),
   // Parallel phase: IMS queues its sales invoice as a DRAFT under an IMS-prefixed number while Xeroom still owns `sales.invoice` (owner ruling 2026-11-10, prefix decision 2026-12-12).
   // ADMIN: it writes to the LIVE ledger (drafts only: no payment, no PDF, no e-mail, never AUTHORISED). Off by default. Literals, not imports of
   // lib/domain/accounting/parallel-draft-invoice.ts; tests hold them equal to its keys. The prefix is an enum of the allowed prefixes (default IMS-).

@@ -127,6 +127,8 @@ async function world(t: { after: (fn: () => Promise<void>) => void }, options: {
   const refundIds: number[] = []
   t.after(async () => {
     await db.refusedAction.deleteMany({ where: { entityType: 'SHOP_REFUND', entityId: { in: refundIds.map(String) } } })
+    // Bookings restrict the delete of their record lines.
+    await db.prestartRefundBooking.deleteMany({ where: { line: { record: { externalRefundId: { in: refundIds.map(String) } } } } })
     await db.prestartRefund.deleteMany({ where: { externalRefundId: { in: refundIds.map(String) } } })
     await db.activityLog.deleteMany({ where: { entityId: { in: refundIds.map(String) } } })
     await db.shoppingSyncLog.deleteMany({ where: { externalId: { in: orderIds.map(String) } } })
@@ -523,7 +525,7 @@ test('[db] two writers at once make one task and one record', { skip }, async (t
     const refundId = 900_000_000 + Math.floor(Math.random() * 90_000_000)
     w.trackRefund(refundId)
     const facts = { shopRefundId: String(refundId), shopOrderId: '1', orderNumber: '1', refundedOn: '2026-12-29', lines: [{ sku: 'A', quantity: 1 }], amount: '10.00', currency: 'GBP', neverCompleted: false }
-    const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [{ sku: 'A', name: 'a', refundedQuantity: 1, orderedQuantity: 1, productId: null, isGiftCard: false, isKit: false }] }
+    const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [{ sku: 'A', name: 'a', refundedQuantity: 1, orderedQuantity: 1, orderQuantityLimit: 1, productId: null, isGiftCard: false, isKit: false }] }
     const made = await Promise.all(Array.from({ length: 8 }, () => insertPrestartRefundTask(w.db, 'ORDER_BEFORE_START', facts, record)))
     assert.equal(made.filter(Boolean).length, 1)
     const found = await records(w, [{ id: refundId }])
@@ -639,4 +641,104 @@ test('[db] a shop request still in flight at the deadline is aborted, and what w
   shop.hang = null
   await nextDailyRead(w)
   assert.equal((await w.tasks(orders.flatMap((o) => ids(o.refunds)))).length, 2)
+})
+
+test('[db] review follow-ups: the automatic close is read back onto a late record, the amount keeps its currency precision, and two lines of a product give no ordered quantity', { skip }, async (t) => {
+  const w = await world(t)
+  const { insertPrestartRefundTask, closePrestartRefundTask } = await import('../../lib/domain/prestart-refunds/task')
+  const suffix = randomUUID().slice(0, 8)
+  const refundId = 900_000_000 + Math.floor(Math.random() * 90_000_000)
+  w.trackRefund(refundId)
+  const facts = { shopRefundId: String(refundId), shopOrderId: '1', orderNumber: '1', refundedOn: '2026-12-29', lines: [], amount: '1.234', currency: 'KWD', neverCompleted: false }
+  const record = { connector: 'woocommerce', saleSettledOn: '2026-12-17', lines: [] }
+  await insertPrestartRefundTask(w.db, 'ORDER_NOT_HELD', facts, record)
+  const [row] = await w.tasks([refundId])
+  await w.db.$transaction(async (tx: Any) => {
+    await closePrestartRefundTask(tx, { taskId: row.id, shopRefundId: String(refundId), outcome: 'ORDER_IMPORTED', userId: null })
+    await tx.activityLog.create({ data: { entityType: 'SYNC', entityId: String(refundId), action: 'prestart_refund_task_order_imported', tag: 'sync', description: 'test', metadata: { outcome: 'ORDER_IMPORTED' } } })
+  })
+  await w.db.prestartRefund.deleteMany({ where: { externalRefundId: String(refundId) } })
+  await insertPrestartRefundTask(w.db, 'ORDER_NOT_HELD', facts, record)
+  const [made] = await records(w, [{ id: refundId }])
+  assert.deepEqual([made.state, made.closeOutcome], ['CLOSED', 'ORDER_IMPORTED'])
+  const amountShown = async () => (await w.actions.getPrestartRefundRecord(made.id))!.amount
+  assert.equal(await amountShown(), '1.234')
+  await w.db.prestartRefund.update({ where: { id: made.id }, data: { currency: 'JPY', amount: '500' } })
+  assert.equal(await amountShown(), '500')
+  await w.db.prestartRefund.update({ where: { id: made.id }, data: { currency: 'GBP', amount: '20' } })
+  assert.equal(await amountShown(), '20.00')
+
+  const product = await w.db.product.create({ data: { sku: `PSR-TWO-${suffix}`, name: `psr two ${suffix}` }, select: { id: true, sku: true } })
+  t.after(async () => { await purge(w.db, 'products', 'id', [product.id]) })
+  const o = w.order({ refunds: [{ sku: product.sku }] })
+  const line = o.refunds[0]!.line_items[0]!
+  o.payload.line_items = [1, 2].map((n) => ({ id: o.id + 20 + n, name: 'x', product_id: line.product_id, variation_id: 0, quantity: 2, sku: product.sku, meta_data: [], taxes: [], subtotal: '0', total: '0', total_tax: '0', subtotal_tax: '0', price: 0 }))
+  await w.deliverOrder(o.payload)
+  const [two] = await records(w, o.refunds)
+  assert.deepEqual([two.lines[0].orderedQuantity, Number(two.lines[0].orderQuantityLimit)], [null, 4])
+})
+
+
+test('[db] a refund deleted in the shop closes its open task only with the booking switch on, and not while only the list leaves it out', { skip }, async (t) => {
+  const w = await world(t)
+  const o = w.order({ refunds: [{}, {}] })
+  await w.deliverOrder(o.payload)
+  const [gone, kept] = await w.tasks(ids(o.refunds))
+  shop.refunds.set(o.id, o.refunds.filter((refund) => String(refund.id) === kept.entityId))
+  await nextDailyRead(w)
+  assert.equal((await w.tasks(ids(o.refunds)))[0].resolvedAt, null, 'switch off: as before')
+
+  const keys = ['prestart_refund_booking_enabled', 'wc_prestart_refund_deleted_cursor']
+  await w.db.setting.create({ data: { key: keys[0], value: 'true' } })
+  t.after(async () => { await w.db.setting.deleteMany({ where: { key: { in: keys } } }) })
+  const read = await nextDailyRead(w)
+  assert.deepEqual(read!.errors, [])
+  const [first, second] = await w.tasks(ids(o.refunds))
+  assert.deepEqual([first.id, first.resolution, first.resolvedAt !== null, second.resolvedAt], [gone.id, 'REFUND_DELETED', true, null])
+  const [record] = await records(w, o.refunds)
+  assert.deepEqual([record.state, record.closeOutcome, record.closedByUserId], ['CLOSED', 'REFUND_DELETED', null])
+})
+
+test('[db] a refund deleted in the shop after a partial booking takes no more, until the shop answers with it again; the task can still be closed by hand', { skip }, async (t) => {
+  const w = await world(t)
+  const { bookPrestartRefund, loadPrestartRefundBookingForm } = await import('../../lib/domain/prestart-refunds/booking')
+  const user = await actor(w, t)
+  const holds = await holding(w, t)
+  const keys = ['prestart_refund_booking_enabled', 'wc_prestart_refund_deleted_cursor']
+  await w.db.setting.create({ data: { key: keys[0], value: 'true' } })
+  t.after(async () => { await w.db.setting.deleteMany({ where: { key: { in: keys } } }) })
+  const o = w.order({ refunds: [{ qty: 2, sku: holds.product.sku }] })
+  await w.deliverOrder(o.payload)
+  const [record] = await records(w, o.refunds)
+  // One of the two units is booked. The sweep asks only whether a booking exists, so the row stands in for the whole booking.
+  await w.db.prestartRefundBooking.create({
+    data: { lineId: record.lines[0].id, productId: holds.product.id, warehouseId: holds.warehouse.id, quantity: '1', unitCostBase: '1', costSource: 'ENTERED', movementId: `psr-${randomUUID()}` },
+  })
+  const book = () => bookPrestartRefund(w.db, { recordId: record.id, token: randomUUID(), lines: [{ lineId: record.lines[0].id, answer: 'DID_NOT_COME_BACK' }] }, { userId: user.id, openingStockCutoff: new Date(CUTOFF) })
+  const formRefusal = async () => (await loadPrestartRefundBookingForm(w.db, record.id, { showCosts: false }))!.refusal ?? ''
+  const state = async () => ({ task: (await w.tasks(ids(o.refunds)))[0], record: (await records(w, o.refunds))[0] })
+
+  shop.refunds.set(o.id, [])
+  assert.deepEqual((await nextDailyRead(w))!.errors, [])
+  const marked = await state()
+  assert.deepEqual([marked.task.resolvedAt, marked.record.state, marked.record.shopDeletedAt !== null], [null, 'OPEN', true])
+  assert.match(marked.task.detail, /has since deleted this refund/)
+  assert.match(await formRefusal(), /no longer exists in the shop.*stock adjustment.*close the task/)
+  const refused = await book()
+  assert.match(refused.success ? 'booked' : refused.error, /no longer exists in the shop/)
+
+  // A wrong "no such refund": the next round finds it again.
+  shop.refunds.set(o.id, o.refunds)
+  assert.deepEqual((await nextDailyRead(w))!.errors, [])
+  const back = await state()
+  assert.equal(back.record.shopDeletedAt, null)
+  assert.doesNotMatch(back.task.detail, /has since deleted/)
+  assert.doesNotMatch(await formRefusal(), /no longer exists/)
+
+  shop.refunds.set(o.id, [])
+  await nextDailyRead(w)
+  assert.notEqual((await state()).record.shopDeletedAt, null)
+  const closed = await w.actions.closePrestartRefundTaskAction((await state()).task.id, 'BOOKED_BY_HAND')
+  assert.equal((closed as Any).success, true, JSON.stringify(closed))
+  assert.deepEqual([(await state()).record.state, (await state()).record.closeOutcome], ['CLOSED', 'BOOKED_BY_HAND'])
 })
