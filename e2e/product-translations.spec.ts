@@ -86,7 +86,7 @@ test('list, open, edit, approve and send back', async ({ page }) => {
   await page.getByRole('link', { name: new RegExp(first.sku) }).click()
   await expect(page.getByRole('heading', { level: 2, name: new RegExp(first.sku) })).toBeVisible()
   await expect(page.getByText('Aaa Maschinentext')).toBeVisible()
-  await expect(page.getByText('Approving does not publish.', { exact: false })).toBeVisible()
+  await expect(page.getByText('Approving does not publish. The page changes', { exact: false })).toBeVisible()
   await axe(page)
   // A finding at the top goes to its field.
   await page.getByRole('region', { name: '1 finding of the checks' }).getByRole('link', { name: 'Name' }).click()
