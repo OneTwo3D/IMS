@@ -18,7 +18,7 @@ test('both Export CSV controls use that address, built from the whole of the pag
   const header = read('app/(dashboard)/inventory/inventory-header.tsx')
   assert.match(header, /<a href=\{exportHref\}/)
   assert.match(header, /window\.location\.assign\(exportHref\)/)
-  assert.match(read('app/(dashboard)/inventory/page.tsx'), /<InventoryHeader [^>]*listParams=\{sp\}/)
+  assert.match(read('app/(dashboard)/inventory/page.tsx'), /<InventoryHeader [^>]*listParams=\{\{ \.\.\.sp \}\}/)
 })
 
 test('"All Types" and "All Status" are no filter', () => {
