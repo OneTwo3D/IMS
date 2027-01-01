@@ -3,9 +3,10 @@
 import { goodsCameBackValue, initialReturnWarehouseId, REFUND_GOODS_QUESTION, refundRefusalNeedsReload, returnQuestionRefusal, returnWarehouseToSend, type GoodsCameBackAnswer } from '@/lib/domain/sales/refund-return-question'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import { INVOICING_STATE_CLASS, INVOICING_STATE_LABELS } from '@/lib/domain/sales/invoicing-state-labels'
-import { useState, useTransition, useCallback, useEffect, type ComponentProps } from 'react'
+import { useState, useTransition, useCallback, useEffect, useRef, type ComponentProps } from 'react'
 import { useRenderSync, useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { Package, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Copy, Trash2, ExternalLink, CreditCard, Pencil, Settings2, Warehouse, AlertTriangle, Clock, EllipsisVertical, ArrowRightLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { WmsOrderStatusChip } from '@/components/sales/wms-order-status-chip'
@@ -27,7 +28,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import {
-  updateSalesOrderStatus, markSalesOrderShipped, createRefund, retryRefundAccounting, cloneSalesOrder, deleteSalesOrder,
+  updateSalesOrderStatus, markSalesOrderShipped, createRefund, retryRefundAccounting, deleteSalesOrder,
   updateSalesOrderNotes, updateSalesOrderAddressesAndNotes, generateInvoiceNumber,
   addPayment, deletePayment, reverseLedgerPayment, releaseWithdrawalHold, closeOrderWithoutRefund, previewReturnExchange,
   type ReturnExchangeOffer, type ReturnExchangePreview, type SoDetail, type SoStatus,
@@ -58,6 +59,10 @@ import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditS
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
 import { SoFormDialog } from '../so-form'
+import { ShipParcelFields } from '@/components/sales/ship-parcel-fields'
+import { matchCarrier, orderTrackingEntries, parcelLabel } from '@/lib/domain/sales/shipment-display'
+import { COMPLETED_NOTICE, COMPLETED_ORDERS_HREF, completeHint } from '@/lib/domain/sales/complete-order-text'
+import { cloneRefusal } from '@/lib/domain/sales/clone-order'
 import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
@@ -1034,8 +1039,10 @@ const SHIPMENT_FLOW: Record<string, { label: string; target: string }> = {
 
 
 function ShipmentsPanel({
-  shipments, carriers, deliveryTrackingEnabled, orderId, orderStatus, awaitingPayment, onRefresh,
+  shipments, carriers, orderShippingService, deliveryTrackingEnabled, orderId, orderStatus, awaitingPayment, onRefresh,
 }: {
+  /** The order's shipping service, from which the Ship Parcel dialog preselects the carrier. */
+  orderShippingService: string | null
   /** An imported shop order with no payment recorded: the shipment actions are refused (server side too). */
   awaitingPayment: boolean
   shipments: ShipmentRow[]
@@ -1052,16 +1059,25 @@ function ShipmentsPanel({
   const [tracking, setTracking] = useState('')
   const [service, setService] = useState('')
   const [error, setError] = useState('')
+  const formatDateTime = useFormatDateTime()
+  const trackingRef = useRef<HTMLInputElement>(null)
+  // Set synchronously, so a second Enter or click before the next render cannot send the parcel twice.
+  const submittingRef = useRef(false)
   // o3d-2k5: the reopen can SUCCEED and still leave work outstanding (the re-allocation refused, or
   // did not complete). That is not an error and must not be shown as one — but it must be shown.
   const [warning, setWarning] = useState('')
 
   function handleAdvance(shipmentId: string, target: string) {
     if (target === 'SHIPPED') {
+      // A reopened parcel keeps its number and carrier; otherwise the carrier follows the order's shipping service.
+      const parcel = shipments.find((s) => s.id === shipmentId)
       setShipDialogId(shipmentId)
       setEditingShipmentId(null)
-      setTracking('')
-      setService('')
+      setTracking(parcel?.trackingNumber ?? '')
+      setService(parcel?.shippingService
+        ? (carriers.includes(parcel.shippingService) ? parcel.shippingService : '')
+        : matchCarrier(orderShippingService, carriers) ?? '')
+      setError('')
       return
     }
     setError('')
@@ -1073,19 +1089,20 @@ function ShipmentsPanel({
   }
 
   function handleShip(shipmentId: string) {
+    if (submittingRef.current) return
+    submittingRef.current = true
     setError('')
     startTransition(async () => {
-      const result = editingShipmentId === shipmentId
-        ? await updateShipmentTracking(shipmentId, {
-            trackingNumber: tracking || undefined,
-            shippingService: service || undefined,
-          })
-        : await updateShipmentStatus(shipmentId, 'SHIPPED', {
-            trackingNumber: tracking || undefined,
-            shippingService: service || undefined,
-          })
-      if (result.success) { setShipDialogId(null); setEditingShipmentId(null); onRefresh() }
-      else setError(result.error ?? 'Failed')
+      try {
+        const payload = { trackingNumber: tracking.trim() || undefined, shippingService: service || undefined }
+        const result = editingShipmentId === shipmentId
+          ? await updateShipmentTracking(shipmentId, payload)
+          : await updateShipmentStatus(shipmentId, 'SHIPPED', payload)
+        if (result.success) { setShipDialogId(null); setEditingShipmentId(null); onRefresh() }
+        else setError(result.error ?? 'Failed')
+      } finally {
+        submittingRef.current = false
+      }
     })
   }
 
@@ -1190,14 +1207,18 @@ function ShipmentsPanel({
           </Button>
         </div>
       )}
-      {shipments.map((s) => {
+      {shipments.map((s, index) => {
         // A cancelled order's shipments have no forward action: the transition is refused server-side.
         const nextAction = isCancelledOrder ? undefined : SHIPMENT_FLOW[s.status]
         return (
           <div key={s.id} className="rounded-md border overflow-x-auto">
-            <div className="px-4 py-2 bg-muted/50 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Truck className="h-4 w-4 text-muted-foreground" />
+            <div className="px-4 py-2 bg-muted/50 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Truck className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                <h3 className="text-sm font-semibold">{parcelLabel(index, shipments.length)}</h3>
+                {s.shippedAt && (
+                  <span className="text-xs text-muted-foreground">Shipped {formatDateTime(s.shippedAt, { day: 'numeric', month: 'short', year: 'numeric' })}, {formatDateTime(s.shippedAt, { hour: '2-digit', minute: '2-digit' })}</span>
+                )}
                 <span className="text-sm font-medium">Shipment from <span className="font-mono">{s.warehouseCode}</span></span>
                 <StatusBadge domain="shipment" status={s.status} size="sm" />
                 {s.trackingNumber && (() => {
@@ -1211,7 +1232,7 @@ function ShipmentsPanel({
                   )
                 })()}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {orderPackingSlipAvailable(orderStatus) && (
                   <Button
                     variant="outline"
@@ -1305,21 +1326,24 @@ function ShipmentsPanel({
       {/* Ship dialog */}
       {shipDialogId && (
         <Dialog open onOpenChange={() => {}}>
-          <DialogContent showCloseButton={false} className="max-w-md sm:max-w-md">
-            <DialogHeader><DialogTitle>{editingShipmentId === shipDialogId ? 'Edit Tracking' : 'Ship Parcel'}</DialogTitle></DialogHeader>
+          <DialogContent showCloseButton={false} className="max-w-md sm:max-w-md" initialFocus={trackingRef}>
+            <DialogHeader>
+              <DialogTitle>{editingShipmentId === shipDialogId ? 'Edit Tracking' : 'Ship Parcel'}</DialogTitle>
+              <p className="text-sm text-muted-foreground">{parcelLabel(shipments.findIndex((s) => s.id === shipDialogId), shipments.length)}</p>
+            </DialogHeader>
             <div className="space-y-4">
-              <div className="space-y-1.5">
-                <Label>Carrier</Label>
-                <select value={service} onChange={(e) => setService(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
-                  <option value="">Select carrier...</option>
-                  {carriers.map((c) => (<option key={c} value={c}>{c}</option>))}
-                </select>
-              </div>
-              <div className="space-y-1.5">
-                <Label>Tracking Number</Label>
-                <Input value={tracking} onChange={(e) => setTracking(e.target.value)} placeholder="Optional" className="h-9 text-sm font-mono" />
-              </div>
-              {error && <p className="text-sm text-destructive">{error}</p>}
+              <ShipParcelFields
+                editing={editingShipmentId === shipDialogId}
+                carriers={carriers}
+                carrier={service}
+                onCarrierChange={setService}
+                tracking={tracking}
+                onTrackingChange={setTracking}
+                savedTracking={shipments.find((s) => s.id === shipDialogId)?.trackingNumber ?? null}
+                trackingRef={trackingRef}
+                onEnter={() => handleShip(shipDialogId)}
+              />
+              {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => { setShipDialogId(null); setEditingShipmentId(null) }} disabled={isPending}>Cancel</Button>
@@ -1357,6 +1381,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   const [visibleCols, setVisibleCols] = useState<Set<OptCol>>(new Set())
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [justCompleted, setJustCompleted] = useState(false)
   const { promptReauth, stepUpDialog } = useStepUpReauth()
   /**
    * o3d-1vuv: a refusal from deletePayment, shown NEXT TO the receipt it refused rather than in the
@@ -1527,6 +1552,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   // has none — `cancelSalesOrderFulfillmentState` deletes them in the same transaction as the
   // cancel — but if one is there it blocks component-graph edits, it can no longer be advanced or
   // dispatched, and hiding it left the refusal naming a repair the operator could not reach.
+  const trackingEntries = orderTrackingEntries(shipments, so.trackingNumber, so.shippingService)
   const showShipments = ['ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED'].includes(so.status) && hasShipments
 
   const refreshAllocations = useCallback(() => {
@@ -1536,6 +1562,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
   function handleStatusChange(target: SoStatus) {
     setNotice('')
+    setJustCompleted(false)
     if (target === 'ALLOCATED') {
       setError('')
       startTransition(async () => {
@@ -1554,7 +1581,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
     setError('')
     startTransition(async () => {
       const result = await updateSalesOrderStatus(so.id, target)
-      if (result.success) router.refresh()
+      if (result.success) { setJustCompleted(target === 'COMPLETED'); router.refresh() }
       else setError(result.error ?? 'Failed')
     })
   }
@@ -1597,12 +1624,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
     })
   }
 
+  // Nothing is written here: the new order form opens pre-filled, and only saving it creates an order.
   function handleClone() {
-    startTransition(async () => {
-      const result = await cloneSalesOrder(so.id)
-      if (result.success && result.newId) { router.push(`/sales/${result.newId}`) }
-      else setError(result.error ?? 'Failed')
-    })
+    const refusal = cloneRefusal(so)
+    if (refusal) { setError(refusal); return }
+    router.push(`/sales?cloneFrom=${encodeURIComponent(so.id)}`)
   }
 
   function handleDelete() {
@@ -1895,6 +1921,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               onClick={() => handleStatusChange(a.target)}
               disabled={isPending || (so.awaitingPayment && AWAITING_PAYMENT_BLOCKED_TARGETS.includes(a.target))}
               title={so.awaitingPayment && AWAITING_PAYMENT_BLOCKED_TARGETS.includes(a.target) ? AWAITING_PAYMENT_HINT : undefined}
+              aria-describedby={a.target === 'COMPLETED' ? 'complete-order-hint' : undefined}
             >
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <a.icon className="h-4 w-4 mr-1" />}
               {a.label}
@@ -2058,9 +2085,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                 </DropdownMenuItem>
               )}
               {so.customerEmail && <DropdownMenuSeparator />}
-              <DropdownMenuItem onClick={handleClone} disabled={isPending}>
-                <Copy className="h-4 w-4 mr-1.5" />Clone
-              </DropdownMenuItem>
+              {hasPermission(currentUserRole, 'sales.create') && (
+                <DropdownMenuItem onClick={handleClone} disabled={isPending}>
+                  <Copy className="h-4 w-4 mr-1.5" />Clone
+                </DropdownMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -2090,6 +2119,14 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
       {error && <p className="text-sm text-destructive">{error}</p>}
       {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
+      {nextActions.some((a) => a.target === 'COMPLETED') && (
+        <p id="complete-order-hint" className="max-w-prose text-sm text-muted-foreground md:ml-auto md:text-right">{completeHint(deliveryTrackingEnabled)}</p>
+      )}
+      {justCompleted && (
+        <p role="status" className="rounded-md bg-success-soft px-3 py-2 text-sm text-success-ink">
+          {COMPLETED_NOTICE} <Link href={COMPLETED_ORDERS_HREF} className="font-medium underline">View completed orders</Link>
+        </p>
+      )}
       {/* o3d-1vuv: reverseLedgerPayment takes a FRESH session, so the step-up prompt has to be mounted. */}
       {stepUpDialog}
 
@@ -2141,14 +2178,26 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         </div>
         {so.expectedDelivery && <div><span className="text-muted-foreground">Expected Delivery</span><p className="font-medium">{formatDateTime(so.expectedDelivery, { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>}
         {so.salesRep && <div><span className="text-muted-foreground">Sales Rep</span><p className="font-medium">{so.salesRep}</p></div>}
-        {so.trackingNumber && <div><span className="text-muted-foreground">Tracking</span>{(() => {
-          const url = deliveryTrackingEnabled ? getTrackingUrl(so.shippingService, so.trackingNumber) : null
-          return url ? (
-            <a href={url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 font-medium font-mono text-xs text-primary hover:underline">
-              <ExternalLink className="h-3 w-3" />{so.trackingNumber}
-            </a>
-          ) : <p className="font-medium font-mono text-xs">{so.trackingNumber}</p>
-        })()}</div>}
+        {trackingEntries.length > 0 && (
+          <div>
+            <span className="text-muted-foreground">Tracking</span>
+            <ul className="space-y-0.5">
+              {trackingEntries.map((entry) => {
+                const url = deliveryTrackingEnabled ? getTrackingUrl(entry.carrier, entry.trackingNumber) : null
+                return (
+                  <li key={entry.trackingNumber} className="flex flex-wrap items-center gap-x-2 text-xs">
+                    {url ? (
+                      <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 break-all font-medium font-mono text-primary hover:underline">
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />{entry.trackingNumber}
+                      </a>
+                    ) : <span className="break-all font-medium font-mono">{entry.trackingNumber}</span>}
+                    {entry.parcel && <span className="text-muted-foreground">{entry.parcel}</span>}
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
         {so.shippedAt && <div><span className="text-muted-foreground">Shipped</span><p className="font-medium">{formatDateTime(so.shippedAt, { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>}
         {!so.costsHidden && <OrderCostFigures cogsText={so.cogsBase != null ? baseMoney(so.cogsBase) : '—'} marginPercent={so.profitMarginPercent} partlyShipped={so.partlyShipped === true} />}
         {so.notes && <div className="col-span-2"><span className="text-muted-foreground">Customer Notes</span><p className="mt-0.5 whitespace-pre-wrap">{so.notes}</p></div>}
@@ -2390,6 +2439,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         <ShipmentsPanel
           shipments={shipments}
           carriers={carriers}
+          orderShippingService={so.shippingService}
           deliveryTrackingEnabled={deliveryTrackingEnabled}
           orderId={so.id}
           orderStatus={so.status}

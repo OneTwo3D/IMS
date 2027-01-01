@@ -128,7 +128,7 @@ test('every writer of shopping_sync_logs is in the census', () => {
  * assigns a customer is updateSalesOrder (a draft or confirmed-order edit), which takes the same customer lock and refusal as create.
  */
 const CUSTOMER_LINK_CENSUS: Record<string, { writers: number; verdict: string }> = {
-  'app/actions/sales.ts': { writers: 3, verdict: 'refuses (createSalesOrder, updateSalesOrder, cloneSalesOrder)' },
+  'app/actions/sales.ts': { writers: 2, verdict: 'refuses (createSalesOrder, also when cloning, and updateSalesOrder)' },
   'lib/connectors/woocommerce/sync/order-import.ts': { writers: 1, verdict: 'unlinks (importWcOrder create transaction)' },
   // Not a link: it SETS customerId to null. An order erased while its customer stays live (another live order) is unlinked in the erasure's transaction.
   'lib/domain/erasure/erase-personal-data.ts': { writers: 1, verdict: 'unlinks (the erasure of an order whose customer stays live)' },
@@ -272,8 +272,8 @@ test('both manual order creators lock and re-read the customer inside the create
   const create = src.slice(start, start + 24000)
   assert.match(create, /lockCustomerForOrderLink\(tx, input\.customerId\)\s*return tx\.salesOrder\.create\(/)
   assert.match(create, /instanceof CustomerAnonymisedError\) return \{ success: false, error: e\.message \}/)
-  const clone = src.slice(src.indexOf('export async function cloneSalesOrder'))
-  assert.match(clone, /lockCustomerForOrderLink\(tx, so\.customerId\)\s*await lockSalesOrder\(tx, id\)[\s\S]*return tx\.salesOrder\.create\(/)
+  // A clone (the form pre-filled from an order) also locks the source order and refuses an erased one, before the create.
+  assert.match(create, /lockCustomerForOrderLink\(tx, input\.customerId\)\s*await lockSalesOrder\(tx, cloneSource\.id\)\s*const sourceNow[^\n]*\s*if \(sourceNow\?\.erasedAt\) throw new CustomerAnonymisedError[\s\S]*return tx\.salesOrder\.create\(/)
 })
 
 test('the held-invoice release reads the marker, builds the payload and inserts inside ONE order-locked transaction, with no after-the-fact scrub', () => {
