@@ -49,6 +49,8 @@ const IMS_NO_TAX_KIND_TO_LINE_KIND: Readonly<Record<string, ShadowLineKind>> = {
 
 /** The description the Xero connector gives the one untaxed line that makes a unitdp=4 document total what the order totals (write-path.ts `planXeroRoundingLine`). It is appended after the IMS lines, shipping and discount, so it is recognised by this. */
 export const ROUNDING_ADJUSTMENT_DESCRIPTION = 'Rounding adjustment'
+/** The same line taken back on a credit note (eu-vat-credit-note.ts). */
+export const ROUNDING_REVERSED_DESCRIPTION = `${ROUNDING_ADJUSTMENT_DESCRIPTION} reversed`
 
 type XeroLineItem = { Quantity?: unknown; UnitAmount?: unknown; DiscountAmount?: unknown; AccountCode?: unknown; TaxType?: unknown; Description?: unknown }
 

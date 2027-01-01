@@ -192,6 +192,7 @@ const JUSTIFIED: Record<string, { count: number; reason: string }> = {
   "lib/connectors/woocommerce/webhooks.ts::handleOrderWebhook": { count: 1, reason: "a webhook delivery or its inbox bookkeeping, not a cron run: the sender retries and the reconcile cron repairs; the failure is logged" },
   "lib/connectors/woocommerce/webhooks.ts::refuseNonBoundStoreDelivery": { count: 2, reason: "a webhook delivery or its inbox bookkeeping, not a cron run: the sender retries and the reconcile cron repairs; the failure is logged" },
   "lib/jobs/shopping/process-shopping-webhook-events.ts::staleClaim": { count: 1, reason: "a webhook delivery or its inbox bookkeeping, not a cron run: the sender retries and the reconcile cron repairs; the failure is logged" },
+  "lib/domain/invoice-documents/ims/after-posting.ts::makeImsCreditNoteAfterPosting": { count: 1, reason: "runs AFTER Xero has accepted the credit note and must not fail its follow-ups: the failure is written as a WARNING activity entry on the order, and the invoice_documents job takes the credit note up again (selected by when it was posted)" },
   "lib/accounting-fx-revaluation.ts::runArApFxRevaluation": { count: 1, reason: "best-effort logging or notice: a warning or audit write that failed must not decide the run; the state it describes is recorded elsewhere" },
   "lib/connectors/xero/tax-rate-drift-sweeper.ts::runXeroTaxRateDriftSweep": { count: 1, reason: "best-effort logging or notice: a warning or audit write that failed must not decide the run; the state it describes is recorded elsewhere" },
 }

@@ -24,7 +24,7 @@
  *    1 day, 7 days and then every 30 days (the fetch state's next time), and a changed one is promoted by the rule above.
  *  - FAIL CLOSED. The document is selected only from an unambiguous ledger answer (see claim-selection.ts), and a voided
  *    document is the customer's only on a cancelled order.
- *  - IMS'S OWN INVOICES (ims/source.ts). An invoice IMS makes itself is never taken from the ledger's PDF: the posted entry is read as data,
+ *  - IMS'S OWN DOCUMENTS (ims/source.ts). An invoice or credit note IMS makes itself is never taken from the ledger's PDF: the posted entry is read as data,
  *    compared with the order, and rendered by IMS (ims/prepare.ts). The lease, the promotion and the versioning are the same.
  *  - BOUNDED. A document the ledger does not hold yet is retried on a widening schedule; a missing one (or one it returns without
  *    a Type) is escalated after a long time and an ambiguous one at once. Neither is retried by the sweep again until
@@ -48,8 +48,8 @@ import { nextAttemptDelayMs, recheckDelayMs, shouldEscalateMissing } from './bac
 import { validateFetchedPdf } from './pdf-validate'
 import { otherOrdersHoldingInvoiceNumber } from './number-uniqueness'
 import { IMS_ORDER_EVIDENCE_SELECT, imsEvidenceFingerprint, orderEvidenceFingerprint, orderEvidenceKey } from './order-fingerprint'
-import { prepareImsInvoice, type ImsDocumentFacts, type LedgerTaxRatesRead } from './ims/prepare'
-import { resolveInvoicePdfSource } from './ims/source'
+import { prepareImsDocument, type ImsDocumentFacts, type LedgerTaxRatesRead } from './ims/prepare'
+import { resolveCreditNotePdfSource, resolveInvoicePdfSource } from './ims/source'
 import { invoiceDocumentResetRunning, tryShareResetLock } from './reset-lock'
 
 export type InvoiceDocumentKindName = 'INVOICE' | 'CREDIT_NOTE'
@@ -74,8 +74,9 @@ export type InvoiceDocumentDeps = {
   lookupCreditNoteClaims: (creditNoteNumber: string) => Promise<DocumentClaimsResult>
   downloadPdf: (kind: InvoiceDocumentKindName, documentId: string, connection?: RequiredXeroConnection) => Promise<DocumentDownloadResult>
   now: () => Date
-  /** For IMS-made invoices: the posted entry as data, and the rate of each ledger tax type. Without them such a document waits. */
+  /** For IMS-made invoices and credit notes: the posted entry as data, and the rate of each ledger tax type. Without them such a document waits. */
   readPostedInvoice?: (documentId: string) => Promise<PostedDocumentRead>
+  readPostedCreditNote?: (documentId: string) => Promise<PostedDocumentRead>
   readLedgerTaxRates?: () => Promise<LedgerTaxRatesRead>
   /** Calls left in the ledger's rolling day, or null when unknown. The sweep defers on-demand requests while it is low OR unknown (o3d-hvzdx). */
   dayCallsRemaining?: () => number | null | Promise<number | null>
@@ -88,7 +89,12 @@ export type EnsureInvoiceDocumentInput = {
   refundId?: string
   /** Ignore the per-document backoff (an operator asked). The ledger is still only asked once. */
   ignoreBackoff?: boolean
+  /** Looked at only in case IMS makes this PDF itself: where it does not, the ledger's PDF is not fetched. */
+  onlyImsMade?: boolean
 }
+
+/** The note on a fetch state that `onlyImsMade` found to be the ledger's: still PENDING, so that a ledger fetch that is wanted later runs. */
+export const LEFT_TO_LEDGER_NOTE = 'posted before IMS made credit note PDFs: its PDF is the ledger\'s'
 
 export type EnsureInvoiceDocumentOutcome =
   | { status: 'stored'; documentId: string; created: boolean }
@@ -253,6 +259,8 @@ async function ensureUnderLease(
   let evidenceSubject: EvidenceSubject
   let grossUnderivable: string | null = null
   let snapshotCreditNote: string | null = null
+  /** The ledger id IMS recorded for the refund's credit note. */
+  let creditNoteLedgerId: string | null = null
   const orderNumbers = [order.externalOrderNumber, order.orderNumber].flatMap((value) => (value ? [value] : []))
   if (input.kind === 'INVOICE') {
     number = order.invoiceNumber?.trim() || null
@@ -272,9 +280,10 @@ async function ensureUnderLease(
   } else {
     const refund = await db.salesOrderRefund.findUnique({
       where: { id: input.refundId!, deletedAt: null }, // a soft-deleted refund has no credit note to fetch
-      select: { orderId: true, creditNoteNumber: true, createdAt: true },
+      select: { orderId: true, creditNoteNumber: true, createdAt: true, accountingCreditNoteId: true, accountingCreditNoteConnector: true },
     })
     if (!refund || refund.orderId !== input.orderId) return { status: 'not-applicable', reason: 'the refund is not on this order' }
+    if (refund.accountingCreditNoteConnector === null || refund.accountingCreditNoteConnector === INVOICE_DOCUMENT_CONNECTOR) creditNoteLedgerId = refund.accountingCreditNoteId ?? null
     if (await refundPaymentHold(db, input.refundId!)) return { status: 'not-applicable', reason: 'the refund is waiting for its payment' }
     number = refund.creditNoteNumber?.trim() || null
     snapshotCreditNote = refund.creditNoteNumber ?? ''
@@ -305,8 +314,12 @@ async function ensureUnderLease(
     where: { orderId: input.orderId, kind: input.kind, refundId: input.refundId ?? null, supersededAt: null },
     select: { id: true, source: true, externalDocumentId: true, sha256: true, facts: true, evidenceKey: true, withdrawnAt: true, documentNumber: true },
   })
-  // Who makes this PDF. Credit notes are the ledger's.
-  let makesOwn = input.kind === 'INVOICE' && (await resolveInvoicePdfSource(input.orderId)) === 'IMS'
+  // Who makes this PDF.
+  const sourceOf = (ledgerDate?: string) => input.kind === 'INVOICE'
+    ? resolveInvoicePdfSource(input.orderId, { ledgerDate })
+    : resolveCreditNotePdfSource(input.orderId, input.refundId!, { ledgerDate })
+  let makesOwn = (await sourceOf()) === 'IMS'
+  const noun = input.kind === 'INVOICE' ? 'invoice' : 'credit note'
   // A document already stored is being RECHECKED: a failure or a wait leaves it in place and never escalates a "missing" document.
   const isRecheck = existingCurrent !== null
   const firstSeenAt = state?.createdAt ?? now
@@ -374,7 +387,7 @@ async function ensureUnderLease(
   // AN ERASED CUSTOMER (ims/prepare.ts): an issued IMS invoice is kept as it is, and none is ever made from the anonymised order.
   const erased = makesOwn && await orderIsErasedInTx(db, input.orderId)
   const refusedAfterErasure = async (): Promise<EnsureInvoiceDocumentOutcome> => {
-    const reason = `${label}: the customer's personal data was erased before IMS had made this invoice, so none is made from the anonymised order`
+    const reason = `${label}: the customer's personal data was erased before IMS had made this ${noun}, so none is made from the anonymised order`
     await recordState(input, subjectKey, token, { status: 'DONE', error: reason, nextAttemptAt: null, attempted: true }, now)
     if (state?.lastError !== reason) await escalate(input, reason, 'made')
     return { status: 'not-applicable', reason, final: true }
@@ -386,7 +399,7 @@ async function ensureUnderLease(
   let connection: RequiredXeroConnection | undefined
   let matched: string[] = ['ledger-id']
   // After an erasure the ledger's customer no longer matches the order's, so the entry already recorded on the version is read by its id.
-  const knownId = erased ? existingCurrent!.externalDocumentId : order.accountingInvoiceId
+  const knownId = erased ? existingCurrent!.externalDocumentId : input.kind === 'CREDIT_NOTE' ? creditNoteLedgerId : order.accountingInvoiceId
   if (makesOwn && knownId) {
     claim = { documentId: knownId, documentNumber: number, status: 'UNKNOWN' }
   } else {
@@ -414,8 +427,14 @@ async function ensureUnderLease(
     if (!evidence.ok) return evidence.conflict ? conflictNeedsAttention(`${label}: ${evidence.reason}`) : needsAttention(`${label}: ${evidence.reason}`)
     matched = evidence.matched
     connection = lookup.connection
-    // An invoice another system posted: its own date says whether IMS makes its PDF.
-    if (input.kind === 'INVOICE') makesOwn = (await resolveInvoicePdfSource(input.orderId, { ledgerDate: claim.dateString })) === 'IMS'
+    // A document another system posted: its own date says whether IMS makes its PDF.
+    const decided = await sourceOf(claim.dateString)
+    if (decided === 'UNDECIDED') return defer(`${label}: the ledger gives no date for it, so it cannot be told who makes its PDF`, 'waiting')
+    makesOwn = decided === 'IMS'
+  }
+  if (input.onlyImsMade && !makesOwn) {
+    await recordState(input, subjectKey, token, { status: 'PENDING', error: LEFT_TO_LEDGER_NOTE, nextAttemptAt: null, attempted: true }, now)
+    return { status: 'not-applicable', reason: LEFT_TO_LEDGER_NOTE }
   }
 
   let bytes: Buffer
@@ -428,8 +447,9 @@ async function ensureUnderLease(
   let keptAfterErasure = false
 
   if (makesOwn) {
-    if (!deps.readPostedInvoice || !deps.readLedgerTaxRates) return defer(`${label}: IMS cannot read the posted entry here`, 'failed')
-    const read = await deps.readPostedInvoice(claim.documentId)
+    const readPosted = input.kind === 'INVOICE' ? deps.readPostedInvoice : deps.readPostedCreditNote
+    if (!readPosted || !deps.readLedgerTaxRates) return defer(`${label}: IMS cannot read the posted entry here`, 'failed')
+    const read = await readPosted(claim.documentId)
     if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
     if (!read.ok) return defer(`${label}: ${read.error}`, 'failed', read.stop === true)
     if (connection && (read.connection?.tenantId !== connection.tenantId || (read.connection?.connectionGeneration ?? null) !== connection.connectionGeneration)) {
@@ -441,7 +461,7 @@ async function ensureUnderLease(
       if ((ledgerStatus === 'VOIDED' || ledgerStatus === 'DELETED') && isRecheck) {
         await withdrawStored('invoice_document_withdrawn', `The ledger ${ledgerStatus === 'VOIDED' ? 'voided' : 'deleted'} ${label}: the stored PDF is no longer shown to the customer`)
       }
-      return defer(`${label}: the ledger entry is ${ledgerStatus}, so no invoice is made from it`, 'waiting')
+      return defer(`${label}: the ledger entry is ${ledgerStatus}, so no ${noun} is made from it`, 'waiting')
     }
     const current = existingCurrent?.source === 'IMS'
       ? {
@@ -451,7 +471,7 @@ async function ensureUnderLease(
           fileIntact: await storedFileIntact(input.orderId, existingCurrent.sha256),
         }
       : null
-    const prepared = await prepareImsInvoice({ orderId: input.orderId, document: read.document, current, readRates: deps.readLedgerTaxRates })
+    const prepared = await prepareImsDocument({ orderId: input.orderId, refundId: input.kind === 'CREDIT_NOTE' ? input.refundId : undefined, document: read.document, current, readRates: deps.readLedgerTaxRates })
     if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
     if (prepared.kind === 'erased-without-document') return refusedAfterErasure()
     if (prepared.kind === 'wait') return defer(`${label}: ${prepared.reason}`, 'waiting')
@@ -623,10 +643,10 @@ async function ensureUnderLease(
       level: 'INFO',
       description: isRecheck
         ? own
-          ? `IMS made a new version of the invoice PDF for ${label} and kept the previous one`
+          ? `IMS made a new version of the ${noun} PDF for ${label} and kept the previous one`
           : `The ledger amended the ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} for ${label}: stored the new version and kept the previous one`
         : own
-          ? `IMS made the invoice PDF for ${label} from the posted entry`
+          ? `IMS made the ${noun} PDF for ${label} from the posted entry`
           : `Stored the ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} PDF for ${label} from the ledger`,
       metadata: { kind: input.kind, refundId: input.refundId ?? null, externalDocumentId: claim.documentId, sha256: validation.sha256, byteSize: validation.byteSize, evidence: matched },
       resolveUser: false,

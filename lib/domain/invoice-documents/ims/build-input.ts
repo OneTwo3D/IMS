@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto'
 
 import { Prisma } from '@/app/generated/prisma/client'
+import { ROUNDING_ADJUSTMENT_DESCRIPTION, ROUNDING_REVERSED_DESCRIPTION } from '@/lib/domain/accounting/eu-vat-shadow-compare'
 import type { CustomerDocumentInput, DocumentLine, DocumentParty } from '@/lib/domain/customer-documents/model'
 import { buildCustomerDocument } from '@/lib/domain/customer-documents/model'
 import type { VatCase } from '@/lib/domain/customer-documents/vat-wording'
@@ -21,17 +22,23 @@ export type ImsDocumentOrder = {
   orderNumber: string
   language: string | null
   currency: string
-  /** The gross the ledger entry must state, and its VAT. */
+  /** The gross the ledger entry must state, and its VAT (an invoice) or what it states without VAT, rounding lines apart (a credit note). */
   expectedGross: string
-  expectedVat: string
+  expectedVat?: string
+  expectedNet?: string | null
   customerName: string | null
   customerVatNumber: string | null
   paid: boolean
   billingAddress: unknown
   shippingAddress: unknown
   lines: { sku: string | null; description: string; customerDescription: string | null }[]
-  /** The regime stamp: 'IOSS', 'VOEC', 'DDP' or null, with the account of the one VAT line and the zero-rated type goods post on. */
-  scheme: { regime: string; vatAccount: string; postingTaxType: string } | null
+  /** The regime stamp: 'IOSS', 'VOEC', 'DDP' or null, with the account of the one VAT line and the zero-rated type goods post on. `rate` is used where that line names none. */
+  scheme: { regime: string; vatAccount: string; postingTaxType: string; rate?: string | null } | null
+  /**
+   * CREDIT NOTE ONLY. The refund's lines. A posted line is then named by the ORDER line of the refund line that carries its text, or by its kind,
+   * and never by its own text: a person may have typed that, or it may be the reason of the refund.
+   */
+  refundLines?: { description: string; lineKind: string | null; orderLine: { sku: string | null; description: string; customerDescription: string | null } | null }[]
 }
 
 export type ImsDocumentContext = {
@@ -43,6 +50,8 @@ export type ImsDocumentContext = {
   ratesByTaxType: ReadonlyMap<string, string>
   /** The ledger type a reverse-charged line posts on, when one is configured. */
   reverseChargeTaxType: string | null
+  /** The accounts a rounding line posts on, where any is known. */
+  roundingAccounts?: ReadonlySet<string>
 }
 
 export type ImsDocumentBuild = { ok: true; input: CustomerDocumentInput } | { ok: false; reason: string }
@@ -87,7 +96,7 @@ function isSchemeVatLine(line: PostedLedgerLine, scheme: NonNullable<ImsDocument
  * it is: VAT at the destination rate named on that line, shared over the goods lines.
  */
 function shareSchemeVat(lines: Figures[], vatLine: PostedLedgerLine, scheme: NonNullable<ImsDocumentOrder['scheme']>): string | null {
-  const percent = /(\d+(?:\.\d+)?)\s*%\s*$/.exec(vatLine.description.trim())?.[1]
+  const percent = /(\d+(?:\.\d+)?)\s*%\s*$/.exec(vatLine.description.trim())?.[1] ?? (scheme.rate ? toDecimal(scheme.rate).mul(100).toFixed() : null)
   if (!percent) return `the ${scheme.regime} VAT line names no single rate ("${vatLine.description}"), so its VAT cannot be shown per line`
   const rate = toDecimal(percent).div(100)
   const collected = toDecimal(vatLine.lineAmount)
@@ -115,6 +124,40 @@ function vatCaseOf(order: ImsDocumentOrder, doc: PostedLedgerDocument, context: 
   if (!vat.isZero()) return 'uk'
   if (isEuDestination(destination)) return clean(order.customerVatNumber) ? 'eu-business' : 'export'
   return isExportDestination(destination) ? 'export' : 'uk'
+}
+
+/** The amounts without VAT that are not a rounding line: what IMS's own net figure is compared with. */
+export function netApartFromRounding(lines: DocumentLine[]): Decimal {
+  return lines.reduce((sum, line) => (line.kind === 'rounding' ? sum : sum.add(toDecimal(line.net))), ZERO())
+}
+
+/** Rounding per line: half a minor unit each, and never less than the tolerance of one figure. */
+export function netTolerance(lineCount: number): number {
+  return Math.max(FIGURE_TOLERANCE, 0.005 * lineCount)
+}
+
+type CreditLineName = { kind: NonNullable<DocumentLine['kind']>; description?: string; sku?: string | null }
+
+/** The one untaxed line the ledger writer adds, or takes back, to make a document total: its exact text and shape, never a look-alike name. */
+function isRoundingLine(line: PostedLedgerLine, accounts: ReadonlySet<string> | undefined): boolean {
+  const text = clean(line.description)
+  return (text === ROUNDING_ADJUSTMENT_DESCRIPTION || text === ROUNDING_REVERSED_DESCRIPTION)
+    && !clean(line.itemCode) && line.taxType.trim().toUpperCase() === 'NONE' && toDecimal(line.taxAmount).isZero()
+    && (!accounts?.size || accounts.has(line.accountCode.trim()))
+}
+
+/**
+ * A posted credit note line as the customer reads it, from the refund line that carries the same text (see ImsDocumentOrder.refundLines).
+ * A refund line comes first: only a line none accounts for can be the writer's rounding.
+ */
+function creditLineName(text: string, rounding: boolean, refundLines: NonNullable<ImsDocumentOrder['refundLines']>): CreditLineName {
+  const names = refundLines.filter((line) => (clean(line.description) || 'Refund line') === text).map((line): CreditLineName => {
+    if (line.lineKind === 'shipping') return { kind: 'delivery' }
+    if (line.lineKind === 'discount') return { kind: 'discount' }
+    return line.orderLine ? { kind: 'item', description: customerLineText(line.orderLine), sku: clean(line.orderLine.sku) || null } : { kind: 'adjustment' }
+  })
+  if (names.length === 0 && rounding) return { kind: 'rounding' }
+  return names.length > 0 && names.every((name) => JSON.stringify(name) === JSON.stringify(names[0])) ? names[0]! : { kind: 'adjustment' }
 }
 
 /** Who the document is to: the only part of an issued document, with its language, that a later correction of the order may change. */
@@ -166,7 +209,7 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
   const total = toDecimal(doc.total)
   const totalVat = toDecimal(doc.totalTax).add(schemeVat)
   if (!close(total, toDecimal(order.expectedGross))) return refuse(`the ledger entry totals ${total.toFixed(2)} and IMS has ${toDecimal(order.expectedGross).toFixed(2)}`)
-  if (!close(totalVat, toDecimal(order.expectedVat))) return refuse(`the ledger entry states VAT of ${totalVat.toFixed(2)} and IMS has ${toDecimal(order.expectedVat).toFixed(2)}`)
+  if (order.expectedVat !== undefined && !close(totalVat, toDecimal(order.expectedVat))) return refuse(`the ledger entry states VAT of ${totalVat.toFixed(2)} and IMS has ${toDecimal(order.expectedVat).toFixed(2)}`)
 
   for (const figure of goods) {
     if (figure.rate !== null) continue
@@ -192,16 +235,19 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
   const lines: DocumentLine[] = goods.map(({ line, net, vat, rate }) => {
     const item = clean(line.itemCode)
     const description = clean(line.description)
+    const rounding = isRoundingLine(line, context.roundingAccounts)
     const kind: DocumentLine['kind'] = !item && description === 'Shipping' ? 'delivery'
       : !item && description === 'Order discount' ? 'discount'
-      : !item && /^rounding/i.test(description) ? 'rounding'
+      : rounding ? 'rounding'
       : 'item'
     const texts = item ? wording.get(item) : undefined
+    const credit = order.refundLines ? creditLineName(description, rounding, order.refundLines) : null
     const quantity = toDecimal(line.quantity)
-    const priced = kind === 'item' && !quantity.isZero()
+    const priced = (credit?.kind ?? kind) === 'item' && !quantity.isZero()
     return {
       kind,
       ...(kind === 'item' ? { description: texts?.size === 1 ? [...texts][0] : description, sku: item || null } : {}),
+      ...(credit ? { kind: credit.kind, description: credit.description, sku: credit.sku } : {}),
       quantity: priced ? quantity.toFixed() : null,
       unitPrice: priced ? cents(net.div(quantity)).toFixed(2) : null,
       vatRate: rate,
@@ -210,6 +256,10 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
       gross: net.add(vat).toFixed(2),
     }
   })
+
+  if (order.expectedNet != null && netApartFromRounding(lines).sub(toDecimal(order.expectedNet)).abs().gt(netTolerance(lines.length))) {
+    return refuse(`the ledger entry states ${netApartFromRounding(lines).toFixed(2)} without VAT and the IMS refund ${toDecimal(order.expectedNet).toFixed(2)}`)
+  }
 
   const destination = address(order.shippingAddress).country || address(order.billingAddress).country || 'GB'
   const vatCase = vatCaseOf(order, doc, context, destination, totalVat)

@@ -103,7 +103,7 @@ The formal tax document tied to a sales order. Invoices can be generated manuall
 The reverse of an invoice — issued when a refund is processed. Credit notes have their own number sequence and link back to the original invoice and refund.
 
 **Shop refund record**
-What the shop stated about a refund IMS cannot book (an order sent before IMS started, or one held only as history): dates, amount, SKUs, names and quantities. Read-only, with no customer details and no stock or money effect. See [Returns](returns.md#refunds-of-orders-sent-before-ims-started).
+What the shop stated about a refund IMS cannot book (an order sent before IMS started, or one held only as history): dates, amount, SKUs, names and quantities. With no customer details. Reading it has no stock or money effect; with the guided booking on, goods that came back are booked in from it. See [Returns](returns.md#refunds-of-orders-sent-before-ims-started).
 
 **Refund**
 A workflow that returns money to the customer and optionally restocks goods. Refunds can be line-level (partial) or full-order. For shipped items, the system creates COGS reversal entries and adds the returned stock back to a configured return warehouse.

@@ -71,12 +71,21 @@ test('CENSUS 2: every place a STORED invoice PDF is served is the accounting sys
     'lib/connectors/woocommerce/sync/invoice-document-jobs.ts', 'lib/connectors/woocommerce/sync/invoice-document.ts',
     'lib/domain/invoice-documents/current-document.ts', 'lib/invoice-pdf.ts', 'lib/order-email.ts',
   ].sort(), 'a new place serves a stored invoice PDF: classify it')
-  // A stored CREDIT NOTE is the ledger's own document for one refund (it states the refund's credit, never an order total, so the
-  // store-credit rule for invoices does not apply). It is read by the customer credit note route and attached to the refund e-mail
-  // (lib/order-email.ts), both through the one reader and only for a paid refund.
+  // A stored CREDIT NOTE states one refund's credit, never an order total, so the store-credit rule for invoices does not apply to the
+  // ledger's own document. One IMS MAKES ITSELF is not the ledger's, and is kept from a credit or review order twice over: none is
+  // rendered for such an order (ims/prepare.ts refuses before anything is drawn), and a stored one is withheld by the one reader as soon
+  // as the order's store credit or its assessment changes (both are in the fingerprint the reader compares). Proved against a database in
+  // tests/db/ims-credit-note-document.test.ts. It is read by the customer credit note route, attached to the refund e-mail
+  // (lib/order-email.ts) and shown to staff (app/api/credit-note/[id]), all through that reader and only for a paid refund.
   const creditNoteReaders = grepFiles('(loadCurrentCreditNotePdf|loadCreditNotePdf)\\(')
   precondition('stored credit note servers', { files: creditNoteReaders })
-  assert.deepEqual(creditNoteReaders, ['app/api/shopping/[connector]/credit-note-pdf/route.ts', 'lib/domain/invoice-documents/current-document.ts', 'lib/order-email.ts'].sort(), 'a new place serves a stored credit note PDF: classify it')
+  assert.deepEqual(creditNoteReaders, ['app/api/credit-note/[id]/route.ts', 'app/api/shopping/[connector]/credit-note-pdf/route.ts', 'lib/domain/invoice-documents/current-document.ts', 'lib/order-email.ts'].sort(), 'a new place serves a stored credit note PDF: classify it')
+  const prepare = read('lib/domain/invoice-documents/ims/prepare.ts')
+  const refusal = prepare.indexOf('if (storeCreditBlock(order)) return')
+  assert.ok(refusal > 0 && refusal < prepare.indexOf('renderCustomerDocumentPdf(input'), 'IMS renders no document for a credit or review order')
+  assert.ok(read('lib/domain/invoice-documents/current-document.ts').includes("if (await orderChangedSince(orderId, current, refund.creditNoteNumber ?? ''))"), 'the reader withholds a note once the order has moved on')
+  const fingerprint = read('lib/domain/invoice-documents/order-fingerprint.ts')
+  assert.ok(fingerprint.includes('String(order.storeCreditForeign)') && fingerprint.includes('order.storeCreditAssessment ?? null'), 'store credit is part of what a stored document is judged against')
   // Stored PDFs are written only by the Xero INVOICE_PDF follow-up (saveInvoicePdf), which never runs for a credit order.
   assert.ok(read('lib/connectors/xero/sync-processor.ts').includes('saveInvoicePdf'))
 

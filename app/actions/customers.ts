@@ -21,6 +21,7 @@ import {
   runCsvImportMutation,
   type CsvImportActionResult,
 } from '@/lib/csv-import'
+import { INVALID_CUSTOMER_EMAIL_ERROR, isAcceptableCustomerEmail } from '@/lib/customers/email'
 
 const ANONYMISED_CUSTOMER_REFUSAL = 'This customer has been anonymised and cannot be changed'
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024
@@ -287,10 +288,58 @@ export async function getCustomerDetail(id: string): Promise<CustomerDetail | nu
   }
 }
 
+/** A CHANGED email must be well formed. One stored before this check (an import, the shop) may be saved again unchanged with other edits. */
+async function changesToInvalidEmail(customerId: string, { email: next }: Partial<CustomerInput>): Promise<boolean> {
+  if (next === undefined || isAcceptableCustomerEmail(next)) return false
+  const stored = await db.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+  return textKey(stored?.email) !== textKey(next)
+}
+
+export type CustomerDuplicate = { id: string; fullName: string; company: string | null; matchedOn: 'email' | 'name-and-postcode' }
+
+const postcodeKey = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, '').toUpperCase()
+const textKey = (value: string | null | undefined) => (value ?? '').trim().toLowerCase()
+
+/**
+ * Existing customers that look like the one about to be typed in: the same email, or the same name and a shared postcode. A WARNING for the
+ * customer form only: nothing here blocks a create, and imports and the shop sync do not call it.
+ */
+export async function findCustomerDuplicates(input: CustomerInput): Promise<CustomerDuplicate[]> {
+  await requirePermission('sales.create')
+  const email = textKey(input.email)
+  const firstName = (input.firstName ?? '').trim()
+  const lastName = (input.lastName ?? '').trim()
+  const postcodes = new Set([input.billingAddress?.postcode, input.shippingAddress?.postcode].map(postcodeKey).filter(Boolean))
+  const byName = firstName !== '' && postcodes.size > 0
+  if (!email && !byName) return []
+  const rows = await db.customer.findMany({
+    where: {
+      archived: { not: true },
+      gdprAnonymisedAt: null,
+      OR: [
+        ...(email ? [{ email: { equals: email, mode: 'insensitive' as const } }] : []),
+        ...(byName ? [{ firstName: { equals: firstName, mode: 'insensitive' as const }, lastName: { equals: lastName, mode: 'insensitive' as const } }] : []),
+      ],
+    },
+    select: { id: true, firstName: true, lastName: true, email: true, company: true, billingAddress: true, shippingAddress: true },
+    orderBy: { createdAt: 'asc' },
+    take: 200,
+  })
+  // Compared again here: a case-insensitive equals is an ILIKE, where "_" in an address is a wildcard.
+  return rows.flatMap((row): CustomerDuplicate[] => {
+    const sameEmail = email !== '' && textKey(row.email) === email
+    const samePostcode = [row.billingAddress, row.shippingAddress].some((a) => postcodes.has(postcodeKey((a as AddressData | null)?.postcode)))
+    const sameName = byName && textKey(row.firstName) === textKey(firstName) && textKey(row.lastName) === textKey(lastName) && samePostcode
+    if (!sameEmail && !sameName) return []
+    return [{ id: row.id, fullName: [row.firstName, row.lastName].filter(Boolean).join(' '), company: row.company, matchedOn: sameEmail ? 'email' : 'name-and-postcode' }]
+  }).slice(0, 5)
+}
+
 export async function createCustomer(input: CustomerInput): Promise<{ success: boolean; customer?: CustomerRow; error?: string }> {
   const session = await requirePermission('sales.create')
   try {
     if (!input.firstName?.trim()) return { success: false, error: 'First name is required' }
+    if (!isAcceptableCustomerEmail(input.email ?? '')) return { success: false, error: INVALID_CUSTOMER_EMAIL_ERROR }
     // THE ROW AND ITS NAME-BEARING ACTIVITY RECORD COMMIT TOGETHER: an erasure that follows either finds both, and one that is
     // already running holds the customer lock this create has not yet been able to take (the row is new, so there is no race).
     const c = await db.$transaction(async (tx) => {
@@ -298,7 +347,7 @@ export async function createCustomer(input: CustomerInput): Promise<{ success: b
       data: {
         firstName: input.firstName,
         lastName: input.lastName || '',
-        email: input.email || null,
+        email: input.email?.trim() || null,
         phone: input.phone || null,
         company: input.company || null,
         taxNumber: input.taxNumber || null,
@@ -323,6 +372,7 @@ export async function createCustomer(input: CustomerInput): Promise<{ success: b
 export async function updateCustomer(id: string, input: Partial<CustomerInput> & { active?: boolean }): Promise<{ success: boolean; error?: string }> {
   const session = await requirePermission('sales.create')
   try {
+    if (await changesToInvalidEmail(id, input)) return { success: false, error: INVALID_CUSTOMER_EMAIL_ERROR }
     // CONDITIONAL WRITE: an anonymised customer is never written to, and the condition is part of the statement, so a
     // read that went stale between the page load and this save cannot slip through.
     // THE CONDITIONAL UPDATE AND THE NAME-BEARING ACTIVITY ROW COMMIT TOGETHER. The update takes the customer row lock and holds

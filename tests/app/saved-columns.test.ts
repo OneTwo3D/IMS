@@ -30,7 +30,7 @@ mock.module('@/components/providers/timezone-provider', {
   namedExports: { useFormatDateTime: () => (iso: string) => iso },
 })
 mock.module('@/app/actions/customers', {
-  namedExports: { createCustomer: async () => ({}), updateCustomer: async () => ({}), importContactsCsv: async () => ({}), anonymiseCustomer: async () => ({}) },
+  namedExports: { createCustomer: async () => ({}), updateCustomer: async () => ({}), findCustomerDuplicates: async () => [], importContactsCsv: async () => ({}), anonymiseCustomer: async () => ({}) },
 })
 mock.module('@/app/actions/products', { namedExports: { bulkDeleteProducts: async () => ({}), bulkDeactivateProducts: async () => ({}) } })
 mock.module('@/components/inventory/product-csv-edit-dialog', { namedExports: { ProductCsvEditDialog: () => null } })

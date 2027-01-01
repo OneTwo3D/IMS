@@ -30,13 +30,21 @@ type Props = {
   canEditPrices: boolean
   /** The list page's URL parameters: "Export CSV" exports the list as filtered. */
   listParams: Record<string, string | undefined>
+  /** The URL asks for the Add Product dialog. */
+  openCreate?: boolean
 }
 
-export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, canEditPrices, listParams }: Props) {
+export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, canEditPrices, listParams, openCreate = false }: Props) {
   const exportHref = productExportHref(listParams)
   const hsReview = hsReviewButton(hsReviewCount)
   const router = useRouter()
   const [showCreate, setShowCreate] = useState(false)
+
+  function closeCreate() {
+    setShowCreate(false)
+    // Drop the parameter, or the dialog would stay open.
+    if (openCreate) router.replace('/inventory')
+  }
 
   return (
     <>
@@ -106,14 +114,14 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
           </DropdownMenu>
         </div>
       </div>
-      {showCreate && (
+      {(showCreate || openCreate) && (
         <ProductForm
           action={createProduct}
           variableProducts={variableProducts}
           stockUnitOptions={stockUnitOptions}
           productCategories={productCategories}
           supplierOptions={supplierOptions}
-          onClose={() => setShowCreate(false)}
+          onClose={closeCreate}
           title="New Product"
           canEditPrices={canEditPrices}
         />

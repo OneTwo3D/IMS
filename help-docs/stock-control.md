@@ -61,6 +61,8 @@ The adjustments CSV export gains a `reason` column while the setting is on, so a
 
 ### Adjustment Reasons
 
+The **Add reasons** and **Settings > Inventory** links in the adjustment forms open **Settings > Inventory** at **Stock Adjustment Reasons**.
+
 When adjustment reasons are configured, a single adjustment requires one (a bulk line can be saved without). With none configured the form shows a free-text **Reason / Note** box instead. Common reasons include:
 
 - Stocktake correction
@@ -73,7 +75,7 @@ Adjustment reasons are **configurable in Settings**. You can add, rename, or rem
 
 ### Xero Account Mapping
 
-Each adjustment reason can be mapped to a Xero account. When adjustments are synced to Xero, the mapped account is used for the journal entry, ensuring your accounting records stay accurate. A reason may use the cost of goods sold (COGS) account: IMS then also records the amount in its COGS sub-ledger, so the nightly COGS check agrees with Xero.
+Each adjustment reason can be mapped to a Xero account. When adjustments are synced to Xero, the mapped account is used for the journal entry, ensuring your accounting records stay accurate. A reason may use the cost of goods sold (COGS) account: IMS then also records the amount in its COGS sub-ledger, so the nightly COGS check agrees with Xero. The guided booking of a refund of an order sent before IMS started needs such a reason, named **Return of an order sent before IMS** (see [Returns](returns.md#booking-the-goods-from-the-task-guided-booking-off-by-default)).
 
 
 ## Stock Counts (Stocktakes)

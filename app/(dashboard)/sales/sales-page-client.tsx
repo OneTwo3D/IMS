@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { useRouter } from 'next/navigation'
 import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { SoListResult } from '@/app/actions/sales'
@@ -30,11 +31,20 @@ type Props = {
   users: UserOption[]
   currentUserName: string
   companyHomeCountry?: string | null
+  /** From the customer page's "New order": open the order form with this customer chosen. */
+  newOrderFor?: string
 }
 
-export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns }: Props) {
+export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns, newOrderFor }: Props) {
   const baseCurrency = useBaseCurrency()
-  const [showCreate, setShowCreate] = useState(false)
+  const router = useRouter()
+  const [showCreate, setShowCreate] = useState(newOrderFor !== undefined)
+
+  function closeCreate() {
+    setShowCreate(false)
+    // Drop the parameter, so a reload or "New Order" starts empty.
+    if (newOrderFor !== undefined) router.replace('/sales')
+  }
 
   const currencySymbols: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
   const currencyPositions: Record<string, 'PREFIX' | 'POSTFIX'> = { [baseCurrency.code]: baseCurrency.symbolPosition }
@@ -64,7 +74,8 @@ export function SalesPageClient({ list, warehouses, currencies, taxRates, custom
           users={users}
           currentUserName={currentUserName}
           companyHomeCountry={companyHomeCountry}
-          onClose={() => setShowCreate(false)}
+          initialCustomerId={newOrderFor}
+          onClose={closeCreate}
         />
       )}
     </div>

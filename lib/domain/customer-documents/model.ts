@@ -18,8 +18,8 @@ export type DocumentParty = {
 }
 
 export type DocumentLine = {
-  /** A product line's own wording (already the customer's). Delivery, discount and rounding lines are named by the document. */
-  kind?: 'item' | 'delivery' | 'discount' | 'rounding'
+  /** A product line's own wording (already the customer's). Delivery, discount, rounding and other lines are named by the document. */
+  kind?: 'item' | 'delivery' | 'discount' | 'rounding' | 'adjustment'
   description?: string
   sku?: string | null
   quantity?: string | null

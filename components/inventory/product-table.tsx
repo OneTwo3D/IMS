@@ -383,9 +383,11 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
         {products.length === 0 ? (
           <div className="rounded-lg border border-border bg-card px-4 py-10 text-center text-muted-foreground">
             No products found.{' '}
-            <Link href="/inventory/new" className="text-primary underline underline-offset-2">
-              Add one
-            </Link>
+            {canEdit && (
+              <Link href="/inventory?create=1" className="text-primary underline underline-offset-2">
+                Add one
+              </Link>
+            )}
           </div>
         ) : (
           products.map((p) => (
@@ -514,9 +516,11 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
               <TableRow>
                 <TableCell colSpan={visibleCols.length + (shopStatus ? 3 : 2)} className="text-center text-muted-foreground py-10">
                   No products found.{' '}
-                  <Link href="/inventory/new" className="text-primary underline underline-offset-2">
-                    Add one
-                  </Link>
+                  {canEdit && (
+                    <Link href="/inventory?create=1" className="text-primary underline underline-offset-2">
+                      Add one
+                    </Link>
+                  )}
                 </TableCell>
               </TableRow>
             ) : (

@@ -4,9 +4,12 @@ import { useEffect, useState, useTransition } from 'react'
 import { getErasureResumeListsAction } from '@/app/actions/customer-identity'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { ShieldAlert, Mail, Phone, Building2, FileText, MapPin, Loader2 } from 'lucide-react'
+import { ShieldAlert, Mail, Phone, Building2, FileText, MapPin, Loader2, Pencil, Plus, Ellipsis } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { buttonVariants } from '@/components/ui/button-variants'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { CustomerFormDialog } from '../customer-form-dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -135,14 +138,15 @@ function GdprDialog({ customer, clusterMembers: allMembers, resumeLists: pageLis
   )
 }
 
-type Props = { customer: CustomerDetail; clusterMembers?: ClusterMemberView[]; /** What an open erasure of this person will and will not erase; null when none is open. */ resumeLists?: ResumeLists | null }
+type Props = { customer: CustomerDetail; clusterMembers?: ClusterMemberView[]; /** What an open erasure of this person will and will not erase; null when none is open. */ resumeLists?: ResumeLists | null; /** The user holds sales.create: offer Edit and New order. */ canEdit?: boolean }
 
-export function CustomerDetailClient({ customer, clusterMembers = [], resumeLists = null }: Props) {
+export function CustomerDetailClient({ customer, clusterMembers = [], resumeLists = null, canEdit = false }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' })
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   const [showGdpr, setShowGdpr] = useState(false)
+  const [editing, setEditing] = useState(false)
 
   const currentYear = new Date().getFullYear()
   const recentYears = [currentYear, currentYear - 1, currentYear - 2].map(String)
@@ -153,13 +157,32 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Contact details */}
         <Card className="p-5 lg:col-span-2">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <h2 className="text-sm font-semibold">Contact Details</h2>
             {!customer.gdprAnonymisedAt && (
-              <Button variant="outline" size="sm" className="h-7 text-xs text-destructive border-destructive/30 hover:bg-destructive/10" onClick={() => setShowGdpr(true)}>
-                <ShieldAlert className="h-3.5 w-3.5 mr-1" />
-                GDPR Anonymise
-              </Button>
+              <div className="flex items-center gap-2">
+                {canEdit && (
+                  <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setEditing(true)}>
+                    <Pencil className="h-3.5 w-3.5 mr-1" />Edit
+                  </Button>
+                )}
+                {/* An order can only be started for an active customer: the order form does not offer the others. */}
+                {canEdit && customer.active && (
+                  <Link href={`/sales?newOrderFor=${customer.id}`} className={buttonVariants({ size: 'sm', className: 'h-7 text-xs' })}>
+                    <Plus className="h-3.5 w-3.5 mr-1" />New order
+                  </Link>
+                )}
+                <DropdownMenu>
+                  <DropdownMenuTrigger render={<Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="More actions" />}>
+                    <Ellipsis className="h-4 w-4" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-52">
+                    <DropdownMenuItem className="text-destructive" onClick={() => setShowGdpr(true)}>
+                      <ShieldAlert className="h-3.5 w-3.5 mr-2" />GDPR Anonymise
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
             )}
           </div>
           {customer.gdprAnonymisedAt && (
@@ -172,13 +195,13 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
             {customer.email && (
               <div className="flex items-center gap-2 text-muted-foreground">
                 <Mail className="h-3.5 w-3.5 shrink-0" />
-                <span>{customer.email}</span>
+                <a href={`mailto:${customer.email}`} className="text-primary underline underline-offset-2 break-all">{customer.email}</a>
               </div>
             )}
             {customer.phone && (
               <div className="flex items-center gap-2 text-muted-foreground">
                 <Phone className="h-3.5 w-3.5 shrink-0" />
-                <span>{customer.phone}</span>
+                <a href={`tel:${customer.phone.replace(/\s+/g, '')}`} className="text-primary underline underline-offset-2">{customer.phone}</a>
               </div>
             )}
             {customer.company && (
@@ -193,12 +216,14 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
                 <span className="font-mono">{customer.taxNumber}</span>
               </div>
             )}
-            {customer.billingAddress && (
-              <div className="flex items-start gap-2 text-muted-foreground sm:col-span-2">
-                <MapPin className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                <span>{formatAddr(customer.billingAddress)}</span>
-              </div>
-            )}
+            <div className="flex items-start gap-2 text-muted-foreground sm:col-span-2">
+              <MapPin aria-hidden="true" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span><span className="text-xs">Billing address: </span>{formatAddr(customer.billingAddress)}</span>
+            </div>
+            <div className="flex items-start gap-2 text-muted-foreground sm:col-span-2">
+              <MapPin aria-hidden="true" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span><span className="text-xs">Shipping address: </span>{formatAddr(customer.shippingAddress)}</span>
+            </div>
           </div>
           {customer.notes && (
             <p className="mt-3 text-xs text-muted-foreground border-t pt-2">{customer.notes}</p>
@@ -252,7 +277,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
               {customer.orders.map((o) => (
                 <TableRow key={o.id}>
                   <TableCell className="px-4 font-medium">
-                    <Link href={`/sales/${o.id}`} className="text-primary hover:underline" target="_blank">
+                    <Link href={`/sales/${o.id}`} className="text-primary hover:underline">
                       {o.orderNumber}
                     </Link>
                   </TableCell>
@@ -275,6 +300,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
         )}
       </Card>
 
+      {editing && <CustomerFormDialog customer={customer} onClose={() => setEditing(false)} />}
       {showGdpr && <GdprDialog customer={customer} clusterMembers={clusterMembers} resumeLists={resumeLists} onClose={() => setShowGdpr(false)} />}
     </div>
   )

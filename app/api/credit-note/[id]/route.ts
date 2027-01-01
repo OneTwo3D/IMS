@@ -1,3 +1,5 @@
+import { currentCreditNoteFileSuffix, loadCurrentCreditNotePdf } from '@/lib/domain/invoice-documents/current-document'
+import { resolveCreditNotePdfSource } from '@/lib/domain/invoice-documents/ims/source'
 import { inCustomerWording } from '@/lib/domain/sales/line-wording'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { NextResponse } from 'next/server'
@@ -29,6 +31,9 @@ function safeFilenamePart(value: string): string {
  * GET /api/credit-note/[id] — the IMS-rendered credit note for one recorded refund (id = SalesOrderRefund.id).
  * A refund whose credit note was staged is printed from the staged payload (what was posted or queued); one never staged is recalculated
  * and titled "Draft Credit Note". It exists with or without an accounting connector. It carries the original invoice (or order) number it credits.
+ *
+ * WHERE IMS MAKES THE CUSTOMER'S CREDIT NOTE (ims_credit_note_pdf_enabled): the stored document is served. Until there is one, what is drawn
+ * here is a draft for staff only, titled so and without the typed reason; the customer's copy comes from the posted entry alone.
  */
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   const session = await requireApiAuth()
@@ -58,6 +63,15 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const hold = await refundPaymentHold(db, refund.id)
   if (hold) return NextResponse.json({ error: hold.message }, { status: 409 })
   const so = refund.order
+  const imsMakesIt = await resolveCreditNotePdfSource(so.id, refund.id) === 'IMS'
+  if (imsMakesIt && refund.creditNoteNumber) {
+    const stored = await loadCurrentCreditNotePdf(so.id, refund.id)
+    if (stored) {
+      return new NextResponse(new Uint8Array(stored), {
+        headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="CreditNote-${safeFilenamePart(refund.creditNoteNumber)}${await currentCreditNoteFileSuffix(refund.id)}.pdf"` },
+      })
+    }
+  }
 
   const [baseCurrencyCode, accountingSettings, salesTaxRates, orderDefaultRate, branding, tpl, tz, currencyRow] = await Promise.all([
     getBaseCurrencyCode(),
@@ -144,16 +158,17 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const billAddr = so.billingAddress as Record<string, string> | null
   const recipientAddr = billAddr ? [billAddr.line1, billAddr.line2, billAddr.city, billAddr.postcode, formatCountryDisplay(billAddr.country)].filter(Boolean).join('\n') : ''
 
-  const { doc } = createPdfDocument({ title: `${posted ? 'Credit Note' : 'Draft Credit Note'} ${reference}`, customFooter: tpl?.customFooter })
+  const title = posted && !imsMakesIt ? 'Credit Note' : 'Draft Credit Note'
+  const { doc } = createPdfDocument({ title: `${title} ${reference}`, customFooter: tpl?.customFooter })
   await drawHeader(doc, branding, {
-    title: posted ? 'Credit Note' : 'Draft Credit Note',
+    title,
     reference,
     secondaryReference: { label: so.invoiceNumber ? 'Credits invoice' : 'Credits order', value: against },
     date: formatDateTime(refund.settledAt ?? refund.refundedAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz),
     recipient: { name: so.customerName ?? 'Customer', address: recipientAddr, email: so.customerEmail },
   })
   drawTemplateNotes(doc, tpl, 'header')
-  if (refund.reason) {
+  if (refund.reason && !imsMakesIt) {
     doc.font('Helvetica').fontSize(9).fillColor('#333').text(`Reason: ${refund.reason}`, 50, doc.y)
     doc.y += 8
   }
@@ -177,7 +192,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   ], money, columns)
 
   drawTemplateNotes(doc, tpl, 'footer')
-  drawFooter(doc, 'This credit note has been applied to your account.', branding, { customFooter: tpl?.customFooter, contactEmail: branding.salesEmail })
+  drawFooter(doc, imsMakesIt ? 'Draft for staff. The customer\'s credit note is made from the posted accounting entry.' : 'This credit note has been applied to your account.', branding, { customFooter: tpl?.customFooter, contactEmail: branding.salesEmail })
   const buffer = await pdfToBuffer(doc)
   return new NextResponse(new Uint8Array(buffer), {
     headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="CreditNote-${safeFilenamePart(reference)}.pdf"` },

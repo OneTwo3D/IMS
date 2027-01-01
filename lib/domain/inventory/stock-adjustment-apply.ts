@@ -68,6 +68,8 @@ export function buildInventoryAdjustmentJournal(params: {
    */
   totalValueBase: number
   note: string | null
+  /** YYYY-MM-DD; today when left out. */
+  journalDate?: string
 }): {
   date: string
   reference: string
@@ -80,7 +82,7 @@ export function buildInventoryAdjustmentJournal(params: {
   const totalValue = Math.round(Math.abs(totalValueBase) * 100) / 100
   if (totalValue === 0) return null
 
-  const date = businessDateYmd(new Date())
+  const date = params.journalDate ?? businessDateYmd(new Date())
   const directionLabel = qty > 0 ? 'increase' : 'decrease'
   const reference = `Adj: ${productSku} ${qty > 0 ? '+' : ''}${qty} @ ${warehouseCode}`
   const narration = [
@@ -165,6 +167,11 @@ export type ApplyStockAdjustmentInput = {
   levelChange?: StockLevelChange
   /** A removal may not take units on quarantine hold (the handheld scanner's write-off). */
   respectHolds?: boolean
+  /**
+   * The business date (YYYY-MM-DD) of the journal, for stock booked first elsewhere on an earlier day. Today when left out. The movement and its cost
+   * layer are always dated now: the stock arrives in IMS now. The producer hold judges the journal by this date.
+   */
+  journalDate?: string
 }
 
 export type StockLevelChange = { fromQty: Decimal; toQty: Decimal }
@@ -239,6 +246,7 @@ export async function applyStockAdjustment({
   releaseReservedForRemoval,
   levelChange,
   respectHolds,
+  journalDate,
 }: ApplyStockAdjustmentInput): Promise<AppliedStockAdjustment> {
   if (levelChange && !(idempotencyToken && tokenBooksOnce && levelChange.toQty.minus(levelChange.fromQty).equals(qty.toString()))) {
     throw new Error('A stock level change needs a request-once token and qty equal to the new figure minus the old one.')
@@ -623,6 +631,7 @@ export async function applyStockAdjustment({
       qty,
       totalValueBase,
       note: reasonName,
+      journalDate,
     })
     if (journal) {
       // o3d-j625 r6 (review M3) — IN THE CALLER'S TRANSACTION. This runs inside the bulk adjustment and the

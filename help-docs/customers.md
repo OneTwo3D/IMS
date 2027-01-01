@@ -2,6 +2,16 @@
 
 **Sales > Customers** lists every customer record IMS holds. Opening one shows the contact details, the invoiced turnover, three CRM sections described here, and the order list. Every user who can open Sales can open this page. Nothing on it changes anything in WooCommerce, Xero or the warehouse.
 
+## The customer page and the customer form
+
+The page shows both addresses (a dash when there is none), and the email and phone number are links that start an email or a call. With permission to create sales orders you also get **Edit**, and, for an active customer, **New order**, which opens the sales order form with this customer already chosen. **GDPR Anonymise** is in the **More actions** menu (the three dots). The GDPR button in the customer list is unchanged.
+
+In the **New Customer** and **Edit Customer** form:
+
+- **Email** must be a valid address or empty. A record that already holds an invalid address (from an import or the shop) can still be saved with other changes while the address is left as it is.
+- Emptying a field that had a value removes that value when you save.
+- Before creating a customer, IMS looks for one with the same email, or the same name and postcode. If there is one you see a warning with a link to it. **Create anyway** makes the second record on purpose; nothing is blocked. The check applies to this form only, not to CSV imports, the shop sync or the quick "new customer" box on the sales order form. To join two records that are the same person, use **Merge** below.
+
 ## Same person: how records are joined
 
 The same shopper often exists twice, because they typed their email differently or checked out as a guest. IMS shows such records together as **one person** when their email addresses are the same after these rules:

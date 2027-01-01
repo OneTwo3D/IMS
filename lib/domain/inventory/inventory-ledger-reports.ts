@@ -365,6 +365,8 @@ export function inventoryLedgerReferenceHref(
       return null
     case 'StockCount':
       return null
+    case 'PrestartRefund':
+      return `/sync/exceptions/shop-refunds/${referenceId}`
     default:
       return null
   }

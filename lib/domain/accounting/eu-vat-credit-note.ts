@@ -20,6 +20,7 @@
  * for a rate-182 refund whose tax figure cannot be read at all.
  */
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { ROUNDING_REVERSED_DESCRIPTION } from './eu-vat-shadow-compare'
 import { withLedgerCheck } from './hand-post-instruction'
 import { ledgerStanding, type LedgerStandingRow } from './ledger-standing'
 import { currencyMinorUnits, roundMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -295,7 +296,7 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
     if (!amount.isZero()) {
       next = {
         ...next,
-        lines: [...next.lines, { description: 'Rounding adjustment reversed', quantity: 1, unitAmount: roundMoney(amount, currency).toNumber(), accountCode: plan.roundingReversal.accountCode.trim(), taxType: NO_TAX, noTaxKind: 'rounding-difference' }],
+        lines: [...next.lines, { description: ROUNDING_REVERSED_DESCRIPTION, quantity: 1, unitAmount: roundMoney(amount, currency).toNumber(), accountCode: plan.roundingReversal.accountCode.trim(), taxType: NO_TAX, noTaxKind: 'rounding-difference' }],
       }
     }
   }

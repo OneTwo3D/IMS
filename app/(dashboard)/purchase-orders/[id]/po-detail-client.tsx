@@ -2591,8 +2591,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <p className="font-medium">
               {po.supplierId ? (
                 <Link
-                  href={`/purchase-orders/suppliers?edit=${po.supplierId}`}
-                  target="_blank"
+                  href={`/purchase-orders/suppliers/${po.supplierId}`}
                   className="hover:underline decoration-muted-foreground underline-offset-2"
                 >
                   {po.supplierName}

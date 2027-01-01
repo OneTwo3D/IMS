@@ -3,7 +3,7 @@ import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
 import { reservedSettingKeyRefusal } from '@/lib/domain/settings/reserved-setting-keys'
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { CART_TRANSPORT_MODES, isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
-import { IMS_INVOICE_PDF_STARTED_AT_KEY, IMS_INVOICE_PDF_SWITCH_KEY } from '@/lib/domain/invoice-documents/ims/switch'
+import { IMS_CREDIT_NOTE_PDF_STARTED_AT_KEY, IMS_CREDIT_NOTE_PDF_SWITCH_KEY, IMS_INVOICE_PDF_STARTED_AT_KEY, IMS_INVOICE_PDF_SWITCH_KEY } from '@/lib/domain/invoice-documents/ims/switch'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 import { HOST_NAME } from './host-name'
 
@@ -267,6 +267,8 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // Invoice PDFs rendered by IMS from the posted accounting entry (lib/domain/invoice-documents/ims). ADMIN: it changes the document a customer receives. Turning it ON stamps
   // the instant (`stampOnKey`): only invoices posted at or after it get an IMS-made PDF. Turning it off stops new ones; invoices already IMS's stay IMS's.
   { ...booleanSwitch(IMS_INVOICE_PDF_SWITCH_KEY, undefined, true), stampOnKey: IMS_INVOICE_PDF_STARTED_AT_KEY },
+  // The same for credit note PDFs, by itself: only credit notes posted at or after its instant.
+  { ...booleanSwitch(IMS_CREDIT_NOTE_PDF_SWITCH_KEY, undefined, true), stampOnKey: IMS_CREDIT_NOTE_PDF_STARTED_AT_KEY },
   booleanSwitch('wms_refund_remainder_task_enabled'),
   booleanSwitch('wc_order_amendment_write_enabled'),
   booleanSwitch('wc_order_amendment_unpaid_rewrite_enabled'),
@@ -280,6 +282,11 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // Shop refunds IMS cannot book (orders sent before it started) are listed as tasks under Sync > Exceptions. Reads the shop only; no stock, money or ledger effect. Literal, not an import
   // of lib/connectors/woocommerce/sync/prestart-refund.ts (it imports the database client); tests hold it equal to WC_PRESTART_REFUND_TASKS_SETTING_KEY.
   booleanSwitch('wc_prestart_refund_tasks_enabled'),
+  // The guided booking on such a task: a person says what came back and IMS adds it by stock adjustment. ADMIN: it writes stock and cost. Literals, not imports of
+  // lib/domain/prestart-refunds/booking.ts (it imports server code); tests hold them equal to its keys.
+  booleanSwitch('prestart_refund_booking_enabled', undefined, true),
+  // OFF: the old stock system books returns first (its return number and warehouse are asked). ON: IMS is the stock master; journals are dated today and posted.
+  booleanSwitch('prestart_refund_ims_is_master', undefined, true),
   // Parallel phase: IMS queues its sales invoice as a DRAFT under an IMS-prefixed number while Xeroom still owns `sales.invoice` (owner ruling 2026-11-10, prefix decision 2026-12-12).
   // ADMIN: it writes to the LIVE ledger (drafts only: no payment, no PDF, no e-mail, never AUTHORISED). Off by default. Literals, not imports of
   // lib/domain/accounting/parallel-draft-invoice.ts; tests hold them equal to its keys. The prefix is an enum of the allowed prefixes (default IMS-).
