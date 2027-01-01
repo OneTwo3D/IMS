@@ -22,6 +22,8 @@ import {
   type CsvImportActionResult,
 } from '@/lib/csv-import'
 import { INVALID_CUSTOMER_EMAIL_ERROR, isAcceptableCustomerEmail } from '@/lib/customers/email'
+import { customerSearchWhere } from '@/lib/domain/lists/directory-search'
+import { escapeLikePattern } from '@/lib/domain/lists/order-list-query'
 
 const ANONYMISED_CUSTOMER_REFUSAL = 'This customer has been anonymised and cannot be changed'
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024
@@ -201,6 +203,57 @@ export async function getCustomer(id: string): Promise<CustomerRow | null> {
     include: { _count: { select: { salesOrders: true } } },
   })
   return c ? mapCustomer(c) : null
+}
+
+/** What the sales order form needs of a customer: enough to tell duplicates apart, and nothing the customer pages do not show. */
+export type OrderFormCustomer = Pick<CustomerRow, 'id' | 'fullName' | 'company' | 'email' | 'billingAddress' | 'shippingAddress' | 'orderCount'>
+
+const ORDER_FORM_CUSTOMER_LIMIT = 20
+const ORDER_FORM_CUSTOMER_QUERY_MAX = 80
+
+const orderFormCustomerSelect = {
+  id: true, firstName: true, lastName: true, company: true, email: true, billingAddress: true, shippingAddress: true,
+  _count: { select: { salesOrders: true } },
+} satisfies Prisma.CustomerSelect
+
+// The same records the order form offered before: not archived, active, not anonymised.
+const ORDER_FORM_CUSTOMER_WHERE = { archived: { not: true }, active: true, gdprAnonymisedAt: null } satisfies Prisma.CustomerWhereInput
+
+function toOrderFormCustomer(c: Prisma.CustomerGetPayload<{ select: typeof orderFormCustomerSelect }>): OrderFormCustomer {
+  return {
+    id: c.id,
+    fullName: [c.firstName, c.lastName].filter(Boolean).join(' '),
+    company: c.company,
+    email: c.email,
+    billingAddress: c.billingAddress as AddressData | null,
+    shippingAddress: c.shippingAddress as AddressData | null,
+    orderCount: c._count.salesOrders,
+  }
+}
+
+/** The order form's customer search: name, company, email or postcode. A blank query gives the first names. Capped. */
+export async function searchOrderFormCustomers(query: string): Promise<OrderFormCustomer[]> {
+  await requirePermission('sales.create')
+  const q = (typeof query === 'string' ? query : '').replace(/\s+/g, ' ').trim().slice(0, ORDER_FORM_CUSTOMER_QUERY_MAX).trim()
+  // A UK postcode typed without its space ("cb12ab") is also looked for with it.
+  const spaced = /^[a-z]{1,2}\d[a-z\d]?\d[a-z]{2}$/i.test(q) ? `${q.slice(0, -3)} ${q.slice(-3)}` : null
+  const postcodes = [q, ...(spaced ? [spaced] : [])].flatMap((value) => (['billingAddress', 'shippingAddress'] as const).map(
+    (field): Prisma.CustomerWhereInput => ({ [field]: { path: ['postcode'], string_contains: escapeLikePattern(value), mode: 'insensitive' } }),
+  ))
+  const rows = await db.customer.findMany({
+    where: { ...ORDER_FORM_CUSTOMER_WHERE, ...(q ? { OR: [...(customerSearchWhere(q).OR ?? []), ...postcodes] } : {}) },
+    select: orderFormCustomerSelect,
+    orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }, { id: 'asc' }],
+    take: ORDER_FORM_CUSTOMER_LIMIT,
+  })
+  return rows.map(toOrderFormCustomer)
+}
+
+/** One customer for the order form (an existing record picked from the duplicate warning). Null when it cannot be chosen. */
+export async function getOrderFormCustomer(id: string): Promise<OrderFormCustomer | null> {
+  await requirePermission('sales.create')
+  const row = await db.customer.findFirst({ where: { ...ORDER_FORM_CUSTOMER_WHERE, id: String(id) }, select: orderFormCustomerSelect })
+  return row ? toOrderFormCustomer(row) : null
 }
 
 export type CustomerOrderRow = {

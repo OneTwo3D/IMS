@@ -54,6 +54,8 @@ async function seedWorld(): Promise<World> {
   const tag = uid()
   // The edit writes its audit entry in the order's transaction, attributed to the acting user, so the mocked session's user must be a real row.
   await db.user.upsert({ where: { id: 'test-user' }, create: { id: 'test-user', email: 'test-user@example.invalid', name: 'test user', passwordHash: 'x' }, update: {} })
+  // The cases name `rep` as the sales representative, which must be an active internal user.
+  await db.user.upsert({ where: { email: 'write-model-rep@example.invalid' }, create: { email: 'write-model-rep@example.invalid', name: 'rep', passwordHash: 'x', role: 'MANAGER' }, update: { name: 'rep', active: true } })
   // Rates are global (no country) so the resolver's global-by-category step answers deterministically: STANDARD 0.2, REDUCED 0.05.
   const std = await db.taxRate.create({ data: { name: `ZQWM Std 20 ${tag}`, rate: '0.2', usedFor: 'SALES', taxCategory: 'STANDARD', active: true }, select: { id: true } })
   const red = await db.taxRate.create({ data: { name: `ZQWM Red 5 ${tag}`, rate: '0.05', usedFor: 'SALES', taxCategory: 'REDUCED', active: true }, select: { id: true } })

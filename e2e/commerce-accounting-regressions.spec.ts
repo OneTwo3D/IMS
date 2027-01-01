@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
-import { createSimpleProduct } from './helpers'
+import { createSimpleProduct, chooseFirstCustomer } from './helpers'
 
 type FxRefundSeed = {
   orderId: string
@@ -164,8 +164,8 @@ test.describe.serial('connector and accounting regressions', () => {
     }
     await expect(dialog).toBeVisible()
 
-    await dialog.locator('select').first().selectOption({ index: 1 })
-    await dialog.locator('select').nth(1).selectOption(seeded.currency)
+    await chooseFirstCustomer(dialog)
+    await dialog.locator('select').first().selectOption(seeded.currency)
     await dialog.locator('input[type="number"]').first().fill('173.4568')
     await dialog.getByPlaceholder(/search product to add/i).fill(product.sku)
     await page.getByRole('button', { name: new RegExp(product.sku) }).first().click()

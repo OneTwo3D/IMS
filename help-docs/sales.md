@@ -44,12 +44,18 @@ If your company has set up order fields in **Settings > Custom fields**, a **Cus
 
 To create a new order manually:
 
-1. Click **New Sales Order**
+1. Click **New Order**
 2. Search for and select a customer
 3. Add products by searching your inventory (SKU, name, barcode or MPN across the whole catalogue; up to 20 matches; variable parents and non-inventory items are not offered)
 4. Set quantities, prices, and any discounts
 5. Add notes if needed
 6. Save the order
+
+**Finding the customer.** Click the **Customer** box and type part of a name, company, email address or postcode. The box shows up to 20 active customers, each with email, address and number of orders, so records with the same name can be told apart; type more to narrow the list. Use the arrow keys and Enter, or click. Only users who can create sales orders can search.
+
+**New customer.** The **+** button beside the box opens the full customer form (name, email, phone, company, tax number, billing and shipping address) on top of the order. It checks for duplicates as the Customers page does; **Use this customer** takes the existing record instead. The new customer is selected on the order.
+
+**Sales Representative** lists active internal users only, never supplier-portal users, and saving refuses anyone else. An order that already has a representative who can no longer be chosen keeps it (shown as *not an active user*) until you pick another. A CSV import may name past or unknown representatives, but never a supplier-portal user.
 
 A product answered **Yes** for **Gift card** is recorded on the line as a gift card: its sale posts to the gift card liability account, not Sales, and the line must carry no VAT (see *Gift Card Products* in the Inventory help).
 
@@ -65,7 +71,9 @@ The order form shows an estimated **COGS** per line, **Est. COGS** and **Est. Ma
 
 The **Ship From** warehouse is pre-selected with your default warehouse (the first warehouse if none is marked default); change it if the order ships from elsewhere. The stock figures beside each product are for the selected warehouse.
 
-**VAT and "Incl. VAT".** The order has one default VAT rate and one setting for whether the prices you type include VAT. If prices include VAT, choose the order's default VAT rate: the VAT is taken out of the prices you typed, the order totals are what you typed, and the invoice goes to the accounting system as VAT-inclusive at those same prices. Ticking **Incl. VAT** while the default rate is **No VAT** and a line carries VAT (from its product's tax category or a rate you chose on the line) is refused, because the prices could be read two ways: choose the default rate, or untick **Incl. VAT** and enter net prices. The **Incl. VAT** box is always shown, even when the rate is **No VAT**. A draft saved earlier in that state cannot be moved out of Draft; cancel it and create a new order. Clones made and shipped before this was fixed have no invoice and need one raising by hand.
+**The VAT rate a new order starts with.** The **VAT Rate** box of a new order starts on **Automatic**, never on "No VAT". Each line is rated from its product's tax category and the destination country: the customer's shipping country, else the billing country, else your company's country (the form names which one it used, also while no customer is chosen). When every product that charges something is on one rate, that rate is the order's VAT rate: the box shows it and it is saved with the order. When the products do not share one rate (different rates, or reverse charge), choose the order's **VAT Rate** if you charge shipping or enter prices including VAT; the form says so. When a line has no VAT rate at all for the destination, the order cannot be saved until you choose one. When the destination has no rate of its own and a general rate is used, the form says which. If you chose a rate yourself and then change to another customer or destination country, the choice goes back to **Automatic** and the form says so; check the VAT. Orders you edit or clone keep the rate they have.
+
+**VAT and "Incl. VAT".** The order has one default VAT rate and one setting for whether the prices you type include VAT. If prices include VAT, choose the order's default VAT rate: the VAT is taken out of the prices you typed, the order totals are what you typed, and the invoice goes to the accounting system as VAT-inclusive at those same prices. Ticking **Incl. VAT** while the order has no default rate (none chosen and none taken from the products) and a line carries VAT (from its product's tax category or a rate you chose on the line) is refused, because the prices could be read two ways: choose the default rate, or untick **Incl. VAT** and enter net prices. The **Incl. VAT** box is always shown, whatever the rate. A draft saved earlier in that state cannot be moved out of Draft; cancel it and create a new order. Clones made and shipped before this was fixed have no invoice and need one raising by hand.
 
 **VAT on shipping for an order created in IMS.** Shipping (fees included) is taxed at the order's **VAT Rate**. You can leave that box on its first choice when every product line that charges something is on the same VAT rate: shipping then takes that rate, the box reads **From the products**, the form names the rate under the shipping amount, and the order stores it. When you chose a rate yourself the form says so there instead. Saving is refused, with the reason, when the products are on different VAT rates, when a product line has no VAT rate, when no product line charges anything, or when the products are reverse-charged: choose the order's **VAT Rate** (for reverse charge, rather charge shipping as a product line on the reverse-charge rate, which is sent on the reverse-charge tax type as the goods are). Because the rate is stored as the order's VAT rate, an order discount is taxed at it too.
 

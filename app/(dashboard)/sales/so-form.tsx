@@ -11,7 +11,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { createSalesOrder, updateSalesOrder, type SoDetail } from '@/app/actions/sales'
 import { DEFAULT_QUOTE_VALIDITY_DAYS, addDaysYmd, ymdInZone } from '@/lib/domain/sales/sales-quote'
-import { createCustomer, type CustomerRow, type AddressData } from '@/app/actions/customers'
+import { getOrderFormCustomer, type CustomerRow, type AddressData, type OrderFormCustomer } from '@/app/actions/customers'
+import { CustomerCombobox } from '@/components/sales/customer-combobox'
+import { CustomerFormDialog } from './contacts/customer-form-dialog'
+import { orderFormVatDefault, vatPicksNoLongerHold } from '@/lib/tax/order-form-vat'
 import type { PickerProduct } from '@/app/actions/product-picker'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { CurrencyRow } from '@/app/actions/currencies'
@@ -163,6 +166,18 @@ function shippingRateDecision(
   })
 }
 
+/** The order VAT rate the products give (lib/tax/order-form-vat.ts), for the lines as the form holds them. */
+function orderVatFor(lines: Parameters<typeof shippingRateDecision>[0], taxRates: TaxRateRow[], country: string | null) {
+  return orderFormVatDefault({
+    destinationCountry: toIsoCountryCode(country) ?? country,
+    lines: lines.map((l) => {
+      const gross = l.qty * l.unitPrice
+      return { giftCard: l.giftCard && l.taxRateValue === 0, charged: gross - parseDiscount(l.discount, gross) > 0, taxRateId: l.taxRateId, rate: l.taxRateValue }
+    }),
+    rates: taxRates,
+  })
+}
+
 /**
  * The form lines for a saved order, edited or (`cloning`) copied to a new one. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited.
  * A copy is a new, manual order: a rate that is no longer active is not carried, and a gift card line takes the No VAT rate (the price stays as typed).
@@ -253,7 +268,6 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const baseCurrency = useBaseCurrency()
 
   // Customer
-  const [allCustomers, setAllCustomers] = useState(customers)
   const editing = order !== undefined
   // A confirmed (not draft) order being edited, and an order that came from the shop: the latter must be warned, and its save confirmed, before IMS writes an edit WooCommerce will never see.
   const editingConfirmed = editing && order.status !== 'DRAFT'
@@ -263,12 +277,13 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const preset = order ? undefined : customers.find((c) => c.id === initialCustomerId)
   // The saved order the fields start from: the one being edited, or the one being cloned. Only `order` is ever written to.
   const source = order ?? cloneFrom
+  // A NEW, EMPTY ORDER (not an edit, not a copy): only this one works out its VAT rate by itself. An edit and a copy keep their own.
+  const fresh = source === undefined
+  const [customerCompany, setCustomerCompany] = useState(() => customers.find((c) => c.id === (source?.customerId ?? preset?.id))?.company ?? '')
   const [customerId, setCustomerId] = useState(source?.customerId ?? preset?.id ?? '')
   const [customerName, setCustomerName] = useState(source?.customerName ?? preset?.fullName ?? '')
   const [customerEmail, setCustomerEmail] = useState(source?.customerEmail ?? preset?.email ?? '')
   const [showNewCustomer, setShowNewCustomer] = useState(false)
-  const [newCustName, setNewCustName] = useState('')
-  const [creatingCust, setCreatingCust] = useState(false)
   const [billingAddr, setBillingAddr] = useState(source ? formatAddr((source.billingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.billingAddress) : '')
   const [shippingAddr, setShippingAddr] = useState(source ? formatAddr((source.shippingAddress ?? null) as AddressData | null) : preset ? formatAddr(preset.shippingAddress) : '')
   const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>((source?.billingAddress ?? preset?.billingAddress ?? null) as Record<string, string> | null)
@@ -302,6 +317,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const [taxRateId, setTaxRateId] = useState(source ? editSelectedRateId(source.taxRateName, taxRates) : '')
   // Whether the VAT Rate box was used in this session: "From the products" picked is not the same as nothing picked when the stored rate is gone.
   const [ratePicked, setRatePicked] = useState(false)
+  // Says which chosen VAT rates went back to automatic because the customer or destination changed.
+  const [vatChangeNotice, setVatChangeNotice] = useState('')
   const [pricesIncludeVat, setPricesIncludeVat] = useState(source ? source.amountsIncludeVat : true)
 
   // Lines
@@ -336,6 +353,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
 
   const selectedTaxRate = taxRates.find((t) => t.id === taxRateId)
   const vatRate = selectedTaxRate?.rate ?? 0
+
+  const orderVatOf = (forLines: LineItem[], country: string | null) => orderVatFor(forLines, taxRates, country)
 
   // Destination country: shippingAddress.country → billingAddress.country → home
   const destCountry = salesDestinationCountryText(shippingAddrObj?.country, billingAddrObj?.country, companyHomeCountry)
@@ -394,51 +413,70 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     })
   }
 
-  function handleCustomerChange(id: string) {
-    setCustomerId(id)
-    const c = allCustomers.find((cu) => cu.id === id)
-    if (c) {
-      setCustomerName(c.fullName)
-      setCustomerEmail(c.email ?? '')
-      setBillingAddr(formatAddr(c.billingAddress))
-      setShippingAddr(formatAddr(c.shippingAddress))
-      setBillingAddrObj(c.billingAddress as Record<string, string> | null)
-      setShippingAddrObj(c.shippingAddress as Record<string, string> | null)
-      // New shipping country → re-resolve auto lines against the new
-      // destination. Compute the new country inline since state updates
-      // from setShippingAddrObj haven't flushed yet.
-      const newDest = salesDestinationCountryText(c.shippingAddress?.country, c.billingAddress?.country, companyHomeCountry)
-      setLines((prev) =>
-        prev.map((l) => {
-          if (!l.taxRateAutoResolved) return l
-          const resolved = resolveRateClientSide(l.productCategory, newDest, taxRates, 'SALES', orderDefault, l.giftCard)
-          if (resolved.taxRateValue === l.taxRateValue && resolved.taxRateId === l.taxRateId) {
-            return { ...l, taxRateWarning: resolved.warning }
-          }
-          return rescaleLineForRate(l, resolved.taxRateValue, {
-            taxRateId: resolved.taxRateId,
-            taxRateValue: resolved.taxRateValue,
-            taxRateName: resolved.taxRateName,
-            taxRateWarning: resolved.warning,
-            taxRateAutoResolved: true,
-          })
-        }),
-      )
+  /** Null clears the box. On a new order, a VAT rate chosen for another customer or destination goes back to automatic, and the form says so. */
+  function handleCustomerChange(c: OrderFormCustomer | null) {
+    setCustomerId(c?.id ?? '')
+    setCustomerCompany(c?.company ?? '')
+    // An edit or a copy that is cleared keeps what the order already holds, as before.
+    if (!c && !fresh) return
+    setCustomerName(c?.fullName ?? '')
+    setCustomerEmail(c?.email ?? '')
+    const billing = c?.billingAddress ?? null
+    const shipping = c?.shippingAddress ?? null
+    setBillingAddr(formatAddr(billing))
+    setShippingAddr(formatAddr(shipping))
+    setBillingAddrObj(billing as Record<string, string> | null)
+    setShippingAddrObj(shipping as Record<string, string> | null)
+    // Compute the new country inline since the address state has not flushed yet.
+    const newDest = salesDestinationCountryText(shipping?.country, billing?.country, companyHomeCountry)
+    const reset = vatPicksNoLongerHold({
+      fresh,
+      previousCustomerId: customerId,
+      nextCustomerId: c?.id ?? '',
+      previousDestination: toIsoCountryCode(destCountry) ?? destCountry,
+      nextDestination: toIsoCountryCode(newDest) ?? newDest,
+    })
+    const droppedRate = reset && selectedTaxRate ? selectedTaxRate : undefined
+    const droppedLines = reset ? lines.filter((l) => !l.taxRateAutoResolved) : []
+    const newDefault = droppedRate ? formOrderDefault(undefined) : orderDefault
+    const nextLines = lines.map((l) => {
+      if (!l.taxRateAutoResolved && !reset) return l
+      const resolved = resolveRateClientSide(l.productCategory, newDest, taxRates, 'SALES', newDefault, l.giftCard)
+      if (l.taxRateAutoResolved && resolved.taxRateValue === l.taxRateValue && resolved.taxRateId === l.taxRateId) {
+        return { ...l, taxRateName: resolved.taxRateName, taxRateWarning: resolved.warning }
+      }
+      return rescaleLineForRate(l, resolved.taxRateValue, {
+        taxRateId: resolved.taxRateId,
+        taxRateValue: resolved.taxRateValue,
+        taxRateName: resolved.taxRateName,
+        taxRateWarning: resolved.warning,
+        taxRateAutoResolved: true,
+      })
+    })
+    setLines(nextLines)
+    if (droppedRate) {
+      setTaxRateId('')
+      setRatePicked(false)
+      // The shipping and fee figures held the dropped rate: keep their net at the rate the products now give.
+      if (pricesIncludeVat) {
+        const next = orderVatOf(nextLines, newDest)
+        const to = next.kind === 'goods-rate' ? next.rate : 0
+        setShippingAmount((prev) => rescaleGrossAmount(prev, droppedRate.rate, to))
+        setFees((prev) => prev.map((f) => ({ ...f, amount: rescaleGrossAmount(f.amount, droppedRate.rate, to) })))
+      }
     }
+    const dropped = [
+      droppedRate ? `the order's VAT Rate (${taxRateLabel(droppedRate.name, droppedRate.rate)})` : null,
+      droppedLines.length > 0 ? `the VAT rate on ${droppedLines.map((l) => l.sku).join(', ')}` : null,
+    ].filter(Boolean)
+    setVatChangeNotice(dropped.length > 0 ? `The customer or destination changed, so ${dropped.join(' and ')} went back to automatic. Check the VAT.` : '')
   }
 
-  async function handleCreateCustomer() {
-    if (!newCustName.trim()) return
-    setCreatingCust(true)
-    const parts = newCustName.trim().split(/\s+/)
-    const result = await createCustomer({ firstName: parts[0], lastName: parts.slice(1).join(' ') || undefined })
-    setCreatingCust(false)
-    if (result.success && result.customer) {
-      setAllCustomers((prev) => [...prev, result.customer!].sort((a, b) => a.fullName.localeCompare(b.fullName)))
-      handleCustomerChange(result.customer.id)
-      setShowNewCustomer(false)
-      setNewCustName('')
-    }
+  async function takeExistingCustomer(id: string) {
+    const existing = await getOrderFormCustomer(id)
+    if (!existing) { setError('That customer cannot be chosen: it is inactive or archived.'); return }
+    handleCustomerChange(existing)
+    setShowNewCustomer(false)
   }
 
   function addProduct(p: PickerProduct) {
@@ -553,6 +591,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   // shipping/fees by the new default rate.
   function handleTaxRateChange(newId: string) {
     setRatePicked(true)
+    setVatChangeNotice('')
     // With no rate chosen shipping is priced at the products' rate, so choosing or clearing a rate keeps its net amount.
     const unchosen = isManualOrder(order) ? shippingRateDecision(lines, taxRates, destCountry, shippingAmount + feesTotal) : null
     const newRate = taxRates.find((t) => t.id === newId)?.rate ?? (unchosen?.kind === 'goods-rate' ? unchosen.rate : 0)
@@ -617,8 +656,11 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const goodsRate = shippingDecision?.kind === 'goods-rate' ? shippingDecision : null
   const differenceNote = shippingRateDifferenceNote(selectedTaxRate, fromProducts, taxRates)
   const shippingRefusal = shippingDecision?.kind === 'refused' && lines.length > 0 ? shippingDecision.message : null
+  // A new order with no rate chosen takes the products' one. With shipping, saving derives it itself; without, the form sends it.
+  const vatDefault = fresh && !selectedTaxRate ? orderVatOf(lines, destCountry) : null
+  const autoRate = vatDefault?.kind === 'goods-rate' && shippingAmount + feesTotal <= 0 ? vatDefault : null
   // The rate the order's shipping, fees and discount are priced at: the chosen one, else the products' one.
-  const headerRate = selectedTaxRate ? vatRate : (goodsRate?.rate ?? 0)
+  const headerRate = selectedTaxRate ? vatRate : (goodsRate?.rate ?? autoRate?.rate ?? 0)
   // The rate the typed shipping and fee figures contain when prices include VAT (not the header rate while an order's stored rate is gone and unpicked).
   const amountRate = shippingAmountRate({ opened: order && { ...order, pricesIncludeVat: order.amountsIncludeVat }, rates: taxRates, ratePicked, headerRate })
   const exportCovered = fromProducts?.kind === 'not-needed' && fromProducts.exportCovered === true
@@ -667,6 +709,30 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   if (otherVat !== 0) vatByRate.set(headerRate, (vatByRate.get(headerRate) ?? 0) + otherVat)
   const vatRows = vatRowsOf(vatByRate)
 
+  // What the form says about the VAT of a new order.
+  const destCode = toIsoCountryCode(destCountry) ?? destCountry
+  const destName = destCode ? formatCountryDisplay(destCode) : 'an unknown country'
+  const destFrom = shippingAddrObj?.country?.trim() ? 'the shipping address'
+    : billingAddrObj?.country?.trim() ? 'the billing address'
+      : customerId ? "your company's country: the customer has no country" : "your company's country: no customer is chosen yet"
+  const standardHere = fresh && lines.length === 0 ? resolveRateClientSide('STANDARD', destCountry, taxRates, 'SALES', formOrderDefault(undefined), false) : null
+  // No rate at all for a charged line (no active rate for the country, none general): saving would post it without VAT, so it is refused here.
+  const unratedLines = fresh && !selectedTaxRate && salesRates.some((t) => t.active)
+    ? lines.filter((l) => !l.taxRateId && getLineGross(l) > 0)
+    : []
+  const unratedMessage = unratedLines.length > 0
+    ? `No VAT rate is set up for ${destName} for ${unratedLines.map((l) => l.sku).join(', ')}. Choose the order's VAT Rate or a rate on the line. The order cannot be saved without one.`
+    : null
+  const chooseRateNote = vatDefault?.kind === 'choose' && shippingAmount + feesTotal <= 0 && pricesIncludeVat && lines.some((l) => l.taxRateValue > 0)
+    ? "The products are not on one VAT rate that the order can take (different rates, a missing rate or reverse charge). Choose the order's VAT Rate, or untick Incl. VAT."
+    : null
+  const blankRateLabel = !fresh ? (fromProducts?.kind === 'goods-rate' || exportCovered ? 'From the products' : 'No VAT')
+    : vatDefault === null || vatDefault.kind === 'no-lines'
+      ? (standardHere?.taxRateId ? `Automatic: ${taxRateLabel(standardHere.taxRateName ?? '', standardHere.taxRateValue)}` : 'Automatic (from the products)')
+      : vatDefault.kind === 'goods-rate' ? `Automatic: ${taxRateLabel(vatDefault.name, vatDefault.rate)}`
+        : vatDefault.kind === 'export' ? 'Automatic (zero-rated export)'
+          : "Automatic (each line's own rate)"
+
   const filteredProducts = productPicker.results
   // The type and "When out of stock" answer of each product on a line: from the saved order's products or the search that added it.
   const [addedProducts, setAddedProducts] = useState<PickerProduct[]>([])
@@ -683,6 +749,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     if (fxBlocksSubmit(fx)) { setError(fx?.state === 'missing' ? fx.message : 'The exchange rate is still loading'); return }
     if (unreadableDiscount !== undefined) { setError(unreadableDiscountMessage(unreadableDiscount)); return }
     if (cloneFrom && unsellableLines.length > 0) { setError(`Remove the lines that cannot be sold: ${unsellableLines.map((l) => l.sku).join(', ')}`); return }
+    if (unratedMessage) { setError(unratedMessage); return }
     // The server refuses this too, with the same text. An order with a posted invoice is left to the server: it asks the export rule of the posted tax codes, which the form does not hold.
     if (shippingRefusal && !order?.accountingInvoiceId) { setError(shippingRefusal); return }
     // The server refuses this too; saying so here saves the round trip (see lib/domain/sales/sales-order-vat-basis.ts).
@@ -695,7 +762,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     if (shopLinked && !shopDesyncAcknowledged) { setShowDesyncConfirm(true); return }
 
     startTransition(async () => {
-      const resolvedName = customerName || allCustomers.find((c) => c.id === customerId)?.fullName || ''
+      const resolvedName = customerName || customers.find((c) => c.id === customerId)?.fullName || ''
       const payload = {
         customerId: customerId || undefined,
         customerName: resolvedName,
@@ -711,8 +778,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
         internalNotes: internalNotes || undefined,
         shippingService: shippingService || undefined,
         shippingForeign: shippingAmount,
-        taxRateName: selectedTaxRate?.name,
-        taxRateValue: vatRate,
+        taxRateName: selectedTaxRate?.name ?? autoRate?.name,
+        taxRateValue: selectedTaxRate ? vatRate : (autoRate?.rate ?? 0),
         shippingRateFromProducts: ratePicked && !selectedTaxRate,
         pricesIncludeVat,
         fees: fees.filter((f) => f.amount > 0).map((f) => ({ description: f.description, amount: f.amount })),
@@ -780,7 +847,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
               sourceReference={cloneFrom.displayOrderNumber}
               sourceTotal={formatMoney(cloneFrom.totalForeign, symbolMap[cloneFrom.currency] ?? cloneFrom.currency, positionMap[cloneFrom.currency] ?? 'PREFIX')}
               goneRateName={cloneFrom.taxRateName && !editSelectedRateId(cloneFrom.taxRateName, taxRates) ? cloneFrom.taxRateName : null}
-              unlinkedCustomerName={allCustomers.some((c) => c.id === cloneFrom.customerId) ? null : cloneFrom.customerName}
+              unlinkedCustomerName={customers.some((c) => c.id === cloneFrom.customerId) ? null : cloneFrom.customerName}
               unsellableSkus={unsellableLines.map((l) => l.sku)}
             />
           )}
@@ -790,27 +857,19 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 *:min-w-0">
               {/* Customer */}
               <div className="space-y-1.5">
-                <Label>Customer *</Label>
-                {!showNewCustomer ? (
-                  <div className="flex gap-1.5">
-                    <select value={customerId} onChange={(e) => handleCustomerChange(e.target.value)} className="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-3 text-sm">
-                      <option value="">Select customer…</option>
-                      {allCustomers.map((c) => (<option key={c.id} value={c.id}>{c.fullName}{c.company ? ` (${c.company})` : ''}</option>))}
-                    </select>
-                    <Button type="button" variant="outline" size="icon" className="h-9 w-9 shrink-0" onClick={() => setShowNewCustomer(true)} title="New customer">
-                      <Plus className="h-4 w-4" />
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="flex gap-1.5">
-                    <Input placeholder="Customer name" value={newCustName} onChange={(e) => setNewCustName(e.target.value)} className="flex-1 min-w-0 h-9 text-sm" autoFocus
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleCreateCustomer() } }} />
-                    <Button type="button" size="sm" className="h-9" onClick={handleCreateCustomer} disabled={creatingCust || !newCustName.trim()}>
-                      {creatingCust ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Add'}
-                    </Button>
-                    <Button type="button" variant="outline" size="sm" className="h-9" onClick={() => { setShowNewCustomer(false); setNewCustName('') }}>Cancel</Button>
-                  </div>
-                )}
+                <Label htmlFor="so-customer">Customer *</Label>
+                <div className="flex gap-1.5">
+                  <CustomerCombobox
+                    id="so-customer"
+                    selectedId={customerId}
+                    selectedLabel={customerName ? `${customerName}${customerCompany ? ` (${customerCompany})` : ''}` : ''}
+                    onSelect={handleCustomerChange}
+                  />
+                  <Button type="button" variant="outline" size="icon" className="h-9 w-9 shrink-0" onClick={() => setShowNewCustomer(true)} title="New customer" aria-label="New customer">
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                </div>
+                {customerEmail && <p className="text-xs text-muted-foreground break-all">{customerEmail}</p>}
               </div>
               <div className="space-y-1.5">
                 <Label>Currency{currency !== baseCurrency.code ? ' / FX Rate (table rate)' : ''}</Label>
@@ -845,15 +904,17 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
               <div className="space-y-1.5">
                 <Label>Sales Representative</Label>
                 <select value={salesRep} onChange={(e) => setSalesRep(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
+                  {/* The rep an order already has stays visible and is kept, though it can no longer be chosen. */}
+                  {salesRep && !users.some((u) => u.name === salesRep) && <option value={salesRep}>{salesRep} (not an active user)</option>}
                   {users.map((u) => (<option key={u.id} value={u.name}>{u.name}</option>))}
                 </select>
               </div>
               <div className="space-y-1.5">
-                <Label>VAT Rate</Label>
+                <Label htmlFor="so-vat-rate">VAT Rate</Label>
                 <div className="flex items-center gap-3">
-                  <select value={goneRateName ? 'gone' : taxRateId} onChange={(e) => handleTaxRateChange(e.target.value)} className="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-3 text-sm">
+                  <select id="so-vat-rate" aria-describedby={fresh ? 'so-vat-note' : undefined} value={goneRateName ? 'gone' : taxRateId} onChange={(e) => handleTaxRateChange(e.target.value)} className="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-3 text-sm">
                     {goneRateName && <option value="gone" disabled>{goneRateName} (no longer available)</option>}
-                    <option value="">{fromProducts?.kind === 'goods-rate' || exportCovered ? 'From the products' : 'No VAT'}</option>
+                    <option value="">{blankRateLabel}</option>
                     {taxRates.filter((t) => t.usedFor === 'SALES' || t.usedFor === 'BOTH').map((t) => (
                       <option key={t.id} value={t.id}>{taxRateLabel(t.name, t.rate)}</option>
                     ))}
@@ -864,6 +925,15 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                     Incl. VAT
                   </label>
                 </div>
+                {fresh && (
+                  <div id="so-vat-note" className="space-y-1 text-xs" data-testid="order-vat-note">
+                    <p className="text-muted-foreground">VAT is worked out for {destName} (from {destFrom}).</p>
+                    {standardHere?.warning && <p className="rounded-md bg-warning-soft px-2 py-1 text-warning-ink">{standardHere.warning}</p>}
+                    {chooseRateNote && <p className="rounded-md bg-warning-soft px-2 py-1 text-warning-ink">{chooseRateNote}</p>}
+                    {unratedMessage && <p className="rounded-md bg-danger-soft px-2 py-1 text-danger-ink">{unratedMessage}</p>}
+                  </div>
+                )}
+                {vatChangeNotice && <p role="status" className="rounded-md bg-warning-soft px-2 py-1 text-xs text-warning-ink" data-testid="order-vat-changed">{vatChangeNotice}</p>}
               </div>
               <div className="space-y-1.5">
                 <Label>Customer Notes</Label>
@@ -1149,6 +1219,14 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
           )}
         </DialogFooter>
       </DialogContent>
+      {showNewCustomer && (
+        <CustomerFormDialog
+          customer={null}
+          onClose={() => setShowNewCustomer(false)}
+          onCreated={handleCustomerChange}
+          onUseExisting={takeExistingCustomer}
+        />
+      )}
       {showDesyncConfirm && (
         <Dialog open onOpenChange={() => {}}>
           <DialogContent showCloseButton={false}>

@@ -2026,6 +2026,7 @@ async function importSalesOrdersCsvLocked(formData: FormData, fxGuard: FxTableGu
     rate: Number(taxRate.rate),
   }))
   const { createSalesOrder, checkSalesOrderDraft } = await import('./sales')
+  const { asSalesImport } = await import('@/lib/domain/sales/sales-rep')
   const { autoAllocateOrder } = await import('./allocation')
 
   const groups = new Map<string, {
@@ -2225,12 +2226,12 @@ async function importSalesOrdersCsvLocked(formData: FormData, fxGuard: FxTableGu
       }
       if (preview) {
         // The dry run reports what saving would refuse (shipping with no VAT rate to take, say). Writes nothing.
-        const checked = await checkSalesOrderDraft(draft)
+        const checked = await asSalesImport(() => checkSalesOrderDraft(draft))
         if (checked.error) throw new Error(checked.error)
       } else {
         // The lock is checked IMMEDIATELY before every write (a dead lock connection frees the lock; the writes below use other connections).
         fxGuard.assertHeld('writing a sales order')
-        const created = await createSalesOrder(draft)
+        const created = await asSalesImport(() => createSalesOrder(draft))
         if (!created.success || !created.order) {
           throw new Error(created.error || 'Failed to create sales order')
         }

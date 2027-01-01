@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { addStockAdjustment, createSimpleProduct } from './helpers'
+import { addStockAdjustment, createSimpleProduct, chooseFirstCustomer } from './helpers'
 
 const CBG_WAREHOUSE_LABEL = 'CBG — Cambridge'
 const CBG_WAREHOUSE_CODE = 'CBG'
@@ -14,8 +14,7 @@ async function createDraftSalesOrder(page: Page, sku: string, warehouseLabel: st
   const dialog = page.getByRole('dialog', { name: 'New Sales Order' })
   await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
 
-  const customerSelect = dialog.locator('select').first()
-  await customerSelect.selectOption({ index: 1 })
+  await chooseFirstCustomer(dialog)
   await dialog.getByText('Ship From Warehouse').locator('..').locator('select').selectOption({ label: warehouseLabel })
   await dialog.getByPlaceholder(/search product to add/i).fill(sku)
   await dialog.getByRole('button', { name: new RegExp(sku) }).first().click()

@@ -1,7 +1,7 @@
 import { PrismaPg } from '@prisma/adapter-pg'
 import { expect, test } from '@playwright/test'
 import { PrismaClient } from '../app/generated/prisma/client'
-import { createSimpleProduct, uniqueSuffix } from './helpers'
+import { createSimpleProduct, uniqueSuffix, chooseFirstCustomer } from './helpers'
 
 /** The sales order form says which VAT rate shipping gets before saving, from the same rule the server applies. Makes its own two rates, for no country a real order has. */
 test('shipping on a manual order with no VAT Rate chosen takes the products\' rate, and mixed rates are refused', async ({ page }) => {
@@ -20,7 +20,7 @@ test('shipping on a manual order with no VAT Rate chosen takes the products\' ra
     if (!(await dialog.isVisible())) await newOrderButton.click()
     await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
 
-    await dialog.locator('select').first().selectOption({ index: 1 })
+    await chooseFirstCustomer(dialog)
     await dialog.getByLabel('Incl. VAT').uncheck()
     const addProduct = async (sku: string) => {
       await dialog.getByPlaceholder(/search product to add/i).fill(sku)
@@ -102,9 +102,9 @@ test('picking a VAT Rate on a VAT-inclusive order whose stored rate was renamed 
     if (!(await dialog.isVisible())) await newOrderButton.click()
     await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
 
-    await dialog.locator('select').first().selectOption({ index: 1 })
+    await chooseFirstCustomer(dialog)
     await expect(dialog.getByLabel('Incl. VAT')).toBeChecked()
-    const orderRate = (form: typeof dialog) => form.locator('select').filter({ has: page.locator('option', { hasText: /^(From the products|No VAT)$/ }) })
+    const orderRate = (form: typeof dialog) => form.getByLabel('VAT Rate', { exact: true })
     const shipping = (form: typeof dialog) => form.locator('div').filter({ hasText: /^Shipping/ }).locator('input[type="number"]')
     await orderRate(dialog).selectOption(standard.id)
     await dialog.getByPlaceholder(/search product to add/i).fill(product.sku)

@@ -140,6 +140,15 @@ export async function addStockAdjustment(page: Page, sku: string, qty: number, w
   await dialog.waitFor({ state: 'hidden' })
 }
 
+/** Picks the first customer in the sales order form's search box and returns its name. */
+export async function chooseFirstCustomer(dialog: Locator): Promise<string> {
+  await dialog.getByRole('combobox', { name: /^Customer/ }).click()
+  const option = dialog.getByRole('listbox', { name: 'Customers' }).getByRole('option').first()
+  const text = ((await option.locator('span').first().textContent()) ?? '').trim()
+  await option.click()
+  return text.replace(/\s+\(.+\)$/, '')
+}
+
 export async function createDraftSalesOrder(
   page: Page,
   opts: {
@@ -156,10 +165,7 @@ export async function createDraftSalesOrder(
   }
   await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
 
-  const customerSelect = dialog.locator('select').first()
-  const customerName = ((await customerSelect.locator('option').nth(1).textContent()) ?? '').trim()
-  const customerFullName = customerName.replace(/\s+\(.+\)$/, '')
-  await customerSelect.selectOption({ index: 1 })
+  const customerFullName = await chooseFirstCustomer(dialog)
 
   if (opts.warehouseLabel) {
     await dialog.getByText('Ship From Warehouse').locator('..').locator('select').selectOption({ label: opts.warehouseLabel })

@@ -1,6 +1,7 @@
 'use server'
 
 import { lockTaxRateForEdit } from '@/lib/tax/tax-rate-replaced'
+import { INTERNAL_USER_ROLES } from '@/lib/domain/sales/sales-rep'
 import { lockTaxCodeWrites } from '@/lib/tax/retired-tax-code-guard'
 import { revalidatePath } from 'next/cache'
 import { unstable_rethrow } from 'next/navigation'
@@ -902,7 +903,8 @@ export async function getUsers(): Promise<UserOption[]> {
   // inventory) is what stops the next edit from widening WHAT it returns.
   await requireInternalUser()
   const rows = await db.user.findMany({
-    where: { active: true },
+    // Internal staff only: a supplier-portal user is never a sales representative.
+    where: { active: true, role: { in: INTERNAL_USER_ROLES } },
     select: { id: true, name: true, email: true },
     orderBy: { name: 'asc' },
   })

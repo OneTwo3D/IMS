@@ -41,7 +41,16 @@ export function optionalFieldValue(typed: string, stored: string | null | undefi
   return stored ? '' : undefined
 }
 
-export function CustomerFormDialog({ customer, onClose }: { customer: CustomerRow | null; onClose: () => void }) {
+type CustomerFormDialogProps = {
+  customer: CustomerRow | null
+  onClose: () => void
+  /** Opened inside another form: told the customer just created. */
+  onCreated?: (customer: CustomerRow) => void
+  /** Opened inside another form: lets an existing duplicate be taken instead of creating one (leaving the page would lose the form). */
+  onUseExisting?: (id: string) => void
+}
+
+export function CustomerFormDialog({ customer, onClose, onCreated, onUseExisting }: CustomerFormDialogProps) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [firstName, setFirstName] = useState(customer?.firstName ?? '')
@@ -91,8 +100,8 @@ export function CustomerFormDialog({ customer, onClose }: { customer: CustomerRo
         const found = await findCustomerDuplicates(input)
         if (found.length > 0) { setDuplicates(found); return }
       }
-      const result = customer ? await updateCustomer(customer.id, input) : await createCustomer(input)
-      if (result.success) { router.refresh(); onClose() }
+      const result: { success: boolean; customer?: CustomerRow; error?: string } = customer ? await updateCustomer(customer.id, input) : await createCustomer(input)
+      if (result.success) { router.refresh(); if (result.customer) onCreated?.(result.customer); onClose() }
       else setError(result.error ?? 'Save failed')
     })
   }
@@ -166,8 +175,11 @@ export function CustomerFormDialog({ customer, onClose }: { customer: CustomerRo
               <ul className="list-disc pl-5">
                 {duplicates.map((d) => (
                   <li key={d.id}>
-                    <Link href={`/sales/contacts/${d.id}`} className="underline underline-offset-2">{d.fullName}{d.company ? ` (${d.company})` : ''}</Link>
+                    <Link href={`/sales/contacts/${d.id}`} target={onUseExisting ? '_blank' : undefined} className="underline underline-offset-2">{d.fullName}{d.company ? ` (${d.company})` : ''}</Link>
                     {' '}- same {d.matchedOn === 'email' ? 'email' : 'name and postcode'}
+                    {onUseExisting && (
+                      <Button type="button" variant="outline" size="sm" className="ml-2 h-7" onClick={() => onUseExisting(d.id)} aria-label={`Use ${d.fullName}`}>Use this customer</Button>
+                    )}
                   </li>
                 ))}
               </ul>
