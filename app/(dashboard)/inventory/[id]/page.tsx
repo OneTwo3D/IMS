@@ -5,6 +5,7 @@ import { getProduct, getVariableProducts, listProductCategories, listProductSupp
 import { getWarehouses, getActiveAdjustmentReasons, getStockAdjustmentReasonCostRequired } from '@/app/actions/stock'
 import { getStockUnitOptions } from '@/app/actions/settings'
 import { getPendingHsProposalForProduct } from '@/app/actions/hs-proposals'
+import { GIFT_CARD_ANSWER_LABELS, giftCardAnswerOf } from '@/lib/products/gift-card-answer'
 import { ProductForm } from '@/components/inventory/product-form'
 import { HsProposalPanel } from '@/components/inventory/hs-proposal-panel'
 import { StockActions } from '@/components/inventory/stock-actions'
@@ -136,6 +137,7 @@ export default async function ProductDetailPage({
     ['Manufacturer city', product.manufacturerCity ?? dash],
     ['Weight', product.weight != null ? String(product.weight) : dash],
     ['Dimensions (W x H x D cm)', dims.some((d) => d != null) ? dims.map((d) => d ?? '?').join(' x ') : dash],
+    ['Gift card', GIFT_CARD_ANSWER_LABELS[giftCardAnswerOf(product.giftCard)]],
     ['Oversell allowed', product.oversellAllowed ? 'Yes' : 'No'],
     ['Lead time', `${product.leadTimeDays ?? product.observedLeadTimeDays ?? 14} days`],
   ]
