@@ -6,6 +6,7 @@ import { revalidatePath } from 'next/cache'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { resolveAsnCancelRequest } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_OUTCOMES, prestartRefundSummary, type PrestartRefundOutcome } from '@/lib/domain/prestart-refunds/task'
 import { isStoreCreditMarkHandledRow, STORE_CREDIT_MARK_HANDLED_GATES, refusedActionLabel, refusedActionSubject, type RefusedActionPermanence, type RefusedActionSeverity } from '@/lib/domain/refused-actions'
 
 /**
@@ -41,6 +42,10 @@ export type RefusedActionRow = {
   alerted: boolean
   /** A lost store-credit allocation row: an operator closes it with Mark handled once the credit note was applied in the ledger (or nothing is owed). */
   canMarkHandled: boolean
+  /** The refunded items and amount of a shop refund task; null for every other row. */
+  refundSummary: string | null
+  /** A shop refund task: a person closes it by saying what happened. */
+  canClosePrestartRefund: boolean
   /** What the page showed (attempts and last-seen time): Mark handled closes the row only while it still holds this, so a warning raised since the page loaded is never closed unseen. */
   version: string
 }
@@ -63,10 +68,16 @@ function wantedLinesOf(intent: unknown): string | null {
 type RefusedActionDbRow = Awaited<ReturnType<typeof db.refusedAction.findMany>>[number]
 const versionOf = (row: { attempts: number; lastSeenAt: Date }) => `${row.attempts}@${row.lastSeenAt.toISOString()}`
 
+function salesOrderIdOf(intent: unknown): string | null {
+  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) return null
+  const id = (intent as { salesOrderId?: unknown }).salesOrderId
+  return typeof id === 'string' && id !== '' ? id : null
+}
+
 function toRefusedActionRow(row: RefusedActionDbRow): RefusedActionRow {
   return {
     id: row.id,
-    orderId: row.entityType === 'SALES_ORDER' ? row.entityId : null,
+    orderId: row.entityType === 'SALES_ORDER' ? row.entityId : row.action === PRESTART_REFUND_ACTION ? salesOrderIdOf(row.intent) : null,
     entityType: row.entityType,
     transferId: row.action === 'WMS_ASN_CANCEL_REQUEST' ? transferIdOf(row.intent) : null,
     queryText: row.action === 'WMS_ASN_CANCEL_REQUEST' ? row.detail : null,
@@ -76,7 +87,9 @@ function toRefusedActionRow(row: RefusedActionDbRow): RefusedActionRow {
     severity: row.severity,
     permanence: row.permanence,
     detail: row.detail,
-    wantedLines: wantedLinesOf(row.intent),
+    wantedLines: row.action === PRESTART_REFUND_ACTION ? null : wantedLinesOf(row.intent),
+    refundSummary: row.action === PRESTART_REFUND_ACTION ? prestartRefundSummary(row.entityId, row.intent) : null,
+    canClosePrestartRefund: row.action === PRESTART_REFUND_ACTION,
     attempts: row.attempts,
     firstSeenAt: row.firstSeenAt.toISOString(),
     lastSeenAt: row.lastSeenAt.toISOString(),
@@ -188,6 +201,43 @@ export async function markStoreCreditAllocationHandledAction(refusedActionId: st
     }
     revalidatePath('/sync/exceptions')
     revalidatePath('/sales/store-credit-warnings')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+export type ClosePrestartRefundTaskResult = { success: boolean; error?: string } | FreshAuthFailureResult
+
+/**
+ * Done on a shop refund task (a refund IMS cannot book): the person says what happened to the goods. Needs the sync permission and a fresh sign-in. IMS
+ * books nothing here. The close and the audit entry naming the person are one transaction (no audit entry, no close). A closed task is never reopened.
+ */
+export async function closePrestartRefundTaskAction(refusedActionId: string, outcome: PrestartRefundOutcome): Promise<ClosePrestartRefundTaskResult> {
+  try {
+    const session = await requireFreshPermission('sync')
+    if (typeof refusedActionId !== 'string' || refusedActionId === '') return { success: false, error: 'No task was named.' }
+    if (typeof outcome !== 'string' || !Object.prototype.hasOwnProperty.call(PRESTART_REFUND_OUTCOMES, outcome)) return { success: false, error: 'Choose what happened to the goods.' }
+    const row = await db.refusedAction.findUnique({ where: { id: refusedActionId }, select: { entityId: true, action: true, intent: true } })
+    if (!row || row.action !== PRESTART_REFUND_ACTION) return { success: false, error: 'That is not a shop refund task.' }
+    const closed = await db.$transaction(async (tx) => {
+      const { count } = await tx.refusedAction.updateMany({ where: { id: refusedActionId, action: PRESTART_REFUND_ACTION, resolvedAt: null }, data: { resolvedAt: new Date(), resolution: 'OPERATOR_CONFIRMED' } })
+      if (count === 0) return false
+      await logActivityInTransaction(tx, {
+        entityType: 'SYNC',
+        entityId: row.entityId,
+        action: 'prestart_refund_task_closed',
+        tag: 'sync',
+        userId: session.user.id,
+        description: `Closed the task for shop refund ${row.entityId} (order ${refusedActionSubject(row)}): ${PRESTART_REFUND_OUTCOMES[outcome].toLowerCase()}.`,
+        metadata: { refusedActionId, externalRefundId: row.entityId, outcome },
+      })
+      return true
+    })
+    if (!closed) return { success: false, error: 'That task was already closed.' }
+    revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {
     const freshAuthFailure = freshAuthFailureResult(error)

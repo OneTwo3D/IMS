@@ -53,6 +53,8 @@ export const REFUSED_ACTIONS = {
   XERO_COUPON_SHAPE: { label: 'Coupon-discount document needs an operator', gates: ['XERO_RESPONSE_TOTALS_DIFFER', 'CREDIT_NOTE_SHAPE_MISMATCH'] },
   /** A sales invoice whose store credit (a refund's credit note) could not be settled the intended way: either the credit note could not be allocated before posting and the credit was booked on the issued-credit liability (813) instead, the allocation failed after the invoice posted, the nightly check found a posted credit invoice with no record of its allocation, or the invoice was parked for a missing number and cannot be released. A person checks the credit note in the ledger. */
   XERO_STORE_CREDIT_SETTLEMENT: { label: 'Store credit settled by a fallback: review the credit note', gates: ['SC_CREDIT_NOTE_NOT_ALLOCATABLE', 'SC_ALLOCATION_FAILED', 'SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_RECORD_UNWRITTEN', 'SC_HELD_INVOICE_NOT_RELEASABLE'] },
+  /** A refund of a shop order IMS does not book (sent before IMS started, or not held in IMS), raised so a person checks whether goods came back (lib/domain/prestart-refunds/task.ts, the ONLY writer: one row per shop refund, never reopened). Closes only when a person records the outcome. */
+  PRESTART_REFUND: { label: 'Shop refund IMS cannot book: check whether goods came back', gates: ['ORDER_BEFORE_START', 'ORDER_NOT_HELD', 'CUTOFF_MISSING'] },
 } as const
 export type RefusedActionName = keyof typeof REFUSED_ACTIONS
 
@@ -291,6 +293,14 @@ export function describeRefusedActionAlert(row: EscalationRow, now: Date): { tit
       title: `${refusedActionLabel(row.action)}`,
       actionUrl: STORE_CREDIT_WARNINGS_URL,
       message: `${refusedActionLabel(row.action)} for order ${refusedActionSubject(row)}: raised ${row.attempts} time${row.attempts === 1 ? '' : 's'} over ${age}. ${standing}${row.detail ? ` ${row.detail}` : ''} Open Sales > Store-credit warnings to see it and mark it handled.`,
+    }
+  }
+  if (row.action === 'PRESTART_REFUND') {
+    // Nothing is retrying this one: a person checks the goods. Its own wording, never "refused N times".
+    return {
+      title: refusedActionLabel(row.action),
+      actionUrl: '/sync/exceptions',
+      message: `A refund of shop order ${refusedActionSubject(row)} has waited ${age} for a person.${row.detail ? ` ${row.detail}` : ''} Open Sync > Exceptions to see the refunded items and record what happened.`,
     }
   }
   return {
