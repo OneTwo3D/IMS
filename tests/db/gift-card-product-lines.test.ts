@@ -42,6 +42,22 @@ async function load() {
   return { db, actions, importWcOrder }
 }
 
+// The shared database may carry accounting settings an earlier file left, under which a gift card order is refused until its liability account is mapped:
+// these tests start with none and put them back.
+let leftover: Array<{ key: string; value: string }> = []
+test.before(async () => {
+  if (skip) return
+  const { db } = await load()
+  leftover = await db.setting.findMany({ where: { OR: [{ key: { startsWith: 'xero_' } }, { key: 'plugin_xero_enabled' }] }, select: { key: true, value: true } })
+  await db.setting.deleteMany({ where: { key: { in: leftover.map((row) => row.key) } } })
+})
+test.after(async () => {
+  if (skip) return
+  const { db } = await load()
+  for (const row of leftover) await db.setting.upsert({ where: { key: row.key }, create: row, update: { value: row.value } })
+  await db.$disconnect()
+})
+
 test('new, edited and cloned lines of a gift card product are marked; other lines and existing lines are left alone', { skip }, async () => {
   const { db, actions } = await load()
   const run = randomUUID().slice(0, 8)
@@ -241,8 +257,3 @@ test('the migration fills products that already sold a marked line, and can run 
   assert.ok(order.id)
 })
 
-test.after(async () => {
-  if (skip) return
-  const { db } = await import('../../lib/db')
-  await db.$disconnect()
-})

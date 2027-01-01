@@ -18,7 +18,7 @@ if (RUN) {
   mock.module('next/navigation', { namedExports: { redirect: () => {} } })
   mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
   mock.module('@/lib/auth/server', {
-    namedExports: { requireAuth: async () => ({}), requireInternalUser: async () => ({}), requirePermission: async () => {} },
+    namedExports: { requireAuth: async () => ({}), requireInternalUser: async () => ({}), requirePermission: async () => ({ user: { id: null, role: 'ADMIN' } }) },
   })
   mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}, pushProductMetadata: async (id: string) => { pushed.push(id) } } })
 }
