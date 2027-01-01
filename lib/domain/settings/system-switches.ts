@@ -1,6 +1,7 @@
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
+import { IMS_INVOICE_PDF_STARTED_AT_KEY, IMS_INVOICE_PDF_SWITCH_KEY } from '@/lib/domain/invoice-documents/ims/switch'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 
 /**
@@ -191,6 +192,9 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch('wms_despatch_quantity_check_enabled'),
   booleanSwitch('wc_invoice_note_enabled'),
   booleanSwitch('wc_invoice_document_enabled'),
+  // Invoice PDFs rendered by IMS from the posted accounting entry (lib/domain/invoice-documents/ims). ADMIN: it changes the document a customer receives. Turning it ON stamps
+  // the instant (`stampOnKey`): only invoices posted at or after it get an IMS-made PDF. Turning it off stops new ones; invoices already IMS's stay IMS's.
+  { ...booleanSwitch(IMS_INVOICE_PDF_SWITCH_KEY, undefined, true), stampOnKey: IMS_INVOICE_PDF_STARTED_AT_KEY },
   booleanSwitch('wms_refund_remainder_task_enabled'),
   booleanSwitch('wc_order_amendment_write_enabled'),
   booleanSwitch('wc_order_amendment_unpaid_rewrite_enabled'),

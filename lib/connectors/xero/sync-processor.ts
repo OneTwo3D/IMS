@@ -8455,6 +8455,15 @@ export async function processClaimedEntry(
       // produce the same path from the same document — there is no second document to create, so a
       // fence here would renew a claim to protect nothing.
       try {
+        // AN INVOICE IMS MAKES ITSELF (lib/domain/invoice-documents/ims): rendered from the entry read back, stored, and never Xero's PDF. The row
+        // succeeds only once the document is stored, so the customer's e-mail, queued after it, waits for it. No fence: reads and local writes only,
+        // and the document's own lease lets one of two workers make it.
+        const { resolveInvoicePdfSource } = await import('@/lib/domain/invoice-documents/ims/source')
+        if (await resolveInvoicePdfSource(orderId) === 'IMS') {
+          const { makeImsInvoiceDocument } = await import('@/lib/domain/invoice-documents/ims/after-posting')
+          const { xeroInvoiceDocumentDeps } = await import('./invoice-document-deps')
+          return await makeImsInvoiceDocument(orderId, xeroInvoiceDocumentDeps())
+        }
         const { downloadXeroInvoicePdf, saveInvoicePdf } = await import('./invoice-pdf')
         const pdfBuffer = await downloadXeroInvoicePdf(accountingInvoiceId)
         if (!pdfBuffer) return { success: false, error: 'Failed to download Xero invoice PDF' }

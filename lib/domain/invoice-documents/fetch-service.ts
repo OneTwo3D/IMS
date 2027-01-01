@@ -24,6 +24,8 @@
  *    1 day, 7 days and then every 30 days (the fetch state's next time), and a changed one is promoted by the rule above.
  *  - FAIL CLOSED. The document is selected only from an unambiguous ledger answer (see claim-selection.ts), and a voided
  *    document is the customer's only on a cancelled order.
+ *  - IMS'S OWN INVOICES (ims/source.ts). An invoice IMS makes itself is never taken from the ledger's PDF: the posted entry is read as data,
+ *    compared with the order, and rendered by IMS (ims/prepare.ts). The lease, the promotion and the versioning are the same.
  *  - BOUNDED. A document the ledger does not hold yet is retried on a widening schedule; a missing one (or one it returns without
  *    a Type) is escalated after a long time and an ambiguous one at once. Neither is retried by the sweep again until
  *    a person acts.
@@ -36,14 +38,17 @@ import { INVOICE_DOCUMENT_PROMOTION_LOCK_NAMESPACE } from '@/lib/db/advisory-loc
 
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { invoiceDocumentStoredPath, saveInvoiceDocumentFile } from '@/lib/invoice-pdf'
+import { invoiceDocumentStoredPath, loadInvoiceDocumentFile, saveInvoiceDocumentFile } from '@/lib/invoice-pdf'
+import type { PostedDocumentRead } from '@/lib/connectors/xero/posted-document-read'
 import { ownershipFingerprintsMatch, selectDocumentClaim, type DocumentClaim } from './claim-selection'
 import type { RequiredXeroConnection } from '@/lib/connectors/xero/api'
 import { assessDocumentEvidence, expectedInvoiceGross, type EvidenceSubject } from './order-evidence'
 import { nextAttemptDelayMs, recheckDelayMs, shouldEscalateMissing } from './backoff'
 import { validateFetchedPdf } from './pdf-validate'
 import { otherOrdersHoldingInvoiceNumber } from './number-uniqueness'
-import { orderEvidenceFingerprint, orderEvidenceKey } from './order-fingerprint'
+import { IMS_ORDER_EVIDENCE_SELECT, imsEvidenceFingerprint, orderEvidenceFingerprint, orderEvidenceKey } from './order-fingerprint'
+import { prepareImsInvoice, type ImsDocumentFacts, type LedgerTaxRatesRead } from './ims/prepare'
+import { resolveInvoicePdfSource } from './ims/source'
 import { invoiceDocumentResetRunning, tryShareResetLock } from './reset-lock'
 
 export type InvoiceDocumentKindName = 'INVOICE' | 'CREDIT_NOTE'
@@ -68,6 +73,9 @@ export type InvoiceDocumentDeps = {
   lookupCreditNoteClaims: (creditNoteNumber: string) => Promise<DocumentClaimsResult>
   downloadPdf: (kind: InvoiceDocumentKindName, documentId: string, connection?: RequiredXeroConnection) => Promise<DocumentDownloadResult>
   now: () => Date
+  /** For IMS-made invoices: the posted entry as data, and the rate of each ledger tax type. Without them such a document waits. */
+  readPostedInvoice?: (documentId: string) => Promise<PostedDocumentRead>
+  readLedgerTaxRates?: () => Promise<LedgerTaxRatesRead>
   /** Calls left in the ledger's rolling day, or null when unknown. The sweep defers on-demand requests while it is low OR unknown (o3d-hvzdx). */
   dayCallsRemaining?: () => number | null | Promise<number | null>
 }
@@ -143,14 +151,14 @@ async function renewLease(subjectKey: string, token: string, now: Date): Promise
   return renewed.count > 0
 }
 
-async function escalate(input: EnsureInvoiceDocumentInput, reason: string): Promise<void> {
+async function escalate(input: EnsureInvoiceDocumentInput, reason: string, verb: 'fetched' | 'made' = 'fetched'): Promise<void> {
   await logActivity({
     entityType: 'SALES_ORDER',
     entityId: input.orderId,
     action: 'invoice_document_needs_attention',
     tag: 'accounting',
     level: 'WARNING',
-    description: `The ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} PDF for this order was not fetched and needs a person: ${reason}`,
+    description: `The ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} PDF for this order was not ${verb} and needs a person: ${reason}`,
     metadata: { kind: input.kind, refundId: input.refundId ?? null, reason },
     resolveUser: false,
   }).catch(() => { /* logging must never change the outcome */ })
@@ -166,6 +174,11 @@ export async function releaseInvoiceDocumentForReview(subject: { orderId: string
     data: { status: 'PENDING', nextAttemptAt: null, lastError: null },
   })
   return released.count > 0
+}
+
+async function storedFileIntact(orderId: string, sha256: string): Promise<boolean> {
+  const bytes = await loadInvoiceDocumentFile(orderId, sha256)
+  return bytes !== null && createHash('sha256').update(bytes).digest('hex') === sha256
 }
 
 export async function ensureInvoiceDocument(
@@ -228,6 +241,7 @@ async function ensureUnderLease(
       storeCreditForeign: true,
       storeCreditAssessment: true,
       createdAt: true,
+      accountingInvoiceId: true,
     },
   })
   if (!order) return { status: 'not-applicable', reason: 'the order does not exist' }
@@ -287,8 +301,10 @@ async function ensureUnderLease(
   }
   const existingCurrent = await db.salesOrderInvoiceDocument.findFirst({
     where: { orderId: input.orderId, kind: input.kind, refundId: input.refundId ?? null, supersededAt: null },
-    select: { id: true },
+    select: { id: true, source: true, sha256: true, facts: true, evidenceKey: true, withdrawnAt: true, documentNumber: true },
   })
+  // Who makes this PDF. Credit notes are the ledger's.
+  let makesOwn = input.kind === 'INVOICE' && (await resolveInvoicePdfSource(input.orderId)) === 'IMS'
   // A document already stored is being RECHECKED: a failure or a wait leaves it in place and never escalates a "missing" document.
   const isRecheck = existingCurrent !== null
   const firstSeenAt = state?.createdAt ?? now
@@ -307,7 +323,8 @@ async function ensureUnderLease(
   }
   const needsAttention = async (reason: string): Promise<EnsureInvoiceDocumentOutcome> => {
     await recordState(input, subjectKey, token, { status: 'NEEDS_ATTENTION', error: reason, attempted: true }, now)
-    await escalate(input, reason)
+    // An IMS invoice is tried again by its posting follow-up: the same finding is reported once.
+    if (!makesOwn || state?.lastError !== reason) await escalate(input, reason, makesOwn ? 'made' : 'fetched')
     return { status: 'needs-attention', reason }
   }
   // Stop showing the stored document to the customer: bytes and history stay, the lease is checked in the same transaction, staff can still
@@ -352,59 +369,118 @@ async function ensureUnderLease(
 
   if (grossUnderivable) return needsAttention(`${label}: ${grossUnderivable}`)
 
-  const lookup = input.kind === 'INVOICE' ? await deps.lookupInvoiceClaims(number) : await deps.lookupCreditNoteClaims(number)
-  if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
-  if (!lookup.ok) {
-    const reason = `${label}: ${lookup.error}`
-    // A number the ledger's filter cannot express will never come right by waiting.
-    if (lookup.unaskable) return needsAttention(reason)
-    if (lookup.untyped) return untypedAnswer(reason)
-    return defer(reason, 'failed', lookup.stop === true)
-  }
-
-  const selection = selectDocumentClaim(lookup.claims, label, { orderCancelled: order.status === 'CANCELLED' })
-  if (selection.outcome === 'attention') return needsAttention(selection.reason)
-  if (selection.outcome === 'wait') {
-    if (selection.voidedOnActiveOrder && isRecheck) {
-      await withdrawStored('invoice_document_withdrawn', `The ledger voided ${label} on an order that is not cancelled: the stored PDF is no longer shown to the customer until a replacement is issued`)
+  // The entry: the one IMS posted (named by its id), or the one found under the number and shown to be this order's.
+  let claim: DocumentClaim
+  let connection: RequiredXeroConnection | undefined
+  let matched: string[] = ['ledger-id']
+  if (makesOwn && order.accountingInvoiceId) {
+    claim = { documentId: order.accountingInvoiceId, documentNumber: number, status: 'UNKNOWN' }
+  } else {
+    const lookup = input.kind === 'INVOICE' ? await deps.lookupInvoiceClaims(number) : await deps.lookupCreditNoteClaims(number)
+    if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
+    if (!lookup.ok) {
+      const reason = `${label}: ${lookup.error}`
+      // A number the ledger's filter cannot express will never come right by waiting.
+      if (lookup.unaskable) return needsAttention(reason)
+      if (lookup.untyped) return untypedAnswer(reason)
+      return defer(reason, 'failed', lookup.stop === true)
     }
-    return missing(selection.reason)
-  }
-  const claim = selection.claim
 
-  const evidence = assessDocumentEvidence(evidenceSubject, claim)
-  if (!evidence.ok) return evidence.conflict ? conflictNeedsAttention(`${label}: ${evidence.reason}`) : needsAttention(`${label}: ${evidence.reason}`)
+    const selection = selectDocumentClaim(lookup.claims, label, { orderCancelled: order.status === 'CANCELLED' })
+    if (selection.outcome === 'attention') return needsAttention(selection.reason)
+    if (selection.outcome === 'wait') {
+      if (selection.voidedOnActiveOrder && isRecheck) {
+        await withdrawStored('invoice_document_withdrawn', `The ledger voided ${label} on an order that is not cancelled: the stored PDF is no longer shown to the customer until a replacement is issued`)
+      }
+      return missing(selection.reason)
+    }
+    claim = selection.claim
 
-  // The download is built from the connection that answered the lookup (a change refuses it before it is sent)...
-  const download = await deps.downloadPdf(input.kind, claim.documentId, lookup.connection)
-  if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
-  if (!download.ok) return defer(`${label}: ${download.error}`, 'failed', download.stop)
-
-  // ...and the document is read AGAIN: ownership was judged on the lookup, the bytes came from a separate request, and the ledger can
-  // change a document (or the connection can move to another organisation) in between. The re-read must name the same connection and
-  // the same document with the same status, total, currency, customer, reference, date and last-modified stamp, and must pass
-  // selection and the order evidence again; otherwise the bytes are discarded and the next pass starts again.
-  const recheck = input.kind === 'INVOICE' ? await deps.lookupInvoiceClaims(number) : await deps.lookupCreditNoteClaims(number)
-  if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
-  if (!recheck.ok) {
-    const reason = `${label}: the document could not be re-read after the download, so its bytes are discarded: ${recheck.error}`
-    if (recheck.untyped) return untypedAnswer(reason)
-    return defer(reason, 'failed', recheck.stop === true)
-  }
-  if (lookup.connection && (recheck.connection?.tenantId !== lookup.connection.tenantId || (recheck.connection?.connectionGeneration ?? null) !== lookup.connection.connectionGeneration)) {
-    return defer(`${label}: the Xero connection changed between the lookup and the re-read, so the downloaded bytes are discarded`, 'failed')
-  }
-  const reselected = selectDocumentClaim(recheck.claims, label, { orderCancelled: order.status === 'CANCELLED' })
-  if (reselected.outcome !== 'select' || !ownershipFingerprintsMatch(claim, reselected.claim) || !assessDocumentEvidence(evidenceSubject, reselected.claim).ok) {
-    return defer(`${label}: the ledger document changed between the lookup and the download, so the downloaded bytes are discarded`, 'failed')
+    const evidence = assessDocumentEvidence(evidenceSubject, claim)
+    if (!evidence.ok) return evidence.conflict ? conflictNeedsAttention(`${label}: ${evidence.reason}`) : needsAttention(`${label}: ${evidence.reason}`)
+    matched = evidence.matched
+    connection = lookup.connection
+    // An invoice another system posted: its own date says whether IMS makes its PDF.
+    if (input.kind === 'INVOICE') makesOwn = (await resolveInvoicePdfSource(input.orderId, { ledgerDate: claim.dateString })) === 'IMS'
   }
 
-  const validation = validateFetchedPdf(download.buffer)
+  let bytes: Buffer
+  let documentStatus = claim.status
+  let documentNumber = claim.documentNumber
+  let fingerprint = fingerprintAtStart
+  /** What only an IMS-made version carries. */
+  let own: { source: 'IMS'; language: string | null; facts: ImsDocumentFacts } | null = null
+
+  if (makesOwn) {
+    if (!deps.readPostedInvoice || !deps.readLedgerTaxRates) return defer(`${label}: IMS cannot read the posted entry here`, 'failed')
+    const read = await deps.readPostedInvoice(claim.documentId)
+    if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
+    if (!read.ok) return defer(`${label}: ${read.error}`, 'failed', read.stop === true)
+    if (connection && (read.connection?.tenantId !== connection.tenantId || (read.connection?.connectionGeneration ?? null) !== connection.connectionGeneration)) {
+      return defer(`${label}: the Xero connection changed between the lookup and the read`, 'failed')
+    }
+    const ledgerStatus = read.document.status
+    if (ledgerStatus !== 'AUTHORISED' && ledgerStatus !== 'PAID') {
+      // VOIDED OR DELETED: a PDF IMS made would still look valid (the ledger's own carries a VOID mark), so it is withdrawn, cancelled order or not.
+      if ((ledgerStatus === 'VOIDED' || ledgerStatus === 'DELETED') && isRecheck) {
+        await withdrawStored('invoice_document_withdrawn', `The ledger ${ledgerStatus === 'VOIDED' ? 'voided' : 'deleted'} ${label}: the stored PDF is no longer shown to the customer`)
+      }
+      return defer(`${label}: the ledger entry is ${ledgerStatus}, so no invoice is made from it`, 'waiting')
+    }
+    const current = existingCurrent?.source === 'IMS'
+      ? {
+          facts: existingCurrent.facts,
+          evidenceKey: existingCurrent.evidenceKey,
+          withdrawn: existingCurrent.withdrawnAt !== null,
+          fileIntact: await storedFileIntact(input.orderId, existingCurrent.sha256),
+        }
+      : null
+    const prepared = await prepareImsInvoice({ orderId: input.orderId, document: read.document, current, readRates: deps.readLedgerTaxRates })
+    if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
+    if (prepared.kind === 'wait') return defer(`${label}: ${prepared.reason}`, 'waiting')
+    if (prepared.kind === 'refused') return conflictNeedsAttention(`${label}: ${prepared.reason}`)
+    if (prepared.kind === 'unchanged') {
+      await recordState(input, subjectKey, token, { status: 'DONE', error: null, nextAttemptAt: new Date(now.getTime() + recheckDelayMs(rechecksDone)), attempted: true, rechecks: rechecksDone }, now)
+      return { status: 'stored', documentId: existingCurrent!.id, created: false }
+    }
+    bytes = prepared.bytes
+    documentStatus = ledgerStatus
+    documentNumber = read.document.number
+    fingerprint = prepared.fingerprint
+    own = { source: 'IMS', language: prepared.language, facts: prepared.facts }
+  } else {
+    // The download is built from the connection that answered the lookup (a change refuses it before it is sent)...
+    const download = await deps.downloadPdf(input.kind, claim.documentId, connection)
+    if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
+    if (!download.ok) return defer(`${label}: ${download.error}`, 'failed', download.stop)
+
+    // ...and the document is read AGAIN: ownership was judged on the lookup, the bytes came from a separate request, and the ledger can
+    // change a document (or the connection can move to another organisation) in between. The re-read must name the same connection and
+    // the same document with the same status, total, currency, customer, reference, date and last-modified stamp, and must pass
+    // selection and the order evidence again; otherwise the bytes are discarded and the next pass starts again.
+    const recheck = input.kind === 'INVOICE' ? await deps.lookupInvoiceClaims(number) : await deps.lookupCreditNoteClaims(number)
+    if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
+    if (!recheck.ok) {
+      const reason = `${label}: the document could not be re-read after the download, so its bytes are discarded: ${recheck.error}`
+      if (recheck.untyped) return untypedAnswer(reason)
+      return defer(reason, 'failed', recheck.stop === true)
+    }
+    if (connection && (recheck.connection?.tenantId !== connection.tenantId || (recheck.connection?.connectionGeneration ?? null) !== connection.connectionGeneration)) {
+      return defer(`${label}: the Xero connection changed between the lookup and the re-read, so the downloaded bytes are discarded`, 'failed')
+    }
+    const reselected = selectDocumentClaim(recheck.claims, label, { orderCancelled: order.status === 'CANCELLED' })
+    if (reselected.outcome !== 'select' || !ownershipFingerprintsMatch(claim, reselected.claim) || !assessDocumentEvidence(evidenceSubject, reselected.claim).ok) {
+      return defer(`${label}: the ledger document changed between the lookup and the download, so the downloaded bytes are discarded`, 'failed')
+    }
+    bytes = download.buffer
+  }
+
+  const validation = validateFetchedPdf(bytes)
   if (!validation.ok) return defer(`${label}: ${validation.reason}`, 'failed')
 
   // The bytes go to disk BEFORE the row that points at them, content-addressed so a crash in between leaves
   // an unreferenced file that the next attempt reuses, never a row without its file.
-  await saveInvoiceDocumentFile(input.orderId, validation.sha256, download.buffer)
+  await saveInvoiceDocumentFile(input.orderId, validation.sha256, bytes)
   const storedPath = invoiceDocumentStoredPath(input.orderId, validation.sha256)
 
   const recorded = await db.$transaction(async (tx) => {
@@ -429,6 +505,10 @@ async function ensureUnderLease(
       nowCreditNote = (await tx.salesOrderRefund.findUnique({ where: { id: input.refundId! }, select: { creditNoteNumber: true } }))?.creditNoteNumber ?? ''
     }
     if (!nowOrder || orderEvidenceKey(nowOrder, nowCreditNote) !== evidenceKeyAtStart) return { kind: 'order-changed' as const }
+    // An IMS document also prints the language and addresses it was rendered with.
+    if (own && imsEvidenceFingerprint(await tx.salesOrder.findUniqueOrThrow({ where: { id: input.orderId }, select: IMS_ORDER_EVIDENCE_SELECT }), nowCreditNote) !== fingerprint) {
+      return { kind: 'order-changed' as const }
+    }
     // AND THE NUMBER IS STILL ONLY THIS ORDER'S: another order may have been given it since the uniqueness check at the start.
     const heldBy = input.kind === 'INVOICE'
       ? await otherOrdersHoldingInvoiceNumber(tx, input.orderId, number)
@@ -454,7 +534,7 @@ async function ensureUnderLease(
       documentId = existing.id
       if (!existing.supersededAt) {
         // Already the current version (a recheck found it unchanged, or a withdrawn one is valid again): make sure it is served.
-        await tx.salesOrderInvoiceDocument.update({ where: { id: existing.id }, data: { withdrawnAt: null, evidenceKey: fingerprintAtStart } })
+        await tx.salesOrderInvoiceDocument.update({ where: { id: existing.id }, data: { withdrawnAt: null, evidenceKey: fingerprint, ...own } })
       }
       if (existing.supersededAt) {
         // The ledger reverted to bytes seen before: that version is current again.
@@ -462,13 +542,15 @@ async function ensureUnderLease(
           where: { orderId: input.orderId, kind: input.kind, refundId: input.refundId ?? null, supersededAt: null },
           data: { supersededAt: deps.now() },
         })
-        await tx.salesOrderInvoiceDocument.update({ where: { id: existing.id }, data: { supersededAt: null, withdrawnAt: null, evidenceKey: fingerprintAtStart } })
+        await tx.salesOrderInvoiceDocument.update({ where: { id: existing.id }, data: { supersededAt: null, withdrawnAt: null, evidenceKey: fingerprint, ...own } })
       }
     } else {
       await tx.salesOrderInvoiceDocument.updateMany({
         where: { orderId: input.orderId, kind: input.kind, refundId: input.refundId ?? null, supersededAt: null },
         data: { supersededAt: deps.now() },
       })
+      // Each new IMS version of the order's invoice is numbered, and its download name says so.
+      const earlier = own ? await tx.salesOrderInvoiceDocument.count({ where: { orderId: input.orderId, kind: input.kind, refundId: input.refundId ?? null, source: 'IMS' } }) : 0
       const row = await tx.salesOrderInvoiceDocument.create({
         data: {
           orderId: input.orderId,
@@ -476,13 +558,14 @@ async function ensureUnderLease(
           kind: input.kind,
           connector: INVOICE_DOCUMENT_CONNECTOR,
           externalDocumentId: claim.documentId,
-          documentNumber: claim.documentNumber,
-          externalStatus: claim.status.toUpperCase(),
+          documentNumber,
+          externalStatus: documentStatus.toUpperCase(),
           sha256: validation.sha256,
           byteSize: validation.byteSize,
           storedPath,
           fetchedAt: deps.now(),
-          evidenceKey: fingerprintAtStart,
+          evidenceKey: fingerprint,
+          ...(own ? { ...own, version: earlier + 1 } : {}),
         },
         select: { id: true },
       })
@@ -519,9 +602,13 @@ async function ensureUnderLease(
       tag: 'accounting',
       level: 'INFO',
       description: isRecheck
-        ? `The ledger amended the ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} for ${label}: stored the new version and kept the previous one`
-        : `Stored the ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} PDF for ${label} from the ledger`,
-      metadata: { kind: input.kind, refundId: input.refundId ?? null, externalDocumentId: claim.documentId, sha256: validation.sha256, byteSize: validation.byteSize, evidence: evidence.matched },
+        ? own
+          ? `IMS made a new version of the invoice PDF for ${label} and kept the previous one`
+          : `The ledger amended the ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} for ${label}: stored the new version and kept the previous one`
+        : own
+          ? `IMS made the invoice PDF for ${label} from the posted entry`
+          : `Stored the ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} PDF for ${label} from the ledger`,
+      metadata: { kind: input.kind, refundId: input.refundId ?? null, externalDocumentId: claim.documentId, sha256: validation.sha256, byteSize: validation.byteSize, evidence: matched },
       resolveUser: false,
     }).catch(() => { /* logging must never change the outcome */ })
   }

@@ -7,7 +7,8 @@
  * document is marked due for a re-fetch (the sweep's recheck picks it up and rewrites the file).
  *
  * An order with no document row falls back to the legacy flat file written by the accounting connector's own PDF step (an invoice IMS
- * posted itself). Once a document row exists, the flat file is never read for that order.
+ * posted itself). Once a document row exists, the flat file is never read for that order, and it is never read for an invoice IMS makes
+ * itself (ims/source.ts): that one is served from its own stored version or not at all.
  */
 
 import { createHash } from 'node:crypto'
@@ -15,7 +16,8 @@ import { createHash } from 'node:crypto'
 import { db } from '@/lib/db'
 import { xeroInvoiceNumberIdentity } from '@/lib/domain/accounting/invoice-number-ownership'
 import { otherOrdersHoldingInvoiceNumber } from './number-uniqueness'
-import { ORDER_EVIDENCE_SELECT, orderEvidenceFingerprint } from './order-fingerprint'
+import { IMS_ORDER_EVIDENCE_SELECT, ORDER_EVIDENCE_SELECT, imsEvidenceFingerprint, orderEvidenceFingerprint } from './order-fingerprint'
+import { resolveInvoicePdfSource } from './ims/source'
 import { loadInvoiceDocumentFile, loadInvoicePdf } from '@/lib/invoice-pdf'
 
 async function markDue(orderId: string): Promise<void> {
@@ -23,6 +25,24 @@ async function markDue(orderId: string): Promise<void> {
     where: { orderId, kind: 'INVOICE', refundId: null, status: { not: 'NEEDS_ATTENTION' } },
     data: { nextAttemptAt: new Date(0) },
   }).catch(() => { /* the integrity scan finds it too */ })
+}
+
+/** Has the order moved on from what the stored version was judged against? An IMS-made one also prints language and addresses. */
+async function orderChangedSince(orderId: string, current: { source: string; evidenceKey: string | null; order: Parameters<typeof orderEvidenceFingerprint>[0] }): Promise<boolean> {
+  if (!current.evidenceKey) return false
+  if (current.source !== 'IMS') return current.evidenceKey !== orderEvidenceFingerprint(current.order, null)
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: IMS_ORDER_EVIDENCE_SELECT })
+  return current.evidenceKey !== imsEvidenceFingerprint(order, null)
+}
+
+/** What a download name of the current invoice carries after the number: nothing, or "-v2", "-v3"... for an amended invoice IMS made. */
+export async function currentInvoiceFileSuffix(orderId: string): Promise<string> {
+  const current = await db.salesOrderInvoiceDocument.findFirst({
+    where: { orderId, kind: 'INVOICE', refundId: null, supersededAt: null },
+    select: { version: true },
+    orderBy: { fetchedAt: 'desc' },
+  })
+  return current && current.version > 1 ? `-v${current.version}` : ''
 }
 
 export type InvoiceUnavailableReason = 'withdrawn' | 'number-shared' | 'order-changed'
@@ -34,12 +54,12 @@ export type InvoiceUnavailableReason = 'withdrawn' | 'number-shared' | 'order-ch
 export async function currentInvoiceUnavailableReason(orderId: string): Promise<InvoiceUnavailableReason | null> {
   const current = await db.salesOrderInvoiceDocument.findFirst({
     where: { orderId, kind: 'INVOICE', refundId: null, supersededAt: null },
-    select: { withdrawnAt: true, documentNumber: true, evidenceKey: true, order: { select: ORDER_EVIDENCE_SELECT } },
+    select: { withdrawnAt: true, documentNumber: true, evidenceKey: true, source: true, order: { select: ORDER_EVIDENCE_SELECT } },
     orderBy: { fetchedAt: 'desc' },
   })
   if (!current) return null
   if (current.withdrawnAt) return 'withdrawn'
-  if (current.evidenceKey && current.evidenceKey !== orderEvidenceFingerprint(current.order, null)) return 'order-changed'
+  if (await orderChangedSince(orderId, current)) return 'order-changed'
   return (await otherOrdersHoldingInvoiceNumber(db, orderId, current.documentNumber)) > 0 ? 'number-shared' : null
 }
 
@@ -62,10 +82,10 @@ async function flagNumberCollision(orderId: string): Promise<void> {
 export async function loadCurrentInvoicePdf(orderId: string, options: { includeWithdrawn?: boolean } = {}): Promise<Buffer | null> {
   const current = await db.salesOrderInvoiceDocument.findFirst({
     where: { orderId, kind: 'INVOICE', refundId: null, supersededAt: null },
-    select: { sha256: true, documentNumber: true, withdrawnAt: true, evidenceKey: true, order: { select: ORDER_EVIDENCE_SELECT } },
+    select: { sha256: true, documentNumber: true, withdrawnAt: true, evidenceKey: true, source: true, order: { select: ORDER_EVIDENCE_SELECT } },
     orderBy: { fetchedAt: 'desc' },
   })
-  if (!current) return loadInvoicePdf(orderId)
+  if (!current) return (await resolveInvoicePdfSource(orderId)) === 'IMS' ? null : loadInvoicePdf(orderId)
 
   // WITHDRAWN: the ledger voided it on an order that is still live. Kept, never served to the customer.
   if (current.withdrawnAt && !options.includeWithdrawn) return null
@@ -80,7 +100,7 @@ export async function loadCurrentInvoicePdf(orderId: string, options: { includeW
   // the order numbers. A change after storage means the document may no longer be this order's; it is not served to the customer, the
   // document is made due for a re-fetch (which re-judges it and refreshes the fingerprint), and staff can still open it.
   // A row with no fingerprint predates the column and cannot be checked.
-  if (current.evidenceKey && current.evidenceKey !== orderEvidenceFingerprint(current.order, null)) {
+  if (await orderChangedSince(orderId, current)) {
     await markDue(orderId)
     if (!options.includeWithdrawn) return null
   }
