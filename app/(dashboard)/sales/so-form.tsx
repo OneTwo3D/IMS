@@ -901,7 +901,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                       <TableRow key={line.key}>
                         <TableCell>
                           <ProductLink productId={line.productId} sku={line.sku} name={line.name} />
-                          <OrderLineNotes notes={[unsellableNote(line.productId), line.taxRateWarning, stockNote]} />
+                          <OrderLineNotes notes={[unsellableNote(line.productId)]} />
+                          <OrderLineNotes notes={[line.taxRateWarning, stockNote]} />
                         </TableCell>
                         {warehouseId && (
                           <TableCell className={`text-right text-xs tabular-nums ${stock.available < line.qty ? 'text-destructive font-medium' : 'text-muted-foreground'}`}>

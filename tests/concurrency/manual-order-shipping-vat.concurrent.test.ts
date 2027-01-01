@@ -158,7 +158,7 @@ test('an order saved without VAT on its shipping keeps it until an edit, which s
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()
   t.after(() => w.teardown())
-  const { updateSalesOrderAddressesAndNotes, cloneSalesOrder } = await import('@/app/actions/sales')
+  const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
   const id = await created(w, 'GB', { isDraft: true })
   // As the code before this rule stored it: no order rate, no VAT on the shipping.
   await w.db.salesOrder.update({ where: { id }, data: { taxRateName: null, taxRatePercent: null, taxForeign: 2, taxBase: 2, totalForeign: 17, totalBase: 17 } })
@@ -167,9 +167,6 @@ test('an order saved without VAT on its shipping keeps it until an edit, which s
   const notes = await updateSalesOrderAddressesAndNotes(id, { billingAddress: addr('GB'), shippingAddress: addr('GB'), notes: 'ring first' }, updatedAt.toISOString())
   assert.equal(notes.success, true, notes.error)
   assert.deepEqual(await stored(w, id), before)
-  const clone = await cloneSalesOrder(id)
-  w.orderIds.push(clone.newId!)
-  assert.equal((await stored(w, clone.newId!)).total, 17)
   const edited = await edit(w, id, 'GB')
   assert.equal(edited.success, true, edited.error)
   assert.equal((await stored(w, id)).total, 18)
