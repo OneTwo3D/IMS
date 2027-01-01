@@ -788,6 +788,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'o3d-kyey fixed what round 5 had only declared. Sales, Customer Mix and Gross Margin now load the period’s credit, bucket it by its stamped basis, subtract only the bucket that is the same unit as the figure, publish the rest beside it, and mark each figure exact / ≤ / ? — ratios by their own case analysis, never from the linear flag. Customer Mix’s gross profit also moved onto the EX-VAT revenue (COGS is ex-tax) and is WITHHELD where no cost was posted.',
   },
   {
+    file: 'lib/domain/customer-documents/render.ts',
+    figures: ['margins'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'PDF page margins — a layout inset, not a money figure.',
+  },
+  {
     file: 'lib/pdf.ts',
     figures: ['margins'],
     treatment: 'not-refund-sensitive',
