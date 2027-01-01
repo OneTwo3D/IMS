@@ -2065,7 +2065,7 @@ export async function generateVariantsFromOptions(
     created++
   }
 
-  const leftUnmarked = created > 0 && (await giftCardMarkForNewVariation(db, productId, canEditPrices)).unmarked
+  const leftUnmarked = !canEditPrices && created > 0 && (await giftCardMarkForNewVariation(db, productId, canEditPrices)).unmarked
   await logActivity({
     entityType: 'PRODUCT',
     entityId: productId,
