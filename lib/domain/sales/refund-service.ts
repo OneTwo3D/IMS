@@ -65,7 +65,7 @@ import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/doma
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
-import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes, withStampedGiftCardLines } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { planSplitDiscountReversal } from '@/lib/domain/sales/discount-tax-split-plan'
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
@@ -5561,6 +5561,8 @@ export async function createSalesOrderRefund(
         // The destination, for the code an export's shipping and discount will be invoiced on (lib/tax/export-order-zero-rate.ts).
         shippingAddress: true,
         billingAddress: true,
+        // Which lines the webshop sold as gift cards: they are not goods lines of an export.
+        euVatRegimeBasis: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {
@@ -5632,7 +5634,7 @@ export async function createSalesOrderRefund(
     // THE CODES THE ORDER'S POSTED INVOICE WAS SENT WITH (null: no posted invoice, or no readable record of it, and then every derivation below reads the rates' current codes, as before). Owner ruling: after posting, a refund
     // reverses the invoice's goods lines and discount on the codes it posted with; a rate remapped since only affects invoices not yet posted.
     const postedInvoiceRecord = await readPostedInvoiceRecord(tx, so.id, so.accountingInvoiceId, { reverseChargeSalesTaxType: input.accountingSettings?.reverseChargeSalesTaxType })
-    const postedInvoiceCodes = postedInvoiceRecord.codes
+    const postedInvoiceCodes = await withStampedGiftCardLines(tx, so.id, postedInvoiceRecord.codes)
     const postedCodeByLineId = postedTaxTypeByLineId(so.lines, postedInvoiceCodes)
     // The shipping line and the single (header-rate) discount line were posted on the order default rate's code as it was THEN, which the record states when it names the rate it was read from; else the current default.
     // Before the invoice has posted, an export with no order VAT takes the code the invoice will (lib/tax/export-order-zero-rate.ts).
@@ -5905,7 +5907,9 @@ export async function createSalesOrderRefund(
       if (lineKind === 'discount' && discountTaxIdentity) {
         return { accountingTaxType: discountTaxIdentity.accountingTaxType, reverseCharge: discountTaxIdentity.reverseCharge }
       }
-      // A fee or a gift card the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
+      // A fee or a gift card the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at. So does a webshop order's gift card
+      // (no VAT by the order's stamp, so not reverse-charged whatever rate its line names).
+      if (lineKind === 'sale' && lineId && postedInvoiceCodes?.giftCardLineIds?.has(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       if (lineKind === 'sale' && lineId && postedCodeByLineId.get(lineId) === 'NONE' && !salesLineTaxById.get(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       // A line-linked refund carries its OWN rate (read via the relation, so a rate deactivated after the
       // sale still resolves).
@@ -6805,6 +6809,7 @@ export async function createSalesOrderRefund(
           // checked here and the identity snapshotted below cannot differ by construction.
           lineTaxRate: refundLine.lineId ? salesLineTaxById.get(refundLine.lineId) ?? null : null,
           postedTaxType: refundLine.lineId ? postedCodeByLineId.get(refundLine.lineId) ?? null : null,
+          giftCard: Boolean(refundLine.lineId && postedInvoiceCodes?.giftCardLineIds?.has(refundLine.lineId)),
           orderDefaultTaxType: lineKind === 'shipping' ? shippingTaxType : orderDefaultTaxType,
           orderUniform: {
             singleSafeTaxType: orderSingleSafeTaxType,

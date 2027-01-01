@@ -51,3 +51,13 @@ test('the unanswered filter finds a product or a variation nobody has answered f
   assert.ok(where.OR, 'the search is still applied')
   assert.equal(buildProductListWhere({}).AND, undefined)
 })
+
+test('the gift card filter and the webshop visibility filter hold together', () => {
+  for (const shopVisibility of ['listed', 'unlisted', 'hidden', 'withdrawn'] as const) {
+    const both = JSON.stringify(buildProductListWhere({ search: 'x', shopVisibility, giftCard: 'unanswered' }))
+    const alone = buildProductListWhere({ shopVisibility })
+    const visibility = JSON.stringify(alone.AND ? (alone.AND as unknown[])[0] : { catalogueVisible: alone.catalogueVisible })
+    assert.ok(both.includes('"giftCard":null'), `${shopVisibility}: the gift card filter is gone`)
+    assert.ok(both.includes(visibility.replace(/^\{|\}$/g, '')), `${shopVisibility}: the visibility filter is gone`)
+  }
+})

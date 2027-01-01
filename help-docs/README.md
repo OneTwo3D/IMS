@@ -23,6 +23,9 @@ The overlapping user manuals in `docs/` should be symlinks back to this director
 - [Products: Edit by CSV](products.md) — change many products through a spreadsheet
 - [Stock Control](stock-control.md) — adjustments and transfers
 - [Sales Orders](sales.md) — order workflow, allocation, shipments, refunds
+- [Cart test quote](cart-test-quote.md) — what the new cart engine would charge (off by default)
+- [Cart comparison](cart-comparison.md) — how the new cart engine compares with real shop orders (off by default)
+- [Cart engine: webshop checkouts](cart-engine.md) — interrupted checkouts and the notices about them (off by default)
 - [Returns (RMA)](returns.md) — return cases: stages, late cases, deciding (switched off until released)
 - [Customers: one person, one timeline](customers.md) — joined customer records, company grouping, the customer timeline
 - [Purchasing](purchasing.md) — purchase orders, receiving, suppliers

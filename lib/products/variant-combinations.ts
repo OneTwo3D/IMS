@@ -84,6 +84,53 @@ function readValues(text: string, values: string[][], ordered: boolean): string[
   return found
 }
 
+/**
+ * A name in the form the WooCommerce import writes ("Parent — S / Red"), read at that separator alone: every way its parts fit the attributes, one part each, in any order, as `combinationKey`s.
+ * Null where the name is not of that form, where the parts are not one per attribute, where a value holds a slash itself, or where no order fits: the caller then reads the name the other way.
+ */
+export function combinationKeysBySeparator(parentName: string, childName: string, optionValues: string[][]): string[] | null {
+  if (optionValues.length < 2) return null
+  const values = optionValues.map((list) => [...new Set(list.map(normaliseCombinationText))])
+  if (values.some((list) => list.some((value) => value.includes('/')))) return null
+  const found = new Set<string>()
+  for (const suffix of childNameSuffixes(childName, parentName) ?? []) {
+    const parts = suffix.split(/\s+\/\s+/)
+    if (parts.length !== values.length) continue
+    const picked: string[] = new Array(values.length)
+    const unused = new Set(values.keys())
+    const walk = (at: number) => {
+      if (at === parts.length) {
+        found.add(JSON.stringify(picked))
+        return
+      }
+      const part = normaliseCombinationText(parts[at]!)
+      for (const index of [...unused]) {
+        if (!values[index]!.includes(part)) continue
+        unused.delete(index)
+        picked[index] = part
+        walk(at + 1)
+        unused.add(index)
+      }
+    }
+    walk(0)
+  }
+  return found.size > 0 ? [...found] : null
+}
+
+/**
+ * Every combination that a child name reads as with the attributes in ANY order, as `combinationKey`s: for a caller that may not take the listed order's reading over another one (the product
+ * import). `createCombinationReader` below does take it, and is unchanged.
+ */
+export function combinationKeysInAnyOrder(parentName: string, childName: string, optionValues: string[][]): string[] {
+  if (optionValues.length === 0) return []
+  const values = optionValues.map((list) => [...new Set(list.map(normaliseCombinationText))])
+  const fewest = values.reduce((sum, list) => sum + Math.min(...list.map(wordCount)), 0)
+  const most = values.reduce((sum, list) => sum + Math.max(...list.map(wordCount)), 0)
+  const texts = (childNameSuffixes(childName, parentName) ?? [childName]).map(normaliseCombinationText)
+  const found = texts.filter((text) => wordCount(text) >= fewest && wordCount(text) <= most).flatMap((text) => readValues(text, values, false))
+  return [...new Set(found.map((combination) => JSON.stringify(combination)))]
+}
+
 /** True when every value of the combination appears in `text` as whole words, each in its own place. */
 function holdsAll(text: string, combination: string[]): boolean {
   let rest = ` ${text} `

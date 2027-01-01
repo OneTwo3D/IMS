@@ -204,7 +204,8 @@ Click **New Product** to open the product form. (On an existing product, in edit
 | **Cost Price** | The default purchase cost (overridden by FIFO layers once stock is received). |
 | **Sell Price** | The default selling price. |
 | **Stock Unit** | The unit of measure (e.g. each, kg, metre). |
-| **Oversell** | Whether the product may be sold when available stock is zero. |
+| **Oversell** | Whether an order in IMS may be backordered when available stock is zero. The webshop does not read it. |
+| **Webshop pre-order** | Whether the webshop still sells the product, as a pre-order, when it is sold out. |
 | **Image URL** | A link to the product image, displayed on the product detail page and in PDFs. |
 
 
@@ -318,6 +319,7 @@ A product that appears in sales and purchase orders but is not tracked in stock.
 The **Gift card** field on the product form says whether the product is a gift card. It has three answers: **Not answered** (nobody has said yet), **Yes** and **No**. The product page shows the same three. Selling a gift card is not a sale: the money is owed to whoever holds the card. So every new order line for a product answered **Yes** is marked as a gift card, however the line is made (a new order, an order edit, a clone, a CSV order import, an exchange replacement or a WooCommerce import), and its sale posts to the gift card liability account with **No VAT** instead of Sales (see *Gift cards sold* in the Xero sync help). Choose a No VAT rate for such a line: a gift card line that carries VAT is not posted at all.
 
 - **Who can change it.** Users with the price permission (Admin, Manager, Finance), like the tax category. For other users a change to the field is not saved.
+- **The webshop.** The webshop knows a gift card by this field alone. A virtual product in the Zero tax category that is **Not answered** is not sold until someone answers **Yes** or **No**, and neither is a card in another tax category: the activity log names the product. What a basket line is gets decided when its checkout starts; an answer changed after that does not change the order, and the activity log says so on the order. The webshop declares no gift card as goods for customs, also one sent by post. To answer that a product is not a gift card, choose **No** and save.
 - **Not answered and No.** For order lines both mean that the product gives no gift card mark. They differ in what can happen next: a WooCommerce order can turn **Not answered** into **Yes**, but never changes **No**. Choose **No** and save to record that a product is not a gift card. Once a product is answered you can change between **Yes** and **No**, but not back to **Not answered**.
 - **Finding unanswered products.** In the inventory list choose **Gift card: not answered**. It lists the products where the product itself, or one of its variations, has no answer.
 - **How it is set without you.** A WooCommerce order line that the shop flags as a gift card sets its product to **Yes**, unless someone here has answered. Products that had already sold such a line were set to **Yes** when this was introduced.
@@ -577,6 +579,7 @@ While a variable product is **Active**, each of its variations (including Kit an
 A Component behaves like a Draft: it cannot be put on a sales order or chosen as an exchange item, and it can be purchased, reordered, counted, moved and used in kits and assemblies. Its stock is sent to the shop as for a Draft. It differs from a Draft in these ways:
 
 - **The shop never changes it.** A WooCommerce import leaves it a Component, whether the shop shows it as published or draft.
+- **The IMS's own webshop (not open yet) does not show it.** It cannot be published there, a page it already has is not shown while it is a Component, the cart does not sell it on its own (a kit that holds it can be sold), and it is not drafted for translation. For a variation the webshop looks at its own status as well as the one it shows: one set to Component, Archived or Draft under an **EOL** parent is not sold there.
 - **It is switched off in the shop**, as described in [Archiving and Component switch the product off in the shop](#archiving-and-component-switch-the-product-off-in-the-shop). If the shop later shows it as published, IMS switches it off again and notes this in the product's activity log.
 - **The dashboard's low-stock and out-of-stock counts include it.** It is not counted as an active product.
 - It is never archived automatically.

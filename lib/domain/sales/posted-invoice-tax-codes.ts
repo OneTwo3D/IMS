@@ -19,6 +19,7 @@ import type { db } from '@/lib/db'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { ACCOUNTING_PAYLOAD_CONNECTION_KEY } from '@/lib/connectors/accounting-connection-provenance'
 import { ledgerStanding, NAMES_A_DOCUMENT_WHERE, PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, payloadHasCouponDiscountShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { toDecimal } from '@/lib/domain/math/decimal'
@@ -133,7 +134,7 @@ export type PostedInvoiceTaxCodes = {
   giftCardAccounts?: ReadonlyArray<string>
   /** The invoice's lines as recorded: a refunded card the invoice did not mark as one is credited on the account its line has here. */
   recordedLines?: ReadonlyArray<unknown>
-  /** The order lines that invoice carried that way (`withGiftCardLines`, filled by the reader only): credited as No VAT. */
+  /** The order lines that invoice carried that way (`withGiftCardLines`, filled by the reader only), or a webshop order's stamped gift card lines (`withStampedGiftCardLines`): credited as No VAT. */
   giftCardLineIds?: ReadonlySet<string>
   /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
   couponDiscountToAccount?: boolean
@@ -330,7 +331,25 @@ export async function readPostedInvoiceTaxCodes(
   accountingInvoiceId: string | null | undefined,
   options: PostedRecordReadOptions = {},
 ): Promise<PostedInvoiceTaxCodes | null> {
-  return (await readPostedInvoiceRecord(client, orderId, accountingInvoiceId, options)).codes
+  return withStampedGiftCardLines(client, orderId, (await readPostedInvoiceRecord(client, orderId, accountingInvoiceId, options)).codes)
+}
+
+/**
+ * A WEBSHOP ORDER'S GIFT CARDS ARE CREDITED AS NO VAT, whatever rate their lines name (lib/domain/accounting/gift-card-lines.ts). A posted invoice that carried them so says
+ * the same; one that did not is followed as posted. With no usable record of an invoice (not posted yet, say) the order's own stamp answers, and the record returned holds that alone.
+ * `codes` is what the invoice's record says, or null.
+ */
+export async function withStampedGiftCardLines(
+  client: Pick<typeof db, 'salesOrder'>,
+  orderId: string,
+  codes: PostedInvoiceTaxCodes | null,
+): Promise<PostedInvoiceTaxCodes | null> {
+  if (codes && !codes.giftCardsOnNoVat) return codes
+  const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { euVatRegimeBasis: true, lines: { select: { id: true, productId: true, taxForeign: true, giftCard: true } } } })
+  const ids = new Set((order?.lines ?? []).filter((line) => isStampedGiftCardLine(order!.euVatRegimeBasis, line)).map((line) => line.id))
+  if (ids.size === 0) return codes
+  const base = codes ?? postedTaxCodesFromPayload({ lines: [] })!
+  return { ...base, giftCardLineIds: ids, ratesByCode: new Map([...base.ratesByCode, [NO_VAT, new Set(['0'])]]) }
 }
 
 /**

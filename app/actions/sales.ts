@@ -16,9 +16,8 @@ import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-e
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { businessDateYmd } from '@/lib/business-date'
 import { REFUND_AWAITING_PAYMENT_MESSAGE, isRefundAwaitingPayment, refundPaymentHold, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
-import { creditNoteDocumentDay, originalSalesInvoiceDay, readCreditNoteDocumentDay, salesInvoiceUpdateDateDecision } from '@/lib/domain/accounting/document-date'
-import { readPostedSalesInvoiceDate } from '@/lib/domain/accounting/posted-invoice-date'
-import { assertNoPendingDeletion, pendingDeletionError, PendingDocumentDeletionError } from '@/lib/domain/accounting/document-delete-pending'
+import { creditNoteDocumentDay, readCreditNoteDocumentDay } from '@/lib/domain/accounting/document-date'
+import { pendingDeletionError, PendingDocumentDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 import type { InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
 import { appendShortfallCleared } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
@@ -99,10 +98,8 @@ import {
   isAccountingSyncTypeEnabledFor,
   type AccountingEnqueueOutcome,
   type AccountingSettings,
-  asRoutableAccountingConnector,
 } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
-import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { readRefundCreditNoteBlocker, readRefundCreditNoteMarkedHandled, refundCreditNoteProblemText, reviewWaitingRefundCreditNote, closeRefundCreditNoteRowOfExistingNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import {
   openRefundAccountingObligationLedger,
@@ -110,14 +107,12 @@ import {
   type RefundAccountingSettlement,
 } from '@/lib/domain/sales/refund-accounting-obligations'
 import { dischargeRefundAccountingObligation } from '@/lib/domain/sales/refund-accounting-discharge'
-import { accountingPayloadKey } from '@/lib/accounting/payload-key'
-import { rateBinding, resolveSalesLineTaxType, taxTypeForBasis } from '@/lib/accounting/reverse-charge'
+import { rateBinding, taxTypeForBasis } from '@/lib/accounting/reverse-charge'
 import { creditNoteLineTaxTypeResolver, priceSnapshottedTaxIdentity } from '@/lib/domain/sales/refund-posted-tax-identity'
 import { refusedCreditNotePayload } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, clampCouponDiscountAmount, couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { creditNoteLinePricing, planAndStoreRefundCouponShares } from '@/lib/domain/sales/refund-coupon-shares'
 import { recordCreditNoteTreatmentRefusal, treatCreditNotePayload, type TreatedCreditNoteOutcome } from '@/lib/domain/sales/eu-vat-credit-note-treatment'
-import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { enqueueStockSync } from '@/lib/shopping'
 import { pushShipmentCompletionToShopping, scheduleManualShipCompletion } from '@/lib/fulfillment/shipment-completion-push'
@@ -136,9 +131,8 @@ import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { creditNoteLineFacts } from '@/lib/domain/sales/credit-note-display'
 import { refundSafeguards } from '@/lib/domain/sales/refund-target-balances'
 import { euVatSchemeSnapshotOn, readRefundWriterInputs } from '@/lib/domain/sales/refund-writer-inputs'
-import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
 import { decimalToNumber } from '@/lib/decimal'
-import { addMoney, compareDecimal, currencyMinorUnits, ledgerAmountEpsilon, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { addMoney, compareDecimal, currencyMinorUnits, ledgerAmountEpsilon, multiplyMoney, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { validateManualSalesOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import {
   buildRealisedFxJournal,
@@ -152,12 +146,9 @@ import {
 import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase, usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { toIsoCountryCode } from '@/lib/countries'
-import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
+import { salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
 import { decideManualShippingRate } from '@/lib/tax/manual-order-shipping-rate'
-import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
-import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
-import { editedLinesKeptWithoutVat, invoicedGiftCardsOnUpdate } from '@/lib/domain/sales/invoiced-gift-card-update'
-import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
+import { editedLinesKeptWithoutVat } from '@/lib/domain/sales/invoiced-gift-card-update'
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
   buildChargebackRefundLines,
@@ -179,22 +170,25 @@ import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-u
 import {
   validateSalesOrderLineTaxInputs,
 } from '@/lib/domain/sales/sales-order-tax-validation'
-import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
 import { describeAllocationAttempt } from '@/lib/domain/sales/allocation-activity'
 import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { refundLeftToOffer } from '@/lib/domain/sales/refund-left-to-offer'
+import { NO_TAX_TYPE } from '@/lib/domain/accounting/sales-document-tax-types'
+import { clonedGiftCardStamp } from '@/lib/domain/accounting/gift-card-lines'
 import { readRefundClosingFacts } from '@/lib/domain/sales/refund-closing-facts'
 import { resolveRefundScheme } from '@/lib/domain/sales/refund-scheme-posting'
 import type { RefundClosingFacts } from '@/lib/domain/sales/refund-closing'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { giftCardLinesProblem, giftCardSoldAccountCode, refundedGiftCardAccount } from '@/lib/domain/accounting/gift-card-sold-account'
+import { rebuildableInvoiceRows, INVOICE_REBUILD_ROWS_WHERE } from '@/lib/domain/sales/invoice-rebuild'
+import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
+import { refundedGiftCardAccount } from '@/lib/domain/accounting/gift-card-sold-account'
 import { withProductGiftCardMark } from '@/lib/domain/sales/gift-card-product'
 import { findNoVatRate } from '@/lib/tax/gift-card-no-vat-rate'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, SalesInvoiceGiftCardError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, SalesInvoiceGiftCardError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
   STORED_INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -203,16 +197,15 @@ import {
 } from '@/lib/domain/sales/sales-order-vat-basis'
 import { coversDocumentTotal } from '@/lib/domain/accounting/paid-coverage'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
-import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/tax/retired-tax-code-guard'
-import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, giftCardAccountsOf, updateLineTaxType, postedShippingTaxType, postedNoVatFeeAccounts, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
-import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
+import { postedAwareRateIndex, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes, updateLineTaxType, postedNoVatFeeAccounts, readPostedInvoiceRecord, giftCardAccountsOf } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { discountSplitTaxCodeRefusal, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib/domain/accounting/posted-order-discount'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
 import { nonHandLinkedConnectors } from '@/lib/domain/sales/imported-woo-link'
 import { otherOrdersHoldingInvoiceNumber } from '@/lib/domain/invoice-documents/number-uniqueness'
 import { isOrderPartlyShipped } from '@/lib/domain/sales/refund-partly-shipped'
 import { returnQuestionRefusal } from '@/lib/domain/sales/refund-return-question'
-import { invoiceNumberIsExternallySupplied, resolveInvoiceNumberToRecord, resolveSalesInvoiceNumberForPost } from '@/lib/domain/accounting/sales-invoice-number'
+import { invoiceNumberIsExternallySupplied, resolveInvoiceNumberToRecord } from '@/lib/domain/accounting/sales-invoice-number'
 import { decideChargebackDiscountLine, readPostedSalesInvoiceDiscountForOrder } from '@/lib/domain/accounting/posted-document-discount'
 import {
   loadInvoicePaymentSyncRows,
@@ -255,7 +248,6 @@ import {
 import { wmsCreateObligationFloor } from '@/lib/connectors/wms/producer-seam'
 import { WMS_PRE_CUTOVER_NOTICE, WMS_PRE_CUTOVER_PUSH_STATE, wmsPushIsPreCutover } from '@/lib/domain/wms/create-eligibility'
 import { findSalesOrderDeleteBlocker } from '@/lib/domain/sales/order-delete-guard'
-import { queueSalesInvoiceUpdateForExistingAccountingInvoice } from '@/lib/domain/sales/sales-invoice-update-sync'
 import { Prisma, type ProductType, type TaxCategory } from '@/app/generated/prisma/client'
 import {
   ORDER_LIST_PAGE_SIZE, isShortListQuery, SO_COMPLETED_STATUSES, SO_INVOICING_FILTERS, SO_STATUSES, buildListPage, buildSalesOrderListOrderBy, normaliseSoSort, buildSalesOrderListWhere,
@@ -263,15 +255,19 @@ import {
   type ListPage, type SoListFilter, type SoListHidden,
 } from '@/lib/domain/lists/order-list-query'
 import { resolveFxRateToBase } from '@/lib/domain/sales/draft-fx-rate'
+import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
+import { isManualOrder } from '@/lib/domain/sales/manual-order'
+import { ORDER_TX_OPTIONS, allocateNewOrder, createSalesOrderInTx } from '@/lib/domain/sales/order-creation'
 import { deleteSalesOrderAttachmentsInTx, drainOrderAttachmentFileDeletions } from '@/lib/domain/order-attachments'
 import { recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
-import { SHOP_DESYNC_WARNING, paidOrderTotalChangeRefusal, resolveSalesOrderAddressEditBlock, resolveSalesOrderEditBlock, shopDesyncAcknowledgementRefusal, type SalesOrderEditInput } from '@/lib/domain/sales/order-edit-affordance'
+import { SHOP_DESYNC_WARNING, paidOrderTotalChangeRefusal, resolveSalesOrderAddressEditBlock, resolveSalesOrderEditBlock, isDispatchedForEdit, shopDesyncAcknowledgementRefusal, type SalesOrderEditInput } from '@/lib/domain/sales/order-edit-affordance'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { RETURN_EXCHANGE_OFF_REFUSAL, RETURN_EXCHANGE_SETTING_KEY, exchangeRequestRefusal, resolveReturnExchangeBlock, returnExchangeEnabledFromSetting, returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { readReturnsInTransitEnabled } from '@/lib/domain/sales/return-expectation'
 import { loadWmsWriteOffRoute } from '@/lib/domain/inventory/wms-write-off-route'
 import { isQuarantineWarehouseType, parseReturnCondition, QUARANTINE_IN_TRANSIT_EXPECTED_REFUSAL, readReturnConditionCheckEnabled, refundReturnsToWmsWarehouse, returnConditionRestockRefusal, wmsUnsellableRefundRefusal, type ReturnCondition } from '@/lib/domain/inventory/quarantine-warehouse'
 import { hasPermission } from '@/lib/permissions'
-import { buildSalesOrderWriteModel, type SalesOrderWriteModel } from '@/lib/domain/sales/sales-order-write-model'
+import { buildSalesOrderWriteModel, roundDecimalNumber, type SalesOrderWriteModel } from '@/lib/domain/sales/sales-order-write-model'
 import { isQuoteExpired, quoteDateToYmd, quoteStatusMoveRefused, quoteYmdToDate, validateQuoteInput } from '@/lib/domain/sales/sales-quote'
 import { quoteTodayYmd } from '@/lib/sales-quote-clock'
 import { QUOTE_ACTION_REFUSAL, assertNotQuoteUnderLock } from '@/lib/domain/sales/sales-quote-guard'
@@ -279,10 +275,6 @@ import { filterableCustomFields, resolveCustomFieldListFilter, type FilterableCu
 import { loadActiveDefinitions } from '@/lib/custom-fields/values-service'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
-
-function roundDecimalNumber(value: DecimalInput, precision: number): number {
-  return roundQuantity(value, precision).toNumber()
-}
 
 function divideRoundedNumber(value: DecimalInput, divisor: DecimalInput, precision: number): number {
   return roundDecimalNumber(toDecimal(value).div(toDecimal(divisor)), precision)
@@ -429,7 +421,12 @@ export type WooDutyTaxMirror = {
 export type SoDetail = SoRow & {
   /** The order's language from the shop ("de"); null or "en" reads as English. */
   language?: string | null
-  /** True for an order that came from a storefront: it has a link that was not joined by hand. */
+  /** The customer's VAT number and EORI number as the order holds them (personal data: empty once erased). */
+  customerVatNumber?: string | null
+  customerEori?: string | null
+  /** True for an order of the webshop's own checkout: its duty and tax figures were not reported by WooCommerce. */
+  webshopOrder?: boolean
+  /** True for an order that came from a storefront (an imported link, or a webshop checkout): its VAT is left as it was (lib/domain/sales/manual-order.ts). */
   shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
   partlyShipped?: boolean
@@ -1164,11 +1161,14 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       storeCreditAssessment: true,
       customerId: true,
       updatedAt: true,
+      cartCheckout: { select: { id: true } },
       discountTaxSplit: true,
       billingAddress: true,
       shippingAddress: true,
       iossNumber: true,
       deliveryTerm: true,
+      customerVatNumber: true,
+      customerEori: true,
       language: true,
       wclcDutyComponent: true,
       wclcTaxComponent: true,
@@ -1307,7 +1307,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
-    shopOrder: so._count.shoppingLinks > 0,
+    // `_count` holds the imported links only; `so.shoppingLinks` is the oldest link alone.
+    shopOrder: !isManualOrder({ shoppingLinks: so._count.shoppingLinks > 0 ? [{ handLinked: false }] : [], cartCheckout: so.cartCheckout }),
     partlyShipped,
     refundBeforeCancel,
     refundShippingLeft: refundLeft.shipping,
@@ -1320,6 +1321,9 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       ? { detail: handLinkedStatusHoldRow.errorMessage ?? '', kind: String((handLinkedStatusHoldRow.payload as { kind?: string } | null)?.kind ?? 'cancelled'), inWarehouse: (handLinkedStatusHoldRow.payload as { inWarehouse?: boolean } | null)?.inWarehouse === true }
       : null,
     wooDutyTax: hasWooDutyTax ? wooDutyTax : null,
+    customerVatNumber: so.customerVatNumber,
+    customerEori: so.customerEori,
+    webshopOrder: so.cartCheckout !== null,
     settlement,
     noRefundClose,
     customerId: so.customerId,
@@ -1502,7 +1506,7 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
     : null
 
   const lineResolved: ResolvedTaxRate[] = input.lines.map((l, idx) => {
-    // A gift card of the posted invoice (updateSalesOrder): no rate is chosen for it and it carries no VAT.
+    // A gift card of the posted invoice, or of a webshop order stored with no rate (updateSalesOrder): no rate is chosen for it and it carries no VAT.
     if (options?.linesWithoutVat?.has(idx)) return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, isCompound: false, reverseCharge: false, reportingCategory: null, components: [], matched: 'exact', warning: null }
     if (l.taxRateId) {
       const row = overrideById.get(l.taxRateId)
@@ -1757,55 +1761,27 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     // order is finalised later (e.g. moved to PENDING_PAYMENT), the invoice
     // will be queued via updateSalesOrderStatus.
     const initialStatus = input.isDraft ? 'DRAFT' : 'PENDING_PAYMENT'
+    // A line written outside the storefront import records NO coupon part (0, never NULL: NULL reads as "the whole discount is the coupon's"), so its hand discount stays netted.
+    const lines = lineData.map((l) => ({ ...l, couponDiscountAmount: 0 }))
     // The number is minted in a transaction of its own, committed first, so the numbering lock is never held while this order's transaction queues its invoice through pooled connections.
     // A failed create leaves a gap in the sequence (see mintCommittedDocumentNumber).
     const so = await retryWhenNumberTaken(async () => {
     const orderNumber = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'sales_order', { fallbackPrefix: numbering.so_prefix })
-    return db.$transaction(async (tx) => {
-      await claimDocumentNumber(tx, 'sales_order', orderNumber)
-      if (externalOrderNumber) {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sales_orders.external_order_number:${externalOrderNumber}`}))`
-        const existing = await tx.salesOrder.findFirst({
-          where: { externalOrderNumber },
-          select: { id: true },
-        })
-        if (existing) throw new Error(`Order ${externalOrderNumber} already exists`)
-      }
-
-      // The rates this order rests on are locked FIRST, in one statement in id order (the lock order of lib/tax/writable-tax-rate.ts): the lines' rates and the ACTIVE rate the header names (the tax
-      // import's deactivateAbsent re-counts the orders naming a rate under FOR UPDATE). A rate that was found active above and is gone now was deactivated in between: this throws, and the order is
-      // not written naming it. A name that matched no active rate when it was resolved (free text) is allowed to match none.
-      await lockOrderNamedTaxRate(tx, prepared.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: orderDefaultRate === null })
-      // A supplied rate id that a tax re-key retired is resolved to its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts), under the row share lock the apply waits on.
-      await resolveLinesTaxRates(tx, lineData)
-      const markedLines = await withProductGiftCardMark(tx, lineData)
-      // An erased customer is never linked to a new order (lock + re-read; see lib/domain/erasure/customer-link.ts).
-      await lockCustomerForOrderLink(tx, input.customerId)
-      return tx.salesOrder.create({
-        data: {
-          externalOrderNumber,
-          orderNumber,
-          status: initialStatus,
-          isQuote: quote.isQuote,
-          quoteValidUntil: quote.quoteValidUntil ? quoteYmdToDate(quote.quoteValidUntil) : null,
-          customerId: input.customerId || null,
-          taxRateName: prepared.taxRateName,
-          ...salesOrderHeaderData(input, prepared),
-          // A line written outside the storefront import records NO coupon part (0, never NULL: NULL reads as "the whole discount is the coupon's"), so its hand discount stays netted.
-          lines: { create: markedLines.map((l) => ({ ...l, couponDiscountAmount: 0 })) },
-        },
-        select: SO_SELECT,
-      }).then(async (written) => {
-        // A LIVE order is invoiced the moment it is created, and nothing downstream can repair an order that is live with no invoice. So the invoice is built from the
-        // rows just written and QUEUED INSIDE this transaction: it is reconciled to the order's total, and a mismatch, an unmapped account or a refused enqueue throws,
-        // the order is rolled back and nothing is saved. (A draft is invoiced when it is finalised, in the same way.)
-        if (!input.isDraft) {
-          await lockSalesOrder(tx, written.id)
-          await queueSalesInvoiceForOrder(written.id, { client: tx as unknown as typeof db, enqueueInTx: true })
-        }
-        return written
-      })
-    }, STOCK_TX_OPTIONS)
+    return db.$transaction((tx) => createSalesOrderInTx(tx, {
+      orderNumber,
+      externalOrderNumber,
+      customerId: input.customerId || null,
+      taxRateName: prepared.taxRateName,
+      allowMissingTaxRate: orderDefaultRate === null,
+      data: {
+        status: initialStatus,
+        isQuote: quote.isQuote,
+        quoteValidUntil: quote.quoteValidUntil ? quoteYmdToDate(quote.quoteValidUntil) : null,
+        ...salesOrderHeaderData(input, prepared),
+      },
+      lines,
+      queueInvoice: !input.isDraft,
+    }, SO_SELECT), ORDER_TX_OPTIONS)
     })
 
     const postCommitWarnings: string[] = []
@@ -1814,36 +1790,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     // Auto-allocate stock across warehouses. Drafts stay unallocated —
     // allocation happens when the draft is finalised so the draft can still
     // be freely edited without holding stock.
-    if (!input.isDraft) {
-      // DESIGN: the order and its invoice are created atomically (above); allocation is a SEPARATE step and may legitimately leave the order unallocated or
-      // short (a backorder), exactly as a WooCommerce import is invoiced before it is allocated. What must not happen is for that to be silent. The allocator never
-      // throws (it returns its answer), so the answer is read here: a shortfall or a failure is returned to the form as a warning (shown to the operator), and the
-      // allocator's own activity entry ('allocation_failed' / 'backorder_recorded', on the order's activity log) records it; where the allocator wrote none
-      // (it bailed before its transaction, or its transaction failed) an entry is written here so the order is never left unallocated without a trace.
-      try {
-        const { autoAllocateOrder } = await import('./allocation')
-        const allocation = await autoAllocateOrder(so.id)
-        if (!allocation.success) {
-          const reason = allocation.error ?? 'no stock was available'
-          postCommitWarnings.push(`stock was NOT allocated to the order (${reason}); the order stays unallocated and waits for stock`)
-          if (allocation.committed !== true) {
-            await logActivity({
-              entityType: 'SALES_ORDER',
-              entityId: so.id,
-              action: 'allocation_failed',
-              tag: 'sales',
-              level: 'WARNING',
-              description: `Stock allocation did not complete for newly created order ${getSalesOrderReference(so)}: ${reason}`,
-              metadata: { orderNumber: getSalesOrderReference(so), error: reason },
-            })
-          }
-        } else if ((allocation.unallocatedQty ?? 0) > 0) {
-          postCommitWarnings.push(`${allocation.unallocatedQty} unit(s) could not be allocated and are on backorder`)
-        }
-      } catch (allocationError) {
-        postCommitWarnings.push(`stock was NOT allocated to the order (${String(allocationError)})`)
-      }
-    }
+    if (!input.isDraft) postCommitWarnings.push(...(await allocateNewOrder({ id: so.id, reference: getSalesOrderReference(so) })).warnings)
 
     // (The accounting sales invoice of a live order was queued inside the creating transaction above; a draft is invoiced when it is finalised.)
 
@@ -1861,7 +1808,9 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     return postCommitWarnings.length > 0 ? { success: true, order: mapped, postCommitWarnings } : { success: true, order: mapped }
   } catch (e) {
     if (e instanceof CustomerAnonymisedError) return { success: false, error: e.message }
-    if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: e.message }
+    // The creating transaction rolled back. A declined enqueue says so itself; a refused invoice does not, as it is shown after other things too.
+    if (e instanceof SalesInvoiceDoesNotReconcileError) return { success: false, error: `The order was not saved: ${e.message}` }
+    if (e instanceof SalesInvoiceNotQueuedError) return { success: false, error: e.message }
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: null,
@@ -2006,7 +1955,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } } } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } }, cartCheckout: { select: { id: true } } } })
     if (!preRead) return { success: false, error: 'Order not found' }
     const confirmedEdit = preRead.status !== 'DRAFT'
     if (confirmedEdit) {
@@ -2014,15 +1963,16 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       await requirePermission('sales.process')
     }
 
-    // A hand-linked order was made by hand: it is a manual order. Any other storefront link makes it a shop order, whose VAT is left as it was.
-    const manualOrder = !preRead.shoppingLinks.some((link) => link.handLinked !== true)
+    // A shop order's VAT is left as it was; only a manual order's is worked out (lib/domain/sales/manual-order.ts).
+    const manualOrder = isManualOrder(preRead)
     // A posted invoice keeps the codes it was posted with, so whether the export rule already covers shipping is asked of THOSE codes, as the invoice update asks it.
     const posted = manualOrder && preRead.accountingInvoiceId
       ? await readPostedInvoiceTaxCodes(db, id, preRead.accountingInvoiceId, { reverseChargeSalesTaxType: (await getAccountingSettings()).reverseChargeSalesTaxType, allowPendingUpdate: true })
       : null
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
+    // Only where there is something to keep: a posted invoice, or a webshop order's card stored without a rate. Any other order's lines are rated as on a draft.
     // A line that moved since this read is caught by the stale-edit check under the order lock.
-    const linesWithoutVat = confirmedEdit && preRead.accountingInvoiceId ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
+    const linesWithoutVat = confirmedEdit && (preRead.accountingInvoiceId || preRead.cartCheckout) ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
     // What each edited line continues says whether it is a gift card (a line that moved since this read is caught by the stale-edit check under the order lock).
     const savedLines = await db.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, giftCard: true, taxForeign: true }, orderBy: { id: 'asc' } })
     const continuedLines = matchContinuedOrderLines(savedLines, input.lines).map((lineId) => savedLines.find((l) => l.id === lineId))
@@ -2106,7 +2056,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
         totalBefore: Number(current.totalForeign),
         totalAfter: prepared.model.totals.totalForeign,
       })
-      if (moneyRefusal) return { error: moneyRefusal } as const
+      if (moneyRefusal) {
+        // A webshop order moved to a country it was not sold for is told that, whatever the new country's VAT made of the total.
+        const moved = await movedStampedOrder(tx, id, input)
+        return { error: moved ? `The edit was refused, so nothing was changed: ${moved.reason}.` : moneyRefusal } as const
+      }
 
       // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
       const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
@@ -2141,8 +2095,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
       // A rewritten draft replaces rows: what each new one stands for keeps its gift-card flag (a continued row keeps its column).
       const stoodFor = matchContinuedOrderLines(existingLines, input.lines)
-      // What a line stands for says first; where it says nothing, the product does.
-      const markedLines = await withProductGiftCardMark(tx, lineData.map((l, index) => ({ ...l, giftCard: existingLines.find((e) => e.id === stoodFor[index])?.giftCard ?? null })))
+      // What a line stands for says first, then another card line of its product on this order (a second line added in the form); where neither says, the product does, and where that says nothing either the line says nothing.
+      const cardProducts = new Set(existingLines.flatMap((l) => (l.giftCard === true && l.productId ? [l.productId] : [])))
+      // Where staff have said the product is no gift card, another line of it does not make the new one a card.
+      for (const { id: productId } of cardProducts.size === 0 ? [] : await tx.product.findMany({ where: { id: { in: [...cardProducts] }, giftCard: false }, select: { id: true } })) cardProducts.delete(productId)
+      const markedLines = await withProductGiftCardMark(tx, lineData.map((l, index) => ({ ...l, giftCard: existingLines.find((e) => e.id === stoodFor[index])?.giftCard ?? (cardProducts.has(l.productId!) ? true : null) })))
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
         if (lineId !== null) {
@@ -2293,6 +2250,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (e instanceof SalesInvoiceExtraWithoutTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
+    if (e instanceof SalesInvoiceTreatmentRefusedError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.forStaff()}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The edit would leave the order's invoice out of step with its total, so nothing was changed: ${e.message}` }
     await logActivity({
       entityType: 'SALES_ORDER',
@@ -2316,6 +2274,33 @@ function destinationChangeWayOut(gate: SalesOrderEditInput): string {
   const paymentOnly = block.code === 'PAYMENT' && (gate.payments ?? 0) > 0 && !resolveSalesOrderEditBlock({ ...gate, payments: 0, paid: false })
   const way = paymentOnly ? `Remove the payment (Payments, on this page), then use Edit order; or ${clone.charAt(0).toLowerCase()}${clone.slice(1)}` : clone
   return `Edit order is not available: ${block.reason} ${way}`
+}
+
+/** Why the invoice of a stamped order is refused once it is delivered to these addresses, or null (`destinationRefusal`). */
+async function movedStampedOrder(tx: Prisma.TransactionClient, orderId: string, addresses: { shippingAddress?: unknown; billingAddress?: unknown }) {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: STAMPED_DESTINATION_SELECT })
+  const facts = storedDestinationFacts({ ...order, shippingAddress: addresses.shippingAddress, billingAddress: addresses.billingAddress })
+  return facts ? destinationRefusal(facts) : null
+}
+
+/**
+ * What a later attempt meets that refusal through: the edit, the exchange and "Build again", as far as the order's state still offers each. `settled`: the goods have
+ * gone and the invoice has posted, so none of them will ever reach it.
+ */
+async function invoiceActionsOffered(tx: Prisma.TransactionClient, orderId: string): Promise<{ offered: string[]; settled: boolean }> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { ...EDIT_GUARD_SELECT, ...EXCHANGE_BOOKED_AHEAD_SELECT } })
+  const { gate } = await readOrderEditGateInput(tx, orderId, order)
+  // A hold that passes is not counted: an invoice waiting to be posted, and a shipment picked or packed, which can be reopened.
+  const later = { ...gate, invoiceNotPosted: false, committedShipments: 0 }
+  const exchanges = await tx.setting.findUnique({ where: { key: RETURN_EXCHANGE_SETTING_KEY }, select: { value: true } })
+  // "Build again" is a button of a failed invoice row: named where the screen that shows it would offer it.
+  const rows = await tx.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE([orderId]), select: { id: true, type: true, status: true, referenceType: true, referenceId: true, attemptRevision: true } })
+  const offered = [
+    ...(resolveSalesOrderEditBlock(later) ? [] : ['edit']),
+    ...(returnExchangeEnabledFromSetting(exchanges?.value) && !resolveReturnExchangeBlock({ ...later, ...exchangeFacts(order) }) ? ['exchange'] : []),
+    ...((await rebuildableInvoiceRows(tx, rows)).size > 0 ? ['"Build again"'] : []),
+  ]
+  return { offered, settled: isDispatchedForEdit(gate) && order.accountingInvoiceId !== null }
 }
 
 /**
@@ -2393,6 +2378,7 @@ export async function updateSalesOrderAddressesAndNotes(
       // THE VAT RATES FOLLOW THE DESTINATION, and this edit does not choose them again. A manual draft (not yet invoiced) may therefore not move its destination country here, whether or not the full edit is open
       // to it (a draft finalises on the rates it holds). A confirmed order may, with a warning when it would leave goods zero-rated as an export. A shop order's rates come from the shop.
       let warning: string | undefined
+      // By the storefront link alone, not `isManualOrder`: this edit works out no VAT, so a webshop order, which has no link, keeps the check.
       if (current._count.shoppingLinks === 0) {
         const before = await salesOrderDestinationCountry(current.shippingAddress, current.billingAddress, tx)
         const after = await salesOrderDestinationCountry(input.shippingAddress, input.billingAddress, tx)
@@ -2405,6 +2391,25 @@ export async function updateSalesOrderAddressesAndNotes(
         if (before !== after && current.status !== 'DRAFT' && before && takesExportZeroRate(before) && await zeroRatedGoodsWouldChange(tx, id, after)) {
           warning = `This order's destination moved ${move}, but its VAT rates were not chosen again: goods are still on the zero-rated export rate, so its invoice stays zero-rated. Once the invoice is in the accounting system, open it there and check its VAT for the new destination; if VAT is due, correct that invoice in the accounting system; do not raise a second one.`
         }
+      }
+      // A webshop order's invoice is not updated or built for a country it was not sold for: said now, not only at the later edit that meets it.
+      const moved = await movedStampedOrder(tx, id, input)
+      if (moved) {
+        const { offered, settled } = await invoiceActionsOffered(tx, id)
+        const last = offered.pop()
+        const capital = (sentence: string) => `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`
+        // A posting already queued, or failed and open to Retry, goes out under this order: the poster refuses it for the new country (`movedDestinationPostingRefusal`).
+        const waiting = (await tx.accountingSyncLog.findMany({
+          where: { referenceType: 'SalesOrder', referenceId: id, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] }, OR: [{ type: 'SALES_INVOICE', externalTransactionId: null }, { type: 'SALES_INVOICE_UPDATE' }] },
+          select: { payload: true },
+        })).some((row) => !isParallelDraftSyncRow(row))
+        const stillWaiting = waiting ? `An invoice posting of this order that is still waiting or failed will be refused${moved.unreadable ? '' : ' for this delivery country'} when it is sent.` : null
+        const said = last !== undefined
+          ? `A later ${offered.length ? `${offered.join(', ')} or ` : ''}${last} of this order will be refused${moved.unreadable ? '' : ' for this delivery country'}: ${moved.reason}.`
+          : settled && moved.fact
+            ? `${capital(moved.fact)} The posted invoice stays as it is${waiting ? '.' : ': nothing on this order will update it.'}`
+            : capital(moved.reason)
+        warning = [warning, said, stillWaiting].filter(Boolean).join(' ')
       }
       await tx.salesOrder.update({
         where: { id },
@@ -2464,515 +2469,6 @@ export async function updateSalesOrderAddressesAndNotes(
       metadata: null,
     })
     return { success: false, error: String(e) }
-  }
-}
-
-/**
- * Queue the accounting sales invoice for an existing SalesOrder. Used when a
- * draft order is finalised (DRAFT → PENDING_PAYMENT / PROCESSING / etc.) — the
- * invoice was skipped at creation time and must now be sent to Xero.
- *
- * Safe to call multiple times. Once the connector has returned an external
- * invoice id, IMS cannot mutate that accounting document through this create
- * queue; attempts are logged so post-push changes are not silently dropped.
- */
-async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boolean; client?: typeof db; enqueueInTx?: boolean; updateInTx?: boolean; onUpdateOutcome?: (outcome: { queued: boolean; reason?: string }) => void }): Promise<void> {
-  // `client` is the creating transaction when the order is not committed yet (the pre-commit reconciliation of a live order).
-  const reader = options?.client ?? db
-  const so = await reader.salesOrder.findUnique({
-    where: { id },
-    select: {
-      id: true,
-      orderNumber: true,
-      externalOrderNumber: true,
-      currency: true,
-      fxRateToBase: true,
-      customerName: true,
-      customerEmail: true,
-      shippingForeign: true,
-      shippingBase: true,
-      taxRateName: true,
-      taxRatePercent: true,
-      pricesIncludeVat: true,
-      shippingAddress: true,
-      billingAddress: true,
-      shoppingLinks: { select: { connector: true, handLinked: true } },
-      discountAmount: true,
-      discountTaxSplit: true,
-      totalForeign: true,
-      taxForeign: true,
-      // Accepted on the WooCommerce rounding allowance: every invoice built for it must total the order (plus its store credit, which the document states in full).
-      ledgerTotalPinned: true,
-      storeCreditForeign: true,
-      accountingInvoiceId: true,
-      // The invoice's document date is the storefront creation day (else the stamp written when the first post went out): an UPDATE keeps it.
-      externalCreatedAt: true,
-      invoicedAt: true,
-      // o3d-j625 r3 (Codex HIGH 2): and whose invoice it is, for the UPDATE arm below — the id survives a
-      // connector switch and the chart cannot speak for it.
-      accountingInvoiceConnector: true,
-      invoiceNumber: true,
-      lines: {
-        select: {
-          sku: true,
-          description: true,
-          qty: true,
-          unitPriceBase: true,
-          unitPriceForeign: true,
-          discountAmount: true,
-          // The part of the line discount that came from a coupon, recorded at import: an update of a coupon-shaped invoice moves only this part.
-          couponDiscountAmount: true,
-          totalForeign: true,
-          taxForeign: true,
-          productId: true,
-          taxRateId: true,
-          wclcFeeKind: true,
-          giftCard: true,
-          taxRate: {
-            select: {
-              accountingTaxType: true,
-              reverseCharge: true,
-              name: true,
-              isCompound: true,
-              components: { where: { active: true }, select: { id: true }, take: 1 },
-            },
-          },
-        },
-      },
-    },
-  })
-  if (!so) return
-  const settings = await getAccountingSettings()
-  if (!settings.syncEnabled) return
-  const roundToOrderTotal = (await getSettingValue('xero_round_to_order_total_enabled')) === 'true'
-  if (reverseChargeSwapMissing(so.lines, settings.reverseChargeSalesTaxType)) throw new SalesInvoiceReverseChargeSwapNotSetError(so.currency)
-  const multiComponentRateNames = multiComponentTaxRateNames(so.lines)
-  if (multiComponentRateNames.length > 0 && !options?.checkOnly) {
-    await logActivity({
-      entityType: 'SALES_ORDER',
-      entityId: so.id,
-      action: 'sales_invoice_tax_components_not_pushed',
-      tag: 'accounting',
-      level: 'WARNING',
-      description: `Multi-component tax rates on this order will post to the accounting system as a single TaxType: ${multiComponentRateNames.join(', ')}. Configure the equivalent TaxComponents on the accounting side or the per-component breakdown will not appear on the VAT return.`,
-      metadata: { taxRateNames: multiComponentRateNames },
-    })
-  }
-
-  const { getNumberingFormats } = await import('./company')
-  const numbering = await getNumberingFormats()
-  const manualPrefix = numbering.inv_prefix
-  const orderNumber = getSalesOrderReference(so)
-
-  const orderDefaultRate = so.taxRateName
-    ? await reader.taxRate.findFirst({
-        where: { name: so.taxRateName, active: true },
-        select: { id: true, accountingTaxType: true },
-      })
-    : null
-  const orderDefaultTaxType = orderDefaultRate?.accountingTaxType ?? null
-
-  const vatPct = Number(so.taxRatePercent ?? 0)
-  // (An order whose gross prices have no header rate never gets here: createSalesOrder refuses it and updateSalesOrderStatus refuses to finalise a stored one.)
-  // The basis of the stored amounts, not the display flag (see storedAmountsIncludeVat): a WooCommerce order is net whatever the store shows.
-  const lineAmountsIncludeTax = storedAmountsIncludeVat(so) && vatPct > 0
-
-  // Shipping is stored NET on the SalesOrder. Reconstruct gross when
-  // sending inclusive so Xero calculates the correct tax.
-  const shippingNetForeign = Number(so.shippingForeign ?? 0)
-  const shippingSendForeign = lineAmountsIncludeTax
-    ? roundDecimalNumber(toDecimal(shippingNetForeign).mul(toDecimal(1).add(vatPct)), 4)
-    : shippingNetForeign
-
-  // `discountAmount` is stored in the same inclusive/exclusive convention as
-  // the order (matching WC import), so it can be passed through directly.
-  const discountForeign = roundDecimalNumber(so.discountAmount ?? 0, 2)
-
-  // An order whose discount tax was apportioned across its line rates posts the discount as one negative line PER tax code (same account), so the ledger's VAT per rate is the order's: the single
-  // header-rate line would put the discount's VAT on the wrong rate. `discountAmount` stays the document's total; an order priced the header-rate way carries no parts and posts as before.
-  // Each group's code is read from its rate now (refreshedDiscountSplit), as the goods lines' codes are and as the finalisation check reads it, so the two cannot disagree.
-  const storedDiscountSplit = discountForeign > 0 ? parseDiscountTaxSplit(so.discountTaxSplit) : null
-  const discountSplit = storedDiscountSplit ? await refreshedDiscountSplit(reader, storedDiscountSplit) : null
-  // AN UPDATE OF A POSTED INVOICE KEEPS ITS POSTED CODES (owner ruling: a later remap only affects new invoices). Each line whose VAT rate the posted record names is sent on the code that rate's lines were posted
-  // on; a new rate, a line with no rate and the no-tax fee take the current code. The same for the discount's per-rate parts, the single header-rate discount and shipping. With no usable record (none, an update in
-  // flight, an unreadable one) every code is the current one, as before, and the update writes an activity WARNING saying so (below). A first post has no accounting invoice id and reads nothing.
-  const postedRecord = so.accountingInvoiceId ? await readPostedInvoiceRecord(reader, so.id, so.accountingInvoiceId, { reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType, allowPendingUpdate: true }) : null
-  let posted = postedRecord?.codes ?? null
-  // AN EXPORT WITH NO ORDER VAT (lib/tax/export-order-zero-rate.ts): shipping and the header discount would go out with no code, or on "No VAT", and be refused; they take the zero-rated output rate the goods are on.
-  const exportZeroRate = shippingSendForeign > 0 || discountForeign > 0
-    ? await loadExportOrderZeroRate(reader, so, {
-        orderDefaultTaxType,
-        // The code each goods line is SENT on (the posted one on an update).
-        lineTaxType: (l) => updateLineTaxType(posted, l.taxRateId, resolveSalesLineTaxType({ baseTaxType: l.taxRate?.accountingTaxType ?? orderDefaultTaxType, reverseCharge: l.taxRate?.reverseCharge, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType })),
-      })
-    : null
-  // The rate shipping's code is read from.
-  const shippingRate = exportZeroRate && shippingSendForeign > 0 ? exportZeroRate : orderDefaultRate
-  // The reason the update falls back to the current codes (the warning's), when it does.
-  let postedFallbackReason: string | null = postedRecord && posted === null ? (postedRecord.reason ?? 'no-record') : null
-  // THE POSTED CODES THIS BUILD WOULD KEEP: those of the lines' rates the record names, shipping and the header discount (only while the default rate is the one they were read from), and the discount parts of the split.
-  // A kept code the tenant has since ARCHIVED (the organisation-specific codes of the active Xero tenant, as the retired-code guard reads them) would be refused by the ledger, and one a tax re-key RETIRED is refused by the
-  // retired-code guard at the enqueue (so every retry would rebuild the same refused payload): either way the update falls back to the current codes, with the warning.
-  if (posted) {
-    const defaultRateId = orderDefaultRate?.id ?? null
-    const keptCodes = new Set<string>()
-    for (const l of so.lines) { const code = postedLineTaxType(posted, l.taxRateId); if (code) keptCodes.add(code) }
-    for (const code of [postedShippingTaxType(posted, shippingRate?.id ?? null), postedHeaderDiscountTaxType(posted, exportZeroRate?.id ?? defaultRateId), ...(storedDiscountSplit ?? []).map((entry) => postedDiscountTaxType(posted, entry, defaultRateId))]) if (code) keptCodes.add(code)
-    const kept = [...keptCodes]
-    const retired = parseRetiredCodes((await reader.setting.findUnique({ where: { key: RETIRED_CODES_SETTING }, select: { value: true } }))?.value)
-    if (kept.some((code) => Object.prototype.hasOwnProperty.call(retired, code))) { posted = null; postedFallbackReason = 'retired-code' }
-    // The archive check only runs when the active tenant's tax list is known: with no stored tenant nothing can be said about a code, and the posted code stays.
-    else if (kept.length > 0 && await reader.accountingToken.findUnique({ where: { connector: 'xero' }, select: { tenantId: true } })) {
-      const live = await validLiveCodes(reader as never, kept)
-      if (kept.some((code) => !live.has(code) && !isNoTaxType(code))) { posted = null; postedFallbackReason = 'archived-code' }
-    }
-  }
-  // A record that names no line's rate (an older WooCommerce invoice, a scheme-retyped one) cannot keep any line's code: flagged like a missing record, though the update still builds.
-  if (posted && posted.lineCodeByRateId.size === 0 && so.lines.some((l) => l.taxRateId)) postedFallbackReason = 'record-names-no-line-rates'
-  const postedAmbiguity = postedCodesAmbiguityRefusal(posted, [...so.lines.map((l) => l.taxRateId), ...(storedDiscountSplit ?? []).map((entry) => entry.taxRateId)])
-  if (postedAmbiguity) throw new SalesInvoicePostedCodesAmbiguousError(postedAmbiguity, so.currency)
-  // Gift cards the posted invoice carried stay on No VAT, lines and their share of a split discount (lib/domain/sales/invoiced-gift-card-update.ts).
-  const giftCards = await invoicedGiftCardsOnUpdate(reader, so)
-  const partTaxTypeOf = (entry: DiscountTaxSplitEntry) => postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) ?? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType })
-  const discountPartsOrNull = discountSplit
-    ? invoiceDiscountParts({
-        split: discountSplit,
-        lineAmountsIncludeTax,
-        totalAmount: discountForeign,
-        taxTypeOf: partTaxTypeOf,
-      })
-    : []
-  if (discountPartsOrNull === null) throw new SalesInvoiceDiscountSplitError(discountForeign, so.currency)
-  // A group with no tax code would reach the sync processor and be refused there ("NOTHING WAS SENT"): refused here, so the create, edit or finalisation that queues it is rolled back with a reason.
-  // The same rule the save and the finalisation ask first (discountSplitTaxCodeRefusalFor); this is the backstop under the order's own transaction.
-  const discountSplitCodeRefusal = discountSplit ? discountSplitTaxCodeRefusal(discountSplit.filter((entry) => !giftCards.isCardDiscountGroup(entry) && postedDiscountTaxType(posted, entry, orderDefaultRate?.id ?? null) === null), { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }, 'invoice') : null
-  if (discountSplitCodeRefusal) throw new SalesInvoiceDiscountSplitTaxCodeError(discountSplitCodeRefusal, so.currency)
-  const discountParts = discountPartsOrNull
-
-  // o3d-k26m.1: prefer the number already recorded on the order over one derived here. See
-  // lib/domain/accounting/sales-invoice-number.ts — the create is an upsert on InvoiceNumber, so
-  // two routes deriving two numbers for one order post two documents.
-  const { invoiceNumber: accountingInvoiceNumber } = resolveSalesInvoiceNumberForPost({
-    persistedInvoiceNumber: so.invoiceNumber,
-    fallbackPrefix: manualPrefix,
-    orderReference: orderNumber,
-  })
-
-  // A first post is dated today; an UPDATE of a posted invoice keeps the date the invoice already has: the date in the payload of the row that posted it, else the storefront creation day, else the stored stamp.
-  // None readable: the update is refused (never today's date, which would move the invoice into the period of the edit).
-  const postedPayloadDate = so.accountingInvoiceId ? await readPostedSalesInvoiceDate(reader, so.id, so.accountingInvoiceId) : null
-  const documentDay = originalSalesInvoiceDay({ accountingInvoiceId: so.accountingInvoiceId, postedPayloadDate, externalCreatedAt: so.externalCreatedAt, invoicedAt: so.invoicedAt })
-  // Refused only when the update would really be SENT. Under the enforced Xero hold the update is only recorded as a shadow (nothing is delivered), so it is recorded with today's date and
-  // flagged `dateUnknown`, and the edit goes through: refusing it would block an edit that sends nothing, with no way out in IMS.
-  // The decision is the facade's own (xeroProducerSeamVerdict: the chart's connector, the update type and a payload carrying the date it would send), and the facade refuses a `dateUnknown` payload that is not a shadow (a backstop).
-  // The hold not enforced (legacy) sends only when the enqueue would not answer not-configured: Xero is the chart and the document's connector and the update type is switched on.
-  const today = businessDateYmd(new Date())
-  let dateUnknown = false
-  if (documentDay === null) {
-    const typeEnabled = settings.connector === 'xero' ? await isAccountingSyncTypeEnabledFor('xero', 'SALES_INVOICE_UPDATE').catch(() => true) : false
-    if (salesInvoiceUpdateDateDecision({ documentDay, today, chartConnector: settings.connector, documentConnector: so.accountingInvoiceConnector, typeEnabled }) === 'refuse') throw new SalesInvoiceOriginalDateUnknownError()
-    dateUnknown = true
-  }
-
-  // Shipping and the single header discount keep the posted code only while the order's default rate is still the rate the record read it from (an edit that changes the header rate, or a WooCommerce zero-rated postage bound
-  // to its own rate, takes the current code, as it always did).
-  const shippingCurrentType = shippingRate?.accountingTaxType ?? undefined
-  const shippingSentType = postedShippingTaxType(posted, shippingRate?.id ?? null) ?? shippingCurrentType
-  const discountRate = exportZeroRate && discountForeign > 0 ? exportZeroRate : orderDefaultRate
-  const discountCurrentType = discountRate?.accountingTaxType ?? undefined
-  const discountSentType = postedHeaderDiscountTaxType(posted, discountRate?.id ?? null) ?? discountCurrentType
-  const currentPartType = (rateId: string): string | null => {
-    const entry = (discountSplit ?? []).find((e) => e.taxRateId === rateId)
-    return entry ? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }) : null
-  }
-
-  // AN EDIT KEEPS THE INVOICE'S SHAPE (lib/domain/accounting/coupon-discount-shape.ts): an update of an invoice posted with its coupon discount on the discount account is built stamped, so the connector rebuilds it the same way
-  // (each discounted line gross, its discount on the discount account) instead of netting the discount back into sales. Read from the order's own invoice rows, not the switch; an invoice shape that cannot be established leaves the
-  // update unstamped and the poster refuses it (nothing is sent). An order that never carried the stamp reads two cheap rows and is built exactly as before.
-  const updateCouponShape = so.accountingInvoiceId ? await resolveOrderCouponShape(reader as unknown as Parameters<typeof resolveOrderCouponShape>[0], so.id) : null
-  const payload = {
-    ...(updateCouponShape?.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true as const } : {}),
-    invoiceNumber: accountingInvoiceNumber,
-    contactName: so.customerName ?? 'Unknown',
-    contactEmail: so.customerEmail ?? undefined,
-    // An UPDATE of a posted invoice keeps the ORIGINAL document date (an edit or a return-exchange on 2 Oct must not move a 30 Sep invoice into the next VAT period); see originalSalesInvoiceDay.
-    date: documentDay ?? today,
-    ...(dateUnknown ? { dateUnknown: true } : {}),
-    currency: so.currency,
-    // Stamp IMS's FX rate on the document so Xero doesn't apply
-    // its own daily rate (which causes 1-3 % drift on multi-currency
-    // invoices). Connector adapter inverts to the platform's convention.
-    // o3d-q0x56.3: the order's STORED booked rate, or absent. A foreign document without one is refused at the enqueue and again at the connector.
-    currencyRateToBase: usableStoredFxRate(so.fxRateToBase)?.toNumber(),
-    reference: orderNumber,
-    lines: so.lines.map((l) => {
-      const qty = Number(l.qty)
-      const discForeign = Number(l.discountAmount ?? 0)
-      // Reverse-charge B2B: customer self-accounts, so we swap to the
-      // configured reverse-charge accounting tax type (shared helper, same
-      // logic as the credit-note path — see resolveSalesLineTaxType).
-      // A FEE the shop charged no tax on is stored as a line with no product, no tax rate and no VAT (the WooCommerce importer's forced no-tax fee).
-      // It is sent on the explicit no-tax code, naming why, as the importer's own invoice sends it: left to the fall-through it takes the order's TAXABLE
-      // default code and the ledger adds VAT to a fee nobody charged VAT on. Derived from the stored line, so a clone carries it with the line.
-      // A gift card is money owed, not a sale: the liability account on No VAT, never Sales (lib/domain/accounting/gift-card-sold-account.ts). One that carries VAT is refused below.
-      const isCard = l.giftCard === true
-      const isNoVatCard = isCard && Number(l.taxForeign ?? 0) <= 0.000001
-      const isNoTaxFee = !isCard && isStoredUntaxedFee(l)
-      const currentLineTaxType = resolveSalesLineTaxType({
-        baseTaxType: l.taxRate?.accountingTaxType ?? orderDefaultTaxType,
-        reverseCharge: l.taxRate?.reverseCharge,
-        reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType,
-      })
-      const taxType = isNoTaxFee || isNoVatCard ? NO_TAX_TYPE : updateLineTaxType(posted, l.taxRateId, currentLineTaxType)
-      // A POSTED code that is no longer the rate's current code is bound under the `posted…` key the retired-code guard never reads: the guard reads a binding as "the code this rate carries now" and would refuse a re-sent
-      // posted code for a rate a re-key cleared, for ever. The reader (postedTaxCodesFromPayload) reads either key, so the next refund or update still finds the rate.
-      const keptPostedCode = !isNoTaxFee && !isNoVatCard && taxType !== currentLineTaxType
-      return {
-        itemCode: l.sku ?? undefined,
-        description: l.description ?? l.sku ?? 'Item',
-        quantity: qty,
-        unitAmount: Number(l.unitPriceForeign),
-        accountCode: isCard ? (isNoVatCard ? giftCardSoldAccountCode(settings) : '') : settings.salesAccount,
-        taxType,
-        // The rate this line's code was read from (never sent), bound whenever the line has one, with the basis the code was derived on (a sales goods line): the enqueue guard checks a retired code is
-        // still that rate's code and, for a rate a re-key cleared, that the type sent is the one this same derivation gives now. lib/tax/retired-tax-code-guard.ts.
-        ...(isNoVatCard ? {} : keptPostedCode && l.taxRateId ? { postedFromRateId: l.taxRateId, postedFromRateBasis: 'sales_line' } : rateBinding(l.taxRateId, 'sales_line')),
-        ...(isNoTaxFee ? { noTaxKind: 'fee-no-tax' as const } : isNoVatCard ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
-        discountAmount: discForeign > 0 ? discForeign : undefined,
-        // Only on a coupon-shaped update: the part of the discount that is the coupon's, so a discount added by hand after import stays netted. A line that never recorded one is absent (its whole discount is the coupon's).
-        ...(updateCouponShape?.shape === 'new' && l.couponDiscountAmount !== null && l.couponDiscountAmount !== undefined ? { couponDiscountAmount: Number(l.couponDiscountAmount) } : {}),
-      }
-    }),
-    shippingAmount: shippingSendForeign > 0 ? shippingSendForeign : undefined,
-    shippingDescription: 'Shipping',
-    shippingAccountCode: settings.shippingAccount || undefined,
-    shippingTaxType: shippingSentType,
-    ...(shippingSentType !== shippingCurrentType && shippingRate?.id ? { shippingPostedFromRateId: shippingRate.id, shippingPostedFromRateBasis: 'plain' } : rateBinding(shippingRate?.id, 'plain', 'shipping')),
-    discountAmount: discountForeign > 0 ? discountForeign : undefined,
-    discountAccountCode: settings.discountAccount || undefined,
-    discountTaxType: discountSentType,
-    ...(discountSentType !== discountCurrentType && discountRate?.id ? { discountPostedFromRateId: discountRate.id, discountPostedFromRateBasis: 'plain' } : rateBinding(discountRate?.id, 'plain', 'discount')),
-    ...(discountParts.length > 0
-      ? { discountParts: discountParts.map((part) => ({ amount: part.amount, taxType: part.taxType ?? undefined, ...(part.taxRateId && part.taxType !== (currentPartType(part.taxRateId) ?? undefined) ? { postedFromRateId: part.taxRateId, postedFromRateBasis: 'sales_line' } : rateBinding(part.taxRateId, 'sales_line')) })) }
-      : {}),
-    lineAmountsIncludeTax,
-    // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled` (off by default; with it off the payload is byte for byte what it was): the connector posts a Rounding line so the
-    // document totals what the order totals. Not part of the posting key (lib/accounting/payload-key.ts).
-    // An order accepted on the rounding allowance carries the figure whatever the setting says, and the connector refuses the document if it cannot meet it.
-    ...(so.ledgerTotalPinned
-      ? { orderTotal: toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0)).toNumber(), orderTotalRequired: true as const }
-      : roundToOrderTotal ? { orderTotal: Number(so.totalForeign) } : {}),
-  }
-
-  // AN UPDATE OF AN IMPORTED ORDER'S INVOICE KEEPS ITS EU VAT TREATMENT (lib/domain/sales/imported-order-invoice-treatment.ts). A refusal is thrown below, only where the update really is queued.
-  const euUpdate = options?.updateInTx && so.accountingInvoiceId && settings.connector === 'xero'
-    ? await treatImportedOrderUpdate(reader, { accountingInvoiceId: so.accountingInvoiceId, payload: payload as unknown as TreatablePayload, order: so, feeAccount: settings.euFeeAccount, roundingAccount: settings.roundingDifferenceAccount })
-    : null
-  // A document the EU treatment built has decided its own codes.
-  const uncodedMaybeCards = euUpdate?.kind !== 'treated' ? giftCards.apply(payload, discountSplit, partTaxTypeOf) : []
-
-  const sentCodes = [...new Set([...payload.lines.map((l) => l.taxType), payload.shippingTaxType, payload.discountTaxType, ...(payload.discountParts ?? []).map((part) => part.taxType)].filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !isNoTaxType(c)))]
-  const codeRates = sentCodes.length ? await reader.taxRate.findMany({ where: { accountingTaxType: { in: sentCodes }, active: true }, select: { accountingTaxType: true, rate: true } }) : []
-  const rateOfSentCode = (code: string | null | undefined): number | null => {
-    if (typeof code !== 'string' || code.trim() === '') return null
-    if (isNoTaxType(code)) return 0
-    const rates = new Set(codeRates.filter((r) => r.accountingTaxType === code).map((r) => Number(r.rate)))
-    // A posted code a remap left on no active rate is priced at the rate the record bound it to.
-    if (rates.size === 0) for (const pct of posted?.ratesByCode.get(code) ?? []) rates.add(Number(pct))
-    return rates.size === 1 ? [...rates][0]! : null
-  }
-  // The invoice must book to the order's own total (lib/domain/sales/sales-invoice-reconciliation.ts): refused here rather than queued.
-  // Only what the connector will actually send is reconciled (one shared decision, lib/domain/accounting/sales-document-tax-types.ts): a positive
-  // shipping or discount amount whose account is not set is DROPPED by the builder, so it is refused here, naming the missing mapping.
-  const droppedExtra = droppedExtraMapping(payload)
-  if (droppedExtra === 'shipping') throw new SalesInvoiceExtraNotMappedError('shipping', Number(payload.shippingAmount), so.currency)
-  if (droppedExtra === 'discount') throw new SalesInvoiceExtraNotMappedError('discount', Number(payload.discountAmount), so.currency)
-  // A treated document has proved its own total.
-  const reconciliation = euUpdate?.kind === 'treated' ? null : invoiceReconciliationProblem({
-    lineAmountsIncludeTax,
-    headerRate: vatPct,
-    // The VAT of an exclusive document is what the ledger computes from the code each part is SENT on, so each code is priced here (a no-tax code is 0;
-    // a code no active rate carries falls back to the line's stored VAT, and shipping / the discount to the header rate).
-    lines: payload.lines.map((l, idx) => ({ quantity: l.quantity, unitAmount: l.unitAmount, discountAmount: l.discountAmount, rate: rateOfSentCode(l.taxType), storedTax: Number(so.lines[idx]?.taxForeign ?? 0) })),
-    shippingRate: rateOfSentCode(payload.shippingTaxType),
-    discountRate: rateOfSentCode(payload.discountTaxType),
-    discountParts: connectorEmitsDiscount(payload) ? payload.discountParts?.map((part) => ({ amount: part.amount, rate: rateOfSentCode(part.taxType) })) : undefined,
-    shippingAmount: connectorEmitsShipping(payload) ? payload.shippingAmount : undefined,
-    discountAmount: connectorEmitsDiscount(payload) ? payload.discountAmount : undefined,
-  }, Number(so.totalForeign))
-  if (reconciliation) throw new SalesInvoiceDoesNotReconcileError(reconciliation, so.currency)
-  // A gift card line that cannot be posted refuses the document wherever it would really be queued (a switched-off or shadowed posting blocks nothing).
-  const giftCardProblem = giftCardLinesProblem(so.lines.map((l) => ({ giftCard: l.giftCard, name: l.description ?? l.sku ?? 'Item', tax: Number(l.taxForeign ?? 0) })), settings)
-  const giftCardRefusal = giftCardProblem === null ? null : new SalesInvoiceGiftCardError(giftCardProblem, so.currency)
-  if (options?.checkOnly || (!options?.updateInTx && !options?.enqueueInTx)) {
-    if (giftCardRefusal && settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw giftCardRefusal
-  }
-  if (options?.checkOnly) return
-
-  // An UPDATE of a posted invoice built on the rates' CURRENT codes because IMS has no usable record of the posted ones (none, an unconfirmed update behind none, an unreadable one, a posted code the tenant archived, a record that
-  // names no line's rate) is flagged with an activity WARNING, written only when the update is really queued (an edit that is refused or shadowed writes nothing).
-  const fallbackWarning = so.accountingInvoiceId && postedFallbackReason !== null && euUpdate?.kind !== 'treated'
-    ? async () => {
-        const reasonText: Record<string, string> = {
-          'no-record': 'no record of the posted invoice',
-          'in-flight': 'an earlier update is still in flight and no confirmed record sits behind it',
-          unusable: 'the newest invoice record is not usable',
-          'archived-code': 'a posted tax code has since been archived in the accounting system',
-          'retired-code': 'a posted tax code was retired by a tax re-key',
-          'record-names-no-line-rates': 'the posted record names no VAT rate for its lines, so the update\'s lines were built on the current codes',
-        }
-        await (reader as unknown as { activityLog: Pick<typeof db.activityLog, 'create'> }).activityLog.create({
-          data: {
-            entityType: 'SALES_ORDER',
-            entityId: so.id,
-            action: 'sales_invoice_update_used_current_tax_codes',
-            tag: 'sales',
-            level: 'WARNING',
-            description: `The update of invoice ${accountingInvoiceNumber} was built on the tax rates' CURRENT codes, not the codes the invoice was posted with, because ${reasonText[postedFallbackReason!] ?? postedFallbackReason}. If a tax rate was re-mapped since the invoice was posted, check the invoice's VAT in the accounting system after the update.`,
-            metadata: { orderId: so.id, accountingInvoiceId: so.accountingInvoiceId, reason: postedFallbackReason, lines: so.lines.map((l, i) => ({ description: l.description, taxRateId: l.taxRateId, accountingTaxType: payload.lines[i]?.taxType ?? null })) },
-          },
-        })
-      }
-    : null
-
-  if (options?.updateInTx) {
-    // AN UPDATE OF A POSTED INVOICE whose shipping or discount carries no tax code would be refused when it is posted, after the edit had reported success (a manual order moved from an export destination to a
-    // home one, say). Where the update really is queued, the edit is refused instead, with the reason; one that is not sent (switched off, shadowed) blocks nothing. Manual orders only.
-    const uncoded = hasImportedWooLink(so.shoppingLinks) ? [] : findSalesDocumentTaxTypeProblems({ ...payload, lines: [] }).filter((problem) => problem.kind !== 'inconsistent')
-    // AN EDIT OF A CONFIRMED ORDER WITH A POSTED INVOICE: the update of that document is queued INSIDE the edit's transaction (the caller holds the order row lock and has already rewritten the lines, which `reader` -- the same
-    // transaction -- read above), so the edit and the update that it owes commit together or not at all. The same helper as ever does the queueing, with the facade's transactional enqueue handed in as its queue: the chart and
-    // document provenance guards, the producer-side hold (a shadow is recorded and nothing is sent) and the refusal inbox all apply as they did.
-    if (!options.client) throw new Error('queueSalesInvoiceForOrder: updateInTx needs the transaction')
-    if (!so.accountingInvoiceId) throw new Error('queueSalesInvoiceForOrder: updateInTx is for an order that already has an accounting invoice')
-    const tx = options.client as unknown as Prisma.TransactionClient
-    // #1132 MED-4: no update of an invoice whose delete is pending, read under the order lock the caller holds (the lock the delete request takes).
-    await assertNoPendingDeletion(so.id, tx)
-    const updatePayload = { ...(euUpdate?.kind === 'treated' ? euUpdate.payload : payload), accountingInvoiceId: so.accountingInvoiceId }
-    const idempotencyKey = accountingPayloadKey(`sales-invoice-update:${so.id}:${so.accountingInvoiceId}`, updatePayload)
-    const { getActiveAccountingConnectorInfo } = await import('@/lib/accounting')
-    await queueSalesInvoiceUpdateForExistingAccountingInvoice({
-      salesOrderId: so.id,
-      orderNumber,
-      accountingInvoiceId: so.accountingInvoiceId,
-      payload: updatePayload,
-      idempotencyKey,
-      chartConnector: settings.connector,
-      documentConnector: asRoutableAccountingConnector(so.accountingInvoiceConnector),
-    }, {
-      getActiveAccountingConnectorInfo,
-      queueAccountingSync: async (queueParams) => {
-        // chartConnector RESTATED (not merely spread): the census of transactional enqueues reads own properties of the argument object.
-        const outcome = await queueAccountingSyncTxWithOutcome(tx, { ...queueParams, chartConnector: queueParams.chartConnector })
-        // Thrown inside the transaction: the row just written goes with the edit.
-        if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
-        if (outcome.queued && uncodedMaybeCards.length > 0) throw new SalesInvoiceUncertainGiftCardError(uncodedMaybeCards, so.currency)
-        if (outcome.queued && giftCardRefusal) throw giftCardRefusal
-        if (outcome.queued && euUpdate?.kind === 'refused') throw new SalesInvoiceEuTreatmentError(euUpdate.reason, so.currency)
-        options.onUpdateOutcome?.(outcome)
-        return outcome
-      },
-      logActivity,
-      // The date-unknown warning of a shadowed update commits or rolls back with the edit.
-      logShadowWarning: (params) => logActivityInTransaction(tx, { ...params, userId: null }),
-      onEnqueued: async (outcome) => { if (outcome.queued && outcome.reason !== 'already-queued' && fallbackWarning) await fallbackWarning() },
-      recordPostingRefusal: async ({ posting, ...record }) => { await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, record) },
-    })
-    return
-  }
-
-  if (options?.enqueueInTx) {
-    // The invoice is queued INSIDE the caller's transaction (live creation, draft finalisation): it commits with the order and the status, or none of them does.
-    // The caller holds the order row lock (this enqueue asserts it) and a first invoice is the only thing queued this way.
-    if (!options.client) throw new Error('queueSalesInvoiceForOrder: enqueueInTx needs the transaction')
-    if (so.accountingInvoiceId) throw new Error('queueSalesInvoiceForOrder: an order that already has an accounting invoice is updated, not created, in a transaction')
-    const outcome = await queueAccountingSyncTxWithOutcome(options.client as unknown as Prisma.TransactionClient, {
-      type: 'SALES_INVOICE',
-      referenceType: 'SalesOrder',
-      referenceId: so.id,
-      payload,
-      idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, payload),
-      chartConnector: settings.connector,
-    })
-    // A refusal (the chart was retired, the connector moved, ...) rolls the whole transaction back; a shadow recorded by the producer-side hold, and a
-    // type that is not configured to post, owe the ledger nothing and are not refusals.
-    if (outcome.queued && giftCardRefusal) throw giftCardRefusal
-    assertInvoiceQueuedOrNotOwed(outcome)
-    return
-  }
-
-  if (so.accountingInvoiceId) {
-    const updatePayload = {
-      ...payload,
-      accountingInvoiceId: so.accountingInvoiceId,
-    }
-    const idempotencyKey = accountingPayloadKey(`sales-invoice-update:${so.id}:${so.accountingInvoiceId}`, updatePayload)
-    // o3d-j625 r4 (Codex HIGH 4): the facade, not `queueXeroSync` — see sales-invoice-update-sync.ts.
-    const { getActiveAccountingConnectorInfo, queueAccountingSync: queueUpdate } = await import('@/lib/accounting')
-    await queueSalesInvoiceUpdateForExistingAccountingInvoice({
-      salesOrderId: so.id,
-      orderNumber,
-      accountingInvoiceId: so.accountingInvoiceId,
-      payload: updatePayload,
-      idempotencyKey,
-      // o3d-j625: the chart these account codes came from, so this helper's own resolution of the
-      // active connector cannot silently disagree with the one that produced them.
-      chartConnector: settings.connector,
-      // o3d-j625 r3 (Codex HIGH 2): and whose invoice `so.accountingInvoiceId` — the document this update
-      // is posted AGAINST — actually is. The chart cannot answer that: the id survives a switch.
-      documentConnector: asRoutableAccountingConnector(so.accountingInvoiceConnector),
-    }, {
-      getActiveAccountingConnectorInfo,
-      queueAccountingSync: queueUpdate,
-      logActivity,
-      onEnqueued: async (outcome) => { if (outcome.queued && outcome.reason !== 'already-queued' && fallbackWarning) await fallbackWarning() },
-      // o3d-j625 r4: the refusal lands in the exception inbox, where an operator will find it.
-      // r10: the outcome is deliberately dropped here — this site reports the refusal and has nothing
-      // to retry with, unlike the reconciler, which is the caller the return value exists for.
-      recordPostingRefusal: async ({ posting, ...record }) => { await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, record) },
-    })
-    return
-  }
-
-  // o3d-j625: `chartConnector` closes the window between the `getAccountingSettings()` above — which
-  // resolved the active connector and returned THAT connector's chart — and this enqueue, which used to
-  // resolve it again. Everything in `payload` between the two (`salesAccount` on every line,
-  // `shippingAccountCode`, `discountAccountCode`) is the first read's; the row used to be the last
-  // read's. It is not a lock: the row is now ROUTED by the same resolution the codes came from, so no
-  // window remains for them to disagree across. A chart whose connector has since been retired is
-  // refused and recorded by the facade (accounting_enqueue_refused_retired_chart) rather than posted to
-  // the wrong books; the invoice is re-queued by finalising the order again.
-  const invoiceEnqueued = await queueAccountingSync({
-    type: 'SALES_INVOICE',
-    referenceType: 'SalesOrder',
-    referenceId: so.id,
-    payload,
-    idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, payload),
-    chartConnector: settings.connector,
-  })
-  // o3d-j625 r3 (Codex HIGH 1 family) — AND THE ANSWER IS READ.
-  //
-  // This function returns `void`, and both callers go straight on to report the order created or
-  // finalised. A refusal — the chart was retired between the settings read above and this line — left
-  // the order finalised with no invoice queued, no warning, and nothing that retries: the enqueue
-  // RETURNS a refusal rather than throwing, so the callers' `catch` never saw it.
-  //
-  // Reported rather than thrown: finalising the order is a local decision the operator made and is not
-  // wrong; what is wrong is nobody being told the invoice did not go.
-  if (postingIsOwed(invoiceEnqueued)) {
-    await reportPostingNotQueued({
-      entityType: 'SALES_ORDER',
-      entityId: so.id,
-      action: 'sales_invoice_not_queued',
-      // o3d-j625 r6 (review H4): which site refused, and so whether its row clears itself or is marked handled.
-      kind: 'sales_invoice_order',
-      posting: `the sales invoice for ${orderNumber}`,
-      committed: 'the order is invoiced in IMS',
-      remedy:
-        // o3d-j625 r6 (review H4): a finalised order cannot be finalised again, so nothing raises this invoice again.
-        'Raise the invoice by hand in the books it belongs to.',
-      outcome: invoiceEnqueued,
-      metadata: { orderNumber, chartConnector: settings.connector },
-    })
   }
 }
 
@@ -3189,7 +2685,7 @@ export async function applySalesOrderStatusTransition(
       try {
         await queueSalesInvoiceForOrder(id, { checkOnly: true })
       } catch (checkError) {
-        if (checkError instanceof SalesInvoiceDoesNotReconcileError) return { success: false, error: checkError.message }
+        if (checkError instanceof SalesInvoiceDoesNotReconcileError) return { success: false, error: `The draft was not finalised: ${checkError.message}` }
       }
     }
 
@@ -3607,7 +3103,12 @@ export async function applySalesOrderStatusTransition(
           : `Did not finalise the order: its sales invoice could not be queued (${e.name})`,
         metadata: { targetStatus, error: errorMessage },
       })
-      return { success: false, error: errorMessage }
+      // Only a finalisation queues an invoice here, so it is the draft that was not finalised. The queue's own sentences are not used: they say that
+      // nothing was saved, and the draft's new exchange rate was saved before the transaction.
+      const refusal = e instanceof SalesInvoiceTreatmentRefusedError
+        ? `its sales invoice needs its EU VAT treatment and cannot be built with it: ${e.reason}.`
+        : e instanceof SalesInvoiceNotQueuedError ? `its sales invoice could not be queued (the accounting queue declined it: ${e.reason}).` : errorMessage
+      return { success: false, error: `The draft was not finalised: ${refusal}` }
     }
     await logActivity({
       entityType: 'SALES_ORDER',
@@ -3760,7 +3261,12 @@ async function queueRefundAccountingActions(input: {
         taxRateName: true,
         accountingInvoiceId: true,
         refundStatus: true,
-        refunds: { select: { id: true, chargeback: true } },
+        totalForeign: true,
+        taxForeign: true,
+        storeCreditForeign: true,
+        storeCreditAssessment: true,
+        // A deleted refund stays as a marked row and is not one of the order's refunds. Only the credit note's order total reads these.
+        refunds: { where: { deletedAt: null }, select: { id: true, chargeback: true, totalForeign: true, statedGrossForeign: true, totalsBasis: true } },
         lines: {
           select: {
             id: true,
@@ -3922,6 +3428,9 @@ async function queueRefundAccountingActions(input: {
     return outcome
   }
 
+  // The quantity a note line is sent with: an amount alone goes as one.
+  const noteQuantityOf = (line: { qty: number }): { quantity: number } => ({ quantity: line.qty > 0 ? line.qty : 1 })
+
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
   // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
   const handOffCreditNote = async () => {
@@ -3939,9 +3448,9 @@ async function queueRefundAccountingActions(input: {
       date: refundDocumentDay ?? creditNoteDocumentDay(new Date()),
       currency: orderForCN?.currency ?? baseCurrency,
       reference: input.externalOrderNumber ?? undefined,
-      // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order now fully refunded) carries
+      // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order whose amount is the invoice total) carries
       // the order total the invoice was POSTED with (read from the invoice's own sync row, not the setting's value now), so the connector posts the same Rounding line and the credit note matches the invoice it clears. A partial refund never does.
-      ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId)),
+      ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId, input.lines.map(noteQuantityOf))),
       lines: input.lines.map((line) => ({
         // Never sent: ties this posted line to its refund line so the credit-note PDF can read that line's frozen VAT rate (a description cannot: it may be blank or repeated).
         refundLineId: line.id,
@@ -3953,7 +3462,7 @@ async function queueRefundAccountingActions(input: {
           return priced?.ok ? { taxRatePosted: priced.rate.toNumber() } : {}
         })(),
         description: line.description || 'Refund line',
-        quantity: line.qty > 0 ? line.qty : 1,
+        ...noteQuantityOf(line),
         unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
         // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
         ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
@@ -4340,10 +3849,17 @@ async function readReturnExchangeEnabled(): Promise<boolean> {
   return returnExchangeEnabledFromSetting(row?.value)
 }
 
-const EXCHANGE_BOOKED_AHEAD_SELECT = { revenueDeferredDate: true, unearnedRevenueAmount: true, inventoryAllocatedDate: true } as const
+const EXCHANGE_BOOKED_AHEAD_SELECT = {
+  revenueDeferredDate: true, unearnedRevenueAmount: true, inventoryAllocatedDate: true, euVatRegime: true, euVatRegimeStampedAt: true, accountingInvoiceId: true,
+  shoppingLinks: { select: { connector: true, handLinked: true } },
+} as const
 
-function exchangeBookedAhead(row: { revenueDeferredDate: Date | null; unearnedRevenueAmount: unknown; inventoryAllocatedDate: Date | null }): boolean {
-  return wasRevenueDeferred(row) || row.inventoryAllocatedDate !== null
+/** What the exchange rule reads besides the edit gate. An imported order's scheme invoice is judged by its own treatment when the exchange is recorded. */
+function exchangeFacts(row: Prisma.SalesOrderGetPayload<{ select: typeof EXCHANGE_BOOKED_AHEAD_SELECT }>): { accountingBookedAhead: boolean; schemeInvoicePosted: boolean } {
+  return {
+    accountingBookedAhead: wasRevenueDeferred(row) || row.inventoryAllocatedDate !== null,
+    schemeInvoicePosted: row.euVatRegime !== null && row.euVatRegimeStampedAt !== null && row.accountingInvoiceId !== null && !hasImportedWooLink(row.shoppingLinks),
+  }
 }
 
 type PreparedWriteOk = Extract<Awaited<ReturnType<typeof prepareSalesOrderWrite>>, { ok: true }>
@@ -4405,7 +3921,7 @@ export async function getReturnExchangeOffer(orderId: string): Promise<ReturnExc
   const current = await db.salesOrder.findUnique({ where: { id: orderId }, select: { ...EDIT_GUARD_SELECT, ...EXCHANGE_BOOKED_AHEAD_SELECT } })
   if (!current) return { ...off, blockedReason: 'Order not found' }
   const { gate } = await readOrderEditGateInput(db as unknown as Prisma.TransactionClient, orderId, current)
-  const block = resolveReturnExchangeBlock({ ...gate, accountingBookedAhead: exchangeBookedAhead(current) })
+  const block = resolveReturnExchangeBlock({ ...gate, ...exchangeFacts(current) })
   if (block) return { ...off, blockedReason: block.reason }
   if (!permitted) return { ...off, blockedReason: returnExchangeRefusals.needsRefundPermission }
   return { ...off, offered: true, needsShopAcknowledgement: current._count.shoppingLinks > 0 }
@@ -4452,7 +3968,7 @@ function buildReturnExchangeHook(args: {
       if (!current) return 'Order not found'
       if (current.currency !== prepared.currency || Number(current.fxRateToBase) !== prepared.pinnedFxRate) return returnExchangeRefusals.rateChanged
       const { gate } = await readOrderEditGateInput(tx, orderId, current)
-      const block = resolveReturnExchangeBlock({ ...gate, accountingBookedAhead: exchangeBookedAhead(current) })
+      const block = resolveReturnExchangeBlock({ ...gate, ...exchangeFacts(current) })
       if (block) return block.reason
       // The warehouse order the amend gate was read for must still be the order's.
       if ((current.wmsOrderPush?.externalOrderId ?? null) !== args.wmsGateOrderId) return returnExchangeRefusals.warehouseMoved
@@ -4790,6 +4306,7 @@ export async function createRefund(
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceUncertainGiftCardError || e instanceof SalesInvoiceGiftCardError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceTreatmentRefusedError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.forStaff()}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
     if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {
       // o3d-7yf: externalRefundId is globally unique, so this conflict may be a CROSS-ORDER race — the
@@ -5998,6 +5515,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     // The price stays as typed and the card's VAT is dropped: on prices that include VAT the line's net becomes the price and the order total stays.
     const inclVat = storedAmountsIncludeVat(so)
     let cardVat = toDecimal(0)
+    const giftCardStamp = clonedGiftCardStamp(so.euVatRegimeBasis)
     const clonedLines = (await withProductGiftCardMark(tx, so.lines)).map((l) => {
       if (!cardVatRate || l.giftCard !== true || !(Number(l.taxForeign) > 0)) return l
       cardVat = cardVat.add(toDecimal(l.taxForeign))
@@ -6036,6 +5554,8 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         // The amounts below are copied as stored, so the clone must read them the way the source did (see storedAmountsIncludeVat): left to
         // the column default it read an inclusive manual order's gross prices as net, and the invoice it now queues added the VAT twice.
         pricesIncludeVat: inclVat,
+        // The lines below copy their gift card mark, so the stamp's list of those products goes with it.
+        ...(giftCardStamp ? { euVatRegimeBasis: giftCardStamp } : {}),
         notes: so.notes,
         internalNotes: so.internalNotes,
         lines: {

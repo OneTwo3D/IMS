@@ -11,8 +11,10 @@ import { withWorld, type World, type WorldOptions } from './return-case-goods-in
 
 export const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 
+const SIGNED_IN = { id: 'case-refund-test', email: 'case-refund-test@example.test' }
+
 export function mockRequestEnvironment() {
-  const user = async () => ({ user: { id: 'case-refund-test', email: 'case-refund-test@example.test' } })
+  const user = async () => ({ user: SIGNED_IN })
   mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined, unstable_cache: (fn: unknown) => fn } })
   mock.module('next/headers', { namedExports: { headers: async () => new Headers(), cookies: async () => ({ get: () => undefined, getAll: () => [], has: () => false }) } })
   mock.module('@/lib/auth/server', { namedExports: { requirePermission: user, requireInternalUser: user, requireRole: user, requireFreshPermission: user, requireAuth: user, freshAuthFailureResult: () => null } })
@@ -172,8 +174,23 @@ export async function withScheme(w: CaseRefundWorld, scheme: 'IOSS' | 'EAS', bod
   }
 }
 
+/**
+ * The signed-in user has a row while `run` runs, so what is logged in their name is kept instead of failing its foreign key. A row made here goes
+ * again, with those log entries, also when `run` fails: the scratch-database guard refuses the next test file while `users` holds one.
+ */
+async function withSignedInRow(db: World['db'], run: () => Promise<void>) {
+  if (await db.user.findUnique({ where: { id: SIGNED_IN.id }, select: { id: true } })) return run()
+  await db.user.create({ data: { ...SIGNED_IN, name: 'staff', passwordHash: 'x' } })
+  try {
+    await run()
+  } finally {
+    await db.activityLog.deleteMany({ where: { userId: SIGNED_IN.id } })
+    await db.user.delete({ where: { id: SIGNED_IN.id } })
+  }
+}
+
 export async function withCaseRefunds(options: WorldOptions & OrderMoney, body: (world: CaseRefundWorld) => Promise<void>) {
-  await withWorld({ ...options, caseKind: 'none' }, async (w) => {
+  await withWorld({ ...options, caseKind: 'none' }, (w) => withSignedInRow(w.db, async () => {
     const { db } = w
     const before = new Map((await db.setting.findMany({ where: { key: { in: Object.keys(SETTINGS) } } })).map((row) => [row.key, row.value]))
     for (const [key, value] of Object.entries(SETTINGS)) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
@@ -219,7 +236,7 @@ export async function withCaseRefunds(options: WorldOptions & OrderMoney, body: 
         else await db.setting.update({ where: { key }, data: { value: previous } })
       }
     }
-  })
+  }))
 }
 
 const r2 = (value: number) => Math.round(value * 100) / 100 + 0 // (never -0)

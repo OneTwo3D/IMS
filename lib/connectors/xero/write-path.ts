@@ -134,8 +134,19 @@ export type XeroRoundingPlanInput = {
   orderTotalRequired?: boolean
 }
 
+/** What the size of a rounding adjustment depends on: the quantities, and the tax on them. */
+type BoundInput = Pick<XeroRoundingPlanInput, 'lineAmountsIncludeTax' | 'rateOf'> & { lines: ReadonlyArray<{ quantity: number; taxType?: string | null }> }
+
+/**
+ * How far a document aimed at an order total may miss it and still be rounding: what 4dp can lose, plus the reconciliation tolerance. Past it `planXeroRoundingLine` refuses
+ * the document. Without `rateOf` the tax on the 4dp loss is left out, which only narrows the bound.
+ */
+export function orderTotalRoundingBound(input: BoundInput & Pick<XeroRoundingPlanInput, 'extraLines'>): Decimal {
+  return adjustmentCap(input).add(reconciliationBound(input.lines.length + (input.extraLines?.length ?? 0)))
+}
+
 /** The most the adjustment can legitimately be: what 4dp can lose on each line (0.00005 per unit, with tax) plus two minor units of per-line rounding. Anything past it is not a rounding difference. */
-function adjustmentCap(input: XeroRoundingPlanInput): Decimal {
+function adjustmentCap(input: BoundInput): Decimal {
   let cap = toDecimal(0)
   for (const l of input.lines) {
     const type = (l.taxType ?? '').trim()
@@ -156,7 +167,7 @@ export function planXeroRoundingLine(input: XeroRoundingPlanInput): Record<strin
   const { lines, extraLines = [], lineAmountsIncludeTax: inclusive, rateOf, what } = input
   const targetsOrderTotal = typeof input.orderTotal === 'number' && Number.isFinite(input.orderTotal)
   const required = input.orderTotalRequired === true
-  if (required && !targetsOrderTotal) throw new XeroRoundingUnreconcilableError(what, 'it has to total the order total (the order was accepted with a WooCommerce rounding difference), but that total is missing.')
+  if (required && !targetsOrderTotal) throw new XeroRoundingUnreconcilableError(what, 'it has to total the order total, but that total is missing.')
   if (!targetsOrderTotal && !unitDpChangesAnyLine(lines)) return null
   const toTotalLine = (l: PricedLine & { taxType?: string | null }, unit: number): XeroTotalLine => ({ quantity: l.quantity, unitAmount: unit, taxType: l.taxType, discountAmount: l.discountAmount })
   const imsSide = [...lines.map((l) => toTotalLine(l, l.unitAmount)), ...extraLines]
@@ -170,12 +181,12 @@ export function planXeroRoundingLine(input: XeroRoundingPlanInput): Record<strin
   const ims = targetsOrderTotal ? { ok: true as const, total: roundQuantity(toDecimal(input.orderTotal as number), 2) } : imsPredicted
   const adjustment = roundQuantity(ims.total.sub(xero.total), 2)
   if (adjustment.isZero()) return null
-  const cap = targetsOrderTotal ? adjustmentCap(input).add(reconciliationBound(lines.length + extraLines.length)) : adjustmentCap(input)
+  const cap = targetsOrderTotal ? orderTotalRoundingBound(input) : adjustmentCap(input)
   if (adjustment.abs().gt(cap)) {
     throw new XeroRoundingUnreconcilableError(what, `Xero would total it ${xero.total.toFixed(2)} against the order's ${ims.total.toFixed(2)}, a difference of ${adjustment.toFixed(2)} that four-decimal unit prices and per-line tax rounding cannot explain.${targetsOrderTotal ? ' It is beyond the reconciliation tolerance, so the order total and the document disagree by more than rounding.' : ''}`)
   }
   const account = input.account?.trim() ?? ''
-  if (!account && required) throw new XeroRoundingUnreconcilableError(what, `WooCommerce's order total differs from its lines by rounding, so it needs a rounding adjustment of ${adjustment.toFixed(2)} to total the order, and no Rounding account is mapped (Accounting settings, Xero, Rounding difference account). Map it and retry.`)
+  if (!account && required) throw new XeroRoundingUnreconcilableError(what, `it has to total the order total, which its lines miss by rounding, so it needs a rounding adjustment of ${adjustment.toFixed(2)}, and no Rounding account is mapped (Accounting settings, Xero, Rounding difference account). Map it and retry.`)
   if (!account) throw new XeroRoundingAccountMissingError(what, adjustment.toFixed(2))
   const line = { Description: ROUNDING_ADJUSTMENT_DESCRIPTION, Quantity: 1, UnitAmount: adjustment.toNumber(), AccountCode: account, TaxType: 'NONE' }
   const after = predictXeroDocumentTotal([...xeroSide, { quantity: 1, unitAmount: line.UnitAmount, taxType: 'NONE' }], inclusive, rateOf)

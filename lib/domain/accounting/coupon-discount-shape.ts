@@ -6,10 +6,10 @@
  * posted GROSS on the sales account and its coupon discount is a separate negative line on the discount account at the line's own tax type; the tax of the document does
  * not change (lib/connectors/xero/coupon-discount-lines.ts).
  *
- * THE SHAPE IS RECORDED PER INVOICE. The importer stamps `_couponDiscountToAccount: true` on the invoice payload it builds, and that stamp (not the switch as it stands later)
+ * THE SHAPE IS RECORDED PER INVOICE. The importer (and, for a webshop order, the first queueing of its invoice) stamps `_couponDiscountToAccount: true` on the invoice payload it builds, and that stamp (not the switch as it stands later)
  * decides how the connector posts it, how a held invoice is released, and whether a refund or credit note may be raised against it (refunds, credit notes, chargebacks and invoice updates all take the shape of the invoice they act on, see below). An invoice built before the switch has no stamp and keeps its posted (netted) shape for life, so a credit note against it is unchanged.
  *
- * SCOPE (owner decisions): coupons only (a manual or CSV line discount is never reclassified: only the storefront importer stamps the payload); the existing
+ * SCOPE (owner decisions): coupons only (a manual or CSV line discount is never reclassified: only the storefront importer and a webshop order's invoice are stamped); the existing
  * `xero_discount_account` setting is reused; a line discounted to nothing (a free warranty replacement or giveaway) is not a discount and stays netted; an order using one of
  * EXCLUDED_COUPON_CODES, store credit or a coupon of unknown type stays wholly on the old shape; an order with no coupon behind its line reductions (a hand-edited price) too.
  */
@@ -101,6 +101,26 @@ export function couponLineTakesDiscountShape(line: { quantity: number; unitAmoun
 }
 
 /**
+ * THE ONE RULE for whether an order's invoice is built in the new shape, for the importer's and for a webshop order's first: the switch is effective, a
+ * discount account is mapped, no store credit paid part of the order, every coupon on it is a genuine one (`couponsAllowDiscountShape`) and at least
+ * one line is actually discounted.
+ */
+export function orderTakesCouponDiscountShape(order: {
+  effective: boolean | undefined
+  discountAccount: string | null | undefined
+  hasStoreCredit: boolean
+  coupons: ReadonlyArray<{ code: string; kind: string }>
+  warrantyCodes: ReadonlyArray<string>
+  lines: ReadonlyArray<Parameters<typeof couponLineTakesDiscountShape>[0]>
+}): boolean {
+  return order.effective === true
+    && !!order.discountAccount
+    && !order.hasStoreCredit
+    && couponsAllowDiscountShape(order.coupons, order.warrantyCodes)
+    && order.lines.some(couponLineTakesDiscountShape)
+}
+
+/**
  * The part of a line's discount the shape moves to the discount account, in whole pennies: the whole discount, or (a line that records the part that came from a coupon) that part,
  * never more than the discount itself. Zero when the line does not take the shape. A discount an operator added by hand stays in the remainder, netted into the goods line.
  */
@@ -137,6 +157,15 @@ export function clampCouponDiscountAmount(stored: { toString(): string } | numbe
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 type ShapeRowReader = Pick<typeof db, 'accountingSyncLog' | 'shoppingSyncLog'>
+
+/** Whether an invoice create row is abandoned work, which does not decide the order's shape (see "WHICH ROWS COUNT" above). */
+export function isAbandonedInvoiceRow(row: Parameters<typeof ledgerStanding>[0]): boolean {
+  const state = ledgerStanding(row)
+  // Never stood in the ledger, or an operator settled it as not posted.
+  if (state === 'PROVEN_NOT_POSTED' || state === 'SHADOW_NOT_SENT_BY_IMS' || state === 'ASSERTED_NOT_POSTED') return true
+  // Cancelled, and it names no document: superseded or abandoned.
+  return row.status === 'CANCELLED' && (row.externalTransactionId ?? '').trim() === ''
+}
 
 export type OrderCouponShape =
   /** The order's invoice (posted, queued or held) is in the new shape; `discountAccountCode` is the account it posts its coupon discount on. */
@@ -182,11 +211,7 @@ export async function resolveOrderCouponShape(client: ShapeRowReader, orderId: s
   const standing: Array<{ id: string; stamped: boolean; account: string | null; where: string }> = []
   for (const row of rows) {
     const asLedger = { status: row.status, externalTransactionId: row.externalTransactionId, abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall, settlementBasis: row.settlementBasis }
-    const state = ledgerStanding(asLedger)
-    // Abandoned work: never stood in the ledger, or an operator settled it as not posted.
-    if (state === 'PROVEN_NOT_POSTED' || state === 'SHADOW_NOT_SENT_BY_IMS' || state === 'ASSERTED_NOT_POSTED') continue
-    // Cancelled, and it names no document: superseded or abandoned.
-    if (asLedger.status === 'CANCELLED' && (asLedger.externalTransactionId ?? '').trim() === '') continue
+    if (isAbandonedInvoiceRow(asLedger)) continue
     const payload = isRecord(row.payload) ? row.payload : {}
     const account = typeof payload.discountAccountCode === 'string' && payload.discountAccountCode.trim() !== '' ? payload.discountAccountCode.trim() : null
     standing.push({ id: row.id, stamped: payloadHasCouponDiscountShape(payload), account, where: `sync row ${row.id} (${asLedger.status})` })

@@ -23,6 +23,8 @@ const nextConfig: NextConfig = {
   // on the stage host, `next dev`) leaves this undefined and behaves exactly as before.
   output: process.env.NEXT_OUTPUT === 'standalone' ? 'standalone' : undefined,
   compress: false,
+  // `next dev` would print the arguments of every server action, which hold addresses, coupon codes and passwords. Production never does.
+  logging: { serverFunctions: false },
   // Do not advertise the framework/version in responses.
   poweredByHeader: false,
   serverExternalPackages: ['pdfkit', 'sharp', 'ssh2-sftp-client'],
@@ -56,7 +58,11 @@ const nextConfig: NextConfig = {
     return { beforeFiles: [], afterFiles: [], fallback: [{ source: '/:path((?!api/|api$).*)', destination: '/unknown-address' }] };
   },
   async headers() {
-    return [{ source: '/:path*', headers: securityHeaders }];
+    // Of two rules that set one header, the later wins: the product preview is the one page the IMS frames itself (its own policy says frame-ancestors 'self').
+    return [
+      { source: '/:path*', headers: securityHeaders },
+      { source: '/api/preview/product/:path*', headers: [{ key: 'X-Frame-Options', value: 'SAMEORIGIN' }] },
+    ];
   },
 };
 

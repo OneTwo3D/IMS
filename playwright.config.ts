@@ -20,7 +20,7 @@ const configuredRetries = process.env.E2E_RETRIES ? Number(process.env.E2E_RETRI
 // `wc-isolated` project AFTER the main chromium project has fully
 // completed. Add new integration-setting-mutating specs here, not to the
 // main project.
-const ISOLATED_SPECS = /(?:stock-sync-drift|woocommerce(?:-[\w-]+)?|mintsoft-workflows|security-workflows)\.spec\.ts/
+const ISOLATED_SPECS = /(?:stock-sync-drift|woocommerce(?:-[\w-]+)?|mintsoft-workflows|security-workflows|product-editor|product-translations)\.spec\.ts/
 // CSV import/export round-trip coverage mutates shared inventory,
 // costing, and transfer state across multiple domains. Keep these
 // specs out of the main parallel pool so fixture scripts and the dev

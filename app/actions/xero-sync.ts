@@ -583,6 +583,8 @@ export type XeroSyncLogRow = {
   abandonedBeforeRemoteCall: boolean | null
   syncedAt: string | null
   createdAt: string
+  /** Set on a FAILED sales invoice row whose invoice may be built again from its order. */
+  canBuildAgain?: boolean
 }
 
 /** How many failed rows older than the newest page the sync log still lists. A 'use server' file may only export async functions. */
@@ -603,7 +605,10 @@ export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
     orderBy: { createdAt: 'desc' },
     take: OLDER_FAILED_SYNC_ROWS_LIMIT,
   })
-  return [...latest, ...olderFailed].map(r => ({
+  const rows = [...latest, ...olderFailed]
+  const { rebuildableInvoiceRows } = await import('@/lib/domain/sales/invoice-rebuild')
+  const rebuildable = await rebuildableInvoiceRows(db, rows)
+  return rows.map(r => ({
     id: r.id,
     type: r.type,
     status: r.status,
@@ -617,6 +622,7 @@ export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
     abandonedBeforeRemoteCall: r.abandonedBeforeRemoteCall,
     syncedAt: r.syncedAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
+    ...(rebuildable.has(r.id) ? { canBuildAgain: true as const } : {}),
   }))
 }
 

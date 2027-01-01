@@ -1,4 +1,5 @@
 import type { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
+import { SHOWN_TO_PUBLIC } from '@/lib/domain/product-master/copy/shown'
 import { COMPONENT_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
 
 /**
@@ -13,8 +14,26 @@ export type ProductListFilter = {
   lifecycleStatus?: ProductLifecycleStatus | 'ALL'
   categoryId?: string
   supplierId?: string
+  /** What the webshop does with the product; offered only while the product editor is switched on. */
+  shopVisibility?: ShopVisibility
   /** Only products on which, or on a variation of which, nobody has said whether it is a gift card. */
   giftCard?: 'unanswered'
+}
+
+/**
+ * `listed`: published, shown to the public and not left out of listings. `hidden` and `withdrawn` count a hidden parent, which keeps its variants from being shown; a product can be under
+ * several.
+ */
+export const SHOP_VISIBILITIES = ['listed', 'unlisted', 'hidden', 'withdrawn'] as const
+export type ShopVisibility = (typeof SHOP_VISIBILITIES)[number]
+export const SHOP_VISIBILITY_LABELS: Record<ShopVisibility, string> = { listed: 'In shop listings', unlisted: 'Left out of listings', hidden: 'Hidden by a person', withdrawn: 'Not shown by the shop' }
+
+const VISIBILITY_WHERE: Record<ShopVisibility, Prisma.ProductWhereInput> = {
+  // Each under AND: a search has an OR of its own.
+  listed: { AND: [{ catalogueVisible: true }, SHOWN_TO_PUBLIC] },
+  unlisted: { catalogueVisible: false },
+  hidden: { AND: [{ OR: [{ hiddenByPersonAt: { not: null } }, { parent: { is: { hiddenByPersonAt: { not: null } } } }] }] },
+  withdrawn: { AND: [{ OR: [{ shopHiddenSince: { not: null } }, { parent: { is: { shopHiddenSince: { not: null } } } }] }] },
 }
 
 const PRODUCT_TYPES = new Set(['ALL', 'SIMPLE', 'VARIABLE', 'VARIANT', 'KIT', 'BOM', 'NON_INVENTORY'])
@@ -36,6 +55,7 @@ const FILTER_READERS: { [K in keyof Required<ProductListFilter>]: (value: unknow
   lifecycleStatus: (value) => str(value) as ProductLifecycleStatus | 'ALL' | undefined,
   categoryId: str,
   supplierId: str,
+  shopVisibility: (value) => SHOP_VISIBILITIES.find((known) => known === value),
   giftCard: (value) => (value === 'unanswered' ? 'unanswered' : undefined),
 }
 
@@ -45,6 +65,8 @@ export function parseProductListFilter(raw: Record<string, unknown>): ProductLis
   const lifecycleStatus = str(raw.lifecycleStatus)
   if (type && !PRODUCT_TYPES.has(type)) return 'Unknown product type filter.'
   if (lifecycleStatus && !LIFECYCLES.has(lifecycleStatus)) return 'Unknown lifecycle filter.'
+  const shopVisibility = str(raw.shopVisibility)
+  if (shopVisibility && !(SHOP_VISIBILITIES as readonly string[]).includes(shopVisibility)) return 'Unknown webshop visibility filter.'
   return Object.fromEntries(Object.entries(FILTER_READERS).map(([key, read]) => [key, read(raw[key])])) as ProductListFilter
 }
 
@@ -60,6 +82,12 @@ export function buildProductSelectionWhere(filter: ProductListFilter): Prisma.Pr
 }
 
 export function buildProductListWhere(params: ProductListFilter): Prisma.ProductWhereInput {
+  const visibility = params.shopVisibility ? VISIBILITY_WHERE[params.shopVisibility] : {}
+  // AND, not a second OR: the search below already uses OR. One list, so that no filter's AND replaces another's.
+  const and: Prisma.ProductWhereInput[] = [
+    ...([visibility.AND ?? []].flat()),
+    ...(params.giftCard === 'unanswered' ? [{ OR: [{ giftCard: null }, { variants: { some: { giftCard: null } } }] }] : []),
+  ]
   return {
     ...(params.search
       ? {
@@ -88,9 +116,7 @@ export function buildProductListWhere(params: ProductListFilter): Prisma.Product
       : {}),
     ...(params.categoryId ? { categoryId: params.categoryId } : {}),
     ...(params.supplierId ? { preferredSupplierId: params.supplierId } : {}),
-    // AND, not a second OR: the search above already uses OR.
-    ...(params.giftCard === 'unanswered'
-      ? { AND: [{ OR: [{ giftCard: null }, { variants: { some: { giftCard: null } } }] }] }
-      : {}),
+    ...visibility,
+    ...(and.length > 0 ? { AND: and } : {}),
   }
 }

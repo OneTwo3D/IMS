@@ -23,13 +23,15 @@ export function returnExchangeEnabledFromSetting(value: string | null | undefine
 
 export const RETURN_EXCHANGE_OFF_REFUSAL = 'Exchanges inside a return are switched off for this system, so nothing was recorded. An administrator can switch them on in the Sales settings (return_exchange_enabled).'
 
-export type ReturnExchangeBlockCode = SalesOrderEditBlockCode | 'EXCHANGE_DRAFT' | 'EXCHANGE_FULLY_REFUNDED' | 'EXCHANGE_BOOKED_AHEAD'
+export type ReturnExchangeBlockCode = SalesOrderEditBlockCode | 'EXCHANGE_DRAFT' | 'EXCHANGE_FULLY_REFUNDED' | 'EXCHANGE_BOOKED_AHEAD' | 'EXCHANGE_SCHEME_INVOICE'
 
 export type ReturnExchangeBlock = { code: ReturnExchangeBlockCode; reason: string }
 
 export type ReturnExchangeGateInput = SalesOrderEditInput & {
   /** True when the daily accounting batch has already booked this order's revenue (deferral) or its allocated inventory ahead of dispatch. */
   accountingBookedAhead?: boolean
+  /** True when the order was made here (no import), sold under an EU VAT scheme, and its invoice is posted: the VAT collected under the scheme cannot change. */
+  schemeInvoicePosted?: boolean
 }
 
 const PREFIX = 'An exchange cannot be recorded on this order. '
@@ -59,6 +61,9 @@ export function resolveReturnExchangeBlock(input: ReturnExchangeGateInput): Retu
   }
   if ((input.refundStatus ?? 'NONE') === 'FULL') {
     return blocked('EXCHANGE_FULLY_REFUNDED', 'It is already fully refunded, so it holds no demand: lines added to it would not be reserved or shipped. Raise a new order for the replacement.')
+  }
+  if (input.schemeInvoicePosted) {
+    return blocked('EXCHANGE_SCHEME_INVOICE', 'It was sold under an EU VAT scheme and its invoice is posted, so the VAT collected cannot change. Record the return as a refund and raise a new order for the replacement.')
   }
   if (input.accountingBookedAhead) {
     return blocked('EXCHANGE_BOOKED_AHEAD', 'The daily accounting batch has already booked this order\'s revenue or allocated inventory ahead of dispatch, and an exchange would change its total after that. Record the return as a refund and raise a new order for the replacement.')

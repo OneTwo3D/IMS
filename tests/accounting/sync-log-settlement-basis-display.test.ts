@@ -44,7 +44,7 @@ test('[o3d-anu8] both connectors CARRY the basis out of their sync-log read', as
   const xero = await source('app/actions/xero-sync.ts')
   const xeroAt = xero.indexOf('export async function getXeroSyncLogs')
   assert.notEqual(xeroAt, -1)
-  assert.match(xero.slice(xeroAt, xeroAt + 1200), /settlementBasis: r\.settlementBasis/)
+  assert.match(xero.slice(xeroAt, xeroAt + 2000), /settlementBasis: r\.settlementBasis/)
 
   // The settlement action is connector-agnostic, so a marker that only ever appeared on Xero rows
   // would silently mean Xero only. The registry adapter below carries the field explicitly, which is

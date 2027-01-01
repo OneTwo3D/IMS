@@ -15,6 +15,22 @@ datasource db {
 // ENUMS
 // ---------------------------------------------------------------------------
 
+enum CartStatus {
+  ACTIVE
+  CONVERTED
+  EXPIRED
+}
+
+enum CartCheckoutStatus {
+  STARTED
+  PAYMENT_PENDING
+  PAID
+  COMPLETED
+  FAILED
+  EXPIRED
+  CANCELLED
+}
+
 enum UserRole {
   ADMIN
   MANAGER
@@ -757,8 +773,8 @@ model TaxRate {
   isCompound  Boolean     @default(false) @map("is_compound")
   reverseCharge Boolean   @default(false) @map("reverse_charge")
   reportingCategory String? @map("reporting_category") // e.g. DOMESTIC, REVERSE_CHARGE, EC_SALES, OSS; IOSS or VOEC mark a rate sold under that scheme
-  /// The zero-rated Xero TaxType a scheme (IOSS/VOEC) sale's goods, shipping and discount lines are posted on instead of this rate's own accountingTaxType, which stays the charged percentage (for example TAX131 for DE VAT 19%).
-  /// NULL on every rate that is not sold under a scheme. Declared in lib/tax/eu-vat-seed.json and applied only by an operator command (npm run eu-vat:seed); nothing reads it to post a line yet.
+  /// The zero-rated Xero TaxType a scheme (IOSS/DDP/VOEC) sale's goods, shipping and discount lines are posted on instead of this rate's own accountingTaxType, which stays the charged percentage (for example TAX131 for DE VAT 19%).
+  /// NULL on every rate that is not sold under a scheme. Declared in lib/tax/eu-vat-seed.json and applied only by an operator command (npm run eu-vat:seed). The invoice of an IOSS, DDP or VOEC order posts its goods, shipping and discount lines on it, and its credit note on the type the invoice used.
   schemePostingTaxType String? @map("scheme_posting_tax_type")
   active      Boolean     @default(true)
   isDefault   Boolean     @default(false)
@@ -916,6 +932,7 @@ model Product {
   customsInherited String[]   @default([])
   customsDescription String?  // free-text goods description for customs paperwork
   /// Whether the product is a gift card, so that its order lines are marked as one (lib/domain/sales/gift-card-product.ts). True: it is; false: staff said it is not; null: nobody said. Each product's own: never read from the parent.
+  /// Null is not everywhere "not a gift card": the webshop does not sell a virtual zero-rated product while it is null (lib/domain/cart/quote/gift-card.ts).
   giftCard        Boolean?    @map("gift_card")
   weight          Decimal?    @db.Decimal(10, 4) // kg, for landed cost by weight
   active          Boolean     @default(true)
@@ -924,6 +941,25 @@ model Product {
   widthCm         Decimal?    @db.Decimal(10, 2)
   heightCm        Decimal?    @db.Decimal(10, 2)
   depthCm         Decimal?    @db.Decimal(10, 2)
+
+  /// false: the product is in no listing, search or sitemap of the webshop, but its page still answers.
+  catalogueVisible Boolean    @default(true)
+  /// What the webshop does with the product's page once it is discontinued: keep, redirect or gone. Null: not discontinued.
+  discontinuedRule String?
+  /// The product that replaces this one. Cleared when that product is deleted. Never the product itself (database check).
+  successorProductId String?
+  /// The brand of the webshop (brands). No foreign key: setProductBrand and deleteBrand lock the brand row, so a brand in use is never deleted.
+  // No foreign key (the reason is in the migration): a brand is removed ONLY by deleteBrand, which refuses one in use. Removed any other way, its id would stay here and be published.
+  brandId         String?
+  successor       Product?    @relation("ProductSuccessor", fields: [successorProductId], references: [id], onDelete: SetNull)
+  predecessors    Product[]   @relation("ProductSuccessor")
+  /// Counts the changes of the product's media set (a file added, the order changed): what a reorder names as the version it saw.
+  mediaVersion    Int         @default(0) @map("media_version")
+  /// Since when the shop has not shown the product (draft, private, password, gone), set by the product import while WooCommerce masters `content`. Null: not withdrawn.
+  shopHiddenSince DateTime?   @map("shop_hidden_since")
+  /// Since when a person has hidden the product from the webshop, and who. Set and cleared only by a person (setProductHidden); the import never touches it.
+  hiddenByPersonAt DateTime?  @map("hidden_by_person_at")
+  hiddenByPersonId String?    @map("hidden_by_person_id")
 
   // Media
   imageUrl        String?     // primary image URL (can be imported from WooCommerce)
@@ -957,7 +993,13 @@ model Product {
 
   // Stock behaviour
   stockUnit       String      @default("pcs")       // display unit for stock levels, e.g. "pcs", "m", "kg"
-  oversellAllowed Boolean     @default(true)        // continue selling when out of stock
+  oversellAllowed Boolean     @default(true)        // continue selling when out of stock: orders in IMS (backorders), not the webshop
+  // The webshop sells a sold-out product (as a pre-order) only where this is set. Set by a person only (product form, CSV import, Edit by CSV): never by
+  // a connector or a sync, and never inherited by a variant or a kit component.
+  webshopPreorder Boolean     @default(false)
+  // The webshop refuses a price of 0 unless this is set. Set by a person only (product form, CSV import, Edit by CSV): never by a connector or an order
+  // import, and never inherited from a parent.
+  soldFree        Boolean     @default(false)
   reorderPoint    Decimal?    @db.Decimal(12, 4)
   reorderQty      Decimal?    @db.Decimal(12, 4)
   safetyStockQty  Decimal?    @db.Decimal(12, 4)
@@ -1027,16 +1069,149 @@ model Product {
   hsCodeProposals  HsCodeProposal[]
   wmsReturnsInbox  WmsReturnsInbox[]     @relation("WmsReturnsInboxProduct")
   quarantineHolds       QuarantineHold[]
-  prestartRefundLines    PrestartRefundLine[]
+  copies                ProductCopy[]
+  publications          ProductPublication[]
+  media                 ProductMedia[]
+  categoryLinks         ProductCategoryLink[]
+  tagLinks              ProductTagLink[]
+  attributeAssignments  ProductAttributeAssignment[] @relation("ProductAttributeAssignments")
+  attributeLinkedFrom   ProductAttributeAssignment[] @relation("ProductAttributeLinkedProduct")
+  prestartRefundLines   PrestartRefundLine[]
   prestartRefundBookings PrestartRefundBooking[]
 
   @@index([parentId])
+  @@index([successorProductId])
   @@index([categoryId])
+  @@index([brandId])
   @@index([preferredSupplierId])
   @@index([sku(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_sku_trgm_idx")
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_name_trgm_idx")
   @@unique([accountingItemId, accountingItemProvenance])
   @@map("products")
+}
+
+enum CopyState {
+  DRAFT
+  IN_REVIEW
+  APPROVED
+}
+
+/// The working copy of a product's text in one language of the webshop (lib/domain/product-master/copy/).
+model ProductCopy {
+  id               String    @id @default(cuid())
+  productId        String
+  locale           String
+  name             String
+  slug             String
+  shortDescription String?
+  description      String?
+  specs            Json      @default("[]")
+  seo              Json      @default("{}")
+  state            CopyState @default(DRAFT)
+  /// person | machine | imported
+  origin           String    @default("person")
+  /// Of a translation: the hash of the English text it was made from.
+  sourceHash       String?
+  /// Of a translation: the hash of each translatable field of that English text, recorded when the English text moves on. Null: not known.
+  sourceParts      Json?     @map("source_parts")
+  /// Of an imported translation the shop could not say anything about: it is locked for that reason alone.
+  originUnknown    Boolean   @default(false) @map("origin_unknown")
+  /// A person has typed text of this copy in the IMS: the import does not replace it (the lock alone keeps only machine drafts off).
+  editedHere       Boolean   @default(false) @map("edited_here")
+  /// Of a translation: the English text has changed since.
+  stale            Boolean   @default(false)
+  lockedByPerson   Boolean   @default(false)
+  /// Of a translation a person sent back to draft: the hash of the English text at that moment. It is drafted again only when the English differs.
+  sentBackSourceHash String?
+  /// Of a machine draft: what the checks found (translate/qa.ts). Emptied by any later write that changes the text.
+  findings         Json?
+  /// Of a machine draft: the picture texts and download titles it proposes. Written to the pictures only when a person approves with them on the screen.
+  mediaTexts       Json?     @map("media_texts")
+  version          Int       @default(1)
+  approvedById     String?
+  approvedAt       DateTime?
+  updatedById      String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  product          Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, locale])
+  @@unique([locale, slug])
+  @@map("product_copies")
+}
+
+/// Translations already paid for, by the hash of the MASKED English segment and of the language's style version; also the parts refused twice, under a key of their own, with the finding's code
+/// in place of the translation (translate/memory.ts). Product text only.
+model TranslationMemoryEntry {
+  id                 String   @id @default(cuid())
+  sourceLocale       String
+  targetLocale       String
+  maskedSourceSha256 String
+  maskedTarget       String
+  createdAt          DateTime @default(now())
+
+  @@unique([sourceLocale, targetLocale, maskedSourceSha256])
+  @@map("translation_memory_entries")
+}
+
+/// What machine translation has used on one UTC day, one row per day (translate/budget.ts). `costMicros` is in millionths of a US dollar and holds the reservations of calls not yet settled.
+model ProductTranslationSpend {
+  day          String   @id
+  calls        Int      @default(0)
+  inputTokens  BigInt   @default(0)
+  outputTokens BigInt   @default(0)
+  costMicros   BigInt   @default(0)
+  updatedAt    DateTime @default(now()) @updatedAt
+
+  @@map("product_translation_spend")
+}
+
+/// What the webshop shows of a product: an immutable snapshot, one more for each publish that changes something.
+model ProductPublication {
+  id            String   @id @default(cuid())
+  productId     String
+  version       Int
+  snapshot      Json
+  snapshotHash  String
+  publishedById String?
+  publishedAt   DateTime
+  product       Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, version])
+  @@index([publishedAt])
+  @@map("product_publications")
+}
+
+/// A picture or a download of a product. The files are under PRODUCT_MEDIA_STORAGE_DIR (lib/domain/product-master/media/).
+model ProductMedia {
+  id              String   @id @default(cuid())
+  productId       String
+  /// image | download
+  kind            String
+  /// The stored file, relative to the storage root. Derivatives of a picture lie beside it.
+  storageKey      String   @unique
+  /// Of the bytes as they were uploaded; the stored file has its metadata removed.
+  bytesSha256     String
+  mime            String
+  /// Size of the stored file.
+  bytes           Int
+  width           Int?
+  height          Int?
+  position        Int      @default(0)
+  /// Per language
+  alt             Json     @default("{}")
+  /// Per language
+  title           Json     @default("{}")
+  sourceUrl       String?
+  /// Other addresses the shop has for the same bytes.
+  sourceAliases   String[] @default([]) @map("source_aliases")
+  externalImageId String?
+  createdAt       DateTime @default(now())
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, bytesSha256])
+  @@index([productId, kind, position])
+  @@map("product_media")
 }
 
 /// Product reporting category assigned to products for inventory and CSV reporting.
@@ -1052,12 +1227,162 @@ model ProductCategory {
   parent         ProductCategory?  @relation("ProductCategoryTree", fields: [parentId], references: [id], onDelete: SetNull)
   children       ProductCategory[] @relation("ProductCategoryTree")
   products       Product[]
+  links          ProductCategoryLink[]
+  copies         ProductCategoryCopy[]
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
 
   @@index([parentId])
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "product_categories_name_trgm_idx")
   @@map("product_categories")
+}
+
+/// A brand of the webshop (lib/domain/product-master/taxonomy/). `copy`, per language: slug, description, seo; a slug is unique per language (expression indexes).
+model Brand {
+  id             String   @id @default(cuid())
+  name           String
+  nameNormalized String   @unique @map("name_normalized")
+  copy           Json     @default("{}")
+  logoMediaKey   String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("brands")
+}
+
+/// Which term of a shop stands for which brand, tag, category, attribute or attribute value of the IMS. Written by the import only (lib/domain/product-master/import).
+/// `kind` is one of brand, tag, category, attribute, value (database check); `externalTermId` is the shop's term id, and for an attribute its taxonomy name. No foreign key can
+/// point at five tables, so a database trigger on each of them removes the links of a deleted row.
+/// Prisma sees neither the check nor the triggers: only the migrations make them (`prisma db push` would leave them out), and a function that merges rows has to move their links itself.
+model ShoppingTermLink {
+  id             String   @id @default(cuid())
+  connector      String
+  kind           String
+  locale         String
+  externalTermId String   @map("external_term_id")
+  imsId          String   @map("ims_id")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([connector, kind, externalTermId])
+  @@index([kind, imsId])
+  @@map("shopping_term_links")
+}
+
+/// A tag of the webshop. `name` is the English name; `copy`, per language: name (not for English), slug, description, seo.
+model ProductTag {
+  id             String           @id @default(cuid())
+  name           String
+  nameNormalized String           @unique @map("name_normalized")
+  copy           Json             @default("{}")
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  links          ProductTagLink[]
+
+  @@map("product_tags")
+}
+
+model ProductTagLink {
+  productId String
+  tagId     String
+  product   Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+  tag       ProductTag @relation(fields: [tagId], references: [id], onDelete: Restrict)
+
+  @@id([productId, tagId])
+  @@index([tagId])
+  @@map("product_tag_links")
+}
+
+/// The categories the webshop shows a product in. Once a product has any, Product.categoryId (the reporting and primary category) is one of them.
+model ProductCategoryLink {
+  productId  String
+  categoryId String
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category   ProductCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([productId, categoryId])
+  @@index([categoryId])
+  @@map("product_category_links")
+}
+
+/// A category's page in one language of the webshop.
+model ProductCategoryCopy {
+  id          String          @id @default(cuid())
+  categoryId  String
+  locale      String
+  name        String
+  slug        String
+  description String?
+  seo         Json            @default("{}")
+  category    ProductCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, locale])
+  @@unique([locale, slug])
+  @@map("product_category_copies")
+}
+
+model ProductAttribute {
+  id                String                       @id @default(cuid())
+  code              String                       @unique
+  /// Per language
+  label             Json
+  /// list | text | number | yes_no | product
+  type              String
+  /// Of a number
+  unit              String?
+  usedForVariations Boolean                      @default(false)
+  filterable        Boolean                      @default(false)
+  /// none | colour | image
+  swatchKind        String                       @default("none")
+  position          Int                          @default(0)
+  createdAt         DateTime                     @default(now())
+  updatedAt         DateTime                     @updatedAt
+  values            ProductAttributeValue[]
+  assignments       ProductAttributeAssignment[]
+
+  @@unique([id, type])
+  @@map("product_attributes")
+}
+
+model ProductAttributeValue {
+  id             String                       @id @default(cuid())
+  attributeId    String
+  code           String
+  /// Per language
+  label          Json
+  swatchHex      String?
+  swatchMediaKey String?
+  position       Int                          @default(0)
+  attribute      ProductAttribute             @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+  assignments    ProductAttributeAssignment[]
+
+  @@unique([attributeId, code])
+  @@unique([id, attributeId])
+  @@map("product_attribute_values")
+}
+
+/// What a product holds for an attribute: one row per value of a list, else one row. Exactly the column that fits `attributeType` is filled (check constraint).
+model ProductAttributeAssignment {
+  id              String                 @id @default(cuid())
+  productId       String
+  attributeId     String
+  /// The attribute's type, held here so that the database can check the row against it.
+  attributeType   String
+  valueId         String?
+  /// Per language
+  text            Json?
+  number          Decimal?               @db.Decimal(18, 6)
+  yesNo           Boolean?
+  linkedProductId String?
+  product         Product                @relation("ProductAttributeAssignments", fields: [productId], references: [id], onDelete: Cascade)
+  linkedProduct   Product?               @relation("ProductAttributeLinkedProduct", fields: [linkedProductId], references: [id], onDelete: Cascade)
+  attribute       ProductAttribute       @relation(fields: [attributeId, attributeType], references: [id, type], onDelete: Restrict, onUpdate: Restrict)
+  value           ProductAttributeValue? @relation(fields: [valueId, attributeId], references: [id, attributeId], onDelete: Restrict)
+
+  @@unique([productId, attributeId, valueId])
+  @@index([attributeId, valueId])
+  @@index([linkedProductId])
+  @@map("product_attribute_assignments")
 }
 
 model ProductOption {
@@ -2559,6 +2884,8 @@ model SalesOrder {
   customerName      String?
   customerEmail     String?
   customerVatNumber String?          // customer-entered VAT/IOSS number from the storefront, sent to the WMS for customs
+  /// The EORI number of a business order, as the check accepted it (webshop orders). Personal data.
+  customerEori      String?          @map("customer_eori")
   /// Mirrored from the WooCommerce order meta the wclc plugin writes on an EU order (never recomputed): the customs
   /// duty, the import VAT (import VAT only) and, only when it is above zero, the Union handling fee NET carried inside
   /// the over-EUR-150 duty line. In the ORDER currency. Null when the order carries none (or predates the plugin).
@@ -2959,6 +3286,9 @@ model SalesOrder {
   wmsMergeHolds     WmsMergeHold[]
   wmsOperatorTasks  WmsOperatorTask[]
   wmsOrderDiscrepancies WmsOrderDiscrepancy[]
+  cartComparisonResults CartComparisonResult[]
+
+  cartCheckout CartCheckout?
 
   @@index([status])
   @@index([status, updatedAt(sort: Desc)], map: "sales_orders_status_updatedAt_idx")
@@ -7739,6 +8069,173 @@ model QoblexDeltaApplied {
   @@unique([sourceKind, sourceId, lineKey])
   @@index([runId])
   @@map("qoblex_delta_applied")
+}
+
+/// The cart engine's quote of a past shop order against the order itself: one row per order and kind (LIVE: the engine asked as for a new basket;
+/// REPLAY: an older order, with its recorded prices and shipping). A LIVE row is final; a REPLAY row is replaced when the replay is asked again.
+/// Ids, SKUs, amounts and codes only: no name, address, e-mail, coupon code or free text (lib/domain/cart/comparison/).
+model CartComparisonResult {
+  id                String    @id @default(cuid())
+  salesOrderId      String
+  kind              String    // 'LIVE' | 'REPLAY'
+  status            String    // 'MATCH' | 'PASS_INPUT_CHANGED' | 'FAIL' | 'SKIPPED'
+  cause             String?
+  skipReason        String?
+  region            String?
+  tradeAccount      Boolean
+  currency          String?
+  orderCreatedAt    DateTime
+  parts             Json      // the seven amounts: the shop's, the engine's, the difference
+  marks             Json      // code words about the case
+  recordedFxRate    Decimal?  @db.Decimal(18, 8) // order currency per base unit, from the order; null in the base currency
+  imsFxRate         Decimal?  @db.Decimal(18, 8) // the same from fx_rates at the order's time
+  fxRateDiffers     Boolean
+  surchargePercent  Decimal?  @db.Decimal(5, 2)
+  surchargeDiffers  Boolean   @default(false)
+  shopMarkup        String?   // the shop's markup of the currency at the comparison, `none` where it stated none; null: not recorded
+  wooScheme         String?
+  imsScheme         String?
+  trace             Json?     // the redacted quote
+  engineVersion     Int
+  comparedAt        DateTime
+
+  salesOrder SalesOrder @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
+
+  @@unique([salesOrderId, kind])
+  @@index([comparedAt])
+  @@map("cart_comparison_results")
+}
+
+/// The base-currency prices of a product as the cart comparison has seen them: a row where the regular or the sale price differs from the latest
+/// one. A product's first row is its starting point; a later row is evidence that its price changed.
+model CartPriceObservation {
+  id           String   @id @default(cuid())
+  productId    String
+  regularPrice Decimal? @db.Decimal(12, 4)
+  salePrice    Decimal? @db.Decimal(12, 4)
+  firstSeenAt  DateTime
+
+  @@index([productId, firstSeenAt])
+  @@map("cart_price_observations")
+}
+
+/// A service credential of the shop API (/api/shop/v1). Only the SHA-256 of the token is stored; a revoked credential keeps its name.
+model ShopApiClient {
+  id         String    @id @default(cuid())
+  name       String    @unique
+  tokenHash  String    @unique @map("token_hash")
+  revokedAt  DateTime? @map("revoked_at")
+  lastSeenAt DateTime? @map("last_seen_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@map("shop_api_clients")
+}
+
+/// A basket of the shop. It stores no price: a basket is priced only by a quote. It has exactly one owner, a customer or a guest token (a CHECK in
+/// the migration). `customerId` here and `productId` on a line are plain columns, with no relation and no foreign key: a foreign key would let a
+/// guest's basket block deleting a product.
+model Cart {
+  id               String     @id @default(cuid())
+  customerId       String?    @map("customer_id")
+  guestTokenHash   String?    @unique @map("guest_token_hash") // SHA-256 of the guest's random token, or 'erased:<random id>' on the converted basket of an erased customer
+  channel          String     @default("web") // the sales channel the basket was made through, set at creation
+  currency         String
+  customerType     String     @default("private") @map("customer_type")
+  vatNumber        String?    @map("vat_number")
+  eori             String?
+  contactName      String?    @map("contact_name")
+  contactEmail     String?    @map("contact_email")
+  contactPhone     String?    @map("contact_phone")
+  shipTo           Json?      @map("ship_to")
+  billTo           Json?      @map("bill_to")
+  codes            String[]   @default([])
+  shippingOptionId String?    @map("shipping_option_id")
+  status           CartStatus @default(ACTIVE)
+  version          Int        @default(1)
+  expiresAt        DateTime   @map("expires_at")
+  createdAt        DateTime   @default(now()) @map("created_at")
+  updatedAt        DateTime   @updatedAt @map("updated_at")
+
+  lines     CartLine[]
+  checkouts CartCheckout[]
+
+  @@index([customerId])
+  @@index([status, expiresAt])
+  @@map("carts")
+}
+
+/// A line of a basket. One product may be on two lines.
+model CartLine {
+  id        String @id @default(cuid())
+  cartId    String @map("cart_id")
+  productId String @map("product_id")
+  quantity  Int
+  position  Int // 0-based place in the basket, and reads order by it. The service keeps positions 0..n-1 without gaps: a quote names a line by its index
+
+  cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, position])
+  @@map("cart_lines")
+}
+
+/// A checkout of a basket: the quote it was started with, frozen, on its way to an order (lib/domain/cart/checkout).
+/// One basket has at most one checkout in STARTED, PAYMENT_PENDING or PAID: the partial unique index `cart_checkouts_one_live_per_cart`
+/// (cart_id, over those statuses), which Prisma cannot represent and the migration creates.
+model CartCheckout {
+  id               String             @id @default(cuid())
+  cartId           String?            @map("cart_id") // null once the basket of a checkout with an order is deleted
+  cartVersion      Int                @map("cart_version") // the basket's version the quote was made from
+  status           CartCheckoutStatus
+  frozenInput      Json?              @map("frozen_input") // what was priced, and the contact; null once the checkout ends without an order
+  frozenQuote      Json               @map("frozen_quote") // holds nothing personal, and is kept
+  couponCodes      String[]           @default([]) @map("coupon_codes") // of the order, written at completion; kept as the order's discountStr is
+  quoteHash        String             @map("quote_hash")
+  amountDue        Decimal            @map("amount_due") @db.Decimal(18, 4)
+  currency         String
+  holdExpiresAt    DateTime           @map("hold_expires_at")
+  paymentProvider  String?            @map("payment_provider")
+  paymentReference String?            @unique @map("payment_reference")
+  captureState     String?            @map("capture_state")
+  salesOrderId     String?            @unique @map("sales_order_id")
+  completeAttempts Int                @default(0) @map("complete_attempts")
+  nextAttemptAt    DateTime?          @map("next_attempt_at")
+  lastErrorCode    String?            @map("last_error_code")
+  needsAttentionAt DateTime?          @map("needs_attention_at")
+  attentionToldAt  DateTime?          @map("attention_told_at") // staff were notified of the current flag; emptied when its code changes
+  settledByHandAt  DateTime?          @map("settled_by_hand_at") // staff dealt with the payment outside the IMS: nothing changes the checkout
+  paidAt           DateTime?          @map("paid_at")
+  completedAt      DateTime?          @map("completed_at")
+  // The order was made with an EORI number that was accepted unchecked (`frozenQuote.businessIdUnverified`), written at completion, so that the list
+  // for staff need not read the quote of every completed checkout; its partial index is in the migration
+  businessIdToCheck     Boolean       @default(false) @map("business_id_to_check")
+  // A person has checked by hand that number
+  businessIdCheckedAt   DateTime?     @map("business_id_checked_at")
+  businessIdCheckedById String?       @map("business_id_checked_by_id")
+  createdAt        DateTime           @default(now()) @map("created_at")
+  updatedAt        DateTime           @updatedAt @map("updated_at")
+
+  cart       Cart?           @relation(fields: [cartId], references: [id], onDelete: SetNull)
+  salesOrder SalesOrder?     @relation(fields: [salesOrderId], references: [id], onDelete: SetNull)
+  holds      CartStockHold[]
+
+  @@index([cartId])
+  @@index([status, nextAttemptAt])
+  @@map("cart_checkouts")
+}
+
+/// Stock a checkout holds until `expiresAt`: only other baskets see it. It reserves nothing in `stock_levels`.
+model CartStockHold {
+  id         String   @id @default(cuid())
+  checkoutId String   @map("checkout_id")
+  productId  String   @map("product_id") // no foreign key, as for CartLine: products can be deleted
+  quantity   Decimal  @db.Decimal(14, 6)
+  expiresAt  DateTime @map("expires_at")
+
+  checkout CartCheckout @relation(fields: [checkoutId], references: [id], onDelete: Cascade)
+
+  @@index([checkoutId])
+  @@index([productId, expiresAt])
+  @@map("cart_stock_holds")
 }
 
 /// RETURN CASES: the one place a return or refund lives, from request to closing (lib/domain/returns). Switched off by `return_cases_enabled`.

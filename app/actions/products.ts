@@ -8,6 +8,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
 import { z } from 'zod'
 import { db } from '@/lib/db'
+import { CategoryDeletedError, lockTargetCategories, movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
@@ -39,7 +40,7 @@ import {
 import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
 import { readGiftCardAnswer } from '@/lib/products/gift-card-answer'
-import { buildProductListWhere } from '@/lib/products/list-filter'
+import { buildProductListWhere, type ShopVisibility } from '@/lib/products/list-filter'
 import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, VARIANT_ATTRIBUTE_LIMIT_MESSAGE, combinationKey, countVariantCombinations, createCombinationReader, parseOptionValues, variantCombinationLimitMessage, variantCombinations } from '@/lib/products/variant-combinations'
 import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
@@ -119,6 +120,8 @@ export type ProductRow = {
   taxCategory: TaxCategory
   stockUnit: string
   oversellAllowed: boolean
+  webshopPreorder: boolean
+  soldFree: boolean | null // withheld (null) without inventory.prices, as the prices are
   active: boolean
   lifecycleStatus: ProductLifecycleStatus
   variantCount: number
@@ -203,6 +206,7 @@ export async function listProducts(params: {
   lifecycleStatus?: ProductLifecycleStatus | 'ALL'
   categoryId?: string
   supplierId?: string
+  shopVisibility?: ShopVisibility
   giftCard?: 'unanswered'
   page?: number
   pageSize?: number
@@ -376,6 +380,8 @@ export async function listProducts(params: {
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
     oversellAllowed: p.oversellAllowed,
+    webshopPreorder: p.webshopPreorder,
+    soldFree: canSeePrices ? p.soldFree : null,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
     variantCount: p.variants.length,
@@ -625,6 +631,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
     oversellAllowed: p.oversellAllowed,
+    webshopPreorder: p.webshopPreorder,
+    soldFree: canSeePrices ? p.soldFree : null,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
     ownLifecycleStatus: ownStatusOf(p),
@@ -665,6 +673,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       taxCategory: v.taxCategory,
       stockUnit: v.stockUnit,
       oversellAllowed: v.oversellAllowed,
+      webshopPreorder: v.webshopPreorder,
+      soldFree: canSeePrices ? v.soldFree : null,
       active: v.active,
       lifecycleStatus: v.lifecycleStatus,
       variantCount: 0,
@@ -779,6 +789,8 @@ function parseLeadTimeOverride(value: string | null | undefined): number | null 
 
 /** A SIMPLE <-> NON_INVENTORY change refused inside the write transaction. */
 class StockTrackingChangeRefusedError extends Error {}
+/** Shown at the category field: reloading would not help. */
+class CategoryStillLinkedError extends Error {}
 
 const PRODUCT_TYPE_NAMES: Record<ProductDetail['type'], string> = {
   SIMPLE: 'Simple',
@@ -821,6 +833,8 @@ export async function createProduct(
     taxCategory: (formData.get('taxCategory') as string) || 'STANDARD',
     stockUnit: (formData.get('stockUnit') as string) || 'pcs',
     oversellAllowed: formData.get('oversellAllowed') === 'true',
+    webshopPreorder: formData.has('webshopPreorder') ? formData.get('webshopPreorder') === 'true' : undefined,
+    soldFree: formData.has('soldFree') ? formData.get('soldFree') === 'true' : undefined,
     imageUrl: formData.get('imageUrl') as string || null,
     widthCm: formData.get('widthCm') as string || null,
     heightCm: formData.get('heightCm') as string || null,
@@ -882,6 +896,8 @@ export async function createProduct(
     }
 
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
+    // The category before the parent row, as in every writer of both.
+    await lockTargetCategories(tx, [categoryId])
     const status = await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, data.lifecycleStatus)
     const parentMark = await giftCardMarkForNewVariation(tx, structureValidation.normalizedParentId, canEditPrices)
     leftUnmarked = parentMark.unmarked
@@ -913,8 +929,10 @@ export async function createProduct(
         salePriceBase: canEditPrices && data.salePriceBase ? data.salePriceBase : null,
         salesPriceTaxInclusive: canEditPrices ? data.salesPriceTaxInclusive : false,
         taxCategory: canEditPrices ? data.taxCategory : 'STANDARD',
+        soldFree: canEditPrices && data.soldFree === true,
         stockUnit: data.stockUnit,
         oversellAllowed: data.oversellAllowed,
+        webshopPreorder: data.webshopPreorder === true,
         imageUrl: data.imageUrl || null,
         widthCm: data.widthCm || null,
         heightCm: data.heightCm || null,
@@ -1004,6 +1022,8 @@ export async function updateProduct(
     taxCategory: (formData.get('taxCategory') as string) || 'STANDARD',
     stockUnit: (formData.get('stockUnit') as string) || 'pcs',
     oversellAllowed: formData.get('oversellAllowed') === 'true',
+    webshopPreorder: formData.has('webshopPreorder') ? formData.get('webshopPreorder') === 'true' : undefined,
+    soldFree: formData.has('soldFree') ? formData.get('soldFree') === 'true' : undefined,
     imageUrl: formData.get('imageUrl') as string || null,
     widthCm: formData.get('widthCm') as string || null,
     heightCm: formData.get('heightCm') as string || null,
@@ -1162,10 +1182,14 @@ export async function updateProduct(
       }
     }
 
+    // Lock order: the target category first (primary-category-link), then the parent product and this one (status-inheritance).
+    await lockTargetCategories(tx, [categoryId])
     // The parent row first, then this one (lib/products/status-inheritance.ts).
     const status = await lifecycleFieldsFor(tx, revalidated.normalizedParentId, data.lifecycleStatus)
     await lockProductStatus(tx, id)
     const statusBefore = await tx.product.findUniqueOrThrow({ where: { id }, select: { lifecycleStatus: true, ownLifecycleStatus: true } })
+    const primaryBefore = await readPrimaryCategories(tx, [id], [categoryId])
+    if (categoryId === null && primaryBefore[0]?.from && primaryBefore[0].others > 0) throw new CategoryStillLinkedError(`${STILL_IN_OTHER_CATEGORIES}.`)
 
     await tx.product.update({
       where: { id },
@@ -1197,10 +1221,12 @@ export async function updateProduct(
           salesPriceBase: data.salesPriceBase ? data.salesPriceBase : null,
           salePriceBase: data.salePriceBase ? data.salePriceBase : null,
           salesPriceTaxInclusive: data.salesPriceTaxInclusive,
+          ...(data.soldFree === undefined ? {} : { soldFree: data.soldFree }),
           taxCategory: data.taxCategory,
         } : {}),
         stockUnit: data.stockUnit,
         oversellAllowed: data.oversellAllowed,
+        ...(data.webshopPreorder === undefined ? {} : { webshopPreorder: data.webshopPreorder }),
         imageUrl: data.imageUrl || null,
         widthCm: data.widthCm || null,
         heightCm: data.heightCm || null,
@@ -1213,6 +1239,7 @@ export async function updateProduct(
         ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
+    await movePrimaryCategories(tx, primaryBefore)
 
     // The answer applies to the variations too: each keeps its own copy.
     if (giftCardChanged) await tx.product.updateMany({ where: { parentId: id }, data: { giftCard: giftCardAnswer } })
@@ -1296,6 +1323,8 @@ export async function updateProduct(
     if (error instanceof BomRecipeRefusedError) {
       return { message: error.message }
     }
+    if (error instanceof CategoryDeletedError) return { errors: { categoryName: [error.message] } }
+    if (error instanceof CategoryStillLinkedError) return { errors: { categoryName: [error.message] } }
     if (error instanceof ProductStructureChangedError) {
       return { message: `${error.message} Reload the product and try again.` }
     }

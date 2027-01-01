@@ -18,7 +18,9 @@ test('both Export CSV controls use that address, built from the whole of the pag
   const header = read('app/(dashboard)/inventory/inventory-header.tsx')
   assert.match(header, /<a href=\{exportHref\}/)
   assert.match(header, /window\.location\.assign\(exportHref\)/)
-  assert.match(read('app/(dashboard)/inventory/page.tsx'), /<InventoryHeader [^>]*listParams=\{\{ \.\.\.sp \}\}/)
+  assert.match(read('app/(dashboard)/inventory/page.tsx'), /<InventoryHeader [^>]*listParams=\{\{ \.\.\.sp, shopVisibility \}\}/)
+  // The page drops the visibility filter while the product editor is off, and so must the file.
+  assert.match(read('app/(dashboard)/inventory/page.tsx'), /const shopVisibility = editorOn \?/)
 })
 
 test('"All Types" and "All Status" are no filter', () => {
@@ -32,4 +34,6 @@ test('"All Types" and "All Status" are no filter', () => {
   assert.equal(isUnfiltered({ supplierId: 's1' }), false)
   assert.equal(isUnfiltered({ giftCard: 'unanswered' }), false)
   assert.equal(isUnfiltered({ giftCard: 'something else' }), true)
+  assert.equal(isUnfiltered({ shopVisibility: 'hidden' }), false)
+  assert.equal(parseProductListFilter({ shopVisibility: 'nope' }), 'Unknown webshop visibility filter.')
 })

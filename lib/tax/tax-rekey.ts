@@ -41,8 +41,8 @@
  *
  * OPEN DOCUMENTS - the decision. A document line posts the code of the TaxRate it references whenever a Xero document is BUILT from it, not once. The paths that read
  * `line.taxRate.accountingTaxType` at send time:
- *   sales   app/actions/sales.ts queueSalesInvoiceForOrder (~1330-1445: the first SALES_INVOICE and every SALES_INVOICE_UPDATE after an edit), the credit
- *           note / refund accounting actions from an existing invoice (queueRefundAccountingActions, ~2000-2052), app/actions/sync-exceptions.ts (~1374, ~2751: re-send / credit-note rebuilds) and lib/domain/sales/refund-posted-tax-identity.ts
+ *   sales   lib/domain/sales/sales-invoice-queue.ts queueSalesInvoiceForOrder (the first SALES_INVOICE and every SALES_INVOICE_UPDATE after an edit), the credit
+ *           note / refund accounting actions from an existing invoice (app/actions/sales.ts queueRefundAccountingActions), app/actions/sync-exceptions.ts (~1374, ~2751: re-send / credit-note rebuilds) and lib/domain/sales/refund-posted-tax-identity.ts
  *           (~334, ~836: a refund resolves its line identity from the original line's rate);
  *   purchase app/actions/purchase-orders.ts createInvoice (~3096-3186: EVERY bill, including the bill for the quantity still to bill on a part-billed PO), updateInvoice
  *           (~3465-3586), postSupplierCreditNote (~4505-4559) and lib/domain/purchasing/purchase-invoice-edit.ts (~208: PURCHASE_INVOICE_UPDATE).

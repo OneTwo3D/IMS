@@ -376,7 +376,7 @@ test('SO-H2: shipping or an order discount whose account is not mapped would be 
     const before = await s.db.salesOrder.count()
     const noShip = await createSalesOrder(orderInput({ ...base, shippingForeign: 10 }) as never)
     assert.equal(noShip.success, false)
-    assert.match(String(noShip.error), /^This order has shipping of 10\.00 GBP, but the shipping account is not set/)
+    assert.match(String(noShip.error), /^The order was not saved: This order has shipping of 10\.00 GBP, but the shipping account is not set/)
     assert.equal(await s.db.salesOrder.count(), before, 'nothing was saved')
     const draft = await createSalesOrder(orderInput({ ...base, shippingForeign: 10, isDraft: true }) as never)
     assert.equal(draft.success, true, draft.error)
@@ -391,7 +391,7 @@ test('SO-H2: shipping or an order discount whose account is not mapped would be 
     await s.db.setting.deleteMany({ where: { key: 'xero_discount_account' } })
     const noDisc = await createSalesOrder(orderInput({ ...base, shippingForeign: 10, orderDiscountForeign: 5 }) as never)
     assert.equal(noDisc.success, false)
-    assert.match(String(noDisc.error), /^This order has an order discount of 5\.00 GBP, but the discount account is not set/)
+    assert.match(String(noDisc.error), /^The order was not saved: This order has an order discount of 5\.00 GBP, but the discount account is not set/)
     const shipOnly = await createSalesOrder(orderInput({ ...base, shippingForeign: 10 }) as never)
     assert.equal(shipOnly.success, true, 'shipping alone does not need the discount mapping: ' + shipOnly.error)
   } finally {

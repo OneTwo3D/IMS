@@ -18,6 +18,8 @@ const EXEMPT_ACCESS: ReadonlySet<ApiRouteAccess> = new Set<ApiRouteAccess>([
   'internal-dev-only',
   // The scanner API authenticates with a bearer device token, never the session cookie, so there is no ambient credential to forge.
   'mobile-device',
+  // The shop API authenticates with a bearer service credential, never the session cookie, so there is no ambient credential to forge.
+  'shop-service',
 ])
 
 // Catch-all patterns (`[...nextauth]`) go last so a specific route such as /api/auth/totp is never read as one.

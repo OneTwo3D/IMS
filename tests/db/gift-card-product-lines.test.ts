@@ -68,6 +68,7 @@ test('new, edited and cloned lines of a gift card product are marked; other line
   // A gift card parent says nothing about a variation that has no mark of its own.
   const denied = await mk('denied', { parentId: parent.id })
   const goods = await mk('goods')
+  const added = await mk('added')
   const warehouse = await openWarehouse(db, run)
   const ids: string[] = []
   const marks = async (orderId: string) => Object.fromEntries((await db.salesOrderLine.findMany({ where: { orderId }, select: { sku: true, giftCard: true } }))
@@ -90,6 +91,10 @@ test('new, edited and cloned lines of a gift card product are marked; other line
       assert.deepEqual(await marks(id), { card: true, variation: true, denied: null, goods: null }, `new order, draft ${isDraft}`)
       await edit(id, parent)
       assert.deepEqual(await marks(id), { card: true, variation: true, denied: null, goods: null, parent: true }, `edited order, draft ${isDraft}`)
+      // Nobody has said of a product added by an edit either: its line says nothing, not no.
+      await edit(id, added)
+      assert.deepEqual(await marks(id), { card: true, variation: true, denied: null, goods: null, parent: true, added: null }, `a goods line added, draft ${isDraft}`)
+      await db.salesOrderLine.deleteMany({ where: { orderId: id, productId: added.id } })
     }
 
     // Unmarking a product rewrites nothing; marking one changes no line already on a confirmed order.
@@ -109,6 +114,76 @@ test('new, edited and cloned lines of a gift card product are marked; other line
   } finally {
     await db.salesOrder.updateMany({ where: { id: { in: ids } }, data: { status: 'CANCELLED' } })
     await db.warehouse.update({ where: { id: warehouse.id }, data: { active: false, availableForSale: false, syncToStore: false } })
+  }
+})
+
+test('a notes-only edit of a confirmed order with no invoice that the webshop did not make keeps its gift card line: amounts and rates', { skip }, async () => {
+  const { db, actions } = await load()
+  const run = randomUUID().slice(0, 8)
+  const card = await db.product.create({ data: { sku: `GN-card-${run}`, name: `card ${run}`, type: 'NON_INVENTORY', giftCard: true } })
+  const goods = await db.product.create({ data: { sku: `GN-goods-${run}`, name: `goods ${run}`, type: 'NON_INVENTORY' } })
+  const warehouse = await openWarehouse(db, run)
+  const ownRate = (name: string, rate: number, accountingTaxType: string, taxCategory: 'STANDARD' | 'ZERO') => db.taxRate.create({ data: { name: `${name} ${run}`, rate, accountingTaxType, taxCategory, usedFor: 'SALES' }, select: { id: true, name: true } })
+  // Not of the standard category: a goods line must not be rated on it.
+  const noVat = await ownRate('No VAT', 0, 'NONE', 'ZERO')
+  const standard = await ownRate('Standard', 0.2, 'OUTPUT2', 'STANDARD')
+  // A line sent without a rate is rated as the store rates it: this run's rate is the store's default while it runs.
+  const defaults = (await db.taxRate.findMany({ where: { isDefault: true }, select: { id: true } })).map((r) => r.id)
+  await db.taxRate.updateMany({ where: { id: { in: defaults } }, data: { isDefault: false } })
+  await db.taxRate.update({ where: { id: standard.id }, data: { isDefault: true } })
+  // The store has one No VAT rate while this runs: any other is put aside and back.
+  const others = (await db.taxRate.findMany({ where: { active: true, rate: 0, accountingTaxType: 'NONE', id: { not: noVat.id } }, select: { id: true } })).map((r) => r.id)
+  await db.taxRate.updateMany({ where: { id: { in: others } }, data: { active: false } })
+  const ids: string[] = []
+  const money = async (orderId: string) => {
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { totalForeign: true, taxForeign: true, lines: { orderBy: { id: 'asc' }, select: { sku: true, taxForeign: true, taxRateId: true } } } })
+    return { total: order.totalForeign.toFixed(2), tax: order.taxForeign.toFixed(2), lines: order.lines.map((l) => [l.sku!.split('-')[1], l.taxForeign.toFixed(2), l.taxRateId]) }
+  }
+  const notesOnly = async (orderId: string) => {
+    const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: { orderBy: { id: 'asc' } } } })
+    const result = await actions.updateSalesOrder(orderId, {
+      customerName: stored.customerName!, currency: 'GBP', shippingForeign: 0, isDraft: stored.status === 'DRAFT', notes: 'checked',
+      ...(stored.shippingAddress ? { shippingAddress: stored.shippingAddress, billingAddress: stored.shippingAddress } : {}),
+      ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+      lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: 0 })),
+    } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+    assert.equal(result.success, true, JSON.stringify(result))
+  }
+  try {
+    // An order the shop sent: its card line carries the shop's VAT.
+    const imported = async () => {
+      const line = (p: { id: string; sku: string }, tax: number) => ({ productId: p.id, sku: p.sku, description: p.sku, qty: 1, unitPriceForeign: 10, unitPriceBase: 10, totalForeign: 10, totalBase: 10, taxForeign: tax, taxBase: tax, taxRateId: standard.id, giftCard: p.id === card.id ? true : null })
+      const order = await db.salesOrder.create({
+        data: {
+          status: 'PROCESSING', customerName: `Shop ${run}`, currency: 'GBP', taxRateName: standard.name, taxRatePercent: 0.2, subtotalForeign: 20, taxForeign: 4, totalForeign: 24, subtotalBase: 20, taxBase: 4, totalBase: 24,
+          shippingAddress: { line1: '1 High Street', city: 'Leeds', postcode: 'LS1 1AA', country: 'GB' }, shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: `gn-${run}` } }, lines: { create: [line(card, 2), line(goods, 2)] },
+        },
+        select: { id: true },
+      })
+      ids.push(order.id)
+      return order.id
+    }
+    const shopOrder = await imported()
+    const asImported = await money(shopOrder)
+    await notesOnly(shopOrder)
+    const kept = await money(shopOrder)
+    assert.deepEqual([kept.total, kept.tax, kept.lines.map((l) => l[1])], [asImported.total, asImported.tax, ['2.00', '2.00']], 'the imported order keeps the shop\'s VAT')
+    assert.ok(kept.lines.every((l) => l[2] !== null), 'and a rate on each line')
+
+    // An order made by hand: the card line stands on the No VAT rate.
+    const made = await actions.createSalesOrder({ customerName: `Hand ${run}`, currency: 'GBP', shippingForeign: 0, isDraft: false, lines: [card, goods].map((p) => ({ productId: p.id, sku: p.sku, description: p.sku, qty: 1, unitPriceForeign: 10 })) } as never)
+    assert.equal(made.success, true, made.error)
+    ids.push(made.order!.id)
+    const asMade = await money(made.order!.id)
+    assert.equal(asMade.lines[0]![2], noVat.id, 'PRECONDITION: the card line is on the No VAT rate')
+    await notesOnly(made.order!.id)
+    assert.deepEqual(await money(made.order!.id), asMade, 'the hand-made order is unchanged, rate ids included')
+  } finally {
+    await db.salesOrder.updateMany({ where: { id: { in: ids } }, data: { status: 'CANCELLED' } })
+    await db.warehouse.update({ where: { id: warehouse.id }, data: { active: false, availableForSale: false, syncToStore: false } })
+    await db.taxRate.updateMany({ where: { id: { in: others } }, data: { active: true } })
+    await db.taxRate.updateMany({ where: { id: { in: [noVat.id, standard.id] } }, data: { active: false, isDefault: false } })
+    await db.taxRate.updateMany({ where: { id: { in: defaults } }, data: { isDefault: true } })
   }
 })
 

@@ -14,6 +14,7 @@
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { effectiveStatus } from '@/lib/products/effective-status'
 import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
+import { lockTargetCategories } from '@/lib/products/primary-category-link'
 
 export { effectiveStatus }
 
@@ -140,6 +141,19 @@ export async function lockStatusFamilies(tx: Tx, ids: readonly string[]): Promis
 }
 
 /**
+ * The categories of the named products, their parents and their variations: what a change of their status can take a foreign-key lock on, because a
+ * row updated twice in one transaction has its category checked again. Lock them (`lockTargetCategories`) BEFORE any product row: taken after, the
+ * change deadlocks with the deletion of the category, which locks the category first (lib/products/primary-category-link.ts).
+ */
+export async function statusFamilyCategoryIds(tx: Tx, ids: readonly string[]): Promise<string[]> {
+  const rows = await tx.product.findMany({
+    where: { OR: [{ id: { in: [...ids] } }, { parentId: { in: [...ids] } }, { variants: { some: { id: { in: [...ids] } } } }] },
+    select: { categoryId: true },
+  })
+  return [...new Set(rows.flatMap((row) => (row.categoryId ? [row.categoryId] : [])))]
+}
+
+/**
  * Re-derive the named products (their own status has just been written) and then the variations of any that are parents.
  * `self` holds the named products whose shown status changed, `inherited` the variations that changed with a parent.
  */
@@ -163,6 +177,7 @@ export async function rederiveProducts(tx: Tx, ids: readonly string[]): Promise<
 
 /** Set the own status of several products (deactivate, bulk deactivate). */
 export async function setOwnStatus(tx: Tx, ids: readonly string[], own: ProductLifecycleStatus) {
+  await lockTargetCategories(tx, await statusFamilyCategoryIds(tx, ids))
   await lockStatusFamilies(tx, ids)
   // `active` follows the SHOWN status; an override keeps the row's shown status, so only the own column moves here.
   await tx.product.updateMany({ where: { id: { in: [...ids] } }, data: { ownLifecycleStatus: own } })

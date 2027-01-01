@@ -120,6 +120,8 @@ export type SalesOrderDeleteBlocker = {
     // family, and stepped over. A delete that proceeds because nothing recognised the evidence is
     // exactly the outcome this guard exists to prevent, so an unrecognised admitted row BLOCKS.
     | 'unresolved_wc_sync_row'
+    // An order a webshop checkout made: its checkout holds the record of the payment, also while the money is still being taken.
+    | 'webshop_checkout_order'
   message: string
 }
 
@@ -864,6 +866,11 @@ export async function findSalesOrderDeleteBlocker(
     }
   }
 
+  // Read under the order's lock, like the rest. A capture can still be out: no receipt is written yet, so the order looks unpaid to every other check.
+  if (await tx.cartCheckout.findUnique({ where: { salesOrderId: orderId }, select: { id: true } })) {
+    blockers.push({ code: 'webshop_checkout_order', message: 'This order was made by a webshop checkout, which holds the record of the payment of the shopper, so it cannot be deleted. Cancel it instead.' })
+  }
+
   if (blockers.length === 0) return null
 
   // Most binding remedy first. A posted document needs a finance reversal; an ambiguous FAILED
@@ -903,6 +910,8 @@ export async function findSalesOrderDeleteBlocker(
     // The same rank as a push link: a warehouse record IMS holds instead of a link.
     wms_shadow_recorded: 8,
     wms_create_unrecorded: 8,
+    // Last: cancelling is the whole answer, so anything that asks for more is told first.
+    webshop_checkout_order: 9,
   }
   const severity = (blocker: SalesOrderDeleteBlocker) => REMEDY_RANK[blocker.code]
   return [...blockers].sort((a, b) => severity(a) - severity(b))[0]

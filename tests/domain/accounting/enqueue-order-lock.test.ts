@@ -141,7 +141,7 @@ test('every acknowledged unlocked enqueue site carries a reason (o3d-3zgy)', asy
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
 
-  const files = ['lib/cost-layers.ts', 'lib/accounting.ts', 'app/actions/sales.ts']
+  const files = ['lib/cost-layers.ts', 'lib/accounting.ts', 'app/actions/sales.ts', 'lib/domain/sales/sales-invoice-queue.ts']
   let sites = 0
   for (const file of files) {
     const src = readFileSync(join(process.cwd(), file), 'utf8')

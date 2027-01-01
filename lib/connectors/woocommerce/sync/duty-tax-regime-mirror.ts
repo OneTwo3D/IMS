@@ -4,10 +4,8 @@
  * It never throws into the import: a failure is logged and the next delivery retries.
  */
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
 import { iossFieldsFromRegime, parseShopIossNumber, SHOP_IOSS_NUMBER_SETTING } from '@/lib/domain/accounting/shop-ioss-number'
-
-export const SHOP_IOSS_NUMBER_MISSING_ACTION = 'shop_ioss_number_missing'
+import { warnShopIossNumberMissing } from '@/lib/domain/accounting/shop-ioss-number-missing'
 
 export async function mirrorIossFromRegime(orderId: string): Promise<void> {
   try {
@@ -22,20 +20,7 @@ export async function mirrorIossFromRegime(orderId: string): Promise<void> {
     if (next.iossNumber !== order.iossNumber || next.deliveryTerm !== order.deliveryTerm) {
       await db.salesOrder.update({ where: { id: orderId }, data: { iossNumber: next.iossNumber, deliveryTerm: next.deliveryTerm } })
     }
-    if (order.euVatRegime === 'IOSS' && shopNumber === null) {
-      const already = await db.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: SHOP_IOSS_NUMBER_MISSING_ACTION }, select: { id: true } })
-      if (!already) {
-        await logActivity({
-          entityType: 'SALES_ORDER',
-          entityId: orderId,
-          action: SHOP_IOSS_NUMBER_MISSING_ACTION,
-          tag: 'sync',
-          level: 'WARNING',
-          description: 'This order is under the IOSS scheme but the shop IOSS number is not set (or is not in the form IM plus ten digits), so no IOSS number is stored and none will be sent to the warehouse. Set the shop IOSS number in the integration settings.',
-          resolveUser: false,
-        })
-      }
-    }
+    if (order.euVatRegime === 'IOSS' && shopNumber === null) await warnShopIossNumberMissing(orderId)
   } catch (error) {
     console.error(`[wc-ioss-mirror] ${orderId}: ${error instanceof Error ? error.message : String(error)}`)
   }

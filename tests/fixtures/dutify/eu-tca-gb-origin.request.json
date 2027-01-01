@@ -1,0 +1,29 @@
+{
+  "data": {
+    "export_country_code": "GB",
+    "import_country_code": "DE",
+    "import_state_code": "",
+    "input_currency_code": "EUR",
+    "description": "IMS cart engine",
+    "mode_of_transport": "courier",
+    "import_type": "private",
+    "shipping_cost": 32.8,
+    "line_items": [
+      {
+        "origin_country_code": "GB",
+        "certificate_of_origin": true,
+        "unit_price": 167.12,
+        "quantity": 1,
+        "product_title": "3D printer extruder hotend assembly",
+        "external_id": "ref-tca-1",
+        "product_classification_hs": "848590",
+        "measurements": [
+          {
+            "unit_name": "kg",
+            "value": 0.5
+          }
+        ]
+      }
+    ]
+  }
+}

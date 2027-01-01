@@ -198,6 +198,24 @@ export const INVENTORY_SNAPSHOT_FLOOR_LOCK_KEY = 918_274_701
 export const FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY = 918_274_801
 
 /**
+ * THE CART COMPARISON's single-runner lock: held (session, TRY form, pinned connection) by the hourly job and by `npm run cart:compare` for the
+ * whole run, so two runs do not ask the providers (one of them billed) about the same orders. Its own domain.
+ */
+export const CART_COMPARISON_LOCK_KEY = 918_274_901
+
+/**
+ * THE PRODUCT IMPORT's single-runner lock: held (session, TRY form, pinned connection) by `npm run product-master:import` for the whole run, so two runs do not write the same products at
+ * once. Its own domain.
+ */
+export const PRODUCT_IMPORT_LOCK_KEY = 918_275_001
+
+/**
+ * MACHINE TRANSLATION's single-runner lock: held (session, TRY form, pinned connection) by the `product-translate` job for the whole run, so two runs do not pay for the same draft. Its
+ * own domain.
+ */
+export const PRODUCT_TRANSLATE_LOCK_KEY = 918_275_101
+
+/**
  * Every single-bigint domain above, for the uniqueness test. A new lock MUST be
  * declared here — the test fails on any module that writes its own key literal.
  */
@@ -215,6 +233,9 @@ export const SINGLE_KEY_ADVISORY_LOCKS = {
   INVARIANT_WARNING_BASELINE_LOCK_KEY,
   INVENTORY_SNAPSHOT_FLOOR_LOCK_KEY,
   FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY,
+  CART_COMPARISON_LOCK_KEY,
+  PRODUCT_IMPORT_LOCK_KEY,
+  PRODUCT_TRANSLATE_LOCK_KEY,
 } as const
 
 /**
@@ -233,6 +254,9 @@ export const XERO_DAILY_BATCH_LOCK_KEY = ACCOUNTING_WRITE_LOCK_KEY
  * would look identical: two features silently serializing on an id that means
  * different things to each. Registered and asserted for the same reason.
  */
+
+/** One machine draft of one product copy at a time (the job and "draft again"); the id is a hash of product and language. */
+export const PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE = 0x74_72_63_70 // 'trcp'
 
 /** Per-SKU WooCommerce product write serialization. */
 export const WC_PRODUCT_WRITE_LOCK_NAMESPACE = 918_273_646
@@ -553,4 +577,5 @@ export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
   WC_DIVERGENCE_DRAIN_LOCK_NAMESPACE,
   PRESTART_REFUND_TASK_LOCK_NAMESPACE,
   SESSION_LOCK_SPACE_PROBE_NAMESPACE,
+  PRODUCT_TRANSLATE_COPY_LOCK_NAMESPACE,
 } as const

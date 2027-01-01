@@ -19,6 +19,7 @@ interface DashboardShellProps {
   shoppingIntegrationEnabled: boolean
   accountingIntegrationEnabled: boolean
   wmsIntegrationEnabled: boolean
+  cartEngineEnabled?: boolean
   returnCasesEnabled?: boolean
   statusSummary: ShellStatusSummary
   /** Set for a supplier session only. */
@@ -56,7 +57,7 @@ function subscribePhone(cb: () => void) {
 
 export function DashboardShell({
   companyName, logoUrl, userRole, userName, userEmail, userPictureUrl,
-  shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled, statusSummary, supplierPortal, children,
+  shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, cartEngineEnabled, returnCasesEnabled, statusSummary, supplierPortal, children,
 }: DashboardShellProps) {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const collapsed = useSyncExternalStore(subscribeCollapsed, readCollapsed, () => false)
@@ -81,13 +82,18 @@ export function DashboardShell({
   const sidebarOpen = isPhone ? drawerOpen : !collapsed
 
   const sidebarProps = {
-    companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled, supplierPortal,
+    companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, cartEngineEnabled, returnCasesEnabled, supplierPortal,
   }
 
   return (
     <PageTitleProvider>
       <a
         href="#main-content"
+        // The focus is moved here, without a step in the history: a step would be one more press of Back, and a page that asks before it is left (leave-guard.ts) would take it for one.
+        onClick={(event) => {
+          event.preventDefault()
+          document.getElementById('main-content')?.focus()
+        }}
         className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-[100] focus:rounded-md focus:bg-primary focus:px-4 focus:py-2 focus:font-semibold focus:text-primary-foreground"
       >
         Skip to content

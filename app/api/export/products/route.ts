@@ -17,7 +17,7 @@ const HEADERS = [
   'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked',
   'weight', 'widthCm', 'heightCm', 'depthCm',
   'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive',
-  'stockUnit', 'oversellAllowed', 'imageUrl', 'active', 'lifecycleStatus',
+  'stockUnit', 'oversellAllowed', 'webshopPreorder', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus',
   'components',
   'totalStock', 'inventoryValue', 'category',
   // Bundles only: whole bundles buildable from the parts. Their totalStock stays 0, so the parts are never counted twice.
@@ -158,6 +158,8 @@ export async function GET(req: Request) {
       salesPriceTaxInclusive: p.salesPriceTaxInclusive ? 'TRUE' : 'FALSE',
       stockUnit: p.stockUnit,
       oversellAllowed: p.oversellAllowed ? 'TRUE' : 'FALSE',
+      webshopPreorder: p.webshopPreorder ? 'TRUE' : 'FALSE',
+      soldFree: p.soldFree ? 'TRUE' : 'FALSE',
       imageUrl: p.imageUrl ?? '',
       // A variation is exported with its OWN status, never the one a parent imposes, so importing the file again keeps it.
       active: deriveLegacyActiveFromLifecycleStatus(ownStatusOf(p)) ? 'TRUE' : 'FALSE',

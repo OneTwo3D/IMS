@@ -50,6 +50,20 @@ test('readLimitedRequestBody uses an inclusive byte cap', async () => {
   if (!over.ok) assert.equal(over.response.status, 413)
 })
 
+test('readLimitedRequestBody refuses invalid UTF-8 only where strict decoding is asked for', async () => {
+  const request = () => new Request('https://ims.example.com/webhook', { method: 'POST', body: Buffer.from([0x61, 0xff, 0x62]) })
+  const lenient = await readLimitedRequestBody(request(), { maxBytes: 16 })
+  assert.deepEqual(lenient, { ok: true, body: 'a\ufffdb', byteLength: 3 })
+  const strict = await readLimitedRequestBody(request(), { maxBytes: 16, strictUtf8: true })
+  assert.equal(strict.ok, false)
+  if (!strict.ok) assert.equal(strict.response.status, 400)
+  const valid = await readLimitedRequestBody(
+    new Request('https://ims.example.com/webhook', { method: 'POST', body: 'gr\u00fc\u00df' }),
+    { maxBytes: 16, strictUtf8: true },
+  )
+  assert.deepEqual(valid, { ok: true, body: 'gr\u00fc\u00df', byteLength: 6 })
+})
+
 test('readLimitedRequestBody cancels a multi-chunk stream on overflow', async () => {
   let cancelled = false
   const stream = new ReadableStream<Uint8Array>({
@@ -186,4 +200,15 @@ test('parsePositiveIntegerEnv falls back for missing or unsafe values', () => {
   assert.equal(parsePositiveIntegerEnv('-1', 42), 42)
   assert.equal(parsePositiveIntegerEnv('abc', 42), 42)
   assert.equal(parsePositiveIntegerEnv('64', 42), 64)
+})
+
+test('readLimitedRequestBody gives the bytes as they arrived only where they are asked for', async () => {
+  const sent = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0xff])
+  const request = () => new Request('http://localhost/x', { method: 'POST', body: sent })
+  const kept = await readLimitedRequestBody(request(), { maxBytes: 16, keepBytes: true })
+  assert.ok(kept.ok)
+  assert.deepEqual([...kept.bytes!], [...sent])
+  assert.equal(kept.body, 'a\uFFFD')
+  const plain = await readLimitedRequestBody(request(), { maxBytes: 16 })
+  assert.ok(plain.ok && !('bytes' in plain))
 })

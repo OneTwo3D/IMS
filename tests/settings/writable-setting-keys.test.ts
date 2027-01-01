@@ -257,6 +257,11 @@ test('every WooCommerce sync setting is refused, driven from wc-sync.ts rather t
 // 3. Connector credentials.
 // ---------------------------------------------------------------------------
 
+test('the product master groups are refused by both generic writers', async () => {
+  const { PRODUCT_MASTER_SETTING } = await import('@/lib/domain/product-master/settings')
+  await bothWritersRefuse(PRODUCT_MASTER_SETTING, 'which system masters a group of product fields is written only by the cut-over')
+})
+
 test('WooCommerce connector credential rows are refused by both generic writers', async () => {
   // `saveWcCredentials` validates the URL, demands fresh authentication, holds the sync advisory
   // lock, wipes the product-id cache and bumps `wc_settings_version`. A generic upsert does none of

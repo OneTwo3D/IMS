@@ -10,6 +10,12 @@ import { ProductTable } from '@/components/inventory/product-table'
 import { InventoryHeader } from './inventory-header'
 import { getSession, requireInternalUser } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
+import Link from 'next/link'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+import { translationSwitchesOn } from '@/lib/domain/product-master/translate/settings'
+import { db } from '@/lib/db'
+import { shopStatuses } from '@/lib/domain/product-master/list-status'
+import { SHOP_VISIBILITIES } from '@/lib/products/list-filter'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import { readSavedColumns } from '@/lib/ui/saved-columns-server'
 import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
@@ -22,6 +28,7 @@ type SearchParams = {
   lifecycleStatus?: string
   categoryId?: string
   supplierId?: string
+  shopVisibility?: string
   giftCard?: string
   page?: string
   sort?: string
@@ -54,6 +61,11 @@ async function InventoryList({
   const canEditPrices = !!session && hasPermission(session.user.role, 'inventory.prices')
   const page = parseInt(sp.page ?? '1')
   const savedColumns = await readSavedColumns(SAVED_COLUMNS_KEYS.products)
+  // The product editor's pages are linked only while it is switched on; a switch that cannot be read is off.
+  const editorOn = canEdit && (await isProductEditorEnabled().catch(() => false))
+  // A switch that cannot be read is off.
+  const translationsOn = editorOn && (await translationSwitchesOn(db).catch(() => false))
+  const shopVisibility = editorOn ? SHOP_VISIBILITIES.find((value) => value === sp.shopVisibility) : undefined
 
   const [result, variableProducts, stockUnitOptions, categories, supplierOptions, hsReviewCount] = await Promise.all([
     listProducts({
@@ -62,6 +74,7 @@ async function InventoryList({
       lifecycleStatus: sp.lifecycleStatus as ProductLifecycleStatus | 'ALL' | undefined,
       categoryId: sp.categoryId,
       supplierId: sp.supplierId,
+      shopVisibility,
       giftCard: sp.giftCard === 'unanswered' ? 'unanswered' : undefined,
       page,
       sort: (sp.sort as SortField) || undefined,
@@ -80,9 +93,21 @@ async function InventoryList({
       : Promise.resolve(null),
   ])
 
+  // For the rows of this page only, in a fixed number of queries.
+  const shopStatus = editorOn ? await shopStatuses(result.products.map((product) => product.id)) : undefined
+
   return (
     <div className="space-y-4">
-      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} listParams={{ ...sp }} openCreate={canEdit && sp.create === '1'} />
+      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} canEditPrices={canEditPrices} listParams={{ ...sp, shopVisibility }} openCreate={canEdit && sp.create === '1'} />
+
+      {editorOn ? (
+        <nav aria-label="Product editor" className="flex gap-4 text-sm">
+          <Link href="/inventory/brands" className="underline">Brands</Link>
+          <Link href="/inventory/attributes" className="underline">Attributes</Link>
+          <Link href="/inventory/tags" className="underline">Tags</Link>
+          {translationsOn ? <Link href="/inventory/translations" className="underline">Translations</Link> : null}
+        </nav>
+      ) : null}
 
       <ProductFilters
         search={sp.search}
@@ -91,6 +116,7 @@ async function InventoryList({
         categoryId={sp.categoryId}
         productCategories={categories}
         supplierId={sp.supplierId}
+        shopVisibility={editorOn ? (shopVisibility ?? '') : undefined}
         giftCard={sp.giftCard}
         supplierOptions={supplierOptions}
         canSeeStockValue={canEditPrices}
@@ -102,7 +128,8 @@ async function InventoryList({
         total={result.total}
         page={result.page}
         pageSize={result.pageSize}
-        searchParams={{ search: sp.search, type: sp.type, lifecycleStatus: sp.lifecycleStatus, categoryId: sp.categoryId, supplierId: sp.supplierId, giftCard: sp.giftCard, sort: sp.sort, dir: sp.dir }}
+        searchParams={{ search: sp.search, type: sp.type, lifecycleStatus: sp.lifecycleStatus, categoryId: sp.categoryId, supplierId: sp.supplierId, shopVisibility, giftCard: sp.giftCard, sort: sp.sort, dir: sp.dir }}
+        shopStatus={shopStatus}
         canEdit={canEdit}
         canEditPrices={canEditPrices}
         canSeeStockValue={canEditPrices}

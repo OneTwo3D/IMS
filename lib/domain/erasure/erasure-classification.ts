@@ -37,7 +37,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // wcLineBaseline (JSON): WooCommerce line item ids, quantities, SKUs and the order total taken at the first IMS line edit. Product and money figures only: no name, address, email or free text.
   // wcSeenLines (JSON): the WooCommerce line item ids and quantities of the last compared delivery, plus its modified time and a digest. Product figures only.
   SalesOrder: {
-    erased: ['customerName', 'customerEmail', 'customerVatNumber', 'billingAddress', 'shippingAddress', 'notes', 'internalNotes', 'trackingNumber'],
+    erased: ['customerName', 'customerEmail', 'customerVatNumber', 'customerEori', 'billingAddress', 'shippingAddress', 'notes', 'internalNotes', 'trackingNumber'],
     notPersonal: ['id', 'externalOrderNumber', 'withdrawalLastWcStatus', 'withdrawalRequestId', 'currency', 'language', 'customerId', 'shippingService', 'courierKey', 'shippingMethodId', 'taxRateName', 'shipFromWarehouseId', 'salesRep', 'discountStr', 'discountRestatement', 'discountTaxSplit', 'euVatLineAccount', 'euVatRegimeBasis', 'orderNumber', 'iossNumber', 'deliveryTerm', 'paymentMethod', 'paymentMethodTitle', 'revenueDeferredBatchRef', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindRef', 'revenueDeferralUnwindInvoiceId', 'inventoryAllocatedBatchRef', 'allocationBatchSyncLogId', 'allocationBatchConnector', 'allocationBatchAccountCode', 'allocationBatchPasses', 'wcLineBaseline', 'wcSeenLines'],
     retained: {
       invoiceNumber: 'issued invoice number, statutory record',
@@ -114,6 +114,20 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   },
   // o3d-iil0b: which returns-inbox arrival (and how many of its units) a refund adopted. Ids and a quantity only.
   SalesOrderRefundInboxAdoption: { erased: [], notPersonal: ['refundId', 'inboxId'], retained: {} },
+  // A shop basket and its lines. No relation to Customer (`customerId` is a plain column), so both are listed by name in the schema test. The contact
+  // data, the addresses and the codes are a person's; `guestTokenHash` is a hash of a random token, or `erased:<random id>`, which names nobody.
+  Cart: { erased: ['vatNumber', 'eori', 'contactName', 'contactEmail', 'contactPhone', 'shipTo', 'billTo', 'codes'], notPersonal: ['id', 'customerId', 'guestTokenHash', 'channel', 'currency', 'customerType', 'shippingOptionId'], retained: {} },
+  CartLine: { erased: [], notPersonal: ['id', 'cartId', 'productId'], retained: {} },
+  // A checkout of a basket and the stock it holds. `frozenInput` is what the person entered. `frozenQuote` is kept: it holds products, amounts, ids and
+  // codes of the engine, and no name, address, e-mail, phone, business identifier or coupon code (tests/db/cart-checkout-start.test.ts).
+  // `couponCodes` is kept although `Cart.codes` is erased: the business keeps the coupon codes on past orders (the order's invoice is built from them), and only a code
+  // that exists as a coupon is ever accepted, so a typed e-mail address or name is not kept unless a coupon is called that.
+  CartCheckout: { erased: ['frozenInput'], notPersonal: ['id', 'cartId', 'frozenQuote', 'quoteHash', 'currency', 'paymentProvider', 'paymentReference', 'captureState', 'salesOrderId', 'lastErrorCode', 'couponCodes', 'businessIdCheckedById'], retained: {} },
+  CartStockHold: { erased: [], notPersonal: ['id', 'checkoutId', 'productId'], retained: {} },
+  // Cart comparison results. `parts` holds amounts and `trace` holds SKUs, amounts, ids and codes only (an allowlist, lib/domain/cart/comparison/
+  // trace-redaction.ts, whose tests prove that no name, address, e-mail, VAT number or coupon code gets through); `marks` holds code words
+  // and `shopMarkup` the currency plugin's markup (a percentage or number, `none` or `unreadable`).
+  CartComparisonResult: { erased: [], notPersonal: ['id', 'salesOrderId', 'kind', 'status', 'cause', 'skipReason', 'region', 'currency', 'parts', 'marks', 'shopMarkup', 'wooScheme', 'imsScheme', 'trace'], retained: {} },
   // CRM customer identity: the insert-only merge / unmerge audit. Ids only (the pair of customer ids and the staff user who decided); no name, email or free text,
   // so there is nothing to erase, and the rows are KEPT by an erasure (the audit trail of who was joined to whom must survive). No foreign keys: it is reached by id.
   CustomerMergeEvent: { erased: [], notPersonal: ['customerId', 'otherCustomerId', 'decidedByUserId'], retained: {} },
@@ -386,3 +400,29 @@ ERASURE_CLASSIFICATION.PurchaseOrderLineShortNote = {
     note: 'operator-typed note on a supplier order line, kept as history like other operator audit text. That it holds no customer detail is a convention, NOT something IMS checks',
   },
 }
+// The product editor's working copy and publications: product text written about goods, and staff ids. No customer is linked to either.
+ERASURE_CLASSIFICATION.ProductCopy = {
+  erased: [],
+  notPersonal: ['id', 'locale', 'name', 'slug', 'shortDescription', 'description', 'specs', 'seo', 'origin', 'sourceHash', 'sourceParts', 'findings', 'mediaTexts', 'sentBackSourceHash', 'approvedById', 'updatedById'],
+  retained: {},
+}
+// Machine translation: masked product text already translated, and the day's token and money counts. Product text only; the draft test holds that nothing else is sent.
+ERASURE_CLASSIFICATION.TranslationMemoryEntry = { erased: [], notPersonal: ['id', 'sourceLocale', 'targetLocale', 'maskedSourceSha256', 'maskedTarget'], retained: {} }
+ERASURE_CLASSIFICATION.ProductTranslationSpend = { erased: [], notPersonal: ['day'], retained: {} }
+ERASURE_CLASSIFICATION.ProductPublication = { erased: [], notPersonal: ['id', 'snapshot', 'snapshotHash', 'publishedById'], retained: {} }
+// Product pictures and downloads, their texts in the shop's languages and where the shop had them: nothing about a person.
+ERASURE_CLASSIFICATION.ProductMedia = {
+  erased: [],
+  notPersonal: ['id', 'productId', 'kind', 'storageKey', 'bytesSha256', 'mime', 'alt', 'title', 'sourceUrl', 'sourceAliases', 'externalImageId'],
+  retained: {},
+}
+// Brands, tags, category pages, attributes and what products hold of them: words about goods. No customer is linked to any of it.
+ERASURE_CLASSIFICATION.Brand = { erased: [], notPersonal: ['id', 'name', 'nameNormalized', 'copy', 'logoMediaKey'], retained: {} }
+ERASURE_CLASSIFICATION.ProductTag = { erased: [], notPersonal: ['id', 'name', 'nameNormalized', 'copy'], retained: {} }
+ERASURE_CLASSIFICATION.ShoppingTermLink = { erased: [], notPersonal: ['id', 'connector', 'kind', 'locale', 'externalTermId', 'imsId'], retained: {} }
+ERASURE_CLASSIFICATION.ProductTagLink = { erased: [], notPersonal: ['productId', 'tagId'], retained: {} }
+ERASURE_CLASSIFICATION.ProductCategoryLink = { erased: [], notPersonal: ['productId', 'categoryId'], retained: {} }
+ERASURE_CLASSIFICATION.ProductCategoryCopy = { erased: [], notPersonal: ['id', 'categoryId', 'locale', 'name', 'slug', 'description', 'seo'], retained: {} }
+ERASURE_CLASSIFICATION.ProductAttribute = { erased: [], notPersonal: ['id', 'code', 'label', 'type', 'unit', 'swatchKind'], retained: {} }
+ERASURE_CLASSIFICATION.ProductAttributeValue = { erased: [], notPersonal: ['id', 'attributeId', 'code', 'label', 'swatchHex', 'swatchMediaKey'], retained: {} }
+ERASURE_CLASSIFICATION.ProductAttributeAssignment = { erased: [], notPersonal: ['id', 'productId', 'attributeId', 'attributeType', 'valueId', 'text', 'linkedProductId'], retained: {} }

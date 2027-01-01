@@ -121,6 +121,11 @@ mail settings in Settings -> Email.
 See `.env.example` for the storage roots that are actually read (`UPLOAD_STORAGE_DIR`,
 `PUBLIC_UPLOAD_STORAGE_DIR`, `INVOICE_PDF_STORAGE_DIR`, `BACKUP_DIR`).
 
+| Variable | Required | Description | Example |
+|----------|----------|-------------|---------|
+| `PRODUCT_MEDIA_STORAGE_DIR` | For product media | Absolute folder, existing and writable by IMS, for product pictures and downloads. No default: unset, nothing is stored. It holds the only copy, so it belongs in the backups. | `/var/lib/onetwoinventory/product-media` |
+| `PRODUCT_MEDIA_PUBLIC_BASE_URL` | For the webshop | The address under which that folder is served to the public. IMS uploads nowhere and serves no public copy. No default: unset, no public address is made. | `https://media.example.com` |
+
 > `PDF_TEMP_DIR`, `UPLOAD_TEMP_DIR` and `UPLOAD_MAX_SIZE_MB` were documented here and read by
 > nothing. Generated PDFs are never written to disk (`lib/pdf.ts` buffers them),
 > temporary scan/upload paths come from `os.tmpdir()`, and the size caps are per-kind constants:

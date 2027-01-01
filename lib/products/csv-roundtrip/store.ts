@@ -1,9 +1,11 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { barcodeTwinMessage, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { barcodeVariants } from '@/lib/products/scan-code'
+import { CATEGORY_DELETED, lockTargetCategories, movePrimaryCategories, readPrimaryCategories, STILL_IN_OTHER_CATEGORIES } from '@/lib/products/primary-category-link'
+import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
-import { lockStatusFamilies, ownStatusOf, rederiveProducts, type StatusChange } from '@/lib/products/status-inheritance'
+import { lockStatusFamilies, ownStatusOf, rederiveProducts, statusFamilyCategoryIds, type StatusChange } from '@/lib/products/status-inheritance'
 import { kickShopStatusSync, queueShopStatusSync } from '@/lib/products/shop-status'
 import { queueWmsDiscontinueSync } from '@/lib/domain/wms/product-discontinue'
 import type { ProductCsvColumn } from '@/lib/products/csv-roundtrip/columns'
@@ -48,8 +50,8 @@ export interface ProductCsvStore {
   writeBatch(updates: readonly PlannedUpdate[], columns: readonly ProductCsvColumn[], options?: { markWarehouse?: boolean }): Promise<{
     written: number
     staleIds: string[]
-    /** Rows not written because another product holds the barcode they wanted, in either spelling. */
-    barcodeConflicts?: Array<{ id: string; message: string }>
+    /** Rows refused whole, each with why: a barcode another product holds, or a category emptied while the product is in other categories. */
+    refusals?: Array<{ id: string; message: string }>
   }>
 }
 
@@ -58,7 +60,7 @@ export type ProductCsvDb = Pick<typeof appDb, 'product' | 'supplier' | 'productC
 const PRODUCT_SELECT = {
   id: true, sku: true, name: true, description: true, barcode: true, mpn: true, countryOfOrigin: true,
   weight: true, widthCm: true, heightCm: true, depthCm: true, imageUrl: true,
-  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true,
+  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true, webshopPreorder: true, soldFree: true,
   preferredSupplierId: true, preferredSupplierLocked: true, categoryId: true, lifecycleStatus: true, ownLifecycleStatus: true, updatedAt: true,
 } as const
 
@@ -82,6 +84,8 @@ export function toRoundTripProduct(row: Record<string, unknown>): RoundTripProdu
     salesPriceTaxInclusive: row.salesPriceTaxInclusive as boolean,
     stockUnit: row.stockUnit as string,
     oversellAllowed: row.oversellAllowed as boolean,
+    webshopPreorder: row.webshopPreorder as boolean,
+    soldFree: row.soldFree as boolean,
     preferredSupplierId: (row.preferredSupplierId as string | null) ?? null,
     preferredSupplierLocked: row.preferredSupplierLocked as boolean,
     categoryId: (row.categoryId as string | null) ?? null,
@@ -207,12 +211,13 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         const value = update.changes.find((change) => change.column === 'barcode')?.value
         return typeof value === 'string' && value ? value : null
       }
-      let barcodeConflicts: Array<{ id: string; message: string }> = []
+      let refusals: Array<{ id: string; message: string }> = []
       let inherited: StatusChange[] = []
       let shopQueued: string[] = []
       const moved: Array<[string, Date]> = []
-      const returned = await client.$transaction(async (tx) => {
-        barcodeConflicts = []
+      // Tried once more after a deadlock: the batch is one transaction with nothing outside it.
+      const returned = await retryOnceOnDeadlock(() => client.$transaction(async (tx) => {
+        refusals = []
         inherited = []
         moved.length = 0
         const wanted = updates.map(barcodeOf).filter((code): code is string => code !== null)
@@ -228,14 +233,29 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
             if (!code) continue
             const spellings = barcodeVariants(code)
             const holder = holders.find((row) => row.id !== update.id && spellings.includes(row.barcode as string))
-            if (holder) barcodeConflicts.push({ id: update.id, message: barcodeTwinMessage(code, { id: holder.id, sku: holder.sku, barcode: holder.barcode as string }) })
+            if (holder) refusals.push({ id: update.id, message: barcodeTwinMessage(code, { id: holder.id, sku: holder.sku, barcode: holder.barcode as string }) })
           }
         }
-        const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))
+        const categorised = columns.some((column) => column.field === 'categoryId')
+        const targets = updates.flatMap((update) => update.changes.filter((change) => change.column === 'category').map((change) => change.value))
+        const statusWanted = updates.filter((update) => update.changes.some((change) => change.column === 'lifecycleStatus')).map((update) => update.id)
+        // With the targets, in one statement, the categories a status change can take a lock on (status-inheritance). A target deleted since the plan read it refuses its own rows, not the batch.
+        const held = statusWanted.length > 0 ? await statusFamilyCategoryIds(tx, statusWanted) : []
+        const gone = new Set<unknown>(categorised || held.length > 0 ? await lockTargetCategories(tx, [...targets, ...held]) : [])
+        for (const update of updates) {
+          if (update.changes.some((change) => change.column === 'category' && gone.has(change.value))) refusals.push({ id: update.id, message: CATEGORY_DELETED })
+        }
+        // Parents before their variations (status-inheritance), after the categories and before the primary-category read locks the rows of the batch by id.
+        if (statusWanted.length > 0) await lockStatusFamilies(tx, statusWanted)
+        const primaryBefore = categorised ? await readPrimaryCategories(tx, updates.map((update) => update.id), targets.filter((target) => !gone.has(target))) : []
+        for (const row of primaryBefore) {
+          const clears = updates.find((update) => update.id === row.id)?.changes.some((change) => change.column === 'category' && change.value === null)
+          if (clears && row.from && row.others > 0) refusals.push({ id: row.id, message: STILL_IN_OTHER_CATEGORIES })
+        }
+        const refused = new Set(refusals.map((conflict) => conflict.id))
         const allowed = updates.filter((update) => !refused.has(update.id))
         if (allowed.length === 0) return []
         const lifecycleIds = allowed.filter((update) => update.changes.some((change) => change.column === 'lifecycleStatus')).map((update) => update.id)
-        if (lifecycleIds.length > 0) await lockStatusFamilies(tx, lifecycleIds)
         const current = allowed.map((update) => {
           const expectedUpdatedAt = movedByUs.get(`${update.id}@${update.expectedUpdatedAt.getTime()}`)
           return expectedUpdatedAt ? { ...update, expectedUpdatedAt } : update
@@ -261,9 +281,10 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
         }
         // The sync the edit owes, recorded in the SAME transaction: the edit and the obligation commit or roll back together,
         // and nothing is pushed to a vendor from here. The product-sync-marks cron drains these in small batches.
+        await movePrimaryCategories(tx, primaryBefore.filter((row) => writtenIds.has(row.id)))
         if (rows.length > 0) await tx.$executeRaw(buildSyncMarkSql(rows.map((row) => row.id), options?.markWarehouse === true))
         return rows
-      }, { timeout: 60_000, maxWait: 10_000 })
+      }, { timeout: 60_000, maxWait: 10_000 }))
       for (const [key, updatedAt] of moved) movedByUs.set(key, updatedAt)
       await kickShopStatusSync(shopQueued)
       if (inherited.length > 0) {
@@ -273,11 +294,11 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
       }
       const written = new Set(returned.map((row) => row.id))
       // A row the statement did not return was edited by someone else since the plan read it (or deleted): not written.
-      const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))
+      const refused = new Set(refusals.map((conflict) => conflict.id))
       return {
         written: written.size,
         staleIds: updates.filter((update) => !written.has(update.id) && !refused.has(update.id)).map((update) => update.id),
-        barcodeConflicts,
+        refusals,
       }
     },
   }

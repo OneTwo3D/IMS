@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
 import { Moon, Sun, LogOut, User, Settings, Bell, CheckCircle2, AlertTriangle, Info, XCircle, PanelLeft } from 'lucide-react'
 import { signOut, useSession } from 'next-auth/react'
+import { mayLeave } from '@/lib/navigation/leave-guard'
 import { Button } from '@/components/ui/button'
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar'
 import {
@@ -72,6 +73,8 @@ const SECTION_TITLES: Array<{ prefix: string; title: string }> = [
   { prefix: '/purchase-orders', title: 'Purchase Orders' },
   { prefix: '/sales/contacts', title: 'Customers' },
   { prefix: '/sales/store-credit-warnings', title: 'Store-credit warnings' },
+  { prefix: '/sales/cart-quote', title: 'Cart test quote' },
+  { prefix: '/sales/cart-comparison', title: 'Cart comparison' },
   { prefix: '/sales/returns', title: 'Returns (RMA)' },
   { prefix: '/sales', title: 'Sales Orders' },
   { prefix: '/manufacturing', title: 'Manufacturing' },
@@ -244,7 +247,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
     if (!selectedNotification?.actionUrl) return
     const actionUrl = selectedNotification.actionUrl
     setSelectedNotification(null)
-    router.push(actionUrl)
+    if (mayLeave()) router.push(actionUrl)
   }
 
   function handleSignOut() {
@@ -391,11 +394,11 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
               <p className="text-xs leading-none text-muted-foreground mt-1">{userEmail}</p>
             </div>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => router.push('/profile')}>
+            <DropdownMenuItem onClick={() => { if (mayLeave()) router.push('/profile') }}>
               <User className="mr-2 h-4 w-4" />
               Profile &amp; 2FA
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => router.push('/settings')}>
+            <DropdownMenuItem onClick={() => { if (mayLeave()) router.push('/settings') }}>
               <Settings className="mr-2 h-4 w-4" />
               Settings
             </DropdownMenuItem>

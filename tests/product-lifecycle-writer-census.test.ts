@@ -22,12 +22,19 @@ const OPAQUE_WRITES: Record<string, number> = {
   'lib/connectors/mintsoft/sync/product-sync.ts': 2, // warehouse product data, no status
   'lib/connectors/woocommerce/sync/product-sync.ts': 3, // parent update and create, variation update and create: status from the module
   'lib/domain/inventory/product-lifecycle-archive.ts': 1, // auto-archive: status from the module
+  'lib/products/primary-category-link.ts': 1, // a script's category write, no status
 }
 
 /** Raw SQL that writes the products table, per file. */
 const RAW_WRITES: Record<string, number> = {
   // The CSV round trip writes ownLifecycleStatus only, then derives the shown status through the module.
   'lib/products/csv-roundtrip/store.ts': 1,
+  // Product editor and categories: each writes its own columns (shop-hidden mark, visibility, brand, media version, primary category), no status.
+  'lib/domain/product-master/copy/visibility.ts': 4,
+  'lib/domain/product-master/import/apply.ts': 3,
+  'lib/domain/product-master/media/version.ts': 1,
+  'lib/domain/product-master/taxonomy/brands.ts': 1,
+  'lib/products/primary-category-link.ts': 1,
 }
 
 /**

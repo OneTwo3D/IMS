@@ -8,6 +8,10 @@ type SwitchProps = {
   onCheckedChange?: (checked: boolean) => void
   disabled?: boolean
   className?: string
+  id?: string
+  'aria-label'?: string
+  'aria-labelledby'?: string
+  'aria-describedby'?: string
 }
 
 const Switch = React.forwardRef<HTMLButtonElement, SwitchProps>(

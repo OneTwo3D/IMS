@@ -233,6 +233,7 @@ test('[o3d-j625 r3] the census covers every file r3 enumerated', () => {
     'app/actions/manufacturing.ts',
     'app/actions/purchase-orders.ts',
     'app/actions/sales.ts',
+    'lib/domain/sales/sales-invoice-queue.ts',
     'lib/accounting-fx-revaluation.ts',
     'lib/connectors/woocommerce/sync/order-import.ts',
     'lib/cost-layers.ts',

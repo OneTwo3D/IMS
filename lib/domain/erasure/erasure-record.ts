@@ -146,6 +146,8 @@ export type ErasureCounts = {
   notifications: number
   /** Supporting documents (attachment rows) of the erased sales orders, deleted with their files. */
   orderAttachmentsDeleted: number
+  /** Webshop baskets of the subject that were deleted or blanked (cart-erasure.ts). Absent where no basket was looked for. */
+  carts?: number
 }
 
 /**

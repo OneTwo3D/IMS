@@ -19,6 +19,7 @@ import { regimePolicyOf, type RegimePolicy } from '@/lib/domain/accounting/eu-va
 import { readEuVatRegimeMode, readGiftCardFlagCutIn } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
 import type { GiftCardCutIn } from '@/lib/domain/accounting/eu-vat-settings'
 import { predictedUntaxedTotal, storedLineKindOf } from '@/lib/domain/accounting/eu-vat-treatment'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import type { AccountingEnqueueOutcome } from '@/lib/accounting'
 import { invoicedGiftCardVerdict } from '@/lib/domain/sales/invoiced-gift-card-lines'
 import { readImportedInvoiceEvidence } from '@/lib/domain/sales/imported-order-invoice-evidence'
@@ -92,8 +93,8 @@ export async function treatCreditNotePayload(params: {
     db.salesOrder.findUnique({
       where: { id: params.orderId },
       select: {
-        currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, accountingInvoiceId: true,
-        lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
+        currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, euVatRegimeBasis: true, accountingInvoiceId: true,
+        lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, giftCard: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
       },
     }),
     db.salesOrderRefund.findUnique({
@@ -137,12 +138,13 @@ export async function treatCreditNotePayload(params: {
   const lineKinds: CreditNoteLineKind[] = []
   const linePostingTypes: Array<string | null> = []
   // An amount with no order line is a gift card's where the payload marks it one, or where every line of the order is one.
-  const everyLineIsGiftCard = order.lines.length > 0 && order.lines.every((line) => invoicedGiftCardVerdict(invoice, line) === 'gift-card')
+  const everyLineIsGiftCard = order.lines.length > 0 && order.lines.every((line) => isStampedGiftCardLine(order.euVatRegimeBasis, line) || invoicedGiftCardVerdict(invoice, line) === 'gift-card')
   for (const [position, id] of params.refundLineIds.entries()) {
     const refundLine = refundLineById.get(id)
     if (!refundLine) return { kind: 'refused', reason: `Credit note ${number}: a refund line could not be found to read its posting type. Nothing was queued.` }
     const orderLine = refundLine.salesOrderLineId === null ? undefined : orderLineById.get(refundLine.salesOrderLineId)
-    const giftCard = orderLine === undefined ? 'other' : invoicedGiftCardVerdict(invoice, orderLine)
+    // A webshop order's gift card is known from its own stamp, whatever rate its line names; any other order's from the invoice it posted.
+    const giftCard = orderLine === undefined ? 'other' : isStampedGiftCardLine(order.euVatRegimeBasis, orderLine) ? 'gift-card' : invoicedGiftCardVerdict(invoice, orderLine)
     if (giftCard === 'uncertain') return { kind: 'refused', reason: unmatchedGiftCardRefusal(number), code: 'hand_post' }
     const unlinkedCard = lines[position]!.noTaxKind === 'gift-card-no-tax' || ((refundLine.lineKind ?? 'sale') === 'sale' && everyLineIsGiftCard)
     lineKinds.push(orderLine === undefined ? (unlinkedCard ? 'gift-card' : 'goods') : giftCard === 'gift-card' ? 'gift-card' : storedLineKindOf(orderLine))

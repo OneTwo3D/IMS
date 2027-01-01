@@ -20,6 +20,7 @@ import { revalidatePath } from 'next/cache'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { db } from '@/lib/db'
 import { mergeStuckDispatchRows } from '@/lib/domain/wms/exception-inbox'
+import { countCheckoutsNeedingStaff } from '@/lib/domain/cart/checkout/staff'
 import {
   buildMaintenanceRecoveryState,
   claimPostMaintenanceRecheck,
@@ -988,6 +989,8 @@ export type ExceptionInboxSummary = {
   /** Dirty stock-guard orders WooCommerce confirmed it no longer has, awaiting an administrator (they keep holding positive stock pushes). */
   wcDeletedOrderHoldsOpen: number
   unresolvedDrift: number
+  /** Webshop checkouts that need staff: flagged, or paid for an hour with no order (counted in the total). */
+  cartCheckoutsOpen: number
   /** Open systemic-failure incidents: a sweep read a pass as a connector-wide fault and parked nothing (counted in the total). */
   systemicFailures: number
   /**
@@ -1487,6 +1490,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
   const wcOrderDivergencesOpen = await db.wcOrderDivergence.count({ where: { resolvedAt: null } })
   const wcDeletedOrderHoldsOpen = await countConfirmedDeletedDirtyOrders(db)
   const systemicFailures = (await loadActiveSystemicIncidents()).length
+  const cartCheckoutsOpen = await countCheckoutsNeedingStaff()
   const maintenanceRecovery = countMaintenanceRecovery(await loadMaintenanceRecoveryState())
   const deadReceiptEvents = deadReceipts + deadWebhooks + deadShoppingWebhooks
   return {
@@ -1513,6 +1517,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     wcOrderDivergencesOpen,
     wcDeletedOrderHoldsOpen,
     unresolvedDrift: driftIncidents.length,
+    cartCheckoutsOpen,
     systemicFailures,
     accountingFollowUpObligations,
     accountingPostingRefusals: outstandingPostingRefusals + unconfirmedPostingRefusals,
@@ -1520,7 +1525,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     // Not in `total` — see the field's own comment: an operator settling a refusal is not a second debt.
     accountingHandPostClaims: handPostClaims,
     total: maintenanceRecovery + wmsPushDeadLetters + outboxFailures + deadReceiptEvents + heldUnknownAsnEvents + refundSyncParks + openFeeRepayments + creditNoteDuplicateHolds
-      + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + wcHandLinkedStatusChanges + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + wcDeletedOrderHoldsOpen + driftIncidents.length + systemicFailures
+      + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + wcHandLinkedStatusChanges + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + wcDeletedOrderHoldsOpen + driftIncidents.length + systemicFailures + cartCheckoutsOpen
       + accountingFollowUpObligations + outstandingPostingRefusals + unconfirmedPostingRefusals,
   }
 }
@@ -1899,6 +1904,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         kind: 'sale',
         lineTaxRate: line.taxRate,
         postedTaxType: postedTaxTypeByLineId([line], postedCodesByOrderId.get(order.id) ?? null).get(line.id) ?? null,
+        giftCard: Boolean(postedCodesByOrderId.get(order.id)?.giftCardLineIds?.has(line.id)),
         chargedLine: { currency: order.currency, netForeign: line.totalForeign, taxForeign: line.taxForeign },
         orderDefaultTaxType,
         orderUniform,
@@ -3710,6 +3716,7 @@ export async function recordRefundParkManually(
         kind: allocation.lineKind,
         lineTaxRate: line?.taxRate ?? null,
         postedTaxType: line ? postedCodeByLineId.get(line.id) ?? null : null,
+        giftCard: Boolean(line && postedCodes?.giftCardLineIds?.has(line.id)),
         chargedLine: line ? { currency: order.currency, netForeign: line.totalForeign, taxForeign: line.taxForeign } : null,
         chargedShipping,
         orderDefaultTaxType: allocation.lineKind === 'shipping' ? shippingTaxType : orderDefaultTaxType,

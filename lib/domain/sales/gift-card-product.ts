@@ -5,8 +5,10 @@
  * `Product.giftCard`: true a gift card, false staff said it is not one, null nobody said. The mark is each product's OWN: nothing is worked out
  * from the parent, so moving a product under another parent never changes it. A variation gets its own copy when it is created
  * (`giftCardMarkForNewVariation`) and when someone who may set the mark changes the parent's answer.
- * Every writer of a new order line passes it through `withProductGiftCardMark`. A line that already says yes or no is left as it is, and
- * changing the product never touches lines already written.
+ * Every writer of a new order line passes it through `withProductGiftCardMark`, with one exception ON PURPOSE: a webshop order. Its checkout
+ * decided which lines are cards when it started, so it says `giftCardDecided` to the create (lib/domain/sales/order-creation.ts), which then
+ * does not ask the product again: a paid order is written as it was sold. Do not put the call back there.
+ * A line that already says yes or no is left as it is, and changing the product never touches lines already written.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 

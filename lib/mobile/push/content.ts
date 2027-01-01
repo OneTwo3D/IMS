@@ -9,9 +9,10 @@ export function clipTitle(title: string): string {
   return text.length > TITLE_MAX_LENGTH ? `${text.slice(0, TITLE_MAX_LENGTH - 1)}…` : text
 }
 
-/** A page of the IMS: starts with exactly one "/". Anything else is left out. */
+/** A page of the IMS: starts with exactly one "/". A fragment (#...) is dropped first; anything else that is not such a page is left out. */
 export function safePath(path: string | null | undefined): string | null {
-  return path && /^\/(?![/\\])[A-Za-z0-9\-._~/?=&%]{0,300}$/.test(path) ? path : null
+  const page = path?.split('#', 1)[0]
+  return page && /^\/(?![/\\])[A-Za-z0-9\-._~/?=&%]{0,300}$/.test(page) ? page : null
 }
 
 /**

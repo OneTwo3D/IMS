@@ -1099,6 +1099,8 @@ const DATABASE_EXECUTION_PATHS: Record<string,
   'e2e/goods-in.spec.ts': 'inline-sql-cli',
   'e2e/supplier-returns.spec.ts': 'inline-sql-cli',
   'e2e/po-short-closing.spec.ts': 'inline-sql-cli',
+  'e2e/product-editor.spec.ts': 'inline-sql-cli',
+  'e2e/product-translations.spec.ts': 'inline-sql-cli',
   'e2e/onboarding.spec.ts': 'inline-sql-cli',
   'e2e/stock-position-filters.spec.ts': 'inline-sql-cli',
   'e2e/woocommerce-existing-product.spec.ts': 'inline-sql-cli',
@@ -1121,6 +1123,8 @@ const DATABASE_EXECUTION_PATHS: Record<string,
   // the database's own catalogue, the id is a bind parameter. It only reads `settings`, so it cannot move a plugin key.
   'lib/connectors/woocommerce/sync/translated-category-cleanup.ts': 'runtime-assembled-sql',
   'lib/domain/erasure/reconcile-free-text.ts': 'runtime-assembled-sql', // table and column names come from a constant list; it writes no plugin key
+  'lib/domain/product-master/taxonomy/common.ts': 'runtime-assembled-sql', // row locks: the table and lock mode come from a closed type, the ids are a parameter; it writes nothing
+  'lib/domain/product-master/taxonomy/terms.ts': 'runtime-assembled-sql', // a slug lookup: the table and language come from closed lists, the values are parameters; it writes nothing
   // o3d-zjsb5.9 r13. The duplicate-recipe repair's logic, discovered here because `readServerIdentity`
   // issues raw SELECTs. Read to classify: it constructs NO client of its own -- every statement runs on
   // the transaction client the caller passes, which is the app's own pooled client. Its SQL is CONSTANT

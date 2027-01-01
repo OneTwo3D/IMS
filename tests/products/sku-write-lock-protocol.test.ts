@@ -118,7 +118,7 @@ test('the CSV rename path re-validates structure under its locks (o3d-42hw)', as
   // o3d-4kfh r5: widened because the KIT-ness guard now sits between the re-validation and the
   // write. The window must still END inside this transaction, or the assertions below could be
   // satisfied by an unrelated later block.
-  const body = source.slice(renameAt, renameAt + 5800)
+  const body = source.slice(renameAt, renameAt + 6200)
 
   assert.match(body, /validateProductStructureChange\(/, 'the rename must re-validate under the locks')
   assert.match(body, /client: tx/, 'the re-validation must run against tx, or it re-reads pre-lock state')

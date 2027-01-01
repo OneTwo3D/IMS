@@ -36,6 +36,9 @@ export const EU_VAT_TREATMENT_PAYLOAD_KEY = '_euVatTreatment'
 export const ROUNDING_MINOR_UNITS_PER_COMPONENT = 1
 export const ROUNDING_MINOR_UNITS_CAP = 10
 
+/** The accounting settings the treatment posts on: the IOSS/VOEC and DDP VAT accounts, the landed-cost fee account and the rounding account. */
+export type EuVatTreatmentAccounts = { ioss: string | null; ddp: string | null; fee: string | null; rounding: string | null }
+
 export type EuVatTreatmentRoute =
   | { kind: 'none' }
   | { kind: 'b2b_zero_rate' }
@@ -128,8 +131,8 @@ export type EuVatTreatmentResult<P extends TreatablePayload> =
   | { ok: true; payload: P; applied: { route: EuVatTreatmentRoute['kind']; regime: string | null; feesRecoded: number; roundingAdjustment: string | null } }
   | { ok: false; reason: string }
 
+/** A re-typed part loses every key that says which rate its code came from: the live binding and the one of a posted code that is re-sent (the `posted…` keys an order edit writes), so it binds no ordinary rate to the scheme's type in the posted record. */
 const BINDING_KEYS = {
-  // With the `posted…` keys an order edit writes when it re-sends an earlier update's code: a retyped part must bind no ordinary rate to the scheme's type in the posted record.
   line: ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis'],
   shipping: ['shippingTaxRateId', 'shippingTaxRateBasis', 'shippingPostedFromRateId', 'shippingPostedFromRateBasis'],
   discount: ['discountTaxRateId', 'discountTaxRateBasis', 'discountPostedFromRateId', 'discountPostedFromRateBasis'],
@@ -294,7 +297,7 @@ export function applyEuVatTreatment<P extends TreatablePayload>(payload: P, plan
 
 // ---- from the stamp and the facts to the plan (pure) ----
 
-const DESTINATION_LABEL = { IOSS: 'IOSS VAT collected', VOEC: 'VOEC VAT collected', DDP: 'DDP import VAT collected' } as const
+export const DESTINATION_LABEL = { IOSS: 'IOSS VAT collected', VOEC: 'VOEC VAT collected', DDP: 'DDP import VAT collected' } as const
 
 /** The percentage text of the scheme rate when the order carries exactly one ("19", "7.5"); null otherwise. */
 function schemeRatePercent(input: EuVatRegimeInput): string | null {

@@ -71,8 +71,8 @@ test('#1132 R2-LOW-6: the refund delete\'s tasks are listed in their own section
 })
 
 test('#1132 MED-4: the sales invoice UPDATE producer, the payment registration, the Woo paid flag and the credit-note allocation read the fence under the order lock', () => {
-  const sales = readFileSync('app/actions/sales.ts', 'utf8')
-  const inTx = sales.slice(sales.indexOf('if (options?.updateInTx) {'), sales.indexOf('if (options?.enqueueInTx) {'))
+  const queue = readFileSync('lib/domain/sales/sales-invoice-queue.ts', 'utf8')
+  const inTx = queue.slice(queue.indexOf('if (options?.updateInTx) {'), queue.indexOf('if (options?.enqueueInTx) {'))
   assert.ok(inTx.indexOf('await assertNoPendingDeletion(so.id, tx)') > -1 && inTx.indexOf('await assertNoPendingDeletion(so.id, tx)') < inTx.indexOf('queueSalesInvoiceUpdateForExistingAccountingInvoice('), 'before the update is queued')
   const enqueue = readFileSync('lib/domain/accounting/invoice-payment-enqueue.ts', 'utf8')
   const run = enqueue.slice(enqueue.indexOf('const runEnqueue = () => db.$transaction(async (tx) => {'))

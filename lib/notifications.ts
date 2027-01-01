@@ -1,3 +1,4 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 
 type NotifyParams = {
@@ -7,6 +8,14 @@ type NotifyParams = {
   message: string
   actionUrl?: string | null
 }
+
+const rowOf = (params: NotifyParams) => ({
+  userId: params.userId ?? null,
+  type: params.type,
+  title: params.title,
+  message: params.message,
+  actionUrl: params.actionUrl ?? null,
+})
 
 /**
  * Create a notification. Call fire-and-forget (no await needed) in most cases.
@@ -30,18 +39,18 @@ export async function notify(params: NotifyParams) {
  */
 export async function notifyPersisted(params: NotifyParams): Promise<boolean> {
   try {
-    await db.notification.create({
-      data: {
-        userId: params.userId ?? null,
-        type: params.type,
-        title: params.title,
-        message: params.message,
-        actionUrl: params.actionUrl ?? null,
-      },
-    })
+    await db.notification.create({ data: rowOf(params) })
     return true
   } catch (e) {
     console.error('[notifications] Failed to create:', e)
     return false
   }
+}
+
+/**
+ * notify inside the caller's transaction. It THROWS: the notification commits together with whatever the transaction records about it (that
+ * somebody was told), or neither does.
+ */
+export async function notifyInTransaction(tx: Prisma.TransactionClient, params: NotifyParams): Promise<void> {
+  await tx.notification.create({ data: rowOf(params) })
 }

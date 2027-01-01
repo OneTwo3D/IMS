@@ -2151,6 +2151,8 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         })()}</div>}
         {so.shippedAt && <div><span className="text-muted-foreground">Shipped</span><p className="font-medium">{formatDateTime(so.shippedAt, { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>}
         {!so.costsHidden && <OrderCostFigures cogsText={so.cogsBase != null ? baseMoney(so.cogsBase) : '—'} marginPercent={so.profitMarginPercent} partlyShipped={so.partlyShipped === true} />}
+        {so.customerVatNumber && <div><span className="text-muted-foreground">VAT number</span><p className="font-medium font-mono">{so.customerVatNumber}</p></div>}
+        {so.customerEori && <div><span className="text-muted-foreground">EORI number</span><p className="font-medium font-mono">{so.customerEori}</p></div>}
         {so.notes && <div className="col-span-2"><span className="text-muted-foreground">Customer Notes</span><p className="mt-0.5 whitespace-pre-wrap">{so.notes}</p></div>}
         {so.internalNotes && <div className="col-span-2"><span className="text-muted-foreground">Private Notes</span><p className="mt-0.5 whitespace-pre-wrap text-muted-foreground italic">{so.internalNotes}</p></div>}
       </div>
@@ -2158,7 +2160,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         <div className="mt-3 rounded-md border border-border p-3 text-sm" data-testid="woo-duty-tax">
           <div className="mb-2 flex items-center gap-2">
             <h3 className="text-sm font-medium">Duty and tax</h3>
-            <span className="text-xs text-muted-foreground">from WooCommerce (read-only; IMS does not recalculate these)</span>
+            <span className="text-xs text-muted-foreground">{so.webshopOrder ? 'from the webshop checkout' : 'from WooCommerce'} (read-only; IMS does not recalculate these)</span>
           </div>
           <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs sm:grid-cols-3">
             {so.wooDutyTax.iossNumber && <div><dt className="text-muted-foreground">IOSS number</dt><dd className="font-mono">{so.wooDutyTax.iossNumber}</dd></div>}

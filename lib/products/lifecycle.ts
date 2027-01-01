@@ -1,4 +1,5 @@
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { effectiveStatus } from '@/lib/products/effective-status'
 
 /**
  * COMPONENT is a part that is never sold on its own. It is a Draft for selling, buying, reordering, counting, moving, kits,
@@ -7,6 +8,47 @@ import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
  * It is never archived automatically. The warehouse system's discontinued mark of an archived product is removed when it
  * goes from Archived to Component (lib/domain/wms/product-discontinue.ts).
  */
+
+/** Never shown by the webshop, whatever is published: a retired product, and a part that is never sold on its own. */
+export const WEBSHOP_HIDDEN_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ARCHIVED', 'COMPONENT']
+/** A product's two statuses as stored: the effective one, and its own (lib/products/effective-status.ts; null or absent: the same). */
+export type ProductStatuses = { lifecycleStatus: string; ownLifecycleStatus?: string | null } // ProductLifecycleStatus values; a frozen fact holds them as text
+export type WebshopStatus = {
+  /** Both may be sold. */
+  sold: boolean
+  /** One of them is never shown by the webshop: the effective one where both are. */
+  hidden: 'ARCHIVED' | 'COMPONENT' | null
+  /** One of them is Component: it gets no publication. */
+  component: boolean
+  /** The own status, where it alone stands in the way of selling or showing. */
+  ownBlocks: 'DRAFT' | 'ARCHIVED' | 'COMPONENT' | null
+}
+
+/**
+ * WHAT THE WEBSHOP MAKES OF A PRODUCT'S STATUSES, the one answer for the cart, what is shown, publication, the import and translation. It is the
+ * status the IMS shows (`effectiveStatus`, the one rule), with one thing more: a variation set to Component under a Draft or Archived parent shows
+ * the parent's status and is still a part, never shown and never sold.
+ *
+ * The rule is applied to what is stored once more: it changes nothing on a row saved under it, and reads a row saved before the own status could
+ * win (scripts/rederive-variation-statuses.ts not yet run) the same way.
+ */
+export function webshopStatus(product: ProductStatuses): WebshopStatus {
+  const stored = product.lifecycleStatus as ProductLifecycleStatus
+  const own = (product.ownLifecycleStatus ?? product.lifecycleStatus) as ProductLifecycleStatus
+  const status = effectiveStatus(own, stored)
+  const hides = (value: ProductLifecycleStatus) => (WEBSHOP_HIDDEN_PRODUCT_STATUSES.includes(value) ? (value as 'ARCHIVED' | 'COMPONENT') : null)
+  const component = status === 'COMPONENT' || own === 'COMPONENT'
+  const sold = isSellableProductStatus(status)
+  const hidden = hides(status) ?? (component ? 'COMPONENT' : null)
+  const ownBlocks = (isSellableProductStatus(stored) && !sold) || (hides(stored) === null && hidden !== null)
+  return { sold, hidden, component, ownBlocks: ownBlocks ? (own as 'DRAFT' | 'ARCHIVED' | 'COMPONENT') : null }
+}
+
+/** The products neither of whose statuses is hidden, as a condition on their rows. */
+export const WEBSHOP_STATUS_NOT_HIDDEN = {
+  lifecycleStatus: { notIn: WEBSHOP_HIDDEN_PRODUCT_STATUSES },
+  AND: [{ OR: [{ ownLifecycleStatus: null }, { ownLifecycleStatus: { notIn: WEBSHOP_HIDDEN_PRODUCT_STATUSES } }] }],
+}
 
 export const SELLABLE_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ACTIVE', 'EOL']
 export const PURCHASABLE_PRODUCT_STATUSES: ProductLifecycleStatus[] = ['ACTIVE', 'DRAFT', 'COMPONENT']

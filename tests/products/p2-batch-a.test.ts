@@ -8,7 +8,7 @@ import { recordComponentRowFailure, type ComponentPassRow, type ImportCounters }
 import { createCsvImportExecutionResult, createCsvImportPreviewResult } from '@/lib/csv-import'
 import { hasPermission, type Permission } from '@/lib/permissions'
 
-const row = { sku: 'A', salesPriceBase: '9.99', salePriceBase: '7.99', salesPriceTaxInclusive: 'TRUE', inventoryValue: '1.00' }
+const row = { sku: 'A', salesPriceBase: '9.99', salePriceBase: '7.99', salesPriceTaxInclusive: 'TRUE', soldFree: 'FALSE', inventoryValue: '1.00' }
 
 test('legacy product export blanks price columns without inventory.prices, keeping the columns (o3d-1plf9)', () => {
   for (const role of ['WAREHOUSE', 'READONLY']) {

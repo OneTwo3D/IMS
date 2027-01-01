@@ -49,6 +49,8 @@ const WORKFLOW_OPTIONS = [
     baseSpecs: [
       'e2e/workflows.spec.ts',
       'e2e/admin-workflows.spec.ts',
+      'e2e/product-editor.spec.ts',
+      'e2e/product-translations.spec.ts',
     ],
     integrationSpecs: [
       'e2e/woocommerce.spec.ts',

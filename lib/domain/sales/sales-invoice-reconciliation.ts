@@ -7,6 +7,7 @@
  * customer was quoted, and nobody finds out until the receivable does not settle. This computes what the ledger would book from the payload alone and
  * compares it with the stored total, so a mismatch is refused where the invoice would be queued rather than posted.
  */
+import { XERO_ACCOUNTS_PLACE } from '@/lib/domain/sales/stamped-order-treatment'
 
 export type ReconcilableInvoice = {
   lineAmountsIncludeTax: boolean
@@ -82,7 +83,7 @@ export class SalesInvoiceDoesNotReconcileError extends Error {
   constructor(problem: { expected: number; orderTotal: number; difference: number }, currency: string) {
     super(
       `The invoice built for this order would total ${problem.expected.toFixed(2)} ${currency} but the order totals ${problem.orderTotal.toFixed(2)} ${currency} `
-      + `(difference ${problem.difference.toFixed(2)}), so it was not queued and the order was not moved. The order's amounts and its tax treatment disagree `
+      + `(difference ${problem.difference.toFixed(2)}), so it was not queued. The order's amounts and its tax treatment disagree `
       + `(for example shipping or a discount taxed at a different rate from the order's default rate). A new order has to be created with them consistent.`,
     )
     this.name = 'SalesInvoiceDoesNotReconcileError'
@@ -93,7 +94,7 @@ export class SalesInvoiceDoesNotReconcileError extends Error {
 export class SalesInvoiceDiscountSplitError extends SalesInvoiceDoesNotReconcileError {
   constructor(amount: number, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
-    this.message = `This order's discount of ${amount.toFixed(2)} ${currency} was taxed per VAT rate, but the stored split no longer adds up to it, so the invoice would put the discount's VAT on the wrong rates. It was not queued and the order was not moved or saved. The order's discount has to be re-entered (edit the order) so it is re-split.`
+    this.message = `This order's discount of ${amount.toFixed(2)} ${currency} was taxed per VAT rate, but the stored split no longer adds up to it, so the invoice would put the discount's VAT on the wrong rates. It was not queued. The order's discount has to be re-entered (edit the order) so it is re-split.`
     this.name = 'SalesInvoiceDiscountSplitError'
   }
 }
@@ -111,7 +112,7 @@ export class SalesInvoiceEuTreatmentError extends SalesInvoiceDoesNotReconcileEr
 export class SalesInvoiceDiscountSplitTaxCodeError extends SalesInvoiceDoesNotReconcileError {
   constructor(message: string, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
-    this.message = `${message} It was not queued and the order was not moved or saved.`
+    this.message = `${message} It was not queued.`
     this.name = 'SalesInvoiceDiscountSplitTaxCodeError'
   }
 }
@@ -122,7 +123,7 @@ export class SalesInvoiceDiscountSplitTaxCodeError extends SalesInvoiceDoesNotRe
  */
 export class SalesInvoicePostedCodesAmbiguousError extends Error {
   constructor(message: string, readonly currency: string) {
-    super(`${message} It was not queued and the order was not moved or saved.`)
+    super(`${message} It was not queued.`)
     this.name = 'SalesInvoicePostedCodesAmbiguousError'
   }
 }
@@ -132,11 +133,11 @@ export class SalesInvoicePostedCodesAmbiguousError extends Error {
  * money. Named so the message says which mapping is missing; still a reconciliation refusal, so every caller that refuses a mismatch refuses this.
  */
 export class SalesInvoiceExtraNotMappedError extends SalesInvoiceDoesNotReconcileError {
-  constructor(which: 'shipping' | 'discount', amount: number, currency: string) {
+  constructor(public readonly which: 'shipping' | 'discount', amount: number, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
     this.message = which === 'shipping'
-      ? `This order has shipping of ${amount.toFixed(2)} ${currency}, but the shipping account is not set in the accounting settings, so the invoice would leave the shipping out and total less than the order. It was not queued and the order was not moved or saved. The shipping account is set under Settings, Accounting.`
-      : `This order has an order discount of ${amount.toFixed(2)} ${currency}, but the discount account is not set in the accounting settings, so the invoice would leave the discount out and total more than the order. It was not queued and the order was not moved or saved. The discount account is set under Settings, Accounting.`
+      ? `This order has shipping of ${amount.toFixed(2)} ${currency}, but the shipping account is not set under ${XERO_ACCOUNTS_PLACE} (the Shipping Income field), so the invoice would leave the shipping out and total less than the order. It was not queued.`
+      : `This order has an order discount of ${amount.toFixed(2)} ${currency}, but the discount account is not set under ${XERO_ACCOUNTS_PLACE} (the Discounts Given field), so the invoice would leave the discount out and total more than the order. It was not queued.`
     this.name = 'SalesInvoiceExtraNotMappedError'
   }
 }
@@ -161,7 +162,8 @@ export class SalesInvoiceUncertainGiftCardError extends SalesInvoiceDoesNotRecon
 
 /** A gift card line that cannot be posted: no usable liability account, or VAT on the card (lib/domain/accounting/gift-card-sold-account.ts). Refused, never posted to Sales. */
 export class SalesInvoiceGiftCardError extends SalesInvoiceDoesNotReconcileError {
-  constructor(problem: string, currency: string) {
+  /** `taxed`: a gift card line carries VAT. `account`: the liability account cannot be used. */
+  constructor(problem: string, currency: string, public readonly blocker: 'account' | 'taxed' = 'account') {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
     this.message = `${problem} It was not queued and the order was not moved or saved.`
     this.name = 'SalesInvoiceGiftCardError'
@@ -176,7 +178,7 @@ export class SalesInvoiceGiftCardError extends SalesInvoiceDoesNotReconcileError
 export class SalesInvoiceReverseChargeSwapNotSetError extends SalesInvoiceDoesNotReconcileError {
   constructor(currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
-    this.message = 'This order has a reverse-charge line, but no reverse-charge sales tax type is set in the accounting settings, so the line would post on its taxable code and the ledger would add VAT to it. It was not queued and the order was not moved or saved. The reverse-charge sales tax type is set under Settings, Accounting.'
+    this.message = `This order has a reverse-charge line, but no reverse-charge sales tax type is set under ${XERO_ACCOUNTS_PLACE}, Reverse-charge tax types, so the line would post on its taxable code and the ledger would add VAT to it. It was not queued.`
     this.name = 'SalesInvoiceReverseChargeSwapNotSetError'
   }
 }
@@ -194,6 +196,26 @@ export class SalesInvoiceNotQueuedError extends Error {
   constructor(public readonly reason: string) {
     super(`The sales invoice for this order could not be queued (the accounting queue declined it: ${reason}), so nothing was saved and the order was not moved.`)
     this.name = 'SalesInvoiceNotQueuedError'
+  }
+}
+
+/**
+ * The invoice of a stamped order that did not come from WooCommerce needs its EU VAT treatment (lib/domain/sales/stamped-order-treatment.ts) and cannot be built with it. It is
+ * never queued without it. A subclass of the not-queued refusal, so every caller that refuses a declined invoice refuses this. `missing` names the setting where one is the cause;
+ * `statesWayOut` says that the reason already tells staff what to do.
+ */
+export class SalesInvoiceTreatmentRefusedError extends SalesInvoiceNotQueuedError {
+  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding' | 'posting_type' | 'connector' | 'taxed_fee', public readonly statesWayOut = false) {
+    super(reason)
+    this.message = `The sales invoice of this order needs its EU VAT treatment and cannot be built with it: ${reason}. Nothing was saved.`
+    this.name = 'SalesInvoiceTreatmentRefusedError'
+  }
+
+  /** The reason and the way out, to follow the sentence of an edit or an exchange that was refused. */
+  forStaff(): string {
+    if (this.statesWayOut) return `${this.reason}.`
+    const setting = this.missing !== undefined && this.missing !== 'taxed_fee'
+    return `${this.reason}. ${setting ? 'Put that right, then try again.' : 'Refund what is returned and put the new items on a new order.'}`
   }
 }
 

@@ -84,6 +84,8 @@ function makeTx(seed: {
   shoppingSyncLogs?: ShoppingSyncLogRow[]
   /** Durable shadow records (outbound_shadow_writes) that outlive the sync row. Default none. */
   shadows?: FakeShadowRecord[]
+  /** The id of the webshop checkout that made the order, where one did. */
+  checkout?: string
 }) {
   return {
     $queryRaw: shadowEvidenceFake(seed.shadows ?? []).queryRaw,
@@ -109,6 +111,7 @@ function makeTx(seed: {
           : { status: 'PENDING', shipmentJournalDate: null, shipmentJournalBatchRef: null, ...shipment }
       )),
     },
+    cartCheckout: { findUnique: async () => (seed.checkout ? { id: seed.checkout } : null) },
     accountingSyncLog: {
       findFirst: async ({ where }: { where: WhereNode }) =>
         (seed.syncLogs ?? []).find((row) => matches(row, where)) ?? null,
@@ -190,6 +193,14 @@ test('o3d-0qoo: a persisted reference is matched in ADDITION to the derived shap
 test('an order with no external documents is deletable', async () => {
   const blocker = await findSalesOrderDeleteBlocker(makeTx({}), 'order-1', STAMPS)
   assert.equal(blocker, null)
+})
+
+test('an order made by a webshop checkout is not deletable, and a posted invoice is told first', async () => {
+  const made = await findSalesOrderDeleteBlocker(makeTx({ checkout: 'co-1' }), 'order-1', STAMPS)
+  assert.equal(made?.code, 'webshop_checkout_order')
+  assert.match(made!.message, /Cancel it instead\.$/)
+  const posted = await findSalesOrderDeleteBlocker(makeTx({ checkout: 'co-1', order: { accountingInvoiceId: 'xi-1' } }), 'order-1', STAMPS)
+  assert.equal(posted?.code, 'accounting_document_exists')
 })
 
 test('a WMS push link — even a pre-push PENDING_CREATE claim — blocks the delete', async () => {

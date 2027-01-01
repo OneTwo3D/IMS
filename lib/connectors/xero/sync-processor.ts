@@ -5,8 +5,8 @@
 
 import { businessDateYmd, LONDON_POSTED_DAY_CONVENTION, POSTED_DAY_CONVENTION_FIELD } from '@/lib/business-date'
 import { refusedCreditNoteError as refusedCreditNoteErrorOf } from '@/lib/domain/accounting/eu-vat-credit-note'
-import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal, missingSchemeTreatmentRefusal } from './scheme-posting-check'
-import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
+import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal, missingSchemeTreatmentRefusal, movedDestinationPostingRefusal } from './scheme-posting-check'
+import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_MADE_HERE_REFUSAL, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { resolveSalesPostContact } from '@/lib/domain/erasure/accounting-contact'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { getRateLimitBackoffMs, isRateLimitError, localBudgetDeferMs, rateLimitDeferralsOf } from './deferral'
@@ -8014,13 +8014,16 @@ export async function processClaimedEntry(
       if (policyHold.kind === 'held' || policyHold.kind === 'draft_retired' || policyHold.kind === 'lost') return { success: true, skipped: true }
       // A parallel-phase DRAFT is a comparison document: its refusal carries no instruction to post anything by hand or retry it as the order's invoice.
       if ((policyHold.kind === 'account_changed' || policyHold.kind === 'blocked') && isParallelDraftSyncRow({ payload })) return { success: false, error: `Parallel-phase draft ${String(payload.invoiceNumber ?? '(no number)')} was not sent: the EU VAT regime settings changed since it was prepared. It is a comparison draft only (Xeroom's invoice is the real one); nothing needs to be posted by hand.` }
-      if (policyHold.kind === 'account_changed') return { success: false, error: REGIME_ACCOUNT_CHANGED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.accounts) }
+      if (policyHold.kind === 'account_changed') return { success: false, error: (policyHold.madeHere ? REGIME_ACCOUNT_CHANGED_MADE_HERE_REFUSAL : REGIME_ACCOUNT_CHANGED_REFUSAL)(String(payload.invoiceNumber ?? '(no number)'), policyHold.accounts) }
       if (policyHold.kind === 'blocked') return { success: false, error: REGIME_POLICY_BLOCKED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.problem) }
       const schemeRefusal = await euSchemePostingRefusal(payload as Record<string, unknown>)
       if (schemeRefusal) return { success: false, error: schemeRefusal }
       if (referenceType === 'SalesOrder' && !isParallelDraftSyncRow({ payload })) {
         const untreated = await missingSchemeTreatmentRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'create' })
         if (untreated) return { success: false, error: untreated }
+        // Every route, not only a scheme's: the addresses can have been edited while this row waited.
+        const moved = await movedDestinationPostingRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'create' })
+        if (moved) return { success: false, error: moved }
       }
       // Store-credit settlement: the plan the importer recorded on the payload (only ever there while the switch was on). The guard admits an order that carries credit only for exactly this credit.
       const settlementPlan = referenceType === 'SalesOrder' ? readSettlementPlan(payload as Record<string, unknown>) : null
@@ -8117,6 +8120,9 @@ export async function processClaimedEntry(
       if (referenceType === 'SalesOrder' && !isParallelDraftSyncRow({ payload })) {
         const untreated = await missingSchemeTreatmentRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'update' })
         if (untreated) return { success: false, error: untreated }
+        // Every route, not only a scheme's: the addresses can have been edited while this row waited.
+        const moved = await movedDestinationPostingRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'update' })
+        if (moved) return { success: false, error: moved }
       }
       const accountingInvoiceId = payload.accountingInvoiceId as string | undefined
       if (!accountingInvoiceId) {

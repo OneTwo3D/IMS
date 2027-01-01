@@ -1,0 +1,126 @@
+{
+  "data": {
+    "id": "ea374e27-4511-4cff-9ea9-c22e74f42507",
+    "type": "landed_cost_result",
+    "attributes": {
+      "created_at": "2026-07-30T10:03:00.220Z",
+      "description": "IMS cart engine",
+      "export_country_name": "United Kingdom",
+      "import_country_name": "Germany",
+      "import_state": "",
+      "import_type": "private",
+      "mode_of_transport": "courier",
+      "currency_code": "EUR",
+      "shipping_total": "32.8",
+      "insurance_total": "0.0",
+      "duty_total": "3.86",
+      "excise_total": "0.0",
+      "handling_fee_total": "0.0",
+      "sales_tax_total": "43.86",
+      "additional_tax_and_charges_total": "0.0",
+      "combined_duties_total": "47.72",
+      "landed_cost_total": "274.71"
+    },
+    "relationships": {
+      "line_items": {
+        "data": [
+          {
+            "id": "6479695",
+            "type": "landed_cost_result_item"
+          }
+        ]
+      },
+      "additional_tax_and_charges_items": {
+        "data": []
+      },
+      "notes": {
+        "data": [
+          {
+            "id": "20195868",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195869",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195870",
+            "type": "calculation_note"
+          }
+        ]
+      }
+    }
+  },
+  "included": [
+    {
+      "id": "20195866",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "19.0% VAT",
+        "category": "sales_tax"
+      }
+    },
+    {
+      "id": "20195867",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Duty is 1.7%.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "6479695",
+      "type": "landed_cost_result_item",
+      "attributes": {
+        "origin_country_name": "Spain",
+        "certificate_of_origin": false,
+        "product_title": "3D printer extruder hotend assembly",
+        "product_classification_name": "3D Printer Parts (for metals)",
+        "hs_code": "8485909090",
+        "item_quantity": 1,
+        "external_id": "ref-eu-1",
+        "currency_code": "EUR",
+        "item_value": "194.19",
+        "total_value": "194.19"
+      },
+      "relationships": {
+        "notes": {
+          "data": [
+            {
+              "id": "20195866",
+              "type": "calculation_note"
+            },
+            {
+              "id": "20195867",
+              "type": "calculation_note"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "20195868",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "This import exceeds the \u20ac150.00 duty de minimis.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "20195869",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "This import exceeds the \u20ac0.00 VAT de minimis.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "20195870",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Your shipping carrier may charge additional handling or clearance fees. Contact your carrier for more information.",
+        "category": "general"
+      }
+    }
+  ]
+}

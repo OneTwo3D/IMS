@@ -5,6 +5,8 @@ import { parseComponentsCell } from '@/lib/domain/import/component-recipe-cell'
 import { parseTransferDispatchedAt } from '@/lib/domain/import/transfer-dispatch-date'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { retryOnceOnDeadlock } from '@/lib/db/retry-deadlock'
+import { lockTargetCategories, movePrimaryCategories, readPrimaryCategories } from '@/lib/products/primary-category-link'
 import { csvDiagnosticsErrors, parseCsvDiagnosed, parseCsvValidated } from '@/lib/csv'
 import { ProductType, type Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
@@ -339,7 +341,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
     warehouseSync = hasPermission(session.user.role, 'sync')
     mayMarkGiftCards = hasPermission(session.user.role, 'inventory.prices')
     if (!hasPermission(session.user.role, 'inventory.prices') && rows.some((r) => hasCsvValue(
-      r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive',
+      r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive', 'soldFree', 'soldfree',
     ))) {
       const error = 'Price columns need the inventory.prices permission. Remove the price columns from the file and re-upload.'
       const denied = { created: 0, updated: 0, skipped: 0, errors: [error] }
@@ -523,6 +525,18 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
     } else if (hasCsvValue(row, 'preferredSupplierId', 'preferredsupplierid', 'preferredSupplierName', 'preferredsuppliername', 'supplier')) {
       preferredSupplierId = null
     }
+    // The marks "webshop pre-order" and "sold free of charge": only a cell that reads as yes or no sets one. An unreadable one is reported: a stored
+    // value stays, a new product is not marked.
+    const readMark = (column: string, lower: string): boolean | undefined => {
+      const raw = readCsvValue(row, column, lower).trim()
+      const value = /^(?:1|true|yes|y)$/i.test(raw) ? true : /^(?:0|false|no|n)$/i.test(raw) ? false : undefined
+      if (raw && value === undefined) {
+        result.errors.push(`Row ${lineNum} (${sku}): ${column} "${raw}" is not TRUE or FALSE — ${existingProduct ? 'left unchanged' : 'not marked'}`)
+      }
+      return value
+    }
+    const webshopPreorder = readMark('webshopPreorder', 'webshoppreorder')
+    const soldFree = readMark('soldFree', 'soldfree')
     const preferredSupplierLocked = hasCsvValue(row, 'preferredSupplierLocked', 'preferredsupplierlocked')
       ? parseCsvBoolean(readCsvValue(row, 'preferredSupplierLocked', 'preferredsupplierlocked'))
       : undefined
@@ -567,6 +581,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         if (hasCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive')) updateData.salesPriceTaxInclusive = parseCsvBoolean(readCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive'))
         if (hasCsvValue(row, 'stockUnit', 'stockunit')) updateData.stockUnit = readCsvValue(row, 'stockUnit', 'stockunit').trim()
         if (hasCsvValue(row, 'oversellAllowed', 'oversellallowed')) updateData.oversellAllowed = parseCsvBoolean(readCsvValue(row, 'oversellAllowed', 'oversellallowed'))
+        if (webshopPreorder !== undefined) updateData.webshopPreorder = webshopPreorder
+        if (soldFree !== undefined) updateData.soldFree = soldFree
         if (hasCsvValue(row, 'imageUrl', 'imageurl')) updateData.imageUrl = readCsvValue(row, 'imageUrl', 'imageurl').trim()
         if (preferredSupplierId !== undefined) {
           updateData.preferredSupplierId = preferredSupplierId
@@ -622,7 +638,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         let writtenStatus: ReturnType<typeof lifecycleFields> | null = null
         if (!preview) {
           let resolvedCategoryId: string | null = null
-          const outcome: RenameOutcome = await db.$transaction(async (tx) => {
+          // A row that loses a deadlock is tried once more: nothing of it has happened outside the transaction.
+          const outcome: RenameOutcome = await retryOnceOnDeadlock(() => db.$transaction(async (tx): Promise<RenameOutcome> => {
             // o3d-zjsb5.9 round 2: the GRAPH lock FIRST, then the per-SKU locks — the same order
             // pass 2 and the editor use, which is what keeps the two lock families deadlock-free.
             // This transaction now reconciles the BOM recipe on a type change, so it is a
@@ -702,6 +719,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             if (categoryName) {
               resolvedCategoryId = await resolveImportedCategoryId(categoryName, tx)
             }
+            // Lock order: the target category first (primary-category-link), then the parent product and this one (status-inheritance).
+            if (categoryName && resolvedCategoryId) await lockTargetCategories(tx, [resolvedCategoryId])
             // The status columns: the file's cell is the product's OWN status (export writes the own one), and a change of
             // parent re-derives the shown one. Parent row first, then this one.
             const statusRequested = updateData.lifecycleStatus as ProductLifecycleStatus | undefined
@@ -719,6 +738,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               ownBefore = ownStatusOf(stored)
             }
 
+            const primaryBefore = categoryName && resolvedCategoryId ? await readPrimaryCategories(tx, [existingProduct.id], [resolvedCategoryId]) : []
             await tx.product.update({
               where: { id: existingProduct.id },
               data: {
@@ -730,6 +750,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                 ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
               },
             })
+            await movePrimaryCategories(tx, primaryBefore)
             if (revalidated.clearComponents) {
               // Losing KIT-ness was already refused above, before the type moved. BOM -> SIMPLE
               // reaches here unguarded on purpose: fulfilment never expanded that BOM's components.
@@ -793,9 +814,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
                 parentId: revalidated.normalizedParentId,
               },
             }
-          })
-          // Returned, never thrown: this loop has no per-row catch, so a throw would discard
-          // every remaining row over one contended product.
+          }))
+          // Returned, not thrown, so that each says in its own words what happened (a throw ends only its row: the catch at the end of the loop).
           if (outcome.conflict === 'in-flight-sales') {
             result.errors.push(
               `Row ${lineNum} (${sku}): this product's type could not be changed because sales orders are `
@@ -875,6 +895,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
           salesPriceTaxInclusive: hasCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive') ? parseCsvBoolean(readCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive')) : false,
           stockUnit: hasCsvValue(row, 'stockUnit', 'stockunit') ? readCsvValue(row, 'stockUnit', 'stockunit').trim() : 'pcs',
           oversellAllowed: hasCsvValue(row, 'oversellAllowed', 'oversellallowed') ? parseCsvBoolean(readCsvValue(row, 'oversellAllowed', 'oversellallowed')) : true,
+          webshopPreorder: webshopPreorder ?? false,
+          soldFree: soldFree ?? false,
           imageUrl: hasCsvValue(row, 'imageUrl', 'imageurl') ? readCsvValue(row, 'imageUrl', 'imageurl').trim() : null,
           preferredSupplierId: preferredSupplierId ?? null,
           preferredSupplierLocked: preferredSupplierLocked ?? false,
@@ -947,8 +969,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               await lockProductSkusForWrite(tx, parentSkuToLock ? [sku, parentSkuToLock] : [sku])
 
               const taken = await tx.product.findUnique({ where: { sku }, select: { id: true } })
-              // Returned, not thrown: this loop has no per-row catch, so a throw would abort
-              // the whole import over one contended row.
+              // Returned, not thrown, so that the row is reported in words of its own.
               if (taken) return null
 
               if (barcode) {
@@ -969,6 +990,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               }
 
               const createCategoryId = await resolveImportedCategoryId(categoryName, tx)
+              // The category before the parent row, as in every writer of both.
+              await lockTargetCategories(tx, [createCategoryId])
               const parentMark = await giftCardMarkForNewVariation(tx, structureValidation.normalizedParentId, mayMarkGiftCards)
               giftCardLeftUnmarked = parentMark.unmarked
               const row = await tx.product.create({

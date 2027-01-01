@@ -18,6 +18,7 @@
 //   tsx scripts/backfill-wc-primary-category.ts --apply    # write
 
 import { db } from '../lib/db/index'
+import { setPrimaryCategory } from '../lib/products/primary-category-link'
 import { wcFetch } from '../lib/connectors/woocommerce/api'
 import { ensureWcCategoryTreeMirrored, resolveImsCategoryId } from '../lib/connectors/woocommerce/sync/category-mirror'
 
@@ -140,7 +141,7 @@ async function main() {
 
   let updated = 0
   for (const c of allChanges) {
-    await db.product.update({ where: { id: c.id }, data: { categoryId: c.to } })
+    await setPrimaryCategory(db, c.id, c.to)
     updated++
   }
   console.log(`\nAPPLIED ${updated} category update(s) (${changes.length} parents, ${variantChanges.length} variants).`)

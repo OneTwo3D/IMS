@@ -133,6 +133,7 @@ test('the update of a marked order carries the order total (plus its store credi
   t.after(async () => { await w.teardown() })
   await enableXeroInvoicing(w)
   const { updateSalesOrder, createSalesOrder } = await import('@/app/actions/sales')
+  const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
   const rate = await db.taxRate.findFirstOrThrow({ where: { name: w.rateName }, select: { id: true } })
   const input = (qty: number) => {
     const i = inputFor(w, [{ p: 'p1', qty }])
@@ -144,11 +145,17 @@ test('the update of a marked order carries the order total (plus its store credi
     const id = created.order!.id
     w.orderIds.push(id)
     await postInvoice(w, id)
-    await db.salesOrder.update({ where: { id }, data: { ledgerTotalPinned: pinned, storeCreditForeign: credit } })
-    // With credit on the order an edit must keep the total, so only the wording changes.
-    const edit = input(credit ? 1 : 2)
-    const r = await updateSalesOrder(id, { ...edit, lines: edit.lines.map((l) => ({ ...l, description: 'Reworded' })) } as never, await versionOf(id))
-    assert.equal(r.success, true, r.error)
+    // As the importer and a checkout store an order paid partly with credit: `totalForeign` is what is left after it, and the lines state the full value.
+    const full = Number((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { totalForeign: true } })).totalForeign)
+    await db.salesOrder.update({ where: { id }, data: { ledgerTotalPinned: pinned, storeCreditForeign: credit, ...(credit ? { totalForeign: (full - credit).toFixed(2) } : {}) } })
+    // An edit of an order with credit on it is refused where it would price the total anew, so its update is queued as the queue builds it.
+    if (credit) {
+      await queueSalesInvoiceForOrder(id)
+    } else {
+      const edit = input(2)
+      const r = await updateSalesOrder(id, { ...edit, lines: edit.lines.map((l) => ({ ...l, description: 'Reworded' })) } as never, await versionOf(id))
+      assert.equal(r.success, true, r.error)
+    }
     const total = Number((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { totalForeign: true } })).totalForeign)
     const payload = (await updatePayloadOf(id)) as { orderTotal?: number; orderTotalRequired?: boolean }
     if (pinned) {

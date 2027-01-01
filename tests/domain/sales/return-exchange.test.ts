@@ -166,3 +166,10 @@ test('the dialog sends no exchange unless the person switched it on, and the ord
   assert.doesNotMatch(page, /listProducts/, 'the replacement search runs on the server, no catalogue is loaded by the page')
   assert.match(client, /useProductPickerSearch\('exchange'/)
 })
+
+test('a webshop order sold under an EU VAT scheme, its invoice posted, takes no replacement lines', () => {
+  const block = resolveReturnExchangeBlock(confirmed({ schemeInvoicePosted: true }))
+  assert.equal(block?.code, 'EXCHANGE_SCHEME_INVOICE')
+  assert.match(block!.reason, /Record the return as a refund and raise a new order for the replacement\.$/)
+  assert.equal(resolveReturnExchangeBlock(confirmed({ schemeInvoicePosted: false })), null)
+})

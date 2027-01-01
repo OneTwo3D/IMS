@@ -15,6 +15,16 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/sales/invoice-rebuild-rule.ts::rowRefusal::id-read#1", class: "GUARD",
+    reason: "Build again REFUSES a row that names a document id (the invoice may exist): the id is read to refuse, never to count a row as posted." },
+  { key: "lib/domain/sales/invoice-rebuild-rule.ts::rowRefusal::cmp-synced#1", class: "GUARD",
+    reason: "Build again REFUSES over a SYNCED row, posted or asserted alike; read to refuse, nothing is counted as posted." },
+  { key: "lib/domain/sales/invoice-rebuild-rule.ts::rowRefusal::cmp-cancelled#1", class: "GUARD",
+    reason: "Build again asks ledgerStanding of every CANCELLED row and passes only PROVEN_NOT_POSTED or ASSERTED_NOT_POSTED (the number check of the poster stays behind the second); a shadow or an unproven cancellation refuses." },
+  { key: "lib/domain/sales/invoice-rebuild.ts::rebuildOrderInvoice::cmp-cancelled#1", class: "GUARD",
+    reason: "Picks the rows still to be retired, after invoiceRebuildRefusal has already judged every row; a CANCELLED row is left as it is." },
+  { key: "lib/domain/sales/invoice-rebuild.ts::rebuildOrderInvoice::where-admits-synced#1", class: "GUARD",
+    reason: "The compare-and-swap that retires a row: it writes only while the row is still in the status and attempt just read under its lock, with no document id and no number stamp. The rule has refused a SYNCED row before this." },
   { key: "lib/domain/accounting/journal-verified-in-ledger.ts::confirmJournalVerifiedInLedger::where-admits-synced#1", class: "GUARD",
     reason: "The audited verified-in-ledger action's compare-and-swap: the write lands only while the row is STILL in the exact status, attempt, document id and basis the operator was shown (the status is the row's own value read a moment earlier, so the clause is not a literal). It narrows the write to the shown row; the row's shape was already judged by ledgerStanding and workSlotStanding." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::closeOne::cmp-synced#1", class: "GUARD",
@@ -25,8 +35,8 @@ export const DECLARATIONS = [
     reason: "The operator exit for a row queued before the writer-side cut-off REFUSES a row that names a document id (a document exists or may exist), alongside the dispatch and remote-attempt evidence: the id is read to refuse, never to count a row as posted." },
   { key: "lib/connectors/xero/store-credit-settlement-sweep.ts::findLostStoreCreditAllocations::where-admits-synced#1", class: "DISPLAY",
     reason: "The nightly check for a lost store-credit allocation: SYNCED sales-invoice rows that carry a store-credit settlement plan, to find the ones whose refund credit note has no recorded allocation. It only raises a Sync > Exceptions row for a person; it posts and settles nothing, and the allocation call itself is idempotent." },
-  { key: "lib/domain/accounting/coupon-discount-shape.ts::resolveOrderCouponShape::cmp-cancelled#1", class: "GUARD",
-    reason: "Which shape an order's sales invoice stands in: a SALES_INVOICE create that is CANCELLED and names no ledger document is abandoned or superseded work and is ignored, so a stamped create that was cancelled (and rebuilt netted, or never posted) does not block the order's refunds, credit notes and updates for ever. Every other row is first asked of ledgerStanding (a proven-not-posted, shadowed or operator-settled-as-not-posted row is ignored too); a cancelled row that names a document still counts. The shape is then a guard on what may be raised, never a money figure." },
+  { key: "lib/domain/accounting/coupon-discount-shape.ts::isAbandonedInvoiceRow::cmp-cancelled#1", class: "GUARD",
+    reason: "Which shape an order's sales invoice stands in, and which queued row decides the shape of a webshop order's next invoice: a SALES_INVOICE create that is CANCELLED and names no ledger document is abandoned or superseded work and is ignored, so a stamped create that was cancelled (and rebuilt netted, or never posted) does not block the order's refunds, credit notes and updates for ever. Every other row is first asked of ledgerStanding (a proven-not-posted, shadowed or operator-settled-as-not-posted row is ignored too); a cancelled row that names a document still counts. The shape is then a guard on what may be raised, never a money figure." },
   { key: "lib/domain/sales/imported-order-invoice-evidence.ts::readImportedInvoiceEvidence::cmp-cancelled#1", class: "GUARD",
     reason: "Whether an EU-treated sales invoice create with no posted document recorded may still have reached the ledger: every row is first asked of ledgerStanding (proven not posted, shadowed and asserted not posted are ignored); of the rest, a CANCELLED row naming no document is superseded or abandoned work and is ignored too. The answer only ever refuses an edit or an unsent update, never counts a document as posted." },
   { key: "lib/domain/accounting/verify-absent.ts::assessVerifyAbsentRow::cmp-cancelled#1", class: "GUARD",

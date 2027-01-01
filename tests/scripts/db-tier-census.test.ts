@@ -416,7 +416,7 @@ test('no other job of any workflow runs the concurrency tier', () => {
     const workflow = yaml.load(readFileSync(path.join(dir, name), 'utf8')) as { jobs: Record<string, { steps?: Step[] }> }
     for (const [key, job] of Object.entries(workflow.jobs)) {
       for (const step of job.steps ?? []) {
-        if (/test:concurrency|run-db-tier\.mjs\s+concurrency|tests\/concurrency\//.test(step.run ?? '')) runners.push(`${name}:${key}`)
+        if (/test:concurrency|run-db-tier\.mjs\s+concurrency|tests\/concurrency\/|validate:db/.test(step.run ?? '')) runners.push(`${name}:${key}`)
       }
     }
   }

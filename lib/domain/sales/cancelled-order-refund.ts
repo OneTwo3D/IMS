@@ -12,7 +12,7 @@ import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { countedStoreCredit, orderRefundTotals, recordedRefundGross } from '@/lib/domain/sales/refund-remaining'
 
 export const CANCELLED_ORDER_REFUND_REFUSAL = withLedgerCheck(
-  'This order is cancelled, so IMS cannot refund it. Nothing was saved. If its invoice is already in the accounting system, credit it there by hand; the task under Sync > Exceptions says how.',
+  'This order is cancelled, so IMS cannot refund it. Nothing was saved. If its invoice is in the accounting system, credit there by hand whatever is not credited yet; if the order has a task for that under Sync > Exceptions, the task says how. If the customer paid and has not had all of it back, return the rest the way it was paid (in the shop, for an order from a shop).',
 )
 
 export const CANCELLED_ORDER_NO_INVOICE_REFUSAL =

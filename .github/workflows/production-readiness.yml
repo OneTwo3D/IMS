@@ -337,3 +337,74 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 14
+
+  # The browser specs of the product editor and of the translation review screen, in a job of their own so that they add no time to the one above. They switch
+  # instance settings, so they live in the wc-isolated project, whose configuration runs the whole chromium suite first: --no-deps keeps this to the sign-in and
+  # the two specs. One worker (E2E_WORKERS) and no parallelism inside the project: each file switches on what it needs and clears it before the next starts.
+  e2e-product-editor:
+    needs: classify_changes
+    if: needs.classify_changes.outputs.run_expensive == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ims_ci
+      E2E_BASE_URL: http://localhost:3001
+      E2E_PORT: "3001"
+      E2E_TEST_MODE: "1"
+      IMS_INSTANCE_ROLE: e2e
+      E2E_ROUTE_SECRET: ${{ secrets.E2E_ROUTE_SECRET || 'e2e-route-secret' }}
+      E2E_WEB_SERVER_TIMEOUT_MS: "240000"
+      E2E_WORKERS: "1"
+      E2E_RETRIES: "1"
+      # The spec adds pictures; the folder is made by the step before the run.
+      PRODUCT_MEDIA_STORAGE_DIR: /tmp/ims-product-media
+      # A description can name a picture only by a public https address; nothing is served there.
+      PRODUCT_MEDIA_PUBLIC_BASE_URL: https://media.e2e.invalid
+    services:
+      postgres:
+        image: postgres:14.13
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ims_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ims_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate --schema prisma/schema.prisma
+      - run: npx prisma migrate deploy --schema prisma/schema.prisma
+      # Playwright's webServer command seeds E2E data immediately before
+      # starting Next.js; keeping seed there avoids double-seeding races.
+      - name: Cache Playwright browsers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+      - run: npx playwright install --with-deps chromium
+      - run: mkdir -p "$PRODUCT_MEDIA_STORAGE_DIR"
+      - name: Run the product editor and translation specs
+        env:
+          NODE_OPTIONS: --import tsx
+        # No trace: recording one on the retry hung every test for 30 s after it had ended, and left the trace files cut off.
+        run: npx playwright test auth.setup product-editor product-translations --project=setup --project=wc-isolated --no-deps --trace off
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-report-product-editor-${{ github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14

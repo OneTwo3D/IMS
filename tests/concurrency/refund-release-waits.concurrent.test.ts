@@ -401,7 +401,7 @@ test('finalising a draft while a refund waits rolls back with the waiting text',
     const before = await rowsOf(s)
     const refused = await (await actions()).updateSalesOrderStatus(s.orderId, 'PROCESSING')
     assert.equal(refused.success, false)
-    assert.equal(refused.error, W1)
+    assert.equal(refused.error, `The draft was not finalised: ${W1}`)
     assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { status: true } })).status, 'DRAFT')
     assert.deepEqual(await rowsOf(s), before)
   })

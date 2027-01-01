@@ -124,3 +124,13 @@ test('by default the policy is enforced and allows the runtime error-tracking or
     }
   }
 })
+
+test('E2E: the product editor, and no other page, is allowed to frame the IMS (its preview)', async () => {
+  const policyOf = async (path: string) => {
+    const res = await handleProxy(req(path), validUser)
+    return res.headers.get('content-security-policy') ?? res.headers.get('content-security-policy-report-only') ?? ''
+  }
+  assert.match(await policyOf('/inventory/abc123/editor'), /(^|; )frame-src 'self'/)
+  assert.doesNotMatch(await policyOf('/inventory/abc123'), /frame-src [^;]*'self'/)
+  assert.doesNotMatch(await policyOf('/dashboard'), /frame-src [^;]*'self'/)
+})

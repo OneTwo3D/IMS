@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildCsp, cspHeaderName, errorTrackingOriginFromDsn, errorTrackingOriginsFromDsns, generateNonce, getCspMode } from '@/lib/security/csp'
+import { buildCsp, cspHeaderName, errorTrackingOriginFromDsn, errorTrackingOriginsFromDsns, framesItself, generateNonce, getCspMode } from '@/lib/security/csp'
 
 test('getCspMode enforces unless report-only or off is chosen explicitly', () => {
   assert.equal(getCspMode({}), 'enforce')
@@ -64,6 +64,18 @@ test('buildCsp gates Turnstile origin behind the enabled flag (frame-src + conne
   // still nonce-based scripts (strict-dynamic), no external script host
   assert.match(on, /script-src [^;]*'strict-dynamic'/)
   assert.doesNotMatch(on, /script-src [^;]*challenges\.cloudflare\.com/)
+})
+
+test('only the product editor page may frame a page of the IMS, and only the IMS itself', () => {
+  assert.equal(framesItself('/inventory/abc123/editor'), true)
+  assert.equal(framesItself('/inventory/abc123/editor/'), true)
+  for (const path of ['/inventory', '/inventory/abc123', '/inventory/abc123/editor/more', '/inventory/abc123/editors', '/sales/abc123/editor', '/inventory/a/b/editor', '/login']) {
+    assert.equal(framesItself(path), false, path)
+  }
+  assert.match(buildCsp('n', false, { frameSelf: true }), /(^|; )frame-src 'self'(;|$)/)
+  assert.match(buildCsp('n', false, { frameSelf: true, turnstileEnabled: true }), /frame-src 'self' https:\/\/challenges\.cloudflare\.com(;|$)/)
+  // Nothing may frame the page itself, the editor included.
+  assert.match(buildCsp('n', false, { frameSelf: true }), /frame-ancestors 'none'/)
 })
 
 test('errorTrackingOriginFromDsn derives an https origin only', () => {

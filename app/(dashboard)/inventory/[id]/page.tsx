@@ -8,6 +8,8 @@ import { getStockUnitOptions } from '@/app/actions/settings'
 import { getPendingHsProposalForProduct } from '@/app/actions/hs-proposals'
 import { GIFT_CARD_ANSWER_LABELS, giftCardAnswerOf } from '@/lib/products/gift-card-answer'
 import { ProductForm } from '@/components/inventory/product-form'
+import { ProductTabs } from '@/components/inventory/editor/product-tabs'
+import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
 import { HsProposalPanel } from '@/components/inventory/hs-proposal-panel'
 import { StockActions } from '@/components/inventory/stock-actions'
 import { StockTransferForm } from '@/components/inventory/stock-transfer-form'
@@ -98,6 +100,8 @@ export default async function ProductDetailPage({
   const canEditInventory = session ? hasPermission(session.user.role, 'inventory.edit') : false
   // Read-only summary by default; ?edit=1 opens the form (only for roles that can edit).
   const editMode = resolveProductPageEditMode(editParam, canEditInventory)
+  // The webshop page is the second tab of a product, only while the product editor is switched on; a switch that cannot be read is off.
+  const hasEditorTab = canEditInventory && (await isProductEditorEnabled().catch(() => false))
   // Stock value and unit cost are cost figures: the action sends none to roles without inventory.prices, and the page hides the blocks.
   const canSeeStockValue = session ? hasPermission(session.user.role, 'inventory.prices') : false
   const locationBuffers = holdsOwnStock ? await getLocationBuffers(id) : null
@@ -138,6 +142,8 @@ export default async function ProductDetailPage({
     ['Dimensions (W x H x D cm)', dims.some((d) => d != null) ? dims.map((d) => d ?? '?').join(' x ') : dash],
     ['Gift card', GIFT_CARD_ANSWER_LABELS[giftCardAnswerOf(product.giftCard)]],
     ['Oversell allowed', product.oversellAllowed ? 'Yes' : 'No'],
+    ['Webshop pre-order', product.webshopPreorder ? 'Yes' : 'No'],
+    ['Sold free of charge', canSeeStockValue ? (product.soldFree ? 'Yes' : 'No') : dash],
     ['Lead time', `${product.leadTimeDays ?? product.observedLeadTimeDays ?? 14} days`],
   ]
 
@@ -209,6 +215,8 @@ export default async function ProductDetailPage({
         </div>
       </div>
 
+      {hasEditorTab ? <ProductTabs productId={id} current="product" /> : null}
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left: form */}
         <div className="lg:col-span-2 space-y-6">
@@ -243,6 +251,8 @@ export default async function ProductDetailPage({
                 taxCategory: product.taxCategory,
                 stockUnit: product.stockUnit,
                 oversellAllowed: product.oversellAllowed,
+                webshopPreorder: product.webshopPreorder,
+                soldFree: product.soldFree ?? undefined,
                 giftCard: product.giftCard,
                 active: product.active,
                 lifecycleStatus: product.ownLifecycleStatus,
@@ -256,6 +266,7 @@ export default async function ProductDetailPage({
               productCategories={productCategories}
               supplierOptions={supplierOptions}
               inline
+              canEditPrices={canSeeStockValue}
             />
           </Card>
           ) : (

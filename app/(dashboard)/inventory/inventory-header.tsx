@@ -26,13 +26,15 @@ type Props = {
   supplierOptions: SupplierOption[]
   /** Pending HS code proposals; null when the user cannot edit products (no button). */
   hsReviewCount: number | null
+  /** May the person set prices? The new product form offers the price fields and the free-of-charge box by it. */
+  canEditPrices: boolean
   /** The list page's URL parameters: "Export CSV" exports the list as filtered. */
   listParams: Record<string, string | undefined>
   /** The URL asks for the Add Product dialog. */
   openCreate?: boolean
 }
 
-export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, listParams, openCreate = false }: Props) {
+export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, canEditPrices, listParams, openCreate = false }: Props) {
   const exportHref = productExportHref(listParams)
   const hsReview = hsReviewButton(hsReviewCount)
   const router = useRouter()
@@ -121,6 +123,7 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
           supplierOptions={supplierOptions}
           onClose={closeCreate}
           title="New Product"
+          canEditPrices={canEditPrices}
         />
       )}
     </>

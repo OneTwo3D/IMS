@@ -50,6 +50,8 @@ export type StoredEuVatRegimeBasis = {
   vatExemptB2b?: boolean
   scheme?: SchemeBasis
   warnings: RegimeWarning[]
+  /** The products of the order sold as gift cards (a webshop order; its lines store no mark of it): the invoice keeps their lines on No VAT. */
+  giftCardProductIds?: string[]
 }
 
 function toStored(decision: Exclude<EuVatRegimeDecision, { kind: 'REFUSE' }>): StoredEuVatRegimeBasis {

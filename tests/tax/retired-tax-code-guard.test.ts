@@ -104,9 +104,9 @@ test('the retired-codes setting is parsed defensively', () => {
 
 // ---- the census: every producer that builds a payload with tax codes binds them -------------------------------------------
 const PRODUCERS: Array<[string, RegExp, string]> = [
-  ['app/actions/sales.ts', /: rateBinding\(l\.taxRateId, 'sales_line'\)\),/, 'sales invoice / update: line rate (a posted code that is no longer current is bound under postedFromRateId, which the guard never scans)'],
-  ['app/actions/sales.ts', /: rateBinding\(shippingRate\?\.id, 'plain', 'shipping'\)\),/, 'sales invoice / update: shipping rate'],
-  ['app/actions/sales.ts', /: rateBinding\(discountRate\?\.id, 'plain', 'discount'\)\),/, 'sales invoice / update: discount rate'],
+  ['lib/domain/sales/sales-invoice-queue.ts', /: rateBinding\(l\.taxRateId, 'sales_line'\)\),/, 'sales invoice / update: line rate (a posted code that is no longer current is bound under postedFromRateId, which the guard never scans)'],
+  ['lib/domain/sales/sales-invoice-queue.ts', /: rateBinding\(shippingRate\?\.id, 'plain', 'shipping'\)\),/, 'sales invoice / update: shipping rate'],
+  ['lib/domain/sales/sales-invoice-queue.ts', /: rateBinding\(discountRate\?\.id, 'plain', 'discount'\)\),/, 'sales invoice / update: discount rate'],
   ['app/actions/sales.ts', /return rateBinding\(own\.taxRateId, 'sales_line'\)/, 'sales credit note / refund lines'],
   ['lib/connectors/woocommerce/sync/order-import.ts', /rateBinding\(rateNow\?\.id, 'sales_line'\)/, 'WooCommerce import: line rate from the persisted rates'],
   ['lib/connectors/woocommerce/sync/order-import.ts', /rateBinding\(\(shippingRateNow \?\? defaultRateNow\)\?\.id, 'plain', 'shipping'\)/, 'WooCommerce import: shipping rate'],
@@ -121,7 +121,7 @@ const PRODUCERS: Array<[string, RegExp, string]> = [
 // [mutation: any one binding removed from its producer -> that census row fails]
 // [mutation: a producer derives its type inline instead of through the shared function -> its row fails; mutation: the shared call removed]
 const SHARED: Array<[string, RegExp, string]> = [
-  ['app/actions/sales.ts', /resolveSalesLineTaxType\(\{/, 'sales invoice line type'],
+  ['lib/domain/sales/sales-invoice-queue.ts', /resolveSalesLineTaxType\(\{/, 'sales invoice line type'],
   ['app/actions/sales.ts', /creditNoteLineTaxTypeResolver\(\{/, 'sales credit note type (which calls resolveSalesLineTaxType)'],
   ['lib/domain/sales/refund-posted-tax-identity.ts', /resolveSalesLineTaxType\(\{/, 'credit note line type resolver'],
   ['lib/connectors/woocommerce/sync/order-import.ts', /resolveSalesLineTaxType\(params\)/, 'WooCommerce import line type'],
