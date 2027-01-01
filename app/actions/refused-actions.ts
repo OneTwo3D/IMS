@@ -6,7 +6,7 @@ import { revalidatePath } from 'next/cache'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { resolveAsnCancelRequest } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
-import { PRESTART_REFUND_ACTION, PRESTART_REFUND_OUTCOMES, prestartRefundSummary, type PrestartRefundOutcome } from '@/lib/domain/prestart-refunds/task'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_CLOSE_LABELS, PRESTART_REFUND_OUTCOMES, closePrestartRefundTask, prestartRefundSummary, type PrestartRefundOutcome } from '@/lib/domain/prestart-refunds/task'
 import { isStoreCreditMarkHandledRow, STORE_CREDIT_MARK_HANDLED_GATES, refusedActionLabel, refusedActionSubject, type RefusedActionPermanence, type RefusedActionSeverity } from '@/lib/domain/refused-actions'
 
 /**
@@ -46,6 +46,8 @@ export type RefusedActionRow = {
   refundSummary: string | null
   /** A shop refund task: a person closes it by saying what happened. */
   canClosePrestartRefund: boolean
+  /** The refund record a shop refund task opens; null until IMS has written it, and for every other row. */
+  refundRecordId: string | null
   /** What the page showed (attempts and last-seen time): Mark handled closes the row only while it still holds this, so a warning raised since the page loaded is never closed unseen. */
   version: string
 }
@@ -90,6 +92,7 @@ function toRefusedActionRow(row: RefusedActionDbRow): RefusedActionRow {
     wantedLines: row.action === PRESTART_REFUND_ACTION ? null : wantedLinesOf(row.intent),
     refundSummary: row.action === PRESTART_REFUND_ACTION ? prestartRefundSummary(row.entityId, row.intent) : null,
     canClosePrestartRefund: row.action === PRESTART_REFUND_ACTION,
+    refundRecordId: null,
     attempts: row.attempts,
     firstSeenAt: row.firstSeenAt.toISOString(),
     lastSeenAt: row.lastSeenAt.toISOString(),
@@ -107,8 +110,80 @@ export async function listRefusedActions(): Promise<RefusedActionPage> {
     db.refusedAction.count({ where }),
     db.refusedAction.findMany({ where, orderBy: [{ severity: 'desc' }, { firstSeenAt: 'asc' }, { id: 'asc' }], take: REFUSED_ACTION_PAGE_SIZE }),
   ])
-  const rows = found.map(toRefusedActionRow)
+  const records = await refundRecordIds(found)
+  const rows = found.map((row) => ({ ...toRefusedActionRow(row), refundRecordId: row.action === PRESTART_REFUND_ACTION ? records.get(row.entityId) ?? null : null }))
   return { rows, total, shown: rows.length }
+}
+
+async function refundRecordIds(found: readonly RefusedActionDbRow[]): Promise<Map<string, string>> {
+  const refundIds = found.filter((row) => row.action === PRESTART_REFUND_ACTION).map((row) => row.entityId)
+  if (refundIds.length === 0) return new Map()
+  const records = await db.prestartRefund.findMany({ where: { externalRefundId: { in: refundIds } }, select: { id: true, externalRefundId: true } })
+  return new Map(records.map((record) => [record.externalRefundId, record.id]))
+}
+
+export type PrestartRefundRecordView = {
+  orderNumber: string
+  shopRefundId: string
+  refundedOn: string | null
+  saleSettledOn: string | null
+  amount: string | null
+  currency: string | null
+  open: boolean
+  /** Why it was closed, who closed it (null: IMS itself, or not recorded) and when. */
+  outcome: string | null
+  closedBy: string | null
+  closedAt: string | null
+  /** The task's own wording: what is asked of the person. */
+  task: string | null
+  hasGiftCard: boolean
+  lines: Array<{
+    sku: string
+    name: string | null
+    refundedQuantity: string
+    orderedQuantity: string | null
+    product: { id: string; sku: string; name: string } | null
+    isGiftCard: boolean
+    isKit: boolean
+  }>
+}
+
+/** The record of one shop refund IMS cannot book, for its read-only page. Null when there is none. */
+export async function getPrestartRefundRecord(recordId: string): Promise<PrestartRefundRecordView | null> {
+  await requirePermission('sync')
+  if (typeof recordId !== 'string' || recordId === '') return null
+  const record = await db.prestartRefund.findUnique({
+    where: { id: recordId },
+    include: { lines: { orderBy: { lineNo: 'asc' }, include: { product: { select: { id: true, sku: true, name: true } } } } },
+  })
+  if (!record) return null
+  const [task, closer] = await Promise.all([
+    db.refusedAction.findFirst({ where: { entityType: 'SHOP_REFUND', entityId: record.externalRefundId, action: PRESTART_REFUND_ACTION }, select: { detail: true } }),
+    record.closedByUserId ? db.user.findUnique({ where: { id: record.closedByUserId }, select: { name: true } }) : null,
+  ])
+  return {
+    orderNumber: record.externalOrderNumber,
+    shopRefundId: record.externalRefundId,
+    refundedOn: record.refundedOn?.toISOString().slice(0, 10) ?? null,
+    saleSettledOn: record.saleSettledOn?.toISOString().slice(0, 10) ?? null,
+    amount: record.amount?.toFixed(2) ?? null,
+    currency: record.currency,
+    open: record.state === 'OPEN',
+    outcome: record.closeOutcome ? PRESTART_REFUND_CLOSE_LABELS[record.closeOutcome] ?? record.closeOutcome : null,
+    closedBy: closer?.name ?? null,
+    closedAt: record.closedAt?.toISOString() ?? null,
+    task: task?.detail ?? null,
+    hasGiftCard: record.lines.some((line) => line.isGiftCard),
+    lines: record.lines.map((line) => ({
+      sku: line.sku,
+      name: line.name,
+      refundedQuantity: String(line.refundedQuantity),
+      orderedQuantity: line.orderedQuantity === null ? null : String(line.orderedQuantity),
+      product: line.product,
+      isGiftCard: line.isGiftCard,
+      isKit: line.isKit,
+    })),
+  }
 }
 
 /**
@@ -223,8 +298,7 @@ export async function closePrestartRefundTaskAction(refusedActionId: string, out
     const row = await db.refusedAction.findUnique({ where: { id: refusedActionId }, select: { entityId: true, action: true, intent: true } })
     if (!row || row.action !== PRESTART_REFUND_ACTION) return { success: false, error: 'That is not a shop refund task.' }
     const closed = await db.$transaction(async (tx) => {
-      const { count } = await tx.refusedAction.updateMany({ where: { id: refusedActionId, action: PRESTART_REFUND_ACTION, resolvedAt: null }, data: { resolvedAt: new Date(), resolution: 'OPERATOR_CONFIRMED' } })
-      if (count === 0) return false
+      if (!(await closePrestartRefundTask(tx, { taskId: refusedActionId, shopRefundId: row.entityId, outcome, userId: session.user.id }))) return false
       await logActivityInTransaction(tx, {
         entityType: 'SYNC',
         entityId: row.entityId,

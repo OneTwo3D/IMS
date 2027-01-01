@@ -13,11 +13,15 @@ An order sent before the opening stock was counted is not a sales order in IMS. 
 - **What it shows:** the shop order number, the refund number and date, the SKUs and quantities, and the amount. No customer details.
 - **What you do:** find out whether goods came back. **Check first whether the stock was already corrected** (look at the product's recent stock adjustments, and at what Qoblex booked while Qoblex still holds the stock). If goods came back and are not in stock, book them in with a stock adjustment. Then press **Goods booked in by hand**, **Nothing came back** or **Already corrected**. IMS books nothing itself when you press these. A closed task is not raised again.
 - **Money:** IMS makes no invoice or credit note for these refunds. The refund stays with the system that made the invoice.
-- **"This order was not settled before IMS started":** the order should be in IMS. Import it instead of booking goods from the task, check the refund on it, then close the task.
+- **"This order was not settled before IMS started":** the order should be in IMS. Import it instead of booking goods from the task, then check the refund on it. Once IMS holds the order with the refund recorded on it, the daily check closes the task as **Order imported**. A task stays open if IMS took the order in as history and brought no stock back: answer it like any other.
 - **"The shop never marked this order as sent":** probably nothing needs to come back.
 - **"The opening-stock date is not recorded":** IMS cannot tell whether the order is an old one. Check it before booking anything. In that state the daily check below does not run.
-- **Gift cards** are never stock. Close the task with **Nothing came back** and check that the card was cancelled.
+- **Gift cards** are never stock. Close the task with **Nothing came back** and check that the card was cancelled. A task with a gift card on it says so.
 - **A refund made before the opening stock was counted** is not listed: the count already reflects it.
+
+**The refund record.** **Show the refund record** on a task opens a page with what the shop stated: the dates, the amount in the order's currency, and each line with its SKU, name, refunded and ordered quantity, the matching IMS product, and whether it is a gift card or a kit. It is read-only: nothing is booked from it. Closing the task stores your answer, your name and the time on the record. It holds no customer details. A task raised before records existed gets one at the next daily check.
+
+If IMS could not write a task for a refund recorded on a historical order, the daily check writes it later.
 
 IMS notices these refunds from the shop's order and refund messages, and once a day also reads the shop's orders with a full or partial refund that changed since the last read (the first read starts at the opening-stock date; a long list is finished over several hourly runs). A **partial** refund can also make IMS take the old order in as history; the refund is then recorded on it with no stock coming back, and the same kind of task is raised, once, when that happens.
 
