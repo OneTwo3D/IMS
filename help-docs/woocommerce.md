@@ -729,7 +729,7 @@ The system handles this two ways:
 This applies when WooCommerce reports zero tax everywhere on the order: the order's tax total, every product, shipping and fee line, and every tax line.
 
 - **Marked VAT exempt** (`is_vat_exempt`, as on an EU business sale with a VAT number) and sent to the EU or outside the UK and the EU: every product line, the order's VAT rate, and shipping that names no rate take your active 0% sales rate whose accounting tax type is `ZERORATEDOUTPUT` (the same type the EU business treatment posts on). A 0% or reverse-charge rate that a line names itself is kept. A destination's rate above 0% is never used.
-- **Marked VAT exempt, but with a UK destination or no such rate set up**: IMS cannot tell which zero-rate treatment applies, so the invoice is **held**, also when another 0% rate would make the tax agree (`wc_invoice_tax_does_not_reconcile`) with the reason. It is not held when every goods line names a mapped 0% rate of its own. Correct the order in WooCommerce and re-import it, or post the invoice by hand.
+- **Marked VAT exempt, but with a UK destination or no such rate set up**: IMS cannot tell which zero-rate treatment applies, so the invoice is **held** (`wc_invoice_tax_does_not_reconcile`) with the reason, also when another 0% rate would make the tax agree. It is not held when every goods line names a mapped 0% rate of its own. Correct the order in WooCommerce and re-import it, or post the invoice by hand.
 - **Not marked VAT exempt**: nothing changes. The ordinary rate is resolved and the invoice is held for the same mismatch.
 
 Orders imported earlier are not rewritten.
