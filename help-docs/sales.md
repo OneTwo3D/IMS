@@ -58,7 +58,7 @@ A Draft can be changed afterwards with **Edit order** (see *Editing an order* be
 
 The totals at the foot of the form read from top to bottom: **Subtotal** (quantity times price, before any discount), **Line discounts**, **Order Discount**, **Shipping**, **Fees** and **Total**. With prices without VAT, the VAT lines are added above **Total**; with prices that include VAT they are listed under it as "of which VAT".
 
-When a **Ship From** warehouse is chosen and a line asks for more than it has available, a note under the line says how many units are short and whether they will be **Backorder** (the product is set to "Continue selling") or stay **Unallocated** ("Stop selling"). A VAT rate warning is written under its line in the same place.
+When a **Ship From** warehouse is chosen and a line asks for more than it has available, a note under the product name says how many units are short and whether they will be **Backorder** (the product is set to "Continue selling") or stay **Unallocated** ("Stop selling"). A VAT rate warning is written in the same place.
 
 The order form shows an estimated **COGS** per line, **Est. COGS** and **Est. Margin** to Admin, Manager and Finance users only; other roles do not see unit costs.
 

@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, useEffect, useRef, useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search, X, Plus, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -864,10 +864,10 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                       ? orderFormStockNote({ qty: line.qty, available: stock.available, oversellAllowed: product.oversellAllowed !== false })
                       : null
                     return (
-                      <Fragment key={line.key}>
-                      <TableRow>
+                      <TableRow key={line.key}>
                         <TableCell>
                           <ProductLink productId={line.productId} sku={line.sku} name={line.name} />
+                          <OrderLineNotes notes={[line.taxRateWarning, stockNote]} />
                         </TableCell>
                         {warehouseId && (
                           <TableCell className={`text-right text-xs tabular-nums ${stock.available < line.qty ? 'text-destructive font-medium' : 'text-muted-foreground'}`}>
@@ -916,8 +916,6 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                           </button>
                         </TableCell>
                       </TableRow>
-                      <OrderLineNotes notes={[line.taxRateWarning, stockNote]} colSpan={7 + (warehouseId ? 1 : 0) + (avgCogs !== null ? 1 : 0)} />
-                      </Fragment>
                     )
                   })}
                 </TableBody>
