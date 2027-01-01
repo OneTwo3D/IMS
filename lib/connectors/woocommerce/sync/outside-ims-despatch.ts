@@ -267,9 +267,13 @@ export async function retryOwedOutsideImsDespatches(
     let lastRealAttemptAt = payload.lastRealAttemptAt
     // A parked row is an OPERATOR item, never terminal: it is re-read on the daily schedule so a store that completes the order again is noticed.
     if (!parked && (attempts >= OUTSIDE_IMS_DESPATCH_MAX_ATTEMPTS || ageMs > OUTSIDE_IMS_DESPATCH_MAX_AGE_MS)) {
+      // An order without lines is retried too, so that it is booked if lines appear; if none did, stock is not what is missing.
+      const noLines = (await db.salesOrderLine.count({ where: { orderId } })) === 0
       await mergeRowPayload(row.id, orderId, { terminal: true }, [],
-        `Gave up retrying this despatch after ${attempts} attempt(s) / ${Math.round(ageMs / 86_400_000)} day(s): IMS still has no stock to consume for an order that was first seen already completed. Receive the stock and ship the order by hand, or cancel it.`)
-      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_import_first_seen_despatch_gave_up', tag: 'sync', level: 'WARNING', resolveUser: false, description: 'IMS gave up retrying the despatch of an order first seen already completed; it stays listed under Sync > Exceptions.' })
+        `Gave up retrying this despatch after ${attempts} attempt(s) / ${Math.round(ageMs / 86_400_000)} day(s): ` + (noLines
+          ? 'the order has no lines in IMS, so there is nothing to despatch (it was first seen already completed). Add the lines with Edit order on the order page, then update the order in the store to send the completion again (or fulfil it in IMS). If the order should not exist, cancel it.'
+          : 'IMS still has no stock to consume for an order that was first seen already completed. Receive the stock and ship the order by hand, or cancel it.'))
+      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_import_first_seen_despatch_gave_up', tag: 'sync', level: 'WARNING', resolveUser: false, description: `IMS gave up retrying the despatch of an order first seen already completed${noLines ? ', which has no lines' : ''}; it stays listed under Sync > Exceptions.` })
       result.terminal++
       continue
     }
