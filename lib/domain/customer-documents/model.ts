@@ -81,7 +81,8 @@ export type CustomerDocumentModel = {
   /** Figures beside the totals that are part of no sum. */
   information: { label: string; value: string }[]
   notices: { local: string; english: string | null }[]
-  closing: string
+  /** Thanks for the order, on an invoice only. */
+  closing: string | null
   footerLines: string[]
   pageLabel: (page: number, pages: number) => string
 }
@@ -172,22 +173,38 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
     const bucket = byRate.get(key) ?? { net: new Prisma.Decimal(0), vat: new Prisma.Decimal(0) }
     byRate.set(key, { net: bucket.net.add(toDecimal(line.net)), vat: bucket.vat.add(toDecimal(line.vat)) })
   }
-  const totals = [
-    { label: t('doc.total.net'), value: money(input.totals.net) },
-    ...[...byRate.entries()]
-      .sort(([a], [b]) => toDecimal(b).comparedTo(toDecimal(a)))
-      .map(([rate, bucket]) => ({ label: t('doc.total.vatAtRate', { rate: formatRateIn(rate, language), net: money(bucket.net) }), value: money(bucket.vat) })),
-    { label: t('doc.total.vat'), value: money(input.totals.vat) },
-    { label: t(credit ? 'doc.total.credit' : 'doc.total.invoice'), value: money(input.totals.gross), strong: true },
-  ]
+  const vatByRate = [...byRate.entries()]
+    .sort(([a], [b]) => toDecimal(b).comparedTo(toDecimal(a)))
+    .map(([rate, bucket]) => ({ label: t('doc.total.vatAtRate', { rate: formatRateIn(rate, language), net: money(bucket.net) }), value: money(bucket.vat) }))
+  const grandTotal = { label: t(credit ? 'doc.total.credit' : 'doc.total.invoice'), value: money(input.totals.gross), strong: true }
+  // An import charge (DDP) is part of the total without being part of what VAT is worked on: it is shown on its own, so the figures add up
+  // as they are read (goods and delivery, VAT on them, the charge, the total).
+  const charges = input.lines.filter((line) => line.kind === 'import-charges')
+  const charged = sum(charges, 'net')
+  const totals = charges.length > 0
+    ? [
+        {
+          label: withEnglish(input.lines.some((line) => line.kind === 'delivery') ? 'doc.total.goodsAndDelivery' : 'doc.total.goods'),
+          value: money(toDecimal(input.totals.net).sub(charged)),
+        },
+        ...vatByRate,
+        { label: withEnglish('doc.line.import-charges'), value: money(charged) },
+        grandTotal,
+      ]
+    : [
+        { label: t('doc.total.net'), value: money(input.totals.net) },
+        ...vatByRate,
+        { label: t('doc.total.vat'), value: money(input.totals.vat) },
+        grandTotal,
+      ]
 
   const information = !credit && input.vatCase === 'eu-ioss' && input.currency.trim().toUpperCase() !== 'EUR' && input.goodsValueEur
     ? [{ label: withEnglish('doc.goodsValueEur'), value: formatMoneyIn(input.goodsValueEur, 'EUR', language) }]
     : []
 
-  const notices = input.vatCase === 'uk'
-    ? []
-    : [{ local: VAT_WORDING[input.vatCase].text[language], english: language === 'en' ? null : VAT_WORDING[input.vatCase].text.en }]
+  const wording = input.vatCase === 'uk' ? null : VAT_WORDING[input.vatCase]
+  const sentence = wording && ((credit && wording.creditNote) || wording.text)
+  const notices = sentence ? [{ local: sentence[language], english: language === 'en' ? null : sentence.en }] : []
 
   return {
     language,
@@ -209,7 +226,7 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
     totals,
     information,
     notices,
-    closing: t('doc.thanks'),
+    closing: credit ? null : t('doc.thanks'),
     footerLines: seller.footerLines,
     pageLabel: (page, pages) => t('doc.page', { page: String(page), pages: String(pages) }),
   }

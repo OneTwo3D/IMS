@@ -79,6 +79,8 @@
   "doc.line.adjustment": "Ajuste",
   "doc.line.import-charges": "IVA de importación y aranceles, pagados por ti",
   "doc.total.net": "Total sin IVA",
+  "doc.total.goodsAndDelivery": "Bienes y envío sin IVA",
+  "doc.total.goods": "Bienes sin IVA",
   "doc.total.vatAtRate": "IVA {rate} sobre {net}",
   "doc.total.vat": "Total IVA",
   "doc.total.invoice": "Total factura",

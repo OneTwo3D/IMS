@@ -79,6 +79,8 @@
   "doc.line.adjustment": "Anpassung",
   "doc.line.import-charges": "Einfuhrumsatzsteuer und Zoll, für dich bezahlt",
   "doc.total.net": "Nettobetrag",
+  "doc.total.goodsAndDelivery": "Waren und Versand ohne MwSt.",
+  "doc.total.goods": "Waren ohne MwSt.",
   "doc.total.vatAtRate": "MwSt. {rate} auf {net}",
   "doc.total.vat": "MwSt. gesamt",
   "doc.total.invoice": "Rechnungsbetrag",

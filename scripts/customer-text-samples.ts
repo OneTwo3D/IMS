@@ -50,7 +50,9 @@ async function main() {
   }
 
   const wording = Object.entries(VAT_WORDING).map(([vatCase, entry]) => `<h3>${vatCase}</h3>
-<table>${SHOP_LANGUAGES.map((language) => `<tr><th>${language}</th><td>${escapeEmailHtml(entry.text[language])}</td></tr>`).join('')}</table>
+<table>${SHOP_LANGUAGES.map((language) => `<tr><th>${language}</th><td>${escapeEmailHtml(entry.text[language])}</td></tr>`).join('')}</table>${entry.creditNote ? `
+<p>On a credit note:</p>
+<table>${SHOP_LANGUAGES.map((language) => `<tr><th>${language}</th><td>${escapeEmailHtml(entry.creditNote![language])}</td></tr>`).join('')}</table>` : ''}
 <p>Source: ${entry.sources.map((source) => escapeEmailHtml(source)).join('; ')}</p>`).join('\n')
 
   write('index.html', `<!DOCTYPE html>

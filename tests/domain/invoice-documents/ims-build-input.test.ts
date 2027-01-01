@@ -131,6 +131,16 @@ test('the euro value of the goods is only what the shop recorded at the sale, ne
   assert.equal(recordedEuroGoods(null, 'GBP'), null)
 })
 
+test('a recorded value that covers only some of the goods is never printed beside all of them', () => {
+  // 150 of goods, one line of 50 with no gift-card flag: the shop converted 100 only, which the regime check accepts.
+  assert.equal(recordedEuroGoods(euroBasis({ intrinsicValue: '150' }), 'GBP'), null)
+  // The ordinary case, with the rounding the regime check allows, and no further.
+  assert.deepEqual(recordedEuroGoods(euroBasis({ intrinsicValue: '150' }, { thresholdValue: '175.50' }), 'GBP'), { eur: '175.50', goods: '150' })
+  assert.deepEqual(recordedEuroGoods(euroBasis({}, { thresholdValue: '117.02' }), 'GBP'), { eur: '117.02', goods: '100' })
+  assert.equal(recordedEuroGoods(euroBasis({}, { thresholdValue: '117.03' }), 'GBP'), null)
+  assert.equal(recordedEuroGoods(euroBasis({}, { rate: undefined }), 'GBP'), null)
+})
+
 test('an IOSS invoice not in euro carries the recorded euro value, while the entry still states those goods', () => {
   const doc = (goodsNet: string, fee = false) => {
     const net = Number(goodsNet) // test data only

@@ -11,7 +11,12 @@ export const VAT_WORDING_APPROVED = true
 export const VAT_CASES = ['uk', 'eu-ioss', 'eu-ddp', 'no-voec', 'eu-business', 'export', 'reverse-charge'] as const
 export type VatCase = (typeof VAT_CASES)[number]
 
-export type VatWording = { text: Readonly<Record<ShopLanguage, string>>; sources: readonly string[] }
+export type VatWording = {
+  text: Readonly<Record<ShopLanguage, string>>
+  /** What a CREDIT NOTE prints instead, where the invoice sentence speaks of the delivery still to come. */
+  creditNote?: Readonly<Record<ShopLanguage, string>>
+  sources: readonly string[]
+}
 
 const EXPORT_WORDING: VatWording = {
   text: {
@@ -36,6 +41,12 @@ export const VAT_WORDING: Readonly<Record<Exclude<VatCase, 'uk'>, VatWording>> =
       fr: 'La TVA a été facturée au moment de la vente et est déclarée au titre du guichet unique à l\'importation (IOSS). Aucune TVA à l\'importation n\'est due à la livraison.',
       es: 'El IVA se cobró en el momento de la venta y se declara a través de la ventanilla única de importación (IOSS). No se debe pagar IVA de importación a la entrega.',
     },
+    creditNote: {
+      en: 'VAT was charged at the time of sale and is declared under the Import One-Stop Shop (IOSS).',
+      de: 'Die Mehrwertsteuer wurde beim Kauf berechnet und wird über den Import-One-Stop-Shop (IOSS) erklärt.',
+      fr: 'La TVA a été facturée au moment de la vente et est déclarée au titre du guichet unique à l\'importation (IOSS).',
+      es: 'El IVA se cobró en el momento de la venta y se declara a través de la ventanilla única de importación (IOSS).',
+    },
     sources: ['https://eur-lex.europa.eu/eli/dir/2017/2455/oj (Directive 2006/112/EC, Article 143(1)(ca) and Title XII Chapter 6 Section 4)'],
   },
   'eu-ddp': {
@@ -45,6 +56,12 @@ export const VAT_WORDING: Readonly<Record<Exclude<VatCase, 'uk'>, VatWording>> =
       fr: 'Rendu droits acquittés (DDP) : nous payons les droits de douane et la TVA à l\'importation. Rien de plus n\'est dû à la livraison.',
       es: 'Entrega con derechos pagados (DDP): nosotros pagamos los aranceles y el IVA de importación. No hay que pagar nada más a la entrega.',
     },
+    creditNote: {
+      en: 'The goods were sold delivered duty paid (DDP).',
+      de: 'Die Waren wurden geliefert verzollt (DDP) verkauft.',
+      fr: 'Les marchandises ont été vendues rendu droits acquittés (DDP).',
+      es: 'Los bienes se vendieron con entrega con derechos pagados (DDP).',
+    },
     sources: ['https://www.gov.uk/guidance/customs-valuation/incoterms (DDP: the seller clears the goods and pays the duties; import VAT is not named there)'],
   },
   'no-voec': {
@@ -53,6 +70,12 @@ export const VAT_WORDING: Readonly<Record<Exclude<VatCase, 'uk'>, VatWording>> =
       de: 'Die norwegische Mehrwertsteuer wurde beim Kauf im Rahmen des VOEC-Verfahrens (VAT On E-Commerce) berechnet. Bei der Zustellung darf sie nicht erneut erhoben werden.',
       fr: 'La TVA norvégienne a été facturée au moment de la vente dans le cadre du régime VOEC (VAT On E-Commerce). Elle ne doit pas être perçue de nouveau à la livraison.',
       es: 'El IVA noruego se cobró en el momento de la venta conforme al régimen VOEC (VAT On E-Commerce). No debe cobrarse de nuevo a la entrega.',
+    },
+    creditNote: {
+      en: 'Norwegian VAT was charged at the time of sale under the VOEC scheme (VAT On E-Commerce).',
+      de: 'Die norwegische Mehrwertsteuer wurde beim Kauf im Rahmen des VOEC-Verfahrens (VAT On E-Commerce) berechnet.',
+      fr: 'La TVA norvégienne a été facturée au moment de la vente dans le cadre du régime VOEC (VAT On E-Commerce).',
+      es: 'El IVA noruego se cobró en el momento de la venta conforme al régimen VOEC (VAT On E-Commerce).',
     },
     sources: ['https://www.skatteetaten.no/en/business-and-organisation/vat-and-duties/vat/foreign/e-commerce-voec/sending-goods-under-the-voec-scheme/'],
   },

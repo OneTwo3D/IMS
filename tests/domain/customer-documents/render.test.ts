@@ -84,9 +84,44 @@ test('DDP prints the import VAT and duty as a line of its own, not as VAT, label
     assert.deepEqual([charge[0], charge[3]], ['Import VAT and duty, paid for you', '-'], name)
     assert.equal(charge[5], '€0.00')
     for (const row of english.rows.slice(0, -1)) assert.deepEqual([row[3], row[5]], ['0%', '€0.00'], name)
-    assert.equal(english.totals.find((entry) => entry.label === 'Total VAT')!.value, '€0.00')
     assert.equal(buildCustomerDocument(sampleDocument(name, 'fr')).rows.at(-1)![0], "TVA à l'importation et droits de douane, payés pour vous\nImport VAT and duty, paid for you")
   }
+})
+
+test('with an import charge the totals add up as read: goods and delivery, VAT on them, the charge, the total', () => {
+  const read = (input: Parameters<typeof buildCustomerDocument>[0]) => buildCustomerDocument(input).totals.map((entry) => [entry.label, entry.value])
+  const invoice = sampleDocument('invoice-eu-ddp', 'en')
+  assert.deepEqual(read(invoice), [
+    ['Goods and delivery excl. VAT', '€1,214.00'], ['VAT 0% on €1,214.00', '€0.00'], ['Import VAT and duty, paid for you', '€242.80'], ['Total', '€1,456.80'],
+  ])
+  assert.deepEqual(read(sampleDocument('credit-note-eu-ddp', 'en')), [
+    ['Goods excl. VAT', '€1,190.00'], ['VAT 0% on €1,190.00', '€0.00'], ['Import VAT and duty, paid for you', '€238.00'], ['Total credit', '€1,428.00'],
+  ])
+  const german = read(sampleDocument('invoice-eu-ddp', 'de'))
+  assert.deepEqual([german[0][0], german[2][0]], ['Waren und Versand ohne MwSt.\nGoods and delivery excl. VAT', 'Einfuhrumsatzsteuer und Zoll, für dich bezahlt\nImport VAT and duty, paid for you'])
+  // Without a charge the totals are as ever.
+  assert.deepEqual(read(sampleDocument('invoice-export', 'en')).map(([label]) => label), ['Total excl. VAT', 'VAT 0% on $94.00', 'Total VAT', 'Total'])
+})
+
+test('a credit note says nothing about a delivery still to come, and does not thank for an order', () => {
+  const expected = {
+    'eu-ddp': 'The goods were sold delivered duty paid (DDP).',
+    'eu-ioss': 'VAT was charged at the time of sale and is declared under the Import One-Stop Shop (IOSS).',
+    'no-voec': 'Norwegian VAT was charged at the time of sale under the VOEC scheme (VAT On E-Commerce).',
+  } as const
+  for (const [vatCase, sentence] of Object.entries(expected) as [keyof typeof expected, string][]) {
+    const credit = { ...sampleDocument('credit-note-eu-ioss', 'en'), vatCase }
+    assert.deepEqual(buildCustomerDocument(credit).notices, [{ local: sentence, english: null }])
+    for (const language of SHOP_LANGUAGES) {
+      assert.deepEqual(buildCustomerDocument({ ...credit, language }).notices, [{ local: VAT_WORDING[vatCase].creditNote![language], english: language === 'en' ? null : sentence }])
+      // The invoice keeps the whole sentence.
+      const invoice = { ...sampleDocument('invoice-eu-ioss', language), vatCase }
+      assert.equal(buildCustomerDocument(invoice).notices[0]!.local, VAT_WORDING[vatCase].text[language])
+      assert.notEqual(VAT_WORDING[vatCase].text[language], VAT_WORDING[vatCase].creditNote![language])
+    }
+  }
+  assert.equal(buildCustomerDocument(sampleDocument('credit-note-part', 'en')).closing, null)
+  assert.equal(buildCustomerDocument(sampleDocument('invoice-uk', 'en')).closing, 'Thank you for your order.')
 })
 
 test('the goods value in euro is shown on an IOSS invoice not in euro only, with English beneath', () => {

@@ -47,7 +47,7 @@ test('tone: German and Spanish informal, French formal', () => {
     fr: /(?<![\p{L}])([Tt]u|[Tt]on|[Tt]a|[Tt]es|[Tt]oi)(?![\p{L}'’-])/u,
   }
   for (const [language, pattern] of Object.entries(forbidden) as ['de' | 'es' | 'fr', RegExp][]) {
-    const texts = [...Object.values(SHOP_MESSAGES[language]), ...Object.values(VAT_WORDING).map((entry) => entry.text[language]), ...[...Object.values(RETURN_STATE_TEXTS), ...Object.values(RETURN_STATE_TEXTS_WITHOUT_ADDRESS)].map((entry) => entry![language])]
+    const texts = [...Object.values(SHOP_MESSAGES[language]), ...Object.values(VAT_WORDING).flatMap((entry) => [entry.text[language], ...(entry.creditNote ? [entry.creditNote[language]] : [])]), ...[...Object.values(RETURN_STATE_TEXTS), ...Object.values(RETURN_STATE_TEXTS_WITHOUT_ADDRESS)].map((entry) => entry![language])]
     for (const text of texts) assert.doesNotMatch(text, pattern, `${language}: ${text}`)
   }
   // The check can fail.

@@ -214,10 +214,12 @@ function draw(doc: PDFKit.PDFDocument, model: CustomerDocumentModel, logo: Buffe
     }
   }
 
-  y += 18
-  room(14)
-  font(false, 8, '#888888')
-  write(model.closing, LEFT, y, WIDTH, 'center')
+  if (model.closing) {
+    y += 18
+    room(14)
+    font(false, 8, '#888888')
+    write(model.closing, LEFT, y, WIDTH, 'center')
+  }
 
   const range = doc.bufferedPageRange()
   for (let i = range.start; i < range.start + range.count; i++) {

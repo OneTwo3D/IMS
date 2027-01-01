@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto'
 
 import { Prisma } from '@/app/generated/prisma/client'
+import { PLUGIN_VALUE_TOLERANCE } from '@/lib/domain/accounting/eu-vat-regime'
 import { ROUNDING_ADJUSTMENT_DESCRIPTION, ROUNDING_REVERSED_DESCRIPTION } from '@/lib/domain/accounting/eu-vat-shadow-compare'
 import type { CustomerDocumentInput, DocumentLine, DocumentParty } from '@/lib/domain/customer-documents/model'
 import { buildCustomerDocument } from '@/lib/domain/customer-documents/model'
@@ -76,14 +77,21 @@ const PLAIN_DECIMAL = /^\d+(\.\d+)?$/
  * (`_o3d_ioss_fx_rate`, `_o3d_ioss_fx_pair` "GBP>EUR" = euro per one pound, `_o3d_ioss_threshold_value` = the goods in euro at that rate,
  * lib/domain/accounting/eu-vat-regime.ts). The recorded euro figure is printed as it is: nothing is converted here. `scheme.fx`, IMS's own
  * order-date rate, is not what the shop recorded and is never used. Null where the shop recorded nothing, or for another pair.
+ *
+ * The recorded value must be that of ALL the goods: the regime check also accepts one that leaves out lines with no gift-card flag (they may
+ * be vouchers), and such a value beside the whole of the goods would state too little. So it is given only where it is `intrinsicValue` at the
+ * recorded rate, within the same rounding the regime check allows.
  */
 export function recordedEuroGoods(basis: unknown, currency: string): RecordedEuroGoods | null {
-  const scheme = (basis as { scheme?: { thresholdCurrency?: unknown; intrinsicValue?: unknown; pluginFx?: { recorded?: unknown; pair?: unknown; thresholdValue?: unknown } } } | null)?.scheme
+  const scheme = (basis as { scheme?: { thresholdCurrency?: unknown; intrinsicValue?: unknown; pluginFx?: { recorded?: unknown; rate?: unknown; pair?: unknown; thresholdValue?: unknown } } } | null)?.scheme
   const fx = scheme?.pluginFx
   if (scheme?.thresholdCurrency !== 'EUR' || fx?.recorded !== true || fx.pair !== `${currency.toUpperCase()}>EUR` || currency.toUpperCase() === 'EUR') return null
   const eur = clean(fx.thresholdValue)
   const goods = clean(scheme.intrinsicValue)
-  return PLAIN_DECIMAL.test(eur) && PLAIN_DECIMAL.test(goods) && toDecimal(eur).gt(0) ? { eur: toDecimal(eur).toFixed(2), goods } : null
+  const rate = clean(fx.rate)
+  if (![eur, goods, rate].every((figure) => PLAIN_DECIMAL.test(figure)) || !toDecimal(eur).gt(0)) return null
+  if (!close(cents(toDecimal(goods).mul(rate)), toDecimal(eur), Number(PLUGIN_VALUE_TOLERANCE))) return null
+  return { eur: toDecimal(eur).toFixed(2), goods }
 }
 
 const ZERO = () => new Prisma.Decimal(0)
