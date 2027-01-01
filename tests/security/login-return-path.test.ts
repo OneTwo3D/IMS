@@ -67,7 +67,7 @@ test('the destination falls back to the dashboard when the role may not see the 
 })
 
 test('every section of the app has its permission listed', () => {
-  const ungated = new Set(['help', 'profile', 'supplier'])
+  const ungated = new Set(['help', 'profile', 'supplier', 'unknown-address'])
   const sections = readdirSync(new URL('../../app/(dashboard)', import.meta.url), { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !entry.name.startsWith('['))
     .map((entry) => entry.name)

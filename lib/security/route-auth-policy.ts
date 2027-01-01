@@ -15,10 +15,6 @@ export type ApiRoutePolicyEntry = {
 }
 
 export const apiRouteAuthPolicy = {
-  '/api/[...missing]': {
-    access: 'public-webhook',
-    reason: 'Public by design: answers 404 to every unknown /api address and reads nothing from the request.',
-  },
   '/api/accounting/callback': {
     access: 'xero-oauth',
     reason: 'Public accounting OAuth callback; OAuth state is consumed before connector tokens are stored.',

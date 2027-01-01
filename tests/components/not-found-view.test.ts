@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { getPathMatch } from 'next/dist/shared/lib/router/utils/path-match'
 
 import { notFoundBackLink } from '../../lib/ui/not-found-back.ts'
-import { csrfOriginCheckApplies } from '../../lib/security/csrf-origin.ts'
 
 let pathname = '/inventory/gone'
 mock.module('next/navigation', {
@@ -31,17 +31,15 @@ test('the view says the page was not found and links back', async () => {
   assert.match(renderToStaticMarkup(createElement(NotFoundView, { role: 'ADMIN' })), /href="\/dashboard"/)
 })
 
-test('the catch-all page raises not-found', async () => {
-  const { default: MissingPage } = await import('../../app/(dashboard)/[...missing]/page.tsx')
-  assert.throws(() => MissingPage(), /NEXT_NOT_FOUND/)
-})
-
-test('an unknown API address answers 404 JSON, and does not exempt unlisted routes from the origin check', async () => {
-  const route = await import('../../app/api/[...missing]/route.ts')
-  for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const) {
-    const response = route[method]()
-    assert.equal(response.status, 404)
-    assert.deepEqual(await response.json(), { error: 'Not found' })
-  }
-  assert.equal(csrfOriginCheckApplies('POST', '/api/no-such-route'), true)
+test('unknown addresses are rewritten to a page that raises not-found, and /api addresses are left alone', async () => {
+  const { default: config } = await import('../../next.config.ts')
+  const rewrites = await config.rewrites?.()
+  assert.ok(rewrites && !Array.isArray(rewrites))
+  const [rule] = rewrites.fallback ?? []
+  const matches = getPathMatch(rule.source)
+  for (const path of ['/nope', '/inventory/gone/further', '/apix']) assert.ok(matches(path), path)
+  for (const path of ['/api', '/api/nope', '/api/mobile/v1/nope']) assert.equal(matches(path), false, path)
+  assert.equal(rule.destination, '/unknown-address')
+  const { default: UnknownAddressPage } = await import('../../app/(dashboard)/unknown-address/page.tsx')
+  assert.throws(() => UnknownAddressPage(), /NEXT_NOT_FOUND/)
 })

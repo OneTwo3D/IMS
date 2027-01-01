@@ -41,10 +41,6 @@ export type PublicRouteSecurityPolicyEntry = {
 }
 
 export const publicRouteSecurityPolicy: Partial<Record<ApiRoutePath, PublicRouteSecurityPolicyEntry>> = {
-  '/api/[...missing]': {
-    properties: ['no-sensitive-output'],
-    rationale: 'Answers every unknown API address with the same 404 body and reads nothing from the request.',
-  },
   '/api/accounting/callback': {
     properties: ['oauth-state', 'no-sensitive-output'],
     rationale: 'Consumes connector OAuth state before exchanging callback codes and redirects without exposing stored tokens.',
