@@ -191,6 +191,25 @@ test('the credit note of the whole order is made as a part one is', { skip }, as
   }
 })
 
+test('a later attempt that failed does not decide what the posted credit note is compared with', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  try {
+    await s.db.accountingSyncLog.create({
+      data: {
+        connector: 'xero', type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: seeded.refundId, status: 'FAILED', createdAt: new Date(Date.now() + 1000),
+        payload: { creditNoteNumber: seeded.number, lineAmountsIncludeTax: false, lines: [{ description: 'Widget', quantity: 1, unitAmount: 45, taxType: 'OUTPUT2', taxRatePosted: 0.2, accountCode: '200' }] },
+      },
+    })
+    await withSwitch(s.db, on(), async () => {
+      const outcome = await ensure(s, seeded, imsDeps(() => entry(seeded)))
+      assert.equal(outcome.status, 'stored', JSON.stringify(outcome))
+    })
+  } finally {
+    await cleanup(s.db, seeded)
+  }
+})
+
 test('figures that differ from the IMS refund store nothing and warn once', { skip }, async () => {
   const s = await setup()
   const seeded = await seed(s.db)

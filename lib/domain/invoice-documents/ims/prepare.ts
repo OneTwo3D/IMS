@@ -102,7 +102,7 @@ type LoadedOrder = Awaited<ReturnType<typeof loadOrder>>
  * What IMS holds about a refund, to compare its posted credit note with: the gross of what IMS sent to be posted (else of the refund's lines),
  * what the refund comes to without VAT, and its lines. Null with a reason where IMS cannot tell what the refund comes to.
  */
-async function creditNoteFacts(orderId: string, refundId: string, order: LoadedOrder): Promise<{ ok: true; facts: Pick<ImsDocumentOrder, 'documentNumber' | 'expectedGross' | 'expectedNet' | 'refundLines'>; rate: string | null; roundingAccounts: string[] } | { ok: false; reason: string }> {
+async function creditNoteFacts(orderId: string, refundId: string, postedId: string, order: LoadedOrder): Promise<{ ok: true; facts: Pick<ImsDocumentOrder, 'documentNumber' | 'expectedGross' | 'expectedNet' | 'refundLines'>; rate: string | null; roundingAccounts: string[] } | { ok: false; reason: string }> {
   // soft-delete exception: a deleted refund never gets here (fetch-service.ts refuses it before the ledger is read)
   const refund = await db.salesOrderRefund.findFirstOrThrow({
     where: { id: refundId, orderId },
@@ -111,11 +111,10 @@ async function creditNoteFacts(orderId: string, refundId: string, order: LoadedO
       lines: { select: { salesOrderLineId: true, description: true, lineKind: true, totalForeign: true, postedTaxRate: true }, orderBy: { id: 'asc' } },
     },
   })
-  const row = await db.accountingSyncLog.findFirst({
-    where: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, status: { not: 'CANCELLED' }, payload: { not: Prisma.DbNull } },
-    orderBy: { createdAt: 'desc' },
-    select: { payload: true },
-  })
+  const posting: Prisma.AccountingSyncLogWhereInput = { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, payload: { not: Prisma.DbNull } }
+  const latest = (where: Prisma.AccountingSyncLogWhereInput) => db.accountingSyncLog.findFirst({ where: { ...posting, ...where }, orderBy: { createdAt: 'desc' }, select: { payload: true } })
+  // What was sent for THIS credit note; a later attempt that failed or still waits says nothing about it.
+  const row = await latest({ externalTransactionId: postedId }) ?? await latest({ status: { not: 'CANCELLED' } })
   const payload = row?.payload && typeof row.payload === 'object' && !Array.isArray(row.payload) ? (row.payload as Record<string, unknown>) : null
   let gross: number | string | null = null
   if (payload && Array.isArray(payload.lines) && payload.lines.length > 0) {
@@ -175,7 +174,7 @@ export async function prepareImsDocument(params: {
   let payloadRoundingAccounts: string[] = []
   let fingerprint: string
   if (params.refundId) {
-    const credit = await creditNoteFacts(params.orderId, params.refundId, order)
+    const credit = await creditNoteFacts(params.orderId, params.refundId, params.document.id, order)
     if (!credit.ok) return { kind: 'refused', reason: credit.reason }
     if (!order.invoiceNumber?.trim()) return { kind: 'refused', reason: 'the order has no invoice number, and a credit note names the invoice it corrects' }
     compared = credit.facts
