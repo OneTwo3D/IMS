@@ -83,6 +83,7 @@ An administrator can switch on IMS's own invoice PDF (off by default). Invoices 
 - If the posted figures differ from the order's, no PDF is made and the order's activity log shows a warning that says why. Correct the order or the entry, then retry.
 - A change of the entry, the language or the address makes a new version; the file name ends in `-v2`, `-v3` and so on.
 - A voided invoice's PDF is withdrawn. Free notes and terms written in one language only are not printed.
+- After a customer's data has been erased, an invoice already issued is kept as it was; if none had been made yet, none is made.
 
 ## Document Types
 
