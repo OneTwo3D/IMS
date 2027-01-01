@@ -406,7 +406,7 @@ test('product editor actions', { skip }, async (t) => {
     ok(await approve(a))
     ok(await approve(b))
     const alone = refused(await publishNow(a), 'address_taken')
-    assert.deepEqual(alone.address, { holderId: b, sku: `${RUN}-swap-b`, slug: slug('swap-b'), locale: 'en', shown: true, notShown: [] })
+    assert.deepEqual(alone.address, { holderId: b, sku: `${RUN}-swap-b`, name: `Stock name swap-b`, slug: slug('swap-b'), locale: 'en', shown: true, notShown: [] })
     assert.equal(alone.productId, a)
     assert.deepEqual(ok(await publishNow([b, a, a])).map((each) => [each.version, each.changed]), [[2, true], [2, true]])
     assert.deepEqual([(await publish.latestPublication(a))!.locales.en!.slug, (await publish.latestPublication(b))!.locales.en!.slug], [slug('swap-b'), slug('swap-a')])
