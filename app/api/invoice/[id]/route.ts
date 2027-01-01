@@ -6,7 +6,8 @@ import { requireApiAuth } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { db } from '@/lib/db'
 import { formatCountryDisplay } from '@/lib/countries'
-import { currentInvoiceIsWithdrawn, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { currentInvoiceFileSuffix, currentInvoiceIsWithdrawn, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { resolveInvoicePdfSource } from '@/lib/domain/invoice-documents/ims/source'
 import { getBranding, createPdfDocument, drawHeader, drawTable, drawFooter, pdfToBuffer, type PdfTableColumn } from '@/lib/pdf'
 import { orderDocumentMoney, drawTotalsRows, invoiceLineVatDetail } from '@/lib/pdf-order-money'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
@@ -52,11 +53,16 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       return new NextResponse(new Uint8Array(pdfBuffer), {
         headers: {
           'Content-Type': 'application/pdf',
-          'Content-Disposition': `inline; filename="Invoice-${safeInvoiceFilenamePart(invNum)}${withdrawn ? '-WITHDRAWN' : ''}.pdf"`,
+          'Content-Disposition': `inline; filename="Invoice-${safeInvoiceFilenamePart(invNum)}${await currentInvoiceFileSuffix(so.id)}${withdrawn ? '-WITHDRAWN' : ''}.pdf"`,
           ...(withdrawn ? { 'X-Invoice-Document-Status': 'withdrawn-by-ledger' } : {}),
         },
       })
     }
+  }
+
+  // An invoice IMS makes from the posted entry is that stored document or nothing: never the rendering below.
+  if (so.invoiceNumber && await resolveInvoicePdfSource(so.id) === 'IMS') {
+    return NextResponse.json({ error: 'The invoice PDF for this order is not ready yet. It is made after the invoice is posted to the accounts; see the activity log if it does not appear.' }, { status: 409 })
   }
 
   // The invoice rendered here prints SalesOrder.totalForeign (AFTER store credit) as its Total: refused for an order with

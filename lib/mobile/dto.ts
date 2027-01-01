@@ -6,7 +6,7 @@ import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from
 import type { PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import type { AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import type { StockCountKindValue } from '@/lib/domain/inventory/stock-count-plan'
-import { labelCountryName } from '@/lib/products/label-origin'
+import { labelOriginName } from '@/lib/products/label-origin'
 
 /**
  * The scanner API's response shapes (docs/mobile-api.md). The app is built against these exact keys, and none of them carries
@@ -246,14 +246,13 @@ type LabelSource = { countryOfOrigin: string | null; countryOfOriginStandIn: boo
 
 function toLabel(product: LabelSource, parent: LabelSource | null): ProductLabel {
   const own = (p: LabelSource) => ({
-    countryOfOrigin: labelCountryName(p.countryOfOrigin, p.countryOfOriginStandIn),
     manufacturer: p.manufacturer?.trim() || null,
     manufacturerCity: p.manufacturerCity?.trim() || null,
   })
   const mine = own(product)
   const theirs = parent ? own(parent) : null
   return {
-    countryOfOrigin: mine.countryOfOrigin ?? theirs?.countryOfOrigin ?? null,
+    countryOfOrigin: labelOriginName(product, parent),
     manufacturer: mine.manufacturer ?? theirs?.manufacturer ?? null,
     manufacturerCity: mine.manufacturerCity ?? theirs?.manufacturerCity ?? null,
   }

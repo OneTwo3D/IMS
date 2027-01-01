@@ -5974,7 +5974,8 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     // The clone names the source order's rate (the header name is copied): the line rates and the active named rate are locked together, in id order, BEFORE the lines are resolved. A name that had
     // an active rate when the clone started and has none now was deactivated in between: the clone is refused (NamedTaxRateGoneError), never saved naming it.
     await lockOrderNamedTaxRate(tx, so.taxRateName, { lineRateIds: [...so.lines.map((l) => l.taxRateId), cardVatRate], allowMissing: !cloneNameWasActive })
-    const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId))
+    // The gift card line's No VAT rate is resolved with them: it was looked up before the lock.
+    const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId).concat(cardVatRate))
     // A clone is numbered like any manual order. It has always started from "SO-" whatever the configured prefix, so the default keeps doing that; a pattern set in Settings applies to it like to every other manual order.
     // The price stays as typed and the card's VAT is dropped: on prices that include VAT the line's net becomes the price and the order total stays.
     const inclVat = storedAmountsIncludeVat(so)

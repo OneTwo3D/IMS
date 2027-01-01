@@ -48,3 +48,46 @@ export function orderEvidenceKey(order: OrderEvidenceRow, creditNoteNumber: stri
 export function orderEvidenceFingerprint(order: OrderEvidenceRow, creditNoteNumber: string | null): string {
   return createHash('sha256').update(orderEvidenceKey(order, creditNoteNumber)).digest('hex')
 }
+
+/**
+ * AN IMS-MADE DOCUMENT also prints the order's language and addresses, so a change of either (or of the VAT) makes it stale too. A separate
+ * fingerprint: the ledger documents' one stays as it is, so nothing already stored changes.
+ */
+export const IMS_ORDER_EVIDENCE_SELECT = {
+  ...ORDER_EVIDENCE_SELECT,
+  language: true,
+  billingAddress: true,
+  shippingAddress: true,
+  customerVatNumber: true,
+  taxForeign: true,
+} as const
+
+export type ImsOrderEvidenceRow = OrderEvidenceRow & {
+  language: string | null
+  billingAddress: unknown
+  shippingAddress: unknown
+  customerVatNumber: string | null
+  taxForeign: unknown
+}
+
+/** A JSON value with its object keys in order, so the database's key order never reads as a change. */
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (!value || typeof value !== 'object') return value ?? null
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => [k, canonical(v)]))
+}
+
+export function imsEvidenceKey(order: ImsOrderEvidenceRow, creditNoteNumber: string | null): string {
+  return JSON.stringify([
+    orderEvidenceKey(order, creditNoteNumber),
+    order.language,
+    canonical(order.billingAddress),
+    canonical(order.shippingAddress),
+    order.customerVatNumber,
+    String(order.taxForeign),
+  ])
+}
+
+export function imsEvidenceFingerprint(order: ImsOrderEvidenceRow, creditNoteNumber: string | null): string {
+  return createHash('sha256').update(imsEvidenceKey(order, creditNoteNumber)).digest('hex')
+}

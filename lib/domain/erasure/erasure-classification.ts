@@ -137,16 +137,17 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   },
   SalesOrderInvoiceDocument: {
     erased: [],
-    notPersonal: ['connector', 'externalDocumentId', 'externalStatus', 'sha256', 'evidenceKey'],
+    notPersonal: ['connector', 'externalDocumentId', 'externalStatus', 'sha256', 'evidenceKey', 'source', 'language'],
     retained: {
       documentNumber: 'issued invoice / credit note number, statutory record',
       storedPath: 'the issued invoice / credit note PDF is a statutory record, kept six years',
+      facts: 'what the issued invoice was rendered from (buyer name and address as printed on it): part of the statutory record, kept six years',
     },
   },
   // lastResult is a fixed vocabulary written by IMS (covered, fired, not-eligible, no-tracking, order-gone, window-closed), never remote free text.
   TrackshipRefireState: { erased: [], notPersonal: ['id', 'orderId', 'lastResult'], retained: {} },
   InvoiceStorePublication: { erased: [], notPersonal: ['noteInvoiceId', 'noteStoreId', 'flagDocumentId'], retained: {} },
-  InvoiceDocumentFetchState: { erased: [], notPersonal: ['subjectKey', 'lastError', 'leaseHolder'], retained: {} },
+  InvoiceDocumentFetchState: { erased: [], notPersonal: ['subjectKey', 'lastError', 'leaseHolder', 'source'], retained: {} },
   ReturnExpectation: { erased: [], notPersonal: ['reference', 'transitJournalKey'], retained: {} },
   ReturnExpectationLine: { erased: [], notPersonal: ['sku', 'costSnapshot'], retained: {} },
   // reason: the operator's business reason for writing off goods that never came back. It supports a ledger journal (DR COGS / CR Stock in Transit), so it is kept with it; the dialog tells operators not to enter customer details.

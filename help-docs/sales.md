@@ -50,7 +50,7 @@ To create a new order manually:
 5. Add notes if needed
 6. Save the order
 
-A product ticked **Gift card** is recorded on the line as a gift card: its sale posts to the gift card liability account, not Sales, and the line must carry no VAT (see *Gift Card Products* in the Inventory help).
+A product answered **Yes** for **Gift card** is recorded on the line as a gift card: its sale posts to the gift card liability account, not Sales, and the line must carry no VAT (see *Gift Card Products* in the Inventory help).
 
 A gift card line added by hand starts on the **No VAT** rate: on the order form, when editing an order, as a replacement added with a return, and on a clone of an order whose card line carried VAT (the price stays as typed and the VAT is dropped). You can still choose another rate on the line, but the invoice is not posted while a gift card line carries VAT, and the form says so. The No VAT rate is the one active 0% sales VAT rate with the accounting tax type NONE (not reverse charge). If there is none, or more than one, IMS does not guess: the line gets the usual VAT rate and the form says why. Shipping does not take its VAT rate from gift card lines: where the only products charged are gift cards, choose the order's **VAT Rate** before charging shipping. An order from the shop keeps the shop's VAT.
 

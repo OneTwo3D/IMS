@@ -22,6 +22,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
 import { effectiveStatus } from '@/lib/products/effective-status'
 import { statusSpec } from '@/lib/ui/status'
+import { GIFT_CARD_ANSWER_LABELS, giftCardAnswerOf, type GiftCardAnswer } from '@/lib/products/gift-card-answer'
 
 type VariableProduct = { id: string; sku: string; name: string }
 type ProductCategoryOption = { id: string; name: string; parentId: string | null; path: string }
@@ -57,7 +58,7 @@ type Props = {
     taxCategory?: 'STANDARD' | 'REDUCED' | 'SECOND_REDUCED' | 'ZERO' | 'EXEMPT'
     stockUnit?: string
     oversellAllowed?: boolean
-    giftCard?: boolean
+    giftCard?: boolean | null
     active?: boolean
     lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED' | 'COMPONENT'
     leadTimeDays?: number | null
@@ -141,8 +142,11 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     lifecycleStatus:      defaultValues?.lifecycleStatus      ?? (defaultValues?.active === false ? 'ARCHIVED' : 'ACTIVE'),
     leadTimeDays:         defaultValues?.leadTimeDays != null ? String(defaultValues.leadTimeDays) : '',
   })
-  // The gift card box is saved only once it has been changed here, so saving something else never undoes a mark an order set meanwhile.
-  const [giftCard, setGiftCard] = useState({ ticked: defaultValues?.giftCard ?? false, touched: false })
+  // The gift card answer is saved only once it has been changed here, so saving something else never undoes a mark an order set meanwhile.
+  // Not answered is offered only while nothing is stored: an answer can be changed, not withdrawn.
+  const storedGiftCard = giftCardAnswerOf(defaultValues?.giftCard)
+  const [giftCard, setGiftCard] = useState<{ answer: GiftCardAnswer; touched: boolean }>({ answer: storedGiftCard, touched: false })
+  const giftCardOptions: GiftCardAnswer[] = storedGiftCard === '' || giftCard.answer === '' ? ['', 'yes', 'no'] : ['yes', 'no']
 
 
   // A field's server error clears as soon as the user edits that field; a new
@@ -503,25 +507,25 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
         />
       </div>
 
-      <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            id="giftCard"
-            name="giftCard"
-            checked={giftCard.ticked}
-            onChange={(ev) => setGiftCard({ ticked: ev.target.checked, touched: true })}
-            className="h-4 w-4"
-          />
-          <input type="hidden" name="giftCardTouched" value={giftCard.touched ? 'true' : 'false'} />
-          <Label htmlFor="giftCard" className="cursor-pointer">
-            Gift card
-          </Label>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Selling a gift card is not a sale: the money is owed to its holder. New order lines for this product post to the gift card
-          liability account, with No VAT, instead of Sales. Changing the box on a variable product changes its variations too. Lines already
-          on orders are not changed. Saved only for users who may edit prices.
+      <div className="space-y-1.5">
+        <Label htmlFor="giftCard">Gift card</Label>
+        <Select
+          id="giftCard"
+          name="giftCard"
+          value={giftCard.answer}
+          onChange={(ev) => setGiftCard({ answer: ev.target.value as GiftCardAnswer, touched: true })}
+          aria-describedby="giftCard-help"
+        >
+          {giftCardOptions.map((answer) => (
+            <option key={answer} value={answer}>{GIFT_CARD_ANSWER_LABELS[answer]}</option>
+          ))}
+        </Select>
+        <input type="hidden" name="giftCardTouched" value={giftCard.touched ? 'true' : 'false'} />
+        <p id="giftCard-help" className="text-xs text-muted-foreground">
+          Selling a gift card is not a sale: the money is owed to its holder. With Yes, new order lines for this product post to the gift card
+          liability account, with No VAT, instead of Sales. Not answered means nobody has said yet, and a webshop order can still mark the
+          product; once you answer Yes or No you can change between the two. Changing it on a variable product changes its variations too.
+          Lines already on orders are not changed. Saved only for users who may edit prices.
         </p>
       </div>
 

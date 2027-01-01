@@ -157,6 +157,9 @@ function draw(doc: PDFKit.PDFDocument, model: CustomerDocumentModel, logo: Buffe
       doc.addPage()
       y = 50
       tableHeader()
+      // A row taller than a whole page would run its description on to further pages while its figures stayed on this one: refused.
+      font(false, 8, '#000000')
+      if (y + height > pageBottom) throw new Error('A line of the document is too long to fit on one page')
     }
     if (index % 2 === 1) doc.rect(LEFT, y, WIDTH, height).fill('#fafafa')
     font(false, 8, '#000000')
