@@ -8,15 +8,17 @@
  * Every function does nothing while the switch is off. The notice functions THROW when the task could not be written, so a caller can keep its error answer.
  */
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { wcFetch } from '../api'
-import type { WcFullOrder, WcRefund } from './types'
+import type { WcFullOrder, WcLineItem, WcRefund } from './types'
+import { mapWcLineItems, readWcGiftCardFlag } from './field-mapping'
 import { readOpeningStockCutoff } from './opening-stock-cutoff'
 import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { wcSaleSettledInstant } from './outside-ims-despatch'
 import { WC_KEYSET_OVERLAP_MS, walkWcModifiedKeyset } from './modified-keyset-walk'
 import { wcPartialAdvanceCursor, wcPullCursorCandidate, advancePullCursor } from './read-cursor'
-import { classifyPrestartRefund, insertPrestartRefundTask, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
+import { PRESTART_REFUND_ACTION, PRESTART_REFUND_ENTITY, classifyPrestartRefund, closePrestartRefundTask, insertPrestartRefundTask, prestartRefundTaskIds, type PrestartRefundFacts, type PrestartRefundGate } from '@/lib/domain/prestart-refunds/task'
+import type { PrestartRefundRecordInput } from '@/lib/domain/prestart-refunds/record'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { openWcCompletionRefusalWhere } from '@/lib/domain/sales/wc-sync-row-families'
 
@@ -28,8 +30,15 @@ export const WC_PRESTART_REFUND_LAST_RUN_KEY = 'wc_prestart_refund_read_last_run
 export const WC_PRESTART_REFUND_MAX_PAGES = 20
 /** Time the daily read may spend starting shop requests in one run. The proxy cuts a cron request at 60 s, and a read cut there would save nothing. */
 export const WC_PRESTART_REFUND_READ_BUDGET_MS = 20_000
-/** What the read needs of an order; the customer's details are not asked for. */
-const DAILY_READ_FIELDS = 'id,number,status,currency,date_created_gmt,date_modified_gmt,date_paid_gmt,date_completed_gmt,refunds'
+/** How long after the time budget a request already in flight is aborted: late enough for a slow answer, early enough to save what was read. */
+export const WC_PRESTART_REFUND_ABORT_GRACE_MS = 10_000
+/** Refunds of historical orders checked for a missing task per run; the next run goes on from there. */
+export const WC_PRESTART_REFUND_SWEEP_BATCH = 50
+/** The last historical refund the sweep looked at (an IMS refund id; empty: start again). */
+export const WC_PRESTART_REFUND_HISTORICAL_CURSOR_KEY = 'wc_prestart_refund_historical_cursor'
+const CONNECTOR = 'woocommerce'
+/** What the read needs of an order (line items: the ordered quantities and gift card flags); the customer's details are not asked for. */
+const DAILY_READ_FIELDS = 'id,number,status,currency,date_created_gmt,date_modified_gmt,date_paid_gmt,date_completed_gmt,refunds,line_items'
 /** Internal stop signal of the page walk, never reported. */
 const OUT_OF_TIME = 'prestart-refund-read-out-of-time'
 
@@ -45,7 +54,7 @@ function shopToken(value: unknown): string {
   return typeof value === 'string' || typeof value === 'number' ? String(value).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) : ''
 }
 
-type ShopOrderFacts = Pick<WcFullOrder, 'id' | 'number' | 'currency' | 'date_completed_gmt' | 'date_paid_gmt' | 'date_created_gmt'>
+type ShopOrderFacts = Pick<WcFullOrder, 'id' | 'number' | 'currency' | 'date_completed_gmt' | 'date_paid_gmt' | 'date_created_gmt'> & { line_items?: WcLineItem[] }
 
 function refundFacts(order: ShopOrderFacts, refund: WcRefund, salesOrderId?: string): PrestartRefundFacts {
   const amount = String(refund.amount ?? '').trim().replace(/^-/, '')
@@ -66,42 +75,99 @@ function refundFacts(order: ShopOrderFacts, refund: WcRefund, salesOrderId?: str
   }
 }
 
+/** The order line a refund line gives back: WooCommerce names it in `_refunded_item_id`; else the order's lines of the same product. */
+function orderedLines(order: ShopOrderFacts, line: WcRefund['line_items'][number]): WcLineItem[] {
+  const all = order.line_items ?? []
+  const named = Number((line.meta_data ?? []).find((entry) => entry.key === '_refunded_item_id')?.value)
+  const byId = all.filter((item) => item.id === named)
+  if (byId.length > 0) return byId
+  // No product id (a custom or deleted product) says nothing about which line it was.
+  return line.product_id > 0 ? all.filter((item) => item.product_id === line.product_id && item.variation_id === line.variation_id) : []
+}
+
+/** The refund's lines as the shop stated them, each matched to a product by the rule the order import uses. */
+async function recordInput(order: ShopOrderFacts, refund: WcRefund): Promise<PrestartRefundRecordInput> {
+  const refunded = (refund.line_items ?? []).flatMap((line) => {
+    const quantity = Math.abs(Number(line.quantity))
+    return Number.isFinite(quantity) && quantity > 0 ? [{ line: { ...line, meta_data: line.meta_data ?? [] }, quantity }] : []
+  })
+  const mapped = refunded.length > 0 ? await mapWcLineItems(refunded.map(({ line }) => ({ ...line, price: 0, taxes: [] })), 1) : []
+  const ids = [...new Set(mapped.flatMap((line) => (line.productId ? [line.productId] : [])))]
+  const products = new Map((ids.length > 0 ? await db.product.findMany({ where: { id: { in: ids } }, select: { id: true, type: true, giftCard: true } }) : []).map((product) => [product.id, product]))
+  return {
+    connector: CONNECTOR,
+    saleSettledOn: wcSaleSettledInstant(order)?.toISOString().slice(0, 10) ?? null,
+    lines: refunded.map(({ line, quantity }, index) => {
+      const ordered = orderedLines(order, line)
+      const product = products.get(mapped[index]?.productId ?? '')
+      // The shop's own answer on the line first, else the product's.
+      const said = [...ordered, line].map((item) => readWcGiftCardFlag({ meta_data: item.meta_data ?? [] })).find((flag) => flag !== null)
+      return {
+        sku: shopToken(line.sku),
+        name: typeof line.name === 'string' ? line.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200) || null : null,
+        refundedQuantity: quantity,
+        orderedQuantity: ordered.length > 0 ? ordered.reduce((sum, item) => sum + Number(item.quantity), 0) : null,
+        productId: product?.id ?? null,
+        isGiftCard: said ?? product?.giftCard === true,
+        isKit: product?.type === 'KIT',
+      }
+    }),
+  }
+}
+
 function gateFor(order: ShopOrderFacts, refund: WcRefund, openingStockCutoff: Date | null): PrestartRefundGate | null {
   return classifyPrestartRefund({ openingStockCutoff, orderSettledAt: wcSaleSettledInstant(order), refundedAt: parseWcGmtInstant(refund.date_created_gmt) })
 }
 
-async function readShopOrder(externalOrderId: number | string): Promise<WcFullOrder> {
-  const { data, error } = await wcFetch(`/orders/${externalOrderId}`)
+/** One shop read. `signal` is the daily read's deadline; the delivery paths pass none. */
+const shopRead = (path: string, signal?: AbortSignal) => (signal ? wcFetch(path, {}, undefined, { signal }) : wcFetch(path))
+
+/** The shop's explicit answer that the order or refund does not exist. A 404 without such a code (a missing route) says nothing about it. */
+const isShopGone = (error: string) => /^WC API error: 404 woocommerce_rest_(\w*_invalid_id|invalid_order_refund_id)\b/.test(error)
+
+async function readShopOrder(externalOrderId: number | string, signal?: AbortSignal): Promise<WcFullOrder> {
+  const order = await readShopOrderIfThere(externalOrderId, signal)
+  if (!order) throw new Error(`Could not read WooCommerce order ${externalOrderId}: the shop says it does not exist`)
+  return order
+}
+
+/** Null only when the shop says the order does not exist. */
+async function readShopOrderIfThere(externalOrderId: number | string, signal?: AbortSignal): Promise<WcFullOrder | null> {
+  const { data, error } = await shopRead(`/orders/${externalOrderId}`, signal)
+  if (error && isShopGone(error)) return null
   if (error || !data || typeof data !== 'object' || (data as { id?: unknown }).id === undefined) {
     throw new Error(`Could not read WooCommerce order ${externalOrderId}: ${error ?? 'no order in the answer'}`)
   }
   return data as WcFullOrder
 }
 
-async function readShopRefunds(externalOrderId: number | string): Promise<WcRefund[]> {
+async function readShopRefunds(externalOrderId: number | string, signal?: AbortSignal): Promise<WcRefund[]> {
   const { fetchAllWcRefundsForOrder } = await import('./refund-sync')
-  const { refunds, error } = await fetchAllWcRefundsForOrder(Number(externalOrderId))
+  const { refunds, error } = await fetchAllWcRefundsForOrder(Number(externalOrderId), { signal })
   if (error !== undefined) throw new Error(`Could not read the refunds of WooCommerce order ${externalOrderId}: ${error}`)
   return refunds
 }
 
-/** The shop's explicit answer that the refund does not exist. A 404 without such a code (a missing route) says nothing about the refund. */
-const isShopRefundGone = (error: string) => /^WC API error: 404 woocommerce_rest_(\w*_invalid_id|invalid_order_refund_id)\b/.test(error)
+/** One refund by id. Null only when the shop says it does not exist. */
+async function readShopRefund(externalOrderId: number | string, id: number, signal?: AbortSignal): Promise<WcRefund | null> {
+  const { data, error } = await shopRead(`/orders/${externalOrderId}/refunds/${id}`, signal)
+  if (error && isShopGone(error)) return null
+  if (error || !data || typeof data !== 'object' || (data as { id?: unknown }).id !== id) {
+    throw new Error(`Could not read refund ${id} of WooCommerce order ${externalOrderId}: ${error ?? 'no refund in the answer'}`)
+  }
+  return data as WcRefund
+}
 
 /**
  * The named refunds of an order. A named refund missing from the shop's list is asked for by itself: an incomplete list must not pass for a deleted
  * refund, because the delivery would be acknowledged (or the daily read would move on) without its task.
  */
-async function readNamedShopRefunds(externalOrderId: number | string, refundIds: readonly number[]): Promise<WcRefund[]> {
-  const listed = (await readShopRefunds(externalOrderId)).filter((refund) => refundIds.includes(refund.id))
+async function readNamedShopRefunds(externalOrderId: number | string, refundIds: readonly number[], signal?: AbortSignal): Promise<WcRefund[]> {
+  const listed = (await readShopRefunds(externalOrderId, signal)).filter((refund) => refundIds.includes(refund.id))
   for (const id of refundIds) {
     if (listed.some((refund) => refund.id === id)) continue
-    const { data, error } = await wcFetch(`/orders/${externalOrderId}/refunds/${id}`)
-    if (error && isShopRefundGone(error)) continue
-    if (error || !data || typeof data !== 'object' || (data as { id?: unknown }).id !== id) {
-      throw new Error(`Could not read refund ${id} of WooCommerce order ${externalOrderId}: ${error ?? 'no refund in the answer'}`)
-    }
-    listed.push(data as WcRefund)
+    const refund = await readShopRefund(externalOrderId, id, signal)
+    if (refund) listed.push(refund)
   }
   return listed
 }
@@ -130,7 +196,7 @@ const NOT_APPLICABLE: UnheldRefundNotice = { applies: false, created: 0 }
  */
 export async function noticeUnheldShopOrderRefunds(
   externalOrderId: number | string,
-  input: { order?: ShopOrderFacts; refundIds?: readonly number[]; refunds?: readonly WcRefund[] } = {},
+  input: { order?: ShopOrderFacts; refundIds?: readonly number[]; refunds?: readonly WcRefund[]; signal?: AbortSignal } = {},
 ): Promise<UnheldRefundNotice> {
   if (!(await isWcPrestartRefundTasksEnabled())) return NOT_APPLICABLE
   if (await isShopOrderHeld(externalOrderId)) return NOT_APPLICABLE
@@ -142,10 +208,10 @@ export async function noticeUnheldShopOrderRefunds(
   let refunds: readonly WcRefund[] = full
   if (named.length === 0 || owed.some((id) => !full.some((refund) => refund.id === id))) {
     // A named refund that was deleted in the shop is left out: nothing to check.
-    refunds = named.length === 0 ? await readShopRefunds(externalOrderId) : await readNamedShopRefunds(externalOrderId, owed)
+    refunds = named.length === 0 ? await readShopRefunds(externalOrderId, input.signal) : await readNamedShopRefunds(externalOrderId, owed, input.signal)
   }
   if (refunds.length === 0) return { applies: true, created: 0 }
-  const order = input.order ?? await readShopOrder(externalOrderId)
+  const order = input.order ?? await readShopOrder(externalOrderId, input.signal)
   return { applies: true, created: await writeTasks(order, refunds, await readOpeningStockCutoff()) }
 }
 
@@ -153,45 +219,191 @@ async function writeTasks(order: ShopOrderFacts, refunds: readonly WcRefund[], o
   let created = 0
   for (const refund of refunds) {
     const gate = gateFor(order, refund, openingStockCutoff)
-    if (gate && await insertPrestartRefundTask(db, gate, refundFacts(order, refund))) created++
+    if (gate && await insertPrestartRefundTask(db, gate, refundFacts(order, refund), await recordInput(order, refund))) created++
   }
   return created
 }
 
 /**
  * A refund was recorded on an order IMS holds as history: every unit is counted as cancelled before sending, so no stock comes back and nothing else says so.
- * A warning only; the refund is not changed. Never throws: the refund is recorded, and a later delivery of it asks again.
+ * Raise its task when one is owed. Returns whether this call made it; throws when it cannot tell or cannot write. The database is asked first, so a refund
+ * that owes nothing costs no shop read.
  */
+async function raiseHistoricalRefundTask(
+  externalOrderId: number,
+  shopRefundId: number,
+  loadShopRefund: () => Promise<WcRefund | null>,
+  client: typeof db,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if ((await prestartRefundTaskIds(client, [String(shopRefundId)])).size > 0) return false
+  const order = await client.salesOrder.findFirst({
+    where: { shoppingLinks: { some: { connector: CONNECTOR, externalOrderId: String(externalOrderId) } } },
+    select: { id: true, ...HISTORICAL_ORDER_MARKER_SELECT, lines: { select: { cogsBase: true } } },
+  })
+  if (!order?.outsideImsFulfilmentAt) return false
+  const owed = await client.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: order.id }, select: { id: true } })
+  if (!isHistoricalOrder(order, new Set(owed ? [order.id] : []))) return false
+  const cancelled = await client.salesOrderRefundLine.findFirst({
+    where: { bookedUnshippedQty: { gt: 0 }, refund: { orderId: order.id, externalRefundId: shopRefundId, deletedAt: null } },
+    select: { id: true },
+  })
+  if (!cancelled) return false
+  const shopRefund = await loadShopRefund()
+  if (!shopRefund) return false
+  const shopOrder = await readShopOrder(externalOrderId, signal)
+  const gate = gateFor(shopOrder, shopRefund, await readOpeningStockCutoff())
+  // Settled after the opening stock was counted and never despatched: counting its units as cancelled is right.
+  if (gate === null || gate === 'ORDER_NOT_HELD') return false
+  return insertPrestartRefundTask(client, gate, refundFacts(shopOrder, shopRefund, order.id), await recordInput(shopOrder, shopRefund))
+}
+
+/** The check above as a refund is recorded. Never throws: the refund is recorded, and the daily sweep asks again. */
 export async function noticeHistoricalShopRefund(externalOrderId: number, shopRefund: WcRefund, client: typeof db = db): Promise<void> {
   // A switch that cannot be read is treated as off here: this check must not add anything to a refund's own handling while it is off.
   if (!(await isWcPrestartRefundTasksEnabled(client).catch(() => false))) return
   try {
-    if ((await prestartRefundTaskIds(client, [String(shopRefund.id)])).size > 0) return
-    const order = await client.salesOrder.findFirst({
-      where: { shoppingLinks: { some: { connector: 'woocommerce', externalOrderId: String(externalOrderId) } } },
-      select: { id: true, ...HISTORICAL_ORDER_MARKER_SELECT, lines: { select: { cogsBase: true } } },
-    })
-    if (!order?.outsideImsFulfilmentAt) return
-    const owed = await client.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: order.id }, select: { id: true } })
-    if (!isHistoricalOrder(order, new Set(owed ? [order.id] : []))) return
-    const cancelled = await client.salesOrderRefundLine.findFirst({
-      where: { bookedUnshippedQty: { gt: 0 }, refund: { orderId: order.id, externalRefundId: shopRefund.id, deletedAt: null } },
-      select: { id: true },
-    })
-    if (!cancelled) return
-    const shopOrder = await readShopOrder(externalOrderId)
-    const gate = gateFor(shopOrder, shopRefund, await readOpeningStockCutoff())
-    // Settled after the opening stock was counted and never despatched: counting its units as cancelled is right.
-    if (gate === null || gate === 'ORDER_NOT_HELD') return
-    await insertPrestartRefundTask(client, gate, refundFacts(shopOrder, shopRefund, order.id))
+    await raiseHistoricalRefundTask(externalOrderId, shopRefund.id, async () => shopRefund, client)
   } catch (error) {
     console.error('[wc-prestart-refund] could not check a refund recorded on a historical order', error)
     await logActivity({
       entityType: 'SYNC', tag: 'sync', level: 'WARNING', action: 'wc_prestart_refund_warning_failed', resolveUser: false,
-      description: `IMS could not check whether refund ${shopRefund.id} of WooCommerce order ${externalOrderId} needs a stock check task. Open the order and check the refund.`,
+      description: `IMS could not check whether refund ${shopRefund.id} of WooCommerce order ${externalOrderId} needs a stock check task. The daily check tries again.`,
       metadata: { externalOrderId, externalRefundId: shopRefund.id },
     }).catch(() => undefined)
   }
+}
+
+/** What the sweeps after the daily read share: the run's clock and deadline, and where failures are reported. */
+type Sweep = { result: PrestartRefundReadResult; timeLeft: () => boolean; signal: AbortSignal }
+
+/** Run one item of a sweep. False: the deadline stopped it, so it is still owed. A failure is reported and does not stop the others. */
+async function sweepItem(sweep: Sweep, label: string, work: () => Promise<void>): Promise<boolean> {
+  if (!sweep.timeLeft()) return false
+  try {
+    await work()
+  } catch (error) {
+    if (sweep.signal.aborted) {
+      sweep.result.budgetStop = true
+      return false
+    }
+    sweep.result.errors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 240))
+  }
+  return true
+}
+
+const intentRecord = (intent: unknown): Record<string, unknown> => (intent && typeof intent === 'object' && !Array.isArray(intent) ? intent as Record<string, unknown> : {})
+const textOr = (value: unknown): string | null => (typeof value === 'string' && value !== '' ? value : null)
+
+/** A task for an order that should be in IMS closes once IMS holds the order with the refund recorded on it. DB only. */
+async function closeImportedOrderTasks(sweep: Sweep): Promise<boolean> {
+  const tasks = await db.refusedAction.findMany({
+    where: { entityType: PRESTART_REFUND_ENTITY, action: PRESTART_REFUND_ACTION, gate: 'ORDER_NOT_HELD', resolvedAt: null },
+    select: { id: true, entityId: true, intent: true },
+    orderBy: { firstSeenAt: 'asc' },
+  })
+  for (const task of tasks) {
+    const done = await sweepItem(sweep, `refund ${task.entityId}`, async () => {
+      const shopOrderId = textOr(intentRecord(task.intent).shopOrderId)
+      if (!shopOrderId) return
+      const link = await db.shoppingOrderLink.findUnique({
+        where: { connector_externalOrderId: { connector: CONNECTOR, externalOrderId: shopOrderId } },
+        select: { orderId: true, order: { select: { outsideImsFulfilmentAt: true } } },
+      })
+      if (!link) return
+      const refund = await db.salesOrderRefund.findFirst({
+        where: { orderId: link.orderId, externalRefundId: Number(task.entityId), deletedAt: null },
+        select: { lines: { where: { bookedUnshippedQty: { gt: 0 } }, select: { id: true }, take: 1 } },
+      })
+      // Held as history with units counted as cancelled: the stock question still stands.
+      if (!refund || (link.order.outsideImsFulfilmentAt && refund.lines.length > 0)) return
+      await db.$transaction(async (tx) => {
+        if (!(await closePrestartRefundTask(tx, { taskId: task.id, shopRefundId: task.entityId, outcome: 'ORDER_IMPORTED', userId: null }))) return
+        await logActivityInTransaction(tx, {
+          userId: null,
+          entityType: 'SYNC',
+          entityId: task.entityId,
+          action: 'prestart_refund_task_order_imported',
+          tag: 'sync',
+          description: `Closed the task for shop refund ${task.entityId}: the order is now in IMS with the refund recorded on it.`,
+          metadata: { refusedActionId: task.id, externalRefundId: task.entityId, outcome: 'ORDER_IMPORTED' },
+        })
+      })
+    })
+    if (!done) return false
+  }
+  return true
+}
+
+/** Tasks made before records existed get their record from the shop; from the task itself when the shop no longer has the order or refund. */
+async function writeMissingRecords(sweep: Sweep): Promise<boolean> {
+  const tasks = await db.refusedAction.findMany({
+    where: { entityType: PRESTART_REFUND_ENTITY, action: PRESTART_REFUND_ACTION },
+    select: { entityId: true, gate: true, intent: true },
+    orderBy: { firstSeenAt: 'asc' },
+  })
+  const recorded = new Set((await db.prestartRefund.findMany({
+    where: { connector: CONNECTOR, externalRefundId: { in: tasks.map((task) => task.entityId) } },
+    select: { externalRefundId: true },
+  })).map((row) => row.externalRefundId))
+  for (const task of tasks.filter((row) => !recorded.has(row.entityId))) {
+    const done = await sweepItem(sweep, `refund ${task.entityId}`, async () => {
+      const intent = intentRecord(task.intent)
+      const shopOrderId = textOr(intent.shopOrderId)
+      if (!shopOrderId) return
+      const order = await readShopOrderIfThere(shopOrderId, sweep.signal)
+      const refund = order ? await readShopRefund(shopOrderId, Number(task.entityId), sweep.signal) : null
+      const gate = task.gate as PrestartRefundGate
+      if (order && refund) {
+        await insertPrestartRefundTask(db, gate, refundFacts(order, refund, textOr(intent.salesOrderId) ?? undefined), await recordInput(order, refund))
+        return
+      }
+      const lines = (Array.isArray(intent.lines) ? intent.lines as Array<{ sku?: unknown; quantity?: unknown }> : [])
+        .map((line) => ({ sku: shopToken(line.sku), quantity: Number(line.quantity) }))
+      const facts: PrestartRefundFacts = {
+        shopRefundId: task.entityId, shopOrderId, orderNumber: textOr(intent.orderNumber) ?? shopOrderId, refundedOn: textOr(intent.refundedOn),
+        lines, amount: textOr(intent.amount), currency: textOr(intent.currency), neverCompleted: false,
+      }
+      await insertPrestartRefundTask(db, gate, facts, {
+        connector: CONNECTOR, saleSettledOn: null,
+        lines: lines.map((line) => ({ sku: line.sku, name: null, refundedQuantity: line.quantity, orderedQuantity: null, productId: null, isGiftCard: false, isKit: false })),
+      })
+    })
+    if (!done) return false
+  }
+  return true
+}
+
+/**
+ * Refunds already recorded on historical orders that have no task (the write failed, or they were recorded while the switch was off). A bounded batch per
+ * run, going round: a refund that fails or owes nothing is looked at again on a later round, and holds up no other.
+ */
+async function sweepHistoricalRefunds(sweep: Sweep): Promise<boolean> {
+  const stored = await db.setting.findUnique({ where: { key: WC_PRESTART_REFUND_HISTORICAL_CURSOR_KEY } })
+  const refunds = await db.salesOrderRefund.findMany({
+    where: {
+      id: { gt: stored?.value ?? '' },
+      externalRefundId: { not: null },
+      deletedAt: null,
+      lines: { some: { bookedUnshippedQty: { gt: 0 } } },
+      order: { outsideImsFulfilmentAt: { not: null }, shoppingLinks: { some: { connector: CONNECTOR } } },
+    },
+    orderBy: { id: 'asc' },
+    take: WC_PRESTART_REFUND_SWEEP_BATCH,
+    select: { id: true, externalRefundId: true, order: { select: { shoppingLinks: { where: { connector: CONNECTOR }, select: { externalOrderId: true } } } } },
+  })
+  for (const row of refunds) {
+    const shopRefundId = row.externalRefundId!
+    const externalOrderId = Number(row.order.shoppingLinks[0]?.externalOrderId)
+    const done = await sweepItem(sweep, `refund ${shopRefundId}`, async () => {
+      if (!Number.isSafeInteger(externalOrderId)) return
+      if (await raiseHistoricalRefundTask(externalOrderId, shopRefundId, () => readShopRefund(externalOrderId, shopRefundId, sweep.signal), db, sweep.signal)) sweep.result.created++
+    })
+    if (!done) return false
+    await writeSetting(WC_PRESTART_REFUND_HISTORICAL_CURSOR_KEY, row.id)
+  }
+  if (stored && refunds.length < WC_PRESTART_REFUND_SWEEP_BATCH) await writeSetting(WC_PRESTART_REFUND_HISTORICAL_CURSOR_KEY, '')
+  return true
 }
 
 export type PrestartRefundReadResult = {
@@ -209,11 +421,12 @@ const DAY_MS = 24 * 60 * 60 * 1000
 /**
  * THE DAILY READ: shop orders with a refund (full or partial, so in any status), modified since the last run (first run: since the opening-stock instant), not
  * held in IMS. A finished read runs again a day later. Returns null while the switch is off or the read is not due. The cursor is held whenever any order
- * could not be handled. No shop request starts after `deadlineAtMs`: the run then keeps what it proved and the next pass continues.
+ * could not be handled. No shop request starts after `deadlineAtMs`, and one in flight is aborted shortly after it: the run then keeps what it proved and
+ * the next pass continues. The sweeps follow (imported orders, missing records, historical refunds without a task).
  */
 export async function runWcPrestartRefundDailyRead(
   now: Date = new Date(),
-  options: { deadlineAtMs?: number; clock?: () => number } = {},
+  options: { deadlineAtMs?: number; clock?: () => number; abortGraceMs?: number } = {},
 ): Promise<PrestartRefundReadResult | null> {
   const clock = options.clock ?? Date.now
   const deadlineAtMs = Math.min(clock() + WC_PRESTART_REFUND_READ_BUDGET_MS, options.deadlineAtMs ?? Number.POSITIVE_INFINITY)
@@ -224,75 +437,97 @@ export async function runWcPrestartRefundDailyRead(
   if (Number.isFinite(lastRunMs) && now.getTime() - lastRunMs < DAY_MS - 60 * 60 * 1000) return null
 
   const result: PrestartRefundReadResult = { orders: 0, created: 0, errors: [] }
+  const signal = AbortSignal.timeout(Math.max(0, Math.ceil(deadlineAtMs + (options.abortGraceMs ?? WC_PRESTART_REFUND_ABORT_GRACE_MS) - clock())))
+  let outOfTime = false
+  const timeLeft = () => { if (clock() >= deadlineAtMs || signal.aborted) outOfTime = true; return !outOfTime }
+
   const openingStockCutoff = await readOpeningStockCutoff()
+  let walked = true
   if (openingStockCutoff === null) {
     await logActivity({
       entityType: 'SYNC', tag: 'sync', level: 'WARNING', action: 'wc_prestart_refund_read_no_cutoff', resolveUser: false,
       description: 'The daily check for refunds of orders sent before IMS started did not run: the opening-stock date is not recorded.',
     })
-    await writeLastRun(now)
-    return { ...result, reason: 'opening_stock_date_not_recorded' }
+    result.reason = 'opening_stock_date_not_recorded'
+  } else {
+    walked = await readOrdersWithRefunds(openingStockCutoff, now, result, { timeLeft, signal })
   }
 
+  const sweep: Sweep = { result, timeLeft, signal }
+  const swept = (await closeImportedOrderTasks(sweep)) && (await writeMissingRecords(sweep)) && (await sweepHistoricalRefunds(sweep))
+  if (outOfTime) result.budgetStop = true
+  // Only a finished run is stamped: after a stop or a read error the next cron pass goes on.
+  if (walked && swept) await writeLastRun(now)
+  return result
+}
+
+/** The walk over changed shop orders. Returns whether it finished without error; moves the cursor as far as it proved. */
+async function readOrdersWithRefunds(
+  openingStockCutoff: Date,
+  now: Date,
+  result: PrestartRefundReadResult,
+  { timeLeft, signal }: { timeLeft: () => boolean; signal: AbortSignal },
+): Promise<boolean> {
   const stored = await db.setting.findUnique({ where: { key: WC_PRESTART_REFUND_CURSOR_KEY } })
   const storedMs = stored ? Date.parse(stored.value) : Number.NaN
   const startMs = Number.isFinite(storedMs) ? storedMs : openingStockCutoff.getTime()
   const readStartedAtMs = now.getTime()
-  let outOfTime = false
-  const timeLeft = () => { if (clock() >= deadlineAtMs) outOfTime = true; return !outOfTime }
+  let stopped = false
+  const mayRequest = () => { if (!timeLeft()) stopped = true; return !stopped }
   // The oldest modification time of an order the stop left unhandled: the cursor must stay before it.
   let oldestSkippedMs = Number.POSITIVE_INFINITY
   type ListedOrder = ShopOrderFacts & Pick<WcFullOrder, 'status' | 'refunds' | 'date_modified_gmt'>
   const modifiedOf = (order: ListedOrder) => parseWcGmtInstant(order.date_modified_gmt)?.getTime() ?? null
+  const skip = (order: ListedOrder) => { oldestSkippedMs = Math.min(oldestSkippedMs, modifiedOf(order) ?? startMs) }
   const walk = await walkWcModifiedKeyset<ListedOrder>({
     baseParams: { status: 'any', _fields: DAILY_READ_FIELDS },
     startPosition: startMs,
     maxPages: WC_PRESTART_REFUND_MAX_PAGES,
     fetchPage: async (params) => {
-      if (!timeLeft()) return { rows: null, error: OUT_OF_TIME }
-      const { data, error, totalItems } = await wcFetch('/orders', params)
-      if (error || !Array.isArray(data)) return { rows: null, error: error ?? 'WooCommerce returned no order list' }
-      return { rows: data as ListedOrder[], error: null, total: totalItems }
+      if (!mayRequest()) return { rows: null, error: OUT_OF_TIME }
+      try {
+        const { data, error, totalItems } = await wcFetch('/orders', params, undefined, { signal })
+        if (signal.aborted) { stopped = true; return { rows: null, error: OUT_OF_TIME } }
+        if (error || !Array.isArray(data)) return { rows: null, error: error ?? 'WooCommerce returned no order list' }
+        return { rows: data as ListedOrder[], error: null, total: totalItems }
+      } catch (error) {
+        if (!signal.aborted) throw error
+        stopped = true
+        return { rows: null, error: OUT_OF_TIME }
+      }
     },
     getId: (order) => order.id,
     getModified: modifiedOf,
     handle: async (order) => {
       // A `refunded` order whose list is empty is asked for its refunds; any other order without refunds has nothing to check.
       if (!order.refunds?.length && order.status !== 'refunded') return
-      if (!timeLeft()) {
-        oldestSkippedMs = Math.min(oldestSkippedMs, modifiedOf(order) ?? startMs)
-        return
-      }
+      if (!mayRequest()) return skip(order)
       result.orders++
       try {
-        const notice = await noticeUnheldShopOrderRefunds(order.id, { order, refundIds: order.refunds?.length ? order.refunds.map((refund) => refund.id) : undefined })
+        const notice = await noticeUnheldShopOrderRefunds(order.id, { order, signal, refundIds: order.refunds?.length ? order.refunds.map((refund) => refund.id) : undefined })
         result.created += notice.created
       } catch (error) {
+        if (signal.aborted) { stopped = true; return skip(order) }
         result.errors.push(`order ${order.id}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 240))
       }
     },
   })
   if (walk.error && walk.error !== OUT_OF_TIME) result.errors.push(walk.error.slice(0, 240))
-  if (outOfTime) result.budgetStop = true
+  if (stopped) result.budgetStop = true
+  if (result.errors.length > 0) return false
 
-  if (result.errors.length === 0) {
-    const ceiling = wcPullCursorCandidate(readStartedAtMs)
-    const finished = walk.endedOnEmptyPage && walk.ordered && !outOfTime
-    // A read that ended moves to its own start; one that ran out of pages or time moves only as far as it proved.
-    const provenMs = walk.position === null ? null : Math.min(walk.position, oldestSkippedMs - WC_KEYSET_OVERLAP_MS)
-    const next = finished ? ceiling : wcPartialAdvanceCursor(provenMs, stored?.value ?? new Date(startMs).toISOString(), Date.parse(ceiling))
-    if (next) await advancePullCursor(db, WC_PRESTART_REFUND_CURSOR_KEY, next)
-    if (!finished && !next) result.errors.push('The read of orders with refunds could not finish or move forward within its limits.')
-    // Only a finished read is stamped: after a stop or an error the next cron pass goes on.
-    if (finished) await writeLastRun(now)
-  }
-  return result
+  const ceiling = wcPullCursorCandidate(readStartedAtMs)
+  const finished = walk.endedOnEmptyPage && walk.ordered && !stopped
+  // A read that ended moves to its own start; one that ran out of pages or time moves only as far as it proved.
+  const provenMs = walk.position === null ? null : Math.min(walk.position, oldestSkippedMs - WC_KEYSET_OVERLAP_MS)
+  const next = finished ? ceiling : wcPartialAdvanceCursor(provenMs, stored?.value ?? new Date(startMs).toISOString(), Date.parse(ceiling))
+  if (next) await advancePullCursor(db, WC_PRESTART_REFUND_CURSOR_KEY, next)
+  if (!finished && !next) result.errors.push('The read of orders with refunds could not finish or move forward within its limits.')
+  return finished
 }
 
-async function writeLastRun(now: Date): Promise<void> {
-  await db.setting.upsert({
-    where: { key: WC_PRESTART_REFUND_LAST_RUN_KEY },
-    create: { key: WC_PRESTART_REFUND_LAST_RUN_KEY, value: now.toISOString() },
-    update: { value: now.toISOString() },
-  })
+const writeLastRun = (now: Date) => writeSetting(WC_PRESTART_REFUND_LAST_RUN_KEY, now.toISOString())
+
+async function writeSetting(key: string, value: string): Promise<void> {
+  await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
 }

@@ -121,6 +121,9 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   mintsoft_supplier_links: { kind: 'MUST_BE_EMPTY', reason: 'IMS supplier to Mintsoft supplier decisions: operator mapping work done after the load, runtime state a first load starts empty' },
   // wms-connector-boundary-ok: 2026-11-19: as mintsoft_supplier_links.
   mintsoft_suppliers: { kind: 'MUST_BE_EMPTY', reason: 'read-only cache of the warehouse supplier list: refreshed by the supplier sync, runtime state a first load starts empty' },
+  prestart_refunds: { kind: 'MUST_BE_EMPTY', reason: 'records of shop refunds IMS cannot book: runtime state a first load starts empty' },
+  prestart_refund_lines: { kind: 'MUST_BE_EMPTY', reason: 'lines of the shop refund records: runtime state a first load starts empty' },
+  prestart_refund_bookings: { kind: 'MUST_BE_EMPTY', reason: 'goods booked in for shop refund records: a first load starts with none' },
   refused_actions: { kind: 'MUST_BE_EMPTY', reason: 'refused-or-stalled action records: runtime state a first load starts empty' },
   xero_payment_matches: { kind: 'MUST_BE_EMPTY', reason: 'Xero customer-payment matching results: runtime state a first load starts empty' },
   qoblex_delta_applied: { kind: 'CONFIG_ALLOWED', reason: 'exactly-once state of the Qoblex delta sync (parallel run): the application\'s own operating log, ids and revision stamps only, no business data; it legitimately grows after go-live, so a resume or rehearsal that reads a database holding rows must not refuse' },
