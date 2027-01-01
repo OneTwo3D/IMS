@@ -5,7 +5,6 @@ import { db } from '@/lib/db'
 import { sanitiseDescriptionHtml } from '../copy/sanitise'
 import { SOURCE_LOCALE, type CopyFields, type CopyResult, type ProposedMediaText, type PublishedProduct } from '../copy/types'
 import { getProductEditor, type ProductEditor } from '../editor'
-import { IMAGE_WIDTHS, publicMediaUrl } from '../media/naming'
 import { createTranslateClient } from './client'
 import { draftTranslation, type DraftFailureCode } from './draft'
 import { TARGET_LOCALES, type TargetLocale } from './glossary'
@@ -78,13 +77,8 @@ function heldBecause(copy: { lockedByPerson: boolean; editedHere: boolean; origi
   return null
 }
 
-function thumbnailOf(media: { storageKey: string; width: number | null }): string | null {
-  try {
-    return publicMediaUrl(media, IMAGE_WIDTHS.find((width) => width <= (media.width ?? 0)))
-  } catch {
-    return null
-  }
-}
+/** The smallest stored copy of a picture, by the route that serves it to staff (as the editor's boxes do). */
+const thumbnailOf = (media: { id: string; width: number | null }): string => `/api/product-media/${encodeURIComponent(media.id)}${(media.width ?? 0) >= 320 ? '?width=320' : ''}`
 
 const shownHtml = (html: string | null): string | null => (html === null ? null : sanitiseDescriptionHtml(html))
 

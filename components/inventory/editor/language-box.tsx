@@ -1,13 +1,14 @@
 'use client'
 
 import { Tabs } from '@base-ui/react/tabs'
+import Link from 'next/link'
 
 import { Flag } from '@/components/ui/flag'
 import { SHOP_LOCALES, SOURCE_LOCALE, type ShopLocale } from '@/lib/domain/product-master/copy/types'
 import type { ProductEditor } from '@/lib/domain/product-master/editor'
 
 import { Box } from './box'
-import { copyState, LANGUAGE_NAMES } from './editor-model'
+import { copyState, FIELD_LABELS, LANGUAGE_NAMES } from './editor-model'
 
 export type LanguageMarks = { missing: boolean; stale: boolean; unsaved: boolean }
 
@@ -30,12 +31,16 @@ export function languageNotes(locale: ShopLocale, copies: ProductEditor['copies'
 }
 
 /** The languages as flags. A tab list of the surrounding `LanguageRoot`. */
-export function LanguageBox({ locale, onChange, copies, unsaved }: {
+export function LanguageBox({ locale, onChange, copies, unsaved, reviewOf }: {
   locale: ShopLocale
   onChange: (locale: ShopLocale) => void
   copies: ProductEditor['copies']
   unsaved: ReadonlySet<ShopLocale>
+  /** The product id, where the Translations screen is there: a machine draft in review then shows its findings and the way to that screen. */
+  reviewOf?: string
 }) {
+  const copy = copies[locale]
+  const draft = reviewOf && locale !== SOURCE_LOCALE && copy?.origin === 'machine' && copy.state === 'IN_REVIEW' ? copy : null
   const entries = SHOP_LOCALES.map((entry) => {
     const words = markWords({ missing: !copies[entry], stale: Boolean(copies[entry]?.stale), unsaved: unsaved.has(entry) })
     // The state of a text that is there, and what is marked.
@@ -58,6 +63,20 @@ export function LanguageBox({ locale, onChange, copies, unsaved }: {
         <ul className="mt-2 space-y-0.5 text-xs text-muted-foreground">
           {marked.map(({ entry, words }) => <li key={entry}>{LANGUAGE_NAMES[entry]}: {words.join(', ')}</li>)}
         </ul>
+      ) : null}
+      {draft ? (
+        <div className="mt-2 space-y-1 text-sm">
+          <p>
+            This {LANGUAGE_NAMES[locale]} text is a machine draft waiting for review.
+            {draft.findings.length === 0 ? ' The checks found nothing.' : ` The checks have ${draft.findings.length} ${draft.findings.length === 1 ? 'finding' : 'findings'}:`}
+          </p>
+          {draft.findings.length > 0 ? (
+            <ul className="list-disc space-y-0.5 pl-5">
+              {draft.findings.map((finding, index) => <li key={index} className="wrap-anywhere">{finding.mediaId ? (finding.field === 'title' ? 'Download title' : 'Picture text') : (FIELD_LABELS[finding.field] ?? finding.field)}: {finding.detail}</li>)}
+            </ul>
+          ) : null}
+          <p><Link className="underline" href={`/inventory/translations?open=${encodeURIComponent(reviewOf!)}&of=${locale}`}>Review it on the Translations screen</Link></p>
+        </div>
       ) : null}
       {locale === SOURCE_LOCALE ? null : <button type="button" className="mt-2 text-sm underline" onClick={() => onChange(SOURCE_LOCALE)}>Back to English</button>}
     </Box>

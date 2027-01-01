@@ -10,6 +10,8 @@ import { getSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import Link from 'next/link'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+import { translationSwitchesOn } from '@/lib/domain/product-master/translate/settings'
+import { db } from '@/lib/db'
 import { shopStatuses } from '@/lib/domain/product-master/list-status'
 import { SHOP_VISIBILITIES } from '@/lib/products/list-filter'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
@@ -43,6 +45,8 @@ export default async function InventoryPage({
   const savedColumns = await readSavedColumns(SAVED_COLUMNS_KEYS.products)
   // The product editor's pages are linked only while it is switched on; a switch that cannot be read is off.
   const editorOn = canEdit && (await isProductEditorEnabled().catch(() => false))
+  // A switch that cannot be read is off.
+  const translationsOn = editorOn && (await translationSwitchesOn(db).catch(() => false))
   const shopVisibility = editorOn ? SHOP_VISIBILITIES.find((value) => value === sp.shopVisibility) : undefined
 
   const [result, variableProducts, stockUnitOptions, categories, supplierOptions, hsReviewCount] = await Promise.all([
@@ -82,6 +86,7 @@ export default async function InventoryPage({
           <Link href="/inventory/brands" className="underline">Brands</Link>
           <Link href="/inventory/attributes" className="underline">Attributes</Link>
           <Link href="/inventory/tags" className="underline">Tags</Link>
+          {translationsOn ? <Link href="/inventory/translations" className="underline">Translations</Link> : null}
         </nav>
       ) : null}
 

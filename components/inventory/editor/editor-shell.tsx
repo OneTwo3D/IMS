@@ -57,7 +57,7 @@ function arrivedElsewhere(productId: string): boolean {
  * The product editor. What is typed is kept here, one draft per language, so that changing language loses nothing; everything else is what the server read (the actions revalidate the
  * page, and a refusal that says the data moved reads it again).
  */
-export function EditorShell({ editor, currency, categories, taxonomy, categoriesRefused, taxonomyRefused }: {
+export function EditorShell({ editor, currency, categories, taxonomy, categoriesRefused, taxonomyRefused, reviewScreen = false }: {
   editor: ProductEditor
   currency: string
   categories: Omit<ProductCategoriesProps, 'productId' | 'readOnly'> | null
@@ -65,6 +65,8 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
   /** Why there is nothing to show of them, where the read was refused. */
   categoriesRefused?: string
   taxonomyRefused?: string
+  /** Whether the Translations screen is there (both switches on). */
+  reviewScreen?: boolean
 }) {
   const router = useRouter()
   const productId = editor.product.id
@@ -465,7 +467,7 @@ export function EditorShell({ editor, currency, categories, taxonomy, categories
       <LanguageRoot value={locale} onValueChange={(value) => choose(value as ShopLocale)}>
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem] lg:grid-rows-[auto_1fr]">
           <div className="space-y-4 lg:col-start-2 lg:row-start-1">
-            <LanguageBox locale={locale} onChange={choose} copies={editor.copies} unsaved={unsaved.languages} />
+            <LanguageBox locale={locale} onChange={choose} copies={editor.copies} unsaved={unsaved.languages} reviewOf={reviewScreen ? productId : undefined} />
             <PublishBar
               key={locale}
               editor={editor}

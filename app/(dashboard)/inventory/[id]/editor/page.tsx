@@ -9,7 +9,9 @@ import { EditorShell } from '@/components/inventory/editor/editor-shell'
 import { ProductTabs } from '@/components/inventory/editor/product-tabs'
 import { authorizePage } from '@/lib/auth/server'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
+import { db } from '@/lib/db'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
+import { translationSwitchesOn } from '@/lib/domain/product-master/translate/settings'
 
 export const metadata: Metadata = { title: 'Webshop' }
 export const dynamic = 'force-dynamic'
@@ -27,6 +29,7 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
   const taxonomy = await getProductTaxonomy(id)
   const { code: currency } = await getBaseCurrencyDisplay()
   const { product } = result.value
+  const reviewScreen = await translationSwitchesOn(db).catch(() => false)
   return (
     <div className="space-y-4">
       <div>
@@ -36,7 +39,7 @@ export default async function ProductEditorPage({ params }: { params: Promise<{ 
       </div>
       <ProductTabs productId={product.id} current="editor" />
       <EditorShell editor={result.value} currency={currency} categories={categories.ok ? categories.value : null} taxonomy={taxonomy.ok ? taxonomy.value : null}
-        categoriesRefused={categories.ok ? undefined : categories.message} taxonomyRefused={taxonomy.ok ? undefined : taxonomy.message} />
+        reviewScreen={reviewScreen} categoriesRefused={categories.ok ? undefined : categories.message} taxonomyRefused={taxonomy.ok ? undefined : taxonomy.message} />
     </div>
   )
 }
