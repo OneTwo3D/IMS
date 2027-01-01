@@ -21,7 +21,7 @@ import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 
 const POSTING_ORDER_SELECT = {
   ...NET_SHORTFALL_ORDER_SELECT, fxRateToBase: true, accountingInvoiceId: true, taxRateName: true, shippingAddress: true, billingAddress: true,
-  lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
+  lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, giftCard: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
 } satisfies Prisma.SalesOrderSelect
 
 /** The rows and discount parts of a proposal, each with the tax code the refund service will post it on, and the rates to price them. */

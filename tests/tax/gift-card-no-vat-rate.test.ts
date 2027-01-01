@@ -1,3 +1,4 @@
+import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { findNoVatRate } from '@/lib/tax/gift-card-no-vat-rate'
@@ -25,4 +26,18 @@ test('a gift card line says nothing about the rate shipping takes', () => {
   const only = decide([card])
   assert.equal(only.kind, 'refused')
   assert.match(only.kind === 'refused' ? only.message : '', /only products charged are gift cards/)
+})
+
+test('the export rule passes over a gift card line on an order entered in IMS, and still counts it on a shop order', async () => {
+  const gbZero = { id: 'zero', rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: false, active: true, countryCode: 'gb', usedFor: 'SALES', components: [] }
+  const client = { taxRate: { findMany: async () => [gbZero] }, organisation: { findFirst: async () => ({ country: 'GB' }) } }
+  const address = { country: 'US' }
+  const goods = { productId: 'p1', taxForeign: 0, giftCard: false, code: 'ZERORATEDOUTPUT' }
+  const card = { productId: 'p2', taxForeign: 0, giftCard: true, code: 'NONE' }
+  const ask = (lines: Array<typeof goods>, shoppingLinks: Array<{ connector: string; handLinked: boolean }>) => loadExportOrderZeroRate(client as never, { shippingAddress: address, billingAddress: address, taxRatePercent: 0, lines, shoppingLinks }, { orderDefaultTaxType: null, lineTaxType: (l) => l.code })
+  assert.equal((await ask([goods, card], []))?.id, 'zero')
+  assert.equal((await ask([goods, card], [{ connector: 'woocommerce', handLinked: true }]))?.id, 'zero')
+  assert.equal(await ask([goods, card], [{ connector: 'woocommerce', handLinked: false }]), null)
+  assert.equal(await ask([card], []), null)
+  assert.equal(await ask([goods, { ...card, giftCard: false }], []), null)
 })

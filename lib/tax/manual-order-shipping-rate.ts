@@ -134,7 +134,7 @@ export function rescaleGrossAmount(amount: number, fromRate: number, toRate: num
  * and the server may well accept it, so the form says nothing and leaves it to the server.
  */
 export function previewShippingRate(args: {
-  lines: ReadonlyArray<{ charged: boolean; taxRateId: string | null; rate: number }>
+  lines: ReadonlyArray<{ charged: boolean; taxRateId: string | null; rate: number; giftCard?: boolean }>
   rates: ReadonlyArray<ShippingRateCandidate>
   destinationCountry: string | null
   shippingAmount: number
@@ -149,7 +149,7 @@ export function previewShippingRate(args: {
       const row = rows[i]
       // The server prices a line on the rate as it is now, not on the figure the line was saved with.
       const current = row ? effectiveTaxRateFromComponents((row.components ?? []).filter((c) => c.active !== false)) ?? row.rate : l.rate
-      return { charged: l.charged, taxRateId: l.taxRateId, rate: current, accountingTaxType: row?.accountingTaxType ?? null, reverseCharge: row?.reverseCharge ?? false }
+      return { charged: l.charged, taxRateId: l.taxRateId, rate: current, accountingTaxType: row?.accountingTaxType ?? null, reverseCharge: row?.reverseCharge ?? false, giftCard: l.giftCard }
     }),
     rates: args.rates,
   })
