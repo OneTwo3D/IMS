@@ -5,7 +5,7 @@ import { loadBundleAvailability } from '@/lib/products/bundle-availability'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { orderDateClause } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -137,6 +137,9 @@ export type ProfitabilitySummary = {
   /** Gift cards sold: not sales. */
   currentFyGiftCards: number
   previousFyGiftCards: number
+  /** Refunded money on no refund line (order-figures.ts): in no product row. Excluding VAT, and what cannot be converted. */
+  currentFyUnattributedRefunds: { net: number; unconverted: number }
+  previousFyUnattributedRefunds: { net: number; unconverted: number }
   fyLabel: string       // e.g. "May 2025 – Apr 2026"
   prevFyLabel: string   // e.g. "May 2024 – Apr 2025"
 }
@@ -223,7 +226,7 @@ export async function getProductProfitability(): Promise<{
       totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, fxRateToBase: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, cogsBase: true } },
-      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, totalBase: true, totalForeign: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
   })
   const [currentFyInvoiced, previousFyInvoiced] = await Promise.all([
@@ -257,6 +260,19 @@ export async function getProductProfitability(): Promise<{
     revenueExact: Prisma.Decimal; cogsExact: Prisma.Decimal
     refundsGrossBasis: number; refundsUnknownBasis: number
     refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number
+    /** Refunded money on no line that could be this product's: never subtracted, widens the bound. */
+    possibleUnattributed: number; possibleUnattributedPositive: number
+  }
+  const unattributedOf = (orders: typeof currentFyOrders) => {
+    const total = { net: 0, unconverted: 0 }
+    for (const order of orders) {
+      const orderFacts = refundOrderFacts(order)
+      for (const refund of order.refunds) {
+        const rest = unattributedRefund(allocateRefund(refund, orderFacts).rest)
+        if (rest) total[rest.converted ? 'net' : 'unconverted'] += Number(rest.value)
+      }
+    }
+    return total
   }
   function aggregateOrders(orders: typeof currentFyOrders): Map<string, FyAgg> {
     const map = new Map<string, FyAgg>()
@@ -271,7 +287,7 @@ export async function getProductProfitability(): Promise<{
         if (!key) continue
         keyByLineId.set(line.id, key)
         if (deleted) deletedProducts.set(key, lineLabel(line).name)
-        const agg = map.get(key) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
+        const agg = map.get(key) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0, possibleUnattributed: 0, possibleUnattributedPositive: 0 }
         const goods = split.lineGoods[lineIndex]!
         const estimate = estimatedLineCost(estimates, order.id, line.id)
         agg.revenue += Number(goods)
@@ -286,19 +302,32 @@ export async function getProductProfitability(): Promise<{
       // which is then "at most" the figure shown. Quantity nets off every refunded unit whatever the basis.
       const orderFacts = refundOrderFacts(order)
       for (const refund of order.refunds) {
-        for (const rl of refund.lines) {
+        // The whole refund is converted first, then attributed line by line.
+        const allocation = allocateRefund(refund, orderFacts)
+        const rest = unattributedRefund(allocation.rest)
+        if (rest) {
+          for (const key of unattributedRefundReach(order.lines, (line) => keyByLineId.get(line.id) ?? null).keys) {
+            const agg = map.get(key)
+            if (!agg) continue
+            agg.possibleUnattributed += Number(rest.value)
+            agg.possibleUnattributedPositive += Math.max(Number(rest.value), 0)
+          }
+        }
+        for (const [refundLineIndex, rl] of refund.lines.entries()) {
           const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) : undefined)
           const agg = key ? map.get(key) : undefined
           if (!agg || isGiftCardRefundLine(rl, orderFacts)) continue
           agg.qtySold -= Number(rl.qty)
-          const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
-          if (net.unconverted.isZero()) {
-            agg.revenue -= Number(net.goods)
-            agg.revenueExact = agg.revenueExact.sub(net.goods)
+          const share = allocation.lines[refundLineIndex]!
+          // Shipping, duty or a fee is not this product's revenue.
+          if (share.part !== 'goods') continue
+          if (share.unconverted.isZero()) {
+            agg.revenue -= Number(share.amount)
+            agg.revenueExact = agg.revenueExact.sub(share.amount)
             continue
           }
-          const amount = Number(net.unconverted)
-          const placement = refundLineBucket(refund.totalsBasis, net.unconverted)
+          const amount = Number(share.unconverted)
+          const placement = refundLineBucket(refund.totalsBasis, share.unconverted)
           // The positive part is taken from the ENTRY, beside the signed bucket (o3d-la3n).
           const positive = Math.max(amount, 0)
           if (placement.bucket === 'gross') { agg.refundsGrossBasis += amount; agg.refundsGrossBasisPositive += positive }
@@ -357,10 +386,12 @@ export async function getProductProfitability(): Promise<{
       bound: linearFigureBoundFromUnplacedCredit([
         { total: agg?.refundsGrossBasis ?? 0, positive: agg?.refundsGrossBasisPositive ?? 0 },
         { total: agg?.refundsUnknownBasis ?? 0, positive: agg?.refundsUnknownBasisPositive ?? 0 },
+        { total: agg?.possibleUnattributed ?? 0, positive: agg?.possibleUnattributedPositive ?? 0 },
       ]),
       profitBound: linearFigureBoundFromUnplacedCredit([
         { total: costed?.refundsGrossBasis ?? 0, positive: costed?.refundsGrossBasisPositive ?? 0 },
         { total: costed?.refundsUnknownBasis ?? 0, positive: costed?.refundsUnknownBasisPositive ?? 0 },
+        { total: costed?.possibleUnattributed ?? 0, positive: costed?.possibleUnattributedPositive ?? 0 },
       ]),
       ...counts,
       refundsGrossBasis: agg?.refundsGrossBasis ?? 0,
@@ -446,6 +477,8 @@ export async function getProductProfitability(): Promise<{
     previousFyGiftCards: previousFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).giftCards), 0),
     currentFyDutyAndFees: currentFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
     previousFyDutyAndFees: previousFyInvoiced.reduce((sum, order) => sum + Number(orderSplit(order).fees), 0),
+    currentFyUnattributedRefunds: unattributedOf(currentFyOrders),
+    previousFyUnattributedRefunds: unattributedOf(previousFyOrders),
     fyLabel,
     prevFyLabel,
   }

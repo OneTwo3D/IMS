@@ -382,12 +382,13 @@ function marginClient(options: {
       findMany: async () => [{ qty: D('1'), referenceId: 'order-1', productId: 'product-1', shipmentLine: { lineId: 'line-1' } }],
     },
     salesOrderRefundLine: {
-      findMany: async () => (options.refundLines ?? []).map((line) => ({
+      findMany: async () => (options.refundLines ?? []).map((line, index) => ({
+        refundId: `refund-${index}`,
         productId: line.productId,
         lineKind: 'sale',
         totalBase: D(line.totalBase),
         salesOrderLine: line.salesOrderLineProductId === undefined ? null : { productId: line.salesOrderLineProductId },
-        refund: { totalsBasis: line.totalsBasis },
+        refund: { totalsBasis: line.totalsBasis, totalBase: D(line.totalBase) },
       })),
     },
   }

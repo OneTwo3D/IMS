@@ -93,19 +93,41 @@ function order(id: string, lines: Array<{ productId: string; totalBase: string }
   }
 }
 
+/** Each credit fixture is a refund of its own, of exactly that line. */
+let refundSequence = 0
+
 /** A credit line against a named sales line. `totalsBasis` is the parent refund's persisted marker. */
 function creditAgainstLine(lineId: string, orderId: string, productId: string, totalBase: string, totalsBasis: string | null) {
   return {
+    refundId: `R${++refundSequence}`,
     totalBase: D(totalBase),
     productId,
+    lineKind: 'sale',
+    salesOrderLineId: lineId,
     salesOrderLine: { id: lineId, orderId, productId },
-    refund: { orderId, totalsBasis },
+    refund: { orderId, totalsBasis, totalBase: D(totalBase) },
   }
+}
+
+type FixtureOrder = ReturnType<typeof order>
+
+/** The order as stored: its total is its lines (no VAT), and each line has the id the dispatch links to. */
+function storedOrder(fixture: FixtureOrder) {
+  const links = (COGS_ROWS as ReturnType<typeof cogsEntry>[])
+    .filter((row) => row.movement.referenceId === fixture.id && row.movement.shipmentLine)
+    .map((row) => row.movement.shipmentLine!)
+  const used = new Set<string>()
+  const lines = fixture.lines.map((line, index) => {
+    const link = links.find((candidate) => !used.has(candidate.lineId) && candidate.line.productId === line.productId)
+    if (link) used.add(link.lineId)
+    return { ...line, id: link?.lineId ?? `${fixture.id}-${index}`, giftCard: null }
+  })
+  return { ...fixture, taxBase: D('0'), totalBase: lines.reduce((sum, line) => sum.add(line.totalBase), D('0')), storeCreditForeign: D('0'), storeCreditAssessment: null, fxRateToBase: D('1'), lines }
 }
 
 /** A credit line that names nothing keyable — a shipping or monetary-only credit. */
 function creditNamingNothing(orderId: string, totalBase: string, totalsBasis: string | null) {
-  return { totalBase: D(totalBase), productId: null, salesOrderLine: null, refund: { orderId, totalsBasis } }
+  return { refundId: `R${++refundSequence}`, totalBase: D(totalBase), productId: null, lineKind: 'sale', salesOrderLine: null, refund: { orderId, totalsBasis, totalBase: D(totalBase) } }
 }
 
 /** The organisation's base currency as the page reads it. Tests that change it restore GBP in `finally`. */
@@ -133,9 +155,10 @@ mock.module('@/lib/db', {
         // cohort query (select id only) returns just the invoiced ones, as Postgres would.
         findMany: async (args?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
           const cohort = args?.where && 'OR' in args.where
-          return cohort ? (ORDERS as Array<{ uninvoiced?: boolean }>).filter((o) => !o.uninvoiced) : ORDERS
+          return cohort ? (ORDERS as Array<{ uninvoiced?: boolean }>).filter((o) => !o.uninvoiced) : (ORDERS as FixtureOrder[]).map(storedOrder)
         },
       },
+      salesOrderRefund: { findMany: async () => [] },
       salesOrderRefundLine: {
         /**
          * THE STAND-IN HONOURS THE `WHERE` IT IS GIVEN, because the defect under test is IN the where.
@@ -553,7 +576,7 @@ test('credit follows the BLENDED order:product key where revenue does (o3d-rv4a)
   // would publish 100 as exact with 100 of net credit sitting off-report.
   COGS_ROWS = [cogsEntry({ id: 'c1', orderId: 'O1', productId: 'p1', qty: '1', cost: '40' })]
   ORDERS = [order('O1', [{ productId: 'p1', totalBase: '100' }])]
-  CREDIT_LINES = [{ totalBase: D('100'), productId: 'p1', salesOrderLine: null, refund: { orderId: 'O1', totalsBasis: 'NET' } }]
+  CREDIT_LINES = [{ totalBase: D('100'), productId: 'p1', salesOrderLine: null, refund: { orderId: 'O1', totalsBasis: 'NET', totalBase: D('100') } }]
   const { rows, totals } = await report()
   assert.equal(rows[0]!.revenueBase!.exactString(), '0')
   assert.equal(rows[0]!.revenueBaseBound, 'exact')

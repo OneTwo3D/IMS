@@ -106,7 +106,7 @@ function domainClient(
     salesOrder: { findMany: async () => orders },
     salesOrderRefund: { findMany: async () => credits.map((c) => ({ orderId: c.orderId, totalBase: D(c.totalBase), totalForeign: D(c.totalBase), totalsBasis: c.totalsBasis })) },
     salesOrderRefundLine: {
-      findMany: async () => credits.map((c) => ({ productId: 'p1', totalBase: D(c.totalBase), salesOrderLine: { productId: 'p1' }, refund: { totalsBasis: c.totalsBasis } })),
+      findMany: async () => credits.map((c, i) => ({ refundId: `R${i}`, productId: 'p1', lineKind: 'sale', totalBase: D(c.totalBase), salesOrderLine: { productId: 'p1' }, refund: { totalsBasis: c.totalsBasis, totalBase: D(c.totalBase) } })),
     },
     stockMovement: { findMany: async () => costed.map((o) => ({ id: `mv-${o.id}`, qty: D(1), referenceId: o.id, productId: 'p1', shipmentLine: { lineId: `l-${o.id}` } })) },
     cogsEntry: {

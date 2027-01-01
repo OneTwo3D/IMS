@@ -22,11 +22,13 @@ import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
 
 type Props = {
   kpi: KpiSummary; chartData: ChartPoint[]; topProducts: TopProduct[]
+  topProductsUnattributed?: { net: number; unconverted: number }
   recentOrders: RecentOrder[]; incomingPOs: IncomingPO[]
   periodLabel: string; compLabel: string; initialPeriod: Period; initialCompare: CompareMode
   showOnboardingBanner?: boolean
@@ -182,11 +184,11 @@ export function bestSellerRevenueTitle(p: TopProduct, formatMoneyBase: (value: n
   }
   if (p.netRevenueBound === 'lower') {
     // Every unplaced entry is negative here, so the two buckets cannot cancel: their sum is the width.
-    const negative = formatMoneyBase(-(p.refundsGrossBasis + p.refundsUnknownBasis))
-    return `Lower bound: ${negative} of NEGATIVE credit on this product is on the gross basis or has no proven basis, so it is not added back to this ex-VAT figure. The list order is by this figure, so the ranking carries the same bound.`
+    const negative = formatMoneyBase(-(p.refundsGrossBasis + p.refundsUnknownBasis + p.refundsUnattributed))
+    return `Lower bound: ${negative} of NEGATIVE credit on this product is on the gross basis, has no proven basis or is on no refund line, so it is not added back to this ex-VAT figure. The list order is by this figure, so the ranking carries the same bound.`
   }
-  const unplaced = formatMoneyBase(p.refundsGrossBasis + p.refundsUnknownBasis)
-  return `Upper bound: ${unplaced} of credit on this product is on the gross basis or has no proven basis, so it is not subtracted from this ex-VAT figure. The list order is by this figure, so the ranking carries the same bound.`
+  const unplaced = formatMoneyBase(p.refundsGrossBasis + p.refundsUnknownBasis + p.refundsUnattributed)
+  return `Upper bound: ${unplaced} of credit on this product is on the gross basis, has no proven basis or is on no refund line, so it is not subtracted from this ex-VAT figure. The list order is by this figure, so the ranking carries the same bound.`
 }
 
 /**
@@ -291,7 +293,7 @@ function DesktopChartFrame({
   )
 }
 
-export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false }: Props) {
+export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, topProductsUnattributed: initTopUnattributed, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false }: Props) {
   const formatDateTime = useFormatDateTime()
   const fmtDateShort = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short' })
   const baseCurrency = useBaseCurrency()
@@ -331,6 +333,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   const [kpi, setKpi] = useState(initKpi)
   const [chartData, setChartData] = useState(initChart)
   const [topProducts, setTopProducts] = useState(initTop)
+  const [topUnattributed, setTopUnattributed] = useState(initTopUnattributed)
   const [periodLabel, setPeriodLabel] = useState(initPL)
   const [compLabel, setCompLabel] = useState(initCL)
 
@@ -356,7 +359,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         if (request !== latestRequest.current) return
         shownCompare.current = c
         setRangeError(null)
-        setKpi(d.kpi); setChartData(d.chartData); setTopProducts(d.topProducts)
+        setKpi(d.kpi); setChartData(d.chartData); setTopProducts(d.topProducts); setTopUnattributed(d.topProductsUnattributed)
         setPeriodLabel(d.periodLabel); setCompLabel(d.compLabel)
       } catch (error) {
         console.error('[dashboard] could not load the chosen period:', error)
@@ -672,6 +675,13 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
             ))}
             {topProducts.length === 0 && <p className="text-center text-sm text-muted-foreground py-6">No sales data.</p>}
           </div>
+          {(() => {
+            const note = unattributedRefundNote(
+              topUnattributed?.net ? fmtBaseFull(topUnattributed.net) : null,
+              topUnattributed?.unconverted ? fmtBaseFull(topUnattributed.unconverted) : null,
+            )
+            return note && <p className="mt-2 text-[10px] text-orange-600" data-testid="unattributed-refund-note">{note}</p>
+          })()}
         </Card>
 
         {/* Incoming POs */}

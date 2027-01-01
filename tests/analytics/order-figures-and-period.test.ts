@@ -66,7 +66,7 @@ test('a gift card sold is not goods; the order paid with a card is, in full', ()
   const card = { ...goods, id: 'card', productId: 'gift', giftCard: true, totalBase: 25 }
   const bought = { ...goods, id: 'goods', totalBase: 100 }
   // Goods 100 and a card 25, less a 10 order discount (borne by the goods), 20 % VAT on the goods.
-  const mixed = { totalBase: 133, taxBase: 18, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null }
+  const mixed = { totalBase: 133, taxBase: 18, lines: [bought, card], storeCreditForeign: 0, storeCreditAssessment: null, fxRateToBase: 1 }
   const split = orderSplit(mixed)
   assert.equal(split.goods.toString(), '90')
   assert.equal(split.giftCards.toString(), '25')
@@ -107,4 +107,15 @@ test("the shop's refund time is read as UTC, and an absent or unreadable one is 
   assert.equal(shopRefundInstant({ date_created_gmt: '2026-12-01T23:30:00' })?.toISOString(), '2026-12-01T23:30:00.000Z')
   assert.equal(shopRefundInstant({ date_created_gmt: '' }), null)
   assert.equal(shopRefundInstant({ date_created_gmt: 'not a date' }), null)
+})
+
+test('a full refund of an order partly paid with store credit is converted: the credit is part of what was sold', () => {
+  const order = { totalBase: 70, taxBase: 20, fxRateToBase: 1, lines: [{ ...goods, id: 'goods', totalBase: 100 }], storeCreditForeign: 50, storeCreditAssessment: 'ASSESSED' }
+  const refund = { totalBase: 120, totalsBasis: 'GROSS', lines: [{ salesOrderLineId: 'goods', totalBase: 120, productId: null, lineKind: 'sale' }] }
+  const split = splitRefund(refund, refundOrderFacts(order))
+  assert.equal(split.goods.toString(), '100')
+  assert.equal(split.unconverted.toString(), '0')
+  // Credit that does not count (never assessed) is not part of the order, so the same refund is not the whole of it.
+  const unassessed = splitRefund(refund, refundOrderFacts({ ...order, storeCreditAssessment: null }))
+  assert.equal(unassessed.unconverted.toString(), '120')
 })

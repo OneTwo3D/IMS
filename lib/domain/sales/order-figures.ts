@@ -93,7 +93,7 @@ export type OrderSplit = {
   orderDiscount: Decimal
 }
 
-function storeCreditBase(order: FigureOrder): Decimal {
+function storeCreditBase(order: StoreCreditFacts & { fxRateToBase?: DecimalInput | null }): Decimal {
   // The same rule as what can be refunded: credit held for review or never assessed is not an established payment.
   const credit = countedStoreCredit(order)
   const rate = toDecimal(order.fxRateToBase ?? 1)
@@ -189,16 +189,24 @@ function refundLineVatBase(line: FigureRefundLine, basis: 'NET' | 'GROSS'): Deci
   return basis === 'NET' ? base.mul(rate) : base.mul(rate).div(rate.add(1))
 }
 
-/** The order facts a refund conversion reads. */
+/** The order facts a refund conversion reads. `totalBase` is what the order sold INCLUDING the counted store credit. */
 export type RefundOrderFacts = { totalBase: DecimalInput; taxBase: DecimalInput; feeLineIds?: ReadonlySet<string>; giftCardOnly?: boolean } & GiftCardRefundFacts
 
-/** The facts of an order as its refunds are split: its duty, fee and gift card lines. `lines` needs `id`, `productId` and `giftCard`. */
-export function refundOrderFacts(order: { totalBase: DecimalInput; taxBase: DecimalInput; lines?: Array<FeeLineCandidate & { id: string; giftCard: boolean | null }> }) {
+/**
+ * The facts of an order as its refunds are split: its value (store credit that counts is part of it), its duty, fee and gift card lines.
+ * `lines` needs `id`, `productId` and `giftCard`. The store credit fields are required: a query that does not select them does not type-check.
+ */
+export function refundOrderFacts(order: StoreCreditFacts & {
+  totalBase: DecimalInput
+  taxBase: DecimalInput
+  fxRateToBase: DecimalInput | null | undefined
+  lines?: Array<FeeLineCandidate & { id: string; giftCard: boolean | null }>
+}) {
   const lines = order.lines ?? []
   const products = (card: boolean) => new Set(lines.flatMap((line) => (line.productId && !isFeeLine(line) && isGiftCardLine(line) === card ? [line.productId] : [])))
   const goodsProducts = products(false)
   return {
-    totalBase: order.totalBase,
+    totalBase: toDecimal(order.totalBase).add(storeCreditBase(order)),
     taxBase: order.taxBase,
     feeLineIds: new Set(lines.filter((line) => isFeeLine(line)).map((line) => line.id)),
     giftCardLineIds: new Set(lines.filter(isGiftCardLine).map((line) => line.id)),
@@ -207,14 +215,20 @@ export function refundOrderFacts(order: { totalBase: DecimalInput; taxBase: Deci
   }
 }
 
+/** One refund line (or the money on no line) as converted: `amount` is on the asked basis, `unconverted` stays on the recorded one. One of the two is zero. */
+export type RefundShare = { part: RefundPart; amount: Decimal; unconverted: Decimal }
+
 /**
- * A refund's amounts EXCLUDING VAT (`to: 'NET'`) or INCLUDING it (`to: 'GROSS'`), split into goods, shipping, fees and gift cards. A gift card carries no VAT, so its amount is the same on both bases.
+ * A WHOLE refund's amounts EXCLUDING VAT (`to: 'NET'`) or INCLUDING it (`to: 'GROSS'`), line by line: `lines` is in `refund.lines` order and `rest`
+ * is the money no line carries (a credit against the goods). A report that attributes a refund to products converts the whole refund here first
+ * and then reads its lines; a refund line must never be converted on its own, or a refund of the whole order cannot be recognised.
+ * A gift card carries no VAT, so its amount is the same on both bases.
  *
  * Converted only from stored figures, in this order: already on that basis; the order carries no VAT (both bases are one number); the VAT stored on
  * every refund line (stated by the shop, else the rate frozen when the refund was made); the refund is the whole order (its total on the other basis
- * is the order's own). Otherwise the whole refund is `unconverted`.
+ * is the order's own). Otherwise each line with VAT stored on it is converted, and everything else is `unconverted`.
  */
-export function splitRefund(refund: FigureRefund, order: RefundOrderFacts, to: 'NET' | 'GROSS' = 'NET'): RefundSplit {
+export function allocateRefund(refund: FigureRefund, order: RefundOrderFacts, to: 'NET' | 'GROSS' = 'NET'): { lines: RefundShare[]; rest: RefundShare } {
   const feeLineIds = order.feeLineIds ?? new Set<string>()
   const header = toDecimal(refund.totalBase)
   const lines = refund.lines ?? []
@@ -223,47 +237,148 @@ export function splitRefund(refund: FigureRefund, order: RefundOrderFacts, to: '
   const same = basis === to || orderVat.isZero() || header.isZero()
 
   const card = lines.map((line) => isGiftCardRefundLine(line, order))
-  const cardBase = lines.reduce((sum, line, i) => (card[i] ? sum.add(toDecimal(line.totalBase)) : sum), ZERO())
+  const base = lines.map((line) => toDecimal(line.totalBase))
+  const linesBase = base.reduce((sum, v) => sum.add(v), ZERO())
+  const cardBase = base.reduce((sum, v, i) => (card[i] ? sum.add(v) : sum), ZERO())
+  const sign = to === 'GROSS' ? 1 : -1
+  // Null where the line's VAT is not stored.
+  const byLineVat = lines.map((line, i) => {
+    if (same || card[i]) return base[i]!
+    const vat = basis ? refundLineVatBase(line, basis) : null
+    return vat === null ? null : base[i]!.add(vat.mul(sign))
+  })
 
-  let factors: Array<Decimal | null> = lines.map((line) => toDecimal(line.totalBase))
-  let total: Decimal | null = header
-  if (!same) {
-    const vats = basis ? lines.map((line, i) => (card[i] ? ZERO() : refundLineVatBase(line, basis))) : []
-    const sign = to === 'GROSS' ? 1 : -1
-    if (basis && lines.length > 0 && vats.every((vat) => vat !== null)) {
-      factors = lines.map((line, i) => toDecimal(line.totalBase).add(vats[i]!.mul(sign)))
-      const linesBase = lines.reduce((sum, line) => sum.add(toDecimal(line.totalBase)), ZERO())
-      // A header amount no line carries has no stored VAT of its own.
-      total = header.sub(linesBase).abs().lte(SAME_AMOUNT) ? (factors as Decimal[]).reduce((sum, v) => sum.add(v), ZERO()) : null
+  let factors: Array<Decimal | null> = byLineVat
+  let total: Decimal | null = same ? header : null
+  if (!same && basis) {
+    // A header amount no line carries has no stored VAT of its own.
+    if (lines.length > 0 && byLineVat.every((v) => v !== null) && header.sub(linesBase).abs().lte(SAME_AMOUNT)) {
+      total = (byLineVat as Decimal[]).reduce((sum, v) => sum.add(v), ZERO())
     } else {
       const orderGross = toDecimal(order.totalBase)
       const from = basis === 'GROSS' ? orderGross : orderGross.sub(orderVat)
       const target = to === 'GROSS' ? orderGross : orderGross.sub(orderVat)
-      if (basis && !from.isZero() && header.sub(from).abs().lte(SAME_AMOUNT)) {
+      if (!from.isZero() && header.sub(from).abs().lte(SAME_AMOUNT)) {
         total = target
-        const rest = from.sub(cardBase)
-        factors = lines.map((line, i) => (card[i] || rest.isZero() ? toDecimal(line.totalBase) : toDecimal(line.totalBase).mul(target.sub(cardBase)).div(rest)))
-      } else total = null
+        const left = from.sub(cardBase)
+        factors = base.map((v, i) => (card[i] || left.isZero() ? v : v.mul(target.sub(cardBase)).div(left)))
+      }
     }
   }
-  if (total === null) {
-    const giftCards = order.giftCardOnly ? header : cardBase
-    return { goods: ZERO(), shipping: ZERO(), fees: ZERO(), giftCards, unconverted: header.sub(giftCards) }
-  }
-  const out: RefundSplit = { goods: ZERO(), shipping: ZERO(), fees: ZERO(), giftCards: ZERO(), unconverted: ZERO() }
-  let placed = ZERO()
-  lines.forEach((line, i) => {
-    const amount = factors[i]!
+
+  const converted = total !== null
+  const shares: RefundShare[] = lines.map((line, i) => {
     const part = refundLinePart(line, feeLineIds, order)
-    out[part] = out[part].add(amount)
-    placed = placed.add(amount)
+    // There are no goods on an order of gift cards only.
+    if (order.giftCardOnly) {
+      if (!converted) return { part: 'giftCards', amount: base[i]!, unconverted: ZERO() }
+      return { part: part === 'goods' ? 'giftCards' : part, amount: factors[i]!, unconverted: ZERO() }
+    }
+    const amount = factors[i]
+    return amount === null || amount === undefined ? { part, amount: ZERO(), unconverted: base[i]! } : { part, amount, unconverted: ZERO() }
   })
   // Money with no line (or a rounding remainder) is a credit against the goods.
-  out.goods = out.goods.add(total.sub(placed))
-  // There are no goods on an order of gift cards only.
-  if (order.giftCardOnly) {
-    out.giftCards = out.giftCards.add(out.goods)
-    out.goods = ZERO()
+  const restPart: RefundPart = order.giftCardOnly ? 'giftCards' : 'goods'
+  const rest: RefundShare = converted
+    ? { part: restPart, amount: shares.reduce((left, share) => left.sub(share.amount), total!), unconverted: ZERO() }
+    : order.giftCardOnly
+      ? { part: restPart, amount: header.sub(linesBase), unconverted: ZERO() }
+      : { part: restPart, amount: ZERO(), unconverted: header.sub(linesBase) }
+  return { lines: shares, rest }
+}
+
+/** Refunded money that no line carries: `value` excludes VAT when `converted`, else it is on the refund's recorded basis. */
+export type UnattributedRefund = { value: Decimal; converted: boolean }
+
+/**
+ * `allocateRefund`'s `rest` as a report that attributes refunds to products has to account for it; null where there is none (or it is rounding).
+ * Such a report MUST state it and must not call a figure it could belong to exact: dropping it understates the credit.
+ */
+export function unattributedRefund(rest: RefundShare): UnattributedRefund | null {
+  if (rest.part !== 'goods') return null
+  const converted = rest.unconverted.isZero()
+  const value = converted ? rest.amount : rest.unconverted
+  return value.abs().lte(SAME_AMOUNT) ? null : { value, converted }
+}
+
+/**
+ * Which rows unattributed refund money could belong to: EVERY goods product of the order, not only those the refund's lines name. `keys` is the row
+ * key (`keyOf`) of each such line that is in `scope` (a report's product filter; null when there is none). `counted` is false when the filter
+ * provably excludes the whole order, and the report then leaves the money out altogether. A goods line with no key cannot be proved out, so it
+ * keeps the money in, as does an order whose goods lines are not known.
+ */
+export function unattributedRefundReach<L extends FeeLineCandidate & { giftCard: boolean | null }>(
+  orderLines: L[],
+  keyOf: (line: L) => string | null,
+  scope: ReadonlySet<string> | null = null,
+): { counted: boolean; keys: string[] } {
+  const ofOrder = orderLines.filter((line) => !isFeeLine(line) && !isGiftCardLine(line)).map(keyOf)
+  const keys = [...new Set(ofOrder.flatMap((key) => (key != null && (!scope || scope.has(key)) ? [key] : [])))]
+  return { counted: !scope || ofOrder.length === 0 || keys.length > 0 || ofOrder.includes(null), keys }
+}
+
+/** `allocateRefund`, summed into goods, shipping, fees and gift cards. */
+export function splitRefund(refund: FigureRefund, order: RefundOrderFacts, to: 'NET' | 'GROSS' = 'NET'): RefundSplit {
+  const { lines, rest } = allocateRefund(refund, order, to)
+  const out: RefundSplit = { goods: ZERO(), shipping: ZERO(), fees: ZERO(), giftCards: ZERO(), unconverted: ZERO() }
+  for (const share of [...lines, rest]) {
+    out[share.part] = out[share.part].add(share.amount)
+    out.unconverted = out.unconverted.add(share.unconverted)
   }
   return out
+}
+
+/** A refund line loaded by its own query (a period's credit), with its refund's header and order. */
+export type PeriodRefundLineRow = FigureRefundLine & {
+  refundId: string
+  salesOrderLine?: (FeeLineCandidate & { productId?: string | null }) | null
+  refund: PeriodRefundHeader
+}
+
+export type PeriodRefundHeader = {
+  totalsBasis: string | null
+  totalBase: DecimalInput
+  totalForeign?: DecimalInput | null
+  orderId?: string
+  order?: Parameters<typeof refundOrderFacts>[0] | null
+}
+
+type PeriodOrderLine = NonNullable<NonNullable<PeriodRefundHeader['order']>['lines']>[number] & { description?: string | null }
+
+/** A period's `UnattributedRefund`, with the lines of its order for `unattributedRefundReach`. */
+export type PeriodUnattributedRefund = UnattributedRefund & { refundId: string; orderId: string; totalsBasis: string | null; orderLines: PeriodOrderLine[] }
+
+/**
+ * Period refunds converted as `allocateRefund` converts them, each as a whole: `lines` in the order given, and in `unattributed` the money no line
+ * carries. `withoutLines` is the period's refunds that have no line at all. The line query MUST return every line of a refund it returns (filter on
+ * the refund, never on the line), or a refund of the whole order is not recognised.
+ */
+export function allocateRefundRows<R extends PeriodRefundLineRow>(
+  rows: R[],
+  withoutLines: Array<PeriodRefundHeader & { id: string }> = [],
+  to: 'NET' | 'GROSS' = 'NET',
+): { lines: Array<{ row: R; share: RefundShare }>; unattributed: PeriodUnattributedRefund[] } {
+  const byRefund = new Map<string, { refund: PeriodRefundHeader; group: R[] }>()
+  for (const row of rows) {
+    const entry = byRefund.get(row.refundId)
+    if (entry) entry.group.push(row)
+    else byRefund.set(row.refundId, { refund: row.refund, group: [row] })
+  }
+  for (const refund of withoutLines) byRefund.set(refund.id, { refund, group: [] })
+  const shares = new Map<R, RefundShare>()
+  const unattributed: PeriodUnattributedRefund[] = []
+  for (const [refundId, { refund, group }] of byRefund) {
+    // With no order to read, nothing is converted.
+    const facts: RefundOrderFacts = refund.order ? refundOrderFacts(refund.order) : { totalBase: 0, taxBase: 1 }
+    const feeLineIds = new Set(facts.feeLineIds)
+    for (const row of group) {
+      if (row.salesOrderLineId && row.salesOrderLine && isFeeLine(row.salesOrderLine)) feeLineIds.add(row.salesOrderLineId)
+    }
+    const allocation = allocateRefund({ totalBase: refund.totalBase, totalForeign: refund.totalForeign, totalsBasis: refund.totalsBasis, lines: group }, { ...facts, feeLineIds }, to)
+    group.forEach((row, index) => shares.set(row, allocation.lines[index]!))
+    const rest = unattributedRefund(allocation.rest)
+    if (!rest) continue
+    unattributed.push({ ...rest, refundId, orderId: refund.orderId ?? '', totalsBasis: refund.totalsBasis, orderLines: refund.order?.lines ?? [] })
+  }
+  return { lines: rows.map((row) => ({ row, share: shares.get(row)! })), unattributed }
 }

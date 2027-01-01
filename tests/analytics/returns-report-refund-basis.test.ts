@@ -200,3 +200,29 @@ test('the report states, in its own notices, what a blank value means (o3d-iigc 
     'the mixed-basis rule is stated where the figures are read',
   )
 })
+
+async function reportWithHeaders(headers: Array<{ id: string; totalBase: Prisma.Decimal; totalsBasis: string | null; lines?: Array<{ totalBase: Prisma.Decimal }> }>) {
+  return getReturnsAnalyticsReport(
+    { dateFrom: '2026-06-01', dateTo: '2026-06-01' },
+    { client: { ...unusedClient(), salesOrderRefund: { findMany: async () => headers } }, now: () => new Date('2026-06-01T15:00:00.000Z') },
+  )
+}
+
+test('refund totals never add net and VAT-inclusive headers', async () => {
+  const mixed = await reportWithHeaders([
+    { id: 'r1', totalBase: decimal('100'), totalsBasis: 'NET' },
+    { id: 'r2', totalBase: decimal('120'), totalsBasis: 'GROSS' },
+  ])
+  assert.equal(mixed.totals.refundedTotal, 'Mixed basis')
+  assert.equal(mixed.totals.unlinedRefunded, 'Mixed basis')
+  assert.equal(mixed.totals.refundedTotalNetBasis, '100')
+  assert.equal(mixed.totals.refundedTotalGrossBasis, '120')
+
+  const net = await reportWithHeaders([{ id: 'r1', totalBase: decimal('100'), totalsBasis: 'NET' }, { id: 'r2', totalBase: decimal('5'), totalsBasis: 'NET' }])
+  assert.equal(net.totals.refundedTotal, '105')
+})
+
+test('more refund headers than the report can read are refused, not cut off', async () => {
+  const headers = Array.from({ length: 50001 }, (_, i) => ({ id: `r${i}`, totalBase: decimal('1'), totalsBasis: 'NET' }))
+  await assert.rejects(reportWithHeaders(headers), /Returns analytics source rows/)
+})
