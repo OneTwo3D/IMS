@@ -1,5 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
-import { buildProductListWhere, type ProductListFilter } from '@/lib/products/list-filter'
+import { buildProductSelectionWhere, type ProductListFilter } from '@/lib/products/list-filter'
 import { toRoundTripProduct, type ProductCsvDb } from '@/lib/products/csv-roundtrip/store'
 import type { RoundTripProduct } from '@/lib/products/csv-roundtrip/plan'
 
@@ -49,8 +49,7 @@ export async function loadSelectedProducts(
       add(await client.product.findMany({ where: { OR: [{ id: { in: chunk } }, { parentId: { in: chunk } }] }, select: SELECT }))
     }
   } else {
-    const matching: Prisma.ProductWhereInput = buildProductListWhere(selection.filter)
-    const where: Prisma.ProductWhereInput = { OR: [matching, { parent: { is: matching } }] }
+    const where: Prisma.ProductWhereInput = buildProductSelectionWhere(selection.filter)
     let after: string | null = null
     for (;;) {
       const page: Array<Record<string, unknown>> = await client.product.findMany({

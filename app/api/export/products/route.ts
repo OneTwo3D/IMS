@@ -6,6 +6,7 @@ import { requireApiAuth } from '@/lib/auth/server'
 import { hasPermission, type Permission } from '@/lib/permissions'
 import { toIsoCountryCode } from '@/lib/countries'
 import { gateLegacyExportPrices } from '@/lib/products/legacy-export-price-gate'
+import { buildProductSelectionWhere, isUnfilteredProductList, parseProductListFilter } from '@/lib/products/list-filter'
 import { loadActiveDefinitions } from '@/lib/custom-fields/values-service'
 import { loadBundleAvailability, type BundleAvailability } from '@/lib/products/bundle-availability'
 import { customFieldCsvHeader, formatCustomFieldValue } from '@/lib/custom-fields/values'
@@ -78,6 +79,11 @@ export async function GET(req: Request) {
     ]), 'products-import-template.csv')
   }
 
+  // The list's filter, read and applied exactly as "Edit by CSV" does for "all products matching the current filter". No filter: every product.
+  const filter = parseProductListFilter(Object.fromEntries(url.searchParams))
+  if (typeof filter === 'string') return new Response(filter, { status: 400 })
+  const selected = isUnfilteredProductList(filter) ? null : buildProductSelectionWhere(filter)
+
   // Active product custom fields, one `cf:<key>` column each, APPENDED LAST so every existing column keeps its place. Hidden fields are not exported.
   const customFields = await loadActiveDefinitions(db, 'PRODUCT')
   const typeById = new Map(customFields.map((f) => [f.id, f.type]))
@@ -95,7 +101,8 @@ export async function GET(req: Request) {
   const includeCostLayers = hasPermission(session.user.role, 'inventory.prices')
   const loadBatch = async (afterId: string | null) => {
     const batch = (await db.product.findMany({
-      where: afterId === null ? {} : { id: { gt: afterId } },
+      // The selection goes under AND, so nothing in it can replace the id condition that moves the export forward.
+      where: { ...(afterId === null ? {} : { id: { gt: afterId } }), ...(selected ? { AND: [selected] } : {}) },
       include: includeCostLayers ? PRODUCT_INCLUDE_WITH_COSTS : BASE_PRODUCT_INCLUDE,
       orderBy: { id: 'asc' },
       take: EXPORT_BATCH_SIZE,
