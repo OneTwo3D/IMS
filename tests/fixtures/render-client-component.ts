@@ -17,7 +17,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 // synchronous call is enough for the hooks a small client component uses. State cells persist
 // across renders, so `render()` after a `click()` shows what the operator would see next.
 //
-// This is deliberately NOT a general-purpose renderer: there is no scheduler, no effects, and
+// This is deliberately NOT a general-purpose renderer: there is no scheduler, effects run only when asked (runEffects), and
 // `pending` from useTransition is always false. It exercises event handlers and re-reads state.
 // ---------------------------------------------------------------------------
 
@@ -124,15 +124,22 @@ export type Mounted<P = unknown> = {
    * re-renders with new props.
    */
   setProps: (next: P) => void
+  /**
+   * Run the effects the latest render declared (dependencies are not compared, cleanups are not called). For a component
+   * whose rows arrive from an effect; what the effect starts (a timer, a promise) is the test's to wait for.
+   */
+  runEffects: () => void
 }
 
 export function mountClientComponent<P>(Component: (props: P) => ReactNodeish, initialProps: P): Mounted<P> {
   const cells: unknown[] = []
   const transitions: Array<Promise<unknown>> = []
   let props = initialProps
+  let effects: Array<() => unknown> = []
 
   function render(): MountedRender {
     let cursor = 0
+    effects = []
     const dispatcher: Dispatcher = {
       useState: ((initial: unknown) => {
         const index = cursor++
@@ -145,7 +152,7 @@ export function mountClientComponent<P>(Component: (props: P) => ReactNodeish, i
       // `pending` is always false: this harness has no scheduler, and the tests assert what the
       // handler DID, not the spinner it showed while doing it.
       useTransition: (() => [false, (callback: () => unknown) => { transitions.push(Promise.resolve(callback())) }]) as never,
-      useEffect: (() => {}) as never,
+      useEffect: ((effect: () => unknown) => { effects.push(effect) }) as never,
       // A mounted component is past hydration, so it reads the live snapshot.
       useSyncExternalStore: ((_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot()) as never,
       useMemo: ((factory: () => unknown) => factory()) as never,
@@ -193,5 +200,9 @@ export function mountClientComponent<P>(Component: (props: P) => ReactNodeish, i
     props = next
   }
 
-  return { render, click, select, setProps }
+  function runEffects(): void {
+    for (const effect of effects) effect()
+  }
+
+  return { render, click, select, setProps, runEffects }
 }

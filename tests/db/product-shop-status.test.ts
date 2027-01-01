@@ -333,6 +333,54 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     assert.equal((await myJobs()).at(-1)!.status, 'SUCCEEDED')
   })
 
+  await t.test('repeated shop deliveries while product sync is off leave one open job, and a later change still goes out', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'COMPONENT')
+    await drain()
+    const open = async () => (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === p.id && j.status !== 'SUCCEEDED')
+    await setting('wc_sync_product_enabled', 'false')
+    try {
+      changeByHand(p, 'publish')
+      await importShop(p)
+      await importShop(p)
+      assert.equal((await open()).length, 1, 'two deliveries, one waiting job')
+      await drain()
+      assert.equal((await open())[0]!.status, 'RETRYABLE_FAILED', 'precondition: held while sync is off')
+      await importShop(p)
+      assert.deepEqual((await open()).map((j) => [j.status, j.attempts]), [['PENDING', 0]], 'a held job is replaced too, and is due at once')
+      await setStatus(p.id, 'ACTIVE')
+      assert.equal((await open()).length, 1)
+    } finally {
+      await setting('wc_sync_product_enabled', 'true')
+    }
+    await drain()
+    assert.equal(shopStatus(p), 'publish', 'the shop already shows what Active wants')
+    assert.equal((await row(p.id)).shopHiddenByImsAt, null)
+    assert.deepEqual(await open(), [])
+    await setStatus(p.id, 'ARCHIVED')
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+  })
+
+  await t.test('a job that has failed and is being retried is not replaced by a later change', async () => {
+    await drain()
+    const p = await simple()
+    await setStatus(p.id, 'ARCHIVED')
+    shop.putAnswer = { data: null, error: 'WC API PUT error: 500 boom' }
+    try {
+      await drain()
+    } finally {
+      shop.putAnswer = null
+    }
+    await setStatus(p.id, 'ACTIVE')
+    await setStatus(p.id, 'ARCHIVED')
+    const rows = (await myJobs()).filter((j) => (j.payloadJson as { productId: string }).productId === p.id)
+    assert.deepEqual(rows.map((j) => [j.status, j.attempts]), [['RETRYABLE_FAILED', 1], ['PENDING', 0]])
+    await drain()
+    assert.equal(shopStatus(p), 'draft')
+  })
+
   await t.test('with the WooCommerce integration off nothing is claimed or sent, and the job waits', async () => {
     const p = await simple()
     await setting(PLUGIN_SETTING_KEYS.woocommerce, 'false')
@@ -774,8 +822,11 @@ test('archiving in IMS switches the product off in the shop', { skip }, async (t
     await drain()
     const p = await simple()
     await setStatus(p.id, 'ARCHIVED')
-    await setStatus(p.id, 'ACTIVE')
-    await setStatus(p.id, 'ARCHIVED')
+    // Enqueueing replaces a waiting row, so the second one is written directly (two enqueuers at once can still leave two).
+    const [first] = await jobsFor(p.id)
+    await db.integrationOutbox.create({
+      data: { connector: first!.connector, operation: first!.operation, idempotencyKey: `${first!.idempotencyKey}-twin`, payloadJson: first!.payloadJson as object, status: 'PENDING' },
+    })
     assert.equal((await jobsFor(p.id)).length, 2, 'precondition: two rows')
     const release = holdWrites()
     let finished = 0
