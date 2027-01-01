@@ -121,7 +121,9 @@ const productDelegate = {
     Object.assign(row, data)
     return { count: 1 }
   },
-  findFirst: async ({ where }: { where: { sku?: unknown } }) => findProductBySku(where?.sku),
+  findFirst: async ({ where }: { where: { sku?: unknown; id?: string; giftCard?: boolean } }) => where?.id !== undefined
+    ? state.products.find((row) => row.id === where.id && (where.giftCard === undefined || row.giftCard === where.giftCard)) ?? null
+    : findProductBySku(where?.sku),
   // Two queries: candidate rows by SKU, and (o3d-h2cz) the children of those candidates by
   // parentId. An unrecognised `where` throws rather than returning everything, so a query
   // this double does not model can never quietly answer "yes" or "no".
@@ -548,4 +550,17 @@ test('image removal: a variation clears its WooCommerce image on `image: null` o
     delete page.image
     page.images = []
   }
+})
+
+test('inbound: a variation the shop import creates takes its own copy of a gift card parent\'s mark', async () => {
+  const syncWcProductToIms = await loadSync()
+  resetState()
+  failVariationsPage = 0
+  await syncWcProductToIms(variableProduct())
+  assert.equal(findProductBySku('VAR-1')!.giftCard, undefined, 'precondition: an ordinary parent gives no mark')
+  state.products.splice(state.products.indexOf(findProductBySku('VAR-1')!), 1)
+  findProductBySku('PARENT-SKU')!.giftCard = true
+  const result = await syncWcProductToIms(variableProduct())
+  assert.equal(result.success, true, result.error)
+  assert.equal(findProductBySku('VAR-1')!.giftCard, true)
 })

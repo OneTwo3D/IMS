@@ -21,7 +21,7 @@ export default async function Page() {
 
   const dashboardData = await getDashboardData(initialPeriod, initialCompare)
 
-  const { kpi, chartData, topProducts, recentOrders, incomingPOs, periodLabel, compLabel, costFiguresVisible } = dashboardData
+  const { kpi, chartData, topProducts, topProductsUnattributed, recentOrders, incomingPOs, periodLabel, compLabel, costFiguresVisible } = dashboardData
 
   // Show onboarding banner only for admins who haven't completed or dismissed it
   let showOnboardingBanner = false
@@ -45,6 +45,7 @@ export default async function Page() {
       kpi={kpi}
       chartData={chartData}
       topProducts={topProducts}
+      topProductsUnattributed={topProductsUnattributed}
       recentOrders={recentOrders}
       incomingPOs={incomingPOs}
       periodLabel={periodLabel}

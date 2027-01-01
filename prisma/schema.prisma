@@ -922,6 +922,8 @@ model Product {
   /// WooCommerce import rather than from the variation itself. A parent whose field WooCommerce cleared clears exactly these variations.
   customsInherited String[]   @default([])
   customsDescription String?  // free-text goods description for customs paperwork
+  /// Whether the product is a gift card, so that its order lines are marked as one (lib/domain/sales/gift-card-product.ts). True: it is; false: staff said it is not; null: nobody said. Each product's own: never read from the parent.
+  giftCard        Boolean?    @map("gift_card")
   weight          Decimal?    @db.Decimal(10, 4) // kg, for landed cost by weight
   active          Boolean     @default(true)
 
@@ -3290,7 +3292,7 @@ model SalesOrderLine {
   /// Null on every goods line and on any fee line that carries no wclc marker. Identifies a fee line without
   /// inferring it from an empty SKU.
   wclcFeeKind     String?    @map("wclc_fee_kind")
-  /// Whether the line sold a gift card, from the shop's own line flag (or an operator's answer). Null: not recorded, read as an ordinary line.
+  /// Whether the line sold a gift card, from the shop's own line flag (or an operator's answer), else from the product (`Product.giftCard`) when the line was written. Null: not recorded, read as an ordinary line.
   giftCard        Boolean?   @map("gift_card")
   /// MIRRORED from the line item meta `_wc_label_customs_unit_value`: the operator-set per-unit customs value override, in the
   /// ORDER currency, exactly as WooCommerce holds it. Null when the line carries none (or an unusable one). Never recomputed.

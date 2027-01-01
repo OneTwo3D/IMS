@@ -15,7 +15,7 @@ mock.module('@/components/providers/base-currency-provider', { namedExports: { u
 mock.module('@/components/inventory/stock-flow-dialog', { namedExports: { StockFlowButton: () => null } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (entry: { level: string; description: string }) => { state.activity.push(entry) } } })
 mock.module('@/lib/auth/server', {
-  namedExports: { requireAuth: async () => ({}), requireInternalUser: async () => ({}), requirePermission: async () => {} },
+  namedExports: { requireAuth: async () => ({}), requireInternalUser: async () => ({}), requirePermission: async () => ({ user: { id: 'u', role: 'ADMIN' } }) },
 })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}, pushProductMetadata: async () => {} } })
 mock.module('@/lib/products/sku-write-lock', { namedExports: { lockProductSkusForWrite: async () => {} } })
@@ -25,7 +25,7 @@ mock.module('@/lib/db', {
       product: { findUnique: async () => ({ sku: 'P', name: 'Parent', type: 'VARIABLE' }), findMany: async () => [] },
       productOption: { findMany: async () => state.options },
       $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
-        product: { findUnique: async () => null, findMany: async () => [], create: async () => ({ id: `c${++state.created}` }) },
+        product: { findUnique: async () => null, findFirst: async () => null, findMany: async () => [], create: async () => ({ id: `c${++state.created}` }) },
         $queryRaw: async () => [{ type: 'VARIABLE' }],
       }),
     },

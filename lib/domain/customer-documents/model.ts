@@ -1,0 +1,205 @@
+/**
+ * WHAT A CUSTOMER INVOICE OR CREDIT NOTE SAYS: plain data in, every printed string out, in the order's language. Pure: no database, no settings,
+ * no clock. The figures are the caller's (those of the posted accounting entry); nothing here works VAT out. It does refuse figures that do not
+ * add up, so a document that contradicts itself is never drawn.
+ */
+import { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { countryNameIn, formatDayIn, formatMoneyIn, formatNumberIn, formatRateIn, resolveShopLanguage, translator, type ShopLanguage } from '@/lib/domain/shop-emails/locale'
+import { VAT_WORDING, type VatCase } from './vat-wording'
+
+export type DocumentParty = {
+  name: string
+  /** Street, town and postcode, line by line, without the country. */
+  addressLines?: string[]
+  /** ISO code ("DE"), printed as the reader's name for it. */
+  country?: string | null
+  vatNumber?: string | null
+}
+
+export type DocumentLine = {
+  /** A product line's own wording (already the customer's). Delivery, discount and rounding lines are named by the document. */
+  kind?: 'item' | 'delivery' | 'discount' | 'rounding'
+  description?: string
+  sku?: string | null
+  quantity?: string | null
+  /** Without VAT. */
+  unitPrice?: string | null
+  /** A fraction ("0.2"); null where the line names no rate. */
+  vatRate: string | null
+  net: string
+  vat: string
+  gross: string
+}
+
+export type CustomerDocumentInput = {
+  kind: 'invoice' | 'credit-note'
+  language: string | null | undefined
+  vatCase: VatCase
+  number: string
+  orderNumber: string
+  /** The invoice a credit note corrects. */
+  creditsInvoiceNumber?: string | null
+  /** YYYY-MM-DD */
+  issueDate: string
+  /** YYYY-MM-DD; printed where it differs from the date of issue (the tax point). */
+  supplyDate?: string | null
+  dueDate?: string | null
+  paid?: boolean
+  seller: DocumentParty & { companyNumber?: string | null; email?: string | null; footerLines: string[] }
+  buyer: DocumentParty
+  delivery?: DocumentParty | null
+  currency: string
+  lines: DocumentLine[]
+  totals: { net: string; vat: string; gross: string }
+  /** The IOSS or VOEC number, printed when given. */
+  schemeNumber?: string | null
+  /** For a UK supply in another currency: the figures in pounds and the rate (units of the document's currency per 1 GBP) of the posted entry. */
+  sterling?: { rate: string; net: string; vat: string } | null
+}
+
+export type CustomerDocumentModel = {
+  language: ShopLanguage
+  title: string
+  number: string
+  issueDate: string
+  paidLabel: string | null
+  meta: { label: string; value: string }[]
+  parties: { heading: string; name: string; lines: string[] }[]
+  columns: string[]
+  rows: string[][]
+  totals: { label: string; value: string; strong?: boolean }[]
+  sterling: { label: string; value: string }[]
+  notices: { local: string; english: string | null }[]
+  closing: string
+  footerLines: string[]
+  pageLabel: (page: number, pages: number) => string
+}
+
+const clean = (value: string | null | undefined): string => (value ?? '').trim()
+
+function sum(lines: DocumentLine[], field: 'net' | 'vat' | 'gross'): Decimal {
+  return lines.reduce((total, line) => total.add(toDecimal(line[field])), new Prisma.Decimal(0))
+}
+
+function assertAddsUp(input: CustomerDocumentInput): void {
+  for (const field of ['net', 'vat', 'gross'] as const) {
+    const lines = sum(input.lines, field)
+    if (!lines.equals(toDecimal(input.totals[field]))) throw new Error(`The lines' ${field} (${lines.toFixed()}) do not add up to the total ${field} (${input.totals[field]})`)
+  }
+  if (!toDecimal(input.totals.net).add(toDecimal(input.totals.vat)).equals(toDecimal(input.totals.gross))) {
+    throw new Error('Net and VAT do not add up to the gross total')
+  }
+}
+
+export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDocumentModel {
+  const language = resolveShopLanguage(input.language)
+  const t = translator(language)
+  const money = (amount: string | Decimal) => formatMoneyIn(amount, input.currency, language)
+  const credit = input.kind === 'credit-note'
+  const number = clean(input.number)
+  if (!number) throw new Error('A customer document needs its number')
+  if (credit && !clean(input.creditsInvoiceNumber)) throw new Error('A credit note names the invoice it corrects')
+  if (input.lines.length === 0) throw new Error('A customer document needs at least one line')
+  assertAddsUp(input)
+  const foreignUkVat = input.vatCase === 'uk' && input.currency.trim().toUpperCase() !== 'GBP' && !toDecimal(input.totals.vat).isZero()
+  if (foreignUkVat && !input.sterling) throw new Error('UK VAT charged in another currency is also stated in pounds sterling')
+
+  const party = (heading: string, who: DocumentParty, extra: string[] = []) => ({
+    heading,
+    name: who.name,
+    lines: [
+      ...(who.addressLines ?? []).map(clean).filter(Boolean),
+      ...(clean(who.country) ? [countryNameIn(who.country as string, language)] : []),
+      ...(clean(who.vatNumber) ? [t('doc.vatNumber', { number: clean(who.vatNumber) })] : []),
+      ...extra,
+    ],
+  })
+
+  const { seller } = input
+  const sellerExtra = [
+    ...(clean(seller.companyNumber) ? [t('doc.companyNumber', { number: clean(seller.companyNumber) })] : []),
+    ...(clean(input.schemeNumber) && input.vatCase === 'eu-ioss' ? [t('doc.iossNumber', { number: clean(input.schemeNumber) })] : []),
+    ...(clean(input.schemeNumber) && input.vatCase === 'no-voec' ? [t('doc.voecNumber', { number: clean(input.schemeNumber) })] : []),
+    ...(clean(seller.email) ? [clean(seller.email)] : []),
+  ]
+
+  const meta = [
+    { label: t(credit ? 'doc.creditNoteNumber' : 'doc.invoiceNumber'), value: number },
+    ...(credit ? [{ label: t('doc.creditsInvoice'), value: clean(input.creditsInvoiceNumber) }] : []),
+    { label: t('doc.orderNumber'), value: input.orderNumber },
+    { label: t(credit ? 'doc.creditNoteDate' : 'doc.issueDate'), value: formatDayIn(input.issueDate, language) },
+    ...(input.supplyDate && input.supplyDate !== input.issueDate ? [{ label: t('doc.supplyDate'), value: formatDayIn(input.supplyDate, language) }] : []),
+    ...(input.dueDate && !input.paid && !credit ? [{ label: t('doc.dueDate'), value: formatDayIn(input.dueDate, language) }] : []),
+  ]
+
+  const rows = input.lines.map((line) => {
+    const kind = line.kind ?? 'item'
+    const description = kind === 'item'
+      ? `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
+      : t(`doc.line.${kind}`)
+    return [
+      description,
+      line.quantity ? formatNumberIn(line.quantity, language) : '',
+      line.unitPrice ? money(line.unitPrice) : '',
+      line.vatRate === null ? '-' : formatRateIn(line.vatRate, language),
+      money(line.net),
+      money(line.vat),
+      money(line.gross),
+    ]
+  })
+
+  // The VAT of each rate, with the value it is on (a zero rate shows its value and that no VAT is payable).
+  const byRate = new Map<string, { net: Decimal; vat: Decimal }>()
+  for (const line of input.lines) {
+    if (line.vatRate === null) continue
+    const key = toDecimal(line.vatRate).toFixed()
+    const bucket = byRate.get(key) ?? { net: new Prisma.Decimal(0), vat: new Prisma.Decimal(0) }
+    byRate.set(key, { net: bucket.net.add(toDecimal(line.net)), vat: bucket.vat.add(toDecimal(line.vat)) })
+  }
+  const totals = [
+    { label: t('doc.total.net'), value: money(input.totals.net) },
+    ...[...byRate.entries()]
+      .sort(([a], [b]) => toDecimal(b).comparedTo(toDecimal(a)))
+      .map(([rate, bucket]) => ({ label: t('doc.total.vatAtRate', { rate: formatRateIn(rate, language), net: money(bucket.net) }), value: money(bucket.vat) })),
+    { label: t('doc.total.vat'), value: money(input.totals.vat) },
+    { label: t(credit ? 'doc.total.credit' : 'doc.total.invoice'), value: money(input.totals.gross), strong: true },
+  ]
+
+  const sterling = foreignUkVat && input.sterling
+    ? [
+        { label: t('doc.sterling.rate', { rate: formatNumberIn(toDecimal(input.sterling.rate).toDecimalPlaces(6), language), currency: input.currency }), value: '' },
+        { label: t('doc.sterling.net'), value: formatMoneyIn(input.sterling.net, 'GBP', language) },
+        { label: t('doc.sterling.vat'), value: formatMoneyIn(input.sterling.vat, 'GBP', language) },
+      ]
+    : []
+
+  const notices = input.vatCase === 'uk'
+    ? []
+    : [{ local: VAT_WORDING[input.vatCase].text[language], english: language === 'en' ? null : VAT_WORDING[input.vatCase].text.en }]
+
+  return {
+    language,
+    title: t(credit ? 'doc.title.creditNote' : 'doc.title.invoice'),
+    number,
+    issueDate: input.issueDate,
+    paidLabel: input.paid && !credit ? t('doc.paid') : null,
+    meta,
+    parties: [
+      party(t('doc.from'), seller, sellerExtra),
+      party(t('doc.billTo'), input.buyer),
+      ...(input.delivery ? [party(t('doc.deliverTo'), input.delivery)] : []),
+    ],
+    columns: [
+      t('doc.col.description'), t('doc.col.quantity'), t('doc.col.unitPrice'), t('doc.col.vatRate'),
+      t('doc.col.net'), t('doc.col.vat'), t('doc.col.gross'),
+    ],
+    rows,
+    totals,
+    sterling,
+    notices,
+    closing: t('doc.thanks'),
+    footerLines: seller.footerLines,
+    pageLabel: (page, pages) => t('doc.page', { page: String(page), pages: String(pages) }),
+  }
+}

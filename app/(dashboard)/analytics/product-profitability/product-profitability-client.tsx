@@ -11,10 +11,12 @@ import { Label } from '@/components/ui/label'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { ProductLink } from '@/components/inventory/product-link'
+import { statusSpec } from '@/lib/ui/status'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { roundDecimalString, sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import type { ProfitabilityFyFigures, ProfitabilityRow, ProfitabilitySummary } from '@/app/actions/product-profitability'
 import { buildGuardedCsv } from '@/lib/csv-escape'
@@ -38,13 +40,10 @@ type Props = {
 type Band = 'all' | 'within' | 'above' | 'below' | 'no-data'
 type SortDir = 'asc' | 'desc'
 
-const LIFECYCLE_OPTIONS = [
-  { value: 'ACTIVE', label: 'Active' },
-  { value: 'DRAFT', label: 'Draft' },
-  { value: 'EOL', label: 'End of Life' },
-  { value: 'ARCHIVED', label: 'Archived' },
-  { value: 'COMPONENT', label: 'Component' },
-] as const
+const lifecycleLabel = (status: string) => statusSpec('productLifecycle', status).label
+
+const LIFECYCLE_OPTIONS = (['ACTIVE', 'DRAFT', 'EOL', 'ARCHIVED', 'COMPONENT'] as const)
+  .map((value) => ({ value, label: lifecycleLabel(value) }))
 
 const PAGE_SIZE = 50
 
@@ -448,7 +447,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
           : r.lifecycleStatus === 'ARCHIVED' ? 'bg-gray-100 text-gray-500'
           : r.lifecycleStatus === 'COMPONENT' ? 'bg-blue-100 text-blue-700'
           : 'bg-orange-100 text-orange-700'
-        }`}>{r.lifecycleStatus}</span>
+        }`}>{lifecycleLabel(r.lifecycleStatus)}</span>
       )
       case 'totalStock': return <span className={`tabular-nums text-xs ${r.totalStock <= 0 ? 'text-destructive' : ''}`}>{r.totalStock}</span>
       case 'salesPrice': return <span className="tabular-nums text-xs font-mono">{r.salesPrice != null ? fmtBase(r.salesPrice) : '—'}</span>
@@ -632,6 +631,12 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
           Revenue and quantity include them.
         </p>
       )}
+
+      {[{ label: summary.fyLabel, rest: summary.currentFyUnattributedRefunds }, { label: summary.prevFyLabel, rest: summary.previousFyUnattributedRefunds }].map(({ label, rest }) => {
+        const money = (value: number) => (value ? formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition) : null)
+        const note = unattributedRefundNote(money(rest.net), money(rest.unconverted))
+        return note && <p key={label} className="text-xs text-orange-600" data-testid="unattributed-refund-note">{label}: {note}</p>
+      })}
 
       {[{ label: summary.fyLabel, fy: summary.currentFy }, { label: summary.prevFyLabel, fy: summary.previousFy }].map(({ label, fy }) => {
         const note = estimatedCostNote(fy.estimatedCostOrders, fy.unknownCostOrders)

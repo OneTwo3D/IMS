@@ -129,6 +129,8 @@ export const SALES_DISCOUNT_APPORTION_KEY = 'sales_order_discount_tax_apportion_
 // Literals for the same reason; tests/settings-cli.test.ts holds them equal to lib/domain/storefront-customer-email/constants.ts.
 export const STOREFRONT_EMAIL_SWITCH_KEY = 'storefront_customer_email_enabled'
 export const STOREFRONT_EMAIL_ENABLED_AT_KEY = 'storefront_customer_email_enabled_at'
+// The reader is isCustomerLanguageEnabled in lib/domain/customer-email/language-switch.ts (`=== 'true'`).
+export const CUSTOMER_LANGUAGE_SWITCH_KEY = 'customer_language_enabled'
 
 // PER-EVENT FX RATES FOR PURCHASING (o3d-hqvrp.51). The master switch, off by default; while it is off no purchase posting or valuation changes. Turning it on is
 // refused while Xero sync is on and either account the variances post to is unmapped (literals, not imports of lib/connectors/xero/settings.ts: that module
@@ -377,6 +379,7 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch(ASN_SEND_SUPPLIER_KEY, undefined, true),
   booleanSwitch(ASN_SUPPLIER_REQUIRED_KEY, [ASN_REQUIRED_NEEDS_SEND], true),
   { ...booleanSwitch(STOREFRONT_EMAIL_SWITCH_KEY), stampOnKey: STOREFRONT_EMAIL_ENABLED_AT_KEY, turnOnInterlock: 'storefront-customer-email' },
+  booleanSwitch(CUSTOMER_LANGUAGE_SWITCH_KEY),
   booleanSwitch(FIRST_LOAD_WMS_ARCHIVE_SWITCH_KEY, undefined, true),
   // ADMIN: it changes how purchase receipts and bills are valued in the LIVE ledger.
   {

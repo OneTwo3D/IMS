@@ -11,7 +11,7 @@ import { REFUND_TURNOVER_SELECT, type TurnoverBound } from '@/lib/domain/sales/c
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { orderDate, orderDateClause, refundDate, refundDateClause, type DateRange } from '@/lib/domain/sales/order-period'
-import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, splitRefund, withoutGiftCardLines } from '@/lib/domain/sales/order-figures'
+import { isDeletedProductLine, isFeeLine, isGiftCardLine, isGiftCardOnlyOrder, isGiftCardRefundLine, lineLabel, orderSplit, refundOrderFacts, allocateRefund, unattributedRefund, unattributedRefundReach, withoutGiftCardLines, type UnlinkedLineCandidate } from '@/lib/domain/sales/order-figures'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
@@ -140,6 +140,10 @@ export type SalesStatSummary = {
   totalDutyAndFees: number
   /** Gift cards sold: not sales. */
   totalGiftCards: number
+  /** Refunded money on no refund line (order-figures.ts): in no product row, so the totals are not exact. Excluding VAT. */
+  unattributedRefunds: number
+  /** As `unattributedRefunds`, for what stored figures cannot convert: on the basis it was recorded on. */
+  unattributedRefundsUnconverted: number
 }
 
 /** The picked days as a database date range; null when neither is picked. */
@@ -164,9 +168,9 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
       id: true, refundStatus: true, totalBase: true, taxBase: true, shippingBase: true, storeCreditForeign: true, storeCreditAssessment: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
       ...HISTORICAL_ORDER_MARKER_SELECT,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
+      lines: { select: { id: true, productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true, taxBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
       // o3d-iigc: the basis was not even fetched before, so the report could not have respected it.
-      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalsBasis: true, totalBase: true, totalForeign: true, lines: { select: { productId: true, qty: true, totalBase: true, totalForeign: true, salesOrderLineId: true, lineKind: true, chargedTaxForeign: true, postedTaxRate: true } } } },
     },
   })
 
@@ -212,12 +216,15 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   }
 
   let dutyAndFees = 0
+  // Refunded money on no line: `total` and `positive` are the interval's endpoints, as for the unplaced buckets above.
+  const unattributed = { net: 0, unconverted: 0, total: 0, positive: 0 }
+  const possiblyUnattributed = new Map<string, { total: number; positive: number }>()
   for (const order of orders) {
     // Goods sales excluding VAT after every discount, the order's own included (order-figures.ts).
     const split = orderSplit(order)
     dutyAndFees += Number(split.fees)
-    // A goods line whose shop product is gone has no product id: its row is keyed by name and labelled "Deleted product".
-    const rowKey = (line: { productId: string | null; sku: string | null; description: string }) =>
+    // A goods line with no product (gone from the shop, or a SKU that matches none) is keyed by name and labelled "Deleted product".
+    const rowKey = (line: UnlinkedLineCandidate & { description: string }) =>
       line.productId ?? (isDeletedProductLine(line) ? `deleted:${line.description}` : null)
     const keyByLineId = new Map(order.lines.map((line) => [line.id, rowKey(line)]))
     const orderFacts = refundOrderFacts(order)
@@ -261,17 +268,31 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // rather than a number wrong in an undisclosed direction. Quantity is basis-independent, so
     // qtyRefunded keeps netting off EVERY refund line.
     for (const refund of order.refunds) {
-      for (const rl of refund.lines) {
+      // The whole refund is converted first, then attributed line by line.
+      const allocation = allocateRefund(refund, orderFacts)
+      const rest = unattributedRefund(allocation.rest)
+      if (rest) {
+        const value = Number(rest.value)
+        const positive = Math.max(value, 0)
+        unattributed[rest.converted ? 'net' : 'unconverted'] += value
+        unattributed.total += value
+        unattributed.positive += positive
+        for (const key of unattributedRefundReach(order.lines, rowKey).keys) {
+          const possible = possiblyUnattributed.get(key) ?? { total: 0, positive: 0 }
+          possiblyUnattributed.set(key, { total: possible.total + value, positive: possible.positive + positive })
+        }
+      }
+      for (const [refundLineIndex, rl] of refund.lines.entries()) {
         const key = rl.productId ?? (rl.salesOrderLineId ? keyByLineId.get(rl.salesOrderLineId) ?? null : null)
         if (!key || isGiftCardRefundLine(rl, orderFacts)) continue
         const row = productMap.get(key)
         if (!row) continue
         row.qtyRefunded += Number(rl.qty)
-        const net = splitRefund({ totalBase: rl.totalBase, totalForeign: rl.totalForeign, totalsBasis: refund.totalsBasis, lines: [rl] }, orderFacts)
+        const share = allocation.lines[refundLineIndex]!
         // Shipping, duty or a fee is not this product's revenue.
-        if (net.goods.isZero() && net.unconverted.isZero()) continue
-        const converted = net.unconverted.isZero()
-        const value = converted ? net.goods : net.unconverted
+        if (share.part !== 'goods' || (share.amount.isZero() && share.unconverted.isZero())) continue
+        const converted = share.unconverted.isZero()
+        const value = converted ? share.amount : share.unconverted
         const amount = Number(value)
         const placement = refundLineBucket(converted ? 'NET' : refund.totalsBasis, value)
         const positive = Math.max(amount, 0)
@@ -321,9 +342,12 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // negative, so both classifiers answered `upper` — a printed "at most" about a figure that can
     // sit 120 either side of the published one.
     const rowParts = unplacedPositive.get(row.productId) ?? { gross: 0, unknown: 0 }
+    const possible = possiblyUnattributed.get(row.productId)
+    if (possible) row.refundBasisComplete = false
     const rowUnplaced = linearFigureBoundFromUnplacedCredit([
       { total: row.refundsGrossBasis, positive: rowParts.gross },
       { total: row.refundsUnknownBasis, positive: rowParts.unknown },
+      ...(possible ? [possible] : []),
     ])
     row.marginPctBound = marginFigureBound({
       netRevenue: row.netRevenue,
@@ -354,6 +378,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   }
   rows.sort((a, b) => b.netRevenue - a.netRevenue)
 
+  if (unattributed.positive !== 0 || unattributed.total !== 0) period.refundBasisComplete = false
   const m2 = (v: number) => Math.round(v * 100) / 100
   const summary: SalesStatSummary = {
     totalOrders: orders.length, totalGrossRevenue: m2(period.grossRevenue),
@@ -369,6 +394,8 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     totalQtySold: period.netQty,
     totalDutyAndFees: m2(dutyAndFees + cardOnlySplits.reduce((sum, split) => sum + Number(split.fees), 0)),
     totalGiftCards: m2(giftCardsSold),
+    unattributedRefunds: m2(unattributed.net),
+    unattributedRefundsUnconverted: m2(unattributed.unconverted),
   }
   // The whole-period margin is the same ratio over the same two quantities, so it is classified the
   // same way — from the period's own COGS and its own unplaced credit, NOT by OR-ing the rows'
@@ -377,6 +404,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   const periodUnplaced = linearFigureBoundFromUnplacedCredit([
     { total: period.refundsGrossBasis, positive: period.refundsGrossBasisPositive },
     { total: period.refundsUnknownBasis, positive: period.refundsUnknownBasisPositive },
+    { total: unattributed.total, positive: unattributed.positive },
   ])
   summary.avgMarginPctBound = marginFigureBound({
     netRevenue: period.netRevenue,
@@ -571,7 +599,7 @@ export async function getInvoiceStats(dateFrom?: string, dateTo?: string): Promi
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, invoiceNumber: true, accountingInvoiceId: true, customerName: true, salesRep: true,
       invoicedAt: true, createdAt: true, externalCreatedAt: true, status: true, totalBase: true, totalForeign: true, currency: true, paidAt: true, paymentRemovedForeign: true, paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } },
-      lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true } },
+      lines: { select: { productId: true, sku: true, description: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, qty: true, totalBase: true } },
       payments: { select: { amount: true, currency: true, paidAt: true, refundId: true, settlementRateToBase: true } },
       refunds: { where: { deletedAt: null }, select: { ...REFUND_TURNOVER_SELECT.select, refundedAt: true } },
     },

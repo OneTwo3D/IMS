@@ -219,6 +219,19 @@ the job's next run, not immediately.
 
 When a sales invoice has been posted to the accounting system, IMS queues the invoice email to the customer through the same outbox. It follows the rules above (one undelivered copy per order, retries, suppression). It is **not** queued for a **cancelled order**, and one that was queued before the cancellation is dropped as Cancelled when it comes to run, with the reason in the activity log; the invoice PDF copy is still saved. Each accounting entry queues its invoice email at most once, for good: if the accounting sync picks the same entry up again later (for example after a stalled run), even after the first copy was delivered, no second copy is queued. Pressing the email button yourself is not affected and can still send the invoice again. It is also refused for an order carrying store credit, until that is supported. The same applies to the invoice note written on the WooCommerce order.
 
+### Customer e-mails in the order's language
+
+**Settings > Sales > Customer e-mail language** (`customer_language_enabled`, or `npm run settings:set`) is **off by default**. Turn it on only once the wording has been approved.
+
+- **Off** — every e-mail is in English, as before.
+- **On** — the order confirmation, invoice, dispatch, part-shipment and delivered e-mails (sent by hand or automatically, direct and storefront orders) are written in the language of the order: English, German, French or Spanish, and English when the order has none or another one. Subject, dates, amounts, country names and a plain-text version follow. The layout is new and has no logo, and the header and footer notes of the document templates are **not** included (they exist in English only).
+- **Invoice e-mail** — an unpaid invoice states a due date, 30 days after the invoice date; a paid one states that it is paid.
+- **Confirmation figures** — items, discount, delivery and VAT are listed when they add up to the total; otherwise (and for an order with store credit) only the total is shown.
+- **Links** — only tracking pages of the listed carriers and the universal tracker are linked; a link to anywhere else is left out and the e-mail is still sent.
+- **Not changed** — the attached PDFs (English), the quotation e-mail, and every staff and supplier e-mail.
+- **Waiting e-mails** — the setting is read when an e-mail is sent, so e-mails already queued follow it. The subject listed for a queued e-mail stays the English one.
+- **Older orders** have no language until `scripts/backfill-order-language.ts` has been run; run it before turning the setting on.
+
 ### Dispatch Email (direct orders)
 
 Direct (non-storefront) sales orders can optionally email the customer a branded dispatch notification when the order ships. Storefront orders are excluded by this switch — the storefront (e.g. WooCommerce) sends its own dispatch email once IMS pushes tracking back, so customers are never emailed twice. IMS can send the e-mails for storefront orders itself once the owner moves them over (see the next section).

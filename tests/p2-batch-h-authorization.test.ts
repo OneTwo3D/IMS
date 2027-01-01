@@ -89,7 +89,7 @@ test('SEC-M13: a CSV import carrying price values is refused without inventory.p
 
 test('SEC-M13: product reads and writes are gated on inventory.prices (source wiring)', () => {
   const src = readFileSync('app/actions/products.ts', 'utf8')
-  assert.equal((src.match(/const canEditPrices = hasPermission\(session\.user\.role, 'inventory\.prices'\)/g) ?? []).length, 2)
+  assert.equal((src.match(/const canEditPrices = hasPermission\(session\.user\.role, 'inventory\.prices'\)/g) ?? []).length, 3)
   assert.equal((src.match(/const canSeePrices = hasPermission\(session\.user\.role, 'inventory\.prices'\)/g) ?? []).length, 2)
   assert.ok(!/salesPriceBase: p\.salesPriceBase\?\.toString\(\) \?\? null/.test(src), 'ungated list/detail price read')
   assert.ok(!/salesPriceBase: v\.salesPriceBase\?\.toString\(\) \?\? null/.test(src), 'ungated variant price read')

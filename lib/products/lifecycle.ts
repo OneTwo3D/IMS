@@ -78,14 +78,6 @@ export function isComponentEligibleProductStatus(status: ProductLifecycleStatus)
   return status !== 'ARCHIVED'
 }
 
-export function shouldSyncStockToWoo(status: ProductLifecycleStatus): boolean {
-  return status === 'ACTIVE' || status === 'EOL' || status === 'ARCHIVED'
-}
-
-export function shouldForceWooDraft(status: ProductLifecycleStatus): boolean {
-  return status === 'DRAFT' || status === 'ARCHIVED' || status === 'COMPONENT'
-}
-
 export function shouldForceWooZeroStock(status: ProductLifecycleStatus): boolean {
   return status === 'ARCHIVED'
 }

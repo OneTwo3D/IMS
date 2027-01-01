@@ -41,7 +41,7 @@ type ChartCostFields = {
  * visible case needs them; the restricted case overwrites them.
  */
 const TOP_PRODUCT_FIELDS = [
-  'productId', 'sku', 'name', 'netRevenue', 'refundsNetBasis', 'refundsGrossBasis', 'refundsUnknownBasis',
+  'productId', 'sku', 'name', 'netRevenue', 'refundsNetBasis', 'refundsGrossBasis', 'refundsUnknownBasis', 'refundsUnattributed',
   'refundBasisComplete', 'netRevenueBound', 'qtySold', 'qtyRefunded', 'netQty', 'marginPct', 'marginPctBound',
 ] as const
 

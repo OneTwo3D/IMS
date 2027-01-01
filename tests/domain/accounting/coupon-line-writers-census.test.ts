@@ -50,7 +50,7 @@ test('manual create, edit-created, exchange and clone lines write couponDiscount
   const sales = sources.find((s) => s.path === 'app/actions/sales.ts')!.text
   assert.ok(sales.includes('const lines = lineData.map((l) => ({ ...l, couponDiscountAmount: 0 }))'), 'createSalesOrder')
   assert.match(sales, /createSalesOrderInTx\(tx, \{[^}]*?data: \{[\s\S]*?\},\s*lines,\n/, 'createSalesOrder hands those lines to the create')
-  assert.ok(sales.includes('lineData.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0, giftCard: giftCardOf(index) }] : []))'), 'edit-created lines')
+  assert.ok(sales.includes('markedLines.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0 }] : []))'), 'edit-created lines')
   assert.ok(sales.includes('data: { orderId, ...line, couponDiscountAmount: 0, exchangeForRefundId: context.refundId }'), 'exchange lines')
   assert.match(sales, /discountAmount: l\.discountAmount,\s*couponDiscountAmount: 0,\s*taxRateId: l\.taxRateId \? \(cloneRates/, 'clone lines')
 })
@@ -59,7 +59,9 @@ test('the shared create takes the coupon part from its caller, whose line type r
   const creation = sources.find((s) => s.path === 'lib/domain/sales/order-creation.ts')!.text
   assert.match(creation, /export type NewOrderLine = Prisma\.SalesOrderLineUncheckedCreateWithoutOrderInput & \{\n\s*couponDiscountAmount: NonNullable<Prisma\.SalesOrderLineUncheckedCreateWithoutOrderInput\['couponDiscountAmount'\]>\n\}/)
   assert.match(creation, /\n  lines: NewOrderLine\[\]\n/)
-  assert.match(creation, /lines: \{ create: write\.lines \},/)
+  // The gift card mark is added by spreading the line, so the coupon part goes with it.
+  assert.match(creation, /const lines = await withProductGiftCardMark\(tx, write\.lines\)\n/)
+  assert.match(creation, /lines: \{ create: lines \},/)
   // The same for the type checker (tsc reads the tests): this stops compiling if the field becomes optional or nullable.
   const required: undefined extends NewOrderWrite['lines'][number]['couponDiscountAmount'] ? never : null extends NewOrderWrite['lines'][number]['couponDiscountAmount'] ? never : true = true
   assert.ok(required)

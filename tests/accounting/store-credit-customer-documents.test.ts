@@ -40,6 +40,7 @@ test('CENSUS 1: every file that RENDERS a PDF document is classified', () => {
     'app/api/invoice/[id]/route.ts': GUARDED('storeCreditInvoiceDocumentRefusal(creditBlock)'),
     'lib/sales-order-pdf.ts': GUARDED('orderDocumentMoney(so)'), // the ONE sales order / quote renderer (the download route, the order confirmation attachment and the quote email all call it)
     'lib/pdf.ts': EXEMPT('the createPdfDocument definition; renders nothing itself'),
+    'lib/domain/customer-documents/render.ts': EXEMPT('draws a document from figures it is given; reads no order and nothing calls it yet (the wiring must apply the refusal)'),
     'app/api/packing-slip/[id]/route.ts': EXEMPT('packing slip: lines and quantities, no money totals'),
     'app/api/packing-slips/route.ts': EXEMPT('batch packing slips (several orders in one PDF, same renderer): lines and quantities, no money totals'),
     'app/api/preview/document/route.ts': EXEMPT('template preview with sample data, not an order'),
@@ -49,7 +50,7 @@ test('CENSUS 1: every file that RENDERS a PDF document is classified', () => {
     'lib/purchase-order-pdf.ts': EXEMPT('purchase order to a supplier (shared by the route, the email and the preview): no customer, no sales order'),
     'lib/purchasing/supplier-returns-note.ts': EXEMPT('returns note to a supplier: SKUs and quantities, no prices, no customer, no sales order'),
   }
-  const found = grepFiles('createPdfDocument\\(')
+  const found = grepFiles('createPdfDocument\\(|new PDFDocument\\(')
   const guarded = Object.values(table).filter((v) => v.guarded).length
   precondition('pdf renderers', { found: found.length, guarded, exempt: found.length - guarded })
   assert.ok(found.length >= 6, 'precondition: the scan found the renderers')

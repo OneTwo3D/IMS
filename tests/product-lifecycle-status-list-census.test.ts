@@ -27,7 +27,7 @@ type Exemption = { count: number; why: string }
 /** `file | members` of a list that leaves a status out on purpose. */
 const SHORT_LISTS: Record<string, Exemption> = {
   'app/(dashboard)/analytics/product-profitability/product-profitability-client.tsx | ACTIVE,ARCHIVED,COMPONENT': { count: 1, why: 'badge colours: Draft and End of life share the fallback colour' },
-  'components/inventory/product-form.tsx | ARCHIVED,COMPONENT,DRAFT,EOL': { count: 2, why: 'what a parent forces on its variations: every status except Active' },
+  'components/inventory/product-form.tsx | ARCHIVED,COMPONENT,DRAFT,EOL': { count: 1, why: 'what a parent forces on its variations: every status except Active' },
   'lib/connectors/xero/accounts.ts | ACTIVE,ARCHIVED': { count: 1, why: 'the status of an account in the accounting system, not of a product' },
   'lib/connectors/xero/tax-rate-list.ts | ACTIVE,ARCHIVED': { count: 1, why: 'the status of a tax rate in the accounting system, not of a product' },
   'lib/connectors/xero/tax-rates.ts | ACTIVE,ARCHIVED': { count: 3, why: 'the status of a tax rate in the accounting system, not of a product' },
@@ -50,8 +50,7 @@ const SHORT_LISTS: Record<string, Exemption> = {
   'lib/products/lifecycle.ts | ACTIVE,EOL': { count: 2, why: 'sellable: a Draft and a Component are never sold' },
   'lib/products/lifecycle.ts | ACTIVE,COMPONENT,DRAFT': { count: 4, why: 'purchasable and reordered: not End of life or Archived' },
   'lib/products/lifecycle.ts | ACTIVE,COMPONENT,DRAFT,EOL': { count: 2, why: 'in operation and usable in kits: everything but Archived' },
-  'lib/products/lifecycle.ts | ACTIVE,ARCHIVED,EOL': { count: 1, why: 'stock sync as before: Draft, and so Component, are not in it' },
-  'lib/products/lifecycle.ts | ARCHIVED,COMPONENT,DRAFT': { count: 3, why: 'kept as drafts in the shop, and the own statuses that stand in the way of the webshop: Active and End of life do neither' },
+  'lib/products/lifecycle.ts | ARCHIVED,COMPONENT,DRAFT': { count: 2, why: 'the own statuses that stand in the way of the webshop: Active and End of life do neither' },
   'lib/products/lifecycle.ts | ARCHIVED,COMPONENT,EOL': { count: 1, why: 'the statuses the shop never changes; Draft and Active follow the shop' },
   'lib/products/lifecycle.ts | ACTIVE,COMPONENT': { count: 1, why: 'the dashboard stock alerts' },
   'lib/domain/product-master/editor.ts | ARCHIVED,COMPONENT,DRAFT': { count: 2, why: 'the own statuses that stop the webshop selling a variation shown as sellable' },
@@ -60,6 +59,7 @@ const SHORT_LISTS: Record<string, Exemption> = {
   'lib/products/picker-search.ts | ACTIVE,DRAFT,EOL': { count: 1, why: 'the successor of a discontinued product is one customers are sent to: never a Component' },
   'lib/products/picker-search.ts | ACTIVE,EOL': { count: 2, why: 'sales orders and exchanges: a Draft and a Component are never sold' },
   'lib/products/shop-status.ts | ACTIVE,ARCHIVED,COMPONENT': { count: 1, why: 'the statuses that write to the shop: Draft and End of life send nothing' },
+  'lib/products/shop-status.ts | ARCHIVED,COMPONENT': { count: 1, why: 'the statuses whose publication in the shop is undone: the two that switch a product off' },
   'scripts/lib/component-suggestions.ts | ACTIVE,ARCHIVED,COMPONENT,DRAFT': { count: 1, why: 'the suggestion query: Draft or a parent not Active, never already Archived or Component; End of life is not asked about' },
 }
 

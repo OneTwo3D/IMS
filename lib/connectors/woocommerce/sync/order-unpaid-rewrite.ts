@@ -35,6 +35,7 @@ import { deriveWarrantyStamp, orderHasWarrantyCoupon, readWarrantySettings } fro
 import { heldSalesInvoiceQueueWhere } from './held-sales-invoice'
 import type { MappedLine } from './field-mapping'
 import type { WcFullOrder } from './types'
+import { withProductGiftCardMark } from '@/lib/domain/sales/gift-card-product'
 
 export const WC_ORDER_AMENDMENT_UNPAID_REWRITE_SETTING = 'wc_order_amendment_unpaid_rewrite_enabled'
 
@@ -446,12 +447,13 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
       const productChangedIds = plan.lines.update.filter((l) => l.productChanged).map((l) => l.lineId)
       if (productChangedIds.length > 0) await recordPegsRemovedWithLines(tx, { salesOrderLineIds: productChangedIds }, null, { labelOverride: 'the product on the sales order line was changed in WooCommerce (the line stays, its pegs were for the old product)' })
       for (const { lineId, productChanged, data } of plan.lines.update) {
-        await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...data, ...(productChanged ? { fulfillmentRequirements: Prisma.DbNull, giftCard: data.giftCard ?? null } : {}) } })
+        const [marked] = productChanged ? await withProductGiftCardMark(tx, [data]) : [data]
+        await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...data, ...(productChanged ? { fulfillmentRequirements: Prisma.DbNull, giftCard: marked!.giftCard ?? null } : {}) } })
       }
       // An ordinary Prisma update: `updatedAt` moves, which is what makes the order an amend candidate of the warehouse push sweep.
       await tx.salesOrder.update({
         where: { id: orderId },
-        data: { ...plan.order, ...(language ? { language } : {}), lines: { create: plan.lines.create } },
+        data: { ...plan.order, ...(language ? { language } : {}), lines: { create: await withProductGiftCardMark(tx, plan.lines.create) } },
       })
       await restageReturnCasesOfOrder(tx, orderId, { code: 'order_edited', now: new Date() }, { onlyIfChanged: true })
       if (current.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id: orderId, status: 'ALLOCATED' }, data: { status: 'PROCESSING' } })

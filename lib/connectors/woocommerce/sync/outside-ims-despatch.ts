@@ -195,8 +195,24 @@ async function hasOpenRefusal(orderId: string): Promise<boolean> {
 }
 
 /**
+ * A row the retry gave up on because the order had no lines, on an order that has lines now: nothing else brings it back (the retry leaves a given-up
+ * row alone), so a further delivery of the completion does. It gets fresh retry limits, like any new owed despatch. Booking twice is not possible: a
+ * shipped order is no longer PROCESSING / ALLOCATED, and the completion flow does not allocate or ship what it already has.
+ */
+async function reviveGivenUpOrderThatHasLines(orderId: string): Promise<boolean> {
+  const row = await db.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: orderId }, select: { id: true, payload: true } })
+  const payload = row?.payload as RetryPayload | null
+  if (!row || payload?.terminal !== true || payload.refusal !== 'order_has_no_lines') return false
+  if ((await db.salesOrderLine.count({ where: { orderId } })) === 0) return false
+  await mergeRowPayload(row.id, orderId, { firstRefusedAt: new Date().toISOString(), retryAttempts: 0, retryChecks: 0 }, ['terminal', 'nextAttemptAt', 'stockSignature', 'lastRealAttemptAt'],
+    'The order has lines now and the store sent its completion again, so IMS is booking the despatch.')
+  return true
+}
+
+/**
  * Runs AFTER the whole import. An order that carries `outsideImsFulfilmentAt`, still sits in PROCESSING / ALLOCATED, was completed at or after the
- * opening-stock instant and has no open refusal row (an owed or refused booking is the retry job's, not every delivery's) is booked here. Always
+ * opening-stock instant and has no open refusal row (an owed or refused booking is the retry job's, not every delivery's; the exception is
+ * {@link reviveGivenUpOrderThatHasLines}) is booked here. Always
  * answers as the import did, so an owed booking never holds the order sweep's cursor.
  */
 export async function bookOutsideImsDespatchIfOwed<T extends { success: boolean; orderId?: string; error?: string }>(result: T, wcOrder: WcFullOrder): Promise<T | { success: false; orderId: string; error: string }> {
@@ -207,7 +223,7 @@ export async function bookOutsideImsDespatchIfOwed<T extends { success: boolean;
     if (!order?.outsideImsFulfilmentAt || (order.status !== 'PROCESSING' && order.status !== 'ALLOCATED')) return result
     const reading = await readWcOrderStatus(wcOrder.status)
     if (!firstSeenOutsideIms(reading, wcOrder, await readOpeningStockCutoffIfNeeded(reading, wcOrder)).despatched) return result
-    if (await hasOpenRefusal(orderId)) return result
+    if (await hasOpenRefusal(orderId) && !(await reviveGivenUpOrderThatHasLines(orderId))) return result
     await bookOutsideImsDespatch(orderId, wcOrder)
     return result
   } catch (error) {
@@ -267,9 +283,13 @@ export async function retryOwedOutsideImsDespatches(
     let lastRealAttemptAt = payload.lastRealAttemptAt
     // A parked row is an OPERATOR item, never terminal: it is re-read on the daily schedule so a store that completes the order again is noticed.
     if (!parked && (attempts >= OUTSIDE_IMS_DESPATCH_MAX_ATTEMPTS || ageMs > OUTSIDE_IMS_DESPATCH_MAX_AGE_MS)) {
+      // An order without lines is retried too, so that it is booked if lines appear; if none did, stock is not what is missing.
+      const noLines = (await db.salesOrderLine.count({ where: { orderId } })) === 0
       await mergeRowPayload(row.id, orderId, { terminal: true }, [],
-        `Gave up retrying this despatch after ${attempts} attempt(s) / ${Math.round(ageMs / 86_400_000)} day(s): IMS still has no stock to consume for an order that was first seen already completed. Receive the stock and ship the order by hand, or cancel it.`)
-      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_import_first_seen_despatch_gave_up', tag: 'sync', level: 'WARNING', resolveUser: false, description: 'IMS gave up retrying the despatch of an order first seen already completed; it stays listed under Sync > Exceptions.' })
+        `Gave up retrying this despatch after ${attempts} attempt(s) / ${Math.round(ageMs / 86_400_000)} day(s): ` + (noLines
+          ? 'the order has no lines in IMS, so there is nothing to despatch (it was first seen already completed). Add the lines with Edit order on the order page, then update the order in the store to send the completion again (or fulfil it in IMS). If the order should not exist, cancel it.'
+          : 'IMS still has no stock to consume for an order that was first seen already completed. Receive the stock and ship the order by hand, or cancel it.'))
+      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_import_first_seen_despatch_gave_up', tag: 'sync', level: 'WARNING', resolveUser: false, description: `IMS gave up retrying the despatch of an order first seen already completed${noLines ? ', which has no lines' : ''}; it stays listed under Sync > Exceptions.` })
       result.terminal++
       continue
     }

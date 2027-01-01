@@ -5,6 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
+import { StatusBadge } from '@/components/ui/status-badge'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import {
   getStockCountProductCategories,
@@ -87,9 +88,9 @@ export function ProductPickerDialog({
           <div className="flex flex-wrap gap-2">
             <Input className="flex-1 min-w-48" placeholder="Search by product name or SKU" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search products" />
             <Select value={state} onChange={(e) => setState(e.target.value as ProductStateFilter)} className="w-40" aria-label="Product state">
-              <option value="OPERATIONAL">Active products</option>
-              <option value="ARCHIVED">Archived products</option>
-              <option value="ALL">Active and archived</option>
+              <option value="OPERATIONAL">All except archived</option>
+              <option value="ARCHIVED">Archived only</option>
+              <option value="ALL">All, archived included</option>
             </Select>
             <Select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className="w-44" aria-label="Category">
               <option value="">All categories</option>
@@ -129,7 +130,7 @@ export function ProductPickerDialog({
                     <td className="px-3 py-1">
                       <span className="font-semibold break-words">{r.name}</span>
                       {r.inCount && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Already on this count</span>}
-                      {r.lifecycleStatus === 'ARCHIVED' && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Archived</span>}
+                      {r.lifecycleStatus !== 'ACTIVE' && <StatusBadge domain="productLifecycle" status={r.lifecycleStatus} size="sm" className="ml-2" />}
                     </td>
                     <td className="px-3 py-1 font-mono text-xs">{r.sku}</td>
                     <td className="px-3 py-1 text-xs text-muted-foreground">{r.categoryName ?? '—'}</td>

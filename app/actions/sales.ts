@@ -183,6 +183,7 @@ import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { rebuildableInvoiceRows, INVOICE_REBUILD_ROWS_WHERE } from '@/lib/domain/sales/invoice-rebuild'
 import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
 import { refundedGiftCardAccount } from '@/lib/domain/accounting/gift-card-sold-account'
+import { withProductGiftCardMark } from '@/lib/domain/sales/gift-card-product'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, SalesInvoiceGiftCardError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -2052,15 +2053,12 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
       // A rewritten draft replaces rows: what each new one stands for keeps its gift-card flag (a continued row keeps its column).
       const stoodFor = matchContinuedOrderLines(existingLines, input.lines)
-      // A line that stands for no stored one (a second line of a product added in the form) is a card line where a line of its product on this order is one.
+      // What a line stands for says first, then another card line of its product on this order (a second line added in the form); where neither says, the product does.
       const cardProducts = new Set(existingLines.flatMap((l) => (l.giftCard === true && l.productId ? [l.productId] : [])))
+      const marked = await withProductGiftCardMark(tx, lineData.map((l, index) => ({ ...l, giftCard: existingLines.find((e) => e.id === stoodFor[index])?.giftCard ?? (cardProducts.has(l.productId!) ? true : null) })))
       // Otherwise an added line is goods (false); not recorded (null) only where it stands for, or joins, a line that was never recorded.
       const unrecorded = new Set(existingLines.flatMap((l) => (l.giftCard === null && l.productId ? [l.productId] : [])))
-      const giftCardOf = (index: number) => {
-        const productId = lineData[index]!.productId!
-        const stored = existingLines.find((l) => l.id === stoodFor[index])
-        return stored?.giftCard ?? (cardProducts.has(productId) ? true : stored || unrecorded.has(productId) ? null : false)
-      }
+      const markedLines = marked.map((l, index) => ({ ...l, giftCard: l.giftCard ?? (existingLines.some((e) => e.id === stoodFor[index]) || unrecorded.has(l.productId!) ? null : false) }))
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
         if (lineId !== null) {
@@ -2072,7 +2070,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           const stillWarranty = warrantyStampAfterEdit({ wasWarranty: previous?.warrantyReplacement === true, qty: Number(data.qty), unitPriceForeign: Number(data.unitPriceForeign), discountAmount: Number(data.discountAmount ?? 0), couponDiscountAmount: Number(couponDiscountAmount ?? previous?.couponDiscountAmount ?? 0) })
           const stamp = previous?.warrantyReplacement === true && !stillWarranty ? { warrantyReplacement: false } : {}
           // A continued DRAFT line is left as a freshly written one would be.
-          const rewritten = isDraft ? { fulfillmentRequirements: Prisma.DbNull, warrantyReplacement: false, wcCustomsUnitValue: null, externalLineItemId: null } : null
+          const rewritten = isDraft ? { fulfillmentRequirements: Prisma.DbNull, warrantyReplacement: false, wcCustomsUnitValue: null, externalLineItemId: null, ...(previous?.giftCard == null && markedLines[index]!.giftCard === true ? { giftCard: true } : {}) } : null
           // The customer's own wording (kept beside the English text) stays only while the line's text and product do.
           const wording = previous?.customerDescription && carriedCustomerWording([previous], data) === null ? { customerDescription: null } : {}
           await tx.salesOrderLine.update({ where: { id: lineId }, data: rewritten ? { ...rewritten, ...data, ...wording, couponDiscountAmount: 0 } : { ...(couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount }), ...stamp, ...wording } })
@@ -2094,7 +2092,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           ...(current._count.shoppingLinks > 0 && !isDraft && current.wcLineBaseline === null
             ? { wcLineBaseline: { totalForeign: Number(current.totalForeign), lines: existingLines.filter((l) => l.externalLineItemId !== null).map((l) => ({ externalLineItemId: l.externalLineItemId, qty: Number(l.qty), sku: l.sku })), wcLines: wcLinesAtEdit(current.wcSeenLines, existingLines) } as Prisma.InputJsonValue }
             : {}),
-          lines: { create: lineData.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0, giftCard: giftCardOf(index) }] : [])) },
+          lines: { create: markedLines.map((l) => withCarriedWording(existingLines, l)).flatMap((l, index) => (continued[index] === null ? [{ ...l, couponDiscountAmount: 0 }] : [])) },
         },
       })
 
@@ -3944,7 +3942,7 @@ function buildReturnExchangeHook(args: {
       const existingLines = shopLinked && current.wcLineBaseline === null
         ? await tx.salesOrderLine.findMany({ where: { orderId }, select: { externalLineItemId: true, qty: true, sku: true } })
         : []
-      for (const line of lineData) {
+      for (const line of await withProductGiftCardMark(tx, lineData)) {
         await tx.salesOrderLine.create({ data: { orderId, ...line, couponDiscountAmount: 0, exchangeForRefundId: context.refundId } })
       }
       // The totals move by exactly what the lines add (no shipping, fee or discount is in them), in both currencies.
@@ -5460,6 +5458,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId))
     // A clone is numbered like any manual order. It has always started from "SO-" whatever the configured prefix, so the default keeps doing that; a pattern set in Settings applies to it like to every other manual order.
     const giftCardStamp = clonedGiftCardStamp(so.euVatRegimeBasis)
+    const clonedLines = await withProductGiftCardMark(tx, so.lines)
     return tx.salesOrder.create({
       data: {
         orderNumber: ref,
@@ -5495,7 +5494,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         notes: so.notes,
         internalNotes: so.internalNotes,
         lines: {
-          create: so.lines.map((l) => ({
+          create: clonedLines.map((l) => ({
             productId: l.productId,
             sku: l.sku,
             description: l.description,

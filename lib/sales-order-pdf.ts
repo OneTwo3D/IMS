@@ -56,6 +56,8 @@ export type SalesOrderPdfSource = {
   notes: string | null
   createdAt: Date
   invoicePdfPath?: string | null
+  /** The order's language, for the e-mail the document goes with; the document itself is English. */
+  language?: string | null
   /** Set for a quotation: the last day the prices stand (the DATE column). */
   quoteValidUntil?: Date | null
   lines: {

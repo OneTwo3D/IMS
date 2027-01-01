@@ -7,6 +7,7 @@ import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { claimDocumentNumber } from '@/lib/domain/numbering/mint'
+import { withProductGiftCardMark } from '@/lib/domain/sales/gift-card-product'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
 import { lockOrderNamedTaxRate, resolveLinesTaxRates } from '@/lib/tax/writable-tax-rate'
@@ -62,6 +63,8 @@ export async function createSalesOrderInTx<S extends Prisma.SalesOrderSelect>(
   await lockOrderNamedTaxRate(tx, write.taxRateName, { lineRateIds: write.lines.map((l) => l.taxRateId), allowMissing: write.allowMissingTaxRate })
   // A supplied rate id that a tax re-key retired is resolved to its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts), under the row share lock the apply waits on.
   await resolveLinesTaxRates(tx, write.lines)
+  // A line that does not say whether it sold a gift card takes its product's mark (lib/domain/sales/gift-card-product.ts). After the line above, which writes on the objects given.
+  const lines = await withProductGiftCardMark(tx, write.lines)
   // An erased customer is never linked to a new order (lock + re-read; see lib/domain/erasure/customer-link.ts).
   await lockCustomerForOrderLink(tx, write.customerId)
   return tx.salesOrder.create({
@@ -72,7 +75,7 @@ export async function createSalesOrderInTx<S extends Prisma.SalesOrderSelect>(
       orderNumber,
       customerId: write.customerId,
       taxRateName: write.taxRateName,
-      lines: { create: write.lines },
+      lines: { create: lines },
     },
     // The id is always read: the invoice below is queued for it.
     select: { ...select, id: true } as Prisma.SalesOrderSelect & { id: true },

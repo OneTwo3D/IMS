@@ -32,6 +32,7 @@ let READER: Record<string, unknown> = {}
 const STATIC_DB: Record<string, unknown> = {
   cogsEntry: { findMany: cogsFindMany },
   salesOrder: { findMany: async () => [] },
+  salesOrderRefund: { findMany: async () => [] },
   salesOrderRefundLine: { findMany: async () => [] },
   shipmentLine: { findMany: async () => [] },
   product: { findMany: async () => [PRODUCT] },

@@ -200,3 +200,37 @@ test('the report states, in its own notices, what a blank value means (o3d-iigc 
     'the mixed-basis rule is stated where the figures are read',
   )
 })
+
+async function reportWithHeaders(headers: Array<{ id: string; totalBase: Prisma.Decimal; totalsBasis: string | null; lines?: Array<{ totalBase: Prisma.Decimal }> }>) {
+  return getReturnsAnalyticsReport(
+    { dateFrom: '2026-06-01', dateTo: '2026-06-01' },
+    { client: { ...unusedClient(), salesOrderRefund: { findMany: async () => headers } }, now: () => new Date('2026-06-01T15:00:00.000Z') },
+  )
+}
+
+test('refund totals never add net and VAT-inclusive headers', async () => {
+  const mixed = await reportWithHeaders([
+    { id: 'r1', totalBase: decimal('100'), totalsBasis: 'NET' },
+    { id: 'r2', totalBase: decimal('120'), totalsBasis: 'GROSS' },
+  ])
+  assert.equal(mixed.totals.refundedTotal, 'Mixed basis')
+  assert.equal(mixed.totals.unlinedRefunded, 'Mixed basis')
+  assert.equal(mixed.totals.refundedTotalNetBasis, '100')
+  assert.equal(mixed.totals.refundedTotalGrossBasis, '120')
+
+  const net = await reportWithHeaders([{ id: 'r1', totalBase: decimal('100'), totalsBasis: 'NET' }, { id: 'r2', totalBase: decimal('5'), totalsBasis: 'NET' }])
+  assert.equal(net.totals.refundedTotal, '105')
+})
+
+test('more refund headers than the report can read are refused, not cut off', async () => {
+  const headers = Array.from({ length: 50001 }, (_, i) => ({ id: `r${i}`, totalBase: decimal('1'), totalsBasis: 'NET' }))
+  await assert.rejects(reportWithHeaders(headers), /Returns analytics source rows/)
+})
+
+test('a gift card refunded on a line with no link to its sales line is not a return of goods', async () => {
+  const card = refundLine({ productId: 'gift', sku: 'GIFT', refundId: 'r1', totalsBasis: 'NET', qty: '1', totalBase: '25' })
+  card.refund.order.lines = [{ id: 'l1', productId: 'gift', giftCard: true, qty: decimal('1') } as never]
+  const widget = refundLine({ productId: 'p1', sku: 'SKU-1', refundId: 'r2', totalsBasis: 'NET', qty: '1', totalBase: '100' })
+  const result = await report([card, widget], [{ productId: 'p1', qty: '10' }])
+  assert.deepEqual(result.rows.map((row) => row.productId), ['p1'])
+})

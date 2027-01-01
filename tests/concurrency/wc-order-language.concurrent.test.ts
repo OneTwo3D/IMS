@@ -189,7 +189,7 @@ test('a German order refunded by line and by fee: both refund lines name the ord
   )
 })
 
-test('the language backfill translates a stored order once, keeps updatedAt, and skips an invoiced one', { skip }, async (t) => {
+test('the language backfill translates a stored order once, keeps updatedAt, and gives an invoiced one its language alone', { skip }, async (t) => {
   const db = await loadDb()
   const { planOrderLanguageBackfill, applyOrderLanguageBackfill } = await import('@/lib/connectors/woocommerce/sync/order-language-backfill')
   const w = await world(t, db)
@@ -211,16 +211,46 @@ test('the language backfill translates a stored order once, keeps updatedAt, and
   const mine = new Set(before.map((o) => o.id))
   const planned = await planOrderLanguageBackfill(read)
   const plans = planned.plans.filter((p) => mine.has(p.orderId))
-  assert.deepEqual(plans.map((p) => p.orderId), [before[0]!.id])
-  assert.match(planned.skipped.find((s) => s.orderId === before[1]!.id)!.reason, /accounting invoice/)
+  assert.deepEqual(plans.map((p) => [p.orderId, p.lines.length]).sort(), [[before[0]!.id, 1], [before[1]!.id, 0]].sort())
+  assert.match(planned.skipped.find((s) => s.orderId === before[1]!.id)!.reason, /accounting invoice.*only the language is written/)
   assert.deepEqual(texts((await orderOf(db, ids[0]!)).lines), [[stored, null]], 'planning writes nothing')
 
-  assert.deepEqual(await applyOrderLanguageBackfill(plans), { orders: 1, lines: 1, skipped: [] })
+  assert.deepEqual(await applyOrderLanguageBackfill(plans), { orders: 2, lines: 1, skipped: [] })
   const after = await orderOf(db, ids[0]!)
   assert.equal(after.language, 'de')
   assert.deepEqual(texts(after.lines), [['Toolhead board - 2-pin, Black', 'Werkzeugkopfplatine – 2-pin, Schwarz']])
   assert.equal(after.updatedAt.getTime(), before[0]!.updatedAt.getTime())
-  assert.deepEqual(texts((await orderOf(db, ids[1]!)).lines), [[stored, null]])
+  const held = await orderOf(db, ids[1]!)
+  assert.deepEqual(texts(held.lines), [[stored, null]])
+  assert.equal(held.language, 'de')
+  assert.equal(held.updatedAt.getTime(), before[1]!.updatedAt.getTime())
+})
+
+test('the language backfill writes the language alone when the text became held after planning', { skip }, async (t) => {
+  const db = await loadDb()
+  const { planOrderLanguageBackfill, applyOrderLanguageBackfill } = await import('@/lib/connectors/woocommerce/sync/order-language-backfill')
+  const w = await world(t, db)
+  const externalId = newExternalId()
+  w.externalIds.push(externalId)
+  const stored = 'Werkzeugkopfplatine &#8211; 2-pin, Schwarz'
+  await db.salesOrder.create({
+    data: {
+      status: 'PROCESSING', currency: 'GBP', subtotalForeign: 10, totalForeign: 10, subtotalBase: 10, totalBase: 10,
+      shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: String(externalId) } },
+      lines: { create: [{ productId: w.product.id, externalLineItemId: 1, description: stored, sku: w.product.sku, qty: 1, unitPriceForeign: 10, unitPriceBase: 10, totalForeign: 10, totalBase: 10 }] },
+    },
+  })
+  const before = await orderOf(db, externalId)
+  const read = async () => ({ data: [{ id: externalId, lang: 'de_DE', line_items: [{ id: 1, name: stored }] }] })
+  const plans = (await planOrderLanguageBackfill(read)).plans.filter((p) => p.orderId === before.id)
+  assert.equal(plans[0]!.lines.length, 1)
+  await db.salesOrder.update({ where: { id: before.id }, data: { accountingInvoiceId: `inv-${externalId}` } })
+  const result = await applyOrderLanguageBackfill(plans)
+  assert.deepEqual([result.orders, result.lines], [1, 0])
+  assert.match(result.skipped[0]!.reason, /only the language was written/)
+  const after = await orderOf(db, externalId)
+  assert.equal(after.language, 'de')
+  assert.deepEqual(texts(after.lines), [[stored, null]])
 })
 
 test('the language backfill writes nothing of an order with a line changed after planning, and the next run does it', { skip }, async (t) => {

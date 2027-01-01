@@ -12,6 +12,7 @@ import { ProductType, type Prisma, type ProductLifecycleStatus } from '@/app/gen
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
+import { giftCardMarkForNewVariation, UNMARKED_GIFT_CARD_VARIATION } from '@/lib/domain/sales/gift-card-product'
 import { applyCustomFieldValues, loadActiveDefinitions } from '@/lib/custom-fields/values-service'
 import { CUSTOM_FIELD_CSV_PREFIX, parseCustomFieldValue } from '@/lib/custom-fields/values'
 import {
@@ -333,9 +334,12 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   // Whether variations that follow a changed parent are queued for the warehouse: the system import always, a person
   // only with the sync permission.
   let warehouseSync = system?.systemImportToken === SYSTEM_IMPORT
+  // Who may set the Gift card mark, which a new variation copies from a gift card parent: as on the product form, the price permission (or the system import).
+  let mayMarkGiftCards = system?.systemImportToken === SYSTEM_IMPORT
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     const session = await requirePermission('inventory.edit')
     warehouseSync = hasPermission(session.user.role, 'sync')
+    mayMarkGiftCards = hasPermission(session.user.role, 'inventory.prices')
     if (!hasPermission(session.user.role, 'inventory.prices') && rows.some((r) => hasCsvValue(
       r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive', 'soldFree', 'soldfree',
     ))) {
@@ -928,6 +932,8 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
           continue
         }
 
+        let giftCardLeftUnmarked = false
+        if (preview) giftCardLeftUnmarked = (await giftCardMarkForNewVariation(db, structureValidation.normalizedParentId, mayMarkGiftCards)).unmarked
         const created = preview
           ? {
               id: `preview-product:${sku}`,
@@ -986,9 +992,12 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               const createCategoryId = await resolveImportedCategoryId(categoryName, tx)
               // The category before the parent row, as in every writer of both.
               await lockTargetCategories(tx, [createCategoryId])
+              const parentMark = await giftCardMarkForNewVariation(tx, structureValidation.normalizedParentId, mayMarkGiftCards)
+              giftCardLeftUnmarked = parentMark.unmarked
               const row = await tx.product.create({
                 data: {
                   ...createData,
+                  ...parentMark.data,
                   categoryId: createCategoryId,
                   parentId: structureValidation.normalizedParentId,
                   ...await lifecycleFieldsFor(tx, structureValidation.normalizedParentId, lifecycleStatus),
@@ -1035,6 +1044,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
           lifecycleStatus: created.lifecycleStatus,
           ownLifecycleStatus: created.ownLifecycleStatus,
         })
+        if (giftCardLeftUnmarked) result.errors.push(`Row ${lineNum} (${sku}): ${UNMARKED_GIFT_CARD_VARIATION}`)
         // bhdm.7: a nonblank origin that did not resolve to a valid country is imported as unset + warned.
         if (csvOriginRaw && !csvOriginIso) {
           result.errors.push(`Row ${lineNum} (${sku}): unrecognised countryOfOrigin "${csvOriginRaw}" — imported without an origin`)

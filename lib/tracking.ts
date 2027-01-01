@@ -35,10 +35,16 @@ export const CARRIER_TRACKING_URLS: Record<string, string> = {
   'Collect+': 'https://www.collectplus.co.uk/track/',
 }
 
+/** The universal tracker used for a carrier not listed above. */
+export const UNIVERSAL_TRACKING_URL = 'https://t.17track.net/en#nums='
+
+/** The hosts a tracking link built here can point to. A customer e-mail allows no other (beside the shop's own). */
+export const TRACKING_LINK_HOSTS: readonly string[] = [...new Set([...Object.values(CARRIER_TRACKING_URLS), UNIVERSAL_TRACKING_URL].map((url) => new URL(url).host))]
+
 export function getTrackingUrl(carrier: string | null, trackingNumber: string): string | null {
   if (!carrier || !trackingNumber) return null
   const baseUrl = CARRIER_TRACKING_URLS[carrier]
   if (baseUrl) return baseUrl + encodeURIComponent(trackingNumber)
   // Fallback: try 17track universal tracker
-  return `https://t.17track.net/en#nums=${encodeURIComponent(trackingNumber)}`
+  return UNIVERSAL_TRACKING_URL + encodeURIComponent(trackingNumber)
 }

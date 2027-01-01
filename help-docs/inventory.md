@@ -311,6 +311,16 @@ start and are unaffected; the editor lists them so you know the change will not 
 A product that appears in sales and purchase orders but is not tracked in stock. Use this for services, digital goods, or miscellaneous charges. To change it to or from Simple, see [Product Type Changes](#product-type-changes).
 
 
+## Gift Card Products
+
+The **Gift card** box on the product form says that the product is a gift card. Selling a gift card is not a sale: the money is owed to whoever holds the card. So every new order line for such a product is marked as a gift card, however the line is made (a new order, an order edit, a clone, a CSV order import, an exchange replacement or a WooCommerce import), and its sale posts to the gift card liability account with **No VAT** instead of Sales (see *Gift cards sold* in the Xero sync help). Choose a No VAT rate for such a line: a gift card line that carries VAT is not posted at all.
+
+- **Who can change it.** Users with the price permission (Admin, Manager, Finance), like the tax category. For other users a change to the box is not saved.
+- **How it gets ticked without you.** A WooCommerce order line that the shop flags as a gift card ticks the box on its product, unless someone here has unticked it. Products that had already sold such a line were ticked when this was introduced.
+- **Variations.** Each variation has its own box; nothing is read from the parent. Changing the box on a variable product changes all its variations. A variation added afterwards takes the parent's tick when the WooCommerce product sync creates it, or when a user with the price permission creates it (on the product form, with variant generation or by CSV import). For a user without the permission it is created unmarked, and the CSV import's row notes and the activity log say so: have someone tick it. Moving a product under another parent never changes its box.
+- **History is not rewritten.** Unticking or ticking the box changes no line that already says whether it is a gift card, and nothing already posted. A line on a confirmed order that says nothing stays as it is; editing a draft order marks its unmarked gift card lines.
+- **A line the shop says is not a gift card** stays an ordinary line, whatever the product says.
+
 ## Product Detail Page
 
 Click any product to open its detail page. From here you can:
@@ -592,14 +602,16 @@ This is the only way IMS changes a status in the shop. The **IMS to WooCommerce*
 | **End of life** or **Draft** | nothing |
 | Back to **Active** | **published** again, but only if IMS itself had switched it off |
 
-- A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on (except that a published Component is switched off again).
-- A **Component** that the shop shows as published again is switched off again. (An archived product you publish in the shop by hand stays published.)
+- A product you set to draft (or a variation you set to private) in the shop by hand stays that way. If you change the status in the shop after IMS switched a product off, IMS leaves your choice alone from then on (except that a published Archived product or Component is switched off again).
+- An **Archived** product or a **Component** that the shop shows as published again (somebody published it by hand, or another plugin did) is switched off again when IMS reads it from the shop: by the product webhook or the product pull, so only while the product sync imports from WooCommerce. The activity log says so. A variation is switched off again only when Archived or Component is its own status.
+- IMS does not argue for ever. After it has written (or given up writing) the product's status 3 times in 24 hours, a further publication is left as it is, with one warning a day in the activity log: find what publishes the product and set it to draft in the shop. IMS tries again when the shop next shows it as published after that time.
+- A product IMS cannot import at all (a permanent conflict, listed on **Sync > Exceptions**) is not switched off again: resolve the conflict first.
 - A variation set to Component while its parent is Draft or Archived becomes private when the parent is set to Active or EOL.
 - A variation is **published** again only while its parent is Active.
 - A product that is already not published in the shop is left as it is.
 - If the shop no longer has the product under its stored ID, IMS finds it by SKU. If it is not there either, nothing is changed and the activity log says so.
 - The language copies of the product are followed by the shop's own translation plugins; IMS writes the original only. A translation that was edited while it was off is not published again automatically: check the languages after bringing a product back.
-- The write is queued and sent just after the change is saved. While the WooCommerce integration or product sync is switched off, or shop writes are held on the installation, it waits and goes out later. A failure is retried; after 8 attempts it is listed on **Sync > Exceptions**, where **Replay** sends it again after re-reading both systems. The product's activity log records each write.
+- The write is queued and sent just after the change is saved. While the WooCommerce integration or product sync is switched off, or shop writes are held on the installation, it waits and goes out later. While one is waiting, a further change of the same product (or another shop delivery asking for the same switch-off) replaces it, so one waits per product, not one per delivery; a write that has already failed and is being retried is kept. A failure is retried; after 8 attempts it is listed on **Sync > Exceptions**, where **Replay** sends it again after re-reading both systems. The product's activity log records each write.
 - One write per product runs at a time. If the answer to a write is lost, the shop may still apply it, so for up to 15 minutes IMS waits and reads the shop again before it concludes that nothing needs doing: a product brought straight back can take that long to be published again.
 - On an installation where the switch-over step that hands this write to IMS is not live yet, the change is recorded as held back and is **not** sent later: change the shop by hand.
 

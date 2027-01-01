@@ -78,6 +78,11 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
         { kind: 'money', label: 'Gift cards refunded', value: report.totals.giftCardsRefunded ?? '0' },
         { kind: 'money', label: 'Refunded with no line', value: report.totals.unlinedRefunded ?? '0' },
         { kind: 'money', label: 'All refunds of the period, as recorded', value: report.totals.refundedTotal ?? '0' },
+        ...(report.totals.refundedTotal === RETURNS_MIXED_BASIS_MARKER ? [
+          { kind: 'money' as const, label: 'All refunds, excluding VAT', value: report.totals.refundedTotalNetBasis ?? '0' },
+          { kind: 'money' as const, label: 'All refunds, including VAT', value: report.totals.refundedTotalGrossBasis ?? '0' },
+          { kind: 'money' as const, label: 'All refunds, unproven basis', value: report.totals.refundedTotalUnknownBasis ?? '0' },
+        ] : []),
         { label: 'Exchanged qty', value: report.totals.exchangedQty },
         { label: 'Replacement qty', value: report.totals.replacementQty },
         { label: 'Rows', value: report.pageInfo.totalRows.toLocaleString() },

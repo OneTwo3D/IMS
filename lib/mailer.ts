@@ -29,6 +29,8 @@ type EmailOptions = {
   to: string
   subject: string
   html: string
+  /** The plain-text part. Unset: the message is HTML only, as it was. */
+  text?: string
   attachments?: { filename: string; content: Buffer; contentType?: string }[]
   /**
    * An explicit overall deadline for THIS send. Sets the transport's connection, greeting and socket timeouts and races the whole
@@ -254,6 +256,7 @@ export async function sendEmailWithSmtpSettings(
       to: toEmail,
       subject: opts.subject,
       html: opts.html,
+      ...(opts.text === undefined ? {} : { text: opts.text }),
       attachments: opts.attachments?.map((a) => ({
         filename: a.filename,
         content: a.content,

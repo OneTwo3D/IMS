@@ -144,7 +144,7 @@ test('margin: credit raised in the window against a historical order is out of t
   const orders = [marginOrder('costed', false, true), marginOrder('hist', true, false)]
   const refundLine = (id: string, total: string) => ({
     productId: 'product-1', totalBase: D(total), salesOrderLine: { productId: 'product-1' },
-    refund: { totalsBasis: 'NET', refundedAt: DAY, shopRefundedAt: null, deletedAt: null, order: orders.find((o) => o.id === id) },
+    refund: { totalsBasis: 'NET', totalBase: D(total), refundedAt: DAY, shopRefundedAt: null, deletedAt: null, order: orders.find((o) => o.id === id) },
   })
   const client: SalesFulfillmentAnalyticsClient = {
     ...baseClient(),

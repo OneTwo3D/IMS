@@ -5,7 +5,7 @@ import { config } from 'dotenv'
 
 /**
  * A draft shop product must not bring archived variants back, and the re-attempt of stored conflicts stops for a product that is
- * Archived in IMS and not published in the shop. Drives the real import and the real reconcile against Postgres.
+ * Archived in IMS and not published in the shop, and for its product webhook. Drives the real import, webhook and reconcile against Postgres.
  *
  * GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
@@ -18,7 +18,7 @@ type Status = 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
 
 const CONFLICTS = 'wc_product_permanent_conflicts'
 const VERSION = 'wc_settings_version'
-const SETTINGS = [CONFLICTS, VERSION, 'wc_product_conflict_overflow', 'last_wc_product_sync_at', 'last_wc_product_reconcile_at', 'wc_product_pull_excluded_skus']
+const SETTINGS = [CONFLICTS, VERSION, 'wc_product_conflict_overflow', 'last_wc_product_sync_at', 'last_wc_product_reconcile_at', 'wc_product_pull_excluded_skus', 'wc_url', 'wc_sync_product_enabled', 'wc_sync_product_direction']
 
 /** What the shop serves: by id for a direct read, `walk` for the modified-after page walk. */
 const store = {
@@ -69,6 +69,7 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
   await db.setting.deleteMany({ where: { key: { in: SETTINGS } } })
   t.after(async () => {
     const ids = (await db.product.findMany({ where: { sku: { startsWith: RUN } }, select: { id: true } })).map((p) => p.id)
+    for (const id of ids) await db.integrationOutbox.deleteMany({ where: { connector: 'woocommerce', operation: 'product.status', payloadJson: { path: ['productId'], equals: id } } })
     await db.activityLog.deleteMany({ where: { OR: [{ entityId: { in: ids } }, { description: { contains: RUN } }] } })
     await db.shoppingSyncLog.deleteMany({ where: { OR: [{ entityId: { in: ids } }, { externalId: { in: wcIds.map(String) } }] } })
     await db.productOption.deleteMany({ where: { productId: { in: ids } } })
@@ -222,6 +223,17 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
     }
   })
 
+  const switchOffJobs = (productId: string) => db.integrationOutbox.count({ where: { connector: 'woocommerce', operation: 'product.status', payloadJson: { path: ['productId'], equals: productId } } })
+
+  await t.test('page walk: an archived product published in the shop queues its switch-off and says so', async () => {
+    await db.setting.upsert({ where: { key: 'wc_url' }, create: { key: 'wc_url', value: 'https://shop.example.com' }, update: { value: 'https://shop.example.com' } })
+    const f = await family({ parent: 'ARCHIVED', children: ['ACTIVE'] })
+    await reconcile([f.shop('publish')])
+    assert.equal(await switchOffJobs(f.parent.id), 1)
+    assert.equal(await db.activityLog.count({ where: { entityId: f.parent.id, action: 'archived_published_in_shop' } }), 1)
+    assert.deepEqual(await statuses(f.sku), ['parent ARCHIVED/ARCHIVED/off', '-0 ARCHIVED/ACTIVE/off'])
+  })
+
   await t.test('page walk: a draft product that is not archived is imported and reported', async () => {
     const f = await family({ parent: 'DRAFT', children: ['ACTIVE'], foreign: true })
     const night = await reconcile([f.shop('draft', `${f.sku} renamed`)])
@@ -229,6 +241,47 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
     assert.equal(await inbox(f.wcId), 1)
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: f.parent.id } })).name, `${f.sku} renamed`, 'imported')
     await db.setting.deleteMany({ where: { key: CONFLICTS } })
+  })
+
+  /** The product webhook of the bound store, as the inbox processes it. */
+  async function deliver(payload: unknown) {
+    await db.setting.upsert({ where: { key: 'wc_url' }, create: { key: 'wc_url', value: 'https://shop.example.com' }, update: { value: 'https://shop.example.com' } })
+    const { processWcWebhookPayload } = await import('@/lib/connectors/woocommerce/webhooks')
+    const response = await processWcWebhookPayload({ resource: 'products', topic: 'product.updated', payload, originAttestation: 'store:shop.example.com' })
+    assert.equal(response.status, 200, await response.clone().text())
+  }
+  /** A shop change made just now. The shop's time has no milliseconds, so one second ahead (capped to now by the import) is after every row already written. */
+  const changedNow = <T extends object>(payload: T) => ({ ...payload, date_modified_gmt: new Date(Date.now() + 1000).toISOString().slice(0, 19) })
+  const skipLogs = (sku: string) => db.activityLog.count({ where: { action: 'wc_product_webhook_import_skipped', description: { contains: sku } } })
+
+  await t.test('webhook: a draft edit of an archived product is not imported and records no conflict; a published one is reported', async () => {
+    for (const shopStatus of ['draft', 'private', 'trash']) {
+      const f = await family({ parent: 'ARCHIVED', children: ['ARCHIVED'], foreign: true })
+      await deliver(changedNow(f.shop(shopStatus, `${f.sku} renamed`)))
+      assert.equal(await inbox(f.wcId), 0, shopStatus)
+      assert.equal((await db.product.findUniqueOrThrow({ where: { id: f.parent.id } })).name, f.sku, 'not imported')
+      assert.equal(await skipLogs(f.sku), 1)
+
+      await deliver(changedNow(f.shop('publish')))
+      assert.equal(await inbox(f.wcId), 1, 'published: reported')
+      assert.equal(await switchOffJobs(f.parent.id), 1, 'published while Archived: switched off again')
+
+      // A late delivery of a draft state from before the publish drops nothing.
+      await deliver(f.shop(shopStatus))
+      assert.equal(await inbox(f.wcId), 1, 'late draft delivery')
+
+      // Unpublished again since: the conflict goes.
+      await deliver(changedNow(f.shop(shopStatus)))
+      assert.equal(await inbox(f.wcId), 0, shopStatus)
+    }
+  })
+
+  await t.test('webhook: a draft product that is not archived is imported and reported', async () => {
+    const f = await family({ parent: 'DRAFT', children: ['ACTIVE'], foreign: true })
+    await deliver(changedNow(f.shop('draft', `${f.sku} renamed`)))
+    assert.equal(await inbox(f.wcId), 1)
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: f.parent.id } })).name, `${f.sku} renamed`, 'imported')
+    assert.equal(await skipLogs(f.sku), 0)
   })
 
   await t.test('re-attempt: nothing is dropped when the shop could not be read', async () => {
