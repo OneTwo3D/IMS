@@ -1734,6 +1734,8 @@ export async function checkSalesOrderDraft(input: CreateSoInput): Promise<{ erro
   return prepared.ok ? {} : { error: prepared.error }
 }
 
+const CLONE_SOURCE_GONE = 'The order being cloned no longer exists. Nothing was created.'
+
 export async function createSalesOrder(input: CreateSoInput): Promise<CreateSalesOrderResult> {
   try {
     await requirePermission('sales.create')
@@ -1758,7 +1760,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
         lines: { select: { id: true, productId: true, description: true, customerDescription: true, giftCard: true, taxForeign: true }, orderBy: { id: 'asc' } },
       },
     })
-    if (input.clonedFromOrderId !== undefined && !cloneSource) return { success: false, error: 'The order being cloned no longer exists. Nothing was created.' }
+    if (input.clonedFromOrderId !== undefined && !cloneSource) return { success: false, error: CLONE_SOURCE_GONE }
     // The source line each new line continues, if any (a line added in the form continues none).
     const continuedLines = cloneSource
       ? matchContinuedOrderLines(cloneSource.lines, input.lines).map((lineId) => cloneSource.lines.find((l) => l.id === lineId))
@@ -1797,6 +1799,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
         await lockCustomerForOrderLink(tx, input.customerId)
         await lockSalesOrder(tx, cloneSource.id)
         const sourceNow = await tx.salesOrder.findUnique({ where: { id: cloneSource.id }, select: { erasedAt: true } })
+        if (!sourceNow) throw new Error(CLONE_SOURCE_GONE)
         if (sourceNow?.erasedAt) throw new CustomerAnonymisedError(ERASED_ORDER_CLONE_REFUSAL)
       }
 

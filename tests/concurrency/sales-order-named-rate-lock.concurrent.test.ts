@@ -307,3 +307,40 @@ test('an order whose lines carry one rate and whose header names another never d
     assert.ok(!/deadlock|40P01/i.test(text), `${first} queued first: deadlock: ${text}`)
   }
 })
+
+test('a clone whose source is deleted after it was read, while the clone waits for the source row, is refused and nothing is created', SKIP, async (t) => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  const tag = uid()
+  const customerName = `Clone source gone ${tag}`
+  const product = await db.product.create({ data: { sku: `CSG-${tag}`, name: 'clone source gone', type: 'SIMPLE' }, select: { id: true, sku: true } })
+  const source = await db.salesOrder.create({ data: { orderNumber: `CSG-${tag}`, customerName, currency: 'GBP', subtotalForeign: 10, totalForeign: 10, subtotalBase: 10, totalBase: 10 }, select: { id: true } })
+  t.after(async () => {
+    const orders = (await db.salesOrder.findMany({ where: { customerName }, select: { id: true } })).map((r) => r.id)
+    await db.salesOrderLine.deleteMany({ where: { orderId: { in: orders } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: orders } } })
+    await db.product.deleteMany({ where: { id: product.id } })
+  })
+  let started!: ReturnType<typeof createSalesOrder>
+  await db.$transaction(async (holder) => {
+    const [{ pid }] = await holder.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`
+    await holder.salesOrder.delete({ where: { id: source.id } })
+    started = createSalesOrder({
+      customerName, currency: 'GBP', isDraft: true, clonedFromOrderId: source.id,
+      lines: [{ productId: product.id, sku: product.sku, description: 'x', qty: 1, unitPriceForeign: 10 }],
+    } as never)
+    // Commit the deletion only once the clone, which has read the source, waits for this transaction.
+    const deadline = Date.now() + 15_000
+    for (;;) {
+      const waiting = await db.$queryRaw<Array<{ pid: number }>>`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND ${pid}::int = ANY(pg_blocking_pids(pid))`
+      if (waiting.length > 0) break
+      assert.ok(Date.now() < deadline, 'the clone never waited for the source order')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }, { timeout: 20_000 })
+  const result = await started
+  assert.equal(result.success, false)
+  assert.match(String(result.error), /no longer exists\. Nothing was created/)
+  assert.equal(await db.salesOrder.count({ where: { customerName } }), 0)
+})
