@@ -1,7 +1,7 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
-import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
+import { freshAuthFailureResult, requireFreshPermission, requireInternalUser, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { readOpeningStockCutoff } from '@/lib/connectors/woocommerce/sync/opening-stock-cutoff'
 import { db } from '@/lib/db'
@@ -21,6 +21,39 @@ export async function getPrestartRefundBookingForm(recordId: string): Promise<Pr
   if (typeof recordId !== 'string' || !(await readPrestartRefundBookingEnabled(db))) return null
   if (!hasPermission(session.user.role, 'stock_control.adjust')) return null
   return loadPrestartRefundBookingForm(db, recordId, { showCosts: canViewDashboardCostFigures(session.user.role) })
+}
+
+export type SalesOrderShopRefund = {
+  recordId: string
+  shopRefundId: string
+  refundedOn: string | null
+  amount: string | null
+  currency: string | null
+  open: boolean
+  /** The record page needs the sync permission. */
+  canOpen: boolean
+}
+
+/** The shop refunds of an order held as history that were left to a task and are therefore not among its IMS refunds. */
+export async function getShopRefundsLeftToTasks(salesOrderId: string): Promise<SalesOrderShopRefund[]> {
+  const session = await requireInternalUser()
+  if (typeof salesOrderId !== 'string' || salesOrderId === '') return []
+  const links = await db.shoppingOrderLink.findMany({ where: { orderId: salesOrderId }, select: { connector: true, externalOrderId: true } })
+  if (links.length === 0) return []
+  const records = await db.prestartRefund.findMany({
+    where: { divertedAt: { not: null }, OR: links.map((link) => ({ connector: link.connector, externalOrderId: link.externalOrderId })) },
+    orderBy: { createdAt: 'asc' },
+  })
+  const canOpen = hasPermission(session.user.role, 'sync')
+  return records.map((record) => ({
+    recordId: record.id,
+    shopRefundId: record.externalRefundId,
+    refundedOn: record.refundedOn?.toISOString().slice(0, 10) ?? null,
+    amount: record.amount?.toString() ?? null,
+    currency: record.currency,
+    open: record.state === 'OPEN',
+    canOpen,
+  }))
 }
 
 export type BookPrestartRefundActionResult = { success: boolean; error?: string } | FreshAuthFailureResult

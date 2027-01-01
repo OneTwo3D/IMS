@@ -7976,6 +7976,8 @@ model PrestartRefund {
   closedAt            DateTime?           @map("closed_at")
   /// Set when the shop no longer has the refund after goods were booked from it: nothing more is booked. Cleared if the shop has it again.
   shopDeletedAt       DateTime?           @map("shop_deleted_at")
+  /// Set when the refund of an order held only as history was left to the task instead of being recorded as an IMS refund. It stays so.
+  divertedAt          DateTime?           @map("diverted_at")
   createdAt           DateTime            @default(now()) @map("created_at")
 
   lines PrestartRefundLine[]

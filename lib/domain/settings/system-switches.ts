@@ -210,6 +210,13 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // Shop refunds IMS cannot book (orders sent before it started) are listed as tasks under Sync > Exceptions. Reads the shop only; no stock, money or ledger effect. Literal, not an import
   // of lib/connectors/woocommerce/sync/prestart-refund.ts (it imports the database client); tests hold it equal to WC_PRESTART_REFUND_TASKS_SETTING_KEY.
   booleanSwitch('wc_prestart_refund_tasks_enabled'),
+  // A shop refund of an order held only as history gets that task instead of an IMS refund, so no credit note is asked for an invoice IMS did not make.
+  // ADMIN: it changes what is recorded for a refund. Literal, not an import of the same module; tests hold it equal to PRESTART_REFUND_DIVERT_HISTORICAL_KEY.
+  booleanSwitch('prestart_refund_divert_historical_enabled', [{
+    key: 'wc_prestart_refund_tasks_enabled',
+    value: 'true',
+    why: 'the refund is only left out of the order while its task is raised and checked daily',
+  }], true),
   // The guided booking on such a task: a person says what came back and IMS adds it by stock adjustment. ADMIN: it writes stock and cost. Literals, not imports of
   // lib/domain/prestart-refunds/booking.ts (it imports server code); tests hold them equal to its keys.
   booleanSwitch('prestart_refund_booking_enabled', undefined, true),
