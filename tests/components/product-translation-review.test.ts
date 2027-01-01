@@ -49,13 +49,13 @@ test('a field is folded away only where nothing differs, its English stands and 
   assert.equal(plain.description, undefined)
   assert.equal(of({ changedSourceFields: ['name'] }).name!.folded, false)
   assert.equal(of({ changedSourceFields: null }).slug!.folded, false, 'where it was not recorded, nothing is folded')
-  assert.equal(of({ findings: [{ code: 'length', field: 'name', detail: 'x' }] }).name!.folded, false)
+  assert.equal(of({ findings: [{ code: 'too_long' as const, field: 'name', detail: 'x' }] }).name!.folded, false)
   assert.equal(of({ published: null }).name!.changed, 'new')
 })
 
 test('every finding is listed with where it is and a link to it; a picture text by the picture name', () => {
   const listed = listedFindings(
-    [{ code: 'a', field: 'seo.description', detail: 'one' }, { code: 'b', field: 'specs', row: 2, detail: 'two' }, { code: 'c', field: 'alt', mediaId: 'm1', detail: 'three' }, { code: 'd', field: 'title', mediaId: 'gone', detail: 'four' }],
+    [{ code: 'too_long', field: 'seo.description', detail: 'one' }, { code: 'empty', field: 'specs', row: 2, detail: 'two' }, { code: 'empty', field: 'alt', mediaId: 'm1', detail: 'three' }, { code: 'empty', field: 'title', mediaId: 'gone', detail: 'four' }],
     [{ mediaId: 'm1', name: 'side.jpg' }],
   )
   assert.deepEqual(listed.map((each) => each.href), [`#${fieldId('seo.description')}`, '#review-specs', '#review-media-m1', '#review-media'])
@@ -95,7 +95,7 @@ test('one translation: English beside the draft, what can be done, and that appr
 })
 
 test('with open findings approval waits for the tick', async () => {
-  const markup = await item(review({}, { findings: [{ code: 'length', field: 'name', detail: 'Longer than the field takes.' }] }))
+  const markup = await item(review({}, { findings: [{ code: 'too_long' as const, field: 'name', detail: 'Longer than the field takes.' }] }))
   assert.equal(disabled(markup, 'Approve'), true)
   assert.match(markup, /type="checkbox"/)
   assert.equal(words(markup).split('Longer than the field takes.').length - 1, 2, 'said at the top and at the field')
@@ -142,7 +142,7 @@ test('the editor language box: a machine draft in review shows its findings and 
   const { LanguageBox, LanguageRoot } = await import('@/components/inventory/editor/language-box')
   const box = (locale: 'en' | 'de', de: Parameters<typeof copy>[1], reviewOf?: string) => html(React.createElement(LanguageRoot, { value: locale },
     React.createElement(LanguageBox, { locale, onChange: () => {}, copies: editor({ copies: { en: copy('en'), de: copy('de', de) } }).copies, unsaved: new Set<never>(), reviewOf })))
-  const draft = { state: 'IN_REVIEW' as const, origin: 'machine' as const, findings: [{ code: 'length', field: 'name' as const, detail: 'Too long.' }] }
+  const draft = { state: 'IN_REVIEW' as const, origin: 'machine' as const, findings: [{ code: 'too_long' as const, field: 'name' as const, detail: 'Too long.' }] }
   const shown = box('de', draft, 'p1')
   assert.match(words(shown), /machine draft waiting for review\..*Name : Too long\.|machine draft waiting for review\..*Name: Too long\./)
   assert.match(shown, /href="\/inventory\/translations\?open=p1&amp;of=de"/)

@@ -31,9 +31,8 @@ const isTarget = (value: unknown): value is TargetLocale => (TARGET_LOCALES as r
 type CopyRef = { productId: string; locale: TargetLocale; expectedVersion: number }
 const ref = (input: CopyRef) => ({ productId: String(input?.productId), locale: input.locale, expectedVersion: Number(input?.expectedVersion) })
 
-/** One change of one translation: rights and switches, then the language, then the write; the pages are read anew where it wrote. */
-async function change<R extends { ok: boolean }>(input: CopyRef, run: (copy: CopyRef & { userId: string }) => Promise<R>): Promise<R | typeof OFF | typeof NOT_A_LANGUAGE> {
-  const userId = await userOf()
+/** One change of one translation, by the user its action established: the switches, then the language, then the write; the pages are read anew where it wrote. */
+async function change<R extends { ok: boolean }>(userId: string | null, input: CopyRef, run: (copy: CopyRef & { userId: string }) => Promise<R>): Promise<R | typeof OFF | typeof NOT_A_LANGUAGE> {
   if (!userId) return OFF
   if (!isTarget(input?.locale)) return NOT_A_LANGUAGE
   const result = await run({ ...ref(input), userId })
@@ -57,12 +56,12 @@ export async function getTranslationReview(input: { productId: string; locale: s
 export async function approveTranslation(input: CopyRef & { sourceHash: string | null; acceptFindings?: boolean; mediaTexts?: ApprovedMediaText[] }): Promise<CopyResult<ProductCopyView & { warnings: SeoFinding[] }>> {
   const mediaTexts = (Array.isArray(input?.mediaTexts) ? input.mediaTexts.slice(0, 500) : [])
     .map((each) => ({ mediaId: String(each?.mediaId), field: each?.field === 'title' ? ('title' as const) : ('alt' as const), text: String(each?.text ?? '') }))
-  return change(input, (copy) => approveProductCopy({ ...copy, sourceHash: input?.sourceHash ?? null, acceptFindings: input?.acceptFindings === true, mediaTexts }))
+  return change(await userOf(), input, (copy) => approveProductCopy({ ...copy, sourceHash: input?.sourceHash ?? null, acceptFindings: input?.acceptFindings === true, mediaTexts }))
 }
 
 /** A person's own edit, saved as the editor saves it (which locks the copy), and sent on to review so that it stays on this screen. */
 export async function saveTranslation(input: CopyRef & { fields: CopyFields; sourceHash: string | null }): Promise<CopyResult<ProductCopyView>> {
-  return change(input, async (copy): Promise<CopyResult<ProductCopyView>> => {
+  return change(await userOf(), input, async (copy): Promise<CopyResult<ProductCopyView>> => {
     const saved = await saveProductCopy({ ...copy, fields: input?.fields, sourceHash: input?.sourceHash ?? null })
     if (!saved.ok || saved.value.version === copy.expectedVersion) return saved
     const sent = await submitProductCopy({ productId: copy.productId, locale: copy.locale, expectedVersion: saved.value.version, userId: copy.userId })
@@ -72,9 +71,9 @@ export async function saveTranslation(input: CopyRef & { fields: CopyFields; sou
 }
 
 export async function sendTranslationBack(input: CopyRef): Promise<CopyResult<ProductCopyView>> {
-  return change(input, (copy) => returnCopyToDraft(copy))
+  return change(await userOf(), input, (copy) => returnCopyToDraft(copy))
 }
 
 export async function draftTranslationAgain(input: CopyRef): Promise<DraftAgainResult | typeof OFF | typeof NOT_A_LANGUAGE> {
-  return change(input, (copy) => draftAgain(copy))
+  return change(await userOf(), input, (copy) => draftAgain(copy))
 }
