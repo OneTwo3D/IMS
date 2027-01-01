@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readWcLabelFields } from '@/lib/connectors/woocommerce/sync/label-attributes'
-import { labelCountryName } from '@/lib/products/label-origin'
+import { labelCountryName, labelOriginName, originSummary } from '@/lib/products/label-origin'
 
 test('a label never states a guessed origin', () => {
   assert.equal(labelCountryName('CN', true), null)
@@ -29,4 +29,18 @@ test('manufacturer attributes: by slug, else by name; cleared only by a complete
   assert.deepEqual(readWcLabelFields([]), { manufacturer: null, manufacturerCity: null })
   assert.deepEqual(readWcLabelFields(undefined), {})
   assert.deepEqual(readWcLabelFields(null), {})
+})
+
+test('the product page shows the origin that will print, the parent\'s where the variant has none', () => {
+  const stand = { countryOfOrigin: 'CN', countryOfOriginStandIn: true }
+  const germany = { countryOfOrigin: 'DE', countryOfOriginStandIn: false }
+  assert.equal(labelOriginName(stand, germany), 'Germany')
+  assert.equal(labelOriginName(germany, stand), 'Germany')
+  assert.equal(labelOriginName(stand, stand), null)
+  assert.equal(labelOriginName(stand, null), null)
+  assert.equal(originSummary('CN', true, 'Germany'), 'CN (labels print Germany, from the parent)')
+  assert.equal(originSummary(null, null, 'Germany'), '(labels print Germany, from the parent)')
+  assert.equal(originSummary('DE', false, 'Germany'), 'DE')
+  assert.equal(originSummary('CN', true, null), 'CN (not printed on labels)')
+  assert.equal(originSummary(null, null, null), null)
 })
