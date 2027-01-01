@@ -19,7 +19,7 @@ What a customer reads from IMS, in English, German, French and Spanish.
 
 - The caller passes the language (the order's `SalesOrder.language`). Empty or unknown reads as English.
 - German and Spanish address the customer informally, French formally.
-- Money: digits, separators and rounding follow the language; where the symbol or code stands follows the CURRENCY, in every language. `£` and `$` lead the figure (`-£5.00`, German `£1.190,00`). `€` trails it after a no-break space (English `1,190.00 €`). Currencies printed as a code trail it if European (`1,190.00 NOK`; the list is in `locale.ts`) and lead it otherwise (`CAD 1,190.00`). Staff screens, purchase orders and the older order PDFs do not use this rule.
+- Money (owner's guidance, 1 January 2027): always the currency's own number of decimals, thousands separated. English puts the mark first: `€1,250.50`, `EUR 1,250.50`. German and Spanish `1.250,50 €`, French `1 250,50 €`: behind the figure, with a no-break space there and between French thousands. Currencies without a symbol of their own print their code in the same place (`NOK 1,250.50`, `1.250,50 NOK`). `£` and `$` lead in every language. Invoices and credit notes print `EUR` instead of `€`; emails print `€`. Staff screens, purchase orders and the older order PDFs are in UK English (`€1,250.50`, `lib/money-symbol.ts`).
 - A missing message key or value throws; it is never printed.
 - The renderers read no database and no setting. Shop name, legal footer, allowed link hosts and every figure are passed in.
 - Emails have no remote images and no tracking pixel. The one image is the shop logo, which the caller attaches to the mail and names by Content-ID (`EmailShop.logo`). A link is written as given, and only to an allowed host.

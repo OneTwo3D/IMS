@@ -90,7 +90,7 @@ test('each refund is told with its own amount: money, store credit, and one stil
   })
   assert.deepEqual(codes(result), ['refunded_credit', 'refunded', 'refund_preparing'])
   assert.deepEqual(result.map((state) => state.amount), ['10.00', '48.50', null])
-  assert.match(result[0]!.text!, /10\.00\u00a0€ of store credit on 3 January 2027/)
+  assert.match(result[0]!.text!, /€10\.00 of store credit on 3 January 2027/)
   const early = states({ lines: [lineFacts({ payBeforeGoods: true, refundedQty: d(2) })], refunds: [{ paid: true, paidAt: when, paidGross: d(20), storeCredit: false }] })
   assert.deepEqual(codes(early), ['refunded_send_back'])
   const unknown = states({ stage: 'CLOSED', outcome: 'REFUNDED', lines: [lineFacts({ receivedQty: d(2), refundedQty: d(2) })], refunds: [{ paid: true, paidAt: when, paidGross: null, storeCredit: false }] })

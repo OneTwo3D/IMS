@@ -12,7 +12,7 @@ export type BaseCurrencyDisplay = {
 
 const FALLBACK_CURRENCY_META: Record<string, { name: string; symbol: string; symbolPosition: CurrencySymbolPos }> = {
   GBP: { name: 'British Pound Sterling', symbol: '£', symbolPosition: 'PREFIX' },
-  EUR: { name: 'Euro', symbol: '€', symbolPosition: 'POSTFIX' },
+  EUR: { name: 'Euro', symbol: '€', symbolPosition: 'PREFIX' },
   USD: { name: 'US Dollar', symbol: '$', symbolPosition: 'PREFIX' },
   NOK: { name: 'Norwegian Krone', symbol: 'kr', symbolPosition: 'POSTFIX' },
   SEK: { name: 'Swedish Krona', symbol: 'kr', symbolPosition: 'POSTFIX' },

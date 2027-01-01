@@ -1,9 +1,10 @@
 /**
  * WHERE THE CURRENCY SYMBOL GOES. No imports: safe in server and browser code.
  *
- * The position follows the currency: "£1,190.00", "$5.00", "C$5.00" in front without a space; "1,190.00 €" and
- * "12.00 kr" behind, with a no-break space so a narrow column never wraps between the number and the symbol.
- * A minus sign is always first ("-1,190.00 €").
+ * Staff screens and the older PDFs are in UK English: "£1,190.00", "€1,190.00", "$5.00", "C$5.00" in front without a
+ * space; "12.00 kr" behind, with a no-break space so a narrow column never wraps between the number and the symbol.
+ * A minus sign is always first ("-€1,190.00"). What a customer reads in their own language goes through
+ * lib/domain/shop-emails/locale.ts, which puts the euro behind in German, French and Spanish.
  */
 export type SymbolPos = 'PREFIX' | 'POSTFIX'
 
@@ -12,7 +13,7 @@ const CANONICAL_POSITIONS = new Map<string, SymbolPos>([
   ['£', 'PREFIX'],
   ['$', 'PREFIX'],
   ['C$', 'PREFIX'],
-  ['€', 'POSTFIX'],
+  ['€', 'PREFIX'],
   ['kr', 'POSTFIX'],
   ['zł', 'POSTFIX'],
   ['Kč', 'POSTFIX'],
@@ -35,7 +36,7 @@ export function placeSymbol(digits: string, symbol: string, stored?: SymbolPos):
 
 /**
  * A currency-style `Intl.NumberFormat` with the same position rule. The digits are the formatter's own text, so a
- * decimal STRING stays exact and compact notation keeps its suffix ("1.2K €"); only a symbol that belongs behind
+ * decimal STRING stays exact and compact notation keeps its suffix ("1.2K kr"); only a symbol that belongs behind
  * is moved.
  */
 export function formatIntlMoney(formatter: Intl.NumberFormat, value: number | string): string {

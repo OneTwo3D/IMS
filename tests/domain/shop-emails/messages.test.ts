@@ -71,26 +71,24 @@ test('the language is the order\'s, English where there is none or it is not spo
   assert.deepEqual([null, undefined, '', 'de', 'de_DE', 'fr-CA', 'ES', 'nl', 'xx-yy'].map((value) => resolveShopLanguage(value)), ['en', 'en', 'en', 'de', 'de', 'fr', 'es', 'en', 'en'])
 })
 
-test('the symbol or code stands where the currency puts it, in every language; digits stay as the language writes them', () => {
-  const shown = (amount: string, currency: string) => SHOP_LANGUAGES.map((language) => formatMoneyIn(amount, currency, language))
+test('English puts the mark first, the other languages put € and codes behind; £ and $ always lead', () => {
+  const shown = (amount: string, currency: string, options?: { euroAsCode: boolean }) => SHOP_LANGUAGES.map((language) => formatMoneyIn(amount, currency, language, options))
   // en, de, fr, es. A no-break space is written out: it is what keeps a figure and its mark together.
-  const grouped = ['1,190.00', '1.190,00', '1\u00a0190,00', '1190,00']
-  const small = ['5.00', '5,00', '5,00', '5,00']
-  for (const [amount, sign, digits] of [['1190', '', grouped], ['-5', '-', small]] as const) {
+  const grouped = ['1,250.50', '1.250,50', '1\u00a0250,50', '1.250,50']
+  const small = ['50.00', '50,00', '50,00', '50,00']
+  for (const [amount, sign, digits] of [['1250.5', '', grouped], ['-50', '-', small]] as const) {
+    const [english, ...others] = digits
     assert.deepEqual(shown(amount, 'GBP'), digits.map((figure) => `${sign}£${figure}`))
     assert.deepEqual(shown(amount, 'USD'), digits.map((figure) => `${sign}$${figure}`))
-    assert.deepEqual(shown(amount, 'EUR'), digits.map((figure) => `${sign}${figure}\u00a0€`))
-    assert.deepEqual(shown(amount, 'NOK'), digits.map((figure) => `${sign}${figure}\u00a0NOK`))
-    assert.deepEqual(shown(amount, 'CAD'), digits.map((figure) => `${sign}CAD\u00a0${figure}`))
+    assert.deepEqual(shown(amount, 'EUR'), [`${sign}€${english}`, ...others.map((figure) => `${sign}${figure}\u00a0€`)])
+    assert.deepEqual(shown(amount, 'EUR', { euroAsCode: true }), [`${sign}EUR\u00a0${english}`, ...others.map((figure) => `${sign}${figure}\u00a0EUR`)])
+    for (const code of ['NOK', 'CAD']) assert.deepEqual(shown(amount, code), [`${sign}${code}\u00a0${english}`, ...others.map((figure) => `${sign}${figure}\u00a0${code}`)])
   }
-  for (const code of ['SEK', 'DKK', 'CHF', 'PLN', 'CZK']) assert.equal(formatMoneyIn('5', code, 'en'), `5.00\u00a0${code}`)
-  assert.equal(formatMoneyIn('5', 'HUF', 'en').endsWith('\u00a0HUF'), true)
-  assert.equal(formatMoneyIn('5', 'AUD', 'de'), 'AUD\u00a05,00')
 })
 
 test('money, rates and dates as each language writes them', () => {
   const nbsp = (text: string) => text.replace(/\u00a0/g, ' ')
-  assert.deepEqual(SHOP_LANGUAGES.map((language) => nbsp(formatMoneyIn('-1234.5', 'EUR', language))), ['-1,234.50 €', '-1.234,50 €', '-1 234,50 €', '-1234,50 €'])
+  assert.deepEqual(SHOP_LANGUAGES.map((language) => nbsp(formatMoneyIn('-1234.5', 'EUR', language))), ['-€1,234.50', '-1.234,50 €', '-1 234,50 €', '-1.234,50 €'])
   assert.equal(nbsp(formatMoneyIn('12345.005', 'GBP', 'es')), '£12.345,01')
   assert.equal(nbsp(formatMoneyIn('1500', 'JPY', 'en')), 'JPY 1,500')
   assert.equal(formatMoneyIn('-0.001', 'GBP', 'en'), '£0.00')

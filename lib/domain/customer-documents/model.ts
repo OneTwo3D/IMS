@@ -112,7 +112,7 @@ function assertAddsUp(input: CustomerDocumentInput): void {
 export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDocumentModel {
   const language = resolveShopLanguage(input.language)
   const t = translator(language)
-  const money = (amount: string | Decimal) => formatMoneyIn(amount, input.currency, language)
+  const money = (amount: string | Decimal) => formatMoneyIn(amount, input.currency, language, { euroAsCode: true })
   const credit = input.kind === 'credit-note'
   const number = clean(input.number)
   if (!number) throw new Error('A customer document needs its number')
@@ -202,7 +202,7 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
       ]
 
   const information = !credit && input.vatCase === 'eu-ioss' && input.currency.trim().toUpperCase() !== 'EUR' && input.goodsValueEur
-    ? [{ label: withEnglish('doc.goodsValueEur'), value: formatMoneyIn(input.goodsValueEur, 'EUR', language) }]
+    ? [{ label: withEnglish('doc.goodsValueEur'), value: formatMoneyIn(input.goodsValueEur, 'EUR', language, { euroAsCode: true }) }]
     : []
 
   const wording = input.vatCase === 'uk' ? null : VAT_WORDING[input.vatCase]
