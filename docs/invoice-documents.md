@@ -154,10 +154,21 @@ only that VAT was charged at the sale, and DDP says only that the goods were sol
 * **DDP:** the scheme line is not VAT of the sale. Goods and delivery are printed at 0% with VAT 0, and the amount is a line of its own,
   "Import VAT and duty, paid for you", with no rate and VAT 0. It is still compared with the order's tax exactly as before. The totals then
   read: goods and delivery without VAT, VAT 0% on it, the import VAT and duty, the total. Where the order also carries landed-cost fees
-  (import duty, customs fee: order lines with `wclcFeeKind`), each keeps its own line and name, the scheme line then reads "Import VAT, paid
+  (import duty, customs fee: order lines with `wclcFeeKind`), each keeps its own line (named by its kind, below), the scheme line then reads "Import VAT, paid
   for you", and the total "Import VAT and duty, paid for you" is all of them together.
 
-Labels for the DDP line and totals and the euro figure are in the order's language with English beneath.
+**Landed-cost fee names** (every VAT case, invoices and credit notes). A line whose order line records `wclcFeeKind` is named by the
+document, not by the shop's fee text: `duty_flat` "EU import duty", `uhf` "EU customs fee", `duty_fee` "Import duty". A fee with no kind, or
+one this build does not know, keeps the text it has; so does a text that order lines of different kinds share. A credit note line finds the
+kind through the refund line's order line; without that link nothing is guessed from the wording. Only the printed name differs: the figures
+and what is sent to Xero do not.
+
+**The DDP totals** call what stands beside the import charges "Goods" (or "Goods and delivery") only when it is goods, delivery and discounts.
+With anything else among it (a gift card, by the order line's mark or else the product's; another fee; a rounding or adjustment line; an item
+no order line shows) the label is "Total before import charges".
+
+Labels for the DDP line and totals, the fee names and the euro figure are in the order's language with English beneath. A version already
+stored is kept as issued: its stored facts hold neither, so a new name alone re-issues nothing.
 
 **Before switching on.** The `invoice_documents` cron and its sweep floor must be set, or invoices another system posted are made only when
 someone asks. **Before rolling back** to a release without the switch, turn that cron off, blank `invoice_documents_sweep_floor` and switch

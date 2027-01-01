@@ -342,3 +342,28 @@ test('an erasure that lands between reading the order and storing the document w
     await cleanup(s.db, seeded.orderId)
   }
 })
+
+test('a gift card known only from its product keeps the DDP total from being called goods', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seed(s.db)
+  const product = await s.db.product.create({ data: { sku: `W-${randomUUID().slice(0, 8)}`, name: 'Example Voucher', giftCard: true }, select: { id: true, sku: true } })
+  try {
+    await s.db.salesOrderLine.create({
+      data: {
+        orderId: seeded.orderId, productId: product.id, sku: product.sku, description: 'Widget', qty: new Prisma.Decimal('1'),
+        unitPriceForeign: new Prisma.Decimal('100'), unitPriceBase: new Prisma.Decimal('100'), totalForeign: new Prisma.Decimal('100'), totalBase: new Prisma.Decimal('100'),
+      },
+    })
+    await withSwitch(s.db, new Date(Date.now() - DAY), async () => {
+      const posted = await asSchemeOrder(s.db, seeded, 'DDP')
+      posted.lines[0]!.itemCode = product.sku
+      const first = await ensure(s, seeded.orderId, imsDeps(() => posted))
+      assert.equal(first.status, 'stored', JSON.stringify(first))
+      assert.deepEqual((await frozenInput(s.db, seeded.orderId)).lines.map((l) => l.notGoods ?? false), [true, false])
+    })
+  } finally {
+    await s.db.salesOrderLine.deleteMany({ where: { orderId: seeded.orderId } })
+    await cleanup(s.db, seeded.orderId)
+    await s.db.product.delete({ where: { id: product.id } })
+  }
+})

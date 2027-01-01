@@ -106,7 +106,7 @@ test('DDP prints the import VAT as a line of its own, not as VAT, labelled in bo
     for (const row of english.rows.slice(0, -1)) if (row[3] !== '-') assert.deepEqual([row[3], row[5]], ['0%', 'EUR\u00a00.00'], name)
     assert.equal(buildCustomerDocument(sampleDocument(name, 'fr')).rows.at(-1)![0], fr)
   }
-  assert.deepEqual(buildCustomerDocument(sampleDocument('invoice-eu-ddp', 'en')).rows.filter((row) => row[3] === '-').map((row) => row[0]), ['Import Duty', 'Import VAT, paid for you'])
+  assert.deepEqual(buildCustomerDocument(sampleDocument('invoice-eu-ddp', 'en')).rows.filter((row) => row[3] === '-').map((row) => row[0]), ['Import duty', 'Import VAT, paid for you'])
 })
 
 test('with an import charge the totals add up as read: goods and delivery, VAT on them, the charge, the total', () => {
@@ -168,4 +168,60 @@ test('figures that do not add up, or a credit note naming no invoice, are refuse
   assert.throws(() => buildCustomerDocument({ ...input, totals: { ...input.totals, gross: '0.01' } }), /add up/)
   assert.throws(() => buildCustomerDocument({ ...input, lines: [] }), /at least one line/)
   assert.throws(() => buildCustomerDocument({ ...sampleDocument('credit-note-part', 'en'), creditsInvoiceNumber: ' ' }), /invoice it corrects/)
+})
+
+const FEE_NAMES = {
+  duty_flat: { en: 'EU import duty', de: 'EU-Einfuhrzoll', fr: "Droits de douane de l'UE", es: 'Derechos de importación de la UE' },
+  uhf: { en: 'EU customs fee', de: 'EU-Zollgebühr', fr: "Frais de douane de l'UE", es: 'Tasa aduanera de la UE' },
+  duty_fee: { en: 'Import duty', de: 'Einfuhrzoll', fr: 'Droits de douane', es: 'Derechos de importación' },
+} as const
+
+test('a landed-cost fee is named after its kind in the order\'s language with English beneath, on invoices and credit notes', () => {
+  for (const name of ['invoice-uk', 'invoice-eu-ddp', 'credit-note-part', 'credit-note-eu-ddp'] as const) {
+    for (const language of SHOP_LANGUAGES) {
+      const input = sampleDocument(name, language)
+      for (const [feeKind, names] of Object.entries(FEE_NAMES) as [keyof typeof FEE_NAMES, Record<string, string>][]) {
+        for (const kind of ['item', 'import-fee'] as const) {
+          const lines = input.lines.map((line, i) => (i === 0 ? { ...line, kind, feeKind, description: 'Shop fee text', sku: null } : line))
+          const model = buildCustomerDocument({ ...input, lines })
+          assert.equal(model.rows[0]![0], language === 'en' ? names.en : `${names[language]}\n${names.en}`, `${name} ${language} ${feeKind}`)
+          // Only the name differs: every figure is the one printed for the shop's text.
+          const plain = buildCustomerDocument({ ...input, lines: lines.map((line) => ({ ...line, feeKind: undefined })) })
+          assert.equal(plain.rows[0]![0], 'Shop fee text')
+          assert.deepEqual(model.rows.map((row) => row.slice(1)), plain.rows.map((row) => row.slice(1)))
+          assert.deepEqual(model.totals, plain.totals)
+        }
+      }
+      const unknown = input.lines.map((line, i) => (i === 0 ? { ...line, feeKind: 'new_kind' as never, description: 'Shop fee text', sku: null } : line))
+      assert.equal(buildCustomerDocument({ ...input, lines: unknown }).rows[0]![0], 'Shop fee text')
+    }
+  }
+})
+
+test('the total beside the import charges is called goods only when it holds goods, delivery and discounts alone', () => {
+  const general = {
+    en: 'Total before import charges',
+    de: 'Summe vor Einfuhrabgaben\nTotal before import charges',
+    fr: "Total avant frais d'importation\nTotal before import charges",
+    es: 'Total antes de los gastos de importación\nTotal before import charges',
+  } as const
+  for (const name of ['invoice-eu-ddp', 'credit-note-eu-ddp'] as const) {
+    for (const language of SHOP_LANGUAGES) {
+      const input = sampleDocument(name, language)
+      const today = buildCustomerDocument(input).totals
+      const other = [
+        input.lines.map((line, i) => (i === 0 ? { ...line, notGoods: true } : line)),
+        input.lines.map((line, i) => (i === 0 ? { ...line, kind: 'rounding' as const } : line)),
+        input.lines.map((line, i) => (i === 0 ? { ...line, kind: 'adjustment' as const } : line)),
+      ]
+      for (const lines of other) {
+        const totals = buildCustomerDocument({ ...input, lines }).totals
+        assert.equal(totals[0]!.label, general[language], `${name} ${language}`)
+        assert.deepEqual(totals.map((entry) => entry.value), today.map((entry) => entry.value))
+      }
+      // A discount on the goods changes nothing.
+      const discounted = input.lines.map((line, i) => (i === 0 ? { ...line, kind: 'discount' as const } : line))
+      assert.equal(buildCustomerDocument({ ...input, lines: discounted }).totals[0]!.label, today[0]!.label)
+    }
+  }
 })

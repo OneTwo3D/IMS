@@ -77,7 +77,7 @@ No IMS login is required for the customer — authorisation comes from the WC se
 
 ### Invoice PDFs made by IMS from the posted entry
 
-An administrator can switch on IMS's own invoice PDF (off by default). Invoices posted to the accounts from then on are made by IMS from the posted figures, in the order's language. Older invoices keep the accounting system's PDF.
+An administrator can switch on IMS's own invoice PDF (off by default). Invoices posted to the accounts from then on are made by IMS from the posted figures, in the order's language. Older invoices keep the accounting system's PDF. Import duty and customs fees that the shop marked as such are named in that language (English underneath), and on a delivered-duty-paid document the total beside the import charges reads "Total before import charges" when it holds more than goods and delivery, such as a gift card.
 
 - The invoice e-mail and the downloads wait until the PDF is made. Before that, **View PDF** says it is not ready yet.
 - If the posted figures differ from the order's, no PDF is made and the order's activity log shows a warning that says why. Correct the order or the entry, then retry.
