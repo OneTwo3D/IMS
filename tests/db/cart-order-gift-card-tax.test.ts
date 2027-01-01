@@ -597,6 +597,32 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     }
   })
 
+  await t.test('an edit of a webshop order with no invoice yet keeps its card line without a rate', async () => {
+    const { updateSalesOrder } = await import('@/app/actions/sales')
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    try {
+      const made = await ordered({ country: 'US' })
+      // As with invoice posting off: no invoice, and none waiting (a queued one refuses every edit).
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: made.order.id } })
+      const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: { orderBy: { id: 'asc' } } } })
+      assert.deepEqual([stored.accountingInvoiceId, made.card.taxRateId], [null, null], 'PRECONDITION: no invoice, and a card stored without a rate')
+      const address = stored.shippingAddress as Record<string, string>
+      const saved = await updateSalesOrder(stored.id, {
+        customerName: stored.customerName!, customerEmail: stored.customerEmail ?? undefined, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId ?? undefined,
+        billingAddress: address, shippingAddress: address, pricesIncludeVat: stored.pricesIncludeVat, isDraft: false, shippingForeign: Number(stored.shippingForeign), notes: 'checked',
+        ...(stored.taxRateName ? { taxRateName: stored.taxRateName, taxRateValue: Number(stored.taxRatePercent) } : {}),
+        lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0), taxRateId: l.taxRateId })),
+      } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+      assert.equal(saved.success, true, saved.error)
+      const after = await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id }, include: { lines: true } })
+      const card = after.lines.find((l) => l.productId === made.card.productId)!
+      assert.deepEqual([card.taxRateId, Number(card.taxForeign)], [null, 0])
+      assert.deepEqual([after.totalForeign.toFixed(2), after.taxForeign.toFixed(2)], [made.order.totalForeign.toFixed(2), made.order.taxForeign.toFixed(2)])
+    } finally {
+      await db.user.deleteMany({ where: { id: STAFF } })
+    }
+  })
+
   await t.test('a line added beside one that was never recorded stays not recorded', async () => {
     const { updateSalesOrder } = await import('@/app/actions/sales')
     await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })

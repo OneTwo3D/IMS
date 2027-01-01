@@ -1952,8 +1952,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       ? await readPostedInvoiceTaxCodes(db, id, preRead.accountingInvoiceId, { reverseChargeSalesTaxType: (await getAccountingSettings()).reverseChargeSalesTaxType, allowPendingUpdate: true })
       : null
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
+    // Only where there is something to keep: a posted invoice, or a webshop order's card stored without a rate. Any other order's lines are rated as on a draft.
     // A line that moved since this read is caught by the stale-edit check under the order lock.
-    const linesWithoutVat = confirmedEdit ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
+    const linesWithoutVat = confirmedEdit && (preRead.accountingInvoiceId || preRead.cartCheckout) ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
     // What each edited line continues says whether it is a gift card (a line that moved since this read is caught by the stale-edit check under the order lock).
     const savedLines = await db.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, giftCard: true, taxForeign: true }, orderBy: { id: 'asc' } })
     const continuedLines = matchContinuedOrderLines(savedLines, input.lines).map((lineId) => savedLines.find((l) => l.id === lineId))
