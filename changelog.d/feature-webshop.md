@@ -258,3 +258,4 @@
 
 - The checks of a machine draft catch more added web addresses and unseen characters. A part refused before is asked again after the checks or the model change, and its finding says that it was not asked. A settings read that fails is no longer reported as a missing setting.
 - A draft also proposes the alt texts and download titles a language lacks. They are written only when approved on the translations screen. One migration (`product_copies.media_texts`).
+- New screen **Inventory > Translations** (only while both switches are on): the English beside the draft, what the checks found, approve, edit, send back and draft again. A draft with findings is approved only after they are ticked as looked at, here and in the product editor.

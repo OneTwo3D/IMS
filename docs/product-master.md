@@ -81,7 +81,7 @@ Code: `lib/domain/product-master/copy/`. Tables: `product_copies` (one per produ
 
 IMS can draft the German, French and Spanish texts of a product from its approved English copy. **A person always reviews and approves a draft**: nothing is approved or published by the machine. That is slower than publishing straight away, and on purpose; the checks below find slips of form, not wrong meaning.
 
-**Switched on only when all of this is true:** `product_editor_enabled` and `product_translation_enabled` are `true`, IMS is the master of `translations`, and the model, both prices and the key are stored. Otherwise nothing is sent. The screen that shows drafts and their findings is not built yet.
+**Switched on only when all of this is true:** `product_editor_enabled` and `product_translation_enabled` are `true`, IMS is the master of `translations`, and the model, both prices and the key are stored. Otherwise nothing is sent. Drafts are reviewed on **Inventory > Translations** (below).
 
 ### Settings
 
@@ -109,6 +109,7 @@ The first five are set with `npm run settings:set -- --key <key> --value <value>
 - **Picture texts and download titles:** a draft also translates the alt texts and titles that have an English text and none in the language, with the same placeholders, checks, memory and budget. They have no review state of their own and go out with the next publication, so they are only proposals on the copy (`product_copies.media_texts`) until an approval on the translations screen writes them, in one step with the approval, each only where the language still has none and the English one is unchanged. An approval made elsewhere writes none. A copy that is up to date is not drafted for picture texts alone; "Draft again" does it.
 - **If English changes while a draft is being made,** the draft is saved and marked out of date; in the job, nothing is saved where the English copy is no longer approved by then. If the translated copy itself changes, nothing is saved; what was paid for is remembered and used next time.
 - **Translation memory:** a part that passed every check, with its links in the English order, is stored and not paid for twice.
+- **One draft of a copy at a time:** a draft holds a lock of the product and language, so the job and a person do not pay for the same copy; the second is answered `busy`.
 
 ### Findings and what the checks cannot see
 
@@ -117,6 +118,17 @@ A draft carries its findings, by field (and specification row, or picture), unti
 Links that come in another order than in English are only a finding (`html_changed`), because languages reorder sentences; check that each link goes with its words. Two measures or two pictures that change places (for example `24 V` and `5 A` between table rows) give no finding at all.
 
 The checks **cannot see whether the meaning is right**: a wrong word, a lost "not", or swapped left and right pass. A text left in English is flagged (`unchanged_from_source`) only where it has 40 characters or more: names and short values that stayed English are not flagged. The form of address is judged by a few words and verb forms and is sometimes flagged wrongly or missed. A number with a unit is kept exactly as in English, so "2.5 mm" keeps its decimal point. Ordered words are looked for only as written, with up to three further letters. Read every draft before approving it.
+
+### Review
+
+**Inventory > Translations** (`app/(dashboard)/inventory/translations`, actions in `app/actions/product-translations.ts`). Not found while `product_editor_enabled` or `product_translation_enabled` is off; every action needs `inventory.edit`, takes the user from the session and answers `not_found` while either switch is off. Approve, save and send back are the editor's own (`editor.ts`), so the locks, versions and refusals are the same; audit entries hold versions and field names, never product text.
+
+- The list is ordered by the English product name and holds no translated text. It shows the SKU, the language, the number of findings and since when the copy waits, filters by language, and has a second view of the copies that were sent back. Products hidden from the webshop are left out.
+- One translation shows the English beside the draft, the findings at their fields and together at the top, which fields differ from the published text, whether the English changed since the draft, and on request what is published. Fields with nothing new are folded away.
+- **Approve** sends the version and the English hash on screen and is refused where either has moved. A copy with findings is approved only with the tick that they have been looked at (`findings_open` otherwise). The editor refuses such a copy with the same code while both switches are on, and leads here. Approval writes the proposed picture texts shown on the screen. It does not publish.
+- **Edit** saves as a person's text, which locks the copy against machine drafts, and leaves it in review. **Send back** sets it to draft.
+- **Draft again** drafts the one copy anew after a confirmation, also one that was sent back. It is refused for a copy a person holds (typed, edited in the shop, of unknown origin), where the copy has moved since it was read, and while another draft of it runs. It spends from the same daily budget. The request may take up to 4 minutes; no call starts with less than 90 s of that left.
+- The editor's language box shows the findings of a machine draft in review and links to the screen.
 
 ### Spending
 
