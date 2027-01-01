@@ -82,7 +82,7 @@
   "doc.total.vatAtRate": "MwSt. {rate} auf {net}",
   "doc.total.vat": "MwSt. gesamt",
   "doc.total.invoice": "Rechnungsbetrag",
-  "doc.total.credit": "Gutschriftsbetrag",
+  "doc.total.credit": "Korrekturbetrag",
   "doc.paid": "Bezahlt",
   "doc.sterling.rate": "Wechselkurs: 1 GBP = {rate} {currency}",
   "doc.sterling.net": "Nettobetrag in Pfund Sterling",

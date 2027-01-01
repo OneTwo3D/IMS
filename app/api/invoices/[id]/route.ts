@@ -9,7 +9,7 @@ import { logActivity } from '@/lib/activity-log'
 import { auth } from '@/lib/auth'
 import { checkRateLimit, type RateLimitResult } from '@/lib/rate-limit'
 import { getClientIp } from '@/lib/request-ip'
-import { currentInvoiceIsWithdrawn, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { currentInvoiceFileSuffix, currentInvoiceIsWithdrawn, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
 import {
   verifyPdfTokenDetailed,
   type InvoicePdfTokenBinding,
@@ -32,6 +32,8 @@ type InvoicePdfRouteDependencies = {
   loadInvoicePdf: typeof loadCurrentInvoicePdf
   /** Whether the order's current document is one the ledger withdrew (staff label). */
   isWithdrawn?: (orderId: string) => Promise<boolean>
+  /** "-v2" and so on for an amended invoice IMS made. */
+  fileSuffix?: (orderId: string) => Promise<string>
   verifyPdfToken: typeof verifyPdfTokenDetailed
   auditTokenAttempt: (input: InvoicePdfTokenAuditInput) => Promise<void>
   getTokenBinding?: (request: NextRequest, clientIp: string) => Promise<InvoicePdfTokenBinding | null>
@@ -45,6 +47,7 @@ const NO_STORE_HEADERS = {
 const defaultDependencies: InvoicePdfRouteDependencies = {
   loadInvoicePdf: loadCurrentInvoicePdf,
   isWithdrawn: currentInvoiceIsWithdrawn,
+  fileSuffix: currentInvoiceFileSuffix,
   verifyPdfToken: verifyPdfTokenDetailed,
   auditTokenAttempt: auditInvoicePdfTokenAttempt,
   getTokenBinding: getInvoicePdfTokenBinding,
@@ -187,11 +190,12 @@ export async function handleInvoicePdfRoute(
   }
 
   const withdrawn = dependencies.isWithdrawn ? await dependencies.isWithdrawn(id).catch(() => false) : false
+  const suffix = dependencies.fileSuffix ? await dependencies.fileSuffix(id).catch(() => '') : ''
   return new NextResponse(new Uint8Array(pdf), {
     status: 200,
     headers: {
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `inline; filename="invoice-${safeInvoiceFilenameId(id)}${withdrawn ? '-WITHDRAWN' : ''}.pdf"`,
+      'Content-Disposition': `inline; filename="invoice-${safeInvoiceFilenameId(id)}${suffix}${withdrawn ? '-WITHDRAWN' : ''}.pdf"`,
       ...(withdrawn ? { 'X-Invoice-Document-Status': 'withdrawn-by-ledger' } : {}),
       ...NO_STORE_HEADERS,
     },

@@ -3,7 +3,8 @@ import { db } from '@/lib/db'
 import { EmailRecipientErasedError } from '@/lib/domain/erasure/email-recipient'
 import { assertNoStoreCreditInvoiceDocument } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { renderEmailHtml } from '@/lib/email-template'
-import { loadCurrentCreditNotePdf, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { currentInvoiceFileSuffix, loadCurrentCreditNotePdf, loadCurrentInvoicePdf } from '@/lib/domain/invoice-documents/current-document'
+import { resolveInvoicePdfSource } from '@/lib/domain/invoice-documents/ims/source'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { isInvoiceDocumentPublishingEnabled } from '@/lib/domain/invoice-documents/publishing-switch'
 import { formatCountryDisplay } from '@/lib/countries'
@@ -223,6 +224,12 @@ async function buildSalesOrderConfirmationEmail(orderId: string): Promise<Prepar
  * (IMS has not fetched it yet) keeps the rendering it always had.
  */
 async function invoiceEmailPdf(orderId: string, so: SoForPdf, branding: Awaited<ReturnType<typeof getBranding>>): Promise<Buffer> {
+  // An invoice IMS makes itself: the e-mail waits (stays queued) for the stored document and never attaches another rendering of it.
+  if (await resolveInvoicePdfSource(orderId) === 'IMS') {
+    const made = await loadCurrentInvoicePdf(orderId)
+    if (!made) throw new Error('The invoice PDF for this order is not ready to send yet; the invoice e-mail waits for it')
+    return made
+  }
   if (await isInvoiceDocumentPublishingEnabled()) {
     const stored = await loadCurrentInvoicePdf(orderId)
     if (stored) return stored
@@ -252,7 +259,7 @@ async function buildInvoiceEmail(orderId: string, options?: { accountingPdf?: bo
   }
 
   const tz = await getDisplayTimeZone()
-  const attachments = [{ filename: `Invoice-${ref}.pdf`, content: pdfBuffer }]
+  const attachments = [{ filename: `Invoice-${ref}${await currentInvoiceFileSuffix(orderId)}.pdf`, content: pdfBuffer }]
   if (await isCustomerLanguageEnabled()) {
     const invoiceDate = dayInZone(so.invoicedAt ?? so.createdAt, tz)
     const email = await renderCustomerEmail('invoice', so.language ?? null, {

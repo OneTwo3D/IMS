@@ -158,6 +158,9 @@ test('every path that links a customer to a sales order is in the census', () =>
 const CONTACT_COPY_CENSUS: Record<string, number> = {
   'app/actions/sales.ts': 2, // the manual order's invoice payload, and the refund's credit note payload
   'lib/connectors/woocommerce/sync/order-import.ts': 1, // the storefront order's invoice payload (also the hold's accountingPayload)
+  // Not payloads: the name READ BACK from a posted entry, used only when the order has none, and its type. Nothing is sent to the ledger.
+  'lib/domain/invoice-documents/ims/build-input.ts': 1,
+  'lib/domain/invoice-documents/ims/ledger-document.ts': 1,
 }
 
 test('every customer-side accounting payload that copies a contact name or email is in the census', () => {

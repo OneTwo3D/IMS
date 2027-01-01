@@ -39,6 +39,7 @@ function parseSelection(body: Record<string, unknown>): ProductCsvSelection | st
       lifecycleStatus: lifecycleStatus as ProductLifecycleStatus | 'ALL' | undefined,
       categoryId: str(raw.categoryId),
       supplierId: str(raw.supplierId),
+      giftCard: raw.giftCard === 'unanswered' ? 'unanswered' : undefined,
     }
     return { mode: 'filter', filter }
   }
