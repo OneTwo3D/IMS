@@ -388,8 +388,15 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'The original basis-aware producer; round 5 moved its period totals and margin bound onto unrounded aggregates. o3d-7jfq: it now PUBLISHES netRevenueBound for the three linear figures instead of leaving each consumer to re-derive it from two signed bucket columns.',
   },
   {
+    file: 'lib/domain/sales/order-margin.ts',
+    figures: ['orderMarginPercent', 'revenue'],
+    treatment: 'refund-blind',
+    reason:
+      'The one per-order margin shown on the sales order list and page, on goods sales excluding VAT. Refunds are not taken off; the order page lists that order’s own refunds beneath it, and help-docs/sales.md says so.',
+  },
+  {
     file: 'app/actions/sales.ts',
-    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'unearnedRevenueAmount'],
+    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'unearnedRevenueAmount', 'withholdPartlyShippedMargin'],
     treatment: 'refund-blind',
     reason:
       'Per-order profitMarginPercent plus revenue-deferral ledger fields. Same reading as the order detail page.',
