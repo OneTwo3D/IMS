@@ -174,7 +174,7 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.equal(event!.title, `New order ${order.orderNumber}`)
     assert.equal(event!.body, `${await symbol('GBP')}123.45`)
     assert.equal(event!.path, `/sales/${order.id}`)
-    assert.equal((await events('NEW_ORDER', euro.id))[0]!.body, `89.00\u00a0${await symbol('EUR')}`)
+    assert.equal((await events('NEW_ORDER', euro.id))[0]!.body, `${await symbol('EUR')}89.00`)
     assert.equal((await events('NEW_ORDER', zero.id))[0]!.body, `${await symbol('GBP')}0.00`)
     for (const none of [held, draft, unpaid]) assert.equal((await events('NEW_ORDER', none.id)).length, 0)
     assert.equal((await deliveriesFor(order.id)).length, 2)

@@ -11,7 +11,7 @@ test('the shared rule: the symbol goes where its currency puts it', () => {
     ['C$', undefined, 'C$1'],
     ['¥', 'PREFIX', '¥1'],
     // Every stored row says PREFIX: the known symbols do not take its word.
-    ['€', 'PREFIX', '1\u00a0€'],
+    ['€', 'POSTFIX', '€1'],
     ['kr', 'PREFIX', '1\u00a0kr'],
     ['zł', undefined, '1\u00a0zł'],
     ['Kč', undefined, '1\u00a0Kč'],
@@ -28,26 +28,26 @@ test('the shared rule: the symbol goes where its currency puts it', () => {
   }
 })
 
-test('every money formatter puts the euro behind, sign first, and the pound in front', () => {
-  assert.equal(formatMoney(-1190, '€', 'PREFIX'), '-1,190.00\u00a0€')
-  assert.equal(formatMoneyDocument(-1190, '€', 'PREFIX'), '-1190.00\u00a0€')
-  assert.equal(formatMoneyDecimalString('-1190.00', '€', 'PREFIX'), '-1190.00\u00a0€')
-  assert.equal(formatMoneyCode(-1190, 'EUR'), '-1,190.00\u00a0€')
+test('every money formatter puts the sign first, then the euro or pound, and the krona behind', () => {
+  assert.equal(formatMoney(-1190, '€', 'PREFIX'), '-€1,190.00')
+  assert.equal(formatMoneyDocument(-1190, '€', 'PREFIX'), '-€1,190.00')
+  assert.equal(formatMoneyDecimalString('-1190.00', '€', 'PREFIX'), '-€1190.00')
+  assert.equal(formatMoneyCode(-1190, 'EUR'), '-€1,190.00')
   assert.equal(formatMoneyCode(-1190, 'SEK'), '-1,190.00\u00a0kr')
   assert.equal(formatMoneyCode(-1190, 'GBP'), '-£1,190.00')
-  assert.equal(formatMoneyCodeExact('90071992547409.99', 'EUR', { fractionDigits: 2 }), '90,071,992,547,409.99\u00a0€')
+  assert.equal(formatMoneyCodeExact('90071992547409.99', 'EUR', { fractionDigits: 2 }), '€90,071,992,547,409.99')
   assert.equal(formatMoneyCodeExact('90071992547409.99', 'GBP', { fractionDigits: 2 }), '£90,071,992,547,409.99')
-  assert.equal(formatCompactMoneyCode(-1200, 'EUR'), '-1.2k\u00a0€')
+  assert.equal(formatCompactMoneyCode(-1200, 'EUR'), '-€1.2k')
   assert.equal(formatCompactMoneyCode(1200, 'GBP'), '£1.2k')
-  assert.equal(formatCompactMoney(-1200, '€', 'PREFIX'), '-1.2K\u00a0€')
-  assert.equal(formatCompactMoney(2_500_000, '€'), '2.5M\u00a0€')
-  assert.equal(formatCompactMoney(5, '€'), '5.00\u00a0€')
+  assert.equal(formatCompactMoney(-1200, '€', 'PREFIX'), '-€1.2K')
+  assert.equal(formatCompactMoney(2_500_000, '€'), '€2.5M')
+  assert.equal(formatCompactMoney(5, '€'), '€5.00')
   assert.equal(formatCompactMoney(-1200, '£'), '-£1.2K')
 })
 
 test('formatMoney groups thousands and places the symbol', () => {
   assert.equal(formatMoney(12345.67, '£'), '£12,345.67')
-  assert.equal(formatMoney(23.99, '€', 'POSTFIX'), '23.99\u00a0€')
+  assert.equal(formatMoney(23.99, '€', 'POSTFIX'), '€23.99')
   assert.equal(formatMoney(1234567.5, '$'), '$1,234,567.50')
 })
 
@@ -83,9 +83,10 @@ test('formatMoney agrees with formatMoneyCode for the same figure', () => {
   assert.equal(formatMoney(1234.5678, 'KWD', undefined, 3).replace('KWD', ''), formatMoneyCode(1234.5678, 'KWD').replace(/KWD\s?/, ''))
 })
 
-test('formatMoneyDocument keeps the ungrouped document style', () => {
-  assert.equal(formatMoneyDocument(12345.67, '£', 'PREFIX'), '£12345.67')
-  assert.equal(formatMoneyDocument(23.99, '€', 'POSTFIX'), '23.99\u00a0€')
+test('formatMoneyDocument groups thousands like the screens, and never the decimals', () => {
+  assert.equal(formatMoneyDocument(12345.67, '£', 'PREFIX'), '£12,345.67')
+  assert.equal(formatMoneyDocument(23.99, '€', 'POSTFIX'), '€23.99')
   assert.equal(formatMoneyDocument(-5, '£'), '-£5.00')
-  assert.equal(formatMoneyDocument(1234, '¥', 'PREFIX', 0), '¥1234')
+  assert.equal(formatMoneyDocument(1234, '¥', 'PREFIX', 0), '¥1,234')
+  assert.equal(formatMoneyDocument(1234567.5, 'KD', undefined, 4), 'KD1,234,567.5000')
 })

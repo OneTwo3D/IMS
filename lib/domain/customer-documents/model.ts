@@ -1,11 +1,12 @@
 /**
  * WHAT A CUSTOMER INVOICE OR CREDIT NOTE SAYS: plain data in, every printed string out, in the order's language. Pure: no database, no settings,
  * no clock. The figures are the caller's (those of the posted accounting entry); nothing here works VAT out. It does refuse figures that do not
- * add up, so a document that contradicts itself is never drawn.
+ * add up, so a document that contradicts itself is never drawn, and a UK supply with VAT in a currency other than pounds (a person looks at it:
+ * no VAT figure in pounds is ever printed). IOSS and VOEC registration numbers are never printed.
  */
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { countryNameIn, formatDayIn, formatMoneyIn, formatNumberIn, formatRateIn, resolveShopLanguage, translator, type ShopLanguage } from '@/lib/domain/shop-emails/locale'
+import { countryNameIn, formatDayIn, formatMoneyIn, formatNumberIn, formatRateIn, resolveShopLanguage, translator, type MessageKey, type ShopLanguage } from '@/lib/domain/shop-emails/locale'
 import { VAT_WORDING, type VatCase } from './vat-wording'
 
 export type DocumentParty = {
@@ -18,8 +19,12 @@ export type DocumentParty = {
 }
 
 export type DocumentLine = {
-  /** A product line's own wording (already the customer's). Delivery, discount, rounding and other lines are named by the document. */
-  kind?: 'item' | 'delivery' | 'discount' | 'rounding' | 'adjustment'
+  /**
+   * A product line's own wording (already the customer's). Delivery, discount, rounding and other lines are named by the document.
+   * `import-charges` is the import VAT and duty paid on the buyer's behalf (DDP): not VAT of this sale, so its VAT is 0 and it names no rate.
+   * `import-fee` is an import duty or customs fee of the order beside it (DDP), named by its own wording and added up with it in the totals.
+   */
+  kind?: 'item' | 'delivery' | 'discount' | 'rounding' | 'adjustment' | 'import-charges' | 'import-fee'
   description?: string
   sku?: string | null
   quantity?: string | null
@@ -52,11 +57,16 @@ export type CustomerDocumentInput = {
   currency: string
   lines: DocumentLine[]
   totals: { net: string; vat: string; gross: string }
-  /** The IOSS or VOEC number, printed when given. */
-  schemeNumber?: string | null
-  /** For a UK supply in another currency: the figures in pounds and the rate (units of the document's currency per 1 GBP) of the posted entry. */
-  sterling?: { rate: string; net: string; vat: string } | null
+  /**
+   * IOSS invoice not in euro only: the goods value without VAT in euro, as the shop recorded it at the sale. Information beside the totals,
+   * part of no sum; absent where the shop recorded none.
+   */
+  goodsValueEur?: string | null
 }
+
+/** The reason a UK supply with VAT in another currency gets no document. */
+export const UK_FOREIGN_CURRENCY_REFUSAL = 'UK sale in another currency: a person must check how its VAT is to be stated in pounds sterling'
+
 
 export type CustomerDocumentModel = {
   language: ShopLanguage
@@ -69,9 +79,11 @@ export type CustomerDocumentModel = {
   columns: string[]
   rows: string[][]
   totals: { label: string; value: string; strong?: boolean }[]
-  sterling: { label: string; value: string }[]
+  /** Figures beside the totals that are part of no sum. */
+  information: { label: string; value: string }[]
   notices: { local: string; english: string | null }[]
-  closing: string
+  /** Thanks for the order, on an invoice only. */
+  closing: string | null
   footerLines: string[]
   pageLabel: (page: number, pages: number) => string
 }
@@ -100,7 +112,7 @@ function assertAddsUp(input: CustomerDocumentInput): void {
 export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDocumentModel {
   const language = resolveShopLanguage(input.language)
   const t = translator(language)
-  const money = (amount: string | Decimal) => formatMoneyIn(amount, input.currency, language)
+  const money = (amount: string | Decimal) => formatMoneyIn(amount, input.currency, language, { euroAsCode: true })
   const credit = input.kind === 'credit-note'
   const number = clean(input.number)
   if (!number) throw new Error('A customer document needs its number')
@@ -108,7 +120,9 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
   if (input.lines.length === 0) throw new Error('A customer document needs at least one line')
   assertAddsUp(input)
   const foreignUkVat = input.vatCase === 'uk' && input.currency.trim().toUpperCase() !== 'GBP' && !toDecimal(input.totals.vat).isZero()
-  if (foreignUkVat && !input.sterling) throw new Error('UK VAT charged in another currency is also stated in pounds sterling')
+  if (foreignUkVat) throw new Error(UK_FOREIGN_CURRENCY_REFUSAL)
+  /** A label the buyer must be able to read and a customs officer too: the order's language, English beneath. */
+  const withEnglish = (key: MessageKey) => (language === 'en' ? t(key) : `${t(key)}\n${translator('en')(key)}`)
 
   const party = (heading: string, who: DocumentParty, extra: string[] = []) => ({
     heading,
@@ -124,8 +138,6 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
   const { seller } = input
   const sellerExtra = [
     ...(clean(seller.companyNumber) ? [t('doc.companyNumber', { number: clean(seller.companyNumber) })] : []),
-    ...(clean(input.schemeNumber) && input.vatCase === 'eu-ioss' ? [t('doc.iossNumber', { number: clean(input.schemeNumber) })] : []),
-    ...(clean(input.schemeNumber) && input.vatCase === 'no-voec' ? [t('doc.voecNumber', { number: clean(input.schemeNumber) })] : []),
     ...(clean(seller.email) ? [clean(seller.email)] : []),
   ]
 
@@ -138,11 +150,13 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
     ...(input.dueDate && !input.paid && !credit ? [{ label: t('doc.dueDate'), value: formatDayIn(input.dueDate, language) }] : []),
   ]
 
+  // With the duty on lines of its own, the scheme amount is the import VAT alone.
+  const chargesLabel = withEnglish(input.lines.some((line) => line.kind === 'import-fee') ? 'doc.line.import-vat' : 'doc.line.import-charges')
   const rows = input.lines.map((line) => {
     const kind = line.kind ?? 'item'
-    const description = kind === 'item'
+    const description = kind === 'item' || kind === 'import-fee'
       ? `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
-      : t(`doc.line.${kind}`)
+      : kind === 'import-charges' ? chargesLabel : t(`doc.line.${kind}`)
     return [
       description,
       line.quantity ? formatNumberIn(line.quantity, language) : '',
@@ -162,26 +176,38 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
     const bucket = byRate.get(key) ?? { net: new Prisma.Decimal(0), vat: new Prisma.Decimal(0) }
     byRate.set(key, { net: bucket.net.add(toDecimal(line.net)), vat: bucket.vat.add(toDecimal(line.vat)) })
   }
-  const totals = [
-    { label: t('doc.total.net'), value: money(input.totals.net) },
-    ...[...byRate.entries()]
-      .sort(([a], [b]) => toDecimal(b).comparedTo(toDecimal(a)))
-      .map(([rate, bucket]) => ({ label: t('doc.total.vatAtRate', { rate: formatRateIn(rate, language), net: money(bucket.net) }), value: money(bucket.vat) })),
-    { label: t('doc.total.vat'), value: money(input.totals.vat) },
-    { label: t(credit ? 'doc.total.credit' : 'doc.total.invoice'), value: money(input.totals.gross), strong: true },
-  ]
-
-  const sterling = foreignUkVat && input.sterling
+  const vatByRate = [...byRate.entries()]
+    .sort(([a], [b]) => toDecimal(b).comparedTo(toDecimal(a)))
+    .map(([rate, bucket]) => ({ label: t('doc.total.vatAtRate', { rate: formatRateIn(rate, language), net: money(bucket.net) }), value: money(bucket.vat) }))
+  const grandTotal = { label: t(credit ? 'doc.total.credit' : 'doc.total.invoice'), value: money(input.totals.gross), strong: true }
+  // An import charge (DDP) is part of the total without being part of what VAT is worked on: it is shown on its own, so the figures add up
+  // as they are read (goods and delivery, VAT on them, the charge, the total).
+  const charges = input.lines.filter((line) => line.kind === 'import-charges' || line.kind === 'import-fee')
+  const charged = sum(charges, 'net')
+  const totals = charges.length > 0
     ? [
-        { label: t('doc.sterling.rate', { rate: formatNumberIn(toDecimal(input.sterling.rate).toDecimalPlaces(6), language), currency: input.currency }), value: '' },
-        { label: t('doc.sterling.net'), value: formatMoneyIn(input.sterling.net, 'GBP', language) },
-        { label: t('doc.sterling.vat'), value: formatMoneyIn(input.sterling.vat, 'GBP', language) },
+        {
+          label: withEnglish(input.lines.some((line) => line.kind === 'delivery') ? 'doc.total.goodsAndDelivery' : 'doc.total.goods'),
+          value: money(toDecimal(input.totals.net).sub(charged)),
+        },
+        ...vatByRate,
+        { label: withEnglish('doc.line.import-charges'), value: money(charged) },
+        grandTotal,
       ]
+    : [
+        { label: t('doc.total.net'), value: money(input.totals.net) },
+        ...vatByRate,
+        { label: t('doc.total.vat'), value: money(input.totals.vat) },
+        grandTotal,
+      ]
+
+  const information = !credit && input.vatCase === 'eu-ioss' && input.currency.trim().toUpperCase() !== 'EUR' && input.goodsValueEur
+    ? [{ label: withEnglish('doc.goodsValueEur'), value: formatMoneyIn(input.goodsValueEur, 'EUR', language, { euroAsCode: true }) }]
     : []
 
-  const notices = input.vatCase === 'uk'
-    ? []
-    : [{ local: VAT_WORDING[input.vatCase].text[language], english: language === 'en' ? null : VAT_WORDING[input.vatCase].text.en }]
+  const wording = input.vatCase === 'uk' ? null : VAT_WORDING[input.vatCase]
+  const sentence = wording && ((credit && wording.creditNote) || wording.text)
+  const notices = sentence ? [{ local: sentence[language], english: language === 'en' ? null : sentence.en }] : []
 
   return {
     language,
@@ -201,9 +227,9 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
     ],
     rows,
     totals,
-    sterling,
+    information,
     notices,
-    closing: t('doc.thanks'),
+    closing: credit ? null : t('doc.thanks'),
     footerLines: seller.footerLines,
     pageLabel: (page, pages) => t('doc.page', { page: String(page), pages: String(pages) }),
   }
