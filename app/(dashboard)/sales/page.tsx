@@ -17,7 +17,6 @@ import { requireInternalUser } from '@/lib/auth/server'
 export const metadata: Metadata = { title: 'Sales Orders' }
 
 type SearchParams = { q?: string; status?: string; invoicing?: string; page?: string; completed?: string; archived?: string; quotes?: string; cf?: string; cfv?: string; newOrderFor?: string }
-type SortParams = { sort?: string; dir?: string }
 
 /**
  * The gate first, then the skeleton while the list is read. Not a loading.tsx: that would also wrap the record
@@ -31,6 +30,8 @@ export default async function SalesPage(props: { searchParams: Promise<SearchPar
     </Suspense>
   )
 }
+
+type SortParams = { sort?: string; dir?: string }
 
 async function SalesList({ searchParams }: { searchParams: Promise<SearchParams & SortParams> }) {
   const sp = await searchParams
