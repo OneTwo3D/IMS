@@ -35,10 +35,22 @@ const state = {
   refusalQueue: [] as Row[],
   /** Every settings upsert, so a watermark that is never written is visible. */
   settingUpserts: [] as Array<{ key: string; value: string }>,
+  /** What `GET /orders/<id>` answers, and the reads made. */
+  liveOrder: (() => ({ data: null, error: 'WC API error: 500' })) as () => { data: unknown; error?: string },
+  liveReads: [] as string[],
   /** Status-mapping rows the double will return, keyed by the stored externalStatus. */
   statusMappings: [{ externalStatus: 'processing', imsStatus: 'PROCESSING' }] as Row[],
 }
 
+mock.module('@/lib/connectors/woocommerce/api', {
+  namedExports: {
+    wcFetch: async (path: string) => { state.liveReads.push(path); return state.liveOrder() },
+    wcPost: async () => ({ data: null }),
+    wcPut: async () => ({ data: null }),
+    MAX_WC_PAGE_WALK_PAGES: 1000,
+    describeWcPageWalkCeilingStall: () => '',
+  },
+})
 mock.module('@/lib/activity-log', {
   namedExports: { logActivity: async (entry: Row) => { state.activity.push(entry) } },
 })
@@ -371,18 +383,57 @@ test('an unpaid order with no lines is handled and left out: no order, no refusa
   assert.deepEqual(state.activity, [], 'every save delivers it again: nothing goes to the activity log')
 })
 
-test('a queued FX snapshot of an unpaid order with no lines is retired, not replayed for ever', async () => {
+/** A pending-FX row as an older release left it: the stored snapshot is unpaid and has no lines. Replayed by the real retry loop. */
+async function replayEmptySnapshot(id: number, live: () => { data: unknown; error?: string }) {
   reset()
-  state.refusalQueue.push({ id: 'fx-1', status: 'PENDING', payload: {} })
-
-  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
-  const result = await importWcOrder(wcOrder(231, 'pending') as never, {
-    createAdmission: 'preauthorised-by-status-query',
-    pendingFxRetryLogId: 'fx-1',
+  state.settings.set('wc_sync_order_statuses', JSON.stringify(['pending', 'processing']))
+  state.liveOrder = live
+  state.liveReads = []
+  const { buildPendingFxOrderPayload, retryPendingWcOrdersWaitingForFx } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  state.refusalQueue.push({
+    id: 'fx-1', connector: 'woocommerce', direction: 'FROM_CONNECTOR', entityType: 'SalesOrder', status: 'PENDING', externalId: String(id),
+    payload: buildPendingFxOrderPayload(wcOrder(id, 'pending') as never, { currency: 'GBP', message: 'no rate' } as never),
   })
+  const result = await retryPendingWcOrdersWaitingForFx()
+  assert.deepEqual(state.liveReads, [`/orders/${id}`], 'the live order is read by id before anything is retired')
+  return { result, row: state.refusalQueue[0]! }
+}
 
-  assert.equal(result.leftOut, 'unpaid_without_lines')
-  assert.equal(state.refusalQueue[0].status, 'SYNCED')
+test('a queued FX snapshot of an unpaid order with no lines is retired when the live order is still empty', async () => {
+  const { row, result } = await replayEmptySnapshot(231, () => ({ data: wcOrder(231, 'pending') }))
+  assert.equal(row.status, 'SYNCED')
+  assert.equal(result.imported + result.failed + result.stillPending, 0)
+  assert.equal(state.createdOrders, 0)
+})
+
+test('a queued empty snapshot whose live order has lines now is imported, not retired as empty', async () => {
+  const line = { id: 1, name: 'x', product_id: 1, variation_id: 0, quantity: 1, subtotal: '10', total: '10', total_tax: '0', sku: 'x', price: 10, taxes: [], meta_data: [] }
+  // Held on the live read only: the ordinary route takes the update path, which is observable on this double.
+  const { row } = await replayEmptySnapshot(232, () => {
+    state.held = true
+    return { data: { ...wcOrder(232, 'pending'), line_items: [line] } }
+  })
+  assert.deepEqual(state.updatedOrderIds, ['so-existing'], 'the live order went through the import')
+  assert.notEqual(row.errorMessage, 'Unpaid order with no lines; a later delivery imports it')
+})
+
+test('a queued empty snapshot stays PENDING while the live order cannot be read', async () => {
+  for (const error of ['WC API error: 500 boom', 'WC API error: 404 rest_no_route']) {
+    const { row, result } = await replayEmptySnapshot(233, () => ({ data: null, error }))
+    assert.equal(row.status, 'PENDING', error)
+    assert.equal(result.stillPending, 1, error)
+    assert.ok(row.syncedAt instanceof Date, 'stamped, so it rotates behind the other rows')
+  }
+})
+
+test('a queued empty snapshot of an order deleted in the shop is retired', async () => {
+  for (const error of ['WC API error: 404 woocommerce_rest_shop_order_invalid_id: Invalid ID.', 'WC API error: 410 gone']) {
+    const { row } = await replayEmptySnapshot(234, () => ({ data: null, error }))
+    assert.equal(row.status, 'SYNCED', error)
+  }
+  const { row } = await replayEmptySnapshot(234, () => ({ data: wcOrder(234, 'trash') }))
+  assert.equal(row.status, 'SYNCED', 'trashed')
+  assert.equal(refusalRows().length, 0)
 })
 
 // --- the refusal is durable, by order id ----------------------------------------------------

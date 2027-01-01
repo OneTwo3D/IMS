@@ -207,6 +207,8 @@ async function mark(link: Wanted['link'], data: { discontinuedByImsExternalId?: 
   await db.wmsProductLink.updateMany({ where: { id: link.id, externalProductId: link.externalProductId }, data })
 }
 
+const unsettledVerdict = (sku: string, retryDelayMs: number): Verdict => ({ kind: 'held', reason: `an earlier write for ${sku} may still arrive in Mintsoft; it is read again when it no longer can`, retryDelayMs })
+
 const failed = (read: { reason: string; held?: boolean }): Verdict => ({ kind: read.held ? 'held' : 'retry', reason: read.reason })
 
 async function attempt(productId: string, request: Request, mayStillSend: () => Promise<boolean>): Promise<Verdict> {
@@ -232,9 +234,7 @@ async function attempt(productId: string, request: Request, mayStillSend: () => 
   const target = action === 'discontinue'
   if (remote.discontinued === target) {
     const unsettled = unsettledMs(link.discontinueUnconfirmedAt)
-    if (unsettled > 0 && !(target && isMarkedByIms(link))) {
-      return { kind: 'held', reason: `an earlier write for ${product.sku} may still arrive in Mintsoft; it is read again when it no longer can`, retryDelayMs: unsettled }
-    }
+    if (unsettled > 0) return unsettledVerdict(product.sku, unsettled)
     // Discontinued already: done, and not ours unless IMS set it. Restoring: the mark is gone already, so is IMS's claim.
     await mark(link, { discontinueUnconfirmedAt: null, ...(target ? {} : { discontinuedByImsExternalId: null }) })
     return { kind: 'done' }
@@ -289,12 +289,16 @@ async function write(request: Request, wanted: Wanted, sku: string, mayStillSend
   if (after.value === 'missing' || after.value.discontinued !== target) {
     return { kind: 'needs-operator', reason: `Mintsoft accepted the change but ${sku} does not read as ${target ? '' : 'not '}discontinued` }
   }
-  await mark(link, { discontinueUnconfirmedAt: null, discontinuedByImsExternalId: target ? externalId : null })
+  // An EARLIER write with no answer can still arrive after this one: its time and IMS's claim stay until it no longer can, so that it is read again.
+  const earlier = unsettledMs(link.discontinueUnconfirmedAt) > 0 ? link.discontinueUnconfirmedAt : null
+  await mark(link, { discontinueUnconfirmedAt: earlier, discontinuedByImsExternalId: target || earlier ? externalId : null })
   await log(product.id, 'set', 'INFO', `${sku} ${target ? 'marked discontinued in Mintsoft (archived in IMS)' : 'no longer marked discontinued in Mintsoft (no longer archived in IMS)'}`)
 
   // A change made while the request was on the wire.
   const next = await readWanted(product.id)
-  return next && next.action !== action ? { kind: 'retry', reason: `${sku} changed in IMS while its Mintsoft mark was being written` } : { kind: 'done' }
+  // While the claim is kept, a restored product still reads as wanting a restore: that is the same action, not a change.
+  if (next && next.action !== action) return { kind: 'retry', reason: `${sku} changed in IMS while its Mintsoft mark was being written` }
+  return earlier ? unsettledVerdict(sku, unsettledMs(earlier)) : { kind: 'done' }
 }
 
 const productIdOf = (row: IntegrationOutboxRow): string | null => {

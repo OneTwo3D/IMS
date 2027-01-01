@@ -607,6 +607,7 @@ Product **content** (description, picture) is authored in WooCommerce and flows 
 - Queued on the status change's transaction in the integration outbox (`mintsoft/product.discontinue`) and drained by the `mintsoft-webhook-sweeper` cron. A writer without the `sync` permission queues nothing, and nothing catches such a product up later.
 - Before marking, the job reads Mintsoft's stock in every warehouse. Stock on hand, or no stock record, sends nothing and waits 6 hours without spending an attempt; a failed read is retried. A bundle is left alone (writing `DisCont` on one is not verified).
 - The write is the verified partial body `POST /api/Product {ID, SKU, DisCont}`; `Success === true` is required and the product is read back. A read-back that differs goes to Sync > Exceptions.
+- A write whose answer is lost may still arrive for 15 minutes (`discontinueUnconfirmedAt`). Until then the job stays queued, without spending an attempt, even when Mintsoft already shows the wanted value, and IMS keeps its claim on the mark when the product is set back; then the product is read once more and corrected if needed.
 - The producer-side hold and the outbound-write grant apply (ownership row `mintsoft / product.discontinue`). A change shadowed before step M is live is never sent later.
 - Migration (expand-only): `wms_product_links.discontinuedByImsExternalId` and `discontinueUnconfirmedAt`.
 
