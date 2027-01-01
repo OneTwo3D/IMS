@@ -15,6 +15,7 @@ import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { toIsoCountryCode } from '@/lib/countries'
+import { labelOriginName } from '@/lib/products/label-origin'
 import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger'
 import { Prisma, ProductType } from '@/app/generated/prisma/client'
 import { scheduleWmsProductSync, isAnyWmsConnectorEnabled } from '@/lib/domain/wms/product-sync-dispatch'
@@ -38,6 +39,7 @@ import {
 } from '@/lib/products/bom-recipe'
 import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
+import { readGiftCardAnswer } from '@/lib/products/gift-card-answer'
 import { buildProductListWhere, type ShopVisibility } from '@/lib/products/list-filter'
 import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, VARIANT_ATTRIBUTE_LIMIT_MESSAGE, combinationKey, countVariantCombinations, createCombinationReader, parseOptionValues, variantCombinationLimitMessage, variantCombinations } from '@/lib/products/variant-combinations'
@@ -142,8 +144,8 @@ export type ProductDetail = ProductRow & {
   /** The product's own status (the edit form's value). `lifecycleStatus` is the one shown, which a parent may impose. */
   ownLifecycleStatus: ProductLifecycleStatus
   parentLifecycleStatus: ProductLifecycleStatus | null
-  /** Whether the product is marked as a gift card. */
-  giftCard: boolean
+  /** Whether the product is a gift card; null where nobody has said. */
+  giftCard: boolean | null
   description: string | null
   leadTimeDays: number | null          // manual lead-time override
   observedLeadTimeDays: number | null  // auto P95 from PO receipts
@@ -152,6 +154,14 @@ export type ProductDetail = ProductRow & {
   depthCm: string | null
   hsCode: string | null
   countryOfOrigin: string | null
+  /** False where a label may not state the stored origin because nobody gave it (lib/products/label-origin.ts). */
+  /** The stored "this origin is a stand-in" fact (null: not recorded). */
+  originStandIn: boolean | null
+  /** The country name the label prints (the parent's where the variant has no declared one), or null. */
+  labelOrigin: string | null
+  /** Mirrored from the shop; a variant without its own shows its parent's, as the label does. */
+  manufacturer: string | null
+  manufacturerCity: string | null
   customsDescription: string | null
   variants: ProductRow[]
   stockByWarehouse: {
@@ -197,6 +207,7 @@ export async function listProducts(params: {
   categoryId?: string
   supplierId?: string
   shopVisibility?: ShopVisibility
+  giftCard?: 'unanswered'
   page?: number
   pageSize?: number
   sort?: SortField
@@ -414,7 +425,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       where: { id },
       include: {
         category: { select: { id: true, name: true } },
-        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true } },
+        parent: { select: { sku: true, imageUrl: true, lifecycleStatus: true, manufacturer: true, manufacturerCity: true, countryOfOrigin: true, countryOfOriginStandIn: true } },
         preferredSupplier: { select: { id: true, name: true } },
         variants: {
           include: {
@@ -597,6 +608,10 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     mpn: p.mpn,
     hsCode: p.hsCode ?? null,
     countryOfOrigin: p.countryOfOrigin ?? null,
+    originStandIn: p.countryOfOriginStandIn,
+    labelOrigin: labelOriginName(p, p.parent),
+    manufacturer: p.manufacturer?.trim() || p.parent?.manufacturer?.trim() || null,
+    manufacturerCity: p.manufacturerCity?.trim() || p.parent?.manufacturerCity?.trim() || null,
     customsDescription: p.customsDescription ?? null,
     leadTimeDays: p.leadTimeDays ?? null,
     observedLeadTimeDays: p.observedLeadTimeDays ?? null,
@@ -622,7 +637,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     lifecycleStatus: p.lifecycleStatus,
     ownLifecycleStatus: ownStatusOf(p),
     parentLifecycleStatus: p.parent?.lifecycleStatus ?? null,
-    giftCard: p.giftCard === true,
+    giftCard: p.giftCard,
     variantCount: p.variants.length,
     totalStock: totalStockQty.toFixed(2),
     allocatedStock: totalAllocated.toFixed(2),
@@ -835,6 +850,7 @@ export async function createProduct(
   }
 
   const data = parsed.data
+  const giftCardAnswer = readGiftCardAnswer(formData.get('giftCard'))
 
   // Check SKU uniqueness
   const existing = await db.product.findUnique({ where: { sku: data.sku } })
@@ -905,6 +921,7 @@ export async function createProduct(
         // unchanged: the WMS/customs push resolves the CN fallback at send time
         // (resolveMintsoftCountryOfManufacture), so only provenance is preserved. wms-connector-boundary-ok: o3d-vj5: prose reference to the connector-side resolver; no connector behaviour is taken here.
         countryOfOrigin: data.countryOfOrigin || null,
+        countryOfOriginStandIn: data.countryOfOrigin ? false : null,
         customsDescription: data.customsDescription || null,
         weight: data.weight ? data.weight : null,
         // inventory.prices gates the price and tax-category fields: without it a new product starts unpriced.
@@ -921,8 +938,9 @@ export async function createProduct(
         heightCm: data.heightCm || null,
         depthCm: data.depthCm || null,
         ...status,
-        // Unticked stays "nobody said", so the shop's evidence can still mark it. Without the permission nothing is set, from the form or the parent.
-        ...(canEditPrices && formData.get('giftCard') === 'on' ? { giftCard: true } : parentMark.data),
+        // Not answered stays "nobody said", so the shop's evidence can still mark it (a gift card parent's mark is still copied). Without the
+        // permission nothing is set from the form.
+        ...(canEditPrices && giftCardAnswer !== null ? { giftCard: giftCardAnswer } : parentMark.data),
         leadTimeDays: parseLeadTimeOverride(data.leadTimeDays),
       },
     })
@@ -1021,9 +1039,10 @@ export async function updateProduct(
   }
 
   const data = parsed.data
-  // The gift card box is written only when it was changed on the form, so saving something else never undoes a mark set meanwhile. Gated like the tax category.
-  const giftCardTicked = formData.get('giftCard') === 'on'
-  const giftCardChanged = canEditPrices && formData.get('giftCardTouched') === 'true'
+  // The gift card answer is written only when it was changed on the form, so saving something else never undoes a mark set meanwhile, and only
+  // as Yes or No: a call without the field, or with Not answered, leaves the stored value. Gated like the tax category.
+  const giftCardAnswer = readGiftCardAnswer(formData.get('giftCard'))
+  const giftCardChanged = canEditPrices && formData.get('giftCardTouched') === 'true' && giftCardAnswer !== null
 
   // Check SKU uniqueness (exclude self)
   const existing = await db.product.findFirst({ where: { sku: data.sku, NOT: { id } } })
@@ -1213,7 +1232,7 @@ export async function updateProduct(
         heightCm: data.heightCm || null,
         depthCm: data.depthCm || null,
         ...status,
-        ...(giftCardChanged ? { giftCard: giftCardTicked } : {}),
+        ...(giftCardChanged ? { giftCard: giftCardAnswer } : {}),
         // Only touch the manual lead-time override when the form actually submitted the
         // field (blank → clear → null). A caller that omits it leaves the override as-is.
         ...(formData.has('leadTimeDays') ? { leadTimeDays: parseLeadTimeOverride(data.leadTimeDays) } : {}),
@@ -1222,8 +1241,8 @@ export async function updateProduct(
     })
     await movePrimaryCategories(tx, primaryBefore)
 
-    // The box applies to the variations too: each keeps its own copy.
-    if (giftCardChanged) await tx.product.updateMany({ where: { parentId: id }, data: { giftCard: giftCardTicked } })
+    // The answer applies to the variations too: each keeps its own copy.
+    if (giftCardChanged) await tx.product.updateMany({ where: { parentId: id }, data: { giftCard: giftCardAnswer } })
 
     const followed = statusBefore.lifecycleStatus === status.lifecycleStatus ? [] : await rederiveChildren(tx, id)
     if (statusBefore.lifecycleStatus !== status.lifecycleStatus || ownStatusOf(statusBefore) !== status.ownLifecycleStatus) {
@@ -1321,7 +1340,7 @@ export async function updateProduct(
     level: 'INFO',
     description: `Updated product ${data.sku} — ${data.name}`
       + (previousType ? ` (type changed from ${PRODUCT_TYPE_NAMES[previousType]} to ${PRODUCT_TYPE_NAMES[data.type]})` : '')
-      + (giftCardChanged ? (giftCardTicked ? ' (marked as a gift card)' : ' (marked as not a gift card)') : ''),
+      + (giftCardChanged ? (giftCardAnswer ? ' (marked as a gift card)' : ' (marked as not a gift card)') : ''),
     metadata: {
       sku: data.sku,
       name: data.name,
@@ -1332,7 +1351,7 @@ export async function updateProduct(
       categoryNameChange,
       preferredSupplierId: data.preferredSupplierId ?? null,
       preferredSupplierLocked: data.preferredSupplierLocked,
-      ...(giftCardChanged ? { giftCard: giftCardTicked } : {}),
+      ...(giftCardChanged ? { giftCard: giftCardAnswer } : {}),
     },
   })
 
@@ -1947,7 +1966,7 @@ export async function generateVariantsFromOptions(
   const [product, options] = await Promise.all([
     db.product.findUnique({
       where: { id: productId },
-      select: { sku: true, name: true, type: true, weight: true, widthCm: true, heightCm: true, depthCm: true, hsCode: true, countryOfOrigin: true, customsDescription: true },
+      select: { sku: true, name: true, type: true, weight: true, widthCm: true, heightCm: true, depthCm: true, hsCode: true, countryOfOrigin: true, countryOfOriginStandIn: true, customsDescription: true },
     }),
     db.productOption.findMany({ where: { productId }, orderBy: { sortOrder: 'asc' } }),
   ])
@@ -2061,6 +2080,8 @@ export async function generateVariantsFromOptions(
           // bhdm.7: normalise the inherited origin so a legacy reserved/noncanonical parent value (EU/ZZ/'ad') is
           // never multiplied verbatim into new variant rows, bypassing productSchema.
           countryOfOrigin:    toIsoCountryCode(product.countryOfOrigin) ?? undefined,
+          // The copy keeps what is known about the parent's origin, so a stand-in does not become a declared one.
+          countryOfOriginStandIn: product.countryOfOriginStandIn,
           customsDescription: product.customsDescription ?? undefined,
           ...(await giftCardMarkForNewVariation(tx, productId, canEditPrices)).data,
         },

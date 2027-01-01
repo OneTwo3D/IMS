@@ -997,6 +997,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               const row = await tx.product.create({
                 data: {
                   ...createData,
+                  countryOfOriginStandIn: csvOriginIso ? false : null,
                   ...parentMark.data,
                   categoryId: createCategoryId,
                   parentId: structureValidation.normalizedParentId,

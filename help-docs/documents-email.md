@@ -75,6 +75,16 @@ Showing the stored invoice in the customer's **My Account** page is **not yet sw
 No IMS login is required for the customer — authorisation comes from the WC session plus the order-ownership check on the IMS side. The handoff token is single-use and short-lived.
 
 
+### Invoice PDFs made by IMS from the posted entry
+
+An administrator can switch on IMS's own invoice PDF (off by default). Invoices posted to the accounts from then on are made by IMS from the posted figures, in the order's language. Older invoices keep the accounting system's PDF.
+
+- The invoice e-mail and the downloads wait until the PDF is made. Before that, **View PDF** says it is not ready yet.
+- If the posted figures differ from the order's, no PDF is made and the order's activity log shows a warning that says why. Correct the order or the entry, then retry.
+- A change of the entry, the language or the address makes a new version; the file name ends in `-v2`, `-v3` and so on.
+- A voided invoice's PDF is withdrawn. Free notes and terms written in one language only are not printed.
+- After a customer's data has been erased, an invoice already issued is kept as it was; if none had been made yet, none is made.
+
 ## Document Types
 
 | Document | Notes |
@@ -224,11 +234,13 @@ When a sales invoice has been posted to the accounting system, IMS queues the in
 **Settings > Sales > Customer e-mail language** (`customer_language_enabled`, or `npm run settings:set`) is **off by default**. Turn it on only once the wording has been approved.
 
 - **Off** — every e-mail is in English, as before.
-- **On** — the order confirmation, invoice, dispatch, part-shipment and delivered e-mails (sent by hand or automatically, direct and storefront orders) are written in the language of the order: English, German, French or Spanish, and English when the order has none or another one. Subject, dates, amounts, country names and a plain-text version follow. The layout is new and has no logo, and the header and footer notes of the document templates are **not** included (they exist in English only).
+- **On** — the order confirmation, invoice, dispatch, part-shipment and delivered e-mails (sent by hand or automatically, direct and storefront orders) are written in the language of the order: English, German, French or Spanish, and English when the order has none or another one. The quotation e-mail is too. Subject, dates, amounts, country names and a plain-text version follow. The layout is new.
+- **Logo** — the document logo (else the icon logo) from **Settings > Company** goes inside the e-mail as an inline image, on a white band above the heading; nothing is fetched from a server when the customer reads it. With no logo, or a file that cannot be read, the e-mail is sent without one.
+- **Template notes** — the header and footer notes of the document templates are **not** included, because they exist only as typed. The quotation e-mail always states, in the customer's language, that a quotation is not an order or an invoice.
 - **Invoice e-mail** — an unpaid invoice states a due date, 30 days after the invoice date; a paid one states that it is paid.
-- **Confirmation figures** — items, discount, delivery and VAT are listed when they add up to the total; otherwise (and for an order with store credit) only the total is shown.
+- **Confirmation figures** — items, discount, delivery, VAT and store credit used are listed when they add up to the total; otherwise only the total is shown. Figures without VAT are labelled "excl. VAT". With store credit, VAT that is inside the prices is stated as the VAT of the order, not of the amount left to pay.
 - **Links** — only tracking pages of the listed carriers and the universal tracker are linked; a link to anywhere else is left out and the e-mail is still sent.
-- **Not changed** — the attached PDFs (English), the quotation e-mail, and every staff and supplier e-mail.
+- **Not changed** — the attached PDFs (English), and every staff and supplier e-mail.
 - **Waiting e-mails** — the setting is read when an e-mail is sent, so e-mails already queued follow it. The subject listed for a queued e-mail stays the English one.
 - **Older orders** have no language until `scripts/backfill-order-language.ts` has been run; run it before turning the setting on.
 
@@ -245,19 +257,29 @@ Direct (non-storefront) sales orders can optionally email the customer a branded
 
 Until the WooCommerce step of the switchover, WooCommerce (with its partial-shipment, AST and TrackShip plugins) sends every customer e-mail for a storefront order and IMS sends none. The setting **Settings > Sales > Dispatch Email > Customer e-mail for storefront orders** (`storefront_customer_email_enabled`, **off by default**) lets IMS send them instead. It is not live until the owner turns it on at step W, **after** WooCommerce's native customer e-mails are switched off. With both on, every customer would get two e-mails and a sent e-mail cannot be recalled.
 
-- **It cannot be turned on too early** — the save (and `npm run settings:set`) is refused unless step W is live (`WC_WRITES_LIVE_FROM` is set and has passed) and WooCommerce's native "processing" and "completed" e-mails are both read as off. A store that cannot be read is a refusal. Turning it off is never refused.
-- **Only what happens after the switch-on** — turning it on records the time. Orders placed before it get no confirmation (WooCommerce sent it), and the dispatched, partial and delivered e-mails go out only for shipments despatched after it; a dispatched e-mail is also not sent for an order despatched more than 14 days ago.
+- **It cannot be turned on too early** — the save (and `npm run settings:set`) is refused unless step W is live (`WC_WRITES_LIVE_FROM` is set and has passed) and WooCommerce's native "processing", "completed" and "refunded" e-mails are all read as off. A store that cannot be read is a refusal. Turning it off is never refused.
+- **Only what happens after the switch-on** — turning it on records the time. Orders placed before it get no confirmation (WooCommerce sent it), and the dispatched, partial and delivered e-mails go out only for shipments despatched after it (a refund e-mail only for a refund paid after it); a dispatched e-mail is also not sent for an order despatched more than 14 days ago.
 
-- **Four e-mails** — order confirmation (queued when IMS imports a recent order placed after the switch-on; an order back-filled long after it was placed is not announced; an order that arrived on hold or unpaid, such as a bank transfer, is confirmed once, when the store marks it paid, as long as it was placed after the switch-on (this includes an unpaid order IMS allocated stock to on import: the store's payment still counts as the release); an order that was ever processing, or that was put on hold later, is never confirmed again that way), dispatched (when the order reaches Shipped), partial shipment (one per shipment that leaves while the order still owes more, judged once the whole despatch report has been applied, so a report that ships every shipment gets the dispatched e-mail and no partial one) and delivered (when the order is marked Delivered; not for an order despatched more than 14 days ago).
+- **Refund e-mail** — see below.
+- **Four order e-mails** — order confirmation (queued when IMS imports a recent order placed after the switch-on; an order back-filled long after it was placed is not announced; an order that arrived on hold or unpaid, such as a bank transfer, is confirmed once, when the store marks it paid, as long as it was placed after the switch-on (this includes an unpaid order IMS allocated stock to on import: the store's payment still counts as the release); an order that was ever processing, or that was put on hold later, is never confirmed again that way), dispatched (when the order reaches Shipped), partial shipment (one per shipment that leaves while the order still owes more, judged once the whole despatch report has been applied, so a report that ships every shipment gets the dispatched e-mail and no partial one) and delivered (when the order is marked Delivered; not for an order despatched more than 14 days ago).
 - **Orders IMS does not confirm** — a bank-transfer (or other unpaid) order placed before the switch-on and paid after WooCommerce's native e-mails went off gets no confirmation from IMS (WooCommerce sent its order-received e-mail at the time and its processing e-mail is off). `npm run storefront:hand-send` lists the unpaid ones for information (send nothing for an unpaid order); adding `-- --natives-off-at <time> --paid-since <time>` (the time WooCommerce's e-mails went off) lists the paid ones to send by hand, and orders released in IMS with no payment reported to check first (send only if WooCommerce shows the payment after its e-mails went off). After sending, `npm run storefront:hand-send -- --mark-sent <order number> --by <name> --yes` records it (audited; `--by` is a plain name; refuses unpaid orders, including allocated ones not yet reported paid, and numbers that match more than one order) so the order is not listed again; without `--yes` it shows the matched order (number, status, placement) and writes nothing. Orders placed after the switch-on are never listed, even if the switch was turned off and back on: IMS confirms those itself (see the runbook's rollback note for payments made while the switch was off).
-- **Sent once** — each e-mail is queued at most once per order (partial shipments: once per shipment), whatever its outcome. An e-mail that ended Failed is not queued again by IMS; check the order's activity and re-send it by hand if it is right to.
+- **Sent once** — each e-mail is queued at most once per order (partial shipments: once per shipment; refunds: once per refund), whatever its outcome. An e-mail that ended Failed is not queued again by IMS; check the order's activity and re-send it by hand if it is right to.
 - **Unknown outcome** — if the mail server may have accepted the message but its answer was lost, the e-mail ends Failed, is **not retried**, and a warning is written on the order's activity. Check with the customer before sending again.
 - **Switch read twice** — when the e-mail is queued and again when it is sent, so switching it off also stops e-mails already waiting.
-- **The check** — `npm run writers:check` in phase P2-W reads WooCommerce's native "processing" and "completed" e-mail settings against this switch. It judges each e-mail on its own: each native e-mail must be off while the switch is on and on while it is off, so a mixed state fails too. A store that cannot be read fails the check, and so does the switch being on before step W. It cannot see the partial-shipment, AST and TrackShip plugins' own e-mails: switch those off by hand.
+- **The check** — `npm run writers:check` in phase P2-W reads WooCommerce's native "processing", "completed" and "refunded" e-mail settings against this switch. It judges each e-mail on its own: each native e-mail must be off while the switch is on and on while it is off, so a mixed state fails too. A store that cannot be read fails the check, and so does the switch being on before step W. It cannot see the partial-shipment, AST and TrackShip plugins' own e-mails: switch those off by hand.
+
+#### The refund e-mail
+
+- **One per refund, only once it is paid.** A refund made in WooCommerce is e-mailed when IMS imports it. A refund recorded in IMS on a WooCommerce order is not paid yet: it is e-mailed when the payment is recorded (the WooCommerce refund is linked to it, or a person records the payment). A refund waiting for its payment, a chargeback and a removed payment are never e-mailed. Direct (non-storefront) orders get none.
+- **Not old refunds.** Only a refund paid after the switch-on, and not more than 14 days ago. A payment recorded with only a day counts from the start of that day.
+- **Who gets it for how much.** A refund with money back is e-mailed even when its net figure is zero (a refund of VAT alone). A refund imported from WooCommerce for which no amount was stated or typed states no amount, because one recomputed from its lines could be a penny off.
+- **Wording.** The amount paid, the refunded items (an item refunded in price only, with no quantity, is named under "Refund relating to"), and nothing a person typed (no refund reason). Store credit is named as store credit (a WooCommerce store-credit refund is recognised only while `wc_refund_credit_note_parity_enabled` is on). "It can take a few working days to show in your account" is said only when the money went back through the payment service.
+- **Language** — the order's language when **Customer e-mail language** is on, otherwise English.
+- **Credit note** — the stored accounting credit note is attached when it is already there and invoice documents are published; the e-mail never waits for it.
 
 #### Which customer e-mails IMS sends after step W, and which stay in WooCommerce
 
-One switch (`storefront_customer_email_enabled`) covers the four storefront order e-mails: confirmation, dispatched, partial shipment and delivered. There are no per-e-mail switches. It does not gate the invoice e-mails (sent by an operator, or automatically after Xero posting) or the sales quote.
+One switch (`storefront_customer_email_enabled`) covers the storefront order e-mails: confirmation, dispatched, partial shipment, delivered and refund. There are no per-e-mail switches. It does not gate the invoice e-mails (sent by an operator, or automatically after Xero posting) or the sales quote.
 
 | E-mail | Sent by, before step W | Sent by, after step W |
 | --- | --- | --- |
@@ -266,13 +288,13 @@ One switch (`storefront_customer_email_enabled`) covers the four storefront orde
 | Partial shipment (partial-shipment plugin, AST) | WooCommerce and its plugins | IMS |
 | Delivered (AST, TrackShip) | WooCommerce and its plugins | IMS |
 | Customer invoice (WooCommerce "customer invoice") | IMS (operator, or after Xero posting) in every phase | IMS (operator, or after Xero posting) in every phase; WooCommerce's manual customer-invoice action stays available |
-| Refund / credit note (WooCommerce "refunded order") | WooCommerce | IMS, **planned** for a later release behind the same switch: until IMS sends it, WooCommerce keeps sending it |
+| Refund / credit note (WooCommerce "refunded order") | WooCommerce | IMS |
 | Sales quote | IMS | IMS (no WooCommerce equivalent) |
 | New account, password reset | WooCommerce | WooCommerce, permanently |
 | Customer note | WooCommerce | WooCommerce, permanently |
 | Order on hold, order cancelled, order failed (customer e-mails) | WooCommerce | WooCommerce, permanently |
 
-Leave WooCommerce's account, customer-note and on-hold, cancelled and failed e-mails switched on. The refund e-mail is not switched over by this release: keep WooCommerce's refund e-mail on until IMS announces its own.
+Leave WooCommerce's account, customer-note and on-hold, cancelled and failed e-mails switched on.
 
 ### Email Structure
 

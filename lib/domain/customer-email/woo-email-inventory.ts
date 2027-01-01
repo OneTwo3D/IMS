@@ -2,11 +2,11 @@
  * INVENTORY OF THE CUSTOMER E-MAILS WOOCOMMERCE (AND ITS PLUGINS) SENDS, AND WHO SENDS EACH ONE AFTER STEP W. Static, typed, pure: no database, no network.
  *
  * Owner rulings of 2026-11-20 (customer e-mails from IMS):
- *   (a) ONE switch at step W (`storefront_customer_email_enabled`) covers the four storefront order e-mails: confirmation, dispatched, partial shipment and delivered.
+ *   (a) ONE switch at step W (`storefront_customer_email_enabled`) covers the storefront order e-mails: confirmation, dispatched, partial shipment, delivered and (ruling d) refund.
  *       There are no per-email flags. It does NOT gate the invoice e-mails (`INVOICE`, sent by an operator, and `ACCOUNTING_INVOICE`, sent after Xero posting) or the sales quote
  *       (own setting `sales_quote_email_enabled`).
  *   (c) These stay in WooCommerce for good: the account e-mails (new account, password reset), the customer note and the on-hold, cancelled and failed status e-mails.
- *   (d) IMS will send the refund / credit-note e-mail, replacing `customer_refunded_order`, in a later slice behind the same switch.
+ *   (d) IMS sends the refund / credit-note e-mail, replacing `customer_refunded_order`, behind the same switch.
  *
  * Every entry names the ownership row (`customer-email.<rowOperation>` in lib/security/writer-ownership-map.ts) that says who owns it in each phase.
  *
@@ -14,9 +14,8 @@
  * are not WooCommerce settings and IMS cannot read them, so their entries use descriptive handles (prefix `plugin:`), not store ids. The owner switches them off
  * by hand at step W (no check sees them).
  *
- * NATIVE_EMAIL_EXCLUSIVE (lib/connectors/woocommerce/native-email-state.ts) still reads only `customer_processing_order` and `customer_completed_order`. It is
- * extended to `customer_refunded_order` in the slice that adds the IMS refund e-mail, not before: until IMS sends that e-mail, switching Woo's off would leave
- * nobody sending it.
+ * NATIVE_EMAIL_EXCLUSIVE (lib/connectors/woocommerce/native-email-state.ts) reads `customer_processing_order`, `customer_completed_order` and
+ * `customer_refunded_order` (which covers WooCommerce's part-refund e-mail too).
  */
 
 import {
@@ -24,6 +23,7 @@ import {
   STOREFRONT_DELIVERED_KIND,
   STOREFRONT_DISPATCHED_KIND,
   STOREFRONT_PARTIAL_KIND_PREFIX,
+  STOREFRONT_REFUND_KIND_PREFIX,
 } from '@/lib/domain/storefront-customer-email/constants'
 import { SALES_QUOTE_EMAIL_KIND } from '@/lib/domain/sales/sales-quote'
 
@@ -76,7 +76,7 @@ export const WOO_CUSTOMER_EMAIL_INVENTORY: readonly WooEmailInventoryEntry[] = [
   { rowOperation: 'invoice', wooEmailIds: ['customer_invoice'], source: 'woocommerce-core', disposition: 'replaced-by-ims', imsKinds: [INVOICE_EMAIL_KIND, ACCOUNTING_INVOICE_EMAIL_KIND], kindIsPrefix: false },
   { rowOperation: 'partial-shipment', wooEmailIds: ['plugin:partial-shipment', 'plugin:ast-partial-shipped'], source: 'plugin', disposition: 'replaced-by-ims', imsKinds: [STOREFRONT_PARTIAL_KIND_PREFIX], kindIsPrefix: true },
   { rowOperation: 'delivered', wooEmailIds: ['plugin:ast-delivered', 'plugin:trackship-delivered'], source: 'plugin', disposition: 'replaced-by-ims', imsKinds: [STOREFRONT_DELIVERED_KIND], kindIsPrefix: false },
-  { rowOperation: 'refund', wooEmailIds: ['customer_refunded_order'], source: 'woocommerce-core', disposition: 'ims-planned', imsKinds: [] },
+  { rowOperation: 'refund', wooEmailIds: ['customer_refunded_order'], source: 'woocommerce-core', disposition: 'replaced-by-ims', imsKinds: [STOREFRONT_REFUND_KIND_PREFIX], kindIsPrefix: true },
   { rowOperation: 'quote', wooEmailIds: [], source: 'ims-only', disposition: 'ims-only', imsKinds: [SALES_QUOTE_EMAIL_KIND], kindIsPrefix: false },
   { rowOperation: 'account-new', wooEmailIds: ['customer_new_account'], source: 'woocommerce-core', disposition: 'stays-in-woo', reason: `${RULING_C} Account e-mail.` },
   { rowOperation: 'account-password-reset', wooEmailIds: ['customer_reset_password'], source: 'woocommerce-core', disposition: 'stays-in-woo', reason: `${RULING_C} Account e-mail.` },

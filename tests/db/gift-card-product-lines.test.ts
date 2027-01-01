@@ -117,7 +117,7 @@ test('new, edited and cloned lines of a gift card product are marked; other line
   }
 })
 
-test('the product form changes the gift card box only when it was changed there', { skip }, async () => {
+test('the product form changes the gift card answer only when it was changed there', { skip }, async () => {
   const { db } = await load()
   const { updateProduct } = await import('../../app/actions/products')
   const run = randomUUID().slice(0, 8)
@@ -132,10 +132,28 @@ test('the product form changes the gift card box only when it was changed there'
     )
     return (await db.product.findUniqueOrThrow({ where: { id: product.id }, select: { giftCard: true } })).giftCard
   }
-  assert.equal(await save({ giftCardTouched: 'false' }), null, 'an untouched box writes nothing')
-  assert.equal(await save({ giftCard: 'on', giftCardTouched: 'true' }), true)
-  assert.equal(await save({ giftCardTouched: 'false' }), true, 'a form that did not show the mark yet does not undo it')
-  assert.equal(await save({ giftCardTouched: 'true' }), false, 'unticked on purpose: staff said no')
+  assert.equal(await save({ giftCard: '', giftCardTouched: 'false' }), null, 'an untouched form keeps "nobody said"')
+  assert.equal(await save({ giftCard: '', giftCardTouched: 'true' }), null, 'changed and put back to Not answered')
+  assert.equal(await save({ giftCardTouched: 'true' }), null, 'a call without the field is not a No')
+  assert.equal(await save({ giftCard: 'no', giftCardTouched: 'true' }), false, 'No in one save')
+  assert.equal(await save({ giftCard: 'yes', giftCardTouched: 'true' }), true)
+  assert.equal(await save({ giftCard: 'no', giftCardTouched: 'false' }), true, 'a form that did not show the mark yet does not undo it')
+  assert.equal(await save({}), true, 'a call that omits the field leaves the stored value')
+  assert.equal(await save({ giftCard: '', giftCardTouched: 'true' }), true, 'Not answered never withdraws an answer')
+
+  const newProduct = async (key: string, fields: Record<string, string>) => {
+    const { createProduct } = await import('../../app/actions/products')
+    const form = new FormData()
+    for (const [name, value] of Object.entries({ sku: `GF-${key}-${run}`, name: key, type: 'NON_INVENTORY', ...fields })) form.set(name, value)
+    await createProduct({}, form).then(
+      (state) => assert.deepEqual(state?.errors ?? state?.message, undefined),
+      (error: { digest?: string }) => { if (!error.digest?.startsWith('NEXT_REDIRECT')) throw error },
+    )
+    return (await db.product.findUniqueOrThrow({ where: { sku: `GF-${key}-${run}` }, select: { giftCard: true } })).giftCard
+  }
+  assert.equal(await newProduct('unanswered', { giftCard: '' }), null)
+  assert.equal(await newProduct('no', { giftCard: 'no' }), false)
+  assert.equal(await newProduct('yes', { giftCard: 'yes' }), true)
 })
 
 test('a user who may not set the mark cannot change it by moving or creating a variation; one who may copies it to variations', { skip }, async () => {
@@ -179,7 +197,7 @@ test('a user who may not set the mark cannot change it by moving or creating a v
     assert.equal(await markOf(plain.sku), null, 'moved under a gift card parent: still unmarked')
     await move(marked, other.id)
     assert.equal(await markOf(marked.sku), true, 'moved away: still marked')
-    await saved(createProduct({}, form({ sku: `GR-new-${run}`, name: 'new', type: 'VARIANT', parentId: card.id, giftCard: 'on' })))
+    await saved(createProduct({}, form({ sku: `GR-new-${run}`, name: 'new', type: 'VARIANT', parentId: card.id, giftCard: 'yes' })))
     assert.equal(await markOf(`GR-new-${run}`), null)
     assert.match(await lastLog(`Created product GR-new-${run}`), /created unmarked/)
     await generate(card.id, 'Red')
@@ -193,7 +211,7 @@ test('a user who may not set the mark cannot change it by moving or creating a v
       assert.match(JSON.stringify(imported.errors ?? imported), /created unmarked/, mode)
     }
     assert.equal(await markOf(`GR-csv-${run}`), null)
-    await saved(updateProduct(card.id, {}, form({ sku: card.sku, name: card.name, type: 'VARIABLE', giftCardTouched: 'true' })))
+    await saved(updateProduct(card.id, {}, form({ sku: card.sku, name: card.name, type: 'VARIABLE', giftCard: 'no', giftCardTouched: 'true' })))
     assert.equal(await markOf(card.sku), true)
 
     session.user.role = 'ADMIN'
@@ -204,7 +222,7 @@ test('a user who may not set the mark cannot change it by moving or creating a v
     assert.equal(await markOf(`GR-csv2-${run}`), true)
     await saved(createProduct({}, form({ sku: `GR-admin-${run}`, name: 'admin', type: 'VARIANT', parentId: card.id })))
     assert.equal(await markOf(`GR-admin-${run}`), true)
-    await saved(updateProduct(other.id, {}, form({ sku: other.sku, name: other.name, type: 'VARIABLE', giftCard: 'on', giftCardTouched: 'true' })))
+    await saved(updateProduct(other.id, {}, form({ sku: other.sku, name: other.name, type: 'VARIABLE', giftCard: 'yes', giftCardTouched: 'true' })))
     assert.equal((await db.product.count({ where: { parentId: other.id, giftCard: true } })), await db.product.count({ where: { parentId: other.id } }))
   } finally {
     session.user.role = 'ADMIN'

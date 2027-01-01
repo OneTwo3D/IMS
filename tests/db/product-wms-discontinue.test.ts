@@ -363,7 +363,10 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
     assert.equal(await logs(p, 'set'), 0)
   })
 
-  await t.test('a write whose answer is lost is still ours, so the return removes it', async () => {
+  /** Move an unanswered write past the time in which it could still arrive. */
+  const settle = async (p: Made) => db.wmsProductLink.updateMany({ where: { productId: p.id, discontinueUnconfirmedAt: { not: null } }, data: { discontinueUnconfirmedAt: new Date(Date.now() - 16 * 60_000) } })
+
+  await t.test('a write whose answer is lost is still ours, and stays open until it can no longer arrive', async () => {
     const p = await product()
     await setStatus(p.id, 'ARCHIVED')
     warehouse.losePost = true
@@ -373,11 +376,26 @@ test('archiving in IMS marks the product discontinued in Mintsoft', { skip }, as
       warehouse.losePost = false
     }
     assert.equal((await link(p)).discontinuedByImsExternalId, p.remoteId)
+    // Mintsoft shows the wanted value already, but the unanswered write may still arrive: the job is not finished.
     await drain()
+    assert.notEqual((await link(p)).discontinueUnconfirmedAt, null)
+    assert.deepEqual((await myJobs(p.id)).map((j) => [j.status, j.attempts]), [['RETRYABLE_FAILED', 1]])
+
+    // Set back within that time: the mark is removed at once, and IMS keeps watching the product.
     await setStatus(p.id, 'ACTIVE')
     await drain()
     assert.equal(remote(p).DisCont, false)
+    assert.notEqual((await link(p)).discontinueUnconfirmedAt, null)
+    assert.equal((await link(p)).discontinuedByImsExternalId, p.remoteId)
+
+    // The late write lands. It is removed by the job that waited for it.
+    remote(p).DisCont = true
+    await settle(p)
+    await drain()
+    assert.equal(remote(p).DisCont, false)
+    assert.equal((await link(p)).discontinueUnconfirmedAt, null)
     assert.equal((await link(p)).discontinuedByImsExternalId, null)
+    assert.deepEqual((await myJobs(p.id)).map((j) => j.status), ['SUCCEEDED', 'SUCCEEDED'])
   })
 
   await t.test('a held write keeps the job without spending an attempt, claims nothing, and goes out later', async () => {

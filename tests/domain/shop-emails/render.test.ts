@@ -9,7 +9,7 @@ import { SAMPLE_SHOP, sampleEmails } from '@/scripts/lib/customer-text-sample-da
 const kinds = Object.keys(EMAIL_TEMPLATES) as EmailKind[]
 
 test('every kind renders in every language, as HTML and text, the same each time, with no image and only the given links', () => {
-  assert.deepEqual(kinds, ['order-confirmation', 'dispatched', 'part-shipment', 'delivered', 'refund', 'invoice'])
+  assert.deepEqual(kinds, ['order-confirmation', 'dispatched', 'part-shipment', 'delivered', 'refund', 'invoice', 'quotation'])
   for (const language of SHOP_LANGUAGES) {
     const data = sampleEmails(language)
     for (const kind of kinds) {

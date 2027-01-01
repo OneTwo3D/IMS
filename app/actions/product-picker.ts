@@ -28,6 +28,8 @@ export type PickerProduct = {
   salePriceBase: string | null
   salesPriceTaxInclusive: boolean
   imageUrl: string | null
+  /** The product is a gift card: its order line starts on the No VAT rate. */
+  giftCard?: boolean
 }
 
 export type PickerSearchResult = {
@@ -48,6 +50,7 @@ const PICKER_SELECT = {
   salesPriceBase: true,
   salePriceBase: true,
   salesPriceTaxInclusive: true,
+  giftCard: true,
   imageUrl: true,
   parent: { select: { imageUrl: true } },
 } as const
@@ -55,7 +58,7 @@ const PICKER_SELECT = {
 type PickerRow = {
   id: string; sku: string; name: string; type: ProductType; lifecycleStatus: ProductLifecycleStatus; taxCategory: TaxCategory
   salesPriceBase: { toString(): string } | null; salePriceBase: { toString(): string } | null; salesPriceTaxInclusive: boolean
-  imageUrl: string | null; parent: { imageUrl: string | null } | null
+  giftCard: boolean | null; imageUrl: string | null; parent: { imageUrl: string | null } | null
 }
 
 /** Prices are the inventory.prices roles' data, exactly as in listProducts: every other role gets null (the price fields are not even selected into the result). */
@@ -71,6 +74,7 @@ function toPickerProduct(row: PickerRow, canSeePrices: boolean): PickerProduct {
     salePriceBase: canSeePrices ? row.salePriceBase?.toString() ?? null : null,
     salesPriceTaxInclusive: row.salesPriceTaxInclusive,
     imageUrl: row.imageUrl ?? row.parent?.imageUrl ?? null,
+    ...(row.giftCard === true ? { giftCard: true } : {}),
   }
 }
 

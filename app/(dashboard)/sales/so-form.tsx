@@ -21,6 +21,7 @@ import { ProductLink } from '@/components/inventory/product-link'
 import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { pickTaxRate } from '@/lib/tax/pick-tax-rate'
+import { findNoVatRate } from '@/lib/tax/gift-card-no-vat-rate'
 import { salesDestinationCountryText } from '@/lib/tax/export-shipping-zero-rate'
 import { editSelectedRateId, previewShippingRate, rescaleGrossAmount, shippingAmountRate, shippingRateDifferenceNote } from '@/lib/tax/manual-order-shipping-rate'
 import { INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE, inclusivePricesWithoutOrderRate } from '@/lib/domain/sales/sales-order-vat-basis'
@@ -67,6 +68,8 @@ type LineItem = {
   /** An edit: what the discount field was filled with, and the stored text behind it. */
   openedDiscount?: OpenedDiscount
   productCategory: TaxCategory
+  /** A gift card line that starts on the No VAT rate (never a shop order's line that already carries the shop's VAT). */
+  giftCard: boolean
   taxRateId: string | null
   taxRateValue: number
   taxRateName: string | null
@@ -96,7 +99,10 @@ function resolveRateClientSide(
   rates: TaxRateRow[],
   usedFor: 'SALES' | 'PURCHASE',
   orderDefault: FormOrderDefault,
+  giftCard: boolean,
 ): ResolvedRate {
+  const noVat = giftCard ? findNoVatRate(rates).rate : null
+  if (noVat) return { taxRateId: noVat.id, taxRateValue: 0, taxRateName: noVat.name, warning: null }
   // Normalize free-text values ("United Kingdom", "UK") to ISO-2
   const resolved = pickTaxRate({
     productCategory: category,
@@ -128,7 +134,7 @@ function isManualOrder(order: SoDetail | undefined): boolean {
 
 /** The shipping rate saving will decide on for these lines with no VAT rate chosen (lib/tax/manual-order-shipping-rate.ts, the same function the server calls). */
 function shippingRateDecision(
-  lines: ReadonlyArray<{ qty: number; unitPrice: number; discount: string; taxRateId: string | null; taxRateValue: number }>,
+  lines: ReadonlyArray<{ qty: number; unitPrice: number; discount: string; giftCard: boolean; taxRateId: string | null; taxRateValue: number }>,
   taxRates: TaxRateRow[],
   country: string | null,
   shippingAmount: number,
@@ -138,7 +144,7 @@ function shippingRateDecision(
     destinationCountry: toIsoCountryCode(country) ?? country,
     lines: lines.map((l) => {
       const gross = l.qty * l.unitPrice
-      return { charged: gross - parseDiscount(l.discount, gross) > 0, taxRateId: l.taxRateId, rate: l.taxRateValue }
+      return { giftCard: l.giftCard && l.taxRateValue === 0, charged: gross - parseDiscount(l.discount, gross) > 0, taxRateId: l.taxRateId, rate: l.taxRateValue }
     }),
     rates: taxRates,
   })
@@ -154,8 +160,10 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
     homeCountry,
   )
   return order.lines.map((l) => {
-    const category: TaxCategory = products.find((p) => p.id === l.productId)?.taxCategory ?? 'STANDARD'
-    const resolved = resolveRateClientSide(category, country, taxRates, 'SALES', orderDefault)
+    const product = products.find((p) => p.id === l.productId)
+    const category: TaxCategory = product?.taxCategory ?? 'STANDARD'
+    const giftCard = (l.giftCard ?? product?.giftCard) === true && !(!isManualOrder(order) && l.taxForeign > 0)
+    const resolved = resolveRateClientSide(category, country, taxRates, 'SALES', orderDefault, giftCard)
     // A line with no stored rate id sends none, so the server chooses its rate afresh: the form shows that choice, not the stored figure.
     const unstored = !l.taxRateId
     const auto = unstored || resolved.taxRateId === l.taxRateId
@@ -175,6 +183,7 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
       discount,
       openedDiscount: { field: discount, text: l.discountStr },
       productCategory: category,
+      giftCard,
       taxRateId: unstored ? resolved.taxRateId : l.taxRateId,
       taxRateValue: unstored ? resolved.taxRateValue : stored,
       taxRateName: unstored ? resolved.taxRateName : l.taxRateName,
@@ -287,8 +296,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
 
   const orderDefault = formOrderDefault(selectedTaxRate)
 
-  function resolveForCategory(cat: TaxCategory): ResolvedRate {
-    return resolveRateClientSide(cat, destCountry, taxRates, 'SALES', orderDefault)
+  function resolveForLine(cat: TaxCategory, giftCard: boolean): ResolvedRate {
+    return resolveRateClientSide(cat, destCountry, taxRates, 'SALES', orderDefault, giftCard)
   }
 
   const symbolMap: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
@@ -354,7 +363,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
       setLines((prev) =>
         prev.map((l) => {
           if (!l.taxRateAutoResolved) return l
-          const resolved = resolveRateClientSide(l.productCategory, newDest, taxRates, 'SALES', orderDefault)
+          const resolved = resolveRateClientSide(l.productCategory, newDest, taxRates, 'SALES', orderDefault, l.giftCard)
           if (resolved.taxRateValue === l.taxRateValue && resolved.taxRateId === l.taxRateId) {
             return { ...l, taxRateWarning: resolved.warning }
           }
@@ -386,7 +395,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
 
   function addProduct(p: PickerProduct) {
     if (lines.some((l) => l.productId === p.id)) return
-    const resolved = resolveForCategory(p.taxCategory)
+    const resolved = resolveForLine(p.taxCategory, p.giftCard === true)
     const lineRate = resolved.taxRateValue
     // DB prices are net OR gross depending on the product's own
     // salesPriceTaxInclusive flag. Convert using the *resolved* line-level
@@ -407,6 +416,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
         unitPrice: Math.round(priceInCurrency * 100) / 100,
         discount: '',
         productCategory: p.taxCategory,
+        giftCard: p.giftCard === true,
         taxRateId: resolved.taxRateId,
         taxRateValue: resolved.taxRateValue,
         taxRateName: resolved.taxRateName,
@@ -428,7 +438,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
       prev.map((l) => {
         if (l.key !== lineKey) return l
         if (newTaxRateId === 'auto') {
-          const resolved = resolveForCategory(l.productCategory)
+          const resolved = resolveForLine(l.productCategory, l.giftCard)
           return rescaleLineForRate(l, resolved.taxRateValue, {
             taxRateId: resolved.taxRateId,
             taxRateValue: resolved.taxRateValue,
@@ -509,7 +519,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
     setLines((prev) =>
       prev.map((l) => {
         if (!l.taxRateAutoResolved) return l
-        const resolved = resolveRateClientSide(l.productCategory, destCountry, taxRates, 'SALES', newDefault)
+        const resolved = resolveRateClientSide(l.productCategory, destCountry, taxRates, 'SALES', newDefault, l.giftCard)
         if (resolved.taxRateValue === l.taxRateValue && resolved.taxRateId === l.taxRateId) {
           return { ...l, taxRateWarning: resolved.warning }
         }
@@ -590,6 +600,11 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   // fees + total VAT. Earlier code double-counted shipping/fees VAT by
   // adding it both via totalVat and separately.
   const grandTotal = lineSubtotal + shippingNet + feesNet + totalVat
+  // A gift card line that still carries VAT is not posted: say why there was no No VAT rate to give it, or that one is there to choose.
+  const taxedGiftCard = lines.find((l) => l.giftCard && l.taxRateValue > 0)
+  const giftCardVatNote = taxedGiftCard
+    ? findNoVatRate(taxRates).problem ?? `The gift card line "${taxedGiftCard.name}" carries VAT. A gift card is posted with No VAT, so the invoice is not posted while it does.`
+    : null
   const totalCogs = lines.reduce((s, l) => s + l.qty * (avgCogs?.[l.productId] ?? 0), 0)
   const totalLineDiscounts = lines.reduce((s, l) => s + parseDiscount(l.discount, l.qty * l.unitPrice), 0)
   const totalAllDiscounts = totalLineDiscounts + orderDiscountAmount
@@ -887,6 +902,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                 </TableBody>
               </Table>
             )}
+            {giftCardVatNote && <p className="text-xs text-yellow-600" data-testid="gift-card-vat-note">{giftCardVatNote}</p>}
             {/* Product search */}
             <div className="relative">
               <div className="relative flex-1">

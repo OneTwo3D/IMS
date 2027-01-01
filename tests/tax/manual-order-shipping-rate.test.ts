@@ -57,6 +57,18 @@ test('the form leaves a line on a rate it does not hold to the server, and uses 
   assert.equal(preview([{ charged: true, taxRateId: 'std', rate: 0.175 }]).kind, 'goods-rate')
 })
 
+test('the form preview gives the server decision with a gift card on the order: goods with a card, cards only', () => {
+  const rates = [rate('std'), rate('none', { rate: 0, accountingTaxType: 'NONE', countryCode: null })]
+  const goods = line()
+  const card = line({ taxRateId: 'none', rate: 0, accountingTaxType: 'NONE', giftCard: true })
+  for (const lines of [[goods, card], [card]]) {
+    const preview = previewShippingRate({ lines: lines.map(({ charged, taxRateId, rate, giftCard }) => ({ charged, taxRateId, rate, giftCard })), rates, destinationCountry: 'GB', shippingAmount: 5 })
+    assert.deepEqual(preview, decide({ lines, rates }))
+  }
+  assert.equal(decide({ lines: [goods, card], rates }).kind, 'goods-rate')
+  assert.match(refusal({ lines: [card], rates }), /only products charged are gift cards/)
+})
+
 test('a chosen rate that is not the products\' one is noted, not blocked', () => {
   const rates = [rate('std'), rate('low', { rate: 0.05 })]
   const goodsRate = decide({ lines: [line({ taxRateId: 'low', rate: 0.05 })], rates })

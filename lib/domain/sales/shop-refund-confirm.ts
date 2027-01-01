@@ -12,6 +12,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import { confirmShopRefundSettlement } from '@/lib/domain/sales/shop-refund-tasks'
+import { shopPaidAt } from '@/lib/domain/storefront-customer-email/constants'
 
 /**
  * "Confirm this WooCommerce refund settles IMS refund <credit note>" (zvec.19), without the sign-in and permission gates (the server action holds them:
@@ -111,6 +112,9 @@ export async function confirmParkedRefundSettlement(
     if (error instanceof SettlementRefused) return { success: false, error: error.message }
     throw error
   }
+  // The WooCommerce refund is the payment: the customer's e-mail, with the shop's own time of it (asked once per refund; never throws).
+  const { queueStorefrontRefundEmailIfEligible } = await import('@/lib/storefront-customer-email')
+  await queueStorefrontRefundEmailIfEligible(input.imsRefundId, { paidAt: shopPaidAt(park.payload) })
   const problem = unfinished ? await (input.queue ?? queueSettledRefundAccounting)(input.imsRefundId) : undefined
   return problem ? { ...linked, notice: `${linked.notice} The payment's accounting is not finished: ${problem}` } : linked
 }

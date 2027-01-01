@@ -186,8 +186,8 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
 
 const UNSETTLED_CARD_ACTION = 'cart_checkout_not_started_gift_card'
 const UNSETTLED_CARD_SENTENCES = {
-  unmarked: 'is a virtual product in the ZERO tax category and nobody has said whether it is a gift card. Answer the Gift card box on the product (for "not a gift card": tick it, untick it, save)',
-  tax_category: 'is marked as a gift card and is not in the ZERO tax category, so VAT would be charged on it. Set its tax category to ZERO, or untick the Gift card box',
+  unmarked: 'is a virtual product in the ZERO tax category and nobody has said whether it is a gift card. Set Gift card on the product to Yes or No and save',
+  tax_category: 'is marked as a gift card and is not in the ZERO tax category, so VAT would be charged on it. Set its tax category to ZERO, or set Gift card to No',
 } as const
 
 /**

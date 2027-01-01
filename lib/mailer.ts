@@ -31,7 +31,7 @@ type EmailOptions = {
   html: string
   /** The plain-text part. Unset: the message is HTML only, as it was. */
   text?: string
-  attachments?: { filename: string; content: Buffer; contentType?: string }[]
+  attachments?: { filename: string; content: Buffer; contentType?: string; /** An image the HTML shows (`cid:`), not a file for the reader. */ cid?: string }[]
   /**
    * An explicit overall deadline for THIS send. Sets the transport's connection, greeting and socket timeouts and races the whole
    * send; at the deadline the send is aborted (an AbortController signal closes the connection). The answer is a PERMANENT "outcome unknown" failure
@@ -261,6 +261,7 @@ export async function sendEmailWithSmtpSettings(
         filename: a.filename,
         content: a.content,
         contentType: a.contentType ?? 'application/pdf',
+        ...(a.cid ? { cid: a.cid, contentDisposition: 'inline' as const } : {}),
       })),
     })
     let acceptedMessageId: string | undefined

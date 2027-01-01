@@ -42,6 +42,7 @@ function parseSelection(body: Record<string, unknown>): ProductCsvSelection | st
       categoryId: str(raw.categoryId),
       supplierId: str(raw.supplierId),
       shopVisibility: shopVisibility as ProductListFilter['shopVisibility'],
+      giftCard: raw.giftCard === 'unanswered' ? 'unanswered' : undefined,
     }
     return { mode: 'filter', filter }
   }

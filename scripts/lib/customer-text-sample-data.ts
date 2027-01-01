@@ -43,6 +43,7 @@ export function sampleEmails(language: ShopLanguage): { [Kind in EmailKind]: Ema
     delivered: base,
     refund: { ...base, currency: 'EUR', amount: '24.90', items: [{ name: nozzle, quantity: '1' }], paidTo: 'PayPal', attachedCreditNoteNumber: 'CN-EXAMPLE-0007' },
     invoice: { ...base, invoiceNumber: 'INV-EXAMPLE-0042', invoiceDate: '2027-01-01', currency: 'EUR', total: '1232.05', paid: true },
+    quotation: { ...base, orderUrl: null, currency: 'EUR', total: '1232.05', validUntil: '2027-01-31' },
   }
 }
 

@@ -1002,6 +1002,26 @@ export async function syncWcRefund(
   wcRefund: WcRefund,
   dependencies: WcRefundSyncDependencies = {},
 ): Promise<WcRefundSyncResult> {
+  const result = await applyWcRefund(externalOrderId, wcRefund, dependencies)
+  if (refundIsInIms(result.outcome)) await warnIfHistoricalRefund(externalOrderId, wcRefund, (dependencies.db ?? db) as typeof db)
+  return result
+}
+
+/** A refund recorded on an order IMS holds as history brings no stock back: sync/prestart-refund.ts raises a task (switched off by default). Never changes the outcome. */
+async function warnIfHistoricalRefund(externalOrderId: number, wcRefund: WcRefund, client: typeof db): Promise<void> {
+  try {
+    const { noticeHistoricalShopRefund } = await import('./prestart-refund')
+    await noticeHistoricalShopRefund(externalOrderId, wcRefund, client)
+  } catch (error) {
+    console.error('[wc-prestart-refund] historical refund check unavailable', error)
+  }
+}
+
+async function applyWcRefund(
+  externalOrderId: number,
+  wcRefund: WcRefund,
+  dependencies: WcRefundSyncDependencies,
+): Promise<WcRefundSyncResult> {
   const client = dependencies.db ?? db
   const writeActivity = dependencies.logActivity ?? logActivity
   try {
@@ -1182,7 +1202,7 @@ export async function syncWcRefund(
         orderId: so.id, wcRefundId: wcRefund.id,
         // An amount that cannot be read is asked about on the case, not thrown on and fetched again for ever.
         amount: Number.isFinite(Number(statedAmount)) ? parseDecimalAbs(statedAmount) : toDecimal(0),
-        amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
+        amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created, paidAt: shopRefundInstant(wcRefund),
         ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
         park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
       })

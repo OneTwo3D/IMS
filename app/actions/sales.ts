@@ -184,6 +184,7 @@ import { rebuildableInvoiceRows, INVOICE_REBUILD_ROWS_WHERE } from '@/lib/domain
 import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
 import { refundedGiftCardAccount } from '@/lib/domain/accounting/gift-card-sold-account'
 import { withProductGiftCardMark } from '@/lib/domain/sales/gift-card-product'
+import { findNoVatRate } from '@/lib/tax/gift-card-no-vat-rate'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceUncertainGiftCardError, SalesInvoiceEuTreatmentError, SalesInvoiceGiftCardError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -289,6 +290,8 @@ export type SoStatus =
 
 export type SoLineRow = {
   id: string
+  /** The line sold a gift card (null: nobody said). */
+  giftCard?: boolean | null
   /** Per-unit customs value override mirrored from WooCommerce (`_wc_label_customs_unit_value`), order currency, as a decimal string; null when none. Read-only. */
   wcCustomsUnitValue?: string | null
   productId: string | null
@@ -936,6 +939,7 @@ function mapLine(l: {
   cogsBase: unknown
   taxRateId?: string | null
   exchangeForRefundId?: string | null
+  giftCard?: boolean | null
   taxRate?: { id: string; name: string; rate: unknown; taxCategory?: string } | null
   product?: { imageUrl: string | null; type?: ProductType; oversellAllowed?: boolean; parent?: { imageUrl: string | null } | null } | null
 }): SoLineRow {
@@ -963,6 +967,7 @@ function mapLine(l: {
     taxRatePercent: l.taxRate?.rate != null ? Number(l.taxRate.rate) : null,
     taxRateName: l.taxRate?.name ?? null,
     exchangeForRefundId: l.exchangeForRefundId ?? null,
+    giftCard: l.giftCard ?? null,
   }
 }
 
@@ -1160,6 +1165,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
           taxForeign: true, taxBase: true, totalForeign: true, totalBase: true,
           cogsBase: true,
           taxRateId: true,
+          giftCard: true,
           exchangeForRefundId: true,
           taxRate: { select: { id: true, name: true, rate: true, taxCategory: true, accountingTaxType: true, reverseCharge: true } },
           product: { select: { imageUrl: true, type: true, oversellAllowed: true, parent: { select: { imageUrl: true } } } },
@@ -1387,7 +1393,7 @@ async function discountSplitTaxCodeRefusalFor(
  * (manual override, else the category / destination resolver, else the order default), the inclusive-prices-without-a-rate refusal and the caller's tax assertions. Shared by createSalesOrder and
  * updateSalesOrder so an edited draft is priced by the same path as a fresh one (no second pricing path). Writes nothing.
  */
-async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null; linesWithoutVat?: ReadonlySet<number> }) {
+async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null; linesWithoutVat?: ReadonlySet<number>; continuedLines?: ReadonlyArray<{ giftCard: boolean | null; taxForeign: DecimalInput } | undefined> }) {
   // THE ORDER'S RATE IS THE TABLE RATE (owner ruling 2026-10-25, one rate). There is no typed rate: a foreign order is priced by the central lookup at the moment it is created
   // (end-of-day rule inside getFxRateToBase), and a missing rate REFUSES the order ("Missing <base> FX rate for <cur> on or before <date>"); it is never read as 1:1. The base currency is 1.
   // A CONFIRMED order's edit pins the rate the order was booked at (its invoice, its payment and its base-currency figures were made at it): `pinnedFxRate` replaces the lookup and the form's expected-rate check.
@@ -1405,7 +1411,7 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   const productRows = productIds.length
     ? await db.product.findMany({
         where: { id: { in: productIds } },
-        select: { id: true, taxCategory: true, lifecycleStatus: true },
+        select: { id: true, taxCategory: true, lifecycleStatus: true, giftCard: true },
       })
     : []
   const invalidSalesProduct = productRows.find((p) => !isSellableProductStatus(p.lifecycleStatus))
@@ -1470,6 +1476,17 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
     : []
   const overrideById = new Map(overrideRows.map((r) => [r.id, r]))
 
+  // A GIFT CARD LINE NOBODY CHOSE A RATE FOR TAKES THE NO VAT RATE (lib/tax/gift-card-no-vat-rate.ts). What the line it continues says comes first, else the product.
+  // Left as it was: a line the caller asserts VAT for, and a shop order's line that already carries the shop's VAT.
+  const giftCardProducts = new Set(productRows.filter((p) => p.giftCard === true).map((p) => p.id))
+  const giftCardLine = input.lines.map((l, idx) => (options?.continuedLines?.[idx]?.giftCard ?? giftCardProducts.has(l.productId)) === true)
+  const takesNoVat = input.lines.map((l, idx) => giftCardLine[idx] === true && !l.taxRateId && !(Number(l.taxForeign ?? 0) > 0)
+    && !(!options?.manualOrder && Number(options?.continuedLines?.[idx]?.taxForeign ?? 0) > 0))
+  const noVat = takesNoVat.includes(true)
+    ? findNoVatRate((await db.taxRate.findMany({ where: { active: true }, select: { ...taxRateProfileSelect, usedFor: true, active: true } }))
+      .map((row) => ({ ...row, row, rate: Number(row.rate), components: row.components.map((c) => ({ ...c, rate: Number(c.rate) })) })))
+    : null
+
   const lineResolved: ResolvedTaxRate[] = input.lines.map((l, idx) => {
     // A gift card of the posted invoice, or of a webshop order stored with no rate (updateSalesOrder): no rate is chosen for it and it carries no VAT.
     if (options?.linesWithoutVat?.has(idx)) return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, isCompound: false, reverseCharge: false, reportingCategory: null, components: [], matched: 'exact', warning: null }
@@ -1479,6 +1496,7 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
         return resolvedTaxRateFromProfile(row, 'exact')
       }
     }
+    if (takesNoVat[idx] && noVat?.rate) return resolvedTaxRateFromProfile(noVat.rate.row, 'exact')
     return (
       resolvedMap.get(String(idx)) ?? {
         taxRateId: orderDefaultCtx.id,
@@ -1514,7 +1532,7 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
         orderRateChosen: false,
         shippingAmount,
         destinationCountry: destCountry,
-        lines: lineResolved.map((r, idx) => ({ charged: charged[idx]!, taxRateId: r.taxRateId, rate: r.taxRateValue, accountingTaxType: options.sentLineTaxType ? options.sentLineTaxType(r.taxRateId, r.accountingTaxType) : r.accountingTaxType, reverseCharge: r.reverseCharge })),
+        lines: lineResolved.map((r, idx) => ({ giftCard: giftCardLine[idx]! && r.taxRateValue === 0, charged: charged[idx]!, taxRateId: r.taxRateId, rate: r.taxRateValue, accountingTaxType: options.sentLineTaxType ? options.sentLineTaxType(r.taxRateId, r.accountingTaxType) : r.accountingTaxType, reverseCharge: r.reverseCharge })),
         rates: rates.map((r) => ({ ...r, rate: Number(r.rate), components: r.components.map((c) => ({ ...c, rate: Number(c.rate) })) })),
       })
       if (decision.kind === 'refused') return { ok: false as const, error: decision.message }
@@ -1575,7 +1593,9 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
     const refusal = await discountSplitTaxCodeRefusalFor(db, { discountAmount: model.totals.discountAmount, discountTaxSplit, taxRateName }, 'live-save', { orderDefaultTaxType: headerTaxType })
     if (refusal) return { ok: false as const, error: refusal }
   }
-  return { ok: true as const, fxRate, vatRate, taxRateName, shippingRateFromGoods, inclVat, model, lineResolved, taxValidation, destCountry, productCategoryById, orderDefaultRate: headerRateRow }
+  // Why a gift card line could not take the No VAT rate, for the caller to tell the operator.
+  const giftCardRateProblem = noVat && lineResolved.some((r, idx) => takesNoVat[idx] && r.taxRateValue > 0) ? noVat.problem : null
+  return { ok: true as const, giftCardRateProblem, fxRate, vatRate, taxRateName, shippingRateFromGoods, inclVat, model, lineResolved, taxValidation, destCountry, productCategoryById, orderDefaultRate: headerRateRow }
 }
 
 /**
@@ -1934,7 +1954,10 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
     // A line that moved since this read is caught by the stale-edit check under the order lock.
     const linesWithoutVat = confirmedEdit ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
-    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType, linesWithoutVat })
+    // What each edited line continues says whether it is a gift card (a line that moved since this read is caught by the stale-edit check under the order lock).
+    const savedLines = await db.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, giftCard: true, taxForeign: true }, orderBy: { id: 'asc' } })
+    const continuedLines = matchContinuedOrderLines(savedLines, input.lines).map((lineId) => savedLines.find((l) => l.id === lineId))
+    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType, linesWithoutVat, continuedLines })
     if (!prepared.ok) return { success: false, error: prepared.error }
     // THE STORED RATE IS GONE (renamed or switched off), shipping is charged and nothing was picked: taking the products' rate must not move the shipping VAT unseen. The same percentage (a rename) saves as ever; a
     // different one is refused on a posted invoice and said on an order without one.
@@ -3798,6 +3821,8 @@ export type ReturnExchangePreview = {
   lines?: { productId: string; net: number; vat: number; gross: number }[]
   /** What the replacement lines are worth together, VAT included, in the order's currency. */
   replacementGross?: number
+  /** A gift card replacement that could not take the No VAT rate (lib/tax/gift-card-no-vat-rate.ts). */
+  warning?: string
 }
 
 async function readReturnExchangeEnabled(): Promise<boolean> {
@@ -3894,6 +3919,7 @@ export async function previewReturnExchange(orderId: string, lines: ReturnExchan
       success: true,
       lines: prepared.prepared.model.lines.map((line) => ({ productId: line.productId, net: line.totalForeign, vat: line.taxForeign, gross: roundDecimalNumber(toDecimal(line.totalForeign).add(line.taxForeign), 4) })),
       replacementGross: prepared.replacementGross,
+      ...(prepared.prepared.giftCardRateProblem ? { warning: prepared.prepared.giftCardRateProblem } : {}),
     }
   } catch (e) {
     return { success: false, error: String(e) }
@@ -4370,6 +4396,11 @@ export async function runRefundFollowUps(
     // shipment build caps shippable qty net of refunds) and trimUnshippedWhenShipmentsExist gives the refunded units' unshipped reservation back instead. Limited to PROCESSING/ALLOCATED
     // so a refund can't promote a DRAFT/PENDING_PAYMENT order to ALLOCATED.
     await releaseRefundReservations(orderId, refundResult.createdRefund?.id, refundResult.releaseEligible === true)
+
+    // The customer's refund e-mail (storefront orders, default off): only a refund that is already PAID (a shop refund, store credit) passes; one that
+    // waits, or that the shop still has to pay, is e-mailed by the step that records the payment. Never throws.
+    const { queueStorefrontRefundEmailIfEligible } = await import('@/lib/storefront-customer-email')
+    await queueStorefrontRefundEmailIfEligible(refundResult.createdRefund.id)
 
     // THE EXCHANGE'S FOLLOW-UPS (after the commit): reserve stock for the replacement lines (the allocator also gives back the returned units' reservation in the same pass) and push the storefront stock of every product it touched.
     // A reservation that does not complete leaves the replacement on backorder, which is reported (never silent) and picked up by the reallocation sweep; the exchange itself is committed.
@@ -5438,6 +5469,11 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     // recomputed from the foreign amounts at that rate with the same rounding the draft re-pricing uses (nothing is copied from the source's base fields). A currency with no rate
     // refuses (the central lookup's "Missing <base> FX rate ..."); the base currency is 1.
     const fxRate = await resolveFxRateToBase(db, so.currency, await getBaseCurrencyCode(), new Date())
+    // A gift card line that carries VAT is copied on the No VAT rate (lib/tax/gift-card-no-vat-rate.ts), which the operator can change on the draft.
+    const cardVatRate = (await withProductGiftCardMark(db, so.lines)).some((l) => l.giftCard === true && Number(l.taxForeign) > 0)
+      ? findNoVatRate((await db.taxRate.findMany({ where: { active: true }, include: { components: { where: { active: true } } } }))
+        .map((row) => ({ ...row, rate: Number(row.rate), components: row.components.map((c) => ({ ...c, rate: Number(c.rate) })) }))).rate?.id ?? null
+      : null
     const cloneNameWasActive = so.taxRateName ? (await db.taxRate.findFirst({ where: { name: so.taxRateName, active: true }, select: { id: true } })) !== null : false
     // Numbered in a transaction of its own, committed first (see createSalesOrder); a failed clone leaves a gap.
     const clone = await retryWhenNumberTaken(async () => {
@@ -5453,11 +5489,22 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     // A cloned line's rate that a tax re-key retired follows its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts).
     // The clone names the source order's rate (the header name is copied): the line rates and the active named rate are locked together, in id order, BEFORE the lines are resolved. A name that had
     // an active rate when the clone started and has none now was deactivated in between: the clone is refused (NamedTaxRateGoneError), never saved naming it.
-    await lockOrderNamedTaxRate(tx, so.taxRateName, { lineRateIds: so.lines.map((l) => l.taxRateId), allowMissing: !cloneNameWasActive })
-    const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId))
+    await lockOrderNamedTaxRate(tx, so.taxRateName, { lineRateIds: [...so.lines.map((l) => l.taxRateId), cardVatRate], allowMissing: !cloneNameWasActive })
+    // The gift card line's No VAT rate is resolved with them: it was looked up before the lock.
+    const cloneRates = await resolveWritableTaxRateIds(tx, so.lines.map((l) => l.taxRateId).concat(cardVatRate))
     // A clone is numbered like any manual order. It has always started from "SO-" whatever the configured prefix, so the default keeps doing that; a pattern set in Settings applies to it like to every other manual order.
+    // The price stays as typed and the card's VAT is dropped: on prices that include VAT the line's net becomes the price and the order total stays.
+    const inclVat = storedAmountsIncludeVat(so)
+    let cardVat = toDecimal(0)
     const giftCardStamp = clonedGiftCardStamp(so.euVatRegimeBasis)
-    const clonedLines = await withProductGiftCardMark(tx, so.lines)
+    const clonedLines = (await withProductGiftCardMark(tx, so.lines)).map((l) => {
+      if (!cardVatRate || l.giftCard !== true || !(Number(l.taxForeign) > 0)) return l
+      cardVat = cardVat.add(toDecimal(l.taxForeign))
+      return { ...l, taxRateId: cardVatRate, taxForeign: toDecimal(0), totalForeign: inclVat ? toDecimal(l.totalForeign).add(toDecimal(l.taxForeign)) : l.totalForeign }
+    })
+    const subtotalForeign = inclVat ? toDecimal(so.subtotalForeign).add(cardVat) : toDecimal(so.subtotalForeign)
+    const taxForeign = toDecimal(so.taxForeign).sub(cardVat)
+    const totalForeign = inclVat ? toDecimal(so.totalForeign) : toDecimal(so.totalForeign).sub(cardVat)
     return tx.salesOrder.create({
       data: {
         orderNumber: ref,
@@ -5470,15 +5517,15 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         customerEmail: so.customerEmail,
         billingAddress: so.billingAddress ?? undefined,
         shippingAddress: so.shippingAddress ?? undefined,
-        subtotalForeign: so.subtotalForeign,
+        subtotalForeign,
         shippingService: so.shippingService,
         shippingForeign: so.shippingForeign,
-        taxForeign: so.taxForeign,
-        totalForeign: so.totalForeign,
-        subtotalBase: divideRoundedNumber(so.subtotalForeign, fxRate, 4),
+        taxForeign,
+        totalForeign,
+        subtotalBase: divideRoundedNumber(subtotalForeign, fxRate, 4),
         shippingBase: divideRoundedNumber(so.shippingForeign, fxRate, 4),
-        taxBase: divideRoundedNumber(so.taxForeign, fxRate, 4),
-        totalBase: divideRoundedNumber(so.totalForeign, fxRate, 4),
+        taxBase: divideRoundedNumber(taxForeign, fxRate, 4),
+        totalBase: divideRoundedNumber(totalForeign, fxRate, 4),
         shipFromWarehouseId: so.shipFromWarehouseId,
         salesRep: so.salesRep,
         discountStr: so.discountStr,
@@ -5487,7 +5534,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
         taxRatePercent: so.taxRatePercent,
         // The amounts below are copied as stored, so the clone must read them the way the source did (see storedAmountsIncludeVat): left to
         // the column default it read an inclusive manual order's gross prices as net, and the invoice it now queues added the VAT twice.
-        pricesIncludeVat: storedAmountsIncludeVat(so),
+        pricesIncludeVat: inclVat,
         // The lines below copy their gift card mark, so the stamp's list of those products goes with it.
         ...(giftCardStamp ? { euVatRegimeBasis: giftCardStamp } : {}),
         notes: so.notes,

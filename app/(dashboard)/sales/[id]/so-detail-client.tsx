@@ -466,6 +466,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                   </TableBody></Table>
                 )}
                 {exchangePreview && !exchangePreview.success && <p className="text-sm text-destructive">{exchangePreview.error}</p>}
+                {exchangePreview?.warning && <p className="text-sm text-yellow-600" data-testid="exchange-gift-card-vat">{exchangePreview.warning}</p>}
                 {exchangePreview?.success && exchangePreview.replacementGross != null && (
                   <div className="flex flex-col items-end gap-0.5 text-sm" data-testid="exchange-recap">
                     <span className="text-xs text-muted-foreground">Returned (credit note): {formatMoney(totalRefund.gross, sym)} · Replacement: {formatMoney(exchangePreview.replacementGross, sym)}</span>

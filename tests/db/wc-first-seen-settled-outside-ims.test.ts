@@ -82,6 +82,14 @@ function wcOrder(fx: Fixture, status: string, qty = 2, extra: Record<string, unk
   }
 }
 
+/** A shop refund of both units of the fixture's single line. */
+function shopRefund(fx: Fixture, at: string, qty = 2): Any {
+  return {
+    id: fx.wcId + 7, parent_id: fx.wcId, date_created: at, date_created_gmt: at, amount: `${qty * 10}.00`, reason: 'f92', refunded_by: 1, refunded_payment: true, meta_data: [],
+    line_items: [{ id: fx.wcId + 8, name: 'f92', product_id: 1, variation_id: 0, quantity: -qty, tax_class: '', subtotal: `-${qty * 10}.00`, subtotal_tax: '0', total: `-${qty * 10}.00`, total_tax: '0', sku: fx.sku, meta_data: [{ key: '_refunded_item_id', value: String(fx.wcId + 1) }], refund_total: qty * 10, taxes: [] }],
+  }
+}
+
 async function cleanup(env: Awaited<ReturnType<typeof load>>, fx: Fixture) {
   const { db } = env
   const links: Array<{ orderId: string }> = await db.shoppingOrderLink.findMany({ where: { connector: 'woocommerce', externalOrderId: String(fx.wcId) }, select: { orderId: true } })
@@ -474,6 +482,32 @@ test('[db] a refunded first-seen order is not cancelled, holds no allocation, is
   assert.equal(after.refundStatus, 'FULL')
   assert.notEqual(after.status, 'CANCELLED')
   assert.equal(await db.salesOrderRefund.count({ where: { orderId } }), 1)
+})
+
+test('[db] a shop refund on a HISTORICAL order counts every unit as cancelled before sending: recorded, no stock back, no return warehouse', { skip }, async (t) => {
+  const env = await load()
+  const { db, importWcOrder } = env
+  const fx = await seed(env, 10)
+  t.after(() => cleanup(env, fx))
+  await withCutoff(env, t, CUTOFF)
+  // A default return warehouse exists, as on a live installation, so that "no stock back" is not explained by having nowhere to put it.
+  if (await db.warehouse.count({ where: { defaultReturnWarehouse: true, active: true } }) === 0) {
+    await db.warehouse.update({ where: { id: fx.warehouseId }, data: { defaultReturnWarehouse: true } })
+    t.after(async () => { await db.warehouse.updateMany({ where: { id: fx.warehouseId }, data: { defaultReturnWarehouse: false } }) })
+  }
+  const imported = await importWcOrder(wcOrder(fx, 'completed', 2, { date_completed_gmt: BEFORE_CUTOFF, date_paid_gmt: BEFORE_CUTOFF, date_created_gmt: BEFORE_CUTOFF }), ADMITTED)
+  assert.ok(imported.success && imported.orderId, JSON.stringify(imported))
+  const orderId = imported.orderId as string
+
+  const { syncWcRefund } = await import('../../lib/connectors/woocommerce/sync/refund-sync')
+  const synced = await syncWcRefund(fx.wcId, shopRefund(fx, '2026-11-11T10:00:00'))
+  assert.equal(synced.outcome, 'applied', JSON.stringify(synced))
+
+  const refund = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId }, select: { returnWarehouseId: true, lines: { select: { qty: true, bookedUnshippedQty: true } } } })
+  assert.equal(refund.returnWarehouseId, null, 'no return warehouse on the refund')
+  assert.deepEqual(refund.lines.map((line: { qty: unknown; bookedUnshippedQty: unknown }) => [Number(line.qty), Number(line.bookedUnshippedQty)]), [[2, 2]], 'both units booked as never sent')
+  assert.equal(await db.stockMovement.count({ where: { productId: fx.productId } }), 0, 'no movement')
+  assert.equal(Number((await db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId, warehouseId: fx.warehouseId } })).quantity), 10, 'no stock back')
 })
 
 const REFUSAL_PAYLOAD = async (env: Awaited<ReturnType<typeof load>>, orderId: string) => {

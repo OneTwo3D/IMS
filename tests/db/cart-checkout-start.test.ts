@@ -689,7 +689,7 @@ test('starting a checkout', { skip }, async (t) => {
       }
       const entries = await db.activityLog.findMany({ where, select: { entityId: true, description: true } })
       assert.deepEqual(entries.map((entry) => entry.entityId).sort(), [unmarked, taxed].sort(), 'staff are told once for each product')
-      assert.match(entries.find((entry) => entry.entityId === unmarked)!.description, /Gift card box/)
+      assert.match(entries.find((entry) => entry.entityId === unmarked)!.description, /Set Gift card on the product to Yes or No/)
 
       // Staff say it is no card: the same basket is sold.
       await db.product.update({ where: { id: unmarked }, data: { giftCard: false } })

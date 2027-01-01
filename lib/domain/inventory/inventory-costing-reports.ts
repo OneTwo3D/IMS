@@ -3,6 +3,7 @@ import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry
 import { LandedCostMethod, Prisma, StockMovementType } from '@/app/generated/prisma/client'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
+import { refundDateClause, refundLinesInPeriodWhere } from '@/lib/domain/sales/order-period'
 import {
   calculateAccountBalanceVarianceBase,
   findLatestConfiguredAccountBalanceSnapshot,
@@ -26,7 +27,7 @@ import { londonPeriod } from '@/lib/domain/math/london-period'
 import { assertSourceLimit, SourceScanTooLargeError, sourceLimitNotice } from '@/lib/security/source-scan-error'
 import { getActiveAccountingConnectorInfo, syncAccountingAccountBalanceSnapshots, getAccountingSettingsFor } from '@/lib/accounting'
 import { cache } from 'react'
-import { DISPLAY_ROUNDING_NOTICE_COGS, REFUND_BASIS_NOTICE_COGS_MARGIN } from '@/lib/analytics/refund-figure-surfaces'
+import { DISPLAY_ROUNDING_NOTICE_COGS, COGS_REFUND_COST_NOTICE, REFUND_BASIS_NOTICE_COGS_MARGIN } from '@/lib/analytics/refund-figure-surfaces'
 import type { DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { ExactFigure, ExactRatio, type ExactRoundable } from '@/lib/domain/math/exact-figure'
 import {
@@ -39,7 +40,6 @@ import { notHistoricalOrderWhere } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 import { UNCOMMITTED_SHIPMENT_STATUS } from '@/lib/domain/inventory/reservation-residual'
-import { refundLinesRaisedInPeriodWhere } from '@/lib/domain/sales/refund-credit-buckets'
 import { compareProductName } from '@/lib/ui/by-product-name'
 
 const DEFAULT_PAGE_SIZE = 100
@@ -1282,7 +1282,7 @@ export function aggregateCogsReport(
         const equalPart = ExactFigure.of(1)
         const equalWhole = ExactFigure.of(groupCountByRevenueKey.get(revKey)!)
         shares.push(degenerate ? line.revenue.mulDiv(equalPart, equalWhole) : line.revenue.mulDiv(groupQty, denominator))
-        // The credit raised in this period is subtracted IN FULL across the line's groups, shared by the quantity
+        // The credit of this period's refunds is subtracted IN FULL across the line's groups, shared by the quantity
         // dispatched in the window (not by the revenue denominator): the denominator already excludes refunded
         // units, so prorating the credit by it as well would take a never-shipped unit off twice.
         // The share is an exact quotient too (review H1: a Decimal share of it made an exactly-equal credit
@@ -1910,14 +1910,14 @@ export type CogsRefundLineInput = {
  * Round 1 tried to keep an operator's own filters out of the off-report credit buckets by narrowing
  * the refund QUERY to the orders behind the window's dispatches, and that conflated two questions.
  * The period is one question, answered identically for every basis-aware report by
- * `refundLinesRaisedInPeriodWhere`. WHICH PRODUCTS the view covers is the other, and the order test
+ * `refundLinesInPeriodWhere`. WHICH PRODUCTS the view covers is the other, and the order test
  * could not answer it: a credit for a filtered-out sibling product sits on an INCLUDED order, so it
  * passed and landed in `outsideReport`, stamping a filtered view `≤` for a reason that has nothing to
  * do with the view. A marker that appears on every filtered view is a marker that stops being read.
  *
  * It is the set of product ids the filter ADMITS, resolved from `productWhere` — not the set of
  * products with a row in this window, which is a different and much smaller set. The difference is
- * load-bearing: a credit raised in this period against a product whose only dispatch was LAST period
+ * load-bearing: a credit of this period against a product whose only dispatch was LAST period
  * has no row here and must still be loaded, because it is real credit against this view's subject
  * matter that this view's figures do not reflect. That is the other half of Codex's finding.
  */
@@ -1992,24 +1992,20 @@ export function resolveCogsRefundCreditKeys(
 /**
  * The period's credit, on the SAME window boundary the report's COGS entries use.
  *
- * ANCHORED TO `refundedAt`, NOT TO THE DISPATCH DATE, and the same PERIOD rule Gross Margin applies
- * (o3d-kyey) — literally the same expression, `refundLinesRaisedInPeriodWhere`, because round 1 of
- * o3d-rv4a claimed that agreement in a docstring and then broke it on the line below.
+ * A REFUND BELONGS TO THE DAY THE SHOP MADE IT (`shopRefundedAt`), else the day IMS recorded it (`refundedAt`), never to the dispatch date: the
+ * rule of lib/domain/sales/order-period.ts, through the same `refundLinesInPeriodWhere` Gross Margin uses, so the two reports place a refund in
+ * the same period. Only revenue is credited: the report's cost is the dispatch's, and stock a refund put back takes no cost off it (the report
+ * says so, `COGS_REFUND_COST_NOTICE`).
  *
- * EVERY REFUND RAISED IN THE PERIOD IS LOADED, and nothing else narrows this query. Round 1 added
- * `orderId: { in: sourceOrderIds }` — the orders behind this window's dispatches — reasoning that a
- * credit against any other order could never reach a row. It could not, and that is not the point: it
- * is still credit raised in this period that this period's published revenue does not reflect, so what
- * the report owes it is a BOUND, not silence. With that clause the report answered `exact` over a
- * period holding a credit note it had never loaded, while Gross Margin deducted the same credit from
- * the same product. The clause also failed at the job it was added for, since a credit for a
- * filtered-out sibling product rides on an INCLUDED order; the product filter is applied separately,
- * by `cogsRefundLineInProductScope`, where it can actually see the product.
+ * EVERY LIVE REFUND OF THE PERIOD IS LOADED, and the window's dispatches narrow nothing. A credit against an order with no dispatch here cannot
+ * reach a row, but it is still credit of this period that the published revenue does not reflect, so the report owes a BOUND for it. Narrowing by
+ * the window's order ids once published `exact` over a period with a credit note missing. The product filter is applied separately, by
+ * `cogsRefundLineInProductScope`, where it can see the product.
  */
 async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<{ lines: CogsRefundLineInput[]; unattributed: PeriodUnattributedRefund[] }> {
   const owedDespatches = await loadOwedDespatchOrderIds()
   const rows = await db.salesOrderRefundLine.findMany({
-    where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } } }] },
+    where: { AND: [refundLinesInPeriodWhere({ gte: from, lt: toExclusive }), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } } }] },
     select: {
       refundId: true,
       totalBase: true,
@@ -2036,7 +2032,7 @@ async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<{ lin
   assertSourceLimit(rows.length, COGS_REFUND_SOURCE_ROW_LIMIT, 'COGS report refund source rows')
   // A refund with an amount and no lines is credit of the period too.
   const withoutLines = await db.salesOrderRefund.findMany({
-    where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive).refund, { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } }] },
+    where: { AND: [refundDateClause({ gte: from, lt: toExclusive }), { deletedAt: null, lines: { none: {} }, order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedDespatches])] } }] },
     select: { id: true, orderId: true, totalsBasis: true, totalBase: true, totalForeign: true, order: { select: { totalBase: true, taxBase: true, shippingBase: true, fxRateToBase: true, storeCreditForeign: true, storeCreditAssessment: true, lines: { select: { id: true, productId: true, sku: true, externalLineItemId: true, wclcFeeKind: true, giftCard: true, totalBase: true, taxBase: true } } } } },
     take: COGS_REFUND_SOURCE_ROW_LIMIT + 1,
   })
@@ -2179,7 +2175,7 @@ function cogsPeriod(filters: { dateFrom?: string; dateTo?: string }): { dateFrom
 export async function getCogsReport(filters: InventoryCostingFilters = {}, options: ReportOptions = {}): Promise<CogsReport> {
   const { dateFrom, dateTo, from, toExclusive } = cogsPeriod(filters)
   // The CREDIT window is the SAME London-day window as the cost/revenue window above (o3d-bo89l): it is the expression the Gross Margin report loads
-  // (refundLinesRaisedInPeriodWhere over the sales-analytics London period), so the two agree on the credit they subtract
+  // (refundLinesInPeriodWhere over the sales-analytics London period), so the two agree on the credit they subtract
   // (tests/analytics/cogs-report-refund-basis.test.ts) and a refund raised in the boundary hour is netted against the revenue booked in the same period.
   const creditFrom = from
   const creditToExclusive = toExclusive
@@ -2411,13 +2407,14 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
         ? 'Revenue and margin are shown only where every COGS movement in a row can be matched to a sales order line for the same product; otherwise the row reads Unmatched. The Gross margin total covers only those matched rows: it is the revenue total less the COGS of the matched rows, not less the whole COGS total. Credit against a line such a row did match still appears in that row\u2019s credit columns, with no revenue to come off; credit naming a line or product the report has no revenue for is shown in the off-report credit totals.'
         : '',
       // o3d-rv4a: this report is no longer refund-blind. Revenue is the dispatch's ex-VAT sales-line
-      // revenue LESS the net-basis credit raised in the period; the gross-basis and unproven-basis
+      // revenue LESS the net-basis credit of the period's refunds; the gross-basis and unproven-basis
       // credit is published beside it and bounds the figures rather than being converted or guessed.
       unattributedRefundNote(
         unattributedRest.net.sign() === 0 ? null : unattributedRest.net.exactString(),
         unattributedRest.unconverted.sign() === 0 ? null : unattributedRest.unconverted.exactString(),
       ) ?? '',
       REFUND_BASIS_NOTICE_COGS_MARGIN,
+      periodRefunds.lines.length > 0 || periodRefunds.unattributed.length > 0 ? COGS_REFUND_COST_NOTICE : '',
       GIFT_CARD_NOTICE,
       giftCardCost.sign() === 0 ? '' : `Cost of ${giftCardCost.exactString()} booked against dispatches of gift card lines is left out of this report.`,
       bundleLines.size > 0

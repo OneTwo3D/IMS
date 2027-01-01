@@ -16,6 +16,8 @@ export type ProductListFilter = {
   supplierId?: string
   /** What the webshop does with the product; offered only while the product editor is switched on. */
   shopVisibility?: ShopVisibility
+  /** Only products on which, or on a variation of which, nobody has said whether it is a gift card. */
+  giftCard?: 'unanswered'
 }
 
 /**
@@ -35,6 +37,12 @@ const VISIBILITY_WHERE: Record<ShopVisibility, Prisma.ProductWhereInput> = {
 }
 
 export function buildProductListWhere(params: ProductListFilter): Prisma.ProductWhereInput {
+  const visibility = params.shopVisibility ? VISIBILITY_WHERE[params.shopVisibility] : {}
+  // AND, not a second OR: the search below already uses OR. One list, so that no filter's AND replaces another's.
+  const and: Prisma.ProductWhereInput[] = [
+    ...([visibility.AND ?? []].flat()),
+    ...(params.giftCard === 'unanswered' ? [{ OR: [{ giftCard: null }, { variants: { some: { giftCard: null } } }] }] : []),
+  ]
   return {
     ...(params.search
       ? {
@@ -63,6 +71,7 @@ export function buildProductListWhere(params: ProductListFilter): Prisma.Product
       : {}),
     ...(params.categoryId ? { categoryId: params.categoryId } : {}),
     ...(params.supplierId ? { preferredSupplierId: params.supplierId } : {}),
-    ...(params.shopVisibility ? VISIBILITY_WHERE[params.shopVisibility] : {}),
+    ...visibility,
+    ...(and.length > 0 ? { AND: and } : {}),
   }
 }

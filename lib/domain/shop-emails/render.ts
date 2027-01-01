@@ -2,7 +2,7 @@
  * A CUSTOMER EMAIL: kind, language and data in, subject, HTML and plain text out. Pure: no database, no settings, no clock. The shop's name, legal
  * footer and allowed link hosts are data the caller passes. Nothing here sends anything.
  */
-import { layoutEmail, oneLine } from './layout'
+import { layoutEmail, oneLine, type EmailLogo } from './layout'
 import { resolveShopLanguage, translator } from './locale'
 import { EMAIL_TEMPLATES, type EmailData, type EmailKind } from './templates'
 import type { EmailTemplate, OrderEmailData } from './templates/types'
@@ -15,6 +15,8 @@ export type EmailShop = {
   allowedLinkHosts: readonly string[]
   /** "#rrggbb"; the header and button colour. */
   primaryColor?: string
+  /** Only with the image itself attached to the mail under this Content-ID. */
+  logo?: EmailLogo
 }
 
 export type RenderedEmail = { subject: string; html: string; text: string }
@@ -37,6 +39,7 @@ export function renderShopEmail<Kind extends EmailKind>(kind: Kind, language: st
     legalFooter: shop.legalFooter,
     allowedLinkHosts: shop.allowedLinkHosts,
     primaryColor: shop.primaryColor,
+    logo: shop.logo,
   })
   return { subject, html, text }
 }

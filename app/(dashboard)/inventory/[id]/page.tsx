@@ -1,10 +1,12 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { ChevronRight, Package, Layers, Pencil } from 'lucide-react'
+import { originSummary } from '@/lib/products/label-origin'
 import { getProduct, getVariableProducts, listProductCategories, listProductSupplierOptions, updateProduct, getProductOptions, getProductSuppliers, getProductComponents, getKitStock } from '@/app/actions/products'
 import { getWarehouses, getActiveAdjustmentReasons, getStockAdjustmentReasonCostRequired } from '@/app/actions/stock'
 import { getStockUnitOptions } from '@/app/actions/settings'
 import { getPendingHsProposalForProduct } from '@/app/actions/hs-proposals'
+import { GIFT_CARD_ANSWER_LABELS, giftCardAnswerOf } from '@/lib/products/gift-card-answer'
 import { ProductForm } from '@/components/inventory/product-form'
 import { ProductTabs } from '@/components/inventory/editor/product-tabs'
 import { isProductEditorEnabled } from '@/lib/domain/product-master/settings'
@@ -133,9 +135,12 @@ export default async function ProductDetailPage({
     ['Barcode', product.barcode ?? dash],
     ['MPN', product.mpn ?? dash],
     ['HS code', product.hsCode ?? dash],
-    ['Country of origin', product.countryOfOrigin ?? dash],
+    ['Country of origin', originSummary(product.countryOfOrigin, product.originStandIn, product.labelOrigin) ?? dash],
+    ['Manufacturer', product.manufacturer ?? dash],
+    ['Manufacturer city', product.manufacturerCity ?? dash],
     ['Weight', product.weight != null ? String(product.weight) : dash],
     ['Dimensions (W x H x D cm)', dims.some((d) => d != null) ? dims.map((d) => d ?? '?').join(' x ') : dash],
+    ['Gift card', GIFT_CARD_ANSWER_LABELS[giftCardAnswerOf(product.giftCard)]],
     ['Oversell allowed', product.oversellAllowed ? 'Yes' : 'No'],
     ['Webshop pre-order', product.webshopPreorder ? 'Yes' : 'No'],
     ['Sold free of charge', canSeeStockValue ? (product.soldFree ? 'Yes' : 'No') : dash],

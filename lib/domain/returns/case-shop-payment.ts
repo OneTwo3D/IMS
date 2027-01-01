@@ -34,6 +34,7 @@ import {
 } from '@/lib/domain/sales/refund-settlement'
 import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, SHOP_REFUND_REST_PAID_EVENT, STORE_CREDIT_PARK_MARK, readCaseShopState, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
 import { closeShopRefundTask, readRefundGrossForeign, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
+import { shopPaidAt } from '@/lib/domain/storefront-customer-email/constants'
 
 export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE'
 
@@ -220,6 +221,9 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
     refuse(error instanceof SettlementRefused ? error.message : ELSEWHERE)
   }
 
+  // The WooCommerce refund is the payment: the customer's e-mail, with the shop's own time of it (asked once per refund; never throws).
+  const { queueStorefrontRefundEmailIfEligible } = await import('@/lib/storefront-customer-email')
+  await queueStorefrontRefundEmailIfEligible(refundId, { paidAt: shopPaidAt(park.payload) })
   const accounting = unfinished ? await (deps.queue ?? queueSettledRefundAccounting)(refundId) : undefined
   const rest = input.answer === 'REST_FOLLOWS' ? await requestOwedCaseRest(client, input.caseId, wcRefundId) : undefined
   const warning = [accounting, rest, correction].filter(Boolean).join(' ')

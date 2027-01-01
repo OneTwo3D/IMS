@@ -166,6 +166,9 @@ const CONTACT_COPY_CENSUS: Record<string, number> = {
   // The same: `contactName: null` BLANKS the basket that became an order.
   'lib/domain/cart/checkout/complete.ts': 1,
   'lib/connectors/woocommerce/sync/order-import.ts': 1, // the storefront order's invoice payload (also the hold's accountingPayload)
+  // Not payloads: the name READ BACK from a posted entry, used only when the order has none, and its type. Nothing is sent to the ledger.
+  'lib/domain/invoice-documents/ims/build-input.ts': 1,
+  'lib/domain/invoice-documents/ims/ledger-document.ts': 1,
 }
 
 test('every customer-side accounting payload that copies a contact name or email is in the census', () => {
@@ -196,7 +199,7 @@ test('the central gate runs before the insert in the one primitive that writes a
  */
 const OUTBOX_WRITERS: Record<string, { writers: number; verdict: string }> = {
   'lib/dispatch-email.ts': { writers: 1, verdict: 'dispatch (own transaction: order lock + markers read before the insert)' },
-  'lib/storefront-customer-email.ts': { writers: 1, verdict: 'storefront customer e-mails (own transaction: order lock, erased order / anonymised customer refused before the insert)' },
+  'lib/storefront-customer-email.ts': { writers: 2, verdict: 'storefront customer e-mails, and the refund e-mail (each in its own transaction: order lock, erased order / anonymised customer refused before the insert)' },
   'lib/connectors/mintsoft/sync/stock-alerts.ts': { writers: 1, verdict: 'stock difference alert to the binding\'s report recipients (staff): no SalesOrder reference and no customer data, only order numbers' },
   'lib/email-outbox.ts': { writers: 2, verdict: 'queueEmail (gated: order-locked transaction for SalesOrder rows) / the harness-only client path' },
 }
@@ -217,6 +220,8 @@ test('every writer of email_outbox rows is in the census, and the SalesOrder enq
   assert.match(sc, /lockSalesOrder\(tx, orderId\)\s*return decideAndQueueUnderLock\(tx/)
   assert.match(sc, /async function decideAndQueueUnderLock[\s\S]*erasedAt[\s\S]*gdprAnonymisedAt[\s\S]*tx\.emailOutbox\.create/)
   assert.match(sc, /lockSalesOrder\(tx, orderId\)\s*const now = await tx\.salesOrder\.findUnique[\s\S]*claimAndQueueConfirmationOnReleaseInTx\(tx/)
+  // The refund e-mail has its own insert: lock, markers read, then create.
+  assert.match(sc.slice(sc.indexOf('export async function queueStorefrontRefundEmailIfEligible')), /lockSalesOrder\(tx, orderId\)[\s\S]*erasedAt \|\| order\.customer\?\.gdprAnonymisedAt[\s\S]*tx\.emailOutbox\.create/)
 })
 
 /**

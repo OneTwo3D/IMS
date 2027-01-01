@@ -193,7 +193,7 @@ test('a run over the REAL process.env (replaced by the whitelist) still reads th
         if (/pg_control_system/.test(sql)) return { rows: [{ sid: SID, db: 'ims' }] }
         if (/FROM first_load_apply_runs/.test(sql)) return { rows: [{ status: 'VERIFIED', started: '2026-10-01T09:00:00.000Z' }] }
         // Only the live query (rows that break the claim) asks for the age of a PROCESSING row: it alone gets one here.
-        if (/COALESCE\("processingStartedAt", "createdAt"\)/.test(sql)) return { rows: [{ id: 'cposting0000000000000001a', type: 'SALES_INVOICE', status: 'PROCESSING', at: '2026-10-12T10:00:00.000Z' }] }
+        if (/GREATEST\("processingStartedAt", "createdAt"\)/.test(sql)) return { rows: [{ id: 'cposting0000000000000001a', type: 'SALES_INVOICE', status: 'PROCESSING', at: '2026-10-12T10:00:00.000Z' }] }
         return { rows: [] }
       },
     }

@@ -32,7 +32,7 @@ function sources(directory: string): string[] {
 test('every key the code names exists, and every key is used', () => {
   const code = [...sources('lib/domain/shop-emails'), ...sources('lib/domain/customer-documents')].join('\n')
   // `t('key')` and `t(condition ? 'key' : 'key')`.
-  const named = [...code.matchAll(/'((?:common|confirmation|totals|dispatched|part|parcel|tracking|delivered|refund|invoice|doc)\.[\w.]+)'/g)].map((match) => match[1])
+  const named = [...code.matchAll(/'((?:common|confirmation|totals|dispatched|part|parcel|tracking|delivered|refund|invoice|quotation|doc)\.[\w.]+)'/g)].map((match) => match[1])
   assert.ok(named.length > 50, 'precondition: the keys were found in the code')
   for (const key of named) assert.ok(keys.includes(key), `the code names "${key}", which no language has`)
   // Built from the line's kind: t(`doc.line.${kind}`).

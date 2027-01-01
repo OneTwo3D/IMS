@@ -27,6 +27,7 @@ type SearchParams = {
   categoryId?: string
   supplierId?: string
   shopVisibility?: string
+  giftCard?: string
   page?: string
   sort?: string
   dir?: string
@@ -57,6 +58,7 @@ export default async function InventoryPage({
       categoryId: sp.categoryId,
       supplierId: sp.supplierId,
       shopVisibility,
+      giftCard: sp.giftCard === 'unanswered' ? 'unanswered' : undefined,
       page,
       sort: (sp.sort as SortField) || undefined,
       dir: (sp.dir as SortDir) || undefined,
@@ -98,6 +100,7 @@ export default async function InventoryPage({
         productCategories={categories}
         supplierId={sp.supplierId}
         shopVisibility={editorOn ? (shopVisibility ?? '') : undefined}
+        giftCard={sp.giftCard}
         supplierOptions={supplierOptions}
         canSeeStockValue={canEditPrices}
         savedColumns={savedColumns}
@@ -108,7 +111,7 @@ export default async function InventoryPage({
         total={result.total}
         page={result.page}
         pageSize={result.pageSize}
-        searchParams={{ search: sp.search, type: sp.type, lifecycleStatus: sp.lifecycleStatus, categoryId: sp.categoryId, supplierId: sp.supplierId, shopVisibility, sort: sp.sort, dir: sp.dir }}
+        searchParams={{ search: sp.search, type: sp.type, lifecycleStatus: sp.lifecycleStatus, categoryId: sp.categoryId, supplierId: sp.supplierId, shopVisibility, giftCard: sp.giftCard, sort: sp.sort, dir: sp.dir }}
         shopStatus={shopStatus}
         canEdit={canEdit}
         canEditPrices={canEditPrices}

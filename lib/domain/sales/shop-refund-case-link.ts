@@ -238,6 +238,8 @@ export type CaseShopRefundImport = {
   /** The shop's message carries no amount that can be read; `amount` is then 0 and means nothing. */
   amountMissing?: boolean
   dateCreated: unknown
+  /** The shop's own time of the refund, for the customer's e-mail. */
+  paidAt?: Date | null
   /** Queue the entries of a settled refund; a test stops here. */
   queue?: (refundId: string) => Promise<string | undefined>
   /** Write the parked row, in the transaction that decided it: under the order lock nothing records the payment in between. */
@@ -321,6 +323,8 @@ export async function importCaseShopRefund(client: Client, input: CaseShopRefund
     throw error
   }
   if (done.kind !== 'linked') return done
+  const { queueStorefrontRefundEmailIfEligible } = await import('@/lib/storefront-customer-email')
+  await queueStorefrontRefundEmailIfEligible(done.refundId, { paidAt: input.paidAt })
   const accountingError = done.unfinished ? await (input.queue ?? queueSettledRefundAccounting)(done.refundId) : undefined
   return { kind: 'linked', refundId: done.refundId, productIds: done.productIds, ...(accountingError ? { accountingError } : {}) }
 }

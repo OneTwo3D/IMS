@@ -14,7 +14,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { businessDateYmd } from '@/lib/business-date'
 import { ERASURE_PLACEHOLDER_EMAIL } from '@/lib/domain/erasure/erasure-record'
-import { STOREFRONT_CONFIRMATION_KIND, STOREFRONT_DELIVERED_KIND, shipmentIdOfPartialKind } from '@/lib/domain/storefront-customer-email/constants'
+import { STOREFRONT_CONFIRMATION_KIND, STOREFRONT_DELIVERED_KIND, refundIdOfRefundKind, shipmentIdOfPartialKind } from '@/lib/domain/storefront-customer-email/constants'
 
 export const TIMELINE_PAGE_SIZE = 50
 const TIE_ROOM = 50
@@ -71,6 +71,7 @@ const EMAIL_KIND_LABEL: Record<string, string> = {
 /** A human label for an e-mail kind code. A partial-shipment kind carries the shipment id after a colon, which is dropped; an unknown code is shown in plain words, never raw. */
 export function emailKindLabel(kind: string): string {
   if (shipmentIdOfPartialKind(kind) !== null) return 'Partial shipment notice'
+  if (refundIdOfRefundKind(kind) !== null) return 'Refund notice'
   const known = EMAIL_KIND_LABEL[kind]
   if (known) return known
   const words = kind.split(':')[0]!.toLowerCase().replace(/_/g, ' ').trim()

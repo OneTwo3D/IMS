@@ -603,7 +603,8 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
       // Xero is live (R10 at P2): ONLY the rows that break the claim, never every posting ever made. Split on CREATION at the
       // live-from instant, the writer-side cut-off (IMS never delivers a row created before it). Before it: any write since the
       // first load began. From it: a SYNCED row that must name a Xero document and does not, and a row PROCESSING since before the
-      // cycle date ended.
+      // cycle date ended. Its age counts from the LATER of processing start and creation (GREATEST skips a null start): the start is an
+      // application host's clock, which can lag the database's and would age a row created after the cycle date.
       const liveFrom = tx.xeroLiveFrom
       const asOf = tx.asOf
       if (!ISO_UTC_RE.test(liveFrom) || Number.isNaN(Date.parse(liveFrom))) throw new Unreadable('SOURCE_UNREADABLE')
@@ -614,7 +615,7 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
           ("createdAt" < $1::timestamp AND ${at} >= $2::timestamp AND ${couldBeWrite})
           OR ("createdAt" >= $1::timestamp AND status::text = 'SYNCED' AND btrim(COALESCE("externalTransactionId", '')) = ''
             AND (type::text = ANY($4::text[]) OR (type::text = ANY($5::text[]) AND payload->>'operation' = 'REFUND_PAYMENT')))
-          OR ("createdAt" >= $1::timestamp AND status::text = 'PROCESSING' AND COALESCE("processingStartedAt", "createdAt") < $3::timestamp)
+          OR ("createdAt" >= $1::timestamp AND status::text = 'PROCESSING' AND GREATEST("processingStartedAt", "createdAt") < $3::timestamp)
         ) ORDER BY id`, [liveFrom, p0.startedAt, cycleEnd, typesWithRule('document'), typesWithRule('refund-payment')])
     }
     const postings = rows.map((row): XeroPostingRow => {

@@ -408,3 +408,118 @@ test('[gift card liability] finalising a draft: the invoice books the card to th
   assert.equal(yes.success, true, yes.error)
   assert.deepEqual(accounts((await sent(w, order.id, 'SALES_INVOICE')).lines), [CARD_816, GOODS_200])
 })
+
+// ── a gift card line added by hand takes the No VAT rate ────────────────────
+
+/** Only this test's No VAT rates are active while it runs; the ones the shared database already has are switched off and put back. */
+async function noVatRates(t: T, w: World, names: string[]) {
+  const others = await w.db.taxRate.findMany({ where: { active: true, accountingTaxType: 'NONE' }, select: { id: true } })
+  await w.db.taxRate.updateMany({ where: { id: { in: others.map((r) => r.id) } }, data: { active: false } })
+  const made: Array<{ id: string }> = []
+  for (const name of names) made.push(await w.db.taxRate.create({ data: { name: `${name} ${w.tag}`, rate: '0', usedFor: 'BOTH', accountingTaxType: 'NONE', active: true } }))
+  t.after(async () => {
+    await w.db.salesOrderLine.updateMany({ where: { taxRateId: { in: made.map((r) => r.id) } }, data: { taxRateId: null } })
+    await w.db.taxRate.deleteMany({ where: { id: { in: made.map((r) => r.id) } } })
+    await w.db.taxRate.updateMany({ where: { id: { in: others.map((r) => r.id) } }, data: { active: true } })
+  })
+  await w.db.product.update({ where: { id: w.card.id }, data: { giftCard: true } })
+  return made.map((r) => r.id)
+}
+
+const handInput = (w: World, products: Array<{ id: string; sku: string }>, extra: Record<string, unknown> = {}) => ({
+  customerName: 'Gift Card Customer', billingAddress: { line1: '1 Bill St', country: 'GB' }, shippingAddress: { line1: '2 Ship St', country: 'GB' },
+  currency: 'GBP', shipFromWarehouseId: w.warehouse.id, pricesIncludeVat: true, shippingForeign: 0,
+  lines: products.map((p) => ({ productId: p.id, sku: p.sku, description: p.id === w.card.id ? 'Gift card' : 'Widget', qty: 1, unitPriceForeign: p.id === w.card.id ? 50 : 120 })),
+  ...extra,
+})
+
+async function orderLines(w: World, orderId: string) {
+  const rows = await w.db.salesOrderLine.findMany({ where: { orderId }, select: { productId: true, taxRateId: true, taxForeign: true, totalForeign: true } })
+  return Object.fromEntries(rows.map((r) => [r.productId === w.card.id ? 'card' : 'goods', { rate: r.taxRateId, vat: Number(r.taxForeign), net: Number(r.totalForeign) }]))
+}
+
+test('[gift card liability] a card line added by hand takes the No VAT rate and the order is invoiced', SKIP, async (t) => {
+  const w = await rig(t)
+  const [noVat] = await noVatRates(t, w, ['No VAT'])
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  // Shipping with no order VAT Rate takes the goods' rate: the card is not goods.
+  const result = await createSalesOrder(handInput(w, [w.goods, w.card], { shippingForeign: 12 }) as never)
+  assert.equal(result.success, true, result.error)
+  const id = result.order!.id
+  w.orderIds.push(id)
+  assert.deepEqual(await orderLines(w, id), { card: { rate: noVat, vat: 0, net: 50 }, goods: { rate: w.rate.id, vat: 20, net: 100 } })
+  assert.equal(Number((await w.db.salesOrder.findUniqueOrThrow({ where: { id } })).totalForeign), 182)
+  assert.deepEqual(accounts((await sent(w, id, 'SALES_INVOICE')).lines), [CARD_816, GOODS_200])
+})
+
+test('[gift card liability] a chosen rate stays, and with two No VAT rates nothing is guessed', SKIP, async (t) => {
+  const w = await rig(t)
+  await noVatRates(t, w, ['No VAT', 'No VAT again'])
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  const guessed = await createSalesOrder(handInput(w, [w.card], { taxRateName: w.rate.name, taxRateValue: 0.2 }) as never)
+  assert.equal(guessed.success, false, 'today: the card takes the usual rate, and the invoice is refused')
+  assert.match(guessed.error ?? '', /carries VAT/)
+
+  const draft = await createSalesOrder(handInput(w, [w.card], { isDraft: true, taxRateName: w.rate.name, taxRateValue: 0.2 }) as never)
+  assert.equal(draft.success, true, draft.error)
+  w.orderIds.push(draft.order!.id)
+  assert.equal((await orderLines(w, draft.order!.id)).card!.rate, w.rate.id)
+
+  await w.db.taxRate.updateMany({ where: { name: `No VAT again ${w.tag}` }, data: { active: false } })
+  const chosen = await createSalesOrder(handInput(w, [w.card], { isDraft: true, lines: [{ productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60, taxRateId: w.rate.id }], taxRateName: w.rate.name, taxRateValue: 0.2 }) as never)
+  assert.equal(chosen.success, true, chosen.error)
+  w.orderIds.push(chosen.order!.id)
+  assert.deepEqual((await orderLines(w, chosen.order!.id)).card, { rate: w.rate.id, vat: 10, net: 50 })
+})
+
+test('[gift card liability] a card added by an order edit, and a clone of a card that carried VAT, take the No VAT rate', SKIP, async (t) => {
+  const w = await rig(t)
+  const [noVat] = await noVatRates(t, w, ['No VAT'])
+  const { createSalesOrder, updateSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const header = { taxRateName: w.rate.name, taxRateValue: 0.2 }
+  const created = await createSalesOrder(handInput(w, [w.goods], header) as never)
+  assert.equal(created.success, true, created.error)
+  const id = created.order!.id
+  w.orderIds.push(id)
+  const saved = await w.db.salesOrderLine.findFirstOrThrow({ where: { orderId: id } })
+  await w.db.accountingSyncLog.updateMany({ where: { referenceId: id, type: 'SALES_INVOICE' }, data: { status: 'SYNCED', externalTransactionId: `XERO-${id}` } })
+  await w.db.salesOrder.update({ where: { id }, data: { accountingInvoiceId: `XERO-${id}`, accountingInvoiceConnector: 'xero', invoicedAt: new Date() } })
+  const version = (await w.db.salesOrder.findUniqueOrThrow({ where: { id } })).updatedAt.toISOString()
+  const input = handInput(w, [w.goods, w.card], header)
+  const edited = await updateSalesOrder(id, { ...input, lines: [{ ...input.lines[0], orderLineId: saved.id, taxRateId: w.rate.id }, input.lines[1]] } as never, version)
+  assert.equal(edited.success, true, edited.error)
+  assert.deepEqual((await orderLines(w, id)).card, { rate: noVat, vat: 0, net: 50 })
+  assert.deepEqual(accounts((await sent(w, id, 'SALES_INVOICE_UPDATE')).lines), [CARD_816, GOODS_200])
+
+  // A draft saved with VAT on the card (a chosen rate): the clone drops it and keeps the price.
+  const taxed = await createSalesOrder(handInput(w, [w.card], { ...header, isDraft: true, lines: [{ productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60, taxRateId: w.rate.id }] }) as never)
+  assert.equal(taxed.success, true, taxed.error)
+  w.orderIds.push(taxed.order!.id)
+  const clone = await cloneSalesOrder(taxed.order!.id)
+  assert.equal(clone.success, true, clone.error)
+  w.orderIds.push(clone.newId!)
+  assert.deepEqual((await orderLines(w, clone.newId!)).card, { rate: noVat, vat: 0, net: 60 })
+  const money = await w.db.salesOrder.findUniqueOrThrow({ where: { id: clone.newId! } })
+  assert.deepEqual([money.subtotalForeign, money.taxForeign, money.totalForeign].map(Number), [60, 0, 60])
+})
+
+test('[gift card liability] a clone writes the replacement of a re-keyed No VAT rate, not the retired row', SKIP, async (t) => {
+  const w = await rig(t)
+  const [noVat] = await noVatRates(t, w, ['No VAT'])
+  const { createSalesOrder, cloneSalesOrder } = await import('@/app/actions/sales')
+  const taxed = await createSalesOrder(handInput(w, [w.card], { taxRateName: w.rate.name, taxRateValue: 0.2, isDraft: true, lines: [{ productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: 1, unitPriceForeign: 60, taxRateId: w.rate.id }] }) as never)
+  assert.equal(taxed.success, true, taxed.error)
+  w.orderIds.push(taxed.order!.id)
+  // The row is still active, so the look-up finds it; only the check under the lock follows the replacement.
+  const replacement = await w.db.taxRate.create({ data: { name: `No VAT replacement ${w.tag}`, rate: '0', usedFor: 'BOTH', accountingTaxType: 'ZERORATEDOUTPUT', active: true } })
+  await w.db.taxRate.update({ where: { id: noVat }, data: { replacedById: replacement.id } })
+  t.after(async () => {
+    await w.db.salesOrderLine.updateMany({ where: { taxRateId: replacement.id }, data: { taxRateId: null } })
+    await w.db.taxRate.updateMany({ where: { id: noVat }, data: { replacedById: null } })
+    await w.db.taxRate.deleteMany({ where: { id: replacement.id } })
+  })
+  const clone = await cloneSalesOrder(taxed.order!.id)
+  assert.equal(clone.success, true, clone.error)
+  w.orderIds.push(clone.newId!)
+  assert.equal((await orderLines(w, clone.newId!)).card!.rate, replacement.id)
+})

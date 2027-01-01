@@ -162,7 +162,7 @@ export type ExchangeCatalogueRow = { id: string; sku: string; name: string; defa
 
 /** The catalogue the dialog searches: sellable stocked products (not a variable parent, not a service), each with its starting price. Pure. */
 export function buildExchangeCatalogue(
-  products: ReadonlyArray<{ id: string; sku: string; name: string; type: string; lifecycleStatus: string; salesPriceBase: string | null; salePriceBase: string | null; salesPriceTaxInclusive: boolean }>,
+  products: ReadonlyArray<{ id: string; sku: string; name: string; type: string; lifecycleStatus: string; salesPriceBase: string | null; salePriceBase: string | null; salesPriceTaxInclusive: boolean; giftCard?: boolean }>,
   order: { pricesIncludeVat: boolean; taxRatePercent: number | null; fxRateToBase: number },
 ): ExchangeCatalogueRow[] {
   return products
@@ -176,7 +176,8 @@ export function buildExchangeCatalogue(
         salePriceBase: p.salePriceBase,
         salesPriceTaxInclusive: p.salesPriceTaxInclusive,
         pricesIncludeVat: order.pricesIncludeVat,
-        rate: order.taxRatePercent ?? 0,
+        // A gift card is sold at its face value, with no VAT on top.
+        rate: p.giftCard ? 0 : order.taxRatePercent ?? 0,
         fxRateToBase: order.fxRateToBase,
       }),
     }))

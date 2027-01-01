@@ -1219,9 +1219,10 @@ async function markPendingFxRetryLogSynced(logId: string, orderId: string): Prom
 }
 
 /** A pending-FX retry row for an order IMS is not creating or updating (hand-linked, or left out): retired WITHOUT the receipt redrive `markPendingFxRetryLogSynced` runs (nothing is recorded for such an order). */
-async function retireUnimportedFxRetryRow(logId: string, note: string): Promise<void> {
+async function retireUnimportedFxRetryRow(logId: string, note: string, judgedPayload?: unknown): Promise<void> {
   await db.shoppingSyncLog.updateMany({
-    where: { id: logId, status: 'PENDING' },
+    // With `judgedPayload`, only while the row still holds it: a row rewritten by a newer delivery is left for the next run.
+    where: { ...unchangedQueueRow(logId, judgedPayload), status: 'PENDING' },
     data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date() },
   })
 }
@@ -3914,8 +3915,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // Before anything is written (no customer, no refusal row, no FX queue entry): an unpaid order still being built in the shop.
     if (isUnpaidWcOrderWithoutLines(wcOrder, imsStatus)) {
       // A console note only: every save of such an order delivers it again.
+      // A pending-FX retry row is NOT retired here: its snapshot may be old, and the retry loop reads the live order first.
       console.info(`[wc-import] WooCommerce order ${wcOrder.id} is unpaid and has no lines; not imported yet`)
-      if (options.pendingFxRetryLogId) await retireUnimportedFxRetryRow(options.pendingFxRetryLogId, 'Unpaid order with no lines; a later delivery imports it')
       return { success: true, leftOut: 'unpaid_without_lines' }
     }
     // Refund state is orthogonal to the lifecycle status: never store
@@ -5149,6 +5150,25 @@ export function isQueuedWcOrderPayload(payload: unknown): payload is PendingFxOr
     && typeof (payload as { order?: { id?: unknown } }).order?.id === 'number'
 }
 
+/**
+ * The live order behind a pending-FX snapshot that is unpaid and has no lines. `gone` only on the store's explicit "no such order" (a 404 with the
+ * order-id code), a 410, or a trashed order; a 404 from a missing route and every other failure is `failed`, which never retires the row.
+ */
+async function readLiveWcOrderForEmptySnapshot(orderId: number): Promise<{ order: WcFullOrder } | 'gone' | 'failed'> {
+  try {
+    const { data, error } = await wcFetch(`/orders/${orderId}`)
+    if (error) {
+      const { isWcOrderNotFoundError } = await import('./stock-sync')
+      return isWcOrderNotFoundError(error) || /^WC API error: 410\b/.test(error) ? 'gone' : 'failed'
+    }
+    const order = data as Partial<WcFullOrder> | null
+    if (!order || order.id !== orderId || typeof order.status !== 'string') return 'failed'
+    return order.status === 'trash' ? 'gone' : { order: order as WcFullOrder }
+  } catch {
+    return 'failed'
+  }
+}
+
 export async function retryPendingWcOrdersWaitingForFx(
   limit = 50,
   /**
@@ -5184,10 +5204,25 @@ export async function retryPendingWcOrdersWaitingForFx(
       const queuedPayload = row.payload
       const queuedOrder = queuedPayload.order
       const { importWcOrderGuarded } = await import('./withdrawal')
-      const guarded = await importWcOrderGuarded(
-        queuedOrder,
-        () => importWcOrder(queuedOrder, { pendingFxRetryLogId: row.id, pendingFxSnapshotVersion: pendingFxSnapshotVersion(row.payload), ...(queuedPayload.receiptPaymentId ? { receiptPaymentId: queuedPayload.receiptPaymentId } : {}) }),
+      const replay = (order: WcFullOrder) => importWcOrderGuarded(
+        order,
+        () => importWcOrder(order, { pendingFxRetryLogId: row.id, pendingFxSnapshotVersion: pendingFxSnapshotVersion(row.payload), ...(queuedPayload.receiptPaymentId ? { receiptPaymentId: queuedPayload.receiptPaymentId } : {}) }),
       )
+      let guarded = await replay(queuedOrder)
+      // The stored snapshot is unpaid and has no lines: the order may have gained lines since (webhook and poll both missed), so the
+      // live order decides. It goes through the same route; the row is retired only when the live one is empty too, or gone.
+      if (guarded.outcome === 'imported' && guarded.result.leftOut) {
+        const live = await readLiveWcOrderForEmptySnapshot(queuedOrder.id)
+        if (live === 'failed') {
+          result.stillPending++
+          continue
+        }
+        if (live !== 'gone') guarded = await replay(live.order)
+        if (live === 'gone' || (guarded.outcome === 'imported' && guarded.result.leftOut)) {
+          await retireUnimportedFxRetryRow(row.id, 'Unpaid order with no lines; a later delivery imports it', row.payload)
+          continue
+        }
+      }
       if (guarded.outcome === 'hand-linked') {
         // The order was linked by hand while it waited: handled outside import, so the retry row is retired.
         // Retired on purpose: counted in `attempted` only, never as failed (a failure alerts the operator).
@@ -5213,8 +5248,6 @@ export async function retryPendingWcOrdersWaitingForFx(
         continue
       }
       const importResult = guarded.result
-      // Left out on purpose (row already retired): counted in `attempted` only, like a hand-linked order.
-      if (importResult.leftOut) continue
       if (importResult.skipped) {
         // The FX rate arrived but the order is no longer one IMS takes on. `refuseWcOrderCreate`
         // has already retired this queue row and moved the order to the by-id admission-refusal

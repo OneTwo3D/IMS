@@ -578,6 +578,14 @@ or raise the ceiling).
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you
 to re-run the same dates.
 
+### Label fields: manufacturer and origin
+
+The product import copies the shop attributes `pa_manufacturer` and `pa_manufacturer-city` into **Manufacturer** and **Manufacturer city** on the product page. They are read only: nothing in IMS edits them or writes them to the shop. Only the product in the shop's source language (English by default) is read. An attribute removed in the shop is cleared at the next import of that product.
+
+The scanner app prints these, with the country of origin, on the product label. A variant without its own value uses its parent's. The label never states a guessed origin: where the shop had none, the import stores China (CN) for customs, and that stand-in is left off the label.
+
+**After the upgrade, run one full product sync.** The normal sync, and **Sync Products Now**, read only what changed in the shop since the last run, so products that have not changed stay without these fields, and an origin of China stored before the upgrade is not printed until the shop's answer confirms it. To make the next product sync read the whole catalogue: under **Sync > WooCommerce > Product Sync**, add an unused SKU to **Never create these SKUs from WooCommerce** and save, then remove it and save again.
+
 ### Product status
 
 A product import makes a product **Active** when it is published in the store and **Draft** otherwise. A product set to **EOL**, **Archived** or **Component** in IMS keeps that status until it is changed in IMS. A variation takes its parent's status while the parent is not Active, unless its own status is stricter; the import records what the variation itself is set to (see [Variations follow their parent](inventory.md#variations-follow-their-parent)).
@@ -799,6 +807,8 @@ Refunds created in WooCommerce are automatically synced to One Two Inventory:
 "No early stock, no back-in-stock emails" holds only with `refund_returns_in_transit_enabled` on, or when the default return warehouse does not sync to the store: with the switch off IMS restocks into the default return warehouse at refund time and forces a stock push, so if that warehouse syncs to the store the store shows the units (and may send back-in-stock emails) before the parcel arrives.
 
 Refunds are deduplicated by WooCommerce refund ID, so they are safe to re-process.
+
+**Refunds of orders sent before IMS started (switch, off by default).** IMS does not hold an order that was sent before the opening stock was counted, so a later refund of it changes nothing in IMS. With `wc_prestart_refund_tasks_enabled` on (`npm run settings:set`), IMS lists each such refund under Sync > Exceptions for a person to check whether goods came back. See [Refunds of orders sent before IMS started](returns.md#refunds-of-orders-sent-before-ims-started).
 
 **IMS-initiated refunds are not pushed to WooCommerce.** A refund recorded in IMS on a WooCommerce order creates no refund record, no status change, no order note and no money movement in WooCommerce. IMS raises one **Refund in WooCommerce** operator task (Sync > Exceptions) and shows a badge on the order; a person refunds the customer in WooCommerce. IMS never maps a refunded or partly refunded order to a WooCommerce status.
 
