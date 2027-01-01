@@ -56,7 +56,7 @@ function withImportCharges(specs: LineSpec[], charge: string, fees: [name: strin
     const amount = new Prisma.Decimal(figure).toFixed(2)
     return { kind, description, quantity: null, unitPrice: null, vatRate: null, net: amount, vat: '0.00', gross: amount }
   }
-  const added = [...fees.map(([name, amount]) => untaxed('import-fee', amount, name)), untaxed('import-charges', charge)]
+  const added = [...fees.map(([name, amount]) => ({ ...untaxed('import-fee', amount, name), feeKind: 'duty_fee' as const })), untaxed('import-charges', charge)]
   const net = added.reduce((total, line) => total.add(line.net), new Prisma.Decimal(base.totals.net)).toFixed(2)
   return {
     lines: [...base.lines, ...added],

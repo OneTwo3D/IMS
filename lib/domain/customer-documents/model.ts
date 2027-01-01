@@ -5,6 +5,7 @@
  * no VAT figure in pounds is ever printed). IOSS and VOEC registration numbers are never printed.
  */
 import { Prisma } from '@/app/generated/prisma/client'
+import type { WclcFeeKind } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { countryNameIn, formatDayIn, formatMoneyIn, formatNumberIn, formatRateIn, resolveShopLanguage, translator, type MessageKey, type ShopLanguage } from '@/lib/domain/shop-emails/locale'
 import { VAT_WORDING, type VatCase } from './vat-wording'
@@ -27,6 +28,10 @@ export type DocumentLine = {
   kind?: 'item' | 'delivery' | 'discount' | 'rounding' | 'adjustment' | 'import-charges' | 'import-fee'
   description?: string
   sku?: string | null
+  /** A landed-cost fee: named by the document after its kind, not by the shop's text. Absent: the text is printed. */
+  feeKind?: WclcFeeKind | null
+  /** An item that is not goods (a gift card, another fee): the totals beside an import charge then do not call their sum goods. */
+  notGoods?: boolean
   quantity?: string | null
   /** Without VAT. */
   unitPrice?: string | null
@@ -35,6 +40,14 @@ export type DocumentLine = {
   net: string
   vat: string
   gross: string
+}
+
+/** The kinds of landed-cost fee the document has its own name for. */
+const FEE_NAME_KEYS: Readonly<Record<WclcFeeKind, MessageKey>> = { duty_flat: 'doc.fee.duty_flat', uhf: 'doc.fee.uhf', duty_fee: 'doc.fee.duty_fee' }
+
+/** The kind where the document can name it; undefined for none and for one this build does not know. */
+export function namedFeeKind(kind: string | null | undefined): WclcFeeKind | undefined {
+  return kind && Object.hasOwn(FEE_NAME_KEYS, kind) ? (kind as WclcFeeKind) : undefined
 }
 
 export type CustomerDocumentInput = {
@@ -154,8 +167,9 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
   const chargesLabel = withEnglish(input.lines.some((line) => line.kind === 'import-fee') ? 'doc.line.import-vat' : 'doc.line.import-charges')
   const rows = input.lines.map((line) => {
     const kind = line.kind ?? 'item'
+    const feeKind = namedFeeKind(line.feeKind)
     const description = kind === 'item' || kind === 'import-fee'
-      ? `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
+      ? feeKind ? withEnglish(FEE_NAME_KEYS[feeKind]) : `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
       : kind === 'import-charges' ? chargesLabel : t(`doc.line.${kind}`)
     return [
       description,
@@ -184,10 +198,17 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
   // as they are read (goods and delivery, VAT on them, the charge, the total).
   const charges = input.lines.filter((line) => line.kind === 'import-charges' || line.kind === 'import-fee')
   const charged = sum(charges, 'net')
+  // Their sum is called goods (and delivery) only where nothing else is in it: discounts apart, which are on them.
+  const onlyGoods = input.lines.every((line) => {
+    const kind = line.kind ?? 'item'
+    return kind === 'item' ? !line.notGoods : kind !== 'rounding' && kind !== 'adjustment'
+  })
+  const restKey: MessageKey = !onlyGoods ? 'doc.total.beforeImportCharges'
+    : input.lines.some((line) => line.kind === 'delivery') ? 'doc.total.goodsAndDelivery' : 'doc.total.goods'
   const totals = charges.length > 0
     ? [
         {
-          label: withEnglish(input.lines.some((line) => line.kind === 'delivery') ? 'doc.total.goodsAndDelivery' : 'doc.total.goods'),
+          label: withEnglish(restKey),
           value: money(toDecimal(input.totals.net).sub(charged)),
         },
         ...vatByRate,

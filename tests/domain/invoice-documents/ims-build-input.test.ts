@@ -126,7 +126,7 @@ test('a DDP order with import duty and a customs fee adds them to the import cha
   assert.deepEqual(input.lines.map((l) => [l.kind, l.net]), [['item', '100.00'], ['import-charges', '19.00'], ['import-fee', '5.00'], ['import-fee', '3.00']])
   assert.equal(statedTax(input).toFixed(2), '19.00', 'the order tax is still compared with the VAT alone')
   const printed = buildCustomerDocument(input)
-  assert.deepEqual(printed.rows.slice(1).map((r) => r[0]), ['Import VAT, paid for you', 'EU Import Duty', 'EU Customs Fee'])
+  assert.deepEqual(printed.rows.slice(1).map((r) => r[0]), ['Import VAT, paid for you', 'Import duty', 'Import duty'])
   const figures = new Map(printed.totals.map((t) => [t.label, t.value.replace(/[^0-9.,]/g, '')]))
   assert.equal(figures.get('Import VAT and duty, paid for you'), '27.00')
   assert.match([...figures].find(([label]) => label.startsWith('Goods'))![1], /^100\.00$/)
@@ -235,4 +235,38 @@ test('the posted entry is read with its lines, and an incomplete or foreign answ
   assert.equal((await readPostedXeroInvoice('abc-1', { get: get({ Invoices: [{ ...xeroRow, Type: 'ACCPAY' }] }) })).ok, false)
   const limited = await readPostedXeroInvoice('abc-1', { get: get({}, 429) })
   assert.equal(!limited.ok && limited.stop, true)
+})
+
+const feeLine = (description: string, over: Partial<PostedLedgerLine> = {}) => line({ description, quantity: '1', lineAmount: '5', taxAmount: '1', itemCode: '', ...over })
+const feeSource = (description: string, wclcFeeKind: string | null) => ({ sku: null, description, customerDescription: null, wclcFeeKind, productId: null, externalLineItemId: null })
+
+test('a fee line is named after the kind its order line records, in any VAT case, and its figures are untouched', () => {
+  const doc = posted({ subTotal: '105', totalTax: '21', total: '126', lines: [line(), feeLine('Shop duty wording')] })
+  const o = (wclcFeeKind: string | null, extra: ImsDocumentOrder['lines'] = []) => order({ language: 'de', expectedGross: '126', expectedVat: '21', lines: [...order().lines, feeSource('Shop duty wording', wclcFeeKind), ...extra] })
+  for (const kind of ['duty_flat', 'uhf', 'duty_fee'] as const) {
+    const input = built(doc, o(kind))
+    assert.equal(input.vatCase, 'uk')
+    assert.deepEqual(input.lines.map((l) => l.feeKind), [undefined, kind])
+    assert.deepEqual(input.totals, built(doc, o(null)).totals)
+    assert.deepEqual(input.lines.map((l) => [l.net, l.vat, l.gross]), [['100.00', '20.00', '120.00'], ['5.00', '1.00', '6.00']])
+  }
+  for (const input of [built(doc, o(null)), built(doc, o('new_kind')), built(doc, o('uhf', [feeSource('Shop duty wording', 'duty_fee')]))]) {
+    assert.equal(input.lines[1]!.feeKind, undefined)
+    assert.equal(input.lines[1]!.description, 'Shop duty wording')
+  }
+  assert.equal(buildCustomerDocument(built(doc, o('uhf'))).rows[1]![0], 'EU-Zollgebühr\nEU customs fee')
+})
+
+test('a gift card, another fee and a line no order line shows are not goods; goods and coupon discounts are', () => {
+  const doc = (extra: PostedLedgerLine) => posted({ subTotal: '105', totalTax: '21', total: '126', lines: [line(), extra] })
+  const flagged = (extra: PostedLedgerLine, lines: ImsDocumentOrder['lines']) =>
+    built(doc(extra), order({ expectedGross: '126', expectedVat: '21', lines: [...order().lines, ...lines] })).lines.map((l) => l.notGoods ?? false)
+  const goods = { sku: 'X-1', description: 'Thing', customerDescription: null, productId: 'p1', externalLineItemId: 7 }
+  const item = feeLine('Thing', { itemCode: 'X-1' })
+  assert.deepEqual(flagged(item, [goods]), [false, false])
+  assert.deepEqual(flagged(item, [{ ...goods, giftCard: true }]), [false, true])
+  assert.deepEqual(flagged(feeLine('Handling'), [feeSource('Handling', null)]), [false, true])
+  assert.deepEqual(flagged(feeLine('Added by hand'), []), [false, true])
+  assert.deepEqual(flagged(feeLine('Thing'), [{ ...goods, sku: null, productId: null }]), [false, false])
+  assert.deepEqual(flagged(feeLine('Coupon discount: SAVE'), []), [false, false])
 })

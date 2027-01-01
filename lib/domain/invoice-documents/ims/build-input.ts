@@ -9,12 +9,26 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { PLUGIN_VALUE_TOLERANCE } from '@/lib/domain/accounting/eu-vat-regime'
 import { ROUNDING_ADJUSTMENT_DESCRIPTION, ROUNDING_REVERSED_DESCRIPTION } from '@/lib/domain/accounting/eu-vat-shadow-compare'
 import type { CustomerDocumentInput, DocumentLine, DocumentParty } from '@/lib/domain/customer-documents/model'
-import { buildCustomerDocument } from '@/lib/domain/customer-documents/model'
+import { buildCustomerDocument, namedFeeKind } from '@/lib/domain/customer-documents/model'
 import type { VatCase } from '@/lib/domain/customer-documents/vat-wording'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { customerLineText } from '@/lib/domain/sales/line-wording'
+import { isFeeLine, isGiftCardLine } from '@/lib/domain/sales/order-figures'
 import { isEuDestination, isExportDestination } from '@/lib/tax/export-shipping-zero-rate'
 import type { PostedLedgerDocument, PostedLedgerLine } from './ledger-document'
+
+export type ImsDocumentOrderLine = {
+  sku: string | null
+  description: string
+  customerDescription: string | null
+  /** Set on a landed-cost fee (import duty, customs fee). */
+  wclcFeeKind?: string | null
+  /** With `sku` and `wclcFeeKind`: what tells a fee line from goods (`isFeeLine`). */
+  productId?: string | null
+  externalLineItemId?: number | null
+  /** The line's own mark, else its product's (`withProductGiftCardMark`). */
+  giftCard?: boolean | null
+}
 
 /** What IMS holds about the order, and what the document is compared with. */
 export type ImsDocumentOrder = {
@@ -32,8 +46,7 @@ export type ImsDocumentOrder = {
   paid: boolean
   billingAddress: unknown
   shippingAddress: unknown
-  /** `wclcFeeKind` is set on a landed-cost fee (import duty, customs fee). */
-  lines: { sku: string | null; description: string; customerDescription: string | null; wclcFeeKind?: string | null }[]
+  lines: ImsDocumentOrderLine[]
   /** The regime stamp: 'IOSS', 'VOEC', 'DDP' or null, with the account of the one VAT line and the zero-rated type goods post on. `rate` is used where that line names none. */
   scheme: {
     regime: string
@@ -47,7 +60,7 @@ export type ImsDocumentOrder = {
    * CREDIT NOTE ONLY. The refund's lines. A posted line is then named by the ORDER line of the refund line that carries its text, or by its kind,
    * and never by its own text: a person may have typed that, or it may be the reason of the refund.
    */
-  refundLines?: { description: string; lineKind: string | null; orderLine: { sku: string | null; description: string; customerDescription: string | null; wclcFeeKind?: string | null } | null }[]
+  refundLines?: { description: string; lineKind: string | null; orderLine: ImsDocumentOrderLine | null }[]
 }
 
 export type ImsDocumentContext = {
@@ -201,6 +214,27 @@ export function netTolerance(lineCount: number): number {
 
 type CreditLineName = { kind: NonNullable<DocumentLine['kind']>; description?: string; sku?: string | null }
 
+const isGiftCard = (line: ImsDocumentOrderLine): boolean => isGiftCardLine({ giftCard: line.giftCard ?? null })
+
+/**
+ * What the order lines behind a printed item say about it: the fee kind it is named after (only where every one of them has the same), and
+ * whether it is something else than goods. A posted line without an item code is goods only where an order line shows it; a coupon's
+ * discount is a discount on goods.
+ */
+function itemFacts(line: PostedLedgerLine, sources: (ImsDocumentOrderLine | null)[]): Pick<DocumentLine, 'feeKind' | 'notGoods'> {
+  const known = sources.filter((source): source is ImsDocumentOrderLine => source !== null)
+  const kinds = new Set(sources.map((source) => namedFeeKind(source?.wclcFeeKind)))
+  const feeKind = !clean(line.itemCode) && kinds.size === 1 ? [...kinds][0] : undefined
+  const notGoods = known.some(isGiftCard)
+    || (!isGoodsValueLine(line) && (sources.length === 0 || known.length < sources.length || known.some(isFeeLine)))
+  return { ...(feeKind ? { feeKind } : {}), ...(notGoods ? { notGoods: true } : {}) }
+}
+
+/** The refund lines that carry the posted line's text (a line without one is sent as "Refund line"). */
+function refundLinesOf(text: string, refundLines: NonNullable<ImsDocumentOrder['refundLines']>) {
+  return refundLines.filter((line) => (clean(line.description) || 'Refund line') === text)
+}
+
 /** The one untaxed line the ledger writer adds, or takes back, to make a document total: its exact text and shape, never a look-alike name. */
 function isRoundingLine(line: PostedLedgerLine, accounts: ReadonlySet<string> | undefined): boolean {
   const text = clean(line.description)
@@ -214,7 +248,7 @@ function isRoundingLine(line: PostedLedgerLine, accounts: ReadonlySet<string> | 
  * A refund line comes first: only a line none accounts for can be the writer's rounding.
  */
 function creditLineName(text: string, rounding: boolean, refundLines: NonNullable<ImsDocumentOrder['refundLines']>): CreditLineName {
-  const names = refundLines.filter((line) => (clean(line.description) || 'Refund line') === text).map((line): CreditLineName => {
+  const names = refundLinesOf(text, refundLines).map((line): CreditLineName => {
     if (line.lineKind === 'shipping') return { kind: 'delivery' }
     if (line.lineKind === 'discount') return { kind: 'discount' }
     return line.orderLine ? { kind: 'item', description: customerLineText(line.orderLine), sku: clean(line.orderLine.sku) || null } : { kind: 'adjustment' }
@@ -316,6 +350,10 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
     const credit = order.refundLines ? creditLineName(description, rounding, order.refundLines) : null
     const quantity = toDecimal(line.quantity)
     const priced = (credit?.kind ?? kind) === 'item' && !quantity.isZero()
+    // An invoice's item is found on the order by its item code, else by its text; a credit note's by the refund lines that carry its text.
+    const facts = (credit?.kind ?? kind) !== 'item' ? {} : itemFacts(line, order.refundLines
+      ? refundLinesOf(description, order.refundLines).map((l) => l.orderLine)
+      : order.lines.filter((l) => (item ? clean(l.sku) === item : clean(l.description) === description)))
     if (line === importCharge) {
       return { kind: 'import-charges', quantity: null, unitPrice: null, vatRate: null, net: net.toFixed(2), vat: vat.toFixed(2), gross: net.add(vat).toFixed(2) }
     }
@@ -324,6 +362,7 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
       ...(kind === 'item' ? { description: texts?.size === 1 ? [...texts][0] : description, sku: item || null } : {}),
       ...(credit ? { kind: credit.kind, description: credit.description, sku: credit.sku } : {}),
       ...(isLandedCostFee(line, order) ? { kind: 'import-fee' as const } : {}),
+      ...facts,
       quantity: priced ? quantity.toFixed() : null,
       unitPrice: priced ? cents(net.div(quantity)).toFixed(2) : null,
       vatRate: rate,
