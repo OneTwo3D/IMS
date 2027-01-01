@@ -4,7 +4,7 @@ import { destinationCountry, isEuDestination } from '../destination'
 import { acceptedBusinessId, businessVatRemoved } from '../displayed-subtotal'
 import { requireDecimal, sumMoney, toMoney } from '../money'
 import type { IncompleteReason, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment, ThresholdFxFact } from '../types'
-import { virtualLines } from '../virtual'
+import { noCustomsGoods } from '../virtual'
 
 /**
  * Step 5: tax treatment and delivery terms.
@@ -20,7 +20,8 @@ import { virtualLines } from '../virtual'
  * - Everywhere else: an export, DDP where duty is quoted for the country, else DDU.
  *
  * WHAT IS COMPARED differs. Both take the goods that cross the border (after rules and coupons, without VAT and shipping), at the plain exchange rate,
- * to 2 decimals. The EU takes the whole order: `goodsNet` less the virtual lines, which are never shipped (`virtual_lines_not_in_customs_value`).
+ * to 2 decimals. The EU takes the whole order: `goodsNet` less the virtual lines, which are never shipped, and gift cards
+ * (`noCustomsGoods`; trace `virtual_lines_not_in_customs_value`).
  * Norway takes the dearest single item, as the live shop does (`any_item_above`): the highest of the lines' net divided by their quantity, rounded only
  * after the conversion (`unit_value_compared`). `intrinsicValue` is the whole order's goods for both; `convertedValue` is what was compared. The shop's
  * thresholds may count virtual lines; how they do was not read.
@@ -28,7 +29,7 @@ import { virtualLines } from '../virtual'
  * A missing rate or missing duty settings leave the treatment out, with a reason; neither is guessed. An export of virtual goods only needs no duty
  * settings. A country that is no known code is `no_address`.
  *
- * A basket of vouchers only (nothing is shipped and every line is ZERO) crosses no border: no threshold is judged and no threshold rate needed. The
+ * A basket of vouchers only (nothing is shipped and every line is a gift card) crosses no border: no threshold is judged and no threshold rate needed. The
  * scheme is the destination's below the threshold (`eu_ioss`, `voec`, else `export`), without delivery terms; an accepted EU business stays
  * `eu_business`, without delivery terms too.
  */
@@ -78,8 +79,7 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
     trace: [...state.trace, ...trace],
   })
 
-  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO').map((product) => product.productId))
-  const vouchersOnly = state.shippingNotNeeded && state.lines.every((line) => zero.has(line.productId))
+  const vouchersOnly = state.shippingNotNeeded && state.lines.every((line) => line.voucher === true)
 
   if (UK_VAT_AREA.includes(destination)) return treated({ scheme: 'domestic', deliveryTerms: null })
   if (businessVatRemoved(input, facts)) {
@@ -93,8 +93,7 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
     facts.dutyConfig && (facts.dutyConfig.ddpCountries.some((country) => destinationCountry(country) === destination) ? 'DDP' : 'DDU')
 
   // A virtual line is never shipped, and a gift card is no goods even where it is sent by post: neither is part of the value that is judged.
-  const isVirtual = virtualLines(facts)
-  const outside = (line: (typeof state.lines)[number]) => line.voucher === true || isVirtual(line)
+  const outside = noCustomsGoods(facts)
   const virtual = state.lines.filter(outside).length
   const customsNet = virtual === 0 ? goodsNet : sumMoney(state.lines.filter((line) => !outside(line)).map((line) => line.net))
   const noteVirtual = () => {

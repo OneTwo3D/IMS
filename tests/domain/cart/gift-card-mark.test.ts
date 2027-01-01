@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { ShippingOption } from '../../../lib/domain/cart/providers/types'
-import { computeQuote } from '../../../lib/domain/cart/quote/compute-quote'
+import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
 import { giftCardReading } from '../../../lib/domain/cart/quote/gift-card'
+import { buildDutyRequest } from '../../../lib/domain/cart/quote/steps/duty-fees'
 import type { DutyConfigFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
 
@@ -79,4 +80,56 @@ test('a marked card that is posted is a card: no VAT anywhere, and not in the va
 test('a posted zero-rated product nobody marked stays goods', () => {
   const result = quote({ products: [plastic()], country: 'GB', currency: 'GBP' })
   assert.deepEqual(vouchers(result), [['P', false]])
+})
+
+// --- A gift card is no goods for customs, posted or not (one test for the customs value, the duty request and the flat fees) ---
+
+const posted = () => plastic({ giftCard: true, hsCodes: [] , countryOfOrigin: null })
+const goods = () => product('A', '100.00')
+const fees = (result: ReturnType<typeof quote>) => result.fees.map((fee) => [fee.kind, fee.net])
+/** What the duty provider would be asked about this basket (no answer gathered yet), by product. */
+function asked(basket: Basket) {
+  const { input, facts } = setup({ ...basket, facts: { ...basket.facts, duty: undefined } })
+  const result = computeQuote(input, facts)
+  const request = buildDutyRequest({ ...emptyState(), ...result, reasons: [], shippingNotAsked: false } as never, input, facts)
+  return request && request.lines.map((line) => line.key)
+}
+
+test('goods and a posted card to an EU country: the flat fees are those of the goods alone', () => {
+  const alone = quote({ products: [goods()] })
+  const both = quote({ products: [goods(), posted()] })
+  assert.deepEqual([alone.status, both.status], ['complete', 'complete'])
+  assert.ok(alone.fees.length > 0, 'PRECONDITION: flat fees are owed on the goods')
+  assert.deepEqual(fees(both), fees(alone))
+  assert.deepEqual([both.treatment?.scheme, both.treatment?.intrinsicValue], ['eu_ioss', '100.00'])
+})
+
+test('goods and a posted card to the US: only the goods are in the duty request', () => {
+  const basket: Basket = { products: [goods(), posted()], country: 'US', currency: 'GBP' }
+  assert.deepEqual(asked(basket), ['A'])
+})
+
+test('only a posted card to an EU country: no fee, no duty question, and the shipping at the standard rate', () => {
+  const result = quote({ products: [posted()] })
+  assert.deepEqual([result.status, result.reasons, fees(result)], ['complete', [], []])
+  assert.deepEqual([result.lines[0]!.taxRate, result.shipping?.taxRate], ['0', '0.19'])
+  assert.deepEqual([result.treatment?.scheme, result.treatment?.intrinsicValue], ['eu_ioss', '0.00'])
+})
+
+test('only a posted card to the US: no duty question, and the quote is complete', () => {
+  const basket: Basket = { products: [posted()], country: 'US', currency: 'GBP' }
+  assert.equal(asked(basket), null)
+  const result = quote(basket)
+  assert.deepEqual([result.status, result.reasons, fees(result), result.treatment?.scheme], ['complete', [], [], 'export'])
+})
+
+test('a posted card has no say in the rate of the shipping beside goods', () => {
+  const result = quote({ products: [product('R', '100.00', { taxCategory: 'REDUCED' }), posted()], facts: { taxRates: [...RATES, vat('DE', 0.07, 'REDUCED')] } })
+  assert.deepEqual([result.status, result.shipping?.taxRate], ['complete', '0.07'])
+})
+
+test('a download answered "no card" is not a basket of vouchers: its value is judged as a sale', () => {
+  const judged = (giftCard: boolean) => quote({ products: [card('V', '25.00', { giftCard })], country: 'NO', currency: 'GBP', facts: { thresholdFx: undefined } }).reasons
+  assert.equal(judged(false).includes('no_exchange_rate'), true, 'goods are compared with the threshold, so the rate is needed')
+  assert.equal(judged(true).includes('no_exchange_rate'), false, 'vouchers cross no border')
 })

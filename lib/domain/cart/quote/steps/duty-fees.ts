@@ -7,7 +7,7 @@ import { requireDecimal, toExact, toMoney } from '../money'
 import { providerFailure } from '../provider-failure'
 import { countedTax, shipmentVat, type VatRate } from '../shipment-vat'
 import type { IncompleteReason, Money, QuoteFacts, QuoteFee, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment } from '../types'
-import { virtualLines } from '../virtual'
+import { noCustomsGoods } from '../virtual'
 import { thresholdRate } from './tax-treatment'
 
 /**
@@ -23,9 +23,9 @@ import { thresholdRate } from './tax-treatment'
  *   is asked in 'wclc' mode for that). Additional charges that are not fully itemised count as duty and nothing is added to them.
  * - A chosen option that includes duties: no duty fee; in the EU the handling fee, which is not duty, is charged alone.
  * - Monaco is charged as France. No other fees anywhere.
- * - Virtual lines never cross a border: they are in neither the fee rule's lines nor the duty request. A basket of virtual lines only owes nothing:
- *   no fee, no duty question, no reason. (The shop's plugin sends only lines that need shipping.) Their VAT still counts towards the credit above, as
- *   the shop's cart tax does.
+ * - Virtual lines never cross a border, and a gift card is no goods even where it is posted (`noCustomsGoods`): neither is in the fee rule's lines
+ *   or the duty request. A basket of such lines only owes nothing: no fee, no duty question, no reason. (The shop's plugin sends only lines that
+ *   need shipping.) Their VAT still counts towards the credit above, as the shop's cart tax does.
  *
  * No duty quote is asked for where the quote cannot be complete anyway (`cannotBeComplete`); the trace says `duty_not_asked`.
  * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete. So is one whose fee or
@@ -113,8 +113,8 @@ function euContext(state: QuoteState, treatment: TaxTreatment, input: QuoteInput
   const at = new Date(input.pricedAt)
   if (Number.isNaN(at.getTime())) return incomplete('duty_unavailable', 'pricing_instant_unreadable') // the fee's date could not be judged
   const { standard } = shipmentVat(state, input, facts)
-  const isVirtual = virtualLines(facts)
-  const lines = state.lines.filter((line) => !isVirtual(line))
+  const outside = noCustomsGoods(facts)
+  const lines = state.lines.filter((line) => !outside(line))
   return { lines, treatment, at, config: facts.euFeeConfig, standard, toQuote: (eur) => toMoney(eur.div(toDecimal(rate))) }
 }
 
@@ -273,8 +273,8 @@ function outcome(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
 export const applyDutyAndFees: QuoteStep = (state, input, facts) => {
   const { treatment } = state
   if (!input.shipTo || !treatment || state.lines.length === 0) return state
-  // Nothing is shipped (virtual lines only), so nothing is imported.
-  if (state.shippingNotNeeded || (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment))) return { ...state, feesComplete: true }
+  // Nothing is shipped (virtual lines only), or nothing sent is goods (gift cards): nothing is imported.
+  if (state.shippingNotNeeded || state.lines.every(noCustomsGoods(facts)) || (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment))) return { ...state, feesComplete: true }
   const { fees = [], reasons = [], trace = [], unknown = false } = outcome(state, treatment, input, facts)
   return { ...state, fees: [...state.fees, ...fees], feesComplete: !unknown, reasons: [...state.reasons, ...reasons], trace: [...state.trace, ...trace] }
 }
@@ -296,8 +296,8 @@ export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: Qu
   const settings = facts.dutyConfig
   if (!needsDutyAnswer(state, input, facts) || !input.shipTo || !treatment || !shipping || !settings) return null
 
-  const isVirtual = virtualLines(facts)
-  const lines: DutyRequest['lines'] = state.lines.filter((line) => !isVirtual(line)).map((line) => {
+  const outside = noCustomsGoods(facts)
+  const lines: DutyRequest['lines'] = state.lines.filter((line) => !outside(line)).map((line) => {
     const code = line.hsCodes.map((raw) => raw.replace(/\D/g, '')).find((digits) => digits !== '')
     const origin = line.countryOfOrigin?.trim().toUpperCase() ?? ''
     const weight = line.weightKg?.trim() ?? ''

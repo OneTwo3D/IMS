@@ -3,7 +3,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { destinationCountry, pickDestinationRate, pickLineRate, AMBIGUOUS_RATE, UNUSABLE_RATE } from './destination'
 import { requireDecimal } from './money'
 import type { QuoteAddress, QuoteFacts, QuoteInput, QuoteState } from './types'
-import { virtualLines } from './virtual'
+import { noCustomsGoods } from './virtual'
 
 /**
  * The VAT of the goods and the shipping, and the destination's standard rate: the one statement of it, for the duty step (the VAT already charged,
@@ -11,8 +11,8 @@ import { virtualLines } from './virtual'
  *
  * - Where VAT is removed or the goods are exported, every rate and amount is zero.
  * - A line takes the destination's rate for its product's tax category; a voucher (a gift card) takes a 0% rate (`pickLineRate`).
- * - Shipping takes the standard rate when any line that is shipped is STANDARD (or none is shipped), else the highest rate of those lines. A virtual
- *   line is not shipped and has no say.
+ * - Shipping takes the standard rate when any line of goods that is shipped is STANDARD (or there is none), else the highest rate of those lines. A
+ *   virtual line is not shipped and a gift card is no goods (`noCustomsGoods`): neither has a say, so posted cards alone are sent at the standard rate.
  * - A rate that is not configured is null, never zero.
  * - The Canary Islands, Ceuta, Melilla, Madeira and the Azores have rates other than their mainland's, and IMS tax rates have no region: every rate
  *   there is null and `specialRegion` says which it is. So is every rate for a Spanish or Portuguese address that names neither such a region nor a
@@ -82,7 +82,7 @@ export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFa
   }
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   const categories = state.lines.map((line) => products.get(line.productId)?.taxCategory ?? 'STANDARD')
-  const virtual = state.lines.map(virtualLines(facts))
+  const noGoods = state.lines.map(noCustomsGoods(facts))
   const problems = new Set<ShipmentVat['problems'][number]>()
   const known = (picked: ReturnType<typeof pickDestinationRate>): VatRate | null => {
     if (picked.warning === UNUSABLE_RATE) problems.add('vat_rate_unusable')
@@ -104,7 +104,7 @@ export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFa
   const rates = state.lines.map((_, i) => rateOfLine(i))
 
   let shippingRate = standard
-  const shipped = state.lines.map((_, i) => i).filter((i) => !virtual[i])
+  const shipped = state.lines.map((_, i) => i).filter((i) => !noGoods[i])
   if (shipped.length > 0 && !shipped.some((i) => categories[i] === 'STANDARD')) {
     // Not known while any shipped line's rate is not: the missing one could be the highest.
     const theirs = shipped.map((i) => rates[i]!)

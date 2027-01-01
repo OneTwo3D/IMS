@@ -1,13 +1,22 @@
 import type { QuoteFacts, QuoteLine } from './types'
 
 /**
- * The lines that are virtual goods (gift cards, downloads): never shipped and never across a border, so they take no part in the customs value, the
- * duty request, the flat customs fees or the choice of the shipping's VAT rate. A product not known to be virtual (null) counts as physical here, and
- * the shipping step keeps such a quote incomplete (`hasUnknownVirtual`), so the reading never reaches a complete one.
+ * The lines that are virtual goods (downloads, gift cards sent by e-mail): never shipped, so they take no part in the choice of the shipping's VAT
+ * rate. What crosses a border is judged by `noCustomsGoods`, which leaves out gift cards too. A product not known to be virtual (null) counts as
+ * physical here, and the shipping step keeps such a quote incomplete (`hasUnknownVirtual`), so the reading never reaches a complete one.
  */
 export function virtualLines(facts: QuoteFacts): (line: Pick<QuoteLine, 'productId'>) => boolean {
   const ids = new Set((facts.products ?? []).filter((product) => product.virtual === true).map((product) => product.productId))
   return (line) => ids.has(line.productId)
+}
+
+/**
+ * THE ONE TEST OF WHAT IS NO GOODS FOR CUSTOMS: a virtual line, and a gift card (`voucher`) also where it is sent by post. Such a line is in neither
+ * the value the thresholds judge, the duty request nor the flat customs fees, and has no say in the rate of the shipping.
+ */
+export function noCustomsGoods(facts: QuoteFacts): (line: Pick<QuoteLine, 'productId' | 'voucher'>) => boolean {
+  const isVirtual = virtualLines(facts)
+  return (line) => line.voucher === true || isVirtual(line)
 }
 
 /**
