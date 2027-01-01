@@ -136,7 +136,7 @@ test('the e-mail: English with the language switch off, the order language with 
   reset(); refund('r1')
   const english = await build('r1')
   assert.equal(english.subject, 'Your refund for order SO-1')
-  assert.match(plain(english.text), /We have refunded €12\.00 for your order SO-1\./)
+  assert.match(plain(english.text), /We have refunded 12\.00 € for your order SO-1\./)
   assert.match(plain(english.text), /a few working days/)
   assert.match(plain(english.text), /1 × Werkzeugkopfplatine \(TB-1\)/)
   assert.doesNotMatch(english.html + english.text, /rude|STAFF/)
@@ -157,11 +157,11 @@ test('the e-mail: English with the language switch off, the order language with 
 test('how it was repaid is never guessed: store credit is named, a manual refund says nothing about an account', async () => {
   reset(); refund('r1', { storeCreditRefund: true, refundedViaGateway: false })
   const credit = await build('r1')
-  assert.match(plain(credit.text), /credited €12\.00 to your store credit/)
+  assert.match(plain(credit.text), /credited 12\.00 € to your store credit/)
   assert.doesNotMatch(credit.text ?? '', /working days/)
   reset(); refund('r1', { refundedViaGateway: false })
   const manual = await build('r1')
-  assert.match(plain(manual.text), /We have refunded €12\.00/)
+  assert.match(plain(manual.text), /We have refunded 12\.00 €/)
   assert.doesNotMatch(manual.text ?? '', /working days|store credit/)
   reset(); refund('r1', { refundedViaGateway: null })
   assert.doesNotMatch((await build('r1')).text ?? '', /working days/)
@@ -212,7 +212,7 @@ test('a refund made in IMS and later linked to the shop refund still says what i
   const lines = [{ salesOrderLineId: 'l1', qty: 1, lineKind: 'sale', totalForeign: 10, accountingTaxType: 'OUTPUT2', reverseCharge: false, postedTaxRate: 0.2 }]
   for (const shopRefundedAt of [null, ago(3_600_000)]) {
     reset(); refund('r1', { source: 'MANUAL_UI', paidGrossForeign: null, shopRefundedAt, lines })
-    assert.match(plain((await build('r1')).text), /We have refunded €12\.00/, String(shopRefundedAt))
+    assert.match(plain((await build('r1')).text), /We have refunded 12\.00 €/, String(shopRefundedAt))
   }
   // A shop refund imported before its date was stored, and a row from before the origin was stored, state none.
   for (const source of ['WOO_SYNC', null]) {
