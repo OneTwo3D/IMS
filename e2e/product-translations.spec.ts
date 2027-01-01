@@ -63,6 +63,12 @@ test('list, open, edit, approve and send back', async ({ page }) => {
   const first = await draftedProduct(page, 'Aaa Maschinentext', [finding])
   const second = await draftedProduct(page, 'Bbb Maschinentext')
 
+  // A download of the second product, with a title proposed by its draft.
+  const suffix = uniqueSuffix()
+  const mediaId = `e2e-media-${suffix}`
+  psql(`insert into product_media (id, "productId", kind, "storageKey", "bytesSha256", mime, bytes, title) values ('${mediaId}', '${second.productId}', 'download', 'e2e/${suffix}/manual.pdf', '${suffix}', 'application/pdf', 1, '{"en": "Manual"}');`)
+  psql(`update product_copies set "mediaTexts" = '[{"mediaId": "${mediaId}", "field": "title", "text": "Anleitung"}]' where "productId" = '${second.productId}' and locale = 'de';`)
+
   // The editor says that it is a machine draft, and leads to the screen.
   await page.goto(`/inventory/${first.productId}/editor`)
   await started(page)
@@ -76,6 +82,7 @@ test('list, open, edit, approve and send back', async ({ page }) => {
   const row = page.getByRole('link', { name: new RegExp(first.sku) })
   await expect(row).toContainText('German')
   await expect(row).toContainText('1 finding')
+  await expect(row).toContainText('Last changed')
   // The list opens in English: no translated text in it.
   await expect(page.getByText('Maschinentext')).toHaveCount(0)
   await page.getByRole('navigation', { name: 'Language' }).getByRole('link', { name: 'French' }).click()
@@ -117,7 +124,13 @@ test('list, open, edit, approve and send back', async ({ page }) => {
   expect(stored(first.productId, 'state')).toBe('APPROVED')
 
   await expect(page.getByRole('heading', { level: 2, name: new RegExp(second.sku) })).toBeVisible()
+  // What is typed over a proposed text is not dropped without a question.
+  await page.getByRole('textbox', { name: /manual\.pdf/ }).fill('Handbuch')
   await page.getByRole('button', { name: 'Send back', exact: true }).click()
+  const question = page.getByRole('dialog', { name: 'Send this translation back?' })
+  await expect(question).toContainText('manual.pdf')
+  await axe(page)
+  await question.getByRole('button', { name: 'Send back' }).click()
   await expect(page.getByRole('status').filter({ hasText: `Sent back the German text of ${second.english}.` })).toBeVisible()
   expect(stored(second.productId, 'state')).toBe('DRAFT')
 })
