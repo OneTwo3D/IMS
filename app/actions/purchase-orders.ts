@@ -284,6 +284,8 @@ function normalizePoLineNotes(value: string | null | undefined): string | null {
 }
 
 export type PoLineRow = {
+  /** The supplier's quoted answer for this line; show it only when the order carries `supplierQuote`. */
+  supplierQuoteLine?: { requestedQty: number; quotedQty: number; note: string | null } | null
   id: string
   productId: string
   sku: string
@@ -339,6 +341,7 @@ export type PoLineRow = {
 }
 
 export type PoRow = {
+  supplierQuote?: { requestedDelivery: string | null; shippingMethod: string | null; notes: string | null } | null
   id: string
   reference: string
   type: 'GOODS' | 'FREIGHT'
@@ -623,6 +626,11 @@ const PO_SELECT = {
   expectedDelivery: true,
   notes: true,
   internalNotes: true,
+  supplierQuoteSupplierId: true,
+  supplierQuotedAt: true,
+  supplierRequestedDelivery: true,
+  supplierQuoteShippingMethod: true,
+  supplierQuoteNotes: true,
   skipPreferredSupplierUpdate: true,
   createdById: true,
   approvedById: true,
@@ -640,6 +648,9 @@ const PO_SELECT = {
       productId: true,
       description: true,
       notes: true,
+      supplierRequestedQty: true,
+      supplierQuotedQty: true,
+      supplierQuoteNote: true,
       qty: true,
       unitCostForeign: true,
       unitCostBase: true,
@@ -696,6 +707,11 @@ function mapPoRow(po: {
   expectedDelivery: Date | null
   notes: string | null
   internalNotes: string | null
+  supplierQuoteSupplierId?: string | null
+  supplierQuotedAt?: Date | null
+  supplierRequestedDelivery?: Date | null
+  supplierQuoteShippingMethod?: string | null
+  supplierQuoteNotes?: string | null
   skipPreferredSupplierUpdate: boolean
   createdById: string | null
   approvedById: string | null
@@ -753,6 +769,14 @@ function mapPoRow(po: {
     expectedDelivery: po.expectedDelivery?.toISOString() ?? null,
     notes: po.notes,
     internalNotes: po.internalNotes,
+    // Only the current supplier's quote: after a reassignment the earlier supplier's answer is not this order's.
+    supplierQuote: po.supplierQuotedAt && po.supplierQuoteSupplierId === po.supplierId
+      ? {
+          requestedDelivery: po.supplierRequestedDelivery?.toISOString() ?? null,
+          shippingMethod: po.supplierQuoteShippingMethod ?? null,
+          notes: po.supplierQuoteNotes ?? null,
+        }
+      : null,
     createdAt: po.createdAt.toISOString(),
     updatedAt: po.updatedAt.toISOString(),
     lineCount: po.lines.length,
@@ -777,6 +801,9 @@ function mapLine(l: {
   productId: string
   description: string | null
   notes?: string | null
+  supplierRequestedQty?: unknown
+  supplierQuotedQty?: unknown
+  supplierQuoteNote?: string | null
   qty: unknown
   unitCostForeign: unknown
   unitCostBase: unknown
@@ -812,6 +839,9 @@ function mapLine(l: {
     barcode: l.product.barcode ?? null,
     description: l.description,
     notes: l.notes ?? null,
+    supplierQuoteLine: l.supplierQuotedQty != null
+      ? { requestedQty: Number(l.supplierRequestedQty ?? l.supplierQuotedQty), quotedQty: Number(l.supplierQuotedQty), note: l.supplierQuoteNote ?? null }
+      : null,
     qty,
     unitCostForeign: Number(l.unitCostForeign),
     unitCostBase: Number(l.unitCostBase),
@@ -2168,10 +2198,17 @@ export async function updatePurchaseOrder(
         const priorLineRates = new Set((await tx.purchaseOrderLine.findMany({ where: { poId: id }, select: { taxRateId: true } })).map((l) => l.taxRateId))
         const lineResolved = await resolvePurchaseLineTaxRates(input.lines, orderDefaultCtx, tx, priorLineRates)
         // A line whose `expectedDelivery` is ABSENT keeps its stored date (a caller that predates the field must not erase it); an explicit null or blank clears it.
-        const storedLineRows = await tx.purchaseOrderLine.findMany({ where: { poId: id }, select: { id: true, expectedDelivery: true, notes: true } })
+        const storedLineRows = await tx.purchaseOrderLine.findMany({ where: { poId: id }, select: { id: true, expectedDelivery: true, notes: true, productId: true, supplierRequestedQty: true, supplierQuotedQty: true, supplierQuoteNote: true } })
         const storedLineEta = new Map(storedLineRows.map((l) => [l.id, l.expectedDelivery]))
         // Same rule for the internal note: an ABSENT `notes` keeps the stored one (a caller that predates the field must not erase it); an explicit null or blank clears it.
         const storedLineNotes = new Map(storedLineRows.map((l) => [l.id, l.notes]))
+        // A full edit recreates the lines: the supplier's quoted quantity and note follow their line (while it is the same product).
+        const storedLineQuote = new Map(storedLineRows.map((l) => [l.id, l]))
+        const carriedQuote = (l: { poLineId?: string | null; productId: string }) => {
+          const stored = l.poLineId ? storedLineQuote.get(l.poLineId) : undefined
+          if (!stored || stored.productId !== l.productId || stored.supplierQuotedQty == null) return {}
+          return { supplierRequestedQty: stored.supplierRequestedQty, supplierQuotedQty: stored.supplierQuotedQty, supplierQuoteNote: stored.supplierQuoteNote }
+        }
 
         // Minimum gross margin: refuses by THROWING, which rolls this whole transaction back (a return after the line delete below
         // would commit it). Goods orders only. An accepted override is recorded in this same transaction.
@@ -2229,6 +2266,7 @@ export async function updatePurchaseOrder(
             notes: l.notes === undefined
               ? (l.poLineId ? storedLineNotes.get(l.poLineId) ?? null : null)
               : normalizePoLineNotes(l.notes),
+            ...carriedQuote(l),
             qty: l.qty,
             purchaseUnitId: l.purchaseUnitId || null,
             purchaseUnitQty: l.purchaseUnitQty ?? null,

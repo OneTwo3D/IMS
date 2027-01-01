@@ -136,6 +136,7 @@ const SECTION_TITLES: Array<{ prefix: string; title: string }> = [
   { prefix: '/supplier/products', title: 'My Products' },
   { prefix: '/supplier/rfqs', title: 'Requests for Quotation' },
   { prefix: '/supplier/orders', title: 'Purchase Orders' },
+  { prefix: '/supplier/help', title: 'Help' },
 ]
 
 function sectionTitleFor(pathname: string): string {

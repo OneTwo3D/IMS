@@ -2399,6 +2399,17 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
               <p className="mt-0.5 whitespace-pre-wrap">{po.notes}</p>
             </div>
           )}
+          {po.supplierQuote && (
+            <div className="sm:col-span-2 lg:col-span-4" data-testid="po-supplier-quote">
+              <span className="text-muted-foreground">Supplier&apos;s quote</span>
+              {po.supplierQuote.requestedDelivery && (
+                <p className="mt-0.5">Requested delivery {formatCalendarDate(po.supplierQuote.requestedDelivery, { day: 'numeric', month: 'long', year: 'numeric' })}</p>
+              )}
+              {po.supplierQuote.shippingMethod && <p className="mt-0.5">Shipping method: {po.supplierQuote.shippingMethod}</p>}
+              {po.supplierQuote.notes && <p className="mt-0.5 whitespace-pre-wrap break-words">{po.supplierQuote.notes}</p>}
+              {!po.supplierQuote.requestedDelivery && !po.supplierQuote.shippingMethod && !po.supplierQuote.notes && <p className="mt-0.5">Quote received.</p>}
+            </div>
+          )}
           {po.internalNotes && (
             <div className="sm:col-span-2 lg:col-span-4">
               <span className="text-muted-foreground">Internal Notes</span>
@@ -2642,6 +2653,18 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                         <ShortClosingLineMenu sku={line.sku} onClose={() => setClosingTarget({ lineId: line.id, sku: line.sku, missing: line.qtyToAnnounce, ordered: line.qty })} />
                       )}
                       <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
+                      {po.supplierQuote && line.supplierQuoteLine && (
+                        <>
+                          {line.supplierQuoteLine.requestedQty !== line.supplierQuoteLine.quotedQty && (
+                            <p className="mt-1 w-fit rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900 dark:bg-amber-950 dark:text-amber-200" data-testid="po-line-quote-qty">
+                              Requested {line.supplierQuoteLine.requestedQty} → Quoted {line.supplierQuoteLine.quotedQty}
+                            </p>
+                          )}
+                          {line.supplierQuoteLine.note && (
+                            <p className="mt-0.5 whitespace-pre-wrap break-words text-xs">Supplier: {line.supplierQuoteLine.note}</p>
+                          )}
+                        </>
+                      )}
                       {line.comingLater && (
                         <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-amber-700 dark:text-amber-400" data-testid="po-line-coming-later">
                           Coming later ({Number(line.comingLater.qty)}){line.comingLater.note ? `: ${line.comingLater.note}` : ''}

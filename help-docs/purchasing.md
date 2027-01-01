@@ -110,6 +110,17 @@ Purchase orders use the canonical purchase workflow documented in `docs/workflow
 
 On a request in **RFQ Sent** the supplier enters a price for each item. The price boxes start empty. Every item on the request must be quoted, once, with a unit price above 0. A supplier who is giving an item at no cost ticks **Free of charge** on that line; a zero or empty price without the tick is refused and names the item, so a forgotten price cannot replace your cost with 0.00. A request with no items cannot be quoted. A quote that is refused changes nothing on the order.
 
+A quote never changes your **Notes (visible to supplier)**. What the supplier adds (shipping method, notes, and a note per item) is shown on the order as **Supplier's quote**, and under each item. Where the supplier offered a different quantity the item is marked, for example **Requested 10 → Quoted 8**. On an item ordered in purchase units the number of packs follows the quoted quantity (a part pack is possible, as on the order form). If the quoted quantity cannot be written as a number of packs with four decimal places (100 units in packs of 3), the item is held in stock units without the purchase unit; the price per unit and the totals are the quoted ones either way. If the supplier gave a delivery date it becomes the order's Expected Delivery and your requested date is shown beside the quote; if they gave none, your date stays. Quotes entered before this change wrote the shipping method into Notes; those orders are left as they are.
+
+### What a supplier sees in the portal
+
+- **RFQs:** requests you have sent, including the ones already quoted. Each shows your Notes, requested delivery date and the destination warehouse's address.
+- **Purchase Orders:** orders past the quotation stage, each with a detail page giving the items, quantities, agreed prices, totals, delivery address, required date and Notes, as the purchase order PDF does. Internal Notes, line notes, base-currency amounts and landed costs are never shown.
+- **After a change of supplier:** if you move an order to another supplier after a quote, the new supplier is not shown the supplier reference or delivery date that came with that quote, and sees the quantities you asked for, or a dash where that figure was not recorded. A quote from the new supplier never takes over the earlier one's reference or delivery date: a blank reference is cleared, and a blank date goes back to the date you had asked for before the earlier quote. The same applies to a quoted order whose sender is not recorded (quotes entered before this change, or marked Quote Received by hand).
+- **Closed and cancelled requests:** a request that was closed or cancelled without becoming an order is not listed under Purchase Orders.
+- **Branding:** your company name and logo from **Settings > Company**, the supplier's own name, and a contact link to the purchasing e-mail address (the company e-mail address if none is set).
+- **Help:** the [Supplier Portal](supplier-portal.md) page only. The rest of this manual is closed to supplier logins.
+
 ## Purchase Order Approval
 
 An optional gate on large orders. It is **off by default**: until an administrator sets a threshold, nothing about sending a purchase order changes.

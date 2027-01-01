@@ -5,6 +5,8 @@ import { ChevronLeft } from 'lucide-react'
 import { requireAuth } from '@/lib/auth/server'
 import { getSupplierRfqDetail } from '@/app/actions/supplier-portal'
 import { SupplierRfqClient } from './rfq-client'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { SUPPLIER_STATUS_LABELS } from '../../orders/status-labels'
 
 export const metadata: Metadata = { title: 'RFQ Detail — Supplier Portal' }
 
@@ -20,14 +22,12 @@ export default async function SupplierRfqDetailPage({ params }: Props) {
 
   return (
     <div className="space-y-4 max-w-4xl">
-      <div className="flex items-center gap-2">
-        <Link href="/supplier/rfqs" className="text-muted-foreground hover:text-foreground">
-          <ChevronLeft className="h-4 w-4" />
+      <div className="flex flex-wrap items-center gap-2">
+        <Link href="/supplier/rfqs" aria-label="Back to RFQs" className="inline-flex size-9 items-center justify-center text-muted-foreground hover:text-foreground">
+          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{data.po.reference}</h1>
-        <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-yellow-100 text-yellow-800">
-          {data.po.status === 'RFQ_SENT' ? 'Awaiting Quote' : data.po.status === 'QUOTE_RECEIVED' ? 'Quote Submitted' : data.po.status}
-        </span>
+        <StatusBadge domain="purchaseOrder" status={data.po.status} label={SUPPLIER_STATUS_LABELS[data.po.status]} />
       </div>
       <SupplierRfqClient po={data.po} lines={data.lines} />
     </div>
