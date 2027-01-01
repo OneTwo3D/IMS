@@ -406,8 +406,11 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
     const wanted = parseDashboardSelection(Object.fromEntries(new URLSearchParams(window.location.search)))
     const shown = { period: initialPeriod, compare: initialCompare, from: initialFrom, to: initialTo }
     if (dashboardSelectionQuery(wanted) === dashboardSelectionQuery(shown)) return
-    setPeriod(wanted.period); setCompare(wanted.compare); setCustomFrom(wanted.from ?? ''); setCustomTo(wanted.to ?? '')
-    refresh(wanted.period, wanted.compare, wanted.from, wanted.to)
+    const timer = setTimeout(() => {
+      setPeriod(wanted.period); setCompare(wanted.compare); setCustomFrom(wanted.from ?? ''); setCustomTo(wanted.to ?? '')
+      refresh(wanted.period, wanted.compare, wanted.from, wanted.to)
+    }, 0)
+    return () => clearTimeout(timer)
     // Once, on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
