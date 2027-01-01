@@ -12,6 +12,7 @@ import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-
 import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
 import { specialVatRegion } from '@/lib/domain/cart/quote/shipment-vat'
+import { identityOf } from '@/lib/domain/cart/comparison/from-wc-order'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
 import { buildRecording, parseRecordArgs, woocommerceGet, writeRecording, type RecorderSources } from '@/scripts/record-woo-store'
 
@@ -1049,4 +1050,14 @@ test('a read of the store has a deadline that covers its body', async (t) => {
   const started = Date.now()
   await assert.rejects(get('orders'), { name: 'TimeoutError' })
   assert.ok(Date.now() - started < 10_000)
+})
+
+test('the VAT number field the shop\'s VAT plugin writes is recorded as present, never as its value, and the replay reads the buyer as a business', () => {
+  const order = { ...personal(4761, 0), meta_data: [{ id: 1, key: 'VAT Number', value: 'FR12345678901' }] } as WcFullOrder
+  const ctx = newRedactionContext(900_000)
+  const out = redactOrder(ctx, order, 0)
+  assertNoPersonalData(ctx, JSON.stringify(out))
+  assert.deepEqual(out.meta_data, [{ id: 1, key: 'VAT Number', value: 'redacted' }])
+  assert.equal(identityOf(out as never).customerType, 'business')
+  assert.equal(identityOf(order as never).customerType, 'business')
 })

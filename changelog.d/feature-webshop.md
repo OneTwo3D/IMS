@@ -267,3 +267,4 @@
 - A virtual product in the Zero tax category that nobody has answered for, and a marked card that is not in the Zero category, are refused before payment; the activity log names the product.
 - Which lines are gift cards is decided when the checkout starts. A product ticked or answered differently between the start and the completion does not change the order; the activity log tells staff. A line added in an order edit takes its product's mark. Engine version 8.
 - Translations screen, second review: after an unanswered action nothing typed is dropped by a reload; proposed texts are counted and described as an approval would write them, and an approval names those it could not write; a lost copy lock no longer ends the hourly run; long specification values wrap in half a column.
+- The comparison with WooCommerce and the store recording now read the VAT number from the order field `VAT Number` too, as the order import does.

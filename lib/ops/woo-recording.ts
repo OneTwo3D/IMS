@@ -178,7 +178,7 @@ export function redactSku(ctx: RedactionContext, sku: string): string {
 }
 
 /** The order meta keys a customer-entered VAT number is kept under (field-mapping's list; that module loads the database client). */
-export const VAT_NUMBER_META_KEYS: readonly string[] = ['_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number', 'vat_number', '_vat_id', '_billing_vat_number']
+export const VAT_NUMBER_META_KEYS: readonly string[] = ['_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number', 'vat_number', '_vat_id', '_billing_vat_number', 'VAT Number']
 const VAT_NUMBER_META: ReadonlySet<string> = new Set(VAT_NUMBER_META_KEYS)
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
