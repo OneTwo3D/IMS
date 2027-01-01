@@ -17,13 +17,13 @@ export type { SymbolPos }
  * THE screen money formatter: en-GB grouping, the symbol where its currency puts it, a leading minus.
  *
  *   formatMoney(12345.67, '£')  -> "£12,345.67"
- *   formatMoney(23.99, '€')     -> "23.99 €"     (same as formatMoneyCode(23.99, 'EUR'))
+ *   formatMoney(23.99, '€')     -> "€23.99"      (same as formatMoneyCode(23.99, 'EUR'))
  *   formatMoney(-5, '£')        -> "-£5.00"
  *   formatMoney(null, '£')      -> "—"
  *
  * The digits are the caller's (`digits`, default 2); pass the currency's own precision for JPY (0) or KWD (3),
  * or use `formatMoneyCode`, which reads it from the currency code. `position` (the stored one) decides only for
- * a symbol the shared rule does not know. Documents (PDF, e-mail, invoice) print ungrouped digits through
+ * a symbol the shared rule does not know. Documents (PDF, e-mail, invoice) go through
  * `formatMoneyDocument`.
  */
 export function formatMoney(
@@ -42,8 +42,8 @@ export function formatMoney(
 }
 
 /**
- * The DOCUMENT money formatter (PDF, e-mail, invoice, credit note): ungrouped digits. Output is part of the
- * issued document, so it is deliberately NOT the screen style.
+ * The DOCUMENT money formatter (PDF, e-mail, invoice, credit note): UK English like the screens, "€1,250.50", with the
+ * digits rounded by toFixed.
  *
  * Pass `position` whenever it's available on the current Currency row: it decides for a symbol the shared rule
  * does not know.
@@ -54,7 +54,7 @@ export function formatMoneyDocument(
   position?: SymbolPos,
   digits: number = 2,
 ): string {
-  const abs = Math.abs(amount).toFixed(digits)
+  const abs = Math.abs(amount).toFixed(digits).replace(/\B(?<!\.\d*)(?=(\d{3})+(?!\d))/g, ',')
   const sign = amount < 0 ? '-' : ''
   return `${sign}${placeSymbol(abs, symbol, position)}`
 }
@@ -205,7 +205,7 @@ export function formatCompactMoney(
   }
   if (!Number.isFinite(value)) return formatMoney(value, symbol)
   const sign = amount < 0 ? '-' : ''
-  // The suffix belongs to the digits, so the symbol is placed after it is attached ("1.2K €").
+  // The suffix belongs to the digits, so the symbol is placed after it is attached ("1.2K kr").
   const figure = new Intl.NumberFormat('en-GB', { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(Math.abs(value))
   return `${sign}${placeSymbol(`${figure}${suffix}`, symbol, position)}`
 }

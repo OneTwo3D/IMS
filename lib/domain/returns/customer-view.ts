@@ -10,6 +10,7 @@ import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { factsLineIds, neverShippingLineIds, outstandingGoodsQty, payableQty, stageFactsOf, unstoppedQty, RETURN_CASE_FACTS_SELECT, type StageFacts } from '@/lib/domain/returns/stage'
+import { formatMoneyIn } from '@/lib/domain/shop-emails/locale'
 import { returnStateLanguage, returnStateText, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
 import { DEFAULT_TIMEZONE } from '@/lib/format-datetime'
 
@@ -66,9 +67,7 @@ export function customerStates(input: {
       existing.items.push(...items)
       return
     }
-    const money = paid?.amount
-      ? new Intl.NumberFormat(LOCALES[language], { style: 'currency', currency: input.currency }).format(paid.amount.toNumber())
-      : null
+    const money = paid?.amount ? formatMoneyIn(paid.amount, input.currency, language) : null
     const date = paid?.date
       ? new Intl.DateTimeFormat(LOCALES[language], { day: 'numeric', month: 'long', year: 'numeric', timeZone: DEFAULT_TIMEZONE }).format(paid.date)
       : null

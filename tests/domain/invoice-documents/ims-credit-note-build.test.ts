@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { readPostedXeroCreditNote } from '@/lib/connectors/xero/posted-document-read'
 import { buildCustomerDocument } from '@/lib/domain/customer-documents/model'
-import { buildImsDocumentInput, type ImsDocumentContext, type ImsDocumentOrder } from '@/lib/domain/invoice-documents/ims/build-input'
+import { buildImsDocumentInput, netApartFromRounding, type ImsDocumentContext, type ImsDocumentOrder } from '@/lib/domain/invoice-documents/ims/build-input'
 import type { PostedLedgerDocument, PostedLedgerLine } from '@/lib/domain/invoice-documents/ims/ledger-document'
 
 /** The credit note IMS makes from the posted entry: what it prints and what it refuses. Invented data, no database, no network. */
@@ -79,6 +79,34 @@ test('a scheme credit note whose VAT line names no rate takes the rate stored on
   assert.equal(input.vatCase, 'eu-ioss')
   assert.deepEqual([input.lines.length, input.lines[0].net, input.lines[0].vat, input.lines[0].vatRate], [1, '50.00', '9.50', '0.19'])
   assert.match(refused(doc, scheme(null)), /names no single rate/)
+})
+
+test('a DDP credit note prints the import VAT and duty as its own line, and compares the refund without it', () => {
+  const doc = posted({
+    currency: 'EUR', subTotal: '59.5', totalTax: '0', total: '59.5',
+    lines: [line({ taxType: 'ZERORATEDOUTPUT', taxAmount: '0' }), line({ description: 'DDP VAT collected — DE 19%', lineAmount: '9.5', taxAmount: '0', taxType: 'NONE', accountCode: '822' })],
+  })
+  const input = built(doc, order({
+    currency: 'EUR', expectedGross: '59.5', expectedNet: '50', billingAddress: { line1: 'Beispielweg 1', city: 'Beispiel', postcode: '10000', country: 'DE' },
+    scheme: { regime: 'DDP', vatAccount: '822', postingTaxType: 'ZERORATEDOUTPUT' },
+  }))
+  assert.deepEqual(input.lines.map((l) => [l.kind, l.net, l.vat, l.vatRate]), [['item', '50.00', '0.00', '0'], ['import-charges', '9.50', '0.00', null]])
+  assert.deepEqual(input.totals, { net: '59.50', vat: '0.00', gross: '59.50' })
+  assert.equal(netApartFromRounding(input.lines).toFixed(2), '50.00')
+})
+
+test('a refunded import duty on a DDP credit note counts with the import charges', () => {
+  const doc = posted({
+    currency: 'EUR', subTotal: '64.5', totalTax: '0', total: '64.5',
+    lines: [line({ taxType: 'ZERORATEDOUTPUT', taxAmount: '0' }), line({ description: 'EU Import Duty', quantity: '1', lineAmount: '5', taxAmount: '0', taxType: 'NONE', accountCode: '232', itemCode: '' }), line({ description: 'DDP VAT collected — DE 19%', lineAmount: '9.5', taxAmount: '0', taxType: 'NONE', accountCode: '822' })],
+  })
+  const o = order({
+    currency: 'EUR', expectedGross: '64.5', expectedNet: '55', billingAddress: { line1: 'Beispielweg 1', city: 'Beispiel', postcode: '10000', country: 'DE' },
+    scheme: { regime: 'DDP', vatAccount: '822', postingTaxType: 'ZERORATEDOUTPUT' },
+  })
+  const fee = { description: 'EU Import Duty', lineKind: null, orderLine: { sku: null, description: 'EU Import Duty', customerDescription: null, wclcFeeKind: 'duty_fee' } }
+  const input = built(doc, { ...o, refundLines: [...(o.refundLines ?? []), fee] })
+  assert.deepEqual(input.lines.slice(1).map((l) => [l.kind, l.net]), [['import-fee', '5.00'], ['import-charges', '9.50']])
 })
 
 test('a reverse-charged credit note says so', () => {

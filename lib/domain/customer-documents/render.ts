@@ -23,12 +23,12 @@ const BOTTOM = 842 - 50
 
 /** Widths in points; they add up to the page's text width. */
 export const DOCUMENT_COLUMNS: readonly { width: number; align: 'left' | 'right' }[] = [
-  { width: 137.28, align: 'left' },
+  { width: 135.28, align: 'left' },
   { width: 36, align: 'right' },
   { width: 74, align: 'right' },
   { width: 42, align: 'right' },
   { width: 70, align: 'right' },
-  { width: 64, align: 'right' },
+  { width: 66, align: 'right' },
   { width: 72, align: 'right' },
 ]
 export const DOCUMENT_CELL_PADDING = 4
@@ -194,9 +194,9 @@ function draw(doc: PDFKit.PDFDocument, model: CustomerDocumentModel, logo: Buffe
     })
   }
   pairs(model.totals)
-  if (model.sterling.length) {
+  if (model.information.length) {
     y += 8
-    pairs(model.sterling)
+    pairs(model.information)
   }
 
   for (const notice of model.notices) {
@@ -214,10 +214,12 @@ function draw(doc: PDFKit.PDFDocument, model: CustomerDocumentModel, logo: Buffe
     }
   }
 
-  y += 18
-  room(14)
-  font(false, 8, '#888888')
-  write(model.closing, LEFT, y, WIDTH, 'center')
+  if (model.closing) {
+    y += 18
+    room(14)
+    font(false, 8, '#888888')
+    write(model.closing, LEFT, y, WIDTH, 'center')
+  }
 
   const range = doc.bufferedPageRange()
   for (let i = range.start; i < range.start + range.count; i++) {

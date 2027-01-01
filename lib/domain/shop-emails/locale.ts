@@ -45,33 +45,39 @@ export function translator(language: ShopLanguage): Translate {
 
 const NBSP = '\u00a0'
 
-const NUMBER_STYLE: Readonly<Record<ShopLanguage, { group: string; decimal: string; /** Fewest integer digits that are grouped (Spanish writes 1234 but 12.345). */ groupFrom: number; percentSpace: string }>> = {
-  en: { group: ',', decimal: '.', groupFrom: 4, percentSpace: '' },
-  de: { group: '.', decimal: ',', groupFrom: 4, percentSpace: NBSP },
-  fr: { group: NBSP, decimal: ',', groupFrom: 4, percentSpace: NBSP },
-  es: { group: '.', decimal: ',', groupFrom: 5, percentSpace: NBSP },
+const NUMBER_STYLE: Readonly<Record<ShopLanguage, { group: string; decimal: string; percentSpace: string }>> = {
+  en: { group: ',', decimal: '.', percentSpace: '' },
+  de: { group: '.', decimal: ',', percentSpace: NBSP },
+  fr: { group: NBSP, decimal: ',', percentSpace: NBSP },
+  es: { group: '.', decimal: ',', percentSpace: NBSP },
 }
 
 const CURRENCY_SYMBOLS: Readonly<Record<string, string>> = { GBP: '£', EUR: '€', USD: '$' }
+/** £ and $ lead the figure in every language (the owner's rule). The euro and every currency code stand where the language writes them. */
+const ALWAYS_LEADING: ReadonlySet<string> = new Set(['GBP', 'USD'])
 
 /** "1234567.5" (a plain unsigned decimal) with the language's separators. */
 function localDigits(plain: string, language: ShopLanguage): string {
   const style = NUMBER_STYLE[language]
   const [integer, fraction] = plain.split('.')
-  const grouped = integer.length >= style.groupFrom ? integer.replace(/\B(?=(\d{3})+$)/g, style.group) : integer
+  const grouped = integer.replace(/\B(?=(\d{3})+$)/g, style.group)
   return fraction ? `${grouped}${style.decimal}${fraction}` : grouped
 }
 
-/** An amount of money as the language writes it: "-£1,234.50", "-1.234,50 €". The currency's own number of decimals, rounded half up. */
-export function formatMoneyIn(amount: DecimalInput, currency: string, language: ShopLanguage): string {
+/**
+ * An amount of money for a customer. English puts the mark first ("€1,250.50", "EUR 1,250.50"), the other languages put it behind with a no-break
+ * space ("1.250,50 €", "1.250,50 EUR"); £ and $ always lead ("£1.250,50"). A minus is first of all. Always the currency's own number of
+ * decimals, rounded half up. `euroAsCode` prints EUR for €: the customer documents, which are cross-border and in several currencies.
+ */
+export function formatMoneyIn(amount: DecimalInput, currency: string, language: ShopLanguage, { euroAsCode = false }: { euroAsCode?: boolean } = {}): string {
   const code = currency.trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(code)) throw new Error(`Not a currency code: ${JSON.stringify(currency)}`)
   const value = toDecimal(amount).toDecimalPlaces(currencyMinorUnits(code), Prisma.Decimal.ROUND_HALF_UP)
   const digits = localDigits(value.abs().toFixed(currencyMinorUnits(code)), language)
   const sign = value.isNegative() && !value.isZero() ? '-' : ''
-  const symbol = CURRENCY_SYMBOLS[code]
-  if (language === 'en') return `${sign}${symbol ?? `${code}${NBSP}`}${digits}`
-  return `${sign}${digits}${NBSP}${symbol ?? code}`
+  const symbol = code === 'EUR' && euroAsCode ? undefined : CURRENCY_SYMBOLS[code]
+  if (language !== 'en' && !ALWAYS_LEADING.has(code)) return `${sign}${digits}${NBSP}${symbol ?? code}`
+  return `${sign}${symbol ?? `${code}${NBSP}`}${digits}`
 }
 
 /** A quantity or a rate of exchange: as many decimals as it has, with the language's separators. */
