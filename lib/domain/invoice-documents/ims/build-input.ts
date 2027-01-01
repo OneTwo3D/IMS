@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto'
 
 import { Prisma } from '@/app/generated/prisma/client'
+import { ROUNDING_ADJUSTMENT_DESCRIPTION, ROUNDING_REVERSED_DESCRIPTION } from '@/lib/domain/accounting/eu-vat-shadow-compare'
 import type { CustomerDocumentInput, DocumentLine, DocumentParty } from '@/lib/domain/customer-documents/model'
 import { buildCustomerDocument } from '@/lib/domain/customer-documents/model'
 import type { VatCase } from '@/lib/domain/customer-documents/vat-wording'
@@ -49,6 +50,8 @@ export type ImsDocumentContext = {
   ratesByTaxType: ReadonlyMap<string, string>
   /** The ledger type a reverse-charged line posts on, when one is configured. */
   reverseChargeTaxType: string | null
+  /** The accounts a rounding line posts on, where any is known. */
+  roundingAccounts?: ReadonlySet<string>
 }
 
 export type ImsDocumentBuild = { ok: true; input: CustomerDocumentInput } | { ok: false; reason: string }
@@ -135,14 +138,25 @@ export function netTolerance(lineCount: number): number {
 
 type CreditLineName = { kind: NonNullable<DocumentLine['kind']>; description?: string; sku?: string | null }
 
-/** A posted credit note line as the customer reads it, from the refund line that carries the same text (see ImsDocumentOrder.refundLines). */
-function creditLineName(text: string, refundLines: NonNullable<ImsDocumentOrder['refundLines']>): CreditLineName {
-  if (/^rounding/i.test(text)) return { kind: 'rounding' }
+/** The one untaxed line the ledger writer adds, or takes back, to make a document total: its exact text and shape, never a look-alike name. */
+function isRoundingLine(line: PostedLedgerLine, accounts: ReadonlySet<string> | undefined): boolean {
+  const text = clean(line.description)
+  return (text === ROUNDING_ADJUSTMENT_DESCRIPTION || text === ROUNDING_REVERSED_DESCRIPTION)
+    && !clean(line.itemCode) && line.taxType.trim().toUpperCase() === 'NONE' && toDecimal(line.taxAmount).isZero()
+    && (!accounts?.size || accounts.has(line.accountCode.trim()))
+}
+
+/**
+ * A posted credit note line as the customer reads it, from the refund line that carries the same text (see ImsDocumentOrder.refundLines).
+ * A refund line comes first: only a line none accounts for can be the writer's rounding.
+ */
+function creditLineName(text: string, rounding: boolean, refundLines: NonNullable<ImsDocumentOrder['refundLines']>): CreditLineName {
   const names = refundLines.filter((line) => (clean(line.description) || 'Refund line') === text).map((line): CreditLineName => {
     if (line.lineKind === 'shipping') return { kind: 'delivery' }
     if (line.lineKind === 'discount') return { kind: 'discount' }
     return line.orderLine ? { kind: 'item', description: customerLineText(line.orderLine), sku: clean(line.orderLine.sku) || null } : { kind: 'adjustment' }
   })
+  if (names.length === 0 && rounding) return { kind: 'rounding' }
   return names.length > 0 && names.every((name) => JSON.stringify(name) === JSON.stringify(names[0])) ? names[0]! : { kind: 'adjustment' }
 }
 
@@ -221,12 +235,13 @@ export function buildImsDocumentInput(doc: PostedLedgerDocument, order: ImsDocum
   const lines: DocumentLine[] = goods.map(({ line, net, vat, rate }) => {
     const item = clean(line.itemCode)
     const description = clean(line.description)
+    const rounding = isRoundingLine(line, context.roundingAccounts)
     const kind: DocumentLine['kind'] = !item && description === 'Shipping' ? 'delivery'
       : !item && description === 'Order discount' ? 'discount'
-      : !item && /^rounding/i.test(description) ? 'rounding'
+      : rounding ? 'rounding'
       : 'item'
     const texts = item ? wording.get(item) : undefined
-    const credit = order.refundLines ? creditLineName(description, order.refundLines) : null
+    const credit = order.refundLines ? creditLineName(description, rounding, order.refundLines) : null
     const quantity = toDecimal(line.quantity)
     const priced = (credit?.kind ?? kind) === 'item' && !quantity.isZero()
     return {

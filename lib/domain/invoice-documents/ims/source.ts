@@ -71,17 +71,20 @@ async function markCreditNote(orderId: string, refundId: string): Promise<void> 
  * WHO MAKES THIS REFUND'S CREDIT NOTE PDF, decided as for the invoice and by a switch of its own: a credit note POSTED at or after the start
  * instant is IMS's (the time IMS's own post was confirmed, else the ledger's credit note date), and a refund made after the start that is not
  * posted yet is IMS's too. `IMS` once marked is never taken back.
+ *
+ * `UNDECIDED`: the refund is linked to a credit note IMS has no record of posting, and the ledger's date of it was not given. Only that date
+ * can tell, so nothing is marked and IMS renders and shows nothing until it has been read (fetch-service.ts).
  */
-export async function resolveCreditNotePdfSource(orderId: string, refundId: string, options: { /** The ledger's credit note date, for one IMS did not post. */ ledgerDate?: string } = {}): Promise<InvoicePdfSource> {
+export async function resolveCreditNotePdfSource(orderId: string, refundId: string, options: { /** The ledger's credit note date, for one IMS did not post. */ ledgerDate?: string } = {}): Promise<InvoicePdfSource | 'UNDECIDED'> {
   const state = await db.invoiceDocumentFetchState.findUnique({ where: { subjectKey: creditNoteSubjectKeyFor(orderId, refundId) }, select: { source: true } })
   if (state?.source === 'IMS') return 'IMS'
   const startedAt = await imsCreditNotePdfStartedAt()
   if (!startedAt) return 'LEDGER'
-  const refund = await db.salesOrderRefund.findFirst({ where: { id: refundId, orderId }, select: { createdAt: true } }) // soft-delete exception: a deleted refund's credit note keeps the source it had
+  const refund = await db.salesOrderRefund.findFirst({ where: { id: refundId, orderId }, select: { createdAt: true, accountingCreditNoteId: true } }) // soft-delete exception: a deleted refund's credit note keeps the source it had
   if (!refund) return 'LEDGER'
 
   const posted = await db.accountingSyncLog.findFirst({
-    where: { connector: 'xero', type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, externalTransactionId: { not: null } },
+    where: { connector: 'xero', type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, externalTransactionId: refund.accountingCreditNoteId ?? { not: null } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: { syncedAt: true, createdAt: true },
   })
@@ -97,6 +100,8 @@ export async function resolveCreditNotePdfSource(orderId: string, refundId: stri
     await markCreditNote(orderId, refundId)
     return 'IMS'
   }
+  // Linked, and not by a post of IMS's: how long ago the refund was made says nothing about when its credit note was posted.
+  if (refund.accountingCreditNoteId) return 'UNDECIDED'
   return refund.createdAt >= startedAt ? 'IMS' : 'LEDGER'
 }
 

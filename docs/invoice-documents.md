@@ -161,7 +161,9 @@ mark is never taken back, and such a credit note never falls back to the ledger'
 the `invoice_documents` sweep, which also retries and rechecks it, whatever `invoice_documents_credit_notes_enabled` says. The sweep picks
 credit notes by when they were posted, so a refund made before the start and posted after it is included. A failure straight after posting is
 written on the order as a warning. The stored note is withheld if the order is later given store credit or held for store-credit review, and a
-corrected invoice number is printed when it is rendered again. The document names
+corrected invoice number is printed when it is rendered again. A refund linked to a credit note IMS has
+no record of posting is not decided by the refund's date: IMS reads the ledger's credit note date first and renders nothing until it has it
+(the sweep retries). One dated before the start is left to Xero, whose PDF is fetched only if `invoice_documents_credit_notes_enabled` is on. The document names
 the invoice it corrects. A product line is named by the order's line in the customer's wording, delivery and discount by the document, and
 anything else as "Adjustment": **no text a person typed for the refund, and not its reason, is printed**.
 

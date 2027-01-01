@@ -18,6 +18,7 @@ import { buildImsDocumentInput, documentParties, FIGURE_TOLERANCE, ledgerDocumen
 import type { PostedLedgerDocument } from './ledger-document'
 
 const REVERSE_CHARGE_TAX_TYPE_SETTING = 'accounting_reverse_charge_sales_tax_type'
+const ROUNDING_ACCOUNT_SETTING = 'xero_rounding_difference_account'
 
 export type LedgerTaxRatesRead = { ok: true; rates: ReadonlyMap<string, string> } | { ok: false; error: string }
 
@@ -101,7 +102,7 @@ type LoadedOrder = Awaited<ReturnType<typeof loadOrder>>
  * What IMS holds about a refund, to compare its posted credit note with: the gross of what IMS sent to be posted (else of the refund's lines),
  * what the refund comes to without VAT, and its lines. Null with a reason where IMS cannot tell what the refund comes to.
  */
-async function creditNoteFacts(orderId: string, refundId: string, order: LoadedOrder): Promise<{ ok: true; facts: Pick<ImsDocumentOrder, 'documentNumber' | 'expectedGross' | 'expectedNet' | 'refundLines'>; rate: string | null } | { ok: false; reason: string }> {
+async function creditNoteFacts(orderId: string, refundId: string, order: LoadedOrder): Promise<{ ok: true; facts: Pick<ImsDocumentOrder, 'documentNumber' | 'expectedGross' | 'expectedNet' | 'refundLines'>; rate: string | null; roundingAccounts: string[] } | { ok: false; reason: string }> {
   // soft-delete exception: a deleted refund never gets here (fetch-service.ts refuses it before the ledger is read)
   const refund = await db.salesOrderRefund.findFirstOrThrow({
     where: { id: refundId, orderId },
@@ -137,6 +138,9 @@ async function creditNoteFacts(orderId: string, refundId: string, order: LoadedO
   return {
     ok: true,
     rate: rates.size === 1 ? [...rates][0]! : null,
+    // A rounding line the payload itself carries names its account; the writer's own posts on the configured one.
+    roundingAccounts: (Array.isArray(payload?.lines) ? (payload.lines as Array<{ noTaxKind?: unknown; accountCode?: unknown }>) : [])
+      .flatMap((line) => (line.noTaxKind === 'rounding-difference' && typeof line.accountCode === 'string' ? [line.accountCode.trim()] : [])),
     facts: {
       documentNumber: refund.creditNoteNumber?.trim() ?? '',
       expectedGross: String(gross),
@@ -168,6 +172,7 @@ export async function prepareImsDocument(params: {
 
   let compared: Pick<ImsDocumentOrder, 'documentNumber' | 'expectedGross' | 'expectedVat' | 'expectedNet' | 'refundLines'>
   let schemeRate: string | null = null
+  let payloadRoundingAccounts: string[] = []
   let fingerprint: string
   if (params.refundId) {
     const credit = await creditNoteFacts(params.orderId, params.refundId, order)
@@ -175,6 +180,7 @@ export async function prepareImsDocument(params: {
     if (!order.invoiceNumber?.trim()) return { kind: 'refused', reason: 'the order has no invoice number, and a credit note names the invoice it corrects' }
     compared = credit.facts
     schemeRate = credit.rate
+    payloadRoundingAccounts = credit.roundingAccounts
     fingerprint = imsEvidenceFingerprint(order, credit.facts.documentNumber)
   } else {
     const gross = expectedInvoiceGross(order)
@@ -224,6 +230,7 @@ export async function prepareImsDocument(params: {
     const rates = await params.readRates()
     if (!rates.ok) return { kind: 'wait', reason: rates.error }
     const reverse = await db.setting.findUnique({ where: { key: REVERSE_CHARGE_TAX_TYPE_SETTING }, select: { value: true } })
+    const rounding = await db.setting.findUnique({ where: { key: ROUNDING_ACCOUNT_SETTING }, select: { value: true } })
     const built = buildImsDocumentInput(params.document, facts, {
       kind: params.refundId ? 'credit-note' : 'invoice',
       ...(params.refundId ? { creditsInvoiceNumber: order.invoiceNumber!.trim() } : {}),
@@ -231,6 +238,7 @@ export async function prepareImsDocument(params: {
       baseCurrency: await getBaseCurrencyCode(),
       ratesByTaxType: rates.rates,
       reverseChargeTaxType: reverse?.value?.trim() || null,
+      roundingAccounts: new Set([...payloadRoundingAccounts, rounding?.value?.trim() ?? ''].filter(Boolean)),
     })
     if (!built.ok) return { kind: 'refused', reason: built.reason }
     input = built.input

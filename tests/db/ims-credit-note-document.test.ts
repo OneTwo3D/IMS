@@ -365,3 +365,75 @@ test('a failure straight after posting is written on the order and does not thro
     await cleanup(s.db, seeded)
   }
 })
+
+/** A refund linked to a credit note IMS has no record of posting: only the ledger's date says whose PDF it is. */
+async function seedLinkedElsewhere(db: Setup['db']) {
+  const seeded = await seed(db)
+  await db.accountingSyncLog.updateMany({ where: { referenceId: seeded.refundId }, data: { status: 'FAILED', externalTransactionId: null, syncedAt: null } })
+  return seeded
+}
+const claimDeps = (seeded: Seeded, dateString: string | undefined, read: () => PostedLedgerDocument): Deps => ({
+  ...imsDeps(read),
+  lookupCreditNoteClaims: async () => ({ ok: true, claims: [{ documentId: seeded.ledgerId, documentNumber: seeded.number, status: 'AUTHORISED', currencyCode: 'GBP', contactName: 'Example Buyer', ...(dateString ? { dateString } : {}) }] }),
+})
+const day = (offset: number) => new Date(Date.now() + offset * DAY).toISOString().slice(0, 10)
+const stateOf = (s: Setup, seeded: Seeded) => s.db.invoiceDocumentFetchState.findUnique({ where: { subjectKey: s.source.creditNoteSubjectKeyFor(seeded.orderId, seeded.refundId) }, select: { source: true, status: true } })
+
+test('a credit note linked but not posted by IMS is undecided until its ledger date is read', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seedLinkedElsewhere(s.db)
+  const unread = () => { throw new Error('nothing is rendered before the date is known') }
+  try {
+    await withSwitch(s.db, on(), async () => {
+      assert.equal(await s.source.resolveCreditNotePdfSource(seeded.orderId, seeded.refundId), 'UNDECIDED')
+      await s.after.makeImsCreditNoteAfterPosting(seeded.refundId, async () => { throw new Error('the ledger is not asked') })
+      assert.equal((await staffPdf(seeded.refundId)).draft, false)
+      assert.equal(await s.current.loadCurrentCreditNotePdf(seeded.orderId, seeded.refundId), null)
+
+      const unreachable = { ...claimDeps(seeded, day(0), unread), lookupCreditNoteClaims: async () => ({ ok: false as const, error: 'unreachable' }) }
+      assert.equal((await ensure(s, seeded, unreachable)).status, 'failed')
+      assert.equal((await ensure(s, seeded, claimDeps(seeded, undefined, unread))).status, 'waiting')
+      assert.equal((await stateOf(s, seeded))?.source, 'LEDGER', 'nothing is marked')
+      assert.equal(await candidate(s, seeded), true, 'taken up again when due')
+
+      assert.equal((await ensure(s, seeded, claimDeps(seeded, day(0), () => entry(seeded)))).status, 'stored')
+      assert.equal((await stateOf(s, seeded))?.source, 'IMS')
+    })
+  } finally {
+    await cleanup(s.db, seeded)
+  }
+})
+
+test('a linked credit note dated before the start is left to the ledger, and the sweep lets it go', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seedLinkedElsewhere(s.db)
+  try {
+    await withSwitch(s.db, on(), async () => {
+      assert.equal(await candidate(s, seeded), true)
+      const outcome = await s.service.ensureInvoiceDocument(
+        { orderId: seeded.orderId, kind: 'CREDIT_NOTE', refundId: seeded.refundId, onlyImsMade: true },
+        claimDeps(seeded, day(-3), () => { throw new Error('IMS renders nothing for it') }),
+      )
+      assert.equal(outcome.status, 'not-applicable', JSON.stringify(outcome))
+      assert.equal((await versions(s.db, seeded.orderId)).length, 0)
+      assert.equal((await stateOf(s, seeded))?.source, 'LEDGER')
+      assert.equal(await candidate(s, seeded), false)
+    })
+  } finally {
+    await cleanup(s.db, seeded)
+  }
+})
+
+test('the sweep asks only for an IMS document while the ledger-PDF setting for credit notes is off', { skip }, async () => {
+  const s = await setup()
+  const seeded = await seedLinkedElsewhere(s.db)
+  try {
+    await withSwitch(s.db, on(), async () => {
+      const own = async (includeCreditNotes: boolean) => (await s.sweep.selectInvoiceDocumentCandidates(new Date('2999-01-01'), new Date(), 200, includeCreditNotes)).find((c) => c.refundId === seeded.refundId)
+      assert.equal((await own(false))?.onlyImsMade, true)
+      assert.equal((await own(true))?.onlyImsMade, undefined)
+    })
+  } finally {
+    await cleanup(s.db, seeded)
+  }
+})

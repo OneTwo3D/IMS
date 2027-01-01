@@ -1,4 +1,5 @@
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { ROUNDING_ADJUSTMENT_DESCRIPTION } from '@/lib/domain/accounting/eu-vat-shadow-compare'
 import { reconciliationBound } from '@/lib/domain/sales/sales-invoice-reconciliation'
 
 /**
@@ -176,7 +177,7 @@ export function planXeroRoundingLine(input: XeroRoundingPlanInput): Record<strin
   const account = input.account?.trim() ?? ''
   if (!account && required) throw new XeroRoundingUnreconcilableError(what, `WooCommerce's order total differs from its lines by rounding, so it needs a rounding adjustment of ${adjustment.toFixed(2)} to total the order, and no Rounding account is mapped (Accounting settings, Xero, Rounding difference account). Map it and retry.`)
   if (!account) throw new XeroRoundingAccountMissingError(what, adjustment.toFixed(2))
-  const line = { Description: 'Rounding adjustment', Quantity: 1, UnitAmount: adjustment.toNumber(), AccountCode: account, TaxType: 'NONE' }
+  const line = { Description: ROUNDING_ADJUSTMENT_DESCRIPTION, Quantity: 1, UnitAmount: adjustment.toNumber(), AccountCode: account, TaxType: 'NONE' }
   const after = predictXeroDocumentTotal([...xeroSide, { quantity: 1, unitAmount: line.UnitAmount, taxType: 'NONE' }], inclusive, rateOf)
   if (!after.ok || !after.total.eq(ims.total)) {
     throw new XeroRoundingUnreconcilableError(what, `with a rounding adjustment of ${adjustment.toFixed(2)} Xero would still total it ${after.ok ? after.total.toFixed(2) : 'differently'} against the order's ${ims.total.toFixed(2)}.`)

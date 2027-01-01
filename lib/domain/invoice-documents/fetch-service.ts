@@ -89,7 +89,12 @@ export type EnsureInvoiceDocumentInput = {
   refundId?: string
   /** Ignore the per-document backoff (an operator asked). The ledger is still only asked once. */
   ignoreBackoff?: boolean
+  /** Looked at only in case IMS makes this PDF itself: where it does not, the ledger's PDF is not fetched. */
+  onlyImsMade?: boolean
 }
+
+/** The note on a fetch state that `onlyImsMade` found to be the ledger's: still PENDING, so that a ledger fetch that is wanted later runs. */
+export const LEFT_TO_LEDGER_NOTE = 'posted before IMS made credit note PDFs: its PDF is the ledger\'s'
 
 export type EnsureInvoiceDocumentOutcome =
   | { status: 'stored'; documentId: string; created: boolean }
@@ -423,7 +428,13 @@ async function ensureUnderLease(
     matched = evidence.matched
     connection = lookup.connection
     // A document another system posted: its own date says whether IMS makes its PDF.
-    makesOwn = (await sourceOf(claim.dateString)) === 'IMS'
+    const decided = await sourceOf(claim.dateString)
+    if (decided === 'UNDECIDED') return defer(`${label}: the ledger gives no date for it, so it cannot be told who makes its PDF`, 'waiting')
+    makesOwn = decided === 'IMS'
+  }
+  if (input.onlyImsMade && !makesOwn) {
+    await recordState(input, subjectKey, token, { status: 'PENDING', error: LEFT_TO_LEDGER_NOTE, nextAttemptAt: null, attempted: true }, now)
+    return { status: 'not-applicable', reason: LEFT_TO_LEDGER_NOTE }
   }
 
   let bytes: Buffer

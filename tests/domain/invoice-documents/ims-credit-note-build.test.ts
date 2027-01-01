@@ -105,3 +105,31 @@ test('the follow-ups of a posted credit note make its PDF', () => {
   const branch = source.slice(source.indexOf("  if (type === 'CREDIT_NOTE') {\n    // THE CREDIT NOTE IMS MAKES"), source.indexOf("  if (type === 'INVOICE_PDF' && referenceType"))
   assert.match(branch, /await makeImsCreditNoteAfterPosting\(referenceId,/)
 })
+
+test('a product whose name begins with "Rounding" is a product, and only the writer\'s own untaxed line is rounding', () => {
+  const tool = { sku: 'R-1', description: 'Rounding Tool', customerDescription: null }
+  const named = order({ lines: [tool], refundLines: [{ description: 'Rounding Tool', lineKind: 'sale', orderLine: tool }] })
+  const input = built(posted({ lines: [line({ description: 'Rounding Tool' })] }), named)
+  assert.deepEqual([input.lines[0].kind, input.lines[0].description], ['item', 'Rounding Tool'])
+
+  // A line no refund line accounts for, taxed or on another account, is not the writer's.
+  const rounded = (over: Parameters<typeof line>[0]) => posted({ subTotal: '49.96', total: '59.96', lines: [line(), line({ description: 'Rounding adjustment', lineAmount: '-0.04', taxAmount: '0', taxType: 'NONE', accountCode: '860', ...over })] })
+  const kindWith = (over: Parameters<typeof line>[0]) => {
+    const result = buildImsDocumentInput(rounded(over), order({ expectedGross: '59.96', expectedNet: null }), { ...context, roundingAccounts: new Set(['860']) })
+    assert.ok(result.ok, result.ok ? '' : result.reason)
+    return result.input.lines[1].kind
+  }
+  assert.equal(kindWith({}), 'rounding')
+  assert.equal(kindWith({ description: 'Rounding adjustment reversed' }), 'rounding')
+  assert.equal(kindWith({ accountCode: '200' }), 'adjustment')
+  assert.equal(kindWith({ description: 'Rounding Tool' }), 'adjustment')
+
+  // The invoice's lines are judged the same way.
+  const invoice = buildImsDocumentInput(
+    posted({ lines: [line({ description: 'Rounding Tool' })] }),
+    order({ lines: [tool], refundLines: undefined, expectedNet: null }),
+    { ...context, kind: 'invoice', creditsInvoiceNumber: undefined },
+  )
+  assert.ok(invoice.ok, invoice.ok ? '' : invoice.reason)
+  assert.equal(invoice.input.lines[0].kind, 'item')
+})

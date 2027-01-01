@@ -22,7 +22,7 @@ import { getSettingValue } from '@/lib/settings-store'
 import { logActivity } from '@/lib/activity-log'
 import { DOCUMENT_MISSING_ESCALATION_MS } from './backoff'
 import { imsCreditNotePdfStartedAt, refundsWithCreditNotePostedSince } from './ims/source'
-import { ensureInvoiceDocument, type InvoiceDocumentDeps, type EnsureInvoiceDocumentOutcome } from './fetch-service'
+import { ensureInvoiceDocument, LEFT_TO_LEDGER_NOTE, type InvoiceDocumentDeps, type EnsureInvoiceDocumentOutcome } from './fetch-service'
 import { INVOICE_DOCUMENTS_CREDIT_NOTES_SETTING, INVOICE_DOCUMENTS_LAZY_FETCH_SETTING, LAZY_REQUESTS_PER_RUN } from './on-demand'
 
 export { INVOICE_DOCUMENTS_CREDIT_NOTES_SETTING, INVOICE_DOCUMENTS_LAZY_FETCH_SETTING }
@@ -97,7 +97,7 @@ function parseFloor(raw: string | null): Date | 'bad' | null {
   return Number.isNaN(at.getTime()) ? 'bad' : at
 }
 
-type Candidate = { orderId: string; kind: 'INVOICE' | 'CREDIT_NOTE'; refundId?: string }
+type Candidate = { orderId: string; kind: 'INVOICE' | 'CREDIT_NOTE'; refundId?: string; onlyImsMade?: boolean }
 
 /** At least this share of a run (a quarter, never fewer than one slot) is reserved for DUE RECHECKS of stored documents, so a long backlog of new orders cannot starve them. */
 export function reservedRecheckSlots(limit: number): number {
@@ -152,9 +152,10 @@ async function selectNewFetchCandidates(floor: Date, now: Date, take: number, in
 
 /**
  * CREDIT NOTES IMS MAKES ITSELF (ims/source.ts) that are not stored yet, whatever the ledger-PDF setting for credit notes says: those already
- * marked as IMS's and due, and, with the switch on, ones posted since its start (or of a refund made since) that nothing has looked at.
+ * marked as IMS's and due, and, with the switch on, ones posted since its start (or of a refund made since) that nothing has looked at or whose
+ * ledger date is still to be read. Where that date shows the ledger's, its PDF is fetched only if the ledger-PDF setting asks for it.
  */
-async function selectImsCreditNotes(now: Date, take: number): Promise<Candidate[]> {
+async function selectImsCreditNotes(now: Date, take: number, includeCreditNotes: boolean): Promise<Candidate[]> {
   if (take <= 0) return []
   const noDocument = { deletedAt: null, invoiceDocuments: { none: { kind: 'CREDIT_NOTE' as const, supersededAt: null } } }
   const states = await db.invoiceDocumentFetchState.findMany({
@@ -172,15 +173,29 @@ async function selectImsCreditNotes(now: Date, take: number): Promise<Candidate[
       creditNoteNumber: { not: null },
       accountingCreditNoteId: { not: null },
       // BY WHEN IT WAS POSTED: a refund made before the start and posted after it is IMS's too.
-      OR: [{ createdAt: { gte: startedAt } }, { id: { in: await refundsWithCreditNotePostedSince(startedAt) } }],
-      AND: [REFUND_NOT_AWAITING_PAYMENT_WHERE],
-      invoiceDocumentFetches: { none: { kind: 'CREDIT_NOTE' } },
+      AND: [
+        REFUND_NOT_AWAITING_PAYMENT_WHERE,
+        { OR: [{ createdAt: { gte: startedAt } }, { id: { in: await refundsWithCreditNotePostedSince(startedAt) } }] },
+        {
+          OR: [
+            { invoiceDocumentFetches: { none: { kind: 'CREDIT_NOTE' } } },
+            {
+              invoiceDocumentFetches: {
+                some: {
+                  kind: 'CREDIT_NOTE', source: 'LEDGER', status: 'PENDING',
+                  AND: [{ OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] }, { OR: [{ lastError: null }, { lastError: { not: LEFT_TO_LEDGER_NOTE } }] }],
+                },
+              },
+            },
+          ],
+        },
+      ],
     },
     orderBy: { createdAt: 'asc' },
     take: take - candidates.length,
     select: { id: true, orderId: true },
   })
-  return [...candidates, ...unseen.map((refund) => ({ orderId: refund.orderId, kind: 'CREDIT_NOTE' as const, refundId: refund.id }))]
+  return [...candidates, ...unseen.map((refund) => ({ orderId: refund.orderId, kind: 'CREDIT_NOTE' as const, refundId: refund.id, ...(includeCreditNotes ? {} : { onlyImsMade: true }) }))]
 }
 
 /**
@@ -243,7 +258,7 @@ async function selectDueRechecks(now: Date, take: number, includeCreditNotes: bo
 export async function selectInvoiceDocumentCandidates(floor: Date, now: Date, limit: number, includeCreditNotes: boolean): Promise<Candidate[]> {
   const rechecks = await selectDueRechecks(now, limit, includeCreditNotes)
   const reserved = Math.min(reservedRecheckSlots(limit), rechecks.length)
-  const own = await selectImsCreditNotes(now, limit - reserved)
+  const own = await selectImsCreditNotes(now, limit - reserved, includeCreditNotes)
   const others = await selectNewFetchCandidates(floor, now, limit - reserved - own.length, includeCreditNotes)
   const ownRefunds = new Set(own.map((candidate) => candidate.refundId))
   const fresh = [...own, ...others.filter((candidate) => !candidate.refundId || !ownRefunds.has(candidate.refundId))]
