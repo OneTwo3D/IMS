@@ -1,12 +1,12 @@
 'use client'
 
-import { useState, useTransition } from 'react'
-import { useRouter } from 'next/navigation'
+import { useState } from 'react'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { markWmsOperatorTaskDoneAction, type WmsOperatorTaskPage } from '@/app/actions/wms-operator-tasks'
-import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { PageLink } from './page-link'
+import { RowStatus, useRowActions } from './row-actions'
 
 /**
  * Queries a person has to raise in the warehouse's own system. IMS writes no comment to a warehouse order (the warehouse's staff do not read
@@ -14,12 +14,9 @@ import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from 
  */
 export function WmsOperatorTasksSection({ data }: { data: WmsOperatorTaskPage }) {
   const { rows, total, page, pageSize } = data
-  const router = useRouter()
-  const { promptReauth, stepUpDialog } = useStepUpReauth()
-  const [isPending, startTransition] = useTransition()
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const { run, pending, rows: rowState, stepUpDialog } = useRowActions()
   const [copied, setCopied] = useState<string | null>(null)
+  const [copyError, setCopyError] = useState('')
 
   if (total === 0) return null
 
@@ -28,21 +25,12 @@ export function WmsOperatorTasksSection({ data }: { data: WmsOperatorTaskPage })
       await navigator.clipboard.writeText(text)
       setCopied(id)
     } catch {
-      setError('The text could not be copied. Select it and copy it by hand.')
+      setCopyError('The text could not be copied. Select it and copy it by hand.')
     }
   }
 
-  function done(id: string) {
-    setError('')
-    setNotice('')
-    startTransition(async () => {
-      let result: MaybeFreshAuthFailure & { success?: boolean; error?: string; notice?: string } = await markWmsOperatorTaskDoneAction(id)
-      if (isFreshAuthFailure(result) && (await promptReauth())) result = await markWmsOperatorTaskDoneAction(id)
-      if (isFreshAuthFailure(result)) return setError('A fresh sign-in is needed to mark this task done.')
-      if (result.success !== true) return setError(result.error ?? 'The task was not marked done.')
-      setNotice(result.notice ?? 'Marked done.')
-      router.refresh()
-    })
+  function done(id: string, record: string) {
+    void run(id, record, () => markWmsOperatorTaskDoneAction(id), 'Marked done.', 'A fresh sign-in is needed to mark this task done.')
   }
 
   return (
@@ -54,8 +42,7 @@ export function WmsOperatorTasksSection({ data }: { data: WmsOperatorTaskPage })
           Your name and the time are recorded. A partial-removal task is checked first: Done is refused until every listed line is gone from the warehouse order.
         </p>
       </div>
-      {error && <p className="text-sm text-destructive">{error}</p>}
-      {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
+      {copyError && <p role="alert" className="text-sm text-destructive">{copyError}</p>}
       <div className="space-y-3">
         {rows.map((task) => (
           <div key={task.id} className="rounded-lg border p-3 space-y-2">
@@ -70,10 +57,11 @@ export function WmsOperatorTasksSection({ data }: { data: WmsOperatorTaskPage })
               </div>
               <div className="flex gap-2">
                 <Button size="sm" variant="outline" onClick={() => copy(task.id, task.queryText)}>{copied === task.id ? 'Copied' : 'Copy text'}</Button>
-                <Button size="sm" disabled={isPending} onClick={() => done(task.id)}>Done</Button>
+                <Button size="sm" disabled={pending(task.id)} onClick={() => done(task.id, `Order ${task.warehouseOrder}`)}>Done</Button>
               </div>
             </div>
             <p className="rounded bg-muted p-2 text-sm select-all">{task.queryText}</p>
+            <RowStatus state={rowState[task.id]} />
           </div>
         ))}
       </div>
@@ -81,8 +69,8 @@ export function WmsOperatorTasksSection({ data }: { data: WmsOperatorTaskPage })
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>{`Tasks ${page * pageSize + 1} to ${Math.min(total, (page + 1) * pageSize)} of ${total}`}</span>
           <span className="flex gap-3">
-            {page > 0 && <Link href={`?wqPage=${page - 1}`}>Previous</Link>}
-            {(page + 1) * pageSize < total && <Link href={`?wqPage=${page + 1}`}>Next</Link>}
+            {page > 0 && <PageLink param="wqPage" page={page - 1}>Previous</PageLink>}
+            {(page + 1) * pageSize < total && <PageLink param="wqPage" page={page + 1}>Next</PageLink>}
           </span>
         </div>
       )}

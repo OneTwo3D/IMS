@@ -1,13 +1,12 @@
 'use client'
 
-import { useState, useTransition } from 'react'
-import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { markWmsOperatorTaskDoneAction } from '@/app/actions/wms-operator-tasks'
 import type { ShopRefundTaskPage } from '@/app/actions/shop-refund-tasks'
-import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { PageLink } from './page-link'
+import { RowStatus, useRowActions } from './row-actions'
 
 /**
  * Refunds a person has to make in WooCommerce. IMS recorded each refund and its credit note and wrote nothing to WooCommerce. When the refund is
@@ -15,25 +14,12 @@ import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from 
  */
 export function ShopRefundTasksSection({ data }: { data: ShopRefundTaskPage }) {
   const { rows, total, page, pageSize } = data
-  const router = useRouter()
-  const { promptReauth, stepUpDialog } = useStepUpReauth()
-  const [isPending, startTransition] = useTransition()
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const { run, pending, rows: rowState, stepUpDialog } = useRowActions()
 
   if (total === 0) return null
 
-  function done(id: string) {
-    setError('')
-    setNotice('')
-    startTransition(async () => {
-      let result: MaybeFreshAuthFailure & { success?: boolean; error?: string; notice?: string } = await markWmsOperatorTaskDoneAction(id)
-      if (isFreshAuthFailure(result) && (await promptReauth())) result = await markWmsOperatorTaskDoneAction(id)
-      if (isFreshAuthFailure(result)) return setError('A fresh sign-in is needed to mark this task done.')
-      if (result.success !== true) return setError(result.error ?? 'The task was not marked done.')
-      setNotice(result.notice ?? 'Marked done.')
-      router.refresh()
-    })
+  function done(id: string, record: string) {
+    void run(id, record, () => markWmsOperatorTaskDoneAction(id), 'Marked done.', 'A fresh sign-in is needed to mark this task done.')
   }
 
   return (
@@ -46,8 +32,6 @@ export function ShopRefundTasksSection({ data }: { data: ShopRefundTaskPage }) {
           Press Done only if no refund is to be made there. Your name and the time are recorded.
         </p>
       </div>
-      {error && <p className="text-sm text-destructive">{error}</p>}
-      {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
       <div className="space-y-3">
         {rows.map((task) => (
           <div key={task.id} className="rounded-lg border p-3 space-y-2">
@@ -60,9 +44,10 @@ export function ShopRefundTasksSection({ data }: { data: ShopRefundTaskPage }) {
                   {`. Raised ${task.createdAt.slice(0, 10)}.`}
                 </div>
               </div>
-              <Button size="sm" variant="outline" disabled={isPending} onClick={() => done(task.id)}>Done</Button>
+              <Button size="sm" variant="outline" disabled={pending(task.id)} onClick={() => done(task.id, `Order ${task.orderNumber}`)}>Done</Button>
             </div>
             <p className="rounded bg-muted p-2 text-sm">{task.queryText}</p>
+            <RowStatus state={rowState[task.id]} />
           </div>
         ))}
       </div>
@@ -70,8 +55,8 @@ export function ShopRefundTasksSection({ data }: { data: ShopRefundTaskPage }) {
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>{`Tasks ${page * pageSize + 1} to ${Math.min(total, (page + 1) * pageSize)} of ${total}`}</span>
           <span className="flex gap-3">
-            {page > 0 && <Link href={`?srPage=${page - 1}`}>Previous</Link>}
-            {(page + 1) * pageSize < total && <Link href={`?srPage=${page + 1}`}>Next</Link>}
+            {page > 0 && <PageLink param="srPage" page={page - 1}>Previous</PageLink>}
+            {(page + 1) * pageSize < total && <PageLink param="srPage" page={page + 1}>Next</PageLink>}
           </span>
         </div>
       )}

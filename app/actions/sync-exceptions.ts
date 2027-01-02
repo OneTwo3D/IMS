@@ -19,6 +19,7 @@ import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { revalidatePath } from 'next/cache'
 import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { db } from '@/lib/db'
+import { loadRecordLinks, outboxPayloadRef, type RecordLinks, type RecordRef } from '@/lib/domain/sync/record-links'
 import { mergeStuckDispatchRows } from '@/lib/domain/wms/exception-inbox'
 import {
   buildMaintenanceRecoveryState,
@@ -472,6 +473,8 @@ export type PennyMismatchRow = {
 
 export type OutboxFailureRow = {
   id: string
+  /** The record the queued message is about, when its payload names one. */
+  reference?: RecordRef | null
   /** True when the row's status is not one this version recognises: Replay cannot work and an administrator must act. */
   unrecognisedStatus: boolean
   connector: string
@@ -1059,7 +1062,8 @@ export type ExceptionInboxData = {
    * surfacing that oldest-claim-first bought before the walk moved to identity ordering.
    */
   accountingHandPostClaimsLongestHeld: AccountingHandPostClaimRow[]
-
+  /** The numbers and page links of the records the rows above name only by stored id, keyed `Type/id`. Display only. */
+  recordLinks?: RecordLinks
 }
 
 // Codex r4: only PERMANENT_FAILED rows are actionable exceptions — a
@@ -2010,6 +2014,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
       unrecognisedStatus: !(KNOWN_OUTBOX_STATUS_VALUES as string[]).includes(row.status),
       connector: row.connector,
       operation: row.operation,
+      reference: outboxPayloadRef(row.payloadJson),
       status: row.status,
       attempts: row.attempts,
       lastError: row.lastError,
@@ -2244,6 +2249,13 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
 
   return {
     ...data,
+    recordLinks: await loadRecordLinks(db, [
+      ...refsOfRows([
+        ...data.accountingPostingRefusals, ...data.accountingPostingRefusalsResolved, ...data.accountingFollowUpObligations,
+        ...data.accountingHandPostClaims, ...data.accountingHandPostClaimsLongestHeld,
+      ]),
+      ...data.outboxFailures.map((row) => row.reference),
+    ]),
     maintenanceRecovery: await loadMaintenanceRecoveryState(),
     // Codex r5: real totals, not the capped list lengths — the client renders
     // "showing N of M" when a section is capped at SECTION_LIMIT.
@@ -2525,6 +2537,8 @@ export type AccountingHandPostClaimPage = {
    * no business re-stating it.
    */
   longestHeld: AccountingHandPostClaimRow[]
+  /** Names and links of the records on this page of claims (see ExceptionInboxData.recordLinks). */
+  recordLinks?: RecordLinks
   /**
    * ── o3d-j625 r26 (owner decision, after Codex rounds 19/21/23/25) — NOTHING HERE SAYS THE WALK IS COMPLETE ──
    *
@@ -2646,11 +2660,16 @@ export async function listAccountingHandPostClaimsAction(
   params?: { cursor?: string | null; search?: string | null },
 ): Promise<AccountingHandPostClaimPage> {
   const viewer = await requirePermission('sync')
-  return await loadHandPostClaimPage({
+  const page = await loadHandPostClaimPage({
     viewerId: viewer.user.id,
     cursor: typeof params?.cursor === 'string' ? params.cursor : null,
     search: typeof params?.search === 'string' ? params.search : null,
   })
+  return { ...page, recordLinks: await loadRecordLinks(db, refsOfRows([...page.claims, ...page.longestHeld])) }
+}
+
+function refsOfRows(rows: ReadonlyArray<{ referenceType: string; referenceId: string }>): RecordRef[] {
+  return rows.map((row) => ({ type: row.referenceType, id: row.referenceId }))
 }
 
 /**
