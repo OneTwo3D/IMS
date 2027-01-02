@@ -268,11 +268,11 @@ test('a fee line with no kind, an unknown kind or an SKU keeps its own text, esc
   }
 })
 
-test('with the language switch off the dispatch and part-shipment e-mails name a fee in English', async () => {
+test("with the language switch off the dispatch and part-shipment e-mails keep the shop's own text of a fee", async () => {
   for (const [name, kind, overrides] of ITEM_CASES.filter(([n]) => /dispatched|partial/.test(n))) {
     const { html } = await prepareWithFee(kind, overrides, feeLine('uhf'), {}, 'de')
-    assert.ok(html.includes('1 × EU customs fee'), name)
+    assert.ok(!html.includes('EU customs fee'), name)
     assert.ok(html.includes('2 × Werkzeugkopfplatine (TB-1)'), name)
-    assert.ok(!html.includes('Duty &amp; handling'), name)
+    assert.ok(html.includes('Duty &amp; handling'), name)
   }
 })

@@ -25,7 +25,7 @@ import { formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { getTrackingUrl, UNIVERSAL_TRACKING_URL } from '@/lib/tracking'
 import { isCustomerLanguageEnabled } from '@/lib/domain/customer-email/language-switch'
-import { confirmationTotals, dayInZone, daysAfter, deliveryAddressOf, emailLineName, itemsOf, renderCustomerEmail } from '@/lib/localized-customer-email'
+import { confirmationTotals, dayInZone, daysAfter, deliveryAddressOf, itemsOf, renderCustomerEmail } from '@/lib/localized-customer-email'
 import { getCurrencyFormat, renderSalesOrderPdf, SALES_ORDER_PDF_LINE_SELECT, type SalesOrderPdfSource } from '@/lib/sales-order-pdf'
 import { EmailKindDisabledError } from '@/lib/email-kind-disabled'
 import { isStorefrontCustomerEmailEnabled } from '@/lib/domain/storefront-customer-email/switch'
@@ -349,7 +349,7 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
     return { to: so.customerEmail, ...email, ...(storefront ? STOREFRONT_SINGLE_SEND : {}) }
   }
 
-  const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${emailLineName(l, 'en')}`)
+  const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l)}${l.sku ? ` (${l.sku})` : ''}`)
   const trackingLines = trackingEntries.map((t) =>
     t.carrier ? `${t.carrier} — tracking number ${t.trackingNumber}` : `Tracking number ${t.trackingNumber}`)
 
@@ -455,7 +455,7 @@ async function buildStorefrontPartialShipmentEmail(orderId: string, shipmentId: 
     return { to: so.customerEmail, ...email, ...STOREFRONT_SINGLE_SEND }
   }
   const { lines: trackingLines, cta } = trackingBlock(entries)
-  const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${emailLineName(l.line, 'en')}`)
+  const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l.line)}${l.line.sku ? ` (${l.line.sku})` : ''}`)
   const subject = `Part of your order ${ref} has been dispatched`
   const html = await renderEmailHtml(branding, {
     recipientName: so.customerName ?? 'Customer',
