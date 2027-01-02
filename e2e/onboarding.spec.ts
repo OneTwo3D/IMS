@@ -34,7 +34,7 @@ function resetOnboardingState() {
     where id = 'default';
 
     delete from settings
-    where key in ('onboarding_complete', 'onboarding_dismissed', 'onboarding_current_step');
+    where key in ('onboarding_complete', 'onboarding_dismissed', 'onboarding_current_step', 'onboarding_skipped_steps');
 
     insert into settings(key, value, "updatedAt")
     values
@@ -98,25 +98,24 @@ test.describe('onboarding workflow', () => {
     // audit-wrwr: integrations now precedes tax.
     await page.getByRole('button', { name: /^Next$/ }).click()
     await expect(page.getByRole('heading', { name: 'Integrations', exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: /^Next$/ })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Skip' })).toBeEnabled()
+    // An optional step with nothing on it never blocks: its one button says what pressing it does.
+    await page.getByRole('button', { name: 'Skip for now' }).click()
 
-    await page.getByRole('button', { name: 'Skip' }).click()
     await expect(page.getByRole('heading', { name: 'Tax Rates' })).toBeVisible()
-    await expect(page.getByRole('button', { name: /^Next$/ })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Skip' })).toBeEnabled()
+    await page.getByRole('button', { name: 'Skip for now' }).click()
 
-    await page.getByRole('button', { name: 'Skip' }).click()
+    // The next three may already be set up by earlier specs, in which case the button reads Next.
+    const passOn = page.getByRole('button', { name: /^(Skip for now|Next)$/ })
     await expect(page.getByRole('heading', { name: 'Warehouses' }).first()).toBeVisible()
-
-    await page.getByRole('button', { name: 'Skip' }).click()
+    await passOn.click()
     await expect(page.getByRole('heading', { name: 'Import Products' })).toBeVisible()
-
-    await page.getByRole('button', { name: 'Skip' }).click()
+    await passOn.click()
     await expect(page.getByRole('heading', { name: 'Opening Stock' })).toBeVisible()
-
-    await page.getByRole('button', { name: 'Skip' }).click()
+    await passOn.click()
     await expect(page.getByRole('heading', { name: 'Setup Complete' })).toBeVisible()
+    const summary = page.getByRole('list', { name: 'Setup steps' })
+    await expect(summary.getByRole('listitem').filter({ hasText: 'Integrations' })).toContainText('Skipped')
+    await expect(summary.getByRole('listitem').filter({ hasText: 'Tax Rates' })).toContainText('Skipped')
 
     await page.getByRole('button', { name: /go to dashboard/i }).click()
     await page.waitForURL('**/dashboard')
@@ -125,5 +124,9 @@ test.describe('onboarding workflow', () => {
 
     expect(psql(`select value from settings where key = 'onboarding_complete' limit 1;`)).toBe('true')
     expect(psql(`select name from organisations where id = 'default' limit 1;`)).toBe(companyName)
+
+    // Opening the wizard again says so instead of redirecting.
+    await page.goto('/onboarding')
+    await expect(page.getByRole('heading', { name: 'Setup is already complete' })).toBeVisible()
   })
 })

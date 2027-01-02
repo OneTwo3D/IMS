@@ -15,6 +15,8 @@ import { boundSuffix, UNSUBTRACTED_REFUNDS_REASON, bridgeTooltipNote, type Deriv
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { OnboardingBanner } from '@/components/layout/onboarding-banner'
+import { StartHereCard } from '@/components/dashboard/start-here-card'
+import type { StartHereItem } from '@/lib/domain/dashboard/start-here'
 import { NeedsAttentionCard } from '@/components/dashboard/needs-attention-card'
 import { ReturnsSummaryLine } from '@/components/returns/returns-summary-line'
 import type { ReturnCaseSummary } from '@/lib/domain/returns/list'
@@ -34,6 +36,8 @@ type Props = {
   recentOrders: RecentOrder[]; incomingPOs: IncomingPO[]
   periodLabel: string; compLabel: string; initialPeriod: Period; initialCompare: CompareMode
   showOnboardingBanner?: boolean
+  /** Set only before the first purchase or sales order: replaces the period figures and charts, which would all be empty. */
+  startHere?: StartHereItem[] | null
   needsAttention?: NeedsAttentionView | null
   workRows?: WorkRow[] | null
   /** The filtered lists behind the operational tiles; a tile without one (no permission, or no such filter) is not a link. */
@@ -321,7 +325,7 @@ function DesktopChartFrame({
   )
 }
 
-export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, topProductsUnattributed: initTopUnattributed, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false, workRows, tileLinks, initialFrom = '', initialTo = '' }: Props) {
+export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, topProductsUnattributed: initTopUnattributed, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false, workRows, tileLinks, initialFrom = '', initialTo = '', startHere }: Props) {
   const formatDateTime = useFormatDateTime()
   const fmtDateShort = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short' })
   const baseCurrency = useBaseCurrency()
@@ -462,7 +466,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           <h1 className="text-xl sm:text-2xl font-semibold">Dashboard</h1>
           {isPending && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        {!startHere && <div className="flex flex-wrap items-center gap-2">
           <select aria-label="Period" value={period} onChange={(e) => handlePeriodChange(e.target.value as Period)} className="h-8 rounded-md border border-input bg-background px-2 text-xs flex-1 sm:flex-none min-w-0">
             {PERIOD_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
@@ -477,7 +481,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               <Button size="sm" variant="outline" className="h-8 text-xs" onClick={handleCustomApply}>Apply</Button>
             </div>
           )}
-        </div>
+        </div>}
       </div>
       {rangeError && <p role="alert" className="text-sm text-destructive">{rangeError}</p>}
 
@@ -506,6 +510,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         </Tile>
       </div>
 
+      {startHere ? <StartHereCard items={startHere} /> : (<>
       {/* KPI cards — 2 cols mobile, 4 cols desktop */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <Card className="p-3 sm:p-4">
@@ -874,6 +879,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
 
         {recentOrders.length === 0 && <p className="text-center text-sm text-muted-foreground py-4">No orders yet.</p>}
       </Card>
+      </>)}
     </div>
   )
 }

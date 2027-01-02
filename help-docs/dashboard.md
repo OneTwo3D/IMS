@@ -5,6 +5,11 @@ The dashboard gives you a real-time snapshot of business performance. It combine
 Administrators who have not finished or dismissed the guided setup also see a **Welcome** banner at the top; see the [Onboarding Walkthrough](onboarding-walkthrough.md). Supplier users never see the dashboard: they land on the supplier portal.
 
 
+## Start here (new installations)
+
+Until the first purchase order or sales order exists, the dashboard shows a **Start here** checklist in place of the period selector, the sales figures and the charts, which would all be empty: **Add a supplier**, **Add your products**, **Record your opening stock** and **Raise a purchase order**. Each is marked **Done** or **To do**, and is a link if your role may do it. The **Needs attention** card and the operational tiles stay. The first purchase order or sales order ends the checklist and the dashboard described below appears.
+
+
 ## Needs attention
 
 The **Needs attention** card at the top of the dashboard answers "what needs doing today". It has two parts, and every count in it is a link to where you act on it:

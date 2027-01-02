@@ -11,6 +11,7 @@ import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { EMPTY_ORDER_LIST_URL_STATE, orderListHref } from '@/lib/domain/lists/order-list-url'
 import { hasPermission } from '@/lib/permissions'
 import { getReturnCaseSummary } from '@/app/actions/return-cases'
+import { getStartHereChecklist } from '@/lib/domain/dashboard/start-here-facts'
 import { DashboardClient } from './dashboard-client'
 
 export const metadata: Metadata = { title: 'Dashboard' }
@@ -57,6 +58,12 @@ export default async function Page({ searchParams }: { searchParams: Promise<Sea
     return null
   })
 
+  // If it cannot be read, the ordinary dashboard is shown.
+  const startHere = await getStartHereChecklist(role).catch((error) => {
+    console.error('[dashboard] start-here checklist unavailable:', error)
+    return null
+  })
+
   return (
     <DashboardClient
       kpi={kpi}
@@ -78,6 +85,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<Sea
       showOnboardingBanner={showOnboardingBanner}
       needsAttention={needsAttention}
       returnCases={returnCases}
+      startHere={startHere}
     />
   )
 }

@@ -2,9 +2,9 @@
 
 The first time you log into One Two Inventory as an administrator, the system shows the **Setup Wizard** (the page title in the top bar; the address is `/onboarding`). This page walks you through it step by step.
 
-You can revisit the wizard at any time before it's completed. A progress list on the left shows the nine steps; you can go back to any step you have already visited. When you reach **All Done** and click **Go to Dashboard**, the wizard is complete and sends you to the dashboard.
+You can revisit the wizard at any time before it's completed. A progress list on the left shows the nine steps; you can go back to any step you have already visited. A finished step has a tick; a step you passed without setting it up is marked **Skipped**. When you reach **All Done** and click **Go to Dashboard**, the wizard is complete and sends you to the dashboard. If you open `/onboarding` again afterwards, a **Setup is already complete** page lists the settings pages instead. An installation that already held data before the wizard was ever started shows **This system is already set up**.
 
-> **Beginner tip:** every step saves on its own, so you can leave and come back. **Company Details** and **Currency & FY** cannot be skipped (base currency and the Public App URL must be set before sync or invoicing can work). Every other step has a **Skip** button, and **Next** stays greyed out on a step until it is done, so skip what you don't need yet and come back later.
+> **Beginner tip:** every step saves on its own, so you can leave and come back. **Company Details** and **Currency & FY** are required (base currency and the Public App URL must be set before sync or invoicing can work). Every other step is optional: while there is nothing on it the button reads **Skip for now**, and otherwise **Next**.
 
 
 ## What the wizard does (and doesn't)
@@ -68,7 +68,7 @@ Configure outbound email so the system can send invoices, sales order confirmati
 
 ## Step 3 — Integrations
 
-Connect external systems. Each connector is independent — switch on and set up only what you need. **Next** unlocks only when at least one integration is chosen and every one you chose is connected; otherwise use **Skip** and come back from **Integrations** in the sidebar.
+Connect external systems. Each connector is independent — switch on and set up only what you need. The button reads **Next** once at least one integration is chosen and every one you chose is connected. Until then it reads **Skip for now**, and you can come back from **Integrations** in the sidebar.
 
 ### WooCommerce
 
@@ -86,7 +86,7 @@ If you use Xero for accounting:
 
 1. Switch on **Xero**. You must have set the **Public App URL** in the Company Details step first; the buttons are disabled until you have.
 2. Click **How to get your Xero Client ID & Secret** for instructions (it opens the [Xero Accounting Sync](xero-sync.md) article). Create the Xero app as described there; its redirect address is `{your Public App URL}/api/accounting/callback`.
-3. Enter the **Client ID** and **Client Secret** and click **Save OAuth Settings** (this stores the credentials only), then **Connect & Verify Xero**. You are sent to Xero to authorise and brought back; the step does not let you continue until Xero is connected.
+3. Enter the **Client ID** and **Client Secret** and click **Save OAuth Settings** (this stores the credentials only), then **Connect & Verify Xero**. You are sent to Xero to authorise and brought back; until Xero is connected the step counts as skipped.
 4. After the wizard, open **Integrations > Xero** to click **Sync Chart of Accounts** and map IMS accounts (Sales Revenue, COGS, Inventory Asset, Allocated Inventory, etc.). See [Xero Accounting Sync](xero-sync.md) for the full mapping table. Syncing stays off until a successful **Test Connection** there.
 
 ### Warehouse (WMS)
@@ -98,12 +98,12 @@ The step ends with a **Production readiness** reminder: set the server's `CRON_S
 
 ## Step 4 — Tax Rates
 
-Review the pre-configured tax rates, add, edit or remove rates as needed, and map them to your connected WooCommerce and Xero rates. Each rate has a country code and a Xero tax type code for accounting sync. Once your connectors are linked, the **Tax rate mapping** card maps your IMS rates to the existing connector tax codes (**Auto-apply**); for rates Xero is missing, create them in Xero (IMS does not create tax rates there) and then map them. Next is available once at least one tax rate is active. See [Settings](settings.md).
+Review the pre-configured tax rates, add, edit or remove rates as needed, and map them to the rates of your connected store and accounting system (WooCommerce and Xero). Each rate has a country code and a Xero tax type code for accounting sync. Once your connectors are linked, the **Tax rate mapping** card maps your IMS rates to the existing connector tax codes (**Auto-apply**); for rates Xero is missing, create them in Xero (IMS does not create tax rates there) and then map them. The button reads **Next** once you have changed something here; if the pre-configured rates are right as they are, press **Skip for now** (they stay active). See [Settings](settings.md).
 
 
 ## Step 5 — Warehouses
 
-Review your default warehouse and add more locations if you store inventory in more than one place. Each warehouse tracks its own stock levels. Skip it if one warehouse is enough.
+Review your default warehouse and add more locations if you store inventory in more than one place. Each warehouse tracks its own stock levels. If one warehouse is enough, press **Skip for now**.
 
 
 ## Step 6 — Import Products
@@ -149,7 +149,7 @@ Import your current stock levels and unit costs so FIFO cost layers, and therefo
 
 ## Step 8 — All Done
 
-A summary of the steps you completed, and reminders for any integration that still needs work (for example "Complete the Xero OAuth connection", tax-rate and status mapping for WooCommerce, binding a warehouse to your WMS). If you use a WMS, it also reminds you that **WMS Order Dispatch Push** is **off by default** and is switched on in **Settings > System > Scheduler**. Click **Go to Dashboard** to finish.
+Each step is listed as **Done** or **Skipped** (with the page where you can set it up later), followed by reminders for any integration that still needs work (for example "Complete the Xero OAuth connection", tax-rate and status mapping for WooCommerce, binding a warehouse to your WMS). If you use a WMS, it also reminds you that **WMS Order Dispatch Push** is **off by default** and is switched on in **Settings > System > Scheduler**. Click **Go to Dashboard** to finish.
 
 
 ## After the wizard — recommended next steps
@@ -200,7 +200,7 @@ The dashboard shows real-time KPIs: revenue, COGS, margin, top products, outstan
 | WC credentials accepted but sync won't activate | Open **Integrations > WooCommerce** and click **Test Connection** (the connection test gate) |
 | Xero buttons are greyed out | Set the **Public App URL** in the Company Details step first |
 | "Public App URL" is refused | It must be an `https://` address (`http://` only for `localhost` or `127.0.0.1`) with no spaces, user name or password, query or fragment |
-| Next is greyed out | The step is not done yet (e.g. no integration connected, no active tax rate, nothing imported). Finish it, or click **Skip** if the step is optional |
+| Next is greyed out | Only **Company Details** and **Currency & FY** can be greyed out: fill in the company details, or click **Save Currency** |
 | SMTP test email never arrives | Check spam, verify the From email is allowed by your SMTP provider, check the activity log for delivery errors |
 | Imported products show no stock | Product import does not set stock. Use the **Opening Stock** step, or receive against a PO |
 | Opening stock import refuses rows | The product or the warehouse code does not exist yet; create them first and use the template's column names |
