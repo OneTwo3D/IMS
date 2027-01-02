@@ -442,11 +442,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
       case 'sku': return r.productId.startsWith('deleted:') ? <span className="text-muted-foreground">—</span> : <ProductLink productId={r.productId} sku={r.sku} name="" />
       case 'name': return <ProductIdentity name={r.name} className="min-w-40" />
       case 'type': return <span className="text-xs">{r.type}</span>
-      case 'lifecycleStatus': return (
-        <TableCell key={key}>
-          <StatusBadge domain="productLifecycle" status={r.lifecycleStatus} size="sm" />
-        </TableCell>
-      )
+      case 'lifecycleStatus': return <StatusBadge domain="productLifecycle" status={r.lifecycleStatus} size="sm" />
       case 'totalStock': return <span className={`tabular-nums text-xs ${r.totalStock <= 0 ? 'text-destructive' : ''}`}>{r.totalStock}</span>
       case 'salesPrice': return <span className="tabular-nums text-xs font-mono">{r.salesPrice != null ? fmtBase(r.salesPrice) : '—'}</span>
       case 'salePrice': return <span className="tabular-nums text-xs font-mono">{r.salePrice != null ? fmtBase(r.salePrice) : '—'}</span>
