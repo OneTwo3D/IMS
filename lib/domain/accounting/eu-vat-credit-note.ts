@@ -314,6 +314,16 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
 }
 
 /**
+ * How far the VAT of a scheme refund (its stated gross less the net of its lines) may differ from its lines' own rates, in minor units: one per
+ * line of the refund and one more. A figure IMS worked out itself for a manual refund may also be what is left of the order's total
+ * (refund-scheme-closing.ts), which differs from the lines' own by the rounding of the WHOLE order, so the order's lines count there.
+ * One definition: the refund writer freezes no figure the credit note would then refuse.
+ */
+export function schemeRefundToleranceMinorUnits(input: { refundLines: number; orderLines: number; manualRefund: boolean }): number {
+  return input.manualRefund ? Math.max(input.refundLines + 1, input.orderLines + 2) : input.refundLines + 1
+}
+
+/**
  * The refund's own tax total and the amount the credit note must total, from the refund's figures. Pure.
  *   `statedGross` present (a WooCommerce refund): the amount the source says it returned. The tax is that less the net of the lines, and it must be within `tolerance` of the tax the lines' own rates give (`pricedTax`):
  *       a refund whose stated amount is far from its lines' own tax is not posted on either figure.

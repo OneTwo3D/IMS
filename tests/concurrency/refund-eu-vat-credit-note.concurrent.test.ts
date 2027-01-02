@@ -998,3 +998,44 @@ for (const foreign of [undefined, { currency: 'EUR', rate: '1.25' }, { currency:
     })
   }
 }
+
+for (const foreign of [undefined, { currency: 'EUR', rate: '1.15' }]) {
+  test(`[eu vat credit note] switch ON, manual part refunds of the whole order in ${foreign?.currency ?? 'the base currency'}: the credit notes add up to the invoice to the penny, each one's VAT line and net making its total`, { skip }, async (t) => {
+    const deps = await loadDeps()
+    const restore = await configure(deps.db, true)
+    const fx = await seed(deps, { stamp: 'IOSS', schemeRate: true, foreign })
+    t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+    await seedXeroList(deps.db, { TAX131: '0.000000' })
+    // Five lines of 10.03 at 19%: each VAT rounds up, so the invoice is 59.70 while four lines refunded together come to 47.74 and the fifth alone to 11.94. The fifth takes what is left, 11.96.
+    const { Prisma } = await import('../../app/generated/prisma/client.ts')
+    const D = (value: string) => new Prisma.Decimal(value)
+    const base = (value: string) => D(value).div(foreign?.rate ?? '1').toDecimalPlaces(4)
+    await deps.db.salesOrderLine.deleteMany({ where: { orderId: fx.orderId } })
+    await deps.db.salesOrder.update({
+      where: { id: fx.orderId },
+      data: {
+        subtotalForeign: D('50.15'), subtotalBase: base('50.15'), taxForeign: D('9.55'), taxBase: base('9.55'), totalForeign: D('59.70'), totalBase: base('59.70'), shippingForeign: D('0'), shippingBase: D('0'),
+        lines: { create: Array.from({ length: 5 }, (_, n) => ({ description: `Part ${n}`, qty: D('1'), unitPriceForeign: D('10.03'), unitPriceBase: base('10.03'), taxForeign: D('1.91'), taxBase: base('1.91'), totalForeign: D('10.03'), totalBase: base('10.03'), taxRateId: fx.rate.id })) },
+      },
+    })
+    const lines = await deps.db.salesOrderLine.findMany({ where: { orderId: fx.orderId }, select: { id: true }, orderBy: { description: 'asc' } })
+    // Recorded by IMS (no shop refund id), so IMS works the figure out itself.
+    const pick = (ids: { id: string }[]) => ids.map((line) => ({ lineId: line.id, productId: null, description: 'Part', qty: 1, totalForeign: 10.03, totalBase: base('10.03').toNumber(), lineKind: 'sale' as const }))
+    for (const part of [lines.slice(0, 4), lines.slice(4)]) {
+      const result = await deps.createRefund(fx.orderId, pick(part), 'part', undefined, { internalBypassToken: deps.bypass })
+      assert.equal(result.success, true, result.error)
+    }
+    const refunds = await deps.db.salesOrderRefund.findMany({ where: { orderId: fx.orderId }, orderBy: { createdAt: 'asc' }, select: { id: true, statedGrossForeign: true } })
+    assert.deepEqual(refunds.map((r) => r.statedGrossForeign?.toFixed(2)), ['47.74', '11.96'])
+    const totals: string[] = []
+    for (const refund of refunds) {
+      const row = await deps.db.accountingSyncLog.findFirst({ where: { type: 'CREDIT_NOTE', referenceId: refund.id }, select: { payload: true } })
+      const posted = (row?.payload as unknown as { lines: Array<{ quantity: number; unitAmount: number; noTaxKind?: string }> }).lines
+      const cents = (list: typeof posted) => list.reduce((sum, line) => sum + Math.round(line.quantity * line.unitAmount * 100), 0)
+      assert.equal(posted.filter((line) => line.noTaxKind === 'eu-vat-recovery').length, 1)
+      assert.equal(cents(posted), Math.round(Number(refund.statedGrossForeign) * 100))
+      totals.push((cents(posted) / 100).toFixed(2))
+    }
+    assert.deepEqual(totals, ['47.74', '11.96'])
+  })
+}

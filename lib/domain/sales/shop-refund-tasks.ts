@@ -284,9 +284,11 @@ export async function readRefundGrossForeign(
 ): Promise<Decimal | null> {
   const refund = await tx.salesOrderRefund.findUniqueOrThrow({
     where: { id: refundId },
-    select: { returnCaseId: true, order: { select: { currency: true } }, lines: { select: { totalForeign: true, accountingTaxType: true, reverseCharge: true, postedTaxRate: true } } },
+    select: { returnCaseId: true, statedGrossForeign: true, order: { select: { currency: true } }, lines: { select: { totalForeign: true, accountingTaxType: true, reverseCharge: true, postedTaxRate: true } } },
   })
   if (refund.returnCaseId) return (await readCaseRefundGross(tx, [refundId])).get(refundId) ?? null
+  // Only an EU scheme refund states a figure, and its credit note totals exactly that.
+  if (refund.statedGrossForeign != null) return toDecimal(refund.statedGrossForeign)
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), postedCodes)
   return refundGrossForeign(refund.lines, rates, refund.order.currency)
 }
@@ -390,10 +392,13 @@ export async function raiseShopRefundTask(
     /** The codes the order's posted invoice carried: a refund line's snapshotted (posted) code is priced at the rate it was posted at even when a remap left it on no rate row. */
     postedCodes?: PostedInvoiceTaxCodes | null
     lines: ReadonlyArray<{ totalForeign: Money; qty: number; accountingTaxType?: string | null; reverseCharge?: boolean | null }>
+    /** An EU scheme refund's frozen gross: its credit note totals exactly that. Any other refund has none. */
+    statedGrossForeign?: number | null
   },
 ): Promise<boolean> {
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), input.postedCodes ?? null)
   const gross = (input.caseRefund ? (await readCaseRefundGross(tx, [input.refundId])).get(input.refundId) : null)
+    ?? (input.statedGrossForeign != null ? toDecimal(input.statedGrossForeign) : null)
     ?? refundGrossForeign(input.lines, rates, input.currency)
   const net = input.lines.reduce((sum, line) => sum.plus(toDecimal(line.totalForeign)), toDecimal(0)).toDecimalPlaces(currencyMinorUnits(input.currency))
   const reasonKind: 'GOODS_RETURNED' | 'AMOUNT_ONLY' = input.lines.some((line) => line.qty > 0) ? 'GOODS_RETURNED' : 'AMOUNT_ONLY'

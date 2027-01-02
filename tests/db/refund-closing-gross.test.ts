@@ -330,7 +330,7 @@ test('[db] a refund asked for by a return case gets no closing figure', { skip }
   assert.equal(result.success ? result.closing : null, undefined)
 })
 
-test('[db] no closing figure on a scheme refund, nor after one', { skip }, async (t) => {
+test('[db] a scheme refund that takes the last of its order is closed by its own rule; an ordinary refund after a scheme one is not closed', { skip }, async (t) => {
   const s = await scenario(t)
   const scheme = async (orderId: string) => {
     await s.db.salesOrder.update({ where: { id: orderId }, data: { euVatRegime: 'IOSS', euVatLineAccount: '200', euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { scheme: { schemePostingTaxType: 'ZERORATEDOUTPUT' } } } })
@@ -348,7 +348,8 @@ test('[db] no closing figure on a scheme refund, nor after one', { skip }, async
   const spec: OrderSpec = { lines: lines(L2499, 2), total: '49.98', tax: '8.32' }
   const once = await s.order(spec)
   await scheme(once.id)
-  assert.equal(await refundUnder(once.id, all(once), true), undefined)
+  // The scheme refund freezes what is left of the order, and its credit note totals it (tests/db/refund-scheme-closing.test.ts).
+  assert.deepEqual(await refundUnder(once.id, all(once), true), { grossForeign: 49.98, adjustmentForeign: -0.01 })
   const after = await s.order(spec)
   await scheme(after.id)
   const [first, second] = all(after)
