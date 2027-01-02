@@ -1,4 +1,5 @@
 import type { BulkRetryConfirmation } from '@/lib/typed-confirmation'
+import type { RecordLink } from '@/lib/domain/sync/record-links'
 import type { IntegrationConnectionTestState } from '@/lib/integration-connection-test-gate'
 import type { MissingTaxRatePreviewResult } from '@/lib/tax/generate-missing-tax-rates'
 
@@ -43,6 +44,8 @@ export type AccountingTaxCodeRow = {
 }
 
 export type AccountingSyncLogRow = {
+  /** The record the row is about, by its number, for display. */
+  record?: RecordLink | null
   id: string
   type: string
   status: string
@@ -287,6 +290,7 @@ const ACCOUNTING_CONNECTOR_FACTORIES: {
         abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall,
         syncedAt: row.syncedAt,
         createdAt: row.createdAt,
+        record: row.record,
       }))
     },
     async triggerSync() {

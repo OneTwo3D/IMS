@@ -1,6 +1,9 @@
 import { AccessDenied } from '@/components/auth/access-denied'
 import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
+import Link from 'next/link'
+import { db } from '@/lib/db'
+import { loadRecordLinks, recordKey } from '@/lib/domain/sync/record-links'
 import { AlertTriangle, FileText, Mail, PackageX, Repeat2, ShieldAlert, Truck } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { getReturnConditionCheckStatus, getSetting } from '@/app/actions/settings'
@@ -58,6 +61,8 @@ export default async function SalesSettingsPage() {
     getRecentInvoicePdfTokenSecurityEvents(5),
   ])
   const tz = await getDisplayTimeZone()
+  // The events name their order by its stored id; show the order number.
+  const securityOrderNames = await loadRecordLinks(db, recentInvoicePdfTokenSecurityEvents.map((event) => ({ type: 'SalesOrder', id: event.orderId })))
 
   let carriers: string[] = []
   try { carriers = carriersJson ? JSON.parse(carriersJson) : [] } catch { /* empty */ }
@@ -192,7 +197,11 @@ export default async function SalesSettingsPage() {
             {recentInvoicePdfTokenSecurityEvents.map((event) => (
               <div key={event.orderId} className="rounded-md border p-3">
                 <div className="flex items-center justify-between gap-3">
-                  <p className="text-sm font-medium">Sales order {event.orderId}</p>
+                  <p className="text-sm font-medium">
+                    <Link className="underline underline-offset-2" href={`/sales/${event.orderId}`}>
+                      {securityOrderNames[recordKey('SalesOrder', event.orderId)]?.label ?? `Sales order ${event.orderId}`}
+                    </Link>
+                  </p>
                   <span className="text-xs font-medium text-destructive">{event.eventCount} warning{event.eventCount === 1 ? '' : 's'}</span>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">

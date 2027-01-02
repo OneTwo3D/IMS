@@ -10,6 +10,7 @@ import {
 } from '@/lib/connectors/accounting-registry'
 import { accountMappingRuleKeys, validateAccountingAccountMapping } from '@/app/(dashboard)/sync/accounting-settings-fields'
 import { db } from '@/lib/db'
+import type { RecordLink } from '@/lib/domain/sync/record-links'
 import {
   lockIntegrationPluginSelection,
   readLockedPluginSelection,
@@ -109,6 +110,8 @@ export type AccountingSyncLogRow = {
   abandonedBeforeRemoteCall: boolean | null
   syncedAt: string | null
   createdAt: string
+  /** The record the row is about, by its number, for display. */
+  record?: RecordLink | null
 }
 
 export type AccountingConnectorSettings = Record<string, string>

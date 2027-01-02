@@ -6,6 +6,15 @@ Replays always re-attempt the **original** work: payloads and idempotency keys a
 
 **Preserving the key is not the same as being protected by it.** The compare-and-set stops *IMS* double-applying; whether the *remote system* deduplicates the re-post is the remote system's rule, and for Xero the key survives only 6 minutes — far less than any row spends in this inbox. Before replaying an accounting outbox row, check the ledger for the document: see [Retrying is not protected by idempotency](xero-sync.md#retrying-is-not-protected-by-idempotency--check-xero-first).
 
+## Finding things on the page
+
+- `lib/domain/sync/exception-sections.ts` is the one list of section names, one-line help, anchors and summary counts. The page headings, the contents list and the `/sync` banner read it, so a new summary count must be listed there (the type check fails otherwise). The names in the table below describe the underlying source; the screen uses the registry titles.
+- The contents list ("What needs attention") shows each non-empty section with its count and jumps to it.
+- The filters are the URL parameters `type` (a section anchor), `connector` and `q`. They only hide loaded rows (`lib/domain/sync/exception-filter.ts`): a server-paged section is narrowed on its current page only, and the hand-posting claims list keeps its own search.
+- Each row action has its own pending state, shows its result on the row (a polite live region) and raises a toast naming the record. Permissions, step-up authentication and what the actions do are unchanged.
+- Record references are resolved to links by `lib/domain/sync/record-links.ts`; a reference that cannot be resolved is shown as text.
+- Assigning, snoozing and bulk actions are not available.
+
 ## Sections
 
 | Section | Source of truth | What it means | Replay |

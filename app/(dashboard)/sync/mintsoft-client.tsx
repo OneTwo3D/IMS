@@ -1228,7 +1228,9 @@ export function MintsoftClient({ data, configured }: Props) {
                     <div className="text-xs text-muted-foreground">{item.reference ?? 'No order reference'}</div>
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">
-                    {item.orderNumber ?? item.externalOrderNumber ?? 'Unmatched'}
+                    {item.orderId
+                      ? <Link className="underline underline-offset-2" href={`/sales/${item.orderId}`}>{item.orderNumber ?? item.externalOrderNumber ?? 'Open order'}</Link>
+                      : item.orderNumber ?? item.externalOrderNumber ?? 'Unmatched'}
                   </TableCell>
                   <TableCell>
                     {item.productId && item.sku ? (
