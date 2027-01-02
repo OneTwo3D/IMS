@@ -230,3 +230,12 @@ test('a credit note IMS makes is attached when stored, publishing off or on; wit
   imsMakesCreditNote = false
   assert.equal((await build('r1')).attachments, undefined, 'switch off: only while documents are published')
 })
+
+test('a refunded import fee is named by its kind, returned or refunded in price only: in English with the language switch off', async () => {
+  const fee = (id: string) => ({ id, description: 'Shop fee text', customerDescription: null, sku: null, wclcFeeKind: id === 'f1' ? 'uhf' : 'duty_fee' })
+  reset(); order = { ...order, lines: [fee('f1'), fee('f2')] }
+  refund('r1', { lines: [{ salesOrderLineId: 'f1', qty: 1, lineKind: 'sale' }, { salesOrderLineId: 'f2', qty: 0, lineKind: 'sale' }] })
+  assert.match(plain((await build('r1')).text), /1 × EU customs fee\n\nREFUND RELATING TO\n\n- Import duty\n/)
+  settings.customer_language_enabled = 'true'
+  assert.match(plain((await build('r1')).text), /1 × EU-Zollgebühr[\s\S]*- Einfuhrzoll\n/)
+})

@@ -50,6 +50,12 @@ export function namedFeeKind(kind: string | null | undefined): WclcFeeKind | und
   return kind && Object.hasOwn(FEE_NAME_KEYS, kind) ? (kind as WclcFeeKind) : undefined
 }
 
+/** The message that names a landed-cost fee, for the documents and the order e-mails alike; undefined where the line keeps its own text. */
+export function feeNameKey(kind: string | null | undefined): MessageKey | undefined {
+  const named = namedFeeKind(kind)
+  return named && FEE_NAME_KEYS[named]
+}
+
 export type CustomerDocumentInput = {
   kind: 'invoice' | 'credit-note'
   language: string | null | undefined
@@ -167,9 +173,9 @@ export function buildCustomerDocument(input: CustomerDocumentInput): CustomerDoc
   const chargesLabel = withEnglish(input.lines.some((line) => line.kind === 'import-fee') ? 'doc.line.import-vat' : 'doc.line.import-charges')
   const rows = input.lines.map((line) => {
     const kind = line.kind ?? 'item'
-    const feeKind = namedFeeKind(line.feeKind)
+    const feeName = feeNameKey(line.feeKind)
     const description = kind === 'item' || kind === 'import-fee'
-      ? feeKind ? withEnglish(FEE_NAME_KEYS[feeKind]) : `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
+      ? feeName ? withEnglish(feeName) : `${clean(line.description)}${clean(line.sku) ? ` (${clean(line.sku)})` : ''}`
       : kind === 'import-charges' ? chargesLabel : t(`doc.line.${kind}`)
     return [
       description,
