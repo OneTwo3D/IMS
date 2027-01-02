@@ -106,6 +106,7 @@ export default async function InventoryAgingPage({ searchParams }: { searchParam
       reportKey="inventory-aging"
       filters={filtersForUi}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.productId}:${row.productName}:${row.warehouseId}:${row.source}:${row.bucket}`}

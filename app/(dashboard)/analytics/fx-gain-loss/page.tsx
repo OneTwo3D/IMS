@@ -33,6 +33,7 @@ export default async function FxGainLossAnalyticsPage({ searchParams }: Props) {
       reportKey="fx-gain-loss"
       baseCurrency={baseCurrency}
       filters={financeAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.side}:${row.settlementId}`}

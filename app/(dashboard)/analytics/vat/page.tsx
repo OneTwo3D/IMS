@@ -30,6 +30,7 @@ export default async function VatAnalyticsPage({ searchParams }: Props) {
       reportKey="vat"
       baseCurrency={baseCurrency}
       filters={financeAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.side}:${row.taxRateId ?? 'none'}:${row.jurisdiction}:${row.reportingCategory ?? 'none'}:${index}`}

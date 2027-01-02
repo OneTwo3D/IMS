@@ -32,6 +32,7 @@ export default async function OpenPurchaseOrdersAnalyticsPage({ searchParams }: 
       reportKey="open-pos"
       baseCurrency={baseCurrency}
       filters={purchasingAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.poId}

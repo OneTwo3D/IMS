@@ -33,6 +33,7 @@ export default async function ArAgingAnalyticsPage({ searchParams }: Props) {
       reportKey="ar-aging"
       baseCurrency={baseCurrency}
       filters={financeAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.partyId ?? row.partyName}:${index}`}

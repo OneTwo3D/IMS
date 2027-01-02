@@ -87,6 +87,7 @@ export default async function InventoryTurnoverPage({ searchParams }: { searchPa
       reportKey="inventory-turnover"
       filters={inventoryCostingFiltersForUi({ ...filters, groupBy: report.groupBy })}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.groupKey}

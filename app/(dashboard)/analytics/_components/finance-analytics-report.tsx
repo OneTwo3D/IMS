@@ -10,6 +10,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportDatePresets, ReportWindowChip, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
@@ -17,6 +18,8 @@ import { appendParams, currentParams, toneClass, type SummaryTone } from './repo
 import { reportCell, reportFooter, reportSummaryValue, type ReportBaseCurrency, type ReportMoneyColumn, type ReportMoneySummaryItem } from './report-money'
 
 export type FinanceAnalyticsReportKey = 'vat' | 'ar-aging' | 'ap-aging' | 'fx-gain-loss' | 'currency-summary' | 'grir'
+
+const AS_OF_REPORTS: ReadonlySet<FinanceAnalyticsReportKey> = new Set(['ar-aging', 'ap-aging', 'grir'])
 
 export type FinanceAnalyticsFilterValues = {
   dateFrom?: string
@@ -56,6 +59,8 @@ type FinanceAnalyticsReportPageProps<Row> = {
   /** Needed by every page with a `money` column or summary. */
   baseCurrency?: ReportBaseCurrency
   notices?: string[]
+  /** The window the report used: fills the date inputs, the chip under the title and the CSV link. */
+  resolved: ResolvedReportWindow
   showAgingBuckets?: boolean
   showReportingCategory?: boolean
 }
@@ -72,11 +77,14 @@ export function FinanceAnalyticsReportPage<Row>({
   summary,
   baseCurrency,
   notices = [],
+  resolved,
   showAgingBuckets = false,
   showReportingCategory = false,
 }: FinanceAnalyticsReportPageProps<Row>) {
+  // The balances are struck as of the end date; the start date plays no part in them, so they offer one date only.
+  const dateMode = AS_OF_REPORTS.has(reportKey) ? 'as-of' : 'range'
   const params = currentParams(filters)
-  const csvHref = `/api/export/finance-analytics?${appendParams(params, { report: reportKey })}`
+  const csvHref = `/api/export/finance-analytics?${appendParams(params, { report: reportKey, dateFrom: dateMode === 'range' ? resolved.dateFrom ?? undefined : undefined, dateTo: resolved.dateTo ?? undefined })}`
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
@@ -86,6 +94,7 @@ export function FinanceAnalyticsReportPage<Row>({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
+          <ReportWindowChip resolved={resolved} mode={dateMode} />
         </div>
         <ExportLink href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
@@ -106,14 +115,17 @@ export function FinanceAnalyticsReportPage<Row>({
 
       <form className="rounded-md border bg-muted/20 p-3">
         <input type="hidden" name="page" value="1" />
+        {dateMode === 'range' && <ReportDatePresets params={params} resolved={resolved} />}
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
+          {dateMode === 'range' && (
+            <div className="space-y-1.5">
+              <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
+              <Input key={resolved.dateFrom ?? ''} id="dateFrom" name="dateFrom" type="date" defaultValue={resolved.dateFrom ?? ''} className="h-9" />
+            </div>
+          )}
           <div className="space-y-1.5">
-            <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
-            <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
-            <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
+            <Label htmlFor="dateTo">{dateMode === 'as-of' ? 'As of' : 'To'} ({BUSINESS_DAY_ZONE_LABEL})</Label>
+            <Input key={resolved.dateTo ?? ''} id="dateTo" name="dateTo" type="date" defaultValue={resolved.dateTo ?? ''} className="h-9" />
           </div>
           {showAgingBuckets && (
             <>

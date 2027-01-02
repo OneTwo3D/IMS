@@ -81,6 +81,7 @@ export default async function LandedCostPage({ searchParams }: { searchParams: P
       reportKey="landed-cost"
       filters={inventoryCostingFiltersForUi(filters)}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.poId}:${row.productId}:${index}`}

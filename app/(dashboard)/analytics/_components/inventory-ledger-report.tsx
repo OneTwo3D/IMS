@@ -7,9 +7,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { PageInfo, StockPositionFilterOptions } from '@/lib/domain/inventory/stock-position-reports'
+import { inventoryLedgerWindow } from '@/lib/domain/inventory/inventory-ledger-reports'
 import { COMBOBOX_THRESHOLD } from '@/lib/ui/select-policy'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportDatePresets, ReportWindowChip, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
@@ -78,8 +80,9 @@ export function InventoryLedgerReportPage<Row>({
   showMovementType = false,
   showMinValue = false,
 }: InventoryLedgerReportPageProps<Row>) {
+  const resolved = inventoryLedgerWindow(filters)
   const params = currentParams(filters)
-  const csvHref = reportCsvHref('/api/export/inventory-ledger', params, { report: reportKey })
+  const csvHref = reportCsvHref('/api/export/inventory-ledger', params, { report: reportKey, dateFrom: resolved.dateFrom ?? undefined, dateTo: resolved.dateTo ?? undefined })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
   const statuses = statusOptions(statusKind)
@@ -90,6 +93,7 @@ export function InventoryLedgerReportPage<Row>({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
+          <ReportWindowChip resolved={resolved} />
         </div>
         <a href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
@@ -110,14 +114,15 @@ export function InventoryLedgerReportPage<Row>({
 
       <form className="rounded-md border bg-muted/20 p-3">
         <input type="hidden" name="page" value="1" />
+        <ReportDatePresets params={params} resolved={resolved} />
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           <div className="space-y-1.5">
             <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
-            <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
+            <Input key={resolved.dateFrom ?? ''} id="dateFrom" name="dateFrom" type="date" defaultValue={resolved.dateFrom ?? ''} className="h-9" />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
-            <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
+            <Input key={resolved.dateTo ?? ''} id="dateTo" name="dateTo" type="date" defaultValue={resolved.dateTo ?? ''} className="h-9" />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="warehouseId">Warehouse</Label>

@@ -29,6 +29,7 @@ export default async function LeadTimeAnalyticsPage({ searchParams }: Props) {
       description="Observed receipt lead-time distribution per supplier and SKU, including P50/P95 values used to tune replenishment planning."
       reportKey="lead-times"
       filters={purchasingAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.supplierId}:${row.productId}`}

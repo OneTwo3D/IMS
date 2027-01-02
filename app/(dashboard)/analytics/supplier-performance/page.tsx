@@ -30,6 +30,7 @@ export default async function SupplierPerformanceAnalyticsPage({ searchParams }:
       description="Supplier delivery reliability, quantity variance, return rate, lead time, and RFQ response indicators."
       reportKey="supplier-performance"
       filters={purchasingAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.supplierId}

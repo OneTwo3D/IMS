@@ -60,6 +60,7 @@ export default async function ReturnsAnalyticsPage({ searchParams }: { searchPar
       reportKey="returns"
       baseCurrency={baseCurrency}
       filters={salesAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.productId ?? row.sku}:${row.customerName}:${row.reason}:${index}`}

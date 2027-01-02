@@ -45,6 +45,7 @@ export default async function CustomerAnalyticsPage({ searchParams }: { searchPa
       reportKey="customers"
       baseCurrency={baseCurrency}
       filters={salesAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => row.customerId ?? `${row.customerName}:${row.customerEmail ?? ''}:${index}`}

@@ -12,6 +12,7 @@ import type { PageInfo, StockPositionFilterOptions } from '@/lib/domain/inventor
 import { COMBOBOX_THRESHOLD } from '@/lib/ui/select-policy'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportDatePresets, ReportWindowChip, reportAsOfDay, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
@@ -38,6 +39,8 @@ type InventoryCostingReportPageProps<Row> = {
   columns: Array<InventoryCostingColumn<Row>>
   summary: Array<{ label: string; value: string; tone?: SummaryTone }>
   notices?: string[]
+  /** The window the report used: fills the date inputs, the chip under the title and the CSV link. */
+  resolved: ResolvedReportWindow
   dateMode: 'as-of' | 'period'
   showGroupBy?: boolean
   groupByOptions?: ReadonlyArray<{ value: InventoryCostingGroupBy; label: string }>
@@ -65,6 +68,7 @@ export function InventoryCostingReportPage<Row>({
   columns,
   summary,
   notices = [],
+  resolved,
   dateMode,
   showGroupBy = false,
   groupByOptions = COGS_GROUP_OPTIONS,
@@ -72,7 +76,7 @@ export function InventoryCostingReportPage<Row>({
   showIncludeZero = false,
 }: InventoryCostingReportPageProps<Row>) {
   const params = currentParams(filters)
-  const csvHref = reportCsvHref('/api/export/inventory-costing', params, { report: reportKey })
+  const csvHref = reportCsvHref('/api/export/inventory-costing', params, { report: reportKey, ...(dateMode === 'period' ? { dateFrom: resolved.dateFrom ?? undefined, dateTo: resolved.dateTo ?? undefined } : {}) })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
@@ -82,6 +86,7 @@ export function InventoryCostingReportPage<Row>({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
+          <ReportWindowChip resolved={resolved} mode={dateMode === 'as-of' ? 'as-of' : 'range'} />
         </div>
         <ExportLink href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
@@ -102,21 +107,22 @@ export function InventoryCostingReportPage<Row>({
 
       <form className="rounded-md border bg-muted/20 p-3">
         <input type="hidden" name="page" value="1" />
+        {dateMode === 'period' && <ReportDatePresets params={params} resolved={resolved} />}
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           {dateMode === 'as-of' ? (
             <div className="space-y-1.5">
               <Label htmlFor="asOf">As of ({BUSINESS_DAY_ZONE_LABEL})</Label>
-              <Input id="asOf" name="asOf" type="date" defaultValue={filters.asOf ?? ''} className="h-9" />
+              <Input key={reportAsOfDay(resolved)} id="asOf" name="asOf" type="date" defaultValue={reportAsOfDay(resolved)} className="h-9" />
             </div>
           ) : (
             <>
               <div className="space-y-1.5">
                 <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
-                <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
+                <Input key={resolved.dateFrom ?? ''} id="dateFrom" name="dateFrom" type="date" defaultValue={resolved.dateFrom ?? ''} className="h-9" />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
-                <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
+                <Input key={resolved.dateTo ?? ''} id="dateTo" name="dateTo" type="date" defaultValue={resolved.dateTo ?? ''} className="h-9" />
               </div>
             </>
           )}

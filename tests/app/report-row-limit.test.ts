@@ -61,6 +61,7 @@ test('a sales report that hit the limit renders an alert, dashes and "not comput
       title: 'Sales Analytics',
       description: 'd',
       reportKey: 'sales',
+      resolved: {},
       filters: {},
       pageInfo: report.pageInfo,
       rows: report.rows,
@@ -83,7 +84,7 @@ test('a normal empty report still says "No rows" and shows its figures', async (
   const { SalesAnalyticsReportPage } = await import('@/app/(dashboard)/analytics/_components/sales-analytics-report')
   const html = renderToStaticMarkup(
     React.createElement(SalesAnalyticsReportPage<{ key: string }>, {
-      title: 'Sales Analytics', description: 'd', reportKey: 'sales', filters: {},
+      title: 'Sales Analytics', description: 'd', reportKey: 'sales', filters: {}, resolved: {},
       pageInfo: { page: 1, pageSize: 100, totalRows: 0, totalPages: 1, hasNextPage: false, hasPreviousPage: false },
       rows: [], rowKey: (r) => r.key, columns: [{ key: 'k', label: 'K', render: (r) => r.key }],
       summary: [{ label: 'Invoiced revenue', value: '0.00' }], notices: ['Rounded to 2 dp.'],
@@ -121,7 +122,7 @@ test('a not-computed inventory-costing report (COGS, turnover) shows dashes in f
   const { InventoryCostingReportPage } = await import('@/app/(dashboard)/analytics/_components/inventory-costing-report')
   const render = (notices: string[]) => renderToStaticMarkup(
     React.createElement(InventoryCostingReportPage<{ key: string }>, {
-      title: 'COGS', description: 'd', reportKey: 'cogs', filters: {},
+      title: 'COGS', description: 'd', reportKey: 'cogs', filters: {}, resolved: {},
       filterOptions: { warehouses: [], categories: [], suppliers: [], productTypes: [] } as never,
       pageInfo: { page: 1, pageSize: 100, totalRows: 0, totalPages: 1, hasNextPage: false, hasPreviousPage: false },
       rows: [], rowKey: (r) => r.key, dateMode: 'period', notices,

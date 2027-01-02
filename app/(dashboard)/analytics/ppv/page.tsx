@@ -33,6 +33,7 @@ export default async function PurchasePriceVarianceAnalyticsPage({ searchParams 
       reportKey="ppv"
       baseCurrency={baseCurrency}
       filters={purchasingAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.supplierId}:${row.productId}:${row.poReference}:${index}`}

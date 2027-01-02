@@ -39,6 +39,7 @@ export default async function MarginAnalyticsPage({ searchParams }: { searchPara
       reportKey="margin"
       baseCurrency={baseCurrency}
       filters={salesAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => row.productId ?? `${row.sku}:${index}`}
