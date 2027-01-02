@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { quickEntries } from '../../components/layout/nav-model.ts'
 import { hasPermission, ROLES } from '../../lib/permissions.ts'
-import { buildPalette, enterTarget } from '../../lib/shell/search-palette.ts'
+import { buildPalette, enterAction, enterTarget, queuedEnterTarget } from '../../lib/shell/search-palette.ts'
 import { isSearchShortcut, type ShortcutContext, type ShortcutKey } from '../../lib/shell/search-shortcut.ts'
 import type { SearchGroup } from '../../lib/shell/global-search.ts'
 
@@ -49,6 +49,49 @@ test('Enter opens the exact record; without one, the list; without records, the 
   assert.equal(enterTarget(buildPalette([], entries, 'new purchase'), 'new purchase'), '/purchase-orders?create=1')
   assert.equal(enterTarget(buildPalette([], entries, ''), ''), null)
   assert.equal(enterTarget(buildPalette([], entries, 'qqqq'), 'qqqq'), null)
+})
+
+const press = (query: string, over: Partial<Parameters<typeof enterAction>[0]> = {}) =>
+  enterAction({ selected: undefined, query, entries, palette: buildPalette([], entries, query), loading: true, error: null, ...over })
+const newPurchaseOrder = { type: 'open', href: '/purchase-orders?create=1' }
+
+test('while loading, an entry named in full opens at once', () => {
+  assert.deepEqual(press('new purchase order'), newPurchaseOrder)
+  assert.deepEqual(press('  New Purchase ORDER '), newPurchaseOrder)
+  // Two entries share this label: the first listed.
+  assert.deepEqual(press('stock counts'), { type: 'open', href: '/stock-control/stock-counts' })
+})
+
+test('while loading, a partial match waits, then the exact record wins', () => {
+  assert.deepEqual(press('new purch'), { type: 'wait' })
+  assert.equal(queuedEnterTarget({ q: 'new purch', groups: [] }, entries, 'new purch'), '/purchase-orders?create=1')
+  assert.equal(queuedEnterTarget({ q: 'new purch', groups }, entries, 'new purch'), '/inventory/p1')
+})
+
+test('while loading, the entry moved to with the arrow keys opens at once', () => {
+  const [selected] = buildPalette([], entries, 'new purch')[0].options
+  assert.deepEqual(press('new purch', { selected }), newPurchaseOrder)
+})
+
+test('a scanned barcode waits for the answer and opens its record', () => {
+  assert.deepEqual(press('5012345678900'), { type: 'wait' })
+  assert.equal(queuedEnterTarget({ q: '5012345678900', groups }, entries, '5012345678900'), '/inventory/p1')
+})
+
+test('a failed or rate-limited search opens nothing for a waiting Enter', () => {
+  for (const error of ['failed', 'busy', 'expired'] as const) {
+    for (const q of ['new purch', '5012345678900']) assert.equal(queuedEnterTarget({ q, groups: [], error }, entries, q), null, `${error} ${q}`)
+  }
+})
+
+test('after a failed search Enter retries, but an entry named in full still opens', () => {
+  assert.deepEqual(press('new purch', { loading: false, error: 'failed' }), { type: 'retry' })
+  assert.deepEqual(press('new purch', { loading: false, error: 'expired' }), { type: 'none' })
+  assert.deepEqual(press('new purchase order', { loading: false, error: 'busy' }), newPurchaseOrder)
+})
+
+test('once answered, a record comes before an entry named in full', () => {
+  assert.deepEqual(press('new purchase order', { loading: false, palette: buildPalette(groups, entries, 'new purchase order') }), { type: 'open', href: '/inventory/p1' })
 })
 
 test('an empty box offers the actions; each record group ends with "See all"', () => {
