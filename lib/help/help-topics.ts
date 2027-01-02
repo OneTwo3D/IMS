@@ -1,6 +1,7 @@
 /**
  * Where each screen's help link goes. One list, so that a test can check every link against the help documents.
  * `doc` is a file name in help-docs/ without `.md`, `anchor` a heading in it, and `topic` the name in "Help: ...".
+ * A connector's own screens keep their targets beside the connector (see the boundary check).
  * Browser-safe: its one runtime import is the (browser-safe) list of exception inbox sections.
  */
 import { exceptionSection, type ExceptionSectionId } from '@/lib/domain/sync/exception-sections'
@@ -29,8 +30,6 @@ export const HELP_TOPICS = {
   integrations: to('troubleshooting', 'integrations', 'Integrations'),
   woocommerce: to('woocommerce', undefined, 'WooCommerce'),
   xero: to('xero-sync', undefined, 'Xero'),
-  mintsoft: to('warehouse', undefined, 'Mintsoft'),
-  mintsoftSuppliers: to('warehouse', 'purchase-orders-transfers-and-booking-in', 'Mintsoft suppliers'),
   paymentMatching: to('xero-sync', 'payment-matching-sync--payment-matching', 'Payment matching'),
   eventTimeline: to('troubleshooting', 'event-timeline', 'Event timeline'),
   exceptionInbox: to('troubleshooting', 'sync-exceptions-the-exception-inbox', 'Sync exceptions'),
@@ -47,6 +46,7 @@ export const EXCEPTION_SECTION_HELP: Record<ExceptionSectionId, SectionTarget> =
   'nightly-check': at('settings', 'invariant-check-and-other-alerts'),
   'refund-delete-tasks': at('sales', 'deleting-a-refund-recorded-in-error'),
   'shop-refund-tasks': at('sales', 'a-refund-you-record-in-ims-on-a-woocommerce-order-refund-in-woocommerce'),
+  // wms-connector-boundary-ok: 2027-01-02: a real heading anchor in help-docs/warehouse.md, which a test checks
   'wms-operator-tasks': at('warehouse', 'raise-a-warehouse-query-a-query-in-mintsoft'),
   'scanned-return-tasks': at('stock-control', 'returns-on-the-handheld-scanner'),
   'refused-actions': INBOX,

@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { remarkHeadingIds } from '@/lib/help/heading-slug'
 import type { HelpDoc } from '@/app/actions/help'
@@ -31,11 +32,12 @@ function HelpMarkdownLink({ href, children, node, ...props }: HelpMarkdownLinkPr
 }
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-function HelpMarkdownTable({ node, ...props }: ComponentPropsWithoutRef<'table'> & { node?: unknown }) {
-  // A wide table scrolls inside its own labelled region, not the whole page; it takes focus so a keyboard can scroll it.
+function HelpMarkdownTable({ node, 'aria-label': label, ...props }: ComponentPropsWithoutRef<'table'> & { node?: unknown }) {
+  // A wide table scrolls inside its own named group (not a landmark), not the whole page; it takes focus so a
+  // keyboard can scroll it. The name comes from remarkHeadingIds.
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
-    <div role="region" aria-label="Table" tabIndex={0} className="overflow-x-auto">
+    <div role="group" aria-label={label} tabIndex={0} className="overflow-x-auto">
       <table {...props} />
     </div>
   )
@@ -75,9 +77,11 @@ export function HelpClient({ doc, allDocs }: Props) {
     <div className="flex flex-col gap-4 max-w-6xl md:flex-row md:gap-6">
       {/* Below md the list is a closed disclosure above the article, so the article keeps the full width. */}
       {/* Keyed by document, so that choosing one closes the list again. */}
-      <details key={doc.slug} className="rounded-md border md:hidden">
+      <details key={doc.slug} className="group rounded-md border md:hidden">
         <summary className="flex min-h-10 cursor-pointer items-center gap-2 px-3 py-2 text-sm font-medium">
           <span className="text-muted-foreground">Documentation:</span> {allDocs.find((d) => d.slug === doc.slug)?.title ?? doc.title}
+          {/* The flex layout removes the browser's own marker, so this shows that the list opens. */}
+          <ChevronDown aria-hidden="true" className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
         </summary>
         <nav aria-label="Documentation" className="border-t p-1">
           <DocLinks allDocs={allDocs} pathname={pathname} />

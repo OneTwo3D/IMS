@@ -1,7 +1,7 @@
 'use client'
 
 import { HelpLink } from '@/components/help/help-link'
-import { HELP_TOPICS } from '@/lib/help/help-topics'
+import { MINTSOFT_HELP } from '@/lib/connectors/mintsoft/help-topics'
 import { useEffect, useRef, useState, useTransition } from 'react'
 import { SYNC_SECTIONS } from '@/lib/domain/needs-attention/sync-sections'
 import { useResyncedState } from '@/lib/react/use-render-sync'
@@ -711,7 +711,7 @@ export function MintsoftClient({ data, configured }: Props) {
               Configure Mintsoft credentials, resolve callback order lookup, and run Mintsoft warehouse and product verification from one place.
             </p>
           </div>
-          <HelpLink target={HELP_TOPICS.mintsoft} className="ml-auto" />
+          <HelpLink target={MINTSOFT_HELP.panel} className="ml-auto" />
           <Button type="button" variant="outline" onClick={() => handleConnectionDialogOpenChange(true)} disabled={isPending}>
             <Settings2 className="mr-2 h-4 w-4" />
             Edit Connection

@@ -9,6 +9,7 @@ import remarkGfm from 'remark-gfm'
 
 import { HelpClient } from '@/app/(dashboard)/help/[slug]/help-client'
 import { HelpLink } from '@/components/help/help-link'
+import { MINTSOFT_HELP } from '@/lib/connectors/mintsoft/help-topics'
 import { EXCEPTION_SECTIONS } from '@/lib/domain/sync/exception-sections'
 import { headingSlug, remarkHeadingIds } from '@/lib/help/heading-slug'
 import { EXCEPTION_SECTION_HELP, HELP_TOPICS, helpHref, sectionHelp } from '@/lib/help/help-topics'
@@ -56,6 +57,7 @@ test('a heading anchor is the text in lower case with hyphens, and a repeat is n
 
 test('every help link of a screen points to a served document and an existing heading', () => {
   for (const [key, target] of Object.entries(HELP_TOPICS)) assertTarget(target.doc, target.anchor, `HELP_TOPICS.${key}`)
+  for (const [key, target] of Object.entries(MINTSOFT_HELP)) assertTarget(target.doc, 'anchor' in target ? target.anchor : undefined, `MINTSOFT_HELP.${key}`)
   for (const [id, target] of Object.entries(EXCEPTION_SECTION_HELP)) assertTarget(target.doc, target.anchor, `exception section ${id}`)
 })
 
@@ -88,6 +90,9 @@ test('every listed help topic is on a screen', () => {
   for (const key of Object.keys(HELP_TOPICS)) {
     assert.match(text, new RegExp(`HELP_TOPICS\\.${key}\\b`), `HELP_TOPICS.${key} is not used`)
   }
+  for (const key of Object.keys(MINTSOFT_HELP)) {
+    assert.match(text, new RegExp(`MINTSOFT_HELP\\.${key}\\b`), `MINTSOFT_HELP.${key} is not used`)
+  }
 })
 
 test('every section of the exception inbox shows a help link', () => {
@@ -111,11 +116,14 @@ test('the help link is named after its topic and opens beside the screen', () =>
 
 test('on a narrow screen the document list is a closed disclosure above the article', () => {
   const docs = [{ slug: 'sales', title: 'Sales Orders' }, { slug: 'returns', title: 'Returns (RMA)' }]
-  const html = renderToStaticMarkup(createElement(HelpClient, { doc: { ...docs[0], content: '# Sales Orders\n\n| a |\n|---|\n| b |\n' }, allDocs: docs }))
+  const html = renderToStaticMarkup(createElement(HelpClient, { doc: { ...docs[0], content: '# Sales Orders\n\n| a |\n|---|\n| b |\n\ntext\n\n| c |\n|---|\n| d |\n\n## Statuses\n\n| e |\n|---|\n| f |\n' }, allDocs: docs }))
   assert.match(html, /<div class="flex flex-col [^"]*md:flex-row/)
-  assert.match(html, /<details class="[^"]*md:hidden"><summary[^>]*>.*Documentation:.*Sales Orders<\/summary>/)
+  assert.match(html, /<details class="[^"]*md:hidden"><summary[^>]*>.*Documentation:.*Sales Orders<svg[^>]*group-open:rotate-180" aria-hidden="true">.*<\/svg><\/summary>/)
   assert.match(html, /<nav aria-label="Documentation" class="hidden [^"]*md:block"/)
-  assert.match(html, /<div role="region" aria-label="Table" tabindex="0" class="overflow-x-auto"><table>/)
+  assert.match(html, /<details class="group /)
+  const tables = [...html.matchAll(/<div role="group" aria-label="([^"]*)" tabindex="0" class="overflow-x-auto"><table>/g)].map((m) => m[1])
+  assert.deepEqual(tables, ['Table: Sales Orders', 'Table: Sales Orders (2)', 'Table: Statuses'])
+  assert.doesNotMatch(html, /role="region"/)
   assert.match(html, /<h1 id="sales-orders">/)
 })
 

@@ -10,18 +10,36 @@ export function headingSlug(text: string): string {
 
 type Node = { type: string; value?: string; children?: Node[]; data?: { hProperties?: Record<string, unknown> } }
 
-const textOf = (node: Node): string => node.value ?? (node.children ?? []).map(textOf).join('')
+const textOf = (node: Node): string =>
+  // wms-connector-boundary-ok: 2027-01-02: joins the text of a parsed document node at run time; there is no literal here, so it cannot spell a connector id
+  node.value ?? (node.children ?? []).map(textOf).join('')
 
-/** A remark plugin that gives every heading its anchor. A repeated heading gets -1, -2 and so on. */
+/**
+ * A remark plugin that gives every heading its anchor (a repeated heading gets -1, -2 and so on) and every table
+ * a name of its own, taken from the heading above it.
+ */
 export function remarkHeadingIds() {
   return (tree: Node) => {
     const seen = new Map<string, number>()
+    const tables = new Map<string, number>()
+    let heading = ''
+    const annotate = (node: Node, properties: Record<string, unknown>) => {
+      node.data = { ...node.data, hProperties: { ...node.data?.hProperties, ...properties } }
+    }
     const walk = (node: Node) => {
       if (node.type === 'heading') {
-        const base = headingSlug(textOf(node))
+        heading = textOf(node).trim()
+        const base = headingSlug(heading)
         const count = seen.get(base) ?? 0
         seen.set(base, count + 1)
-        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, id: count ? `${base}-${count}` : base } }
+        annotate(node, { id: count ? `${base}-${count}` : base })
+        return
+      }
+      if (node.type === 'table') {
+        const name = heading ? `Table: ${heading}` : 'Table'
+        const count = (tables.get(name) ?? 0) + 1
+        tables.set(name, count)
+        annotate(node, { 'aria-label': count > 1 ? `${name} (${count})` : name })
         return
       }
       node.children?.forEach(walk)
