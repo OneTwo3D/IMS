@@ -118,6 +118,8 @@ export function CustomerCombobox({ id, selectedLabel, selectedId, onSelect }: Pr
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseEnter={() => setActive(index)}
                 onClick={() => choose(customer)}
+                // The keyboard is handled on the input, which keeps the focus; this is for a reader that moves onto the option.
+                onKeyDown={(event) => { if (event.key === 'Enter') choose(customer) }}
               >
                 <span className="block font-medium">{customer.fullName}{customer.company ? ` (${customer.company})` : ''}</span>
                 <span className="block text-xs text-muted-foreground">{customerDetailLine(customer)}</span>
