@@ -261,7 +261,7 @@ export function SupplierCreditNotesCard({
       <ConfirmDialog
         open={postQuestion !== null}
         onOpenChange={(o) => { if (!o) setPostQuestion(null) }}
-        title="Post this credit note?"
+        title="This credit is more than expected"
         description={postQuestion && <p>{postQuestion.text}</p>}
         confirmLabel="Post anyway"
         pending={pending}

@@ -6793,7 +6793,7 @@ export async function postSupplierCreditNote(
           stillOverBilled: declined.stillOverBilled,
           error: `This draft credits ${cn.currency} ${Number(cn.amountForeign).toFixed(2)}, but the order is now billed for only ${cn.currency} ${declined.stillOverBilled.toFixed(2)} more than it keeps. `
             + 'If the bill was lowered for the returned goods, posting would credit them twice: use Recalculate on the draft instead. '
-            + 'Post anyway only if the supplier\'s credit is still right, for example because units received again are not billed yet.',
+            + 'Post anyway only if the supplier still owes this amount, for example because goods received since the return are not billed yet.',
         }
       }
       if (declined instanceof SupplierCreditNoteChangedWhilePosting) return { success: false, error: declined.message }
