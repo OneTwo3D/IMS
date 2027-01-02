@@ -3,6 +3,8 @@ import { db } from '@/lib/db'
 import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
+import { buildPurchaseOrderListWhere } from '@/lib/domain/lists/order-list-query'
+import { ORDER_EXPORT_ORDER_LIMIT, orderExportTooLargeMessage, purchaseExportFilter, purchaseFilterIsActive } from '@/lib/domain/lists/list-export'
 
 const HEADERS = [
   'orderKey',
@@ -50,7 +52,11 @@ export async function GET(req: NextRequest) {
   if (req.nextUrl.searchParams.get('template')) {
     return csvResponse(buildTemplateCsv(HEADERS, REQUIRED_HEADERS), 'purchase-orders-template.csv')
   }
+  // The list's filters, applied as the list does. None set: every order, as before.
+  const filter = purchaseExportFilter(req.nextUrl.searchParams)
+  const filtered = purchaseFilterIsActive(filter)
   const rows = await db.purchaseOrder.findMany({
+    ...(filtered ? { where: buildPurchaseOrderListWhere(filter) } : {}),
     orderBy: { createdAt: 'desc' },
     include: {
       supplier: { select: { name: true } },
@@ -69,8 +75,11 @@ export async function GET(req: NextRequest) {
         },
       },
     },
-    take: 5000,
+    take: filtered ? ORDER_EXPORT_ORDER_LIMIT + 1 : ORDER_EXPORT_ORDER_LIMIT,
   })
+  if (rows.length > ORDER_EXPORT_ORDER_LIMIT) {
+    return NextResponse.json({ error: orderExportTooLargeMessage('purchase') }, { status: 413 })
+  }
   const data: Record<string, unknown>[] = []
   for (const po of rows) {
     // The importer writes one non-vatable, BY_VALUE cost: only additional costs that are exactly that are exported (blank otherwise, and for a user who may not see costs).

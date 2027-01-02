@@ -9,6 +9,7 @@ import type { SupplierRow } from '@/app/actions/suppliers'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, PurchaseUnitRow } from '@/app/actions/settings'
 import { CsvBar } from '@/components/ui/csv-bar'
+import { purchaseListExport } from '@/lib/domain/lists/list-export'
 import { importPurchaseOrdersCsv } from '@/app/actions/import'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { PoListClient } from './po-list-client'
@@ -39,7 +40,9 @@ export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, 
   const [showFreight, setShowFreight] = useState(false)
   const router = useRouter()
   // The top-bar search's "New purchase order" (?create=1); read from the address so it also works when already here.
-  const openCreate = useSearchParams().get('create') === '1'
+  const address = useSearchParams()
+  const openCreate = address.get('create') === '1'
+  const csv = purchaseListExport(address)
 
   function closeCreate() {
     setShowCreate(false)
@@ -56,7 +59,7 @@ export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, 
     <div className="space-y-4">
       <div className="flex items-center justify-end gap-4">
         <div className="flex flex-wrap items-center gap-2">
-          <CsvBar exportUrl="/api/export/purchase-orders" templateUrl="/api/export/purchase-orders?template=1" importAction={importPurchaseOrdersCsv} />
+          <CsvBar exportUrl={csv.exportUrl} exportLabel={csv.filtered ? 'Export filtered CSV' : undefined} templateUrl="/api/export/purchase-orders?template=1" importAction={importPurchaseOrdersCsv} />
           <Button variant="outline" size="sm" onClick={() => setShowFreight(true)}>
             <Ship className="h-4 w-4 mr-1" />
             Landed Cost PO

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
-import { csvResponse, toCsv } from '@/lib/csv'
+import { csvReportResponse, toCsv } from '@/lib/csv'
 import {
   getLeadTimeReport,
   getOpenPurchaseOrdersReport,
@@ -66,31 +66,31 @@ export async function GET(req: NextRequest) {
       const report = await getOpenPurchaseOrdersReport({ ...filters, pageSize: PURCHASING_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['open-pos']), `open-pos-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['open-pos']), `open-pos-${date}.csv`)
     }
     case 'supplier-performance': {
       const report = await getSupplierPerformanceReport({ ...filters, pageSize: PURCHASING_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['supplier-performance']), `supplier-performance-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['supplier-performance']), `supplier-performance-${date}.csv`)
     }
     case 'ppv': {
       const report = await getPurchasePriceVarianceReport({ ...filters, pageSize: PURCHASING_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['ppv']), `ppv-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['ppv']), `ppv-${date}.csv`)
     }
     case 'spend': {
       const report = await getSpendReport({ ...filters, pageSize: PURCHASING_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['spend']), `spend-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['spend']), `spend-${date}.csv`)
     }
     case 'lead-times': {
       const report = await getLeadTimeReport({ ...filters, pageSize: PURCHASING_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['lead-times']), `lead-times-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['lead-times']), `lead-times-${date}.csv`)
     }
     default:
       return NextResponse.json({ error: 'Unknown purchasing analytics export type' }, { status: 400 })

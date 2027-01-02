@@ -4,6 +4,7 @@ import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
 import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { hasPermission } from '@/lib/permissions'
+import { customerSearchWhere } from '@/lib/domain/lists/directory-search'
 
 const HEADERS = ['customerId', 'firstName', 'lastName', 'email', 'phone', 'company', 'taxNumber', 'billing_line1', 'billing_line2', 'billing_city', 'billing_county', 'billing_postcode', 'billing_country', 'shipping_line1', 'shipping_line2', 'shipping_city', 'shipping_county', 'shipping_postcode', 'shipping_country', 'notes']
 const REQUIRED_HEADERS = ['firstName']
@@ -22,7 +23,10 @@ export async function GET(req: NextRequest) {
   const denied = personalDataExportDenied(session, req.url)
   if (denied) return denied
 
-  const rows = await db.customer.findMany({ where: { active: true }, orderBy: { lastName: 'asc' } })
+  // The list's search box. The list also leaves out archived records; the file, as ever, holds active customers only.
+  const search = req.nextUrl.searchParams.get('search')
+  const where = search?.trim() ? { active: true, archived: { not: true }, ...customerSearchWhere(search) } : { active: true }
+  const rows = await db.customer.findMany({ where, orderBy: { lastName: 'asc' } })
   const data = rows.map((r) => {
     const b = (r.billingAddress ?? {}) as Record<string, string>
     const s = (r.shippingAddress ?? {}) as Record<string, string>

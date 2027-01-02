@@ -4,6 +4,10 @@ import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
 import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { hasPermission } from '@/lib/permissions'
+import { buildSalesOrderListWhere } from '@/lib/domain/lists/order-list-query'
+import { ORDER_EXPORT_ORDER_LIMIT, orderExportTooLargeMessage, salesExportFilter, salesFilterIsActive } from '@/lib/domain/lists/list-export'
+import { resolveCustomFieldListFilter } from '@/lib/custom-fields/filter'
+import { loadActiveDefinitions } from '@/lib/custom-fields/values-service'
 
 const HEADERS = [
   'orderKey',
@@ -45,7 +49,17 @@ export async function GET(req: NextRequest) {
   const denied = personalDataExportDenied(session, req.url)
   if (denied) return denied
 
+  // The list's filters, read and applied as the list does. None set: every order, as before.
+  const params = req.nextUrl.searchParams
+  const filter = salesExportFilter(params)
+  if (params.get('cf') && params.get('cfv')) {
+    const customField = resolveCustomFieldListFilter(await loadActiveDefinitions(db, 'SALES_ORDER'), params.get('cf')!, params.get('cfv')!)
+    if (customField) filter.customField = customField
+  }
+  const filtered = salesFilterIsActive(filter)
+
   const rows = await db.salesOrder.findMany({
+    ...(filtered ? { where: buildSalesOrderListWhere(filter) } : {}),
     orderBy: { createdAt: 'desc' },
     include: {
       shipFromWarehouse: { select: { code: true } },
@@ -60,8 +74,12 @@ export async function GET(req: NextRequest) {
         },
       },
     },
-    take: 5000,
+    // One more than the cap when filtered, so that a file cut short is never sent as the filtered list.
+    take: filtered ? ORDER_EXPORT_ORDER_LIMIT + 1 : ORDER_EXPORT_ORDER_LIMIT,
   })
+  if (rows.length > ORDER_EXPORT_ORDER_LIMIT) {
+    return NextResponse.json({ error: orderExportTooLargeMessage('sales') }, { status: 413 })
+  }
   const data: Record<string, unknown>[] = []
   for (const order of rows) {
     const orderKey = order.orderNumber ?? order.externalOrderNumber ?? order.id

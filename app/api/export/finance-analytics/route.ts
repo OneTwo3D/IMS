@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
 import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
-import { csvResponse, toCsv } from '@/lib/csv'
+import { csvReportResponse, toCsv } from '@/lib/csv'
 import {
   getApAgingReport,
   getArAgingReport,
@@ -93,7 +93,7 @@ export async function GET(req: NextRequest) {
       const report = await getVatReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['vat']), `vat-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['vat']), `vat-${date}.csv`)
     }
     case 'ar-aging': {
       const report = await getArAgingReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
@@ -101,19 +101,19 @@ export async function GET(req: NextRequest) {
       if (oversized) return oversized
       const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
       if (unrecorded) return unrecorded
-      return csvResponse(agingCsv('ar-aging', filters, report.rows), `ar-aging-${date}.csv`)
+      return csvReportResponse(agingCsv('ar-aging', filters, report.rows), `ar-aging-${date}.csv`)
     }
     case 'ap-aging': {
       const report = await getApAgingReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(agingCsv('ap-aging', filters, report.rows), `ap-aging-${date}.csv`)
+      return csvReportResponse(agingCsv('ap-aging', filters, report.rows), `ap-aging-${date}.csv`)
     }
     case 'currency-summary': {
       const report = await getCurrencySummaryReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['currency-summary']), `currency-summary-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['currency-summary']), `currency-summary-${date}.csv`)
     }
     case 'fx-gain-loss': {
       const report = await getFxGainLossReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
@@ -121,13 +121,13 @@ export async function GET(req: NextRequest) {
       if (oversized) return oversized
       const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
       if (unrecorded) return unrecorded
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['fx-gain-loss']), `fx-gain-loss-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['fx-gain-loss']), `fx-gain-loss-${date}.csv`)
     }
     case 'grir': {
       const report = await getGrirReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['grir']), `grir-${date}.csv`)
+      return csvReportResponse(toCsv(report.rows, EXPORT_COLUMNS['grir']), `grir-${date}.csv`)
     }
     default:
       return NextResponse.json({ error: 'Unknown finance analytics export type' }, { status: 400 })

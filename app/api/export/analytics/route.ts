@@ -4,6 +4,7 @@ import { getPurchaseProductStats, getReceivedGoods, getPurchaseBills, getSupplie
 import { getStockOnHand, getStockMovements, getStockAllocations, getReorderInventory } from '@/app/actions/inventory-stats'
 import { generateForecasts } from '@/app/actions/forecasting'
 import { toCsv, csvResponseFor } from '@/lib/csv'
+import { applyStatExportView, parseStatExportView } from '@/lib/analytics/stat-view-export'
 import { requireApiAuth } from '@/lib/auth/server'
 import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { hasPermission } from '@/lib/permissions'
@@ -36,10 +37,14 @@ export async function GET(req: NextRequest) {
   const dateFrom = req.nextUrl.searchParams.get('from') ?? undefined
   const dateTo = req.nextUrl.searchParams.get('to') ?? undefined
   const date = new Date().toISOString().slice(0, 10)
+  // The page's filters and sort: every type takes its rows through them, so the file holds what the table shows.
+  const view = parseStatExportView(req.nextUrl.searchParams)
+  if (!view) return NextResponse.json({ error: 'The filter rules in the export address could not be read' }, { status: 400 })
+  const onScreen = <T extends object>(all: readonly T[]) => applyStatExportView(all, view)
 
   switch (type) {
     case 'products': {
-      const { rows } = await getProductSalesStats(dateFrom, dateTo)
+      const rows = onScreen((await getProductSalesStats(dateFrom, dateTo)).rows)
       // o3d-iigc round 4 (Codex finding 3): THE SAME RULE ROUND 3 APPLIED ONE FILE AWAY, APPLIED HERE.
       //
       // Round 3 renamed the supplier-aging column `netAmount` -> `netAmountExVat` for one stated
@@ -87,7 +92,7 @@ export async function GET(req: NextRequest) {
     }
 
     case 'shipments': {
-      const rows = await getShipments(dateFrom, dateTo)
+      const rows = onScreen(await getShipments(dateFrom, dateTo))
       const data = rows.map((r) => ({
         productName: r.productName, orderNumber: r.orderNumber, trackingNumber: r.trackingNumber,
         sku: r.sku, barcode: r.barcode, mpn: r.mpn, customerName: r.customerName, salesRep: r.salesRep,
@@ -100,7 +105,7 @@ export async function GET(req: NextRequest) {
     }
 
     case 'details': {
-      const rows = await getDetails(dateFrom, dateTo)
+      const rows = onScreen(await getDetails(dateFrom, dateTo))
       const data = rows.map((r) => ({
         productName: r.productName, sku: r.sku, barcode: r.barcode, mpn: r.mpn,
         customerName: r.customerName, salesRep: r.salesRep, status: r.status,
@@ -112,7 +117,7 @@ export async function GET(req: NextRequest) {
     }
 
     case 'invoices': {
-      const rows = await getInvoiceStats(dateFrom, dateTo)
+      const rows = onScreen(await getInvoiceStats(dateFrom, dateTo))
       const data = rows.map((r) => ({
         productName: r.productName, orderNumber: r.orderNumber, invoiceNumber: r.invoiceNumber,
         invoicedAt: r.invoicedAt.slice(0, 10), dateApproximate: r.invoicedAtApproximate ? 'yes' : '', sku: r.sku, customerName: r.customerName,
@@ -125,7 +130,7 @@ export async function GET(req: NextRequest) {
     }
 
     case 'refunds': {
-      const rows = await getRefundStats(dateFrom, dateTo)
+      const rows = onScreen(await getRefundStats(dateFrom, dateTo))
       const data = rows.map((r) => ({
         productName: r.productName, orderNumber: r.orderNumber, creditNoteNumber: r.creditNoteNumber,
         refundedAt: r.refundedAt.slice(0, 10), salesRep: r.salesRep, qty: r.qty,
@@ -142,7 +147,7 @@ export async function GET(req: NextRequest) {
     }
 
     case 'aging': {
-      const rows = await getCustomerAging()
+      const rows = onScreen(await getCustomerAging())
       const data = rows.map((r) => ({
         orderNumber: r.orderNumber, customerName: r.customerName, salesRep: r.salesRep,
         warehouse: r.warehouse, createdAt: r.createdAt.slice(0, 10),
@@ -162,7 +167,7 @@ export async function GET(req: NextRequest) {
     }
 
     case 'forecast': {
-      const rows = await generateForecasts()
+      const rows = onScreen(await generateForecasts())
       const data = rows.map((r) => ({
         sku: r.sku, name: r.name, stockUnit: r.stockUnit, abcClass: r.abcClass,
         urgency: r.urgency, currentStock: r.currentStock, availableStock: r.availableStock,
@@ -175,22 +180,22 @@ export async function GET(req: NextRequest) {
     }
 
     case 'po_products': {
-      const rows = await getPurchaseProductStats(dateFrom, dateTo)
+      const rows = onScreen(await getPurchaseProductStats(dateFrom, dateTo))
       const data = rows.map((r) => ({ sku: r.sku, name: r.name, type: r.type, stockUnit: r.stockUnit, barcode: r.barcode, mpn: r.mpn, qtyOrdered: r.qtyOrdered, qtyReceived: r.qtyReceived, qtyReturned: r.qtyReturned, netQty: r.netQty, totalBase: r.totalBase.toFixed(2), landedCostBase: r.landedCostBase.toFixed(2), avgUnitCostBase: r.avgUnitCostBase.toFixed(4), supplierCount: r.supplierCount, poCount: r.poCount }))
       return csvResponseFor(req, toCsv(data, ['sku', 'name', 'type', 'stockUnit', 'barcode', 'mpn', 'qtyOrdered', 'qtyReceived', 'qtyReturned', 'netQty', 'totalBase', 'landedCostBase', 'avgUnitCostBase', 'supplierCount', 'poCount']), `purchase-stats-products-${date}.csv`)
     }
     case 'po_received': {
-      const rows = await getReceivedGoods(dateFrom, dateTo)
+      const rows = onScreen(await getReceivedGoods(dateFrom, dateTo))
       const data = rows.map((r) => ({ sku: r.sku, productName: r.productName, poReference: r.poReference, supplierName: r.supplierName, grnReference: r.grnReference, warehouseCode: r.warehouseCode, qtyReceived: r.qtyReceived, qtyReplacement: r.qtyReplacement, unitCostBase: r.unitCostBase.toFixed(2), totalBase: r.totalBase.toFixed(2), landedUnitCostBase: r.landedUnitCostBase.toFixed(2), status: r.status, receivedAt: r.receivedAt.slice(0, 10) }))
       return csvResponseFor(req, toCsv(data, ['sku', 'productName', 'poReference', 'supplierName', 'grnReference', 'warehouseCode', 'qtyReceived', 'qtyReplacement', 'unitCostBase', 'totalBase', 'landedUnitCostBase', 'status', 'receivedAt']), `received-goods-${date}.csv`)
     }
     case 'po_bills': {
-      const rows = await getPurchaseBills(dateFrom, dateTo)
+      const rows = onScreen(await getPurchaseBills(dateFrom, dateTo))
       const data = rows.map((r) => ({ poReference: r.poReference, supplierName: r.supplierName, invoiceNumber: r.invoiceNumber, sku: r.sku, productName: r.productName, qtyBilled: r.qtyBilled, invoiceDate: r.invoiceDate.slice(0, 10), totalForeign: r.totalForeign.toFixed(2), totalBase: r.totalBase.toFixed(2), status: r.status }))
       return csvResponseFor(req, toCsv(data, ['poReference', 'supplierName', 'invoiceNumber', 'sku', 'productName', 'qtyBilled', 'invoiceDate', 'totalForeign', 'totalBase', 'status']), `purchase-bills-${date}.csv`)
     }
     case 'po_aging': {
-      const rows = await getSupplierAging()
+      const rows = onScreen(await getSupplierAging())
       // o3d-8u4h: THE WITHHELD FIGURE REACHES THE FILE AS AN EMPTY CELL, NOT AS A ZERO.
       //
       // `dueAmount` used to export the whole billed ledger, forever, because nothing had ever
@@ -239,18 +244,18 @@ export async function GET(req: NextRequest) {
       )
     }
     case 'po_details': {
-      const rows = await getPurchaseDetails(dateFrom, dateTo)
+      const rows = onScreen(await getPurchaseDetails(dateFrom, dateTo))
       const data = rows.map((r) => ({ reference: r.reference, sku: r.sku, productName: r.productName, barcode: r.barcode, mpn: r.mpn, type: r.type, status: r.status, supplierName: r.supplierName, currency: r.currency, qty: r.qty, totalForeign: r.totalForeign.toFixed(2), totalBase: r.totalBase.toFixed(2), createdAt: r.createdAt.slice(0, 10) }))
       return csvResponseFor(req, toCsv(data, ['reference', 'sku', 'productName', 'barcode', 'mpn', 'type', 'status', 'supplierName', 'currency', 'qty', 'totalForeign', 'totalBase', 'createdAt']), `purchase-details-${date}.csv`)
     }
 
     case 'inv_onhand': {
-      const rows = await getStockOnHand()
+      const rows = onScreen(await getStockOnHand())
       const data = rows.map((r) => ({ sku: r.sku, name: r.name, type: r.type, stockUnit: r.stockUnit, barcode: r.barcode, mpn: r.mpn, warehouse: r.warehouseCode, quantity: r.quantity, reserved: r.reservedQty, available: r.available, value: r.inventoryValue.toFixed(2) }))
       return csvResponseFor(req, toCsv(data, ['sku', 'name', 'type', 'stockUnit', 'barcode', 'mpn', 'warehouse', 'quantity', 'reserved', 'available', 'value']), `stock-on-hand-${date}.csv`)
     }
     case 'inv_movements': {
-      const rows = await getStockMovements(dateFrom, dateTo)
+      const rows = onScreen(await getStockMovements(dateFrom, dateTo))
       const data = rows.map((r) => ({
         type: r.type,
         sku: r.sku,
@@ -266,12 +271,12 @@ export async function GET(req: NextRequest) {
       return csvResponseFor(req, toCsv(data, ['type', 'sku', 'productName', 'from', 'to', 'qty', 'note', 'date', 'unitCostBase', 'totalValueBase']), `stock-movements-${date}.csv`)
     }
     case 'inv_allocations': {
-      const rows = await getStockAllocations()
+      const rows = onScreen(await getStockAllocations())
       const data = rows.map((r) => ({ sku: r.sku, productName: r.productName, warehouse: r.warehouseCode, totalStock: r.totalStock, reserved: r.reservedQty, available: r.available, pendingOrders: r.pendingOrders }))
       return csvResponseFor(req, toCsv(data, ['sku', 'productName', 'warehouse', 'totalStock', 'reserved', 'available', 'pendingOrders']), `stock-allocations-${date}.csv`)
     }
     case 'inv_reorder': {
-      const rows = await getReorderInventory()
+      const rows = onScreen(await getReorderInventory())
       const data = rows.map((r) => ({ sku: r.sku, name: r.name, stockUnit: r.stockUnit, currentStock: r.currentStock, available: r.availableStock, reorderPoint: r.reorderPoint, shortfall: r.shortfall, supplier: r.supplierName, dailyDemand: r.avgDailyDemand, daysToStockout: r.daysUntilStockout }))
       return csvResponseFor(req, toCsv(data, ['sku', 'name', 'stockUnit', 'currentStock', 'available', 'reorderPoint', 'shortfall', 'supplier', 'dailyDemand', 'daysToStockout']), `reorder-inventory-${date}.csv`)
     }

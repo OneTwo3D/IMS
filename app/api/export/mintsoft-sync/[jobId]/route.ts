@@ -1,6 +1,6 @@
 import { requireApiAuth } from '@/lib/auth/server'
 import { db } from '@/lib/db'
-import { csvResponse, toCsv } from '@/lib/csv'
+import { csvReportResponse, toCsv } from '@/lib/csv'
 import { hasPermission } from '@/lib/permissions'
 import { scrubWmsError } from '@/lib/domain/wms/error-scrub'
 
@@ -67,5 +67,5 @@ export async function GET(
     reason: line.reason ? scrubWmsError(line.reason) : '',
   }))
 
-  return csvResponse(toCsv(rows, HEADERS), `mintsoft-sync-${job.id}.csv`)
+  return csvReportResponse(toCsv(rows, HEADERS), `mintsoft-sync-${job.id}.csv`)
 }

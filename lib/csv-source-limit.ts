@@ -1,4 +1,4 @@
-import { CSV_EXPORT_METADATA_ENCODING_HEADER, CSV_EXPORT_METADATA_HEADER, CSV_EXPORT_METADATA_TRUNCATED_HEADER, csvResponse, toCsv } from '@/lib/csv'
+import { CSV_EXPORT_METADATA_ENCODING_HEADER, CSV_EXPORT_METADATA_HEADER, CSV_EXPORT_METADATA_TRUNCATED_HEADER, csvReportResponse, toCsv } from '@/lib/csv'
 import { sourceLimitNotice, type SourceScanTooLargeError } from '@/lib/security/source-scan-error'
 
 /** First cell of the one notice row in a CSV for a report that hit its source-row limit. */
@@ -19,7 +19,7 @@ export function sourceLimitCsvResponse(error: SourceScanTooLargeError, columns: 
   const row: Record<string, unknown> = cols.length > 1
     ? { [cols[0]]: REPORT_NOT_COMPUTED_MARKER, [cols[1]]: notice }
     : { [cols[0] ?? 'notice']: `${REPORT_NOT_COMPUTED_MARKER}: ${notice}` }
-  const response = csvResponse(
+  const response = csvReportResponse(
     toCsv([row], cols.length > 0 ? cols : ['notice']),
     filename,
     { reportNotComputed: true, rowLimit: error.limit, notice },

@@ -17,6 +17,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
+import { statExportHref } from '@/lib/analytics/stat-view-export'
 
 type Tab = 'onhand' | 'movements' | 'allocations' | 'reorder'
 type FilterRule = { id: string; field: string; operator: string; value: string }
@@ -270,11 +271,12 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
 
   // Generic filter + sort for any tab data — shared with the sales and purchase stat pages
   // (o3d-iigc round 2), so an absent figure keeps its distance from a real zero here too.
+  // The Product column (key 'sku', as saved views store it) shows the name first, so it sorts by name.
+  // Stock on hand and reorder rows call it `name`; movement and allocation rows `productName`. The CSV sorts by the same field.
+  const nameKey = tab === 'movements' || tab === 'allocations' ? 'productName' : 'name'
+  const sortField = sortCol === 'sku' ? nameKey : sortCol
   function filterAndSort<T extends object>(data: T[]): T[] {
-    // The Product column (key 'sku', as saved views store it) shows the name first, so it sorts by name.
-    // Stock on hand and reorder rows call it `name`; movement and allocation rows `productName`.
-    const nameKey = tab === 'movements' || tab === 'allocations' ? 'productName' : 'name'
-    return filterAndSortRows(data, filterRules, sortCol === 'sku' ? nameKey : sortCol, sortDir)
+    return filterAndSortRows(data, filterRules, sortField, sortDir)
   }
 
   // Filtered data per tab
@@ -380,7 +382,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
             <Button variant={filterRules.length > 0 ? 'default' : 'outline'} size="sm" className="h-7 text-xs" onClick={() => setShowFilter(true)}><Filter className="h-3 w-3 mr-0.5" />Filter{filterRules.length > 0 ? ` (${filterRules.length})` : ''}</Button>
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowColPicker(true)}><Settings2 className="h-3 w-3 mr-0.5" />Columns</Button>
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowSaveView(true)}><Save className="h-3 w-3 mr-0.5" />Save View</Button>
-            <a href={`/api/export/analytics?type=inv_${tab}`} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted"><Download className="h-3 w-3" />CSV</a>
+            <a href={statExportHref(`inv_${tab}`, { rules: filterRules, sortCol: sortField, sortDir })} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted"><Download className="h-3 w-3" />{filterRules.length > 0 ? 'CSV (filtered)' : 'CSV'}</a>
           </div>
         </div>
       </div>

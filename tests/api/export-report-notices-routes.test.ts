@@ -57,7 +57,7 @@ test('manufacturing export: the same for production variance and WIP', async () 
   }
 })
 
-test('?metadata=1 (what the in-app links send) opts in as well as ?notices=1', async () => {
+test('?metadata=1 opts in as well as ?notices=1 (what the in-app links send)', async () => {
   const { GET } = await import('../../app/api/export/replenishment/route.ts')
   const response = await GET(new NextRequest('http://localhost/api/export/replenishment?type=reorder&metadata=1'))
   assert.ok((await response.text()).includes('BOM-1'))
@@ -65,7 +65,7 @@ test('?metadata=1 (what the in-app links send) opts in as well as ?notices=1', a
 
 test('the in-app download links carry the opt-in', () => {
   const href = reportCsvHref('/api/export/replenishment', new URLSearchParams('a=1'), { type: 'reorder' })
-  assert.equal(new URL(href, 'http://h').searchParams.get('metadata'), '1')
+  assert.equal(new URL(href, 'http://h').searchParams.get('notices'), '1')
   const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8')
   assert.match(read('app/(dashboard)/analytics/_components/stock-position-report.tsx'), /reportCsvHref\(exportBasePath, params, \{ type: reportKey \}\)/)
   for (const page of ['reorder', 'backorder', 'component-shortage']) {

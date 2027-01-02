@@ -16,6 +16,8 @@ type Props = {
   importAction?: CsvImportAction
   /** Button text and accessible name; defaults to "CSV". */
   label?: string
+  /** The export menu item. A list with a filter set says here that the file is the filtered one. */
+  exportLabel?: string
 }
 
 export function CsvBar(props: Props) {
@@ -32,7 +34,7 @@ export function CsvBar(props: Props) {
 }
 
 /** Without `onExport` the menu offers no export: the role may not take this file. */
-function CsvBarMenu({ templateUrl, importAction, label = 'CSV', onExport }: Props & { onExport?: () => void }) {
+function CsvBarMenu({ templateUrl, importAction, label = 'CSV', exportLabel = 'Export CSV', onExport }: Props & { onExport?: () => void }) {
   const router = useRouter()
 
   return (
@@ -45,7 +47,7 @@ function CsvBarMenu({ templateUrl, importAction, label = 'CSV', onExport }: Prop
             <Menu className="h-4 w-4" />
             {label}
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-48">
+          <DropdownMenuContent align="start" className="w-64">
             <DropdownMenuItem onClick={() => window.location.assign(templateUrl)}>
               <Download className="mr-2 h-4 w-4" />
               Template
@@ -53,7 +55,7 @@ function CsvBarMenu({ templateUrl, importAction, label = 'CSV', onExport }: Prop
             {onExport && (
               <DropdownMenuItem onClick={onExport}>
                 <Download className="mr-2 h-4 w-4" />
-                Export CSV
+                {exportLabel}
               </DropdownMenuItem>
             )}
             {importAction && (
