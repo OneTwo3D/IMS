@@ -24,7 +24,11 @@ async function load() {
   return { db, Prisma, createSalesOrderRefund, refundSafeguards }
 }
 
-type OrderSpec = { lines: Array<{ net: string; tax: string; qty: number }>; total: string; tax: string; currency?: string; fx?: number; shipping?: string; scheme?: boolean }
+type OrderSpec = {
+  lines: Array<{ net: string; tax: string; qty: number }>; total: string; tax: string; currency?: string; fx?: number; shipping?: string; scheme?: boolean; rate?: string
+  /** The index of the line that sold a gift card: no VAT rate, and a posted invoice that carries it on No VAT. */
+  card?: number
+}
 type Pick = { lineId: string; qty: number } | { shipping: number } | { goodwill: number }
 
 async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
@@ -52,25 +56,36 @@ async function scenario(t: { after: (fn: () => Promise<void>) => void }) {
 
   const order = async (spec: OrderSpec) => {
     const fx = spec.fx ?? 1
+    if (spec.rate) await db.taxRate.update({ where: { id: rate.id }, data: { rate: D(spec.rate) } })
+    const invoiceId = spec.card === undefined ? null : `INV-SC-${randomUUID().slice(0, 8)}`
     const base = (v: string) => D(v).div(fx).toDecimalPlaces(4)
     const net = D(spec.total).sub(spec.tax).toFixed(4)
     const created = await db.salesOrder.create({
       data: {
         orderNumber: `SC-${randomUUID().slice(0, 8)}`, status: 'SHIPPED', currency: spec.currency ?? 'GBP', fxRateToBase: D(fx), pricesIncludeVat: false,
-        taxRateName: rate.name, taxRatePercent: D('0.2'),
+        taxRateName: rate.name, taxRatePercent: D(spec.rate ?? '0.2'), accountingInvoiceId: invoiceId,
         subtotalForeign: D(net), subtotalBase: base(net), taxForeign: D(spec.tax), taxBase: base(spec.tax), totalForeign: D(spec.total), totalBase: base(spec.total),
         shippingForeign: D(spec.shipping ?? 0), shippingBase: base(spec.shipping ?? '0'),
         ...(spec.scheme === false ? {} : { euVatRegime: 'IOSS' as const, euVatLineAccount: '821', euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { version: 1, outcome: 'SCHEME', scheme: { imsRateIds: [rate.id], schemePostingTaxType: 'TAX131' }, warnings: [] } }),
         lines: {
           create: spec.lines.map((line, index) => ({
             description: `Widget ${index}`, qty: D(line.qty), unitPriceForeign: D(line.net).div(line.qty).toDecimalPlaces(6), unitPriceBase: base(line.net).div(line.qty).toDecimalPlaces(6),
-            totalForeign: D(line.net), totalBase: base(line.net), taxForeign: D(line.tax), taxBase: base(line.tax), taxRateId: rate.id,
+            totalForeign: D(line.net), totalBase: base(line.net), taxForeign: D(line.tax), taxBase: base(line.tax), taxRateId: index === spec.card ? null : rate.id,
+            ...(index === spec.card ? { giftCard: true } : {}),
           })),
         },
       },
       select: { id: true, lines: { select: { id: true, description: true } } },
     })
     orderIds.push(created.id)
+    if (spec.card !== undefined) {
+      await db.accountingSyncLog.create({
+        data: {
+          connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', externalTransactionId: invoiceId, referenceType: 'SalesOrder', referenceId: created.id,
+          payload: { lines: [{ description: `Widget ${spec.card}`, quantity: spec.lines[spec.card]!.qty, unitAmount: Number(spec.lines[spec.card]!.net), accountCode: '200', taxType: 'NONE', noTaxKind: 'gift-card-no-tax' }] },
+        },
+      })
+    }
     return { id: created.id, lines: [...created.lines].sort((a, b) => a.description.localeCompare(b.description, 'en', { numeric: true })).map((l) => l.id) }
   }
 
@@ -196,3 +211,24 @@ test('[db] an order outside the scheme freezes no figure', { skip }, async (t) =
   await s.refund(o.id, [{ lineId: o.lines[0]!, qty: 1 }])
   assert.deepEqual(await s.grosses(o.id), [null, null])
 })
+
+/**
+ * A GIFT CARD bears no VAT and its posted invoice line says so. Goods 10.03 + 10.03 and shipping 5.03 at 19% (VAT 4.77), a card of 25.00,
+ * invoice 54.86. Each part on its own comes to 11.94, 11.94, 5.99 and 25.00: a penny more than the invoice.
+ */
+type CardPart = 0 | 1 | 'shipping' | 'card'
+for (const sequence of [[0, 1, 'shipping', 'card'], [0, 1, 'card', 'shipping'], ['card', 0, 'shipping', 1]] as CardPart[][]) {
+  test(`[db] a scheme order with a gift card adds up to the invoice, refunded as ${sequence.join(', ')}`, { skip }, async (t) => {
+    const s = await scenario(t)
+    const o = await s.order({
+      lines: [{ net: '10.03', tax: '1.91', qty: 1 }, { net: '10.03', tax: '1.91', qty: 1 }, { net: '25.00', tax: '0', qty: 1 }],
+      shipping: '5.03', tax: '4.77', total: '54.86', rate: '0.19', card: 2,
+    })
+    for (const part of sequence) {
+      await s.refund(o.id, [part === 'shipping' ? { shipping: 5.03 } : { lineId: o.lines[part === 'card' ? 2 : part]!, qty: 1 }])
+    }
+    const grosses = await s.grosses(o.id)
+    assert.equal(grosses[sequence.indexOf('card')], '25.00', 'the card goes back at its price')
+    assert.equal(grosses.reduce((sum, gross) => sum + Math.round(Number(gross) * 100), 0), 5486, grosses.join(' + '))
+  })
+}

@@ -144,3 +144,60 @@ test('the rounding line the invoice carried is part of what the last refund give
   const order = { ...ORDER, totalForeign: 34.38 }
   assert.deepEqual(schemeClosingGross({ order, priors: [PRIOR], own }), { grossForeign: 17.2, adjustmentForeign: 0.02 })
 })
+
+/** Refunds of the parts in the order given, as the writer freezes them; returns the frozen figures in cents. */
+function refundAll(order: ReturnType<typeof buildOrder>['order'], parts: Unit[][], cardIds: ReadonlyMap<number, { id: string; totalForeign: number }>) {
+  const priors: SchemePriorRefund[] = []
+  return parts.map((part) => {
+    const lines = refundLines(part)
+    const ids = [...new Set(part.map((u) => u.line))].map((line) => cardIds.get(line)?.id ?? null)
+    const own = ownGross(lines)
+    const closing = schemeClosingGross({ order, priors, noVatLines: [...cardIds.values()], own: { gross: own, manualRefund: true, lines: lines.map((l, i) => ({ ...l, lineId: ids[i] })) } })
+    const gross = closing?.grossForeign ?? own
+    assert.ok(accepted(order, lines, gross), `the credit note accepts ${gross}`)
+    priors.push({ totalForeign: lines.reduce((s, l) => s + l.totalForeign, 0), totalsBasis: 'NET', statedGrossForeign: gross, parts: lines.length, lines: lines.map((l, i) => ({ salesOrderLineId: ids[i]!, totalForeign: l.totalForeign })) })
+    return Math.round(gross * 100)
+  })
+}
+
+test('scheme orders with gift cards add up to the invoice, wherever the cards come in the sequence', () => {
+  const next = random(20270103)
+  let checked = 0
+  let setAside = 0
+  for (let n = 0; n < 4000; n += 1) {
+    const built = buildOrder(next)
+    if (built.order.discountAmount > 0) continue
+    // One or two cards, each a line of its own with no VAT.
+    const cards = new Map(Array.from({ length: 1 + next(2) }, (_, i) => [100 + i, { id: `card-${i}`, totalForeign: c(500 * (1 + next(10))) }] as const))
+    const cardCents = [...cards.values()].reduce((s, card) => s + Math.round(card.totalForeign * 100), 0)
+    const order = {
+      ...built.order,
+      totalForeign: c(built.totalCents + cardCents),
+      lines: [...built.order.lines, ...[...cards.values()].map((card) => ({ totalForeign: card.totalForeign, taxForeign: 0 }))],
+    }
+    const goods = split(next, built.units, Math.min(built.units.length, 1 + next(3)))
+    const parts: Unit[][] = [...goods]
+    for (const [line, card] of cards) parts.splice(next(parts.length + 1), 0, [{ netCents: Math.round(card.totalForeign * 100), rate: 0, line }])
+    checked += 1
+    const grosses = refundAll(order, parts, cards)
+    assert.equal(grosses.reduce((s, g) => s + g, 0), built.totalCents + cardCents, `order ${n}: ${grosses.join(' + ')} ${JSON.stringify(order)}`)
+    for (const [line, card] of cards) assert.equal(grosses[parts.findIndex((part) => part[0]!.line === line)], Math.round(card.totalForeign * 100), `order ${n}: a card goes back at its price`)
+    if (parts.at(-1)![0]!.line >= 100 && grosses.reduce((s, g) => s + g, 0) !== parts.reduce((s, part) => s + Math.round(ownGross(refundLines(part)) * 100), 0)) setAside += 1
+  }
+  assert.ok(checked > 2000, `${checked}`)
+  assert.ok(setAside > 100, `${setAside}: the sweep exercises cards refunded last on orders that would otherwise miss`)
+})
+
+const CARD_ORDER = {
+  ...ORDER, currency: 'EUR', totalForeign: 54.86, taxForeign: 4.77, shippingForeign: 5.03, taxRatePercent: 0.19,
+  lines: [{ totalForeign: 10.03, taxForeign: 1.91 }, { totalForeign: 10.03, taxForeign: 1.91 }, { totalForeign: 25, taxForeign: 0 }],
+}
+const GOODS: SchemePriorRefund = { totalForeign: 10.03, totalsBasis: 'NET', statedGrossForeign: 11.94, parts: 1 }
+const shippingLast = { order: CARD_ORDER, priors: [GOODS, GOODS], noVatLines: [{ id: 'card', totalForeign: 25 }], own: { gross: 5.99, manualRefund: true, lines: [L(5.03, 0, 0.19)] } }
+
+test('a card still to be refunded is set aside for the refund that takes the last of the rest', () => {
+  assert.deepEqual(schemeClosingGross(shippingLast), { grossForeign: 5.98, adjustmentForeign: -0.01 })
+  // Not on a discounted order, and not where nothing names the card.
+  assert.equal(schemeClosingGross({ ...shippingLast, order: { ...CARD_ORDER, discountAmount: 1 } }), null)
+  assert.equal(schemeClosingGross({ ...shippingLast, noVatLines: [] }), null)
+})
