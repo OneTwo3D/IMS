@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import { headers } from 'next/headers'
 import { requireAdmin } from '@/lib/auth/server'
+import { db } from '@/lib/db'
 import { getOnboardingState } from '@/app/actions/onboarding'
 import { getOrganisation, getBaseCurrencySettings, getEmailSettings } from '@/app/actions/company'
 import { getCurrencies } from '@/app/actions/currencies'
@@ -44,6 +45,7 @@ export default async function OnboardingPage() {
     wmsConnection,
     emailSettings,
     publicAppUrlInfo,
+    openingStock,
   ] = await Promise.all([
     getOrganisation(),
     getBaseCurrencySettings(),
@@ -57,6 +59,7 @@ export default async function OnboardingPage() {
     getWmsOnboardingConnectionData(),
     getEmailSettings(),
     getPublicAppUrlInfo(),
+    db.stockMovement.findFirst({ where: { type: 'OPENING_STOCK' }, select: { id: true } }),
   ])
 
   return (
@@ -71,6 +74,7 @@ export default async function OnboardingPage() {
       financialYearStart={financialYearStart ?? '04-06'}
       pluginState={onboardingState.pluginState}
       productCount={onboardingState.productCount}
+      openingStockRecorded={!!openingStock}
       companyConfigured={onboardingState.companyConfigured}
       currencyConfigured={onboardingState.currencyConfigured}
       wcCredentials={wcCredentials}

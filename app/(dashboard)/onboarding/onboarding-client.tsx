@@ -68,6 +68,7 @@ type Props = {
   financialYearStart: string
   pluginState: IntegrationPluginState
   productCount: number
+  openingStockRecorded: boolean
   wcCredentials: ShoppingConnectorCredentials
   accountingSettings: AccountingConnectorSettingsMasked
   accountingStatus: AccountingConnectionStatus
@@ -91,6 +92,7 @@ export function OnboardingClient({
   financialYearStart,
   pluginState: initialPluginState,
   productCount,
+  openingStockRecorded,
   wcCredentials,
   accountingSettings,
   accountingStatus,
@@ -110,9 +112,10 @@ export function OnboardingClient({
   const [skippedSteps, setSkippedSteps] = useState<Set<string>>(() => new Set(initialSkippedSteps(
     storedSkippedSteps,
     STEPS.slice(0, initialStep).map((s) => s.key),
-    (key) => (key === 'tax' ? taxRates.some((rate) => rate.active)
-      : key === 'warehouses' ? warehouses.length > 1
-        : key === 'products' ? productCount > 0
+    // Nothing proves the tax step: its rates ship pre-configured.
+    (key) => (key === 'warehouses' ? warehouses.length > 1
+      : key === 'products' ? productCount > 0
+        : key === 'opening-stock' ? openingStockRecorded
           : key === 'integrations' ? isIntegrationsStepReady(initialPluginState, {
             woocommerce: !!wcCredentials.url && !!wcCredentials.key && !!wcCredentials.secretMasked,
             accounting: accountingStatus.connected,
@@ -138,7 +141,7 @@ export function OnboardingClient({
   const [taxTouched, setTaxTouched] = useState(false)
   const [warehousesTouched, setWarehousesTouched] = useState(false)
   const [productsImported, setProductsImported] = useState(productCount > 0)
-  const [stockImported, setStockImported] = useState(false)
+  const [stockImported, setStockImported] = useState(openingStockRecorded)
   const [nextPending, setNextPending] = useState(false)
 
   const plugins = pluginDraft?.base === initialPluginState ? pluginDraft.value : initialPluginState
@@ -166,14 +169,14 @@ export function OnboardingClient({
   const accountingEnabled = !!enabledAccountingConnector
   const activeAccountingLabel = enabledAccountingConnector?.label ?? 'accounting'
   const wmsConnected = integrationConnectedOverride.wms ?? wmsConnection.configured
-  const hasTaxRates = taxRates.some((rate) => rate.active)
   const hasAdditionalWarehouses = warehouses.length > 1
 
   function isStepReady(index: number) {
     const key = STEPS[index]?.key
     if (key === 'company') return companyConfigured || companyStepDirty
     if (key === 'currency') return currencyConfigured
-    if (key === 'tax') return hasTaxRates || taxTouched
+    // Tax rates ship pre-configured, so their presence proves nothing. A change made here does, and a step once done stays done.
+    if (key === 'tax') return taxTouched || (visitedSteps.has('tax') && !skippedSteps.has('tax'))
     if (key === 'integrations') {
       // THE ONE RULE (lib/domain/onboarding/integrations-step-readiness.ts), fed from props and the connection overrides the step reports
       // up: no second copy of it here, and no child-reported override that is still null on the first render and on SSR.
@@ -185,14 +188,8 @@ export function OnboardingClient({
     return true
   }
 
-  // What the data itself proves. Tax rates ship pre-configured, so they prove nothing about the step.
-  function isStepSetUp(key: string) {
-    if (key === 'tax') return taxTouched
-    return isStepReady(STEPS.findIndex((s) => s.key === key))
-  }
-
   function statusOf(key: string) {
-    return onboardingStepStatus({ visited: visitedSteps.has(key), skipped: skippedSteps.has(key), setUp: isStepSetUp(key) })
+    return onboardingStepStatus({ visited: visitedSteps.has(key), skipped: skippedSteps.has(key), setUp: isStepReady(STEPS.findIndex((s) => s.key === key)) })
   }
 
   // An optional step never blocks: the button says "Skip for now" until there is something on it.

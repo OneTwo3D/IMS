@@ -29,12 +29,12 @@ export function startHereChecklist(facts: StartHereFacts, role: string): StartHe
     {
       key: 'supplier', label: 'Add a supplier', done: facts.hasSupplier,
       detail: 'Who you buy from. Purchase orders need one.',
-      href: link('/purchase-orders/suppliers', 'purchasing'),
+      href: link('/purchase-orders/suppliers', 'purchasing', 'purchasing.create'),
     },
     {
       key: 'products', label: 'Add your products', done: facts.hasProduct,
       detail: 'Add them one at a time, or import a CSV file.',
-      href: link('/inventory', 'inventory'),
+      href: link('/inventory', 'inventory', 'inventory.edit'),
     },
     {
       key: 'opening-stock', label: 'Record your opening stock', done: facts.hasStockMovement,

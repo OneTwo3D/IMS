@@ -24,9 +24,12 @@ test('a fresh install lists supplier, products, opening stock and purchase order
 })
 
 test('a role is offered no link to something it may not do', () => {
-  const items = startHereChecklist(FRESH, 'READONLY')!
-  assert.equal(items.find((i) => i.key === 'purchase-order')!.href, undefined)
-  assert.equal(items.find((i) => i.key === 'opening-stock')!.href, undefined)
+  assert.deepEqual(startHereChecklist(FRESH, 'READONLY')!.filter((i) => i.href), [])
+  // The warehouse role opens the supplier page but may not add a supplier.
+  const warehouse = startHereChecklist(FRESH, 'WAREHOUSE')!
+  assert.equal(warehouse.find((i) => i.key === 'supplier')!.href, undefined)
+  assert.equal(warehouse.find((i) => i.key === 'purchase-order')!.href, undefined)
+  assert.ok(warehouse.find((i) => i.key === 'products')!.href)
 })
 
 test('the card says done or to do in words', () => {
