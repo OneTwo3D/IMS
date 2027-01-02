@@ -8,6 +8,10 @@ import { generate, generateSecret } from 'otplib'
  */
 process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
 
+// The clock is frozen. A code is valid only inside its own 30 s step (otplib's default tolerance is 0), so a code
+// generated just before a boundary and posted just after it is rightly refused as invalid.
+mock.timers.enable({ apis: ['Date'], now: Date.now() })
+
 type Row = { id: string; totpEnabled: boolean; totpSecret: string | null; pendingTotpSecret: string | null }
 const row: Row = { id: 'u1', totpEnabled: false, totpSecret: null, pendingTotpSecret: null }
 const usedSteps = new Set<string>()
