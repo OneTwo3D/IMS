@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { PermissionDeniedError } from '@/lib/auth/session-gates'
 import type { ConnectorOrphanSummary } from '@/lib/domain/accounting/connector-orphans'
-import { mountClientComponent } from '@/tests/fixtures/render-client-component'
+import { confirmDialog, mountClientComponent, type Control } from '@/tests/fixtures/render-client-component'
 import {
   RedirectError,
   callArgs,
@@ -218,21 +218,23 @@ test('a permission denial from the stranded loader is fatal, not `strandedLoadFa
 })
 
 // ---------------------------------------------------------------------------
-// The redirect, and the state this feature exists for.
+// The empty state, and the state this feature exists for.
 // ---------------------------------------------------------------------------
 
-test('with every plugin disabled and nothing stranded, the page still redirects', async () => {
-  const { default: SyncPage } = await import('@/app/(dashboard)/sync/page')
+test('with every plugin disabled and nothing stranded, the page says so and does not redirect', async () => {
+  const { html, names } = await renderSyncPage()
 
-  await assert.rejects(() => SyncPage(), /NEXT_REDIRECT/)
-  assert.deepEqual(callArgs('getStrandedAccountingSyncRows'), [[50]], 'the rows are read BEFORE the redirect is decided')
-  assert.deepEqual(state.redirects, ['/settings/system?tab=plugins'])
+  assert.deepEqual(callArgs('getStrandedAccountingSyncRows'), [[50]], 'the rows are read BEFORE the empty state is decided')
+  assert.deepEqual(state.redirects, [], 'no silent tour of the plugin settings')
+  assert.match(html, /No integrations are switched on\./)
+  assert.match(html, /href="\/settings\/system\?tab=plugins"/, 'ADMIN can switch one on from here')
+  assert.ok(!names.includes('SyncDashboard'))
 })
 
 test('with every plugin disabled, stranded rows keep the page reachable and list themselves', async () => {
   // The state this feature exists for: the retired accounting connector was the last enabled
   // plugin, so every unresolved accounting row is stranded — and the only page that can show them
-  // used to redirect away before looking.
+  // used to leave before looking.
   state.reads.getStrandedAccountingSyncRows = () => ({ rows: [strandedRow()], hasMore: false, total: 1 })
 
   const { names, html } = await renderSyncPage()
@@ -356,6 +358,14 @@ function orphanSummary(): ConnectorOrphanSummary {
   }
 }
 
+/** Press a cancel control and then the dialog's confirm: the action runs only from the dialog. */
+async function cancelThrough(banner: Awaited<ReturnType<typeof mountBannerFromPage>>, control: Control | undefined) {
+  const callsBefore = state.cancel.calls.length
+  await banner.click(control)
+  assert.equal(state.cancel.calls.length, callsBefore, 'the button alone cancels nothing')
+  await confirmDialog(banner)
+}
+
 async function mountBannerFromPage() {
   state.plugins = { woocommerce: true }
   state.reads.getCrossConnectorOrphanSummary = () => orphanSummary()
@@ -379,10 +389,10 @@ test('each per-connector control cancels THAT connector — never the unscoped o
     'three controls, and every one of them has a handler',
   )
 
-  await banner.click(controls.find((c) => c.label === 'Cancel these' && c.scope.includes('retired-ledger')))
+  await cancelThrough(banner, controls.find((c) => c.label === 'Cancel these' && c.scope.includes('retired-ledger')))
   assert.deepEqual(state.cancel.calls, [['retired-ledger']], 'the retired-ledger control is scoped to that connector')
 
-  await banner.click(controls.find((c) => c.label === 'Cancel these' && c.scope.includes('Xero')))
+  await cancelThrough(banner, controls.find((c) => c.label === 'Cancel these' && c.scope.includes('Xero')))
   assert.deepEqual(
     state.cancel.calls,
     [['retired-ledger'], ['xero']],
@@ -397,7 +407,7 @@ test('Cancel all sends NO connector, which is what makes it the unscoped operati
   const banner = await mountBannerFromPage()
   const { controls } = banner.render()
 
-  await banner.click(controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.deepEqual(state.cancel.calls, [[undefined]])
 })
@@ -407,14 +417,14 @@ test('a successful cancel refreshes the page; a failed one explains itself and d
 
   // Success: the server summary is the source of truth, so the banner re-reads it rather than
   // editing its own copy. Without the refresh the cancelled rows stay on screen indefinitely.
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
   assert.equal(state.refreshes, 1, 'a successful cancel re-reads the summary')
   assert.ok(!banner.render().html.includes('could not be cancelled'), 'and says nothing alarming')
 
   // Failure: the action fails closed (e.g. the connector is the active one, or no connector was
   // resolvable) and returns a reason. Swallowing it leaves a button that visibly does nothing.
   state.cancel.result = { success: false, cancelled: 0, error: 'Cannot cancel sync rows for the active connector.' }
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.equal(state.refreshes, 1, 'a failed cancel must NOT refresh — there is nothing new to read')
   assert.match(banner.render().html, /Cannot cancel sync rows for the active connector\./)
@@ -426,7 +436,7 @@ test('rows the cancel could not retire are reported, not silently left in the co
   state.cancel.result = { success: true, cancelled: 4, inFlightNotCancelled: 2 }
   const banner = await mountBannerFromPage()
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.equal(state.refreshes, 1)
   assert.match(banner.render().html, /2 row\(s\) could not be cancelled/)
@@ -586,7 +596,7 @@ test('a THROWN failure whose refresh NEVER LANDS does not present the visible ro
   const banner = await mountBannerFromPage()
   state.cancel.rejectWith = new PermissionDeniedError('Forbidden: missing permission settings', 'settings')
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.equal(state.refreshes, 1, 'a refresh is still REQUESTED — the rows may have changed')
   const { html } = banner.render()
@@ -616,7 +626,7 @@ test('a THROWN failure whose refresh DOES land reports a NEWER render — and no
     stranded: { rows: [strandedRow({ id: 'log-9', referenceId: 'order-99' })], hasMore: false, total: 1 },
   })
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   const { html } = banner.render()
   assert.match(html, /NOT known whether any rows were cancelled/, 'the OUTCOME is still unknown')
@@ -646,7 +656,7 @@ test('an OLDER payload arriving late is not a refresh — the comparison is orde
     serverRenderedAt: (banner.props.serverRenderedAt as number) - 1,
   })
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.match(banner.render().html, /has NOT been confirmed/, 'an older render leaves the reload unconfirmed')
   assert.ok(!/A NEWER server render/.test(banner.render().html))
@@ -660,7 +670,7 @@ test('the refresh marker must actually advance — a payload with the SAME marke
   state.cancel.rejectWith = new Error('transport failure')
   state.onRefresh = () => banner.setProps({ ...banner.props })
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.match(banner.render().html, /has NOT been confirmed/)
 })
@@ -696,7 +706,7 @@ test('a THROWN failure is reported as an UNKNOWN outcome, and refreshes the rows
   const banner = await mountBannerFromPage()
   state.cancel.rejectWith = new PermissionDeniedError('Forbidden: missing permission settings', 'settings')
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   assert.deepEqual(state.cancel.calls, [[undefined]], 'the action was called and it rejected')
   assert.equal(state.refreshes, 1, 'the authoritative rows are re-fetched, because they MAY have changed')
@@ -728,7 +738,7 @@ test('a STRUCTURED refusal still says nothing was cancelled — that one really 
     error: 'The active accounting connector changed while this ran, so nothing was cancelled — reload and check before retrying.',
   }
 
-  await banner.click(banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
+  await cancelThrough(banner, banner.render().controls.find((c) => c.label === 'Cancel all orphaned rows'))
 
   const { html } = banner.render()
   assert.match(html, /nothing was cancelled/, 'the server\'s guarantee is shown as given')

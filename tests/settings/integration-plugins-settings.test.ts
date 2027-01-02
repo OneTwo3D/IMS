@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
-import { mountClientComponent } from '@/tests/fixtures/render-client-component'
+import { confirmDialog, mountClientComponent, openConfirmDialog } from '@/tests/fixtures/render-client-component'
 import type { PluginSelectionSaveResult } from '@/lib/domain/integrations/plugin-save-outcome'
 import { listIntegrationPluginDescriptors } from '@/lib/domain/integrations/plugin-catalog'
 import {
@@ -224,4 +224,33 @@ test('the screen does NOT reconcile the crontab itself', async () => {
   await screen.click(screen.render().controls.find((c) => c.label.includes('Save')))
 
   assert.equal(state.clientCrontabSyncs, 0, 'no client-side scheduler round-trip to misclassify')
+})
+
+test('switching a plugin off saves nothing until the consequences are confirmed', async () => {
+  const screen = await mountSettings()
+  toggle(screen.render().tree, indexOfPlugin('woocommerce'), false)
+
+  await screen.click(screen.render().controls.find((c) => c.label.includes('Save')))
+
+  assert.equal(state.saves.length, 0, 'the click only asks')
+  const dialog = openConfirmDialog(screen.render().tree)
+  assert.equal(dialog?.title, 'Switch off the WooCommerce plugin?')
+  assert.match(dialog!.text, /Webhooks the store sends meanwhile are accepted and saved/)
+  assert.ok(!/Xero/.test(dialog!.text), 'only what is being switched off is described')
+
+  await confirmDialog(screen)
+
+  assert.equal(state.saves.length, 1)
+  assert.equal((state.saves[0] as Record<string, boolean>).woocommerce, false)
+  assert.equal(openConfirmDialog(screen.render().tree), null, 'and the dialog closes')
+})
+
+test('switching a plugin on is saved without a question', async () => {
+  const screen = await mountSettings()
+  toggle(screen.render().tree, indexOfPlugin('mintsoft'), true)
+
+  await screen.click(screen.render().controls.find((c) => c.label.includes('Save')))
+
+  assert.equal(openConfirmDialog(screen.render().tree), null)
+  assert.equal(state.saves.length, 1)
 })

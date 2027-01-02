@@ -18,10 +18,10 @@ import type { ConnectorOrphanSummary } from './connector-orphans'
  */
 
 // ---------------------------------------------------------------------------
-// Decision 1 — should the Integrations page redirect away?
+// Decision 1 — should the Integrations page show only "no integrations are switched on"?
 // ---------------------------------------------------------------------------
 
-export type SyncPageRedirectInput = {
+export type SyncPageEmptyInput = {
   /** True when ANY integration plugin (shopping / accounting / WMS) is enabled. */
   anyIntegrationPluginEnabled: boolean
   /** Whether this session holds `sync` — the permission that gates the stranded-row read. */
@@ -30,7 +30,7 @@ export type SyncPageRedirectInput = {
   strandedRowsExist: boolean
   /**
    * The stranded-row read FAILED, so whether rows exist is unknown. Distinct from
-   * `strandedRowsExist: false`: redirecting on a failed read would make a failure
+   * `strandedRowsExist: false`: showing the empty state on a failed read would make a failure
    * indistinguishable from "nothing is stranded", which is the exact blind spot this feature
    * exists to close.
    */
@@ -38,19 +38,19 @@ export type SyncPageRedirectInput = {
 }
 
 /**
- * The Integrations page sends an operator to the plugin settings when no integration is enabled
+ * With no integration enabled the Integrations page says so and points at the plugin settings
  * — there is nothing to configure otherwise.
  *
  * EXCEPT in the one state this feature exists for. When the last enabled plugin was the
  * accounting connector that stranded rows belong to, `activeConnector` is null and — by this
  * feature's own rule (buildStrandedSyncRowWhere(null)) — EVERY unresolved accounting row is
- * stranded. Redirecting first meant the only page that can show those rows was unreachable in
+ * stranded. Leaving first meant the only page that can show those rows was unreachable in
  * precisely the state that produces the most of them.
  *
- * The redirect is NOT weakened for any other reason: a session without `sync` never reads the
- * rows, and so redirects exactly as before.
+ * Nothing else suppresses the empty state: a session without `sync` never reads the rows, and so
+ * gets it exactly as before.
  */
-export function shouldRedirectFromSyncPage(input: SyncPageRedirectInput): boolean {
+export function hasNothingToShowOnSyncPage(input: SyncPageEmptyInput): boolean {
   if (input.anyIntegrationPluginEnabled) return false
   if (!input.hasSyncPermission) return true
   return !input.strandedRowsExist && !input.strandedRowsUnknown

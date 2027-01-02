@@ -206,3 +206,34 @@ export function mountClientComponent<P>(Component: (props: P) => ReactNodeish, i
 
   return { render, click, select, setProps, runEffects }
 }
+
+export type OpenDialog = { title: string; text: string; confirm: () => void }
+
+/** The confirm dialog that is open in a rendered tree, or null. Its body only renders in a portal, so it is read from its props. */
+export function openConfirmDialog(node: ReactNodeish): OpenDialog | null {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = openConfirmDialog(child)
+      if (found) return found
+    }
+    return null
+  }
+  const element = asElement(node)
+  if (!element?.props) return null
+  const { open, onConfirm, title, description } = element.props
+  if (open === true && typeof onConfirm === 'function') {
+    return {
+      title: String(title),
+      text: renderToStaticMarkup(description as React.ReactElement),
+      confirm: () => (onConfirm as (typed: string) => void)(''),
+    }
+  }
+  return openConfirmDialog(element.props.children)
+}
+
+/** Press the open confirm dialog's confirm button. Fails when no dialog is open: that is the defect under test. */
+export async function confirmDialog<P>(screen: Mounted<P>): Promise<void> {
+  const dialog = openConfirmDialog(screen.render().tree)
+  if (!dialog) throw new Error('confirmDialog: no confirm dialog is open')
+  await screen.click({ label: 'confirm', scope: '', onClick: dialog.confirm })
+}

@@ -32,6 +32,7 @@ import { Button } from '@/components/ui/button'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { Card } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import {
   Dialog,
   DialogContent,
@@ -559,6 +560,53 @@ export function MintsoftClient({ data, configured }: Props) {
     })
   }
 
+  const { ask, dialog } = useConfirmAction()
+
+  function confirmProductVerify() {
+    ask({
+      title: 'Run product verify now?',
+      description: <p>IMS checks every eligible product against Mintsoft and sends differences to Mintsoft, as the scheduled product verify does. Depending on the settings this can create, change or delete Mintsoft products.</p>,
+      confirmLabel: 'Run product verify',
+      run: handleRunProductVerify,
+    })
+  }
+
+  function confirmBundleVerify() {
+    ask({
+      title: 'Run bundle verify now?',
+      description: <p>IMS checks kits against Mintsoft bundles. For warehouses set to send bundles from IMS to Mintsoft, it can create bundles in Mintsoft.</p>,
+      confirmLabel: 'Run bundle verify',
+      run: handleRunBundleVerify,
+    })
+  }
+
+  // Only a binding that has gone live changes stock on a run; a dry run or notification-only run just compares.
+  function handleSyncNowClick(binding: MintsoftBindingRow) {
+    if (binding.stockSyncMode !== 'ALIGN_TO_WMS' || !binding.alignmentConfirmedAt) {
+      handleRunSyncNow(binding.id)
+      return
+    }
+    ask({
+      title: `Sync stock now for ${binding.warehouseCode}?`,
+      description: <p>This warehouse is live: IMS stock for <strong>{binding.warehouseCode}</strong> is corrected to Mintsoft&apos;s figures where this binding allows it, and stock adjustments are booked.</p>,
+      confirmLabel: 'Sync now',
+      run: () => handleRunSyncNow(binding.id),
+    })
+  }
+
+  function confirmReturnStatus(item: { id: string; externalReturnId: string }, status: 'QUARANTINED' | 'DISMISSED') {
+    const dismiss = status === 'DISMISSED'
+    ask({
+      title: `${dismiss ? 'Dismiss' : 'Quarantine'} return ${item.externalReturnId}?`,
+      description: dismiss
+        ? <p>The return is marked as dismissed. No stock is booked. You can still review, quarantine or restock it later.</p>
+        : <p>The return is marked as quarantined. This is a label only: no stock is moved or booked.</p>,
+      confirmLabel: dismiss ? 'Dismiss return' : 'Mark quarantined',
+      destructive: dismiss,
+      run: () => handleUpdateReturnStatus(item.id, status),
+    })
+  }
+
   function handleRunProductVerify() {
     setError('')
     startTransition(async () => {
@@ -701,6 +749,7 @@ export function MintsoftClient({ data, configured }: Props) {
   return (
     <div className="space-y-6">
       {stepUpDialog}
+      {dialog}
       <Card className="p-6 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -743,11 +792,11 @@ export function MintsoftClient({ data, configured }: Props) {
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" onClick={handleRunProductVerify} disabled={isPending || !configured}>
+          <Button type="button" variant="outline" onClick={confirmProductVerify} disabled={isPending || !configured}>
             <RefreshCw className="mr-2 h-4 w-4" />
             Run Product Verify
           </Button>
-          <Button type="button" variant="outline" onClick={handleRunBundleVerify} disabled={isPending || !configured}>
+          <Button type="button" variant="outline" onClick={confirmBundleVerify} disabled={isPending || !configured}>
             <RefreshCw className="mr-2 h-4 w-4" />
             Run Bundle Verify
           </Button>
@@ -916,7 +965,7 @@ export function MintsoftClient({ data, configured }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => handleRunSyncNow(binding.id)}
+                        onClick={() => handleSyncNowClick(binding)}
                         disabled={isPending || !binding.active || binding.stockSyncMode === 'DISABLED'}
                         aria-label={`Sync stock now for ${binding.warehouseCode}`}
                       >
@@ -1268,7 +1317,7 @@ export function MintsoftClient({ data, configured }: Props) {
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => handleUpdateReturnStatus(item.id, 'QUARANTINED')}
+                        onClick={() => confirmReturnStatus(item, 'QUARANTINED')}
                         disabled={isPending || item.status === 'QUARANTINED' || item.status === 'RESTOCKED'}
                       >
                         Quarantine
@@ -1277,7 +1326,7 @@ export function MintsoftClient({ data, configured }: Props) {
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => handleUpdateReturnStatus(item.id, 'DISMISSED')}
+                        onClick={() => confirmReturnStatus(item, 'DISMISSED')}
                         disabled={isPending || item.status === 'DISMISSED' || item.status === 'RESTOCKED'}
                       >
                         Dismiss

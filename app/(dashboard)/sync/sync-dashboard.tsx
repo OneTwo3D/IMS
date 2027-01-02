@@ -1,6 +1,7 @@
 'use client'
 
 import { Card } from '@/components/ui/card'
+import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useEffect } from 'react'
 import { SyncClient } from './sync-client'
@@ -254,93 +255,62 @@ export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappin
     )
   }
 
+  function connectedLabel(c: ConnectorDef): string | null {
+    if (c.id === 'woocommerce') return woocommerceConnected ? 'Connected' : null
+    if (isWmsConnectorId(c.id)) return wmsData?.connectorId === c.id && wmsConfigured ? 'Configured' : null
+    return isAccountingConnectorUiId(c.id) && accountingConnected ? 'Connected' : null
+  }
+
+  const sections = [
+    { category: 'shopping', title: 'Shopping Platforms' },
+    { category: 'wms', title: 'Warehouse Management' },
+    { category: 'accounting', title: 'Accounting' },
+  ] as const
+
   return (
     <div className="space-y-6">
-      {/* Shopping Connectors */}
-      <div>
-        <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">Shopping Platforms</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {visibleConnectors.filter((c) => c.category === 'shopping').map((c) => (
-            <Card
-              key={c.id}
-              className={`p-5 space-y-3 transition-colors ${c.available ? 'cursor-pointer hover:border-primary/50' : 'opacity-50'}`}
-              onClick={() => c.available && setActiveConnector(c.id)}
-            >
-              <div className="flex items-center justify-between">
-                {CONNECTOR_LOGOS[c.id]}
-                {c.id === 'woocommerce' && woocommerceConnected && (
-                  <ToneBadge tone="success" size="sm">
-                    Connected
-                  </ToneBadge>
-                )}
-                {!c.available && (
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
-                    Coming Soon
-                  </span>
-                )}
-              </div>
-              <p className="text-sm text-muted-foreground">{c.description}</p>
-            </Card>
-          ))}
+      {sections.map((section) => (
+        <div key={section.category}>
+          <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">{section.title}</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {visibleConnectors.filter((c) => c.category === section.category).map((c) => (
+              <ConnectorCard key={c.id} connector={c} logo={CONNECTOR_LOGOS[c.id]} status={connectedLabel(c)} />
+            ))}
+          </div>
         </div>
-      </div>
-
-      <div>
-        <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">Warehouse Management</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {visibleConnectors.filter((c) => c.category === 'wms').map((c) => (
-            <Card
-              key={c.id}
-              className={`p-5 space-y-3 transition-colors ${c.available ? 'cursor-pointer hover:border-primary/50' : 'opacity-50'}`}
-              onClick={() => c.available && setActiveConnector(c.id)}
-            >
-              <div className="flex items-center justify-between">
-                {CONNECTOR_LOGOS[c.id]}
-                {isWmsConnectorId(c.id) && wmsData?.connectorId === c.id && wmsConfigured && (
-                  <ToneBadge tone="success" size="sm">
-                    Configured
-                  </ToneBadge>
-                )}
-                {!c.available && (
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
-                    Coming Soon
-                  </span>
-                )}
-              </div>
-              <p className="text-sm text-muted-foreground">{c.description}</p>
-            </Card>
-          ))}
-        </div>
-      </div>
-
-      {/* Accounting Connectors */}
-      <div>
-        <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">Accounting</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {visibleConnectors.filter((c) => c.category === 'accounting').map((c) => (
-            <Card
-              key={c.id}
-              className={`p-5 space-y-3 transition-colors ${c.available ? 'cursor-pointer hover:border-primary/50' : 'opacity-50'}`}
-              onClick={() => c.available && setActiveConnector(c.id)}
-            >
-              <div className="flex items-center justify-between">
-                {CONNECTOR_LOGOS[c.id]}
-                {isAccountingConnectorUiId(c.id) && accountingConnected && (
-                  <ToneBadge tone="success" size="sm">
-                    Connected
-                  </ToneBadge>
-                )}
-                {!c.available && (
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
-                    Coming Soon
-                  </span>
-                )}
-              </div>
-              <p className="text-sm text-muted-foreground">{c.description}</p>
-            </Card>
-          ))}
-        </div>
-      </div>
+      ))}
     </div>
+  )
+}
+
+/**
+ * One card on the Integrations grid. The whole card is a link, so it is reached with Tab and opened
+ * with Enter. A connector that is not offered is a plain card with no link.
+ */
+function ConnectorCard({ connector, logo, status }: { connector: ConnectorDef; logo: React.ReactNode; status: string | null }) {
+  const card = (
+    <Card className={`h-full p-5 space-y-3 transition-colors ${connector.available ? 'group-hover:border-primary/50' : 'opacity-50'}`}>
+      <div className="flex items-center justify-between">
+        <span aria-hidden="true">{logo}</span>
+        {status && (
+          <ToneBadge tone="success" size="sm">
+            {status}
+          </ToneBadge>
+        )}
+        {!connector.available && (
+          <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
+            Coming Soon
+          </span>
+        )}
+      </div>
+      <h3 className="text-sm font-semibold">{connector.name}</h3>
+      <p className="text-sm text-muted-foreground">{connector.description}</p>
+    </Card>
+  )
+  if (!connector.available) return card
+  return (
+    <Link href={`/sync?connector=${connector.id}`} scroll={false} className="group block rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+      {card}
+    </Link>
   )
 }

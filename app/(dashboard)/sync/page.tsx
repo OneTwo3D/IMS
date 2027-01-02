@@ -3,7 +3,6 @@ import type { Metadata } from 'next'
 import Link from 'next/link'
 import { History } from 'lucide-react'
 import { buttonVariants } from '@/components/ui/button-variants'
-import { redirect } from 'next/navigation'
 import {
   getShoppingConnectorCredentials,
   getShoppingConnectorPaymentMethods,
@@ -33,7 +32,7 @@ import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { getCrossConnectorOrphanSummary, getFailedAccountingSyncSummary } from '@/app/actions/accounting-sync'
 import { getStrandedAccountingSyncRows } from '@/app/actions/accounting-stranded-rows'
 import type { StrandedSyncRowsResult } from '@/lib/domain/accounting/stranded-sync-rows'
-import { shouldRedirectFromSyncPage } from '@/lib/domain/accounting/stranded-sync-visibility'
+import { hasNothingToShowOnSyncPage } from '@/lib/domain/accounting/stranded-sync-visibility'
 import { getSession, requirePermission } from '@/lib/auth/server'
 import { hasPermission, isAdmin } from '@/lib/permissions'
 import { isAuthorizationDenial } from '@/lib/auth/session-gates'
@@ -99,6 +98,26 @@ async function panel<T>(label: string, read: () => Promise<T>): Promise<T | null
     console.error(`[sync] the ${label} panel failed to load`, error)
     return null
   }
+}
+
+function NoIntegrationsEnabled({ canSwitchOn }: { canSwitchOn: boolean }) {
+  return (
+    <div className="space-y-6 max-w-5xl">
+      <h1 className="text-2xl font-semibold">Integrations</h1>
+      <div className="space-y-3 rounded-md border p-6">
+        <p className="font-medium">No integrations are switched on.</p>
+        <p className="text-sm text-muted-foreground">
+          Switch on WooCommerce, Xero or Mintsoft in Settings &gt; System &gt; Plugins, then connect it here.
+          {canSwitchOn ? null : ' Ask an administrator to do this.'}
+        </p>
+        {canSwitchOn && (
+          <Link href="/settings/system?tab=plugins" className={buttonVariants({ size: 'sm' })}>
+            Open plugin settings
+          </Link>
+        )}
+      </div>
+    </div>
+  )
 }
 
 export default async function SyncPage() {
@@ -169,8 +188,8 @@ export default async function SyncPage() {
   const { availableWmsConnectorIds, ambiguousWmsConnectorIds } = deriveSyncPageWmsConnectorIds(wmsResolution)
   // AMBIGUOUS STILL COUNTS AS "A PLUGIN IS ENABLED" (PR #680 (WMS connector removal) round 10, Codex HIGH 1).
   // `activeWmsConnector` is null when two WMS connectors are enabled, because nothing may route to a
-  // guessed warehouse — but this flag decides whether the page redirects away as an install with no
-  // integrations at all. Folding the two together would make the screen that links to the Integration
+  // guessed warehouse — but this flag decides whether the page shows only its "no integrations are
+  // switched on" state. Folding the two together would make the screen that links to the Integration
   // Plugins switches unreachable in precisely the state those switches caused, which is the same
   // shape as HIGH 2: a misconfiguration that removes its own remedy.
   const anyIntegrationPluginEnabled = !!(
@@ -181,9 +200,9 @@ export default async function SyncPage() {
   // o3d-osl8 item 1: the rows behind the orphan count, with identifying detail. Deliberately NOT
   // scoped to the active connector — a row stranded on a retired one appears in no other view.
   //
-  // READ BEFORE THE REDIRECT BELOW, on purpose. When the retired accounting connector was the
+  // READ BEFORE THE EMPTY STATE BELOW, on purpose. When the retired accounting connector was the
   // last enabled plugin, every unresolved accounting row is stranded (buildStrandedSyncRowWhere
-  // returns an unscoped predicate) — and redirecting first made this page, the only one that can
+  // returns an unscoped predicate) — and leaving first made this page, the only one that can
   // show them, unreachable in exactly that state.
   //
   // The loader returns per-row detail (ids, referenced entities, external transaction ids, raw
@@ -205,14 +224,15 @@ export default async function SyncPage() {
     console.error('[sync] failed to load stranded accounting sync rows', error)
   }
 
-  if (shouldRedirectFromSyncPage({
+  if (hasNothingToShowOnSyncPage({
     anyIntegrationPluginEnabled,
     // Invariant, not a shortcut: requirePermission('sync') above is the only way to get here.
     hasSyncPermission: true,
     strandedRowsExist: (stranded?.rows.length ?? 0) > 0,
     strandedRowsUnknown: strandedLoadFailed,
   })) {
-    redirect('/settings/system?tab=plugins')
+    // Said here, not redirected: a redirect to the Plugins tab gave no reason, and "Back to Integrations" went there too.
+    return <NoIntegrationsEnabled canSwitchOn={hasPermission(session.user.role, 'settings.company')} />
   }
 
   // The dashboard's own reads, started together as before. They are ONE panel: unlike the banners

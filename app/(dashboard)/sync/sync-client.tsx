@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Card } from '@/components/ui/card'
 import { LoadingProgress } from '@/components/ui/loading-progress'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import {
@@ -180,6 +181,23 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]['id']
 
+/** A sync log error: one line until opened, then the whole text with a Copy button. Opens by mouse or keyboard. */
+function SyncLogError({ message }: { message: string }) {
+  const [copied, setCopied] = useState(false)
+  function copy() {
+    navigator.clipboard.writeText(message).then(() => setCopied(true), () => setCopied(false))
+  }
+  return (
+    <details>
+      <summary className="max-w-56 cursor-pointer truncate rounded-sm focus-visible:outline-2 focus-visible:outline-ring">{message}</summary>
+      <p className="mt-1 whitespace-pre-wrap break-words">{message}</p>
+      <Button type="button" variant="outline" size="sm" className="mt-1 h-7 text-xs" onClick={copy}>
+        <Copy className="mr-1 h-3 w-3" />{copied ? 'Copied' : 'Copy error'}
+      </Button>
+    </details>
+  )
+}
+
 function EnvOverrideNotice({ overrides }: { overrides: Record<string, string> }) {
   const entries = Object.entries(overrides)
   if (entries.length === 0) return null
@@ -285,6 +303,17 @@ function HelperPluginCard({
     return () => { cancelled = true }
   }, [])
 
+  const { ask, dialog } = useConfirmAction()
+
+  function confirmPushNow() {
+    ask({
+      title: 'Push exchange rates to the store?',
+      description: <p>The current IMS exchange rates are sent to WooCommerce now and replace the rates the store holds.</p>,
+      confirmLabel: 'Push rates',
+      run: () => void handlePushNow(),
+    })
+  }
+
   async function handlePushNow() {
     setPushing(true)
     setPushResult(null)
@@ -304,6 +333,7 @@ function HelperPluginCard({
 
   return (
     <Card className="p-6 space-y-4">
+      {dialog}
       <div>
         <h2 className="text-base font-semibold">onetwoInventory Helper plugin</h2>
         <p className="text-xs text-muted-foreground mt-1">
@@ -360,7 +390,7 @@ function HelperPluginCard({
             )}
           </div>
           <div className="flex items-center gap-2 pt-3">
-            <Button variant="outline" size="sm" onClick={handlePushNow} disabled={pushing || !fxPushEnabled || aeliaSource}>
+            <Button variant="outline" size="sm" onClick={confirmPushNow} disabled={pushing || !fxPushEnabled || aeliaSource}>
               {pushing ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5 mr-1" />}
               Push Now
             </Button>
@@ -423,6 +453,22 @@ function WebhookSecretField({
   // load-time flag; `value` is only non-empty when freshly generated this session.
   const hasSecret = !!value || hadSecretOnLoad
 
+  const { ask, dialog } = useConfirmAction()
+
+  function handleGenerateClick() {
+    if (!value && !hadSecretOnLoad) {
+      void handleGenerate()
+      return
+    }
+    ask({
+      title: 'Replace the webhook secret?',
+      description: <p>A new secret replaces the current one and is saved at once. The old one keeps working for a limited time: run &quot;Setup Webhooks in WooCommerce&quot; afterwards so the store signs with the new one.</p>,
+      confirmLabel: 'Replace secret',
+      destructive: true,
+      run: () => void handleGenerate(),
+    })
+  }
+
   async function handleGenerate() {
     const secret = generateSecret()
     onChange(secret)
@@ -479,6 +525,7 @@ function WebhookSecretField({
 
   return (
     <div className="space-y-2 rounded-md border border-border bg-muted/20 p-4">
+      {dialog}
       <div className="flex items-center gap-2">
         <KeyRound className="h-4 w-4 text-muted-foreground" />
         <Label className="font-medium">Webhook Secret</Label>
@@ -548,7 +595,7 @@ function WebhookSecretField({
             </p>
           )}
           {canManageConnection && (<>
-          <Button variant="outline" size="sm" onClick={handleGenerate} disabled={saving}>
+          <Button variant="outline" size="sm" onClick={handleGenerateClick} disabled={saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <KeyRound className="h-3.5 w-3.5 mr-1" />}
             {saving ? 'Saving...' : 'Regenerate Secret'}
           </Button>
@@ -571,7 +618,7 @@ function WebhookSecretField({
           <p className="text-xs text-muted-foreground">
             No webhook secret configured. Generate one and paste it into WooCommerce → Settings → Advanced → Webhooks.
           </p>
-          <Button variant="outline" size="sm" onClick={handleGenerate} disabled={saving}>
+          <Button variant="outline" size="sm" onClick={handleGenerateClick} disabled={saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <KeyRound className="h-3.5 w-3.5 mr-1" />}
             {saving ? 'Saving...' : 'Generate Secret'}
           </Button>
@@ -600,6 +647,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     return result
   }
   const [isPending, startTransition] = useTransition()
+  const { ask, dialog } = useConfirmAction()
   const [s, setS] = useState(init)
   const [saved, setSaved] = useState(false)
   const [baselineText, setBaselineText] = useState(init.wc_stock_baseline_at ?? '')
@@ -1037,6 +1085,43 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     })
   }
 
+  function confirmReimport() {
+    ask({
+      title: 'Re-import active orders?',
+      description: <p>IMS reads the active orders from WooCommerce again and creates sales orders for those it does not hold yet, which can reserve stock.</p>,
+      confirmLabel: 'Re-import',
+      run: () => void handleStartInitialImport(),
+    })
+  }
+
+  function confirmProductSync() {
+    ask({
+      title: 'Sync products now?',
+      description: <p>IMS reads products from WooCommerce and creates or updates IMS products from them, which can overwrite product details in IMS. This button does not send IMS product data to the store.</p>,
+      confirmLabel: 'Sync products',
+      run: () => handleSync('products'),
+    })
+  }
+
+  function confirmStockPush() {
+    ask({
+      title: 'Push stock to WooCommerce now?',
+      description: <p>The available quantity of every matched product is sent to the store and replaces the stock figures there.</p>,
+      confirmLabel: 'Push stock',
+      run: () => handleSync('stock'),
+    })
+  }
+
+  function confirmResetWcIdCache() {
+    ask({
+      title: 'Reset cached product IDs?',
+      description: <p>IMS forgets the WooCommerce product ID of every product and finds each one again by SKU on later syncs, which are slower. A stock push that is running stops. Nothing changes in WooCommerce.</p>,
+      confirmLabel: 'Reset IDs',
+      destructive: true,
+      run: handleResetWcIdCache,
+    })
+  }
+
   function handleStatusMappingChange(externalStatus: string, imsStatus: string) {
     startTransition(async () => {
       await upsertShoppingStatusMapping(externalStatus, imsStatus)
@@ -1057,6 +1142,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   return (
     <div className="space-y-4">
       {stepUpDialog}
+      {dialog}
       {/* Tab bar */}
       <div className="flex gap-1 border-b border-border">
         {visibleTabs.map((t) => (
@@ -1224,7 +1310,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     </ul>
                   </div>
                 )}
-                <Button size="sm" variant="outline" onClick={handleStartInitialImport} disabled={importStarting}>
+                <Button size="sm" variant="outline" onClick={confirmReimport} disabled={importStarting}>
                   {importStarting ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <RefreshCw className="h-3 w-3 mr-1" />}
                   Re-import active orders
                 </Button>
@@ -1467,7 +1553,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     </label>
                   ))}
                 </div>
-                <Button size="sm" onClick={() => handleSync('products')} disabled={isPending || productSyncBusy}>
+                <Button size="sm" onClick={confirmProductSync} disabled={isPending || productSyncBusy}>
                   {productSyncBusy ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <RefreshCw className="h-3 w-3 mr-1" />}
                   Sync Products Now
                 </Button>
@@ -1546,7 +1632,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                   </p>
                 )}
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Button size="sm" variant="outline" onClick={() => handleSync('stock')} disabled={isPending || stockSyncBusy || isStockPushUnsaved}>
+                  <Button size="sm" variant="outline" onClick={confirmStockPush} disabled={isPending || stockSyncBusy || isStockPushUnsaved}>
                     {stockSyncBusy ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <ArrowUpFromLine className="h-3 w-3 mr-1" />}
                     Push Stock Now
                   </Button>
@@ -1554,7 +1640,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     data-testid="reset-wc-id-cache"
                     size="sm"
                     variant="outline"
-                    onClick={handleResetWcIdCache}
+                    onClick={confirmResetWcIdCache}
                     disabled={isPending}
                     title="Clear every cached WooCommerce product ID. Use after restoring a DB or manually editing WC settings — the next sync will re-resolve SKUs against the live store."
                   >
@@ -1662,7 +1748,9 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                       <TableCell className="py-1.5 text-xs">
                         <StatusBadge domain="shoppingSync" status={l.status} size="sm" />
                       </TableCell>
-                      <TableCell className="py-1.5 text-xs text-destructive max-w-40 truncate">{l.errorMessage ?? ''}</TableCell>
+                      <TableCell className="py-1.5 text-xs text-destructive max-w-60 whitespace-normal align-top">
+                        {l.errorMessage ? <SyncLogError message={l.errorMessage} /> : null}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
