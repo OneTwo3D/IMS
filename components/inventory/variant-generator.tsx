@@ -151,7 +151,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
               className="flex-1"
             />
             <Button
-              type="button"
+              type="button" aria-label={`Remove attribute ${opt.name || i + 1}`}
               variant="ghost"
               size="icon"
               onClick={() => removeOption(i)}
@@ -224,7 +224,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="w-12 px-2" />
+                <TableHead className="w-12 px-2"><span className="sr-only">Image</span></TableHead>
                 <TableHead>Name</TableHead>
                 <TableHead>SKU</TableHead>
                 <TableHead className="text-right">Stock</TableHead>
@@ -233,14 +233,14 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                 <TableHead className="text-right">Incoming</TableHead>
                 <TableHead className="text-right">Price</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead className="w-10" />
+                <TableHead className="w-10"><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {variants.map((v) => (
                 <TableRow key={v.id}>
                   <TableCell className="w-12 px-2 py-1">
-                    <Link href={`/inventory/${v.id}`} className="block">
+                    <Link href={`/inventory/${v.id}`} className="block" aria-label={`${v.name} (${v.sku})`}>
                       {v.imageUrl ? (
                         /* eslint-disable-next-line @next/next/no-img-element */
                         <img src={v.imageUrl} alt={v.name} className="h-8 w-8 rounded object-cover border border-border bg-muted" />
@@ -284,13 +284,14 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-0.5">
-                      <StockFlowButton productId={v.id} iconOnly />
+                      <StockFlowButton productId={v.id} iconOnly productLabel={v.sku} />
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon"
                         className="h-7 w-7 text-muted-foreground hover:text-destructive"
                         title="Delete or deactivate variant"
+                        aria-label={`Delete or deactivate variant ${v.sku}`}
                         onClick={() => handleDeleteVariant(v.id, v.sku)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />

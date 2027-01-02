@@ -48,7 +48,7 @@ function StockCell({ entry, dim, label }: { entry: StockLevelEntry; dim?: boolea
   const total = entry.total
   return (
     <span className={`font-mono text-xs text-right max-sm:text-left ${dim ? 'text-muted-foreground' : available <= 0 ? 'text-destructive' : 'text-foreground'}`}>
-      <span className="hidden font-sans text-[11px] text-muted-foreground max-sm:block">{label}</span>
+      <span className="hidden font-sans text-xs text-muted-foreground max-sm:block">{label}</span>
       {total}
       {total !== available
         ? <span className="text-muted-foreground"> ({available})</span>
@@ -215,7 +215,7 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
                       placeholder="0"
                       className={`h-8 w-24 text-right text-sm font-mono max-sm:col-span-2 max-sm:h-11 max-sm:w-full max-sm:text-base ${line.qty > from.available && from.available > 0 ? 'border-destructive text-destructive' : ''}`}
                     />
-                    <Button type="button" variant="ghost" size="icon" onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="h-8 w-8 text-muted-foreground hover:text-destructive max-sm:col-start-2 max-sm:row-start-1 max-sm:h-11 max-sm:w-11 max-sm:justify-self-end">
+                    <Button type="button" aria-label={`Remove ${line.sku}`} variant="ghost" size="icon" onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="h-8 w-8 text-muted-foreground hover:text-destructive max-sm:col-start-2 max-sm:row-start-1 max-sm:h-11 max-sm:w-11 max-sm:justify-self-end">
                       <X className="h-3.5 w-3.5" />
                     </Button>
                   </div>

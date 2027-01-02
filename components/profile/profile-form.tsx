@@ -168,7 +168,7 @@ export function ProfileForm({ user }: { user: UserData }) {
               <AvatarFallback className="text-lg">{initials}</AvatarFallback>
             </Avatar>
             <button
-              type="button"
+              type="button" aria-label="Change profile picture"
               onClick={() => fileRef.current?.click()}
               className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
               disabled={uploading}

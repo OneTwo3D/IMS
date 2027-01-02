@@ -172,7 +172,7 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
           <TableRow className="bg-muted/50">
             <TableHead>Reference</TableHead>
             <TableHead>Type</TableHead>
-            <TableHead className="w-12 px-2" />
+            <TableHead className="w-12 px-2"><span className="sr-only">Image</span></TableHead>
             <TableHead>Product</TableHead>
             <TableHead>Warehouse</TableHead>
             <TableHead>Manufacturer</TableHead>
@@ -225,11 +225,11 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
             {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)} of {total}
           </p>
           <div className="flex items-center gap-1">
-            <Button variant="outline" size="icon" className="h-8 w-8" disabled={page <= 1 || isPending} onClick={() => handlePage(page - 1)}>
+            <Button variant="outline" size="icon" className="h-8 w-8" disabled={page <= 1 || isPending} onClick={() => handlePage(page - 1)} aria-label="Previous page">
               <ChevronLeft className="h-4 w-4" />
             </Button>
             <span className="text-sm px-2">{page} / {totalPages}</span>
-            <Button variant="outline" size="icon" className="h-8 w-8" disabled={page >= totalPages || isPending} onClick={() => handlePage(page + 1)}>
+            <Button variant="outline" size="icon" className="h-8 w-8" disabled={page >= totalPages || isPending} onClick={() => handlePage(page + 1)} aria-label="Next page">
               <ChevronRight className="h-4 w-4" />
             </Button>
           </div>
@@ -485,7 +485,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                     <ProductIdentity name={selectedProduct.name} sku={selectedProduct.sku} />
                     <span className="text-xs text-muted-foreground ml-2">({selectedProduct.components.length} components)</span>
                   </div>
-                  <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => { setSelectedProduct(null); setProductSearch(''); setMaxUnits(null) }}>
+                  <Button aria-label={`Clear selected product ${selectedProduct.sku}`} variant="ghost" size="icon" className="h-6 w-6" onClick={() => { setSelectedProduct(null); setProductSearch(''); setMaxUnits(null) }}>
                     <X className="h-3 w-3" />
                   </Button>
                 </div>

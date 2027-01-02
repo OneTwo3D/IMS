@@ -355,7 +355,7 @@ export function WarehousesTable({ warehouses: initial, showStoreSync = true, onC
             <TableHead className="text-xs text-center">Default</TableHead>
             {showStoreSync && <TableHead className="text-xs text-center">Store Sync</TableHead>}
             <TableHead className="text-xs text-center">Active</TableHead>
-            <TableHead className="w-20" />
+            <TableHead className="w-20"><span className="sr-only">Actions</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -398,10 +398,10 @@ export function WarehousesTable({ warehouses: initial, showStoreSync = true, onC
               </TableCell>
               <TableCell className="text-right">
                 <div className="flex items-center justify-end gap-1">
-                  <Button variant="ghost" size="icon" onClick={() => openEdit(w)} title="Edit">
+                  <Button aria-label={`Edit warehouse ${w.name}`} variant="ghost" size="icon" onClick={() => openEdit(w)} title="Edit">
                     <Pencil className="h-3.5 w-3.5" />
                   </Button>
-                  <Button variant="ghost" size="icon" onClick={() => handleDelete(w)} disabled={deletingId === w.id}
+                  <Button aria-label={`Delete warehouse ${w.name}`} variant="ghost" size="icon" onClick={() => handleDelete(w)} disabled={deletingId === w.id}
                     title="Delete" className="text-destructive hover:text-destructive">
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>

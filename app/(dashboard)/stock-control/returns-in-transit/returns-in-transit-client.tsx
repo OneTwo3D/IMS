@@ -111,7 +111,7 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
                   <th className="py-1 pr-3 text-right">In transit</th>
                   <th className="py-1 pr-3 text-right">Value at cost</th>
                   <th className="py-1 pr-3 text-right">Age (days)</th>
-                  <th className="py-1 pr-3" />
+                  <th className="py-1 pr-3"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>

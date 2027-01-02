@@ -59,7 +59,7 @@ function DefinitionForm({
       <div className="space-y-1">
         <Label className="text-xs">Key * {creating ? '' : '(fixed)'}</Label>
         <Input className="h-8 text-sm font-mono" value={draft.key} disabled={!creating} onChange={(e) => set('key', e.target.value)} placeholder="e.g. hazard_class" />
-        {creating && <p className="text-[11px] text-muted-foreground">Lower-case letters, digits and underscores. It cannot be changed later: it is the CSV column name (cf:key).</p>}
+        {creating && <p className="text-xs text-muted-foreground">Lower-case letters, digits and underscores. It cannot be changed later: it is the CSV column name (cf:key).</p>}
       </div>
       <div className="space-y-1">
         <Label className="text-xs">Type</Label>
@@ -71,7 +71,7 @@ function DefinitionForm({
         >
           {CUSTOM_FIELD_TYPES.map((t) => <option key={t} value={t}>{CUSTOM_FIELD_TYPE_LABELS[t]}</option>)}
         </select>
-        {locked && <p className="text-[11px] text-muted-foreground">{valueCount} value{valueCount === 1 ? '' : 's'} stored, so the type is fixed. Switch this field off and add a new one to change type.</p>}
+        {locked && <p className="text-xs text-muted-foreground">{valueCount} value{valueCount === 1 ? '' : 's'} stored, so the type is fixed. Switch this field off and add a new one to change type.</p>}
       </div>
       {draft.type === 'STRING' && (
         <div className="space-y-1 sm:col-span-2">
@@ -202,10 +202,10 @@ export function CustomFieldDefinitionsManager({ definitions }: { definitions: Cu
                         </div>
                       ) : (
                         <div className="flex items-center justify-between gap-3">
-                          <div className={`min-w-0 ${row.active ? '' : 'opacity-60'}`}>
+                          <div className={`min-w-0 ${row.active ? '' : 'text-muted-foreground'}`}>
                             <div className="text-sm font-medium">
                               {row.label}{row.required ? ' *' : ''}
-                              {!row.active && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal">Hidden</span>}
+                              {!row.active && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs font-normal">Hidden</span>}
                             </div>
                             <div className="text-xs text-muted-foreground">
                               <span className="font-mono">cf:{row.key}</span> · {CUSTOM_FIELD_TYPE_LABELS[row.type]}
@@ -217,11 +217,11 @@ export function CustomFieldDefinitionsManager({ definitions }: { definitions: Cu
                             <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" onClick={() => toggleActive(row)} disabled={pending}>
                               {row.active ? 'Hide' : 'Show'}
                             </Button>
-                            <Button type="button" size="icon" variant="ghost" className="h-7 w-7" title="Edit" onClick={() => startEdit(row)} disabled={pending}>
+                            <Button aria-label={`Edit field ${row.label}`} type="button" size="icon" variant="ghost" className="h-7 w-7" title="Edit" onClick={() => startEdit(row)} disabled={pending}>
                               <Pencil className="h-3.5 w-3.5" />
                             </Button>
                             <Button
-                              type="button" size="icon" variant="ghost" className="h-7 w-7"
+                              type="button" aria-label={`Delete field ${row.label}`} size="icon" variant="ghost" className="h-7 w-7"
                               title={row.valueCount > 0 ? 'A field that holds values cannot be deleted. Hide it instead.' : 'Delete'}
                               onClick={() => remove(row)} disabled={pending || row.valueCount > 0}
                             >

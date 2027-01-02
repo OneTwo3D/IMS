@@ -75,7 +75,7 @@ function NumberingRow({ row }: { row: DocumentNumberingRow }) {
     <div className="py-3 border-b border-border/50 last:border-b-0 space-y-2" data-testid={`numbering-${row.type}`}>
       <div>
         <div className="text-sm font-medium">{row.label}</div>
-        <div className="text-[11px] text-muted-foreground">{row.description}</div>
+        <div className="text-xs text-muted-foreground">{row.description}</div>
       </div>
       <div className="flex flex-wrap items-end gap-4">
         <div className="space-y-1">
@@ -100,7 +100,7 @@ function NumberingRow({ row }: { row: DocumentNumberingRow }) {
           Save pattern
         </Button>
       </div>
-      <p className="text-[11px] text-muted-foreground">
+      <p className="text-xs text-muted-foreground">
         {row.isDefault
           ? `Using the default (${shownDefault}), which starts with the prefix above. Leave the pattern empty to keep it.`
           : 'Using your pattern. Empty the box and save to go back to the default.'}
@@ -125,7 +125,7 @@ function NumberingRow({ row }: { row: DocumentNumberingRow }) {
           <Button size="sm" variant="outline" onClick={resetCounter} disabled={isPending || nextNumber === ''}>
             Set next number
           </Button>
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             Cannot go back to a number already in use{row.highestUsed > 0 ? ` (highest in use: ${row.highestUsed})` : ''}.
           </p>
         </div>
@@ -151,7 +151,7 @@ export function DocumentNumberingPanel({ overview }: { overview: DocumentNumberi
         {' '}<code className="font-mono text-xs">{'{RAND:4}'}</code> four random letters and digits.
         Numbers are never padded unless you write the width.
       </p>
-      <p className="text-[11px] text-muted-foreground mb-2">
+      <p className="text-xs text-muted-foreground mb-2">
         A pattern needs <code className="font-mono">{'{SEQ}'}</code> or <code className="font-mono">{'{RAND:n}'}</code>. Changing a pattern never renumbers a document that already exists.
         If the next number is already taken, IMS skips to the next free one.
       </p>
@@ -160,11 +160,11 @@ export function DocumentNumberingPanel({ overview }: { overview: DocumentNumberi
         <div className="py-3 space-y-1" data-testid="numbering-sales-invoice">
           <div className="text-sm font-medium flex items-center gap-2">
             Sales invoice
-            <span className="inline-flex items-center gap-1 rounded-full px-1.5 py-0 text-[10px] font-medium bg-muted text-muted-foreground">
+            <span className="inline-flex items-center gap-1 rounded-full px-1.5 py-0 text-xs font-medium bg-muted text-muted-foreground">
               <Lock className="h-3 w-3" aria-hidden /> Owned by {overview.salesInvoice.ownerLabel}
             </span>
           </div>
-          <p className="text-[11px] text-muted-foreground">{overview.salesInvoice.message}</p>
+          <p className="text-xs text-muted-foreground">{overview.salesInvoice.message}</p>
         </div>
       </div>
     </Card>

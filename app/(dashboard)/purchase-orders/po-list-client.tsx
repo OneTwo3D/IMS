@@ -468,7 +468,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
                       ) : c.label}
                     </TableHead>
                   ))}
-                  <TableHead className="w-8" />
+                  <TableHead className="w-8"><span className="sr-only">Open</span></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -476,8 +476,8 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
                   <TableRow key={po.id}>
                     {visCols.map((c) => renderCell(c.key, po))}
                     <TableCell>
-                      <Link href={`/purchase-orders/${po.id}`}>
-                        <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                      <Link href={`/purchase-orders/${po.id}`} aria-label={`Open purchase order ${po.reference}`}>
+                        <ChevronRight aria-hidden="true" className="h-4 w-4 text-muted-foreground" />
                       </Link>
                     </TableCell>
                   </TableRow>

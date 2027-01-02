@@ -115,7 +115,7 @@ export function CustomFieldsCard({ data, canEdit, note }: { data: CustomFieldCar
                     {field.type === 'DATETIME' ? ' (UTC)' : ''}
                   </label>
                   {renderInput(field)}
-                  {fieldErrors[field.id] && <p className="mt-0.5 text-[11px] text-destructive">{fieldErrors[field.id]}</p>}
+                  {fieldErrors[field.id] && <p className="mt-0.5 text-xs text-destructive">{fieldErrors[field.id]}</p>}
                 </div>
               ))}
             </div>

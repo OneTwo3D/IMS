@@ -7,7 +7,7 @@ export const AWAITING_PAYMENT_HINT = 'This shop order is awaiting payment. It ca
 /** "Awaiting payment": an imported shop order with no payment recorded, so its stock may be reserved but it is not ready to fulfil. */
 export function AwaitingPaymentBadge({ compact = false }: { compact?: boolean }) {
   return (
-    <ToneBadge tone="warning" size="sm" icon={Clock} data-testid="awaiting-payment-badge" title={AWAITING_PAYMENT_HINT} className={compact ? 'px-1.5 py-0 text-[11px]' : undefined}>
+    <ToneBadge tone="warning" size="sm" icon={Clock} data-testid="awaiting-payment-badge" title={AWAITING_PAYMENT_HINT} className={compact ? 'px-1.5 py-0 text-xs' : undefined}>
       Awaiting payment
     </ToneBadge>
   )

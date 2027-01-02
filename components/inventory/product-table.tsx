@@ -401,21 +401,21 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
 
                   <div className="mt-3 grid grid-cols-2 gap-2 text-sm">
                     <div className="rounded-md bg-muted/50 px-2.5 py-2">
-                      <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Price</p>
+                      <p className="text-xs uppercase tracking-wide text-muted-foreground">Price</p>
                       <p className="mt-1 font-medium">{renderCell(p, 'salesPriceBase')}</p>
                     </div>
                     <div className="rounded-md bg-muted/50 px-2.5 py-2">
-                      <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Stock</p>
+                      <p className="text-xs uppercase tracking-wide text-muted-foreground">Stock</p>
                       <p className="mt-1 font-medium">{renderCell(p, 'totalStock')}</p>
                     </div>
                     {canSeeStockValue && (
                       <div className="rounded-md bg-muted/50 px-2.5 py-2">
-                        <p className="text-[11px] uppercase tracking-wide text-muted-foreground">COGS Value</p>
+                        <p className="text-xs uppercase tracking-wide text-muted-foreground">COGS Value</p>
                         <p className="mt-1 font-medium">{renderCell(p, 'inventoryValue')}</p>
                       </div>
                     )}
                     <div className="rounded-md bg-muted/50 px-2.5 py-2">
-                      <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Updated</p>
+                      <p className="text-xs uppercase tracking-wide text-muted-foreground">Updated</p>
                       <p className="mt-1 font-medium">{renderCell(p, 'updatedAt')}</p>
                     </div>
                   </div>
@@ -443,7 +443,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                 />
               </TableHead>
               {/* Thumbnail */}
-              <TableHead className="w-12 px-2" />
+              <TableHead className="w-12 px-2"><span className="sr-only">Image</span></TableHead>
               {visibleCols.map((c) => {
                 const sortKey = SORTABLE[c.key]
                 const isSorted = currentSort === sortKey

@@ -16,7 +16,7 @@ export function ProductStockFigure({ row, value, unit }: {
   if (row.bundleFromParts) {
     return (
       <span title={BUNDLE_FIGURE_TITLE}>
-        {Number(row.availableStock).toLocaleString()}{suffix} <span className="text-[10px] text-muted-foreground">from parts</span>
+        {Number(row.availableStock).toLocaleString()}{suffix} <span className="text-xs text-muted-foreground">from parts</span>
       </span>
     )
   }
@@ -26,7 +26,7 @@ export function ProductStockFigure({ row, value, unit }: {
   return (
     <span className={Number(value) < 0 ? 'text-destructive' : ''}>
       {Number(value).toLocaleString()}{suffix}
-      {row.bundleVariantCount ? <span className="text-[10px] text-muted-foreground" title="Bundle variations are not added in: their parts would count twice."> excl. bundles</span> : null}
+      {row.bundleVariantCount ? <span className="text-xs text-muted-foreground" title="Bundle variations are not added in: their parts would count twice."> excl. bundles</span> : null}
     </span>
   )
 }

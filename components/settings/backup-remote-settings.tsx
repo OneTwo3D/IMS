@@ -148,7 +148,7 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
           />
           Encrypt backups before upload
         </label>
-        <p className="text-[11px] text-muted-foreground mt-1">
+        <p className="text-xs text-muted-foreground mt-1">
           Uploads the SQL backup as <code>.sql.enc</code> (AES-256-GCM). The key is read from the server environment
           (<code>BACKUP_ENCRYPTION_KEY</code>, else <code>SETTINGS_ENCRYPTION_KEY</code>) and is never stored with the backup.
           Keep a copy of that key in your secret store: without it an encrypted backup cannot be restored. See Help: Backup &amp; Restore for decrypting.
@@ -167,7 +167,7 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
         <p className="text-xs text-muted-foreground mb-3">
           Works with AWS S3, MinIO, Backblaze B2, Cloudflare R2, DigitalOcean Spaces, etc.
         </p>
-        <p className="text-[11px] text-amber-700 mb-3">
+        <p className="text-xs text-warning-ink mb-3">
           Saving a custom endpoint sends backups to that remote storage target. Confirm the hostname before using anything other than default AWS S3.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg">
@@ -224,7 +224,7 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
         <p className="text-xs text-muted-foreground mb-3">
           Supports password and private key (certificate) authentication.
         </p>
-        <p className="text-[11px] text-amber-700 mb-3">
+        <p className="text-xs text-warning-ink mb-3">
           Changing the SFTP host or fingerprint changes where production backups are sent. Verify both values before saving.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg">
@@ -273,7 +273,7 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
               placeholder="SHA256:base64fingerprint or md5 hex"
               autoComplete="off"
             />
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               Required. Pins the SFTP server identity and rejects wrong-host or MITM connections.
             </p>
           </div>

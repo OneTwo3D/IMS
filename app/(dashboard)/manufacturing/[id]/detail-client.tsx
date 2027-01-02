@@ -115,7 +115,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
       <div className="flex items-start justify-between">
         <div className="flex items-center gap-3">
           <Link href="/manufacturing">
-            <Button variant="ghost" size="icon" className="h-8 w-8">
+            <Button aria-label="Back to manufacturing orders" variant="ghost" size="icon" className="h-8 w-8">
               <ArrowLeft className="h-4 w-4" />
             </Button>
           </Link>
@@ -324,7 +324,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
           <TableHeader>
             <TableRow className="bg-muted/50">
               <TableHead>#</TableHead>
-              <TableHead className="w-12"></TableHead>
+              <TableHead className="w-12"><span className="sr-only">Image</span></TableHead>
               <TableHead>Component</TableHead>
               <TableHead>SKU</TableHead>
               <TableHead>Barcode</TableHead>

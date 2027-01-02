@@ -156,7 +156,7 @@ export function StockCountsClient({
                 <TableHead>Status</TableHead>
                 <TableHead className="text-right">Lines</TableHead>
                 <TableHead className="text-right">Counted / lines</TableHead>
-                <TableHead></TableHead>
+                <TableHead><span className="sr-only">Details</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -686,7 +686,7 @@ function StockCountRowView({
               <div className="flex flex-wrap items-center gap-2 mt-3">
                 <Button size="sm" variant="outline" disabled={pending} onClick={() => { setAddError(null); setAdding(true) }}>Add products</Button>
                 {count.prepared && <Button size="sm" variant="outline" disabled={pending || removeIds.length === 0} onClick={handleRemove}>Remove selected ({removeIds.length})</Button>}
-                <Button size="sm" variant="outline" disabled={pending} onClick={() => run(() => saveStockCountCounts({ countId: count.id, counts: buildCounts() }), 'Counts saved.')}>
+                <Button aria-label="Save counts" size="sm" variant="outline" disabled={pending} onClick={() => run(() => saveStockCountCounts({ countId: count.id, counts: buildCounts() }), 'Counts saved.')}>
                   {pending ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Save counts'}
                 </Button>
                 <Button size="sm" variant="outline" disabled={pending} onClick={() => run(() => reconcileStockCount({ countId: count.id, counts: buildCounts() }), 'Counts reconciled against current stock.')}>

@@ -97,6 +97,25 @@
   --color-cat-8-soft: var(--cat-8-soft);
   --color-cat-8-ink: var(--cat-8-ink);
   --color-cat-8: var(--cat-8);
+  /* Text only: the raw 500/600 status hues fail 4.5:1 for normal text (orange-600 3.6:1, green-600 3.2:1). Their
+     `text-*` utilities take the theme-aware ink instead; `bg-*` and `border-*` keep the palette colour. Prefer the
+     token classes in new code (docs/ui-guidelines.md). */
+  --text-color-red-500: var(--danger-ink);
+  --text-color-red-600: var(--danger-ink);
+  --text-color-orange-500: var(--warning-ink);
+  --text-color-orange-600: var(--warning-ink);
+  --text-color-amber-500: var(--warning-ink);
+  --text-color-amber-600: var(--warning-ink);
+  --text-color-yellow-500: var(--warning-ink);
+  --text-color-yellow-600: var(--warning-ink);
+  --text-color-green-500: var(--success-ink);
+  --text-color-green-600: var(--success-ink);
+  --text-color-emerald-500: var(--success-ink);
+  --text-color-emerald-600: var(--success-ink);
+  --text-color-blue-500: var(--info-ink);
+  --text-color-blue-600: var(--info-ink);
+  --text-color-purple-500: var(--cat-5-ink);
+  --text-color-purple-600: var(--cat-5-ink);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -303,6 +322,13 @@
 :focus-visible {
   outline: 3px solid var(--ring);
   outline-offset: 2px;
+}
+
+/* Target size (WCAG 2.2 AA 2.5.8): a button whose only element is an icon is at least 24 by 24 px, however small
+   the icon or the padding utilities make it. */
+button:has(> svg:only-child) {
+  min-width: 1.5rem;
+  min-height: 1.5rem;
 }
 
 /* Sidebar toggled off: hidden completely (no icon rail, removed from the tab order); content takes the full width.

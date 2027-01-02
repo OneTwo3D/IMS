@@ -152,7 +152,7 @@ export function ManufacturingCostLinesEditor({
               <TableHead>Description</TableHead>
               <TableHead className="text-right">Amount ({currency})</TableHead>
               <TableHead>Account override</TableHead>
-              {canEdit && <TableHead className="w-12"></TableHead>}
+              {canEdit && <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -201,7 +201,7 @@ export function ManufacturingCostLinesEditor({
                 </TableCell>
                 {canEdit && (
                   <TableCell>
-                    <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeRow(i)} disabled={isPending}>
+                    <Button aria-label={`Remove cost line ${row.description || i + 1}`} variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeRow(i)} disabled={isPending}>
                       <Trash2 className="h-4 w-4" />
                     </Button>
                   </TableCell>

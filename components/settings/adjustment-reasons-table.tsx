@@ -227,7 +227,7 @@ function ReasonRow({
       <TableCell className="text-sm">{reason.name}</TableCell>
       {showAccountCode && (
         <TableCell className="text-sm font-mono text-muted-foreground">
-          {acDisplay ?? <span className="text-muted-foreground/50">—</span>}
+          {acDisplay ?? <span className="text-muted-foreground">—</span>}
         </TableCell>
       )}
       <TableCell className="text-sm">{ADJUSTMENT_REASON_DIRECTION_LABELS[reason.direction]}</TableCell>
@@ -239,10 +239,10 @@ function ReasonRow({
       </TableCell>
       <TableCell className="text-right">
         <div className="flex items-center justify-end gap-1">
-          <Button variant="ghost" size="icon" onClick={() => setEditing(true)} title="Edit">
+          <Button aria-label={`Edit reason ${r.label}`} variant="ghost" size="icon" onClick={() => setEditing(true)} title="Edit">
             <Pencil className="h-3.5 w-3.5" />
           </Button>
-          <Button variant="ghost" size="icon" onClick={handleDelete} disabled={deleting}
+          <Button aria-label={`Delete reason ${r.label}`} variant="ghost" size="icon" onClick={handleDelete} disabled={deleting}
             title="Delete" className="text-destructive hover:text-destructive">
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
@@ -340,7 +340,7 @@ export function AdjustmentReasonsTable({ reasons: initial, accountCodes, showAcc
           <TableHead className="text-xs w-32">Stock effect</TableHead>
           <TableHead className="text-xs text-center w-24">Sort</TableHead>
           <TableHead className="text-xs text-center w-20">Active</TableHead>
-          <TableHead className="w-20" />
+          <TableHead className="w-20"><span className="sr-only">Actions</span></TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>

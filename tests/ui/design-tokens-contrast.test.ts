@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { contrastRatio } from '@/lib/ui/contrast'
 
@@ -66,6 +66,8 @@ text('muted-foreground', 'sidebar', 'sidebar secondary text')
 ui('sidebar-primary', 'sidebar', 'active item bar')
 ui('sidebar-primary', 'sidebar-accent', 'active item bar on the tint')
 ui('ring', 'sidebar', 'focus indicator in the sidebar')
+ui('ring', 'muted', 'focus indicator on a muted surface')
+ui('ring', 'primary-tint', 'focus indicator on a selected row')
 for (const t of TONES) {
   text(`${t}-ink`, `${t}-soft`, `${t} badge`)
   text(`${t}-solid-fg`, `${t}-solid`, `${t} solid badge / button`)
@@ -92,6 +94,46 @@ test('status tones are pairwise distinct (colour is never the only cue, but it m
       seen.set(key, t)
     }
   }
+})
+
+// The `text-<hue>-500/600` utilities are pointed at inks (app/globals.css), because the palette colours themselves
+// are as low as 2:1 on white. The inks are contrast-checked above; this keeps every alias in place.
+test('raw 500 and 600 status text colours resolve to a checked ink', () => {
+  const inks = new Set(pairs.filter((p) => p.min === 4.5 && (SURFACES as readonly string[]).includes(p.bg)).map((p) => p.fg))
+  for (const hue of ['red', 'orange', 'amber', 'yellow', 'green', 'emerald', 'blue', 'purple']) {
+    for (const shade of [500, 600]) {
+      const m = new RegExp(`--text-color-${hue}-${shade}: var\\(--([a-z0-9-]+)\\);`).exec(css)
+      assert.ok(m, `--text-color-${hue}-${shade} is not aliased to a token`)
+      assert.ok(inks.has(m[1]), `--text-color-${hue}-${shade} points at --${m[1]}, which is not a checked text colour`)
+    }
+  }
+})
+
+// A darker palette text colour has one value for both themes, so on a theme surface it drops to about 3:1 (amber-700)
+// or 2:1 (orange-900) in dark mode. It needs a `dark:` partner or its own light background on the same line.
+const UNPAIRED = /(?<![\w:-])text-(red|orange|amber|yellow|green|emerald|blue|indigo|violet|purple|teal|gray|slate)-(700|800|900|950)/
+// Screens being reworked elsewhere when this check was added. The counts may only shrink.
+const UNPAIRED_LEFT: Record<string, number> = {
+  'app/(dashboard)/analytics/reorder/page.tsx': 3,
+  'app/(dashboard)/analytics/reorder/reorder-actions-client.tsx': 1,
+  'app/(dashboard)/onboarding/onboarding-client.tsx': 2,
+  'app/(dashboard)/sync/exceptions/exceptions-client.tsx': 6,
+  'app/(dashboard)/sync/xero-client.tsx': 1,
+}
+
+test('a dark palette text colour is never used on a theme surface without its dark-mode partner', () => {
+  const found: Record<string, number> = {}
+  for (const dir of ['app', 'components']) {
+    for (const entry of readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })) {
+      if (!/\.tsx?$/.test(entry) || entry.startsWith('generated')) continue
+      const file = `${dir}/${entry}`
+      for (const line of readFileSync(join(process.cwd(), file), 'utf8').split('\n')) {
+        if (UNPAIRED.test(line) && !/dark:text-|bg-[a-z]+-(50|100)\b/.test(line)) found[file] = (found[file] ?? 0) + 1
+      }
+    }
+  }
+  const over = Object.entries(found).filter(([file, n]) => n > (UNPAIRED_LEFT[file] ?? 0))
+  assert.deepEqual(over, [])
 })
 
 // Decorative, never carries information on its own (exempt by design, listed so the exemption is explicit):

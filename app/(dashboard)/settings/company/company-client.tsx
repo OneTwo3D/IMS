@@ -344,7 +344,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                   <Upload className="h-3 w-3 mr-1" />{logoUrl ? 'Change' : 'Upload'}
                 </Button>
                 {logoUrl && (
-                  <Button variant="ghost" size="sm" className="text-xs h-7 text-destructive" onClick={() => handleRemoveLogo('icon')} disabled={isPending}>
+                  <Button aria-label="Remove icon logo" variant="ghost" size="sm" className="text-xs h-7 text-destructive" onClick={() => handleRemoveLogo('icon')} disabled={isPending}>
                     <Trash2 className="h-3 w-3" />
                   </Button>
                 )}
@@ -378,7 +378,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                   <Upload className="h-3 w-3 mr-1" />{docLogoUrl ? 'Change' : 'Upload'}
                 </Button>
                 {docLogoUrl && (
-                  <Button variant="ghost" size="sm" className="text-xs h-7 text-destructive" onClick={() => handleRemoveLogo('document')} disabled={isPending}>
+                  <Button aria-label="Remove document logo" variant="ghost" size="sm" className="text-xs h-7 text-destructive" onClick={() => handleRemoveLogo('document')} disabled={isPending}>
                     <Trash2 className="h-3 w-3" />
                   </Button>
                 )}
@@ -552,7 +552,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                 <div key={r.key} className="flex items-center gap-4 py-1.5 border-b border-border/50 last:border-b-0">
                   <div className="w-40 shrink-0">
                     <div className="text-sm font-medium">{r.label}</div>
-                    <div className="text-[11px] text-muted-foreground">{r.description}</div>
+                    <div className="text-xs text-muted-foreground">{r.description}</div>
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor={`co-prefix-${r.key}`} className="text-xs">Prefix</Label>
@@ -576,7 +576,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mt-6 mb-2">
             Shopping Connectors
           </h3>
-          <p className="text-[11px] text-muted-foreground mb-2">
+          <p className="text-xs text-muted-foreground mb-2">
             Each connector has its own order and invoice prefix so the origin of an imported order is visible in its number.
           </p>
           <div className="space-y-1 overflow-x-auto">
@@ -588,12 +588,12 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     <div className="text-sm font-medium flex items-center gap-2">
                       {c.label}
                       {!c.available && (
-                        <span className="inline-flex items-center rounded-full px-1.5 py-0 text-[10px] font-medium bg-muted text-muted-foreground">
+                        <span className="inline-flex items-center rounded-full px-1.5 py-0 text-xs font-medium bg-muted text-muted-foreground">
                           Coming soon
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-muted-foreground">Order and invoice numbers for imported orders</div>
+                    <div className="text-xs text-muted-foreground">Order and invoice numbers for imported orders</div>
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor={`co-order-prefix-${c.id}`} className="text-xs">Order Prefix</Label>

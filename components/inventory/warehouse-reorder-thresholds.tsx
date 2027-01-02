@@ -76,7 +76,7 @@ export function WarehouseReorderThresholds({ data, canEdit }: { data: WarehouseR
             <div key={w.warehouseId} className="grid grid-cols-[minmax(0,1fr)_repeat(3,minmax(0,5.5rem))] gap-2 py-1.5 items-center border-b border-border/50 last:border-0">
               <span className="truncate text-sm">
                 <span className="font-mono font-medium">{w.warehouseCode}</span>
-                {w.wmsBound && <span className="ml-2 text-[10px] text-muted-foreground" title="Bound to a warehouse system. Overrides are allowed: they are planning-only and are not sent to it.">WMS</span>}
+                {w.wmsBound && <span className="ml-2 text-xs text-muted-foreground" title="Bound to a warehouse system. Overrides are allowed: they are planning-only and are not sent to it.">WMS</span>}
               </span>
               {COLUMNS.map((c) => {
                 const errorKey = `${w.warehouseId}.${c.key}`
@@ -93,7 +93,7 @@ export function WarehouseReorderThresholds({ data, canEdit }: { data: WarehouseR
                       disabled={!canEdit || pending}
                       onChange={(e) => setValues((prev) => ({ ...prev, [w.warehouseId]: { ...prev[w.warehouseId], [c.key]: e.target.value } }))}
                     />
-                    {fieldErrors[errorKey] && <p className="text-[10px] text-destructive mt-0.5">{fieldErrors[errorKey]}</p>}
+                    {fieldErrors[errorKey] && <p className="text-xs text-destructive mt-0.5">{fieldErrors[errorKey]}</p>}
                   </div>
                 )
               })}

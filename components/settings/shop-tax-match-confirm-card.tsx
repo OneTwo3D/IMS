@@ -118,7 +118,7 @@ export function ShopTaxMatchConfirmCard({ canConfirm }: { canConfirm: boolean })
               <TableHead className="text-xs">Shop rate</TableHead>
               <TableHead className="text-xs">IMS tax rate</TableHead>
               <TableHead className="text-xs">To check</TableHead>
-              <TableHead className="w-24" />
+              <TableHead className="w-24"><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

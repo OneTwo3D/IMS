@@ -53,7 +53,7 @@ export function MobileRecordField({
 }) {
   return (
     <div className={cn('rounded-md bg-muted/50 px-2.5 py-2', className)}>
-      <p className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</p>
+      <p className="text-xs uppercase tracking-wide text-muted-foreground">{label}</p>
       <div className="mt-1 text-sm font-medium">{value}</div>
     </div>
   )

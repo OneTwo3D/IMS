@@ -217,7 +217,7 @@ export function KitConfigurator({ productId, productType, initialComponents }: P
                 placeholder="Qty"
               />
               <Button
-                type="button"
+                type="button" aria-label={`Remove component ${productMap.get(line.componentId)?.sku ?? '(not chosen)'}`}
                 variant="ghost"
                 size="icon"
                 onClick={() => removeLine(line.key)}
@@ -293,7 +293,7 @@ function ComponentSearch({
       <div className="flex items-center min-h-8 rounded-md border px-2 py-1 text-sm gap-1">
         <ProductIdentity name={selected.name} sku={selected.sku} className="flex-1" />
         <button
-          type="button"
+          type="button" aria-label="Clear selected component"
           onClick={() => { onChange(''); setQuery(''); setOpen(true) }}
           className="shrink-0 text-muted-foreground hover:text-foreground"
         >

@@ -23,7 +23,7 @@ export function OrderListSummary({ page, pageSize, total, noun, notices = [] }: 
 export function ArchivedBadge() {
   return (
     <span
-      className="ml-1.5 inline-flex items-center rounded border px-1 py-0.5 text-[10px] font-medium text-muted-foreground"
+      className="ml-1.5 inline-flex items-center rounded border px-1 py-0.5 text-xs font-medium text-muted-foreground"
       title="Archived by data retention. Hidden from the default list, still searchable."
     >
       Archived

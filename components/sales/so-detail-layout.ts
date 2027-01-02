@@ -18,7 +18,7 @@ export const LINE_CARDS = {
   row: 'max-lg:flex max-lg:flex-wrap max-lg:items-stretch max-lg:gap-2 max-lg:rounded-lg max-lg:border! max-lg:border-border max-lg:bg-card max-lg:p-3 max-lg:shadow-sm',
   thumb: 'max-lg:w-auto max-lg:shrink-0 max-lg:p-0',
   product: 'max-lg:min-w-0 max-lg:flex-1 max-lg:basis-3/4 max-lg:p-0 max-lg:[overflow-wrap:anywhere]',
-  field: 'max-lg:block max-lg:w-auto max-lg:min-w-28 max-lg:flex-1 max-lg:rounded-md max-lg:bg-muted/50 max-lg:px-2.5 max-lg:py-2 max-lg:text-left max-lg:text-sm max-lg:before:mb-1 max-lg:before:block max-lg:before:font-sans max-lg:before:text-[11px] max-lg:before:font-normal max-lg:before:uppercase max-lg:before:tracking-wide max-lg:before:text-muted-foreground max-lg:before:content-[attr(data-label)]',
+  field: 'max-lg:block max-lg:w-auto max-lg:min-w-28 max-lg:flex-1 max-lg:rounded-md max-lg:bg-muted/50 max-lg:px-2.5 max-lg:py-2 max-lg:text-left max-lg:text-sm max-lg:before:mb-1 max-lg:before:block max-lg:before:font-sans max-lg:before:text-xs max-lg:before:font-normal max-lg:before:uppercase max-lg:before:tracking-wide max-lg:before:text-muted-foreground max-lg:before:content-[attr(data-label)]',
   totals: 'max-lg:block max-lg:px-1 max-lg:py-2',
   totalRow: 'max-lg:flex max-lg:items-baseline max-lg:justify-between max-lg:gap-3',
   totalLabel: 'max-lg:min-w-0 max-lg:flex-1 max-lg:px-2 max-lg:text-left',

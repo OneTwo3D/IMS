@@ -198,7 +198,7 @@ export function UnifiedTaxRateMapper({ wcConnected, accountingConnected, onChang
                 <TableRow key={ims.id} className={row.wc.rateConflict ? 'bg-destructive/5' : undefined}>
                   <TableCell className="font-medium">
                     {ims.name}
-                    {ims.active === false && <span className="ml-1.5 text-[10px] text-muted-foreground">(inactive)</span>}
+                    {ims.active === false && <span className="ml-1.5 text-xs text-muted-foreground">(inactive)</span>}
                   </TableCell>
                   <TableCell className="text-right font-mono text-xs text-muted-foreground">{ims.ratePct.toFixed(2)}%</TableCell>
                   {showWc && (
@@ -220,7 +220,7 @@ export function UnifiedTaxRateMapper({ wcConnected, accountingConnected, onChang
                         {busy === `wc:${ims.id}` && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground shrink-0" />}
                       </div>
                       {row.wc.match && row.wc.confidence !== 'none' && (
-                        <p className={`mt-0.5 text-[10px] inline-flex items-center gap-1 ${row.wc.rateConflict ? 'text-destructive' : 'text-muted-foreground'}`}>
+                        <p className={`mt-0.5 text-xs inline-flex items-center gap-1 ${row.wc.rateConflict ? 'text-destructive' : 'text-muted-foreground'}`}>
                           {row.wc.rateConflict ? <AlertTriangle className="h-3 w-3" /> : <Check className="h-3 w-3" />}
                           {wcSuggestionDiffers ? `suggested: ${row.wc.match.externalName} — ` : ''}{CONFIDENCE_LABEL[row.wc.confidence]}
                         </p>
@@ -247,7 +247,7 @@ export function UnifiedTaxRateMapper({ wcConnected, accountingConnected, onChang
                         {busy === `accounting:${ims.id}` && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground shrink-0" />}
                       </div>
                       {row.xero.match && !accountingCurrent && (row.xero.confidence === 'rate+name' || row.xero.confidence === 'rate') && (
-                        <p className="mt-0.5 text-[10px] inline-flex items-center gap-1 text-muted-foreground">
+                        <p className="mt-0.5 text-xs inline-flex items-center gap-1 text-muted-foreground">
                           <Check className="h-3 w-3" /> suggested: {row.xero.match.name} ({row.xero.match.taxType})
                         </p>
                       )}
@@ -261,7 +261,7 @@ export function UnifiedTaxRateMapper({ wcConnected, accountingConnected, onChang
       )}
 
       {showWc && result && result.unmatchedWc.length > 0 && (
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           <AlertTriangle className="h-3 w-3 inline mr-1 -mt-0.5" />
           {result.unmatchedWc.length} WooCommerce rate(s) don&apos;t match any IMS rate by rate or name
           {' '}({result.unmatchedWc.map((w) => `${w.externalName} ${w.externalRatePct.toFixed(2)}%`).join(', ')}).
@@ -270,7 +270,7 @@ export function UnifiedTaxRateMapper({ wcConnected, accountingConnected, onChang
       )}
 
       {context === 'onboarding' && (
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           This step is optional — you can finish setup and refine mappings later from Settings → Integrations.
         </p>
       )}

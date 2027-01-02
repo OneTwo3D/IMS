@@ -40,9 +40,9 @@ function StatCard({
   tone?: 'default' | 'success' | 'warning'
 }) {
   const toneClass = tone === 'success'
-    ? 'text-green-700 bg-green-50 border-green-200'
+    ? 'text-success-ink bg-success-soft border-success-ink/30'
     : tone === 'warning'
-      ? 'text-orange-700 bg-orange-50 border-orange-200'
+      ? 'text-warning-ink bg-warning-soft border-warning-ink/30'
       : 'text-foreground bg-muted/40 border-border'
 
   return (
@@ -205,12 +205,12 @@ export function CsvImportFlow({ action, onDone, children }: Props) {
 
             {preview?.errors.length || preview?.warnings.length ? (
               <div className="space-y-2">
-                <div className="flex items-center gap-2 text-sm font-medium text-orange-700">
+                <div className="flex items-center gap-2 text-sm font-medium text-warning-ink">
                   <AlertTriangle className="h-4 w-4" />
                   Issues found
                 </div>
-                <div className="max-h-64 overflow-y-auto rounded-lg border border-orange-200 bg-orange-50/60 p-3">
-                  <ul className="space-y-1 text-sm text-orange-900">
+                <div className="max-h-64 overflow-y-auto rounded-lg border border-warning-ink/30 bg-warning-soft p-3">
+                  <ul className="space-y-1 text-sm text-warning-ink">
                     {preview.warnings.map((entry, index) => (
                       <li key={`warning-${index}-${entry}`}>{entry}</li>
                     ))}

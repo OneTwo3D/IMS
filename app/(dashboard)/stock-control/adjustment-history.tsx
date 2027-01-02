@@ -184,13 +184,13 @@ export function AdjustmentHistory({ initialRows }: Props) {
           <Table className="min-w-[700px]">
             <TableHeader className="bg-muted/20">
               <TableRow>
-                <TableHead className="w-9 text-xs" />
+                <TableHead className="w-9 text-xs"><span className="sr-only">Image</span></TableHead>
                 <TableHead className="text-xs">Product</TableHead>
                 <TableHead className="text-xs">Warehouse</TableHead>
                 <TableHead className="text-xs text-right w-20">Qty</TableHead>
                 <TableHead className="text-xs">Reason / Note</TableHead>
                 <TableHead className="text-xs text-right">Date</TableHead>
-                <TableHead className="w-8" />
+                <TableHead className="w-8"><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
