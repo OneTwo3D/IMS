@@ -65,6 +65,14 @@ test('stored ids become numbers with links; a queued posting is followed to its 
   assert.deepEqual(outboxPayloadRef({ orderId: 'so1' }), { type: 'SalesOrder', id: 'so1' })
 })
 
+test('a warning to read before an action that cannot be taken back is never folded away', () => {
+  const source = readFileSync('app/(dashboard)/sync/exceptions/exceptions-client.tsx', 'utf8')
+  for (const id of ['hand-linked', 'held-unknown-asn', 'dispatch-dead-letters', 'double-postage', 'refund-parks', 'open-fee-repayments', 'credit-note-duplicate-holds', 'follow-ups', 'posting-refusals']) {
+    assert.match(source, new RegExp(`alwaysShowDetail\\s+\\{\\.\\.\\.heading\\('${id}'\\)\\}`), id)
+  }
+  assert.match(exceptionSection('hand-linked').help, /cancel the IMS order/)
+})
+
 test('every row action reports under a key that some row shows', () => {
   const source = readFileSync('app/(dashboard)/sync/exceptions/exceptions-client.tsx', 'utf8')
   const shown = [...source.matchAll(/status\((?:`|')([a-z-]+)/g)].map((match) => match[1])

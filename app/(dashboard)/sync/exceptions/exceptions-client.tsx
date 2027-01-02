@@ -624,6 +624,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
       {data.heldUnknownAsnEvents.length > 0 ? (
         <Card id="held-unknown-asn" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
+            alwaysShowDetail
             {...heading('held-unknown-asn')} count={data.summary.heldUnknownAsnEvents}
             detail="The warehouse booked in an ASN IMS does not know while ASN creation from IMS is held, so it was probably made by hand in the warehouse's system. Nothing is applied to IMS stock and the event waits (it is not dead-lettered). It clears itself if the ASN becomes known to IMS. Discard (Admin only) closes it for good without applying the receipt and writes nothing to the warehouse: do it once you have tied those goods out by hand, so it does not turn into a dead letter when ASN creation goes live."
             shown={data.heldUnknownAsnEvents.length}
@@ -1046,6 +1047,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
       {data.stuckDispatches.length > 0 ? (
         <Card id="dispatch-dead-letters" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
+            alwaysShowDetail
             {...heading('dispatch-dead-letters')} count={data.summary.stuckDispatches}
             detail={
               'The WMS despatched these orders but IMS could not reconcile them (typically no IMS stock to consume). '
@@ -1916,6 +1918,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
       {data.wcHandLinkedStatusChanges.length > 0 ? (
         <Card id="hand-linked" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
+            alwaysShowDetail
             {...heading('hand-linked')} count={data.summary.wcHandLinkedStatusChanges}
             detail="WooCommerce reports a cancellation or a right-of-withdrawal request for the order you linked to a hand-made IMS order. IMS did not cancel or change your order, but it is HELD FROM THE WAREHOUSE (it is not sent) until this row is marked handled. Check with the customer and cancel the order here if it must not ship, then press Mark handled to release it. The row never clears by itself."
             shown={data.wcHandLinkedStatusChanges.length}
@@ -2017,6 +2020,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
       {data.doublePostageFlags.length > 0 ? (
         <Card id="double-postage" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
+            alwaysShowDetail
             {...heading('double-postage')} count={data.summary.doublePostageFlags}
             detail="The warehouse merged these orders into one parcel and more than one of the merged orders charged the customer postage. IMS never refunds automatically and the warehouse does not need to do anything. Check the orders, refund the extra postage by hand if it is due, then press Clear (it asks you to sign in again and records who cleared it)."
             shown={data.doublePostageFlags.length}
