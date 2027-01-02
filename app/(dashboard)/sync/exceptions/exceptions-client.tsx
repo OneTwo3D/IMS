@@ -372,7 +372,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
           onSubmit={(allocations, reason, confirmNotAlreadyCredited) => {
             const park = recordingPark
             runAction(
-              park.id,
+              `refund:${park.id}`,
               `WooCommerce refund ${park.externalRefundId}`,
               () => recordRefundParkManually(park.id, allocations, reason, { confirmNotAlreadyCredited }),
               'Refund recorded manually — the credit note was raised and the row is resolved.',

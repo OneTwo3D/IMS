@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { EXCEPTION_SECTIONS, exceptionCategories, exceptionSection } from '@/lib/domain/sync/exception-sections'
 import { filterSectionRows, parseInboxFilters, sectionTypeShown } from '@/lib/domain/sync/exception-filter'
@@ -62,4 +63,19 @@ test('stored ids become numbers with links; a queued posting is followed to its 
   assert.equal(links[recordKey('PurchaseOrder', 'po1')], undefined)
   assert.equal(outboxPayloadRef({ eventId: 'e' }), null)
   assert.deepEqual(outboxPayloadRef({ orderId: 'so1' }), { type: 'SalesOrder', id: 'so1' })
+})
+
+test('every row action reports under a key that some row shows', () => {
+  const source = readFileSync('app/(dashboard)/sync/exceptions/exceptions-client.tsx', 'utf8')
+  const shown = [...source.matchAll(/status\((?:`|')([a-z-]+)/g)].map((match) => match[1])
+  const keys = [...source.matchAll(/runAction\(\s*(?!key: string)([^,]+),/g)].map((match) => match[1].trim())
+  assert.ok(keys.length > 20)
+  for (const key of keys) {
+    // The posting-refusal dialogs pass the id of the row they were opened from.
+    if (key === 'target.id') continue
+    // The posting-refusal rows are keyed by their own id.
+    if (key === 'row.id' && source.includes('{status(row.id)}')) continue
+    const prefix = /^[`']([a-z-]+)/.exec(key)?.[1]
+    assert.ok(prefix && shown.includes(prefix), `no row shows the result of ${key}`)
+  }
 })
