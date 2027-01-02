@@ -265,7 +265,7 @@ export function ReceiveDialog({
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
 
-        <DialogFooter className="shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
+        <DialogFooter className="mx-0 mb-0 shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
           <Button type="button" variant="outline" size="sm" className="max-sm:h-11" onClick={setAllToRemaining} disabled={isPending}>
             Receive all remaining
           </Button>

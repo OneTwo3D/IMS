@@ -357,7 +357,7 @@ function ReturnDialog({
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
 
-        <DialogFooter className="shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
+        <DialogFooter className="mx-0 mb-0 shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
           <span className="text-xs text-muted-foreground">
             {totalToReturn > 0 ? `${totalToReturn} unit${totalToReturn === 1 ? '' : 's'} across ${returnLines.filter((l) => l.qtyToReturn > 0).length} line(s)` : 'Nothing to return yet'}
           </span>
