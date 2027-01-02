@@ -59,9 +59,8 @@ test('the Mintsoft panel prints no raw timestamps', async () => {
     returnConditionCheckEnabled: false, writeOffRouteByWarehouseCode: {}, returnsOnlyWarehouseCodes: [],
   } as unknown as MintsoftDashboardData
 
-  const html = renderToStaticMarkup(
-    createElement(TimeZoneProvider, { value: 'Asia/Tokyo', children: createElement(MintsoftClient, { data, configured: true }) }),
-  )
+  const zoned = { value: 'Asia/Tokyo', children: createElement(MintsoftClient, { data, configured: true }) }
+  const html = renderToStaticMarkup(createElement(TimeZoneProvider, zoned))
   for (const iso of [STOCK_SYNC, JOB, DISCREPANCY, RECEIVED]) {
     assert.ok(!html.includes(iso), `raw ${iso} is shown`)
     assert.ok(html.includes(formatDateTime(iso, undefined, 'Asia/Tokyo')), `${iso} in the organisation zone`)

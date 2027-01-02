@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
-import React, { createElement, type ReactNode } from 'react'
+import { createElement, type ReactNode } from 'react'
 
 import { MIN_PASSWORD_LENGTH, PASSWORD_RULES_HINT } from '@/lib/security/password-policy'
 import { mountClientComponent } from '../fixtures/render-client-component'
