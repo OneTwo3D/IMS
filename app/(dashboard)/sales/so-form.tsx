@@ -42,6 +42,7 @@ import { OrderFormTotals, vatRowsOf } from '@/components/sales/order-form-totals
 import { OrderLineNotes } from '@/components/sales/order-line-notes'
 import { CloneNotice } from '@/components/sales/clone-notice'
 import { clonedLineAmounts, clonedShippingAmount, unsellableLineNote } from '@/lib/domain/sales/clone-order'
+import { orderFormShipping } from '@/lib/domain/sales/order-form-shipping'
 import { orderFormStockNote } from '@/lib/domain/sales/allocation-shortage'
 import { taxPercentText, taxRateLabel } from '@/lib/tax/tax-rate-label'
 
@@ -62,7 +63,7 @@ type Props = {
   users: UserOption[]
   currentUserName: string
   companyHomeCountry?: string | null
-  /** Edit mode: the DRAFT order to pre-fill from; Save writes it through updateSalesOrder instead of creating a new order. */
+  /** Edit mode: the order to pre-fill from (a draft, or a confirmed order not yet dispatched); Save writes it through updateSalesOrder instead of creating a new order. */
   order?: SoDetail
   /** A new order only: the customer to start with (one of `customers`). */
   initialCustomerId?: string
@@ -240,16 +241,6 @@ function editOrderDiscountFromOrder(order: SoDetail): OpenedDiscount {
   return { field: storedDiscountField({ text: order.discountStr, amount: order.discountAmount, base }), text: order.discountStr }
 }
 
-/**
- * Shipping as the form shows it: the stored net figure, grossed up by the order's rate when the stored amounts include VAT.
- * `amountsIncludeVat`, not `pricesIncludeVat`: a shop order's flag says how the shop displays prices, while its stored prices are net.
- */
-function editShippingFromOrder(order: SoDetail): number {
-  const vat = order.taxRatePercent ?? 0
-  const gross = order.amountsIncludeVat && vat > 0 ? order.shippingForeign * (1 + vat) : order.shippingForeign
-  return Math.round(gross * 100) / 100
-}
-
 /** Shipping of a copy: the source's net, at the rate the copy opens with (the chosen VAT Rate, else the products' one). */
 function cloneShippingFromOrder(order: SoDetail, lines: LineItem[], taxRates: TaxRateRow[], homeCountry: string | null): number {
   const chosen = taxRates.find((t) => t.id === editSelectedRateId(order.taxRateName, taxRates))
@@ -312,7 +303,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     order?.quoteValidUntil ?? addDaysYmd(ymdInZone(new Date(), Intl.DateTimeFormat().resolvedOptions().timeZone), DEFAULT_QUOTE_VALIDITY_DAYS),
   )
   const [expectedDelivery, setExpectedDelivery] = useState(order?.expectedDelivery ? order.expectedDelivery.slice(0, 10) : '')
-  const [salesRep, setSalesRep] = useState(order ? (order.salesRep ?? currentUserName) : users.find((u) => u.name === cloneFrom?.salesRep)?.name ?? currentUserName)
+  const [salesRep, setSalesRep] = useState(order ? (order.salesRep ?? '') : users.find((u) => u.name === cloneFrom?.salesRep)?.name ?? currentUserName)
   const [notes, setNotes] = useState(order?.notes ?? '')
   const [internalNotes, setInternalNotes] = useState(order?.internalNotes ?? '')
   const [taxRateId, setTaxRateId] = useState(source ? editSelectedRateId(source.taxRateName, taxRates) : '')
@@ -334,7 +325,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   // Shipping, fees & discount
   // The order stores shipping (+ fees) NET and as one figure; the form shows it as entered (gross when prices include VAT) with no separate fee rows.
   const [shippingAmount, setShippingAmount] = useState(() => (
-    cloneFrom ? cloneShippingFromOrder(cloneFrom, lines, taxRates, companyHomeCountry ?? null) : source ? editShippingFromOrder(source) : 0
+    cloneFrom ? cloneShippingFromOrder(cloneFrom, lines, taxRates, companyHomeCountry ?? null) : source ? orderFormShipping(source) : 0
   ))
   const [shippingService, setShippingService] = useState(source?.shippingService ?? '')
   const [fees, setFees] = useState<FeeLine[]>([])
@@ -909,6 +900,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
               <div className="space-y-1.5">
                 <Label>Sales Representative</Label>
                 <select value={salesRep} onChange={(e) => setSalesRep(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
+                  {/* An order without a rep keeps none: saving an edit must not put the editor's name on it. */}
+                  {order && !order.salesRep && <option value="">Not set</option>}
                   {/* The rep an order already has stays visible and is kept, though it can no longer be chosen. */}
                   {salesRep && !users.some((u) => u.name === salesRep) && <option value={salesRep}>{salesRep} (not an active user)</option>}
                   {users.map((u) => (<option key={u.id} value={u.name}>{u.name}</option>))}

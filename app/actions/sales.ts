@@ -267,6 +267,7 @@ import {
 import { resolveFxRateToBase } from '@/lib/domain/sales/draft-fx-rate'
 import { deleteSalesOrderAttachmentsInTx, drainOrderAttachmentFileDeletions } from '@/lib/domain/order-attachments'
 import { recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
+import { assessConfirmedEdit, keepStoredMoney } from '@/lib/domain/sales/order-edit-unchanged'
 import { SHOP_DESYNC_WARNING, paidOrderTotalChangeRefusal, resolveSalesOrderAddressEditBlock, resolveSalesOrderEditBlock, shopDesyncAcknowledgementRefusal, type SalesOrderEditInput } from '@/lib/domain/sales/order-edit-affordance'
 import { RETURN_EXCHANGE_OFF_REFUSAL, RETURN_EXCHANGE_SETTING_KEY, exchangeRequestRefusal, resolveReturnExchangeBlock, returnExchangeEnabledFromSetting, returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { readReturnsInTransitEnabled } from '@/lib/domain/sales/return-expectation'
@@ -1972,6 +1973,13 @@ const EDIT_GUARD_SELECT = {
   wcSeenLines: true,
 } as const
 
+/** The stored figures a confirmed edit compares its inputs with, and keeps when they have not moved. */
+const EDIT_MONEY_SELECT = {
+  taxRateName: true, taxRatePercent: true, shippingForeign: true, shippingBase: true, discountAmount: true, discountTaxSplit: true,
+  subtotalForeign: true, subtotalBase: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true, shipFromWarehouseId: true,
+  lines: { select: { id: true, productId: true, qty: true, unitPriceForeign: true, unitPriceBase: true, discountAmount: true, taxRateId: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true } },
+} as const
+
 /**
  * Everything the edit rule needs to know about an order, read under the order's row lock: the guard row's own columns and the counts the rule asks (accounting rows, a queued-but-unposted invoice, productless fee lines, committed and shipped
  * shipments). One reader for the confirmed-order edit and for the exchange inside a return, so both ask the rule the same question.
@@ -2047,7 +2055,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, salesRep: true, shoppingLinks: { select: { handLinked: true } } } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, pricesIncludeVat: true, accountingInvoiceId: true, salesRep: true, shoppingLinks: { select: { connector: true, handLinked: true } } } })
     if (!preRead) return { success: false, error: 'Order not found' }
     const repRefusal = await salesRepRefusal(db, input.salesRep, preRead.salesRep)
     if (repRefusal) return { success: false, error: repRefusal }
@@ -2138,6 +2146,35 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       if (!isDraft && input.currency !== current.currency) {
         return { error: `The currency of a confirmed order cannot be changed (it was booked in ${current.currency}). Nothing was changed.` } as const
       }
+
+      // WHAT THE EDIT LEAVES ALONE (a confirmed order, lib/domain/sales/order-edit-unchanged.ts): money it does not touch keeps its stored figures, and stock it does not touch keeps its reservations.
+      const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
+      let keptTaxRateName: { value: string | null } | null = null
+      let stockUnchanged = false
+      if (!isDraft) {
+        const stored = await tx.salesOrder.findUniqueOrThrow({ where: { id }, select: EDIT_MONEY_SELECT })
+        const continuing = matchContinuedOrderLines(linesBefore, input.lines)
+        // A shop order can name a VAT rate that is no longer active: the form then sends none, and shipping keeps the shop's VAT.
+        const shopRateGone = !manualOrder && !input.taxRateName && !input.shippingRateFromProducts && stored.taxRateName !== null
+          && !(await tx.taxRate.findFirst({ where: { name: stored.taxRateName, active: true }, select: { id: true } }))
+        const assessed = assessConfirmedEdit({
+          stored,
+          input,
+          continued: continuing,
+          resolved: prepared.lineResolved,
+          apportionsDiscount: Boolean(prepared.model.discountTaxSplit),
+          storedAmountsIncludeVat: storedAmountsIncludeVat(preRead),
+          headerRateUnchanged: shopRateGone || (prepared.taxRateName === stored.taxRateName && Math.abs(prepared.vatRate - Number(stored.taxRatePercent ?? 0)) < 1e-9),
+        })
+        stockUnchanged = assessed.stockUnchanged
+        if (assessed.moneyUnchanged) {
+          keepStoredMoney(prepared.model, stored, continuing)
+          prepared.vatRate = Number(stored.taxRatePercent ?? 0)
+          keptTaxRateName = { value: stored.taxRateName }
+        }
+        // A WooCommerce-imported order's flag says how the shop displays prices, not what is stored (storedAmountsIncludeVat): an edit leaves it.
+        if (hasImportedWooLink(preRead.shoppingLinks)) prepared.inclVat = preRead.pricesIncludeVat
+      }
       // A paid (or store-credited) confirmed order keeps its total and currency: the payment and the posted invoice were made for that amount.
       const moneyRefusal = paidOrderTotalChangeRefusal({
         status: current.status,
@@ -2152,7 +2189,6 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       if (moneyRefusal) return { error: moneyRefusal } as const
 
       // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
-      const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
       const staying = isDraft ? await draftLinesKeptForEndedCases(tx, id, linesBefore, input.lines) : matchContinuedOrderLines(linesBefore, input.lines)
       const caseRefusal = await returnCaseOrderEditRefusal(tx, id, {
         removedLineIds: linesBefore.filter((line) => !staying.includes(line.id)).map((line) => line.id),
@@ -2171,7 +2207,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
 
       // RELEASE FIRST (a confirmed order only): the reservations and the draft shipments drawn from them point at the lines about to be replaced. The deallocation helper refuses a shipment that is already picked or packed.
       const allocationsBefore = current._count.allocations
-      if (!isDraft) {
+      if (!isDraft && !stockUnchanged) {
         releasedProductIds = [...new Set((await tx.orderAllocation.findMany({ where: { orderId: id }, select: { productId: true } })).map((a) => a.productId))]
         await releaseOrderAllocationsForDeallocationInTx(tx, id, { cause: 'editing the order', userId: actingUserId })
       }
@@ -2209,6 +2245,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           customerId: input.customerId || null,
           taxRateName: prepared.taxRateName,
           ...salesOrderHeaderData(input, prepared),
+          ...(keptTaxRateName ? { taxRateName: keptTaxRateName.value } : {}),
           ...(editedQuote.isQuote ? { quoteValidUntil: quoteYmdToDate(editedQuote.quoteValidUntil!) } : {}),
           // An edit that clears an address clears it (create simply leaves the column unset).
           billingAddress: (input.billingAddress ?? Prisma.DbNull) as Prisma.InputJsonValue,
@@ -2227,10 +2264,10 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       await restageReturnCasesOfOrder(tx, id, { code: 'order_edited', now: new Date(), actorId: actingUserId }, { onlyIfChanged: true })
 
       // An ALLOCATED order holds no reservation now: it steps back to PROCESSING (as deallocating does) and the re-reservation below promotes it again when stock is reserved.
-      if (!isDraft && current.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id, status: 'ALLOCATED' }, data: { status: 'PROCESSING' } })
+      if (!isDraft && !stockUnchanged && current.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id, status: 'ALLOCATED' }, data: { status: 'PROCESSING' } })
       if (!isDraft) {
         // RE-RESERVE under the same lock. The reservations the order held (or the stock a normal order of this status would hold) are re-made against the new lines; a hold-state order that held nothing stays unreserved.
-        if (allocationsBefore > 0 || ['PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED'].includes(current.status)) {
+        if (!stockUnchanged && (allocationsBefore > 0 || ['PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED'].includes(current.status))) {
           const allocation = await allocateSalesOrder(tx as never, { orderId: id, userId: actingUserId, runInCallerTransaction: true })
           allocationResult = allocation
           if (!allocation.success) throw new EditedOrderAllocationError(allocation.error ?? 'Could not re-reserve stock for the edited order')
@@ -2266,7 +2303,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           previousLineCount: current._count.lines,
           lineCount: lineData.length,
           shopDesyncAcknowledged: current._count.shoppingLinks > 0 ? options?.acknowledgeShopDesync === true : null,
-          releasedAllocations: isDraft ? 0 : allocationsBefore,
+          releasedAllocations: isDraft || stockUnchanged ? 0 : allocationsBefore,
           invoiceUpdateQueued: current.accountingInvoiceId ? true : false,
         },
       })

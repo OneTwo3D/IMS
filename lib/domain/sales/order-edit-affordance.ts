@@ -18,6 +18,8 @@
  * packed (the warehouse holds that stock), an invoice that is queued but not yet posted (its payload would go out stale), a warehouse that is already picking an order it holds, and a shop fee line the order form cannot represent.
  */
 
+import { hasPermission } from '@/lib/permissions'
+
 export type SalesOrderEditBlockCode =
   | 'ERASED'
   | 'CANCELLED'
@@ -185,6 +187,54 @@ export function resolveSalesOrderEditScope(input: SalesOrderEditInput): { scope:
   const address = resolveSalesOrderAddressEditBlock(input)
   if (!address && lines.code !== 'ERASED') return { scope: 'ADDRESS_NOTES', block: lines }
   return { scope: 'NONE', block: address ?? lines }
+}
+
+/** The order-page facts the edit rule is asked from (the loaded `SoDetail`). */
+export type SalesOrderEditPageOrder = {
+  status: string
+  accountingInvoiceId?: string | null
+  wmsPush: unknown
+  hasExternalSource: boolean
+  refunds: readonly unknown[]
+  refundStatus: string
+  payments: readonly unknown[]
+  paidAt: unknown
+  storeCreditForeign: number
+  invoiceNumber?: string | null
+  lines: ReadonlyArray<{ productId?: string | null }>
+}
+
+/**
+ * WHAT THE ORDER PAGE OFFERS FOR EDITING. One decision for both sides of the page: the server loads the edit form's data only when `needsForm`, and the client draws the button from the same answer, so the two
+ * cannot drift (a form that is not loaded leaves the button dead).
+ */
+export function resolveSalesOrderEditOffer(
+  order: SalesOrderEditPageOrder,
+  allocations: readonly unknown[],
+  shipments: ReadonlyArray<{ status: string }>,
+  role: string,
+): { block: SalesOrderEditBlock | null; scope: 'FULL' | 'ADDRESS_NOTES' | 'NONE'; canEdit: boolean; needsForm: boolean } {
+  const input: SalesOrderEditInput = {
+    status: order.status,
+    allocations: allocations.length,
+    shipments: shipments.length,
+    committedShipments: shipments.filter((shipment) => shipment.status !== 'PENDING').length,
+    shippedShipments: shipments.filter((shipment) => shipment.status === 'SHIPPED').length,
+    accountingInvoiceId: order.accountingInvoiceId ?? null,
+    wmsPush: order.wmsPush !== null,
+    hasExternalSource: order.hasExternalSource,
+    refunds: order.refunds.length,
+    refundStatus: order.refundStatus,
+    payments: order.payments.length,
+    paid: order.paidAt !== null,
+    storeCreditForeign: order.storeCreditForeign,
+    invoiceRecords: order.invoiceNumber ? 1 : 0,
+    productlessLines: order.lines.filter((line) => !line.productId).length,
+  }
+  const { scope } = resolveSalesOrderEditScope(input)
+  // A confirmed edit re-reserves stock, so the server also asks for the permission to allocate (sales.process); a draft edit and an addresses-and-notes edit need only sales.create.
+  const canEdit = hasPermission(role, 'sales.create') && (order.status === 'DRAFT' || scope === 'ADDRESS_NOTES' || hasPermission(role, 'sales.process'))
+  return { block: resolveSalesOrderEditBlock(input), scope, canEdit, needsForm: canEdit && scope === 'FULL' }
 }
 
 /** The warning the operator confirms before an edit of an order that came from the shop. The server refuses without the matching acknowledgement. */
