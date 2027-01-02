@@ -149,6 +149,7 @@ async function processPendingXeroSync(page: Page) {
   await expect(processButton).toBeVisible()
   await expect(processButton).toBeEnabled()
   await processButton.click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Process now' }).click()
   await expect(page.getByText(/Sync complete:/i)).toBeVisible({ timeout: 120000 })
 }
 
