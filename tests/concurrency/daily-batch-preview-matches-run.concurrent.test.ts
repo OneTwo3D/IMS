@@ -58,7 +58,7 @@ async function seedShipped(label: string, unitCosts: Array<number | null>, batch
   const tag = `DBPM-${label}-${process.pid}-${Date.now()}`
   const warehouse = await db.warehouse.create({ data: { code: tag, name: tag, availableForSale: true, active: true } })
   warehouseIds.push(warehouse.id)
-  const products = []
+  const products: Array<{ id: string; sku: string }> = []
   for (const index of unitCosts.keys()) {
     const product = await db.product.create({ data: { sku: `${tag}-${index}`, name: tag, type: 'SIMPLE' } })
     productIds.push(product.id)
@@ -85,7 +85,7 @@ async function seedShipped(label: string, unitCosts: Array<number | null>, batch
     include: { lines: true },
   })
   orderIds.push(created.id)
-  const snapshots = []
+  const snapshots: Array<Array<{ costLayerId: string; qty: string; unitCostBase: string; source: string }>> = []
   for (const [index, unitCost] of unitCosts.entries()) {
     if (unitCost === null) { snapshots.push([]); continue }
     // The layer a landed-cost credit can take below zero: the revaluation rewrites the shipment's snapshot and batch amount.
@@ -183,7 +183,8 @@ async function cleanUp() {
     ...orders.flatMap((row) => [row.revenueDeferredBatchRef, row.inventoryAllocatedBatchRef]),
   ].filter((ref): ref is string => !!ref)
   const syncs = await db.accountingSyncLog.findMany({ where: { referenceId: { in: [...batchRefs, ...orderIds] } }, select: { id: true } })
-  await db.accountingEvent.deleteMany({ where: { sourceSyncLogId: { in: syncs.map((row) => row.id) } } })
+  await db.accountingEventLog.deleteMany({ where: { accountingEvent: { sourceEntityId: { in: [...batchRefs, ...orderIds] } } } })
+  await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: [...batchRefs, ...orderIds] } } })
   await db.accountingSyncLog.deleteMany({ where: { id: { in: syncs.map((row) => row.id) } } })
   await db.cogsSubledgerMovement.deleteMany({ where: { sourceRef: { in: shipments.map((row) => row.id) } } })
   await db.activityLog.deleteMany({ where: { entityId: { in: orderIds } } })
