@@ -45,6 +45,7 @@ export default async function SalesAnalyticsPage({ searchParams }: { searchParam
       reportKey="sales"
       baseCurrency={baseCurrency}
       filters={salesAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.key}

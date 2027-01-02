@@ -23,6 +23,7 @@ export default async function FulfillmentAnalyticsPage({ searchParams }: { searc
       description="On-time shipping, fill rate, order-to-ship elapsed days, and partial-shipment rate from shipment timestamps."
       reportKey="fulfillment"
       filters={salesAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.metric}

@@ -388,6 +388,14 @@ export function inventoryLedgerReferenceHref(
   }
 }
 
+/** The inclusive day labels the ledger filters resolve to; null is an open side (no bound is applied). */
+export function inventoryLedgerWindow(filters: Pick<InventoryLedgerFilters, 'dateFrom' | 'dateTo'>): { dateFrom: string | null; dateTo: string | null } {
+  return {
+    dateFrom: parseDateOnly(filters.dateFrom)?.toISOString().slice(0, 10) ?? null,
+    dateTo: parseDateOnly(filters.dateTo)?.toISOString().slice(0, 10) ?? null,
+  }
+}
+
 function dateRangeWhere(filters: Pick<InventoryLedgerFilters, 'dateFrom' | 'dateTo'>): Prisma.DateTimeFilter | undefined {
   const from = parseDateOnly(filters.dateFrom)
   const to = parseDateOnly(filters.dateTo)
@@ -596,8 +604,7 @@ export async function getStockMovementLedgerReport(
       return rest
     }),
     pageInfo: info,
-    dateFrom: from?.toISOString().slice(0, 10) ?? null,
-    dateTo: parseDateOnly(filters.dateTo)?.toISOString().slice(0, 10) ?? null,
+    ...inventoryLedgerWindow(filters),
     totals: {
       openingQty: decimalString(opening.qty),
       movementQty: decimalString(movement.qty),

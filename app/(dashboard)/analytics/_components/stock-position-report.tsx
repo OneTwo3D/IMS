@@ -10,10 +10,11 @@ import type { ProductType } from '@/app/generated/prisma/client'
 import type { PageInfo, StockPositionFilterOptions } from '@/lib/domain/inventory/stock-position-reports'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportDatePresets, ReportWindowChip, chosenAsOfDay, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
-import { BUSINESS_DAY_ZONE_LABEL, businessDateYmd } from '@/lib/business-date'
+import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
 import { appendParams, currentParams, toneClass, type SummaryTone, reportCsvHref } from './report-utils'
 
 export type StockPositionColumn<Row> = {
@@ -74,7 +75,12 @@ export type StockPositionRowGroup<Row> = {
   rows: Row[]
 }
 
-type StockPositionReportPageProps<Row> = {
+/** A report with a date filter must say which window it used (`resolved`). */
+type StockPositionDateProps =
+  | { dateMode: 'as-of' | 'range'; resolved: ResolvedReportWindow }
+  | { dateMode: 'none'; resolved?: never }
+
+type StockPositionReportPageProps<Row> = StockPositionDateProps & {
   title: string
   description: string
   reportKey: 'stock-on-hand' | 'stock-allocations' | 'negative-stock' | 'inventory-aging' | 'dead-stock' | 'slow-stock' | 'reorder' | 'backorder' | 'component-shortage'
@@ -87,7 +93,6 @@ type StockPositionReportPageProps<Row> = {
   columns: StockPositionColumn<Row>[]
   summary: Array<{ label: string; value: string; tone?: SummaryTone }>
   notices?: string[]
-  dateMode: 'as-of' | 'range' | 'none'
   showIncludeZero?: boolean
   includeZeroLabel?: string
   showThresholdDays?: boolean
@@ -101,10 +106,6 @@ type StockPositionReportPageProps<Row> = {
   selectionColumn?: StockPositionSelectionColumn<Row>
   /** When set, `rows` is rendered grouped (in these groups) instead of as one flat list. */
   groups?: StockPositionRowGroup<Row>[]
-}
-
-function today(): string {
-  return businessDateYmd(new Date())
 }
 
 export function StockPositionReportPage<Row>({
@@ -121,6 +122,7 @@ export function StockPositionReportPage<Row>({
   summary,
   notices = [],
   dateMode,
+  resolved,
   showIncludeZero = true,
   includeZeroLabel = 'Include zero rows',
   showThresholdDays = false,
@@ -131,7 +133,7 @@ export function StockPositionReportPage<Row>({
   groups,
 }: StockPositionReportPageProps<Row>) {
   const params = currentParams(filters)
-  const csvHref = reportCsvHref(exportBasePath, params, { type: reportKey })
+  const csvHref = reportCsvHref(exportBasePath, params, { type: reportKey, ...(dateMode === 'range' ? { dateFrom: resolved.dateFrom ?? undefined, dateTo: resolved.dateTo ?? undefined } : {}) })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
@@ -141,6 +143,7 @@ export function StockPositionReportPage<Row>({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
+          {dateMode !== 'none' && <ReportWindowChip resolved={resolved} mode={dateMode} />}
         </div>
         <div className="flex w-fit items-center gap-2">
           {headerActions}
@@ -164,22 +167,23 @@ export function StockPositionReportPage<Row>({
 
       <form className="rounded-md border bg-muted/20 p-3">
         <input type="hidden" name="page" value="1" />
+        {dateMode === 'range' && <ReportDatePresets params={params} resolved={resolved} />}
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           {dateMode === 'as-of' && (
             <div className="space-y-1.5">
               <Label htmlFor="asOf">As of ({BUSINESS_DAY_ZONE_LABEL})</Label>
-              <Input id="asOf" name="asOf" type="date" defaultValue={filters.asOf ?? today()} className="h-9" />
+              <Input key={chosenAsOfDay(resolved, filters.asOf)} id="asOf" name="asOf" type="date" defaultValue={chosenAsOfDay(resolved, filters.asOf)} className="h-9" />
             </div>
           )}
           {dateMode === 'range' && (
             <>
               <div className="space-y-1.5">
                 <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
-                <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
+                <Input key={resolved.dateFrom ?? ''} id="dateFrom" name="dateFrom" type="date" defaultValue={resolved.dateFrom ?? ''} className="h-9" />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
-                <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
+                <Input key={resolved.dateTo ?? ''} id="dateTo" name="dateTo" type="date" defaultValue={resolved.dateTo ?? ''} className="h-9" />
               </div>
             </>
           )}

@@ -31,6 +31,7 @@ export default async function ApAgingAnalyticsPage({ searchParams }: Props) {
       reportKey="ap-aging"
       baseCurrency={baseCurrency}
       filters={financeAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.partyId ?? row.partyName}:${index}`}

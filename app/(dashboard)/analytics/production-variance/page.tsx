@@ -76,6 +76,7 @@ export default async function ProductionVariancePage({ searchParams }: Props) {
       reportKey="production-variance"
       baseCurrency={baseCurrency}
       filters={manufacturingAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.productionOrderId}:${row.componentProductId}`}

@@ -165,6 +165,7 @@ export default async function CogsPage({ searchParams }: { searchParams: Promise
       reportKey="cogs"
       filters={inventoryCostingFiltersForUi({ ...filters, groupBy: report.groupBy })}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.groupKey}

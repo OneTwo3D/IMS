@@ -10,6 +10,7 @@ import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
 import type { SalesAnalyticsGroupBy, SalesCurrencyMode } from '@/lib/domain/sales/sales-fulfillment-analytics'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportDatePresets, ReportWindowChip, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
@@ -45,6 +46,8 @@ type SalesAnalyticsReportPageProps<Row> = {
   /** Needed by every page with a `money` column or summary. */
   baseCurrency?: ReportBaseCurrency
   notices?: string[]
+  /** The window the report used: fills the date inputs, the chip under the title and the CSV link. */
+  resolved: ResolvedReportWindow
   showGroupBy?: boolean
   groupByOptions?: ReadonlyArray<{ value: SalesAnalyticsGroupBy; label: string }>
   showCurrencyMode?: boolean
@@ -69,12 +72,13 @@ export function SalesAnalyticsReportPage<Row>({
   summary,
   baseCurrency,
   notices = [],
+  resolved,
   showGroupBy = false,
   groupByOptions = DEFAULT_GROUP_BY_OPTIONS,
   showCurrencyMode = false,
 }: SalesAnalyticsReportPageProps<Row>) {
   const params = currentParams(filters)
-  const csvHref = reportCsvHref('/api/export/sales-analytics', params, { report: reportKey })
+  const csvHref = reportCsvHref('/api/export/sales-analytics', params, { report: reportKey, dateFrom: resolved.dateFrom ?? undefined, dateTo: resolved.dateTo ?? undefined })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
@@ -84,6 +88,7 @@ export function SalesAnalyticsReportPage<Row>({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
+          <ReportWindowChip resolved={resolved} />
         </div>
         <ExportLink href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
@@ -104,14 +109,15 @@ export function SalesAnalyticsReportPage<Row>({
 
       <form className="rounded-md border bg-muted/20 p-3">
         <input type="hidden" name="page" value="1" />
+        <ReportDatePresets params={params} resolved={resolved} />
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           <div className="space-y-1.5">
             <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
-            <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
+            <Input key={resolved.dateFrom ?? ''} id="dateFrom" name="dateFrom" type="date" defaultValue={resolved.dateFrom ?? ''} className="h-9" />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
-            <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
+            <Input key={resolved.dateTo ?? ''} id="dateTo" name="dateTo" type="date" defaultValue={resolved.dateTo ?? ''} className="h-9" />
           </div>
           {showGroupBy && (
             <div className="space-y-1.5">

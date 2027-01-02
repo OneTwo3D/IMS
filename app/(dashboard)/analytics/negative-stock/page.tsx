@@ -81,6 +81,7 @@ export default async function NegativeStockPage({ searchParams }: { searchParams
       reportKey="negative-stock"
       filters={filtersForUi}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.productId}:${row.warehouseId}`}

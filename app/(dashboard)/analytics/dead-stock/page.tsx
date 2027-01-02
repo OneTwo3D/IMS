@@ -118,6 +118,7 @@ export default async function DeadStockPage({ searchParams }: { searchParams: Pr
       reportKey="dead-stock"
       filters={filtersForUi}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.productId}:${row.warehouseId}`}

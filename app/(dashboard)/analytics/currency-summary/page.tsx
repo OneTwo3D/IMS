@@ -33,6 +33,7 @@ export default async function CurrencySummaryAnalyticsPage({ searchParams }: Pro
       reportKey="currency-summary"
       baseCurrency={baseCurrency}
       filters={financeAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => row.currency}

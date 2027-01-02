@@ -28,6 +28,7 @@ export default async function SpendAnalyticsPage({ searchParams }: Props) {
       reportKey="spend"
       baseCurrency={baseCurrency}
       filters={purchasingAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.period}:${row.supplierId}:${row.categoryName}:${index}`}

@@ -35,6 +35,7 @@ export default async function GrirAnalyticsPage({ searchParams }: Props) {
       reportKey="grir"
       baseCurrency={baseCurrency}
       filters={financeAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.poId}:${index}`}

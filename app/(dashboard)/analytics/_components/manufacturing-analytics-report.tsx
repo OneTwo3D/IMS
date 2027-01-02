@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportDatePresets, ReportWindowChip, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
@@ -30,7 +31,12 @@ export type ManufacturingAnalyticsColumn<Row> = ReportMoneyColumn<Row> & {
   footer?: React.ReactNode
 }
 
-type ManufacturingAnalyticsReportPageProps<Row> = {
+/** A report with date filters must say which window it used (`resolved`). */
+type ManufacturingDateProps =
+  | { showDateFilters?: true; resolved: ResolvedReportWindow }
+  | { showDateFilters: false; resolved?: never }
+
+type ManufacturingAnalyticsReportPageProps<Row> = ManufacturingDateProps & {
   title: string
   description: string
   reportKey: ManufacturingAnalyticsReportKey
@@ -43,7 +49,6 @@ type ManufacturingAnalyticsReportPageProps<Row> = {
   /** Needed by every page with a `money` column or summary. */
   baseCurrency?: ReportBaseCurrency
   notices?: string[]
-  showDateFilters?: boolean
 }
 
 export function ManufacturingAnalyticsReportPage<Row>({
@@ -59,9 +64,10 @@ export function ManufacturingAnalyticsReportPage<Row>({
   baseCurrency,
   notices = [],
   showDateFilters = true,
+  resolved,
 }: ManufacturingAnalyticsReportPageProps<Row>) {
   const params = currentParams(filters)
-  const csvHref = reportCsvHref('/api/export/manufacturing-analytics', params, { report: reportKey })
+  const csvHref = reportCsvHref('/api/export/manufacturing-analytics', params, { report: reportKey, dateFrom: resolved?.dateFrom ?? undefined, dateTo: resolved?.dateTo ?? undefined })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
@@ -71,6 +77,7 @@ export function ManufacturingAnalyticsReportPage<Row>({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
+          {showDateFilters && resolved && <ReportWindowChip resolved={resolved} />}
         </div>
         <a href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
@@ -91,16 +98,17 @@ export function ManufacturingAnalyticsReportPage<Row>({
 
       <form className="rounded-md border bg-muted/20 p-3">
         <input type="hidden" name="page" value="1" />
+        {showDateFilters && resolved && <ReportDatePresets params={params} resolved={resolved} />}
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           {showDateFilters && (
             <>
               <div className="space-y-1.5">
                 <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
-                <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
+                <Input key={resolved?.dateFrom ?? ''} id="dateFrom" name="dateFrom" type="date" defaultValue={resolved?.dateFrom ?? ''} className="h-9" />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
-                <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
+                <Input key={resolved?.dateTo ?? ''} id="dateTo" name="dateTo" type="date" defaultValue={resolved?.dateTo ?? ''} className="h-9" />
               </div>
             </>
           )}

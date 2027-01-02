@@ -24,6 +24,7 @@ export default async function ThroughputAnalyticsPage({ searchParams }: { search
       description="Pick, pack, and ship throughput by day and operator from shipment activity logs."
       reportKey="throughput"
       filters={salesAnalyticsFiltersForUi(filters)}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.date}:${row.userName}`}

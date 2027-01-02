@@ -63,6 +63,7 @@ export default async function InventoryValuationPage({ searchParams }: { searchP
       reportKey="inventory-valuation"
       filters={inventoryCostingFiltersForUi(filters)}
       filterOptions={filterOptions}
+      resolved={report}
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row) => `${row.productId}:${row.warehouseId}`}
