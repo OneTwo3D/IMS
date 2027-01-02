@@ -424,6 +424,8 @@ async function accountingPostingAppliesToAdjustments(): Promise<boolean> {
   return verdict === 'post' || verdict === 'chart-retired'
 }
 
+const ADJUSTMENT_GONE_MESSAGE = 'This adjustment no longer exists. Reload the page.'
+
 export type UpdateAdjustmentResult = {
   success?: boolean
   message?: string
@@ -443,18 +445,36 @@ export async function updateAdjustmentMovement(
 
   try {
     await db.$transaction(async (tx) => {
+      // Read first only for what an edit never changes: which row to lock (product, warehouse) and whether this movement may be edited at all.
+      const identity = await tx.stockMovement.findUnique({
+        where: { id },
+        select: { type: true, productId: true, fromWarehouseId: true, toWarehouseId: true, referenceType: true, referenceId: true },
+      })
+      if (!identity) throw new Error(ADJUSTMENT_GONE_MESSAGE)
+      if (identity.type !== 'ADJUSTMENT') {
+        throw new Error('Only stock adjustments can be edited')
+      }
+      // Always, whatever the settings: a movement that belongs to another document is corrected there, never here.
+      const editRefusal = adjustmentEditRefusal(identity)
+      if (editRefusal) throw new Error(editRefusal)
+
+      // Lock order, as every stock writer: the stock_levels row, then the movement, then its cost layers. Everything the edit decides on is read
+      // AFTER both locks, so a second edit of the same adjustment starts from what the first one committed and not from what it replaced.
+      // The stock-level lock also goes before the guards below read anything, and covers the average cost and candidate layers (scjz.3).
+      await lockStockLevelRow(tx, identity.productId, (identity.toWarehouseId ?? identity.fromWarehouseId)!)
+      // The movement row itself: retention deletes movements without taking a stock-level lock. NO KEY UPDATE, not UPDATE: a writer adding
+      // a cost layer that points at this movement (a foreign key check) must not be made to wait, which could close a lock cycle.
+      const held = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM stock_movements WHERE id = ${id} FOR NO KEY UPDATE`
+      if (held.length === 0) throw new Error(ADJUSTMENT_GONE_MESSAGE)
+
       const movement = await tx.stockMovement.findUnique({
         where: { id },
         select: {
-          id: true,
-          type: true,
           productId: true,
           fromWarehouseId: true,
           toWarehouseId: true,
           qty: true,
           createdAt: true,
-          referenceType: true,
-          referenceId: true,
           totalValueBase: true,
           cogsEntries: {
             select: { id: true, costLayerId: true, qty: true },
@@ -464,13 +484,7 @@ export async function updateAdjustmentMovement(
           },
         },
       })
-      if (!movement) throw new Error('Movement not found')
-      if (movement.type !== 'ADJUSTMENT') {
-        throw new Error('Only stock adjustments can be edited')
-      }
-      // Always, whatever the settings: a movement that belongs to another document is corrected there, never here.
-      const editRefusal = adjustmentEditRefusal(movement)
-      if (editRefusal) throw new Error(editRefusal)
+      if (!movement) throw new Error(ADJUSTMENT_GONE_MESSAGE)
       const reasonCostRequired = await readStockAdjustmentReasonCostRequired(tx)
 
       const oldIsAddition = movement.toWarehouseId !== null
@@ -488,10 +502,6 @@ export async function updateAdjustmentMovement(
         })
         return
       }
-
-      // The stock-level row lock goes FIRST, before the guards below read anything: a movement committing between a guard's read and the lock would otherwise pass it
-      // (the guards then judge a state that is already stale, and the edit re-books quantity, layers and COGS under it). The warehouse cannot change on an edit.
-      await lockStockLevelRow(tx, movement.productId, oldWarehouseId)
 
       const laterMovementCount = await tx.stockMovement.count({
         where: {
@@ -534,12 +544,7 @@ export async function updateAdjustmentMovement(
         )
       }
 
-      const newWarehouseId = oldWarehouseId // warehouse can't be changed via edit
-      // Take the FOR UPDATE lock before any cost-sensitive read (stock level,
-      // candidate layers, average cost) so a concurrent consume between the read
-      // and the new layer's creation cannot cost it against stale state. The
-      // addition branch previously read getAverageUnitCost unlocked (scjz.3).
-      await lockStockLevelRow(tx, movement.productId, newWarehouseId)
+      const newWarehouseId = oldWarehouseId // warehouse can't be changed via edit; its stock-level row is locked above
       const currentLevel = await tx.stockLevel.findUnique({
         where: { productId_warehouseId: { productId: movement.productId, warehouseId: newWarehouseId } },
         select: { quantity: true, reservedQty: true },

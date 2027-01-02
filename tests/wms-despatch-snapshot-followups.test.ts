@@ -165,11 +165,12 @@ test('item 6: readiness warns when the latest snapshot run is stale while the sw
 
 test('item 8a: the stock-adjustment in-place edit takes the stock-level lock BEFORE its guards read (source-order guard)', () => {
   const source = readFileSync(new URL('../app/actions/stock.ts', import.meta.url), 'utf8')
-  const lock = source.indexOf('await lockStockLevelRow(tx, movement.productId, oldWarehouseId)')
+  const lock = source.indexOf('await lockStockLevelRow(tx, identity.productId, ')
+  const reread = source.indexOf('const movement = await tx.stockMovement.findUnique(')
   const later = source.indexOf('const laterMovementCount = await tx.stockMovement.count(')
   const journal = source.indexOf('await adjustmentJournalMayHaveReachedLedger(tx, id)')
-  assert.ok(lock > 0 && later > 0 && journal > 0)
-  assert.ok(lock < later && lock < journal, 'the lock precedes both guards')
+  assert.ok(lock > 0 && reread > 0 && later > 0 && journal > 0)
+  assert.ok(lock < reread && reread < later && reread < journal, 'the lock precedes the read of the movement, which precedes both guards')
 })
 
 test('item 8b: the scoped (mixed-warehouse) despatch path carries the in-lock quantity fence (source guard)', () => {
