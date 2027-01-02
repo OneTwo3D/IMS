@@ -1025,7 +1025,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                 {readiness.mappingOwnership.state === 'unconfirmed'
                   ? 'IMS has no record of which Xero organisation the stored account mapping (accounts, payment map and tax types) was set up for, so it cannot enable sync against this one on its own.'
                   : 'The stored account mapping is recorded as belonging to a different Xero organisation than the one connected.'}
-                {' '}Review the Accounts, Payment and Tax tabs. Correct anything that belongs to another organisation, then confirm below (recorded with your name and the time). Saving the form alone does not clear this.
+                {' '}Review the account mapping and payment account mapping on the Accounts tab, and the tax types on the Tax tab. Correct anything that belongs to another organisation, then confirm below (recorded with your name and the time). Saving the form alone does not clear this.
               </p>
               <button
                 type="button"
@@ -1098,7 +1098,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                 {' '}manual journals, attachments or the trial-balance snapshot, depending on the permission — will fail until you
                 {' '}<strong>Reconnect</strong> on the Connection tab and approve the new consent screen.
                 {' '}Refreshing the token does not help: it keeps the permissions the original connection
-                {' '}was granted. Rows that failed for this reason can be retried afterwards from the Logs tab.
+                {' '}was granted. Rows that failed for this reason can be retried afterwards from the Sync Log on this tab.
               </p>
             </div>
           )}

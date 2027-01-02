@@ -1,4 +1,7 @@
+// No imports: browser forms use this file, so it must stay safe to put in the client bundle.
 export const MIN_PASSWORD_LENGTH = 12
+/** The rules in one sentence, shown under password fields. */
+export const PASSWORD_RULES_HINT = `At least ${MIN_PASSWORD_LENGTH} characters, with a lowercase letter, an uppercase letter, a number and a symbol. Common passwords are refused.`
 const MAX_PASSWORD_LENGTH = 256
 const COMMON_PASSWORDS = new Set([
   '1234567890',

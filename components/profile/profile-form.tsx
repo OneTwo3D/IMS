@@ -15,6 +15,8 @@ import { updateProfile, changePassword, updatePictureUrl } from '@/app/actions/p
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { PasskeyManager } from './passkey-manager'
 import { ToneBadge } from '@/components/ui/status-badge'
+import { FieldError } from '@/components/ui/field-error'
+import { MIN_PASSWORD_LENGTH, PASSWORD_RULES_HINT, validateUserPassword } from '@/lib/security/password-policy'
 
 type UserData = {
   id: string
@@ -47,6 +49,7 @@ export function ProfileForm({ user }: { user: UserData }) {
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
   const [pwMsg, setPwMsg] = useState<{ text: string; isError: boolean } | null>(null)
+  const [pwErrors, setPwErrors] = useState<{ newPw?: string; confirmPw?: string }>({})
 
   // Picture
   const [pictureUrl, setPictureUrl] = useState(user.pictureUrl)
@@ -80,8 +83,13 @@ export function ProfileForm({ user }: { user: UserData }) {
 
   function handleChangePassword() {
     setPwMsg(null)
-    if (newPw !== confirmPw) { setPwMsg({ text: 'Passwords do not match.', isError: true }); return }
-    if (newPw.length < 8) { setPwMsg({ text: 'Password must be at least 8 characters.', isError: true }); return }
+    const policyError = validateUserPassword(newPw)
+    const errors = policyError ? { newPw: policyError } : newPw !== confirmPw ? { confirmPw: 'Passwords do not match' } : {}
+    setPwErrors(errors)
+    if (errors.newPw || errors.confirmPw) {
+      document.getElementById(errors.newPw ? 'profile-new-password' : 'profile-confirm-password')?.focus()
+      return
+    }
     startTransition(async () => {
       const result = await changePassword({ currentPassword: currentPw, newPassword: newPw })
       if (result.success) {
@@ -225,7 +233,7 @@ export function ProfileForm({ user }: { user: UserData }) {
               <p className="text-sm font-medium">Password</p>
               <p className="text-xs text-muted-foreground">Change your account password</p>
             </div>
-            <Button variant="outline" size="sm" onClick={() => { setShowPasswordDialog(true); setPwMsg(null); setCurrentPw(''); setNewPw(''); setConfirmPw('') }}>
+            <Button variant="outline" size="sm" onClick={() => { setShowPasswordDialog(true); setPwMsg(null); setPwErrors({}); setCurrentPw(''); setNewPw(''); setConfirmPw('') }}>
               <KeyRound className="h-3 w-3 mr-1" />Change Password
             </Button>
           </div>
@@ -252,16 +260,38 @@ export function ProfileForm({ user }: { user: UserData }) {
             <div className="space-y-3">
               <p className="text-xs text-muted-foreground">Changing your password signs you out everywhere and removes your passkeys. You can add a passkey again afterwards.</p>
               <div className="space-y-1.5">
-                <Label>Current Password</Label>
-                <Input type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="h-9" autoFocus />
+                <Label htmlFor="profile-current-password">Current Password</Label>
+                <Input id="profile-current-password" type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="h-9" autoFocus />
               </div>
               <div className="space-y-1.5">
-                <Label>New Password</Label>
-                <Input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} className="h-9" placeholder="Minimum 8 characters" />
+                <Label htmlFor="profile-new-password">New Password</Label>
+                <Input
+                  id="profile-new-password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPw}
+                  onChange={(e) => { setNewPw(e.target.value); setPwErrors((c) => ({ ...c, newPw: undefined })) }}
+                  className="h-9"
+                  placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                  aria-invalid={pwErrors.newPw ? true : undefined}
+                  aria-describedby={pwErrors.newPw ? 'profile-new-password-hint profile-new-password-error' : 'profile-new-password-hint'}
+                />
+                <p id="profile-new-password-hint" className="text-xs text-muted-foreground">{PASSWORD_RULES_HINT}</p>
+                <FieldError id="profile-new-password-error" message={pwErrors.newPw} />
               </div>
               <div className="space-y-1.5">
-                <Label>Confirm New Password</Label>
-                <Input type="password" value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} className="h-9" />
+                <Label htmlFor="profile-confirm-password">Confirm New Password</Label>
+                <Input
+                  id="profile-confirm-password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmPw}
+                  onChange={(e) => { setConfirmPw(e.target.value); setPwErrors((c) => ({ ...c, confirmPw: undefined })) }}
+                  className="h-9"
+                  aria-invalid={pwErrors.confirmPw ? true : undefined}
+                  aria-describedby={pwErrors.confirmPw ? 'profile-confirm-password-error' : undefined}
+                />
+                <FieldError id="profile-confirm-password-error" message={pwErrors.confirmPw} />
               </div>
               {pwMsg && (
                 <p className={`text-sm ${pwMsg.isError ? 'text-destructive' : 'text-green-600'}`}>{pwMsg.text}</p>

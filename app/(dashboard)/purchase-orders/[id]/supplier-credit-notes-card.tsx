@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation'
 import { WaitingUnitTicks } from './short-closing-dialog'
 import type { PoShortWaitingPiece } from '@/app/actions/po-short-closing'
 import { Plus } from 'lucide-react'
-import { recordSupplierFreightCreditNote, postSupplierCreditNote, discardSupplierCreditNote, type SupplierCreditNoteRow } from '@/app/actions/purchase-orders'
+import { recordSupplierFreightCreditNote, postSupplierCreditNote, discardSupplierCreditNote, recalculateReturnCreditNote, type ReturnCreditRecalculation, type SupplierCreditNoteRow } from '@/app/actions/purchase-orders'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -37,6 +37,8 @@ export function SupplierCreditNotesCard({
   // other row + the dialog (Codex review): 'record' for the dialog, or a credit
   // note id for its Post button.
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [recalculating, setRecalculating] = useState<{ id: string; plan: ReturnCreditRecalculation } | null>(null)
+  const [postQuestion, setPostQuestion] = useState<{ id: string; text: string; stillOverBilled: number } | null>(null)
   const [open, setOpen] = useState(false)
   const [amount, setAmount] = useState('')
   const [billId, setBillId] = useState('')
@@ -130,17 +132,39 @@ export function SupplierCreditNotesCard({
     })
   }
 
-  function post(id: string) {
+  function post(id: string, confirmedStillOverBilled?: number) {
     setError('')
     setBusyId(id)
     startTransition(async () => {
-      const res = await postSupplierCreditNote(id)
+      const res = await postSupplierCreditNote(id, confirmedStillOverBilled === undefined ? {} : { confirmedStillOverBilled })
       setBusyId(null)
+      if (res.needsConfirmation && res.stillOverBilled !== undefined) {
+        setPostQuestion({ id, text: res.error ?? '', stillOverBilled: res.stillOverBilled })
+        return
+      }
+      setPostQuestion(null)
       if (!res.success) {
         setError(res.error ?? 'Failed to post the credit note.')
         return
       }
       router.refresh()
+    })
+  }
+
+  /** Without an amount this only asks what would change; with the amount the person saw, it does it. */
+  function recalculate(id: string, confirmedAmount?: number) {
+    setError('')
+    setBusyId(id)
+    startTransition(async () => {
+      const res = await recalculateReturnCreditNote(poId, id, confirmedAmount === undefined ? {} : { confirmedAmount })
+      setBusyId(null)
+      if (!res.success || confirmedAmount !== undefined) {
+        setRecalculating(null)
+        if (!res.success) setError(res.error ?? 'Failed to recalculate the credit note.')
+        router.refresh()
+        return
+      }
+      setRecalculating(res.plan ? { id, plan: res.plan } : null)
     })
   }
 
@@ -174,19 +198,30 @@ export function SupplierCreditNotesCard({
       ) : (
         <div className="divide-y">
           {creditNotes.map((cn) => (
-            <div key={cn.id} className="px-4 py-3 text-sm flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
+            <div key={cn.id} className="px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <span className="font-medium truncate">{cn.creditNoteNumber ?? cn.reference ?? 'Credit note'}</span>
                 <StatusBadge domain="supplierCreditNote" status={cn.status} size="sm" />
                 {cn.reason && <span className="text-muted-foreground truncate">· {cn.reason}</span>}
                 {cn.isReturnGenerated && <span className="text-xs text-muted-foreground shrink-0">From a supplier return</span>}
                 {cn.isForClosedUnits && <span className="text-xs text-muted-foreground shrink-0">{cn.isDraftedByClosing ? 'For closed units. To remove it, undo the closing.' : 'Linked to closed units.'}</span>}
               </div>
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex flex-wrap items-center justify-end gap-3 ml-auto">
                 <span className="font-medium tabular-nums">{currency} {cn.amountForeign.toFixed(2)}</span>
                 {cn.status === 'DRAFT' && (
                   <Button size="sm" variant="outline" disabled={pending} onClick={() => post(cn.id)}>
-                    {busyId === cn.id && !discarding ? 'Posting…' : 'Post'}
+                    {busyId === cn.id && !discarding && !recalculating ? 'Posting…' : 'Post'}
+                  </Button>
+                )}
+                {cn.status === 'DRAFT' && cn.isReturnGenerated && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={pending}
+                    aria-label={`Recalculate draft credit note ${cn.creditNoteNumber ?? cn.reference ?? ''} of ${currency} ${cn.amountForeign.toFixed(2)}`}
+                    onClick={() => recalculate(cn.id)}
+                  >
+                    Recalculate
                   </Button>
                 )}
                 {cn.status === 'DRAFT' && !cn.isReturnGenerated && !cn.isDraftedByClosing && (
@@ -208,6 +243,30 @@ export function SupplierCreditNotesCard({
       )}
 
       {error && !open && <p role="alert" className="px-4 py-2 text-sm text-destructive">{error}</p>}
+
+      <ConfirmDialog
+        open={recalculating !== null}
+        onOpenChange={(o) => { if (!o) setRecalculating(null) }}
+        title="Recalculate draft credit note"
+        description={recalculating && <p>{recalculating.plan.message}</p>}
+        confirmLabel={recalculating?.plan.unchanged ? 'Close' : recalculating?.plan.newAmount === 0 ? 'Remove draft' : 'Change draft'}
+        destructive={recalculating?.plan.newAmount === 0}
+        pending={pending}
+        onConfirm={() => {
+          if (recalculating!.plan.unchanged) setRecalculating(null)
+          else recalculate(recalculating!.id, recalculating!.plan.newAmount)
+        }}
+      />
+
+      <ConfirmDialog
+        open={postQuestion !== null}
+        onOpenChange={(o) => { if (!o) setPostQuestion(null) }}
+        title="This credit is more than expected"
+        description={postQuestion && <p>{postQuestion.text}</p>}
+        confirmLabel="Post anyway"
+        pending={pending}
+        onConfirm={() => post(postQuestion!.id, postQuestion!.stillOverBilled)}
+      />
 
       <ConfirmDialog
         open={discarding !== null}
