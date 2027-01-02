@@ -44,6 +44,8 @@ function filtersFromRequest(req: NextRequest): FinanceAnalyticsFilters {
     bucket1Days: positiveInteger(one(req, 'bucket1Days')),
     bucket2Days: positiveInteger(one(req, 'bucket2Days')),
     bucket3Days: positiveInteger(one(req, 'bucket3Days')),
+    // Only the VAT report reads it; the same reading as the page's, so the file holds the rows on screen.
+    vatReportingCategory: one(req, 'vatReportingCategory')?.trim() || undefined,
   }
 }
 
