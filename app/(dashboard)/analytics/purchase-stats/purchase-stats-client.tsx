@@ -26,6 +26,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { formatReportMoney, reportMoneyCurrency } from '@/lib/ui/report-money'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
+import { statExportHref } from '@/lib/analytics/stat-view-export'
 import { WITHHELD_CELL_TEXT, MEASURED_ZERO_CELL_TEXT, WITHHELD_HEADING_SUFFIX } from '@/lib/analytics/withheld-figure-cell'
 import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 
@@ -282,9 +283,10 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
   // Generic filter + sort for any tab data — shared with the sales and inventory stat pages, so a
   // supplier with NO established average lead time is not ordered as if it were the fastest
   // (o3d-iigc round 2).
+  // The Product column (key 'sku', as saved views store it) shows the name first, so it sorts by name. The CSV sorts by the same field.
+  const sortField = tab === 'products' && sortCol === 'sku' ? 'name' : sortCol
   function filterAndSort<T extends object>(data: T[]): T[] {
-    // The Product column (key 'sku', as saved views store it) shows the name first, so it sorts by name.
-    return filterAndSortRows(data, filterRules, tab === 'products' && sortCol === 'sku' ? 'name' : sortCol, sortDir)
+    return filterAndSortRows(data, filterRules, sortField, sortDir)
   }
 
   const fp = filterAndSort(products)
@@ -482,7 +484,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
             <Button variant={filterRules.length > 0 ? 'default' : 'outline'} size="sm" className="h-7 text-xs" onClick={() => setShowFilter(true)}><Filter className="h-3 w-3 mr-0.5" />Filter{filterRules.length > 0 ? ` (${filterRules.length})` : ''}</Button>
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowColPicker(true)}><Settings2 className="h-3 w-3 mr-0.5" />Columns</Button>
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowSaveView(true)}><Save className="h-3 w-3 mr-0.5" />Save View</Button>
-            <a href={`/api/export/analytics?type=po_${tab}&metadata=1`} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted"><Download className="h-3 w-3" />CSV</a>
+            <a href={statExportHref(`po_${tab}`, { rules: filterRules, sortCol: sortField, sortDir })} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted"><Download className="h-3 w-3" />{filterRules.length > 0 ? 'CSV (filtered)' : 'CSV'}</a>
           </div>
         </div>
       </div>

@@ -22,6 +22,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { supplierListMatches } from '@/lib/domain/lists/supplier-search'
 import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
+import { searchListExport } from '@/lib/domain/lists/list-export'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import { focusFirstInvalid } from '@/lib/forms/field-errors'
@@ -420,6 +421,8 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
     : initialSuppliers
   const active = matching.filter((s) => s.active)
   const inactive = matching.filter((s) => !s.active)
+  const csv = searchListExport('/api/export/suppliers', search)
+  const costsCsv = searchListExport('/api/export/supplier-products', search)
 
   return (
     <div className="space-y-4">
@@ -429,8 +432,8 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
           Purchase Orders
         </Link>
         <div className="flex flex-wrap items-center gap-2">
-          <CsvBar exportUrl="/api/export/suppliers" templateUrl="/api/export/suppliers?template=1" importAction={importSuppliersCsv} />
-          {canImportCosts && <CsvBar exportUrl="/api/export/supplier-products" templateUrl="/api/export/supplier-products?template=1" importAction={importSupplierProductsCsv} label="Product costs CSV" />}
+          <CsvBar exportUrl={csv.exportUrl} exportLabel={csv.filtered ? 'Export filtered CSV (active only)' : undefined} templateUrl="/api/export/suppliers?template=1" importAction={importSuppliersCsv} />
+          {canImportCosts && <CsvBar exportUrl={costsCsv.exportUrl} exportLabel={costsCsv.filtered ? 'Export filtered CSV' : undefined} templateUrl="/api/export/supplier-products?template=1" importAction={importSupplierProductsCsv} label="Product costs CSV" />}
           <Button size="sm" onClick={() => setEditing(null)}>
             <Plus className="h-4 w-4 mr-1" />New Supplier
           </Button>

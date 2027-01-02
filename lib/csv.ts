@@ -37,10 +37,19 @@ export const CSV_EXPORT_METADATA_MAX_JSON_BYTES = Math.floor((CSV_EXPORT_HEADER_
 export const CSV_EXPORT_NOTICES_HEADER = 'X-IMS-Export-Notices'
 export const CSV_EXPORT_NOTICES_TRUNCATED_HEADER = 'X-IMS-Export-Notices-Truncated'
 
+/**
+ * Makes Excel on Windows read a file as UTF-8 ("Müller", not "MÃ¼ller"). REPORT downloads only. The list exports and
+ * templates that an importer reads back (products, contacts, suppliers, supplier products, sales and purchase orders,
+ * transfers, adjustments, stock levels, BOM recipes) stay without it.
+ */
+export const CSV_UTF8_BOM = '\uFEFF'
+
 type CsvExportMetadata = Record<string, unknown>
 export type CsvResponseOptions = {
   /** Append the metadata as trailing `#` comment rows. Off unless the request opted in. */
   includeMetadataRows?: boolean
+  /** Start the file with {@link CSV_UTF8_BOM}. Reports only: see the constant. */
+  byteOrderMark?: boolean
 }
 type CsvHeaderMetadata = CsvExportMetadata & {
   metadataTruncated?: true
@@ -360,7 +369,7 @@ function csvHeaders(filename: string, metadata?: CsvExportMetadata): Record<stri
 
 /** Build a Response that triggers a file download */
 export function csvResponse(csv: string, filename: string, metadata?: CsvExportMetadata, options?: CsvResponseOptions): Response {
-  return new Response(`${csv}${metadataCommentRows(metadata, options)}`, {
+  return new Response(`${options?.byteOrderMark ? CSV_UTF8_BOM : ''}${csv}${metadataCommentRows(metadata, options)}`, {
     headers: csvHeaders(filename, metadata),
   })
 }
@@ -388,9 +397,9 @@ function shortenNotice(notice: string): string {
  */
 export function csvResponseWithNotices(csv: string, filename: string, notices: string[], options: { includeInBody?: boolean } = {}): Response {
   // The body rows come from the COMPLETE list: only the header payload below is capped.
-  const response = csvResponse(csv, filename)
+  const response = csvReportResponse(csv, filename)
   const body = options.includeInBody ? noticeCommentRows(notices) : ''
-  const out = body ? new Response(`${csv}${body}`, { headers: response.headers }) : response
+  const out = body ? new Response(`${CSV_UTF8_BOM}${csv}${body}`, { headers: response.headers }) : response
   if (notices.length === 0) return out
   let kept = notices
   while (kept.length > 1 && jsonByteLength(kept) > CSV_EXPORT_METADATA_MAX_JSON_BYTES) {
@@ -419,7 +428,7 @@ export function csvBufferedStreamResponse(rows: Iterable<Record<string, unknown>
   const stream = new ReadableStream<Uint8Array>({
     pull(controller) {
       if (!headerSent) {
-        controller.enqueue(encoder.encode(headers.map(escapeField).join(',')))
+        controller.enqueue(encoder.encode(`${options?.byteOrderMark ? CSV_UTF8_BOM : ''}${headers.map(escapeField).join(',')}`))
         headerSent = true
       }
 
@@ -443,12 +452,17 @@ export function csvBufferedStreamResponse(rows: Iterable<Record<string, unknown>
   })
 }
 
-/** `csvResponse` for a request: metadata comment rows only when the request carries `?metadata=1`. */
-export function csvResponseFor(request: { url: string }, csv: string, filename: string, metadata?: CsvExportMetadata): Response {
-  return csvResponse(csv, filename, metadata, { includeMetadataRows: wantsCsvMetadataRows(request) })
+/** `csvResponse` for a report: a download no importer reads back, so it starts with {@link CSV_UTF8_BOM}. */
+export function csvReportResponse(csv: string, filename: string, metadata?: CsvExportMetadata, options?: CsvResponseOptions): Response {
+  return csvResponse(csv, filename, metadata, { ...options, byteOrderMark: true })
 }
 
-/** `csvBufferedStreamResponse` for a request: metadata comment rows only when the request carries `?metadata=1`. */
+/** `csvReportResponse` for a request: metadata comment rows only when the request carries `?metadata=1`. */
+export function csvResponseFor(request: { url: string }, csv: string, filename: string, metadata?: CsvExportMetadata): Response {
+  return csvReportResponse(csv, filename, metadata, { includeMetadataRows: wantsCsvMetadataRows(request) })
+}
+
+/** `csvBufferedStreamResponse` for a report (with the byte order mark): metadata comment rows only with `?metadata=1`. */
 export function csvBufferedStreamResponseFor(
   request: { url: string },
   rows: Iterable<Record<string, unknown>>,
@@ -456,5 +470,5 @@ export function csvBufferedStreamResponseFor(
   filename: string,
   metadata?: CsvExportMetadata,
 ): Response {
-  return csvBufferedStreamResponse(rows, headers, filename, metadata, { includeMetadataRows: wantsCsvMetadataRows(request) })
+  return csvBufferedStreamResponse(rows, headers, filename, metadata, { includeMetadataRows: wantsCsvMetadataRows(request), byteOrderMark: true })
 }

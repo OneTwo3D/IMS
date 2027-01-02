@@ -11,7 +11,7 @@ The main purchasing page shows purchase orders in a searchable table, 50 per pag
 - **Sort** -- Click the **Reference**, **Supplier**, **Status**, **Total** or **Created** heading to sort the whole list (not just the page you are on); click again to reverse. The list opens newest first. The sort is in the address, so a sorted, searched view can be bookmarked or shared.
 - **Include archived** -- Shows archived purchase orders in the everyday list. When some are hidden, the line above the table says how many.
 - **Filter by Status** -- Narrow the list to a specific status. The **Invoiced** and **Returned** filters are applied to the whole list, not only the page you are on.
-- **Export** -- Download the list as a CSV file (the CSV bar on the page also imports purchase orders from CSV).
+- **Export** -- Download the list as a CSV file (the CSV bar on the page also imports purchase orders from CSV). With a search, status pick, "invoiced" or "returned" set, the menu reads **Export filtered CSV** and the file holds the orders the list selects (all its pages); a filtered export of more than 5,000 orders is refused. With none set it holds every order. On **Suppliers**, a search narrows both the supplier CSV (active suppliers only) and the **Product costs CSV** to the suppliers it matches.
 
 
 ## Suppliers

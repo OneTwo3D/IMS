@@ -3,6 +3,7 @@ import { db } from '@/lib/db'
 import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
+import { supplierSearchWhere } from '@/lib/domain/lists/supplier-search'
 import { SUPPLIER_PRODUCTS_IMPORT_HEADERS, SUPPLIER_PRODUCTS_REQUIRED_HEADERS } from '@/lib/suppliers/supplier-product-csv'
 
 const HEADERS = [...SUPPLIER_PRODUCTS_IMPORT_HEADERS]
@@ -18,7 +19,10 @@ export async function GET(req: NextRequest) {
   }
   // The last unit cost is a cost figure: without inventory.prices (Warehouse, Read-only) the column stays in the file (so the layout lines up) but is blank, and is not read.
   const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
+  // The suppliers list's search box: the costs of the suppliers it shows.
+  const search = req.nextUrl.searchParams.get('search')?.trim()
   const rows = await db.supplierProduct.findMany({
+    ...(search ? { where: { supplier: supplierSearchWhere(search) } } : {}),
     orderBy: [{ supplier: { name: 'asc' } }, { product: { sku: 'asc' } }],
     select: {
       ...(canSeeCosts ? { lastUnitCost: true } : {}),

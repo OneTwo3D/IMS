@@ -10,12 +10,12 @@ export function appendParams(base: URLSearchParams, updates: Record<string, stri
 }
 
 /**
- * The in-app CSV download link for a report. It always asks for `metadata=1`: the totals and disclosures
- * that exist only as export metadata (period totals, rounding and refund-basis notices) are appended to the
- * file only on request, and a download from the dashboard must carry them. A bare API call stays data-only.
+ * The in-app CSV download link for a report: data rows only, so the file sorts and pivots cleanly (the metadata rows
+ * are for API callers, `?metadata=1`). It does ask for `notices=1`: a replenishment or manufacturing file that left
+ * products or orders out says so after the data.
  */
 export function reportCsvHref(path: string, base: URLSearchParams, updates: Record<string, string | number | undefined>): string {
-  return `${path}?${appendParams(base, { ...updates, metadata: 1 })}`
+  return `${path}?${appendParams(base, { ...updates, notices: 1 })}`
 }
 
 export function currentParams(filters: Record<string, unknown>): URLSearchParams {

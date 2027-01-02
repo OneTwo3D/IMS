@@ -18,6 +18,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
+import { statExportHref } from '@/lib/analytics/stat-view-export'
 import { boundSuffix, boundDisclosureSentence, receivableBoundPrefix, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
@@ -805,8 +806,8 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowSaveView(true)}>
               <Save className="h-3 w-3 mr-0.5" />Save View
             </Button>
-            <ExportLink href={`/api/export/analytics?type=${tab}`} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted">
-              <Download className="h-3 w-3" />CSV
+            <ExportLink href={statExportHref(tab, { rules: filterRules, sortCol, sortDir })} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted">
+              <Download className="h-3 w-3" />{filterRules.length > 0 ? 'CSV (filtered)' : 'CSV'}
             </ExportLink>
           </div>
         </div>

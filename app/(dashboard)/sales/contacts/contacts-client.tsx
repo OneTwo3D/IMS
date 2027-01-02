@@ -15,6 +15,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { getCustomerIdentity } from '@/app/actions/customer-identity'
 import { updateCustomer, importContactsCsv, anonymiseCustomer, type CustomerRow, type AddressData } from '@/app/actions/customers'
 import { CsvBar } from '@/components/ui/csv-bar'
+import { searchListExport } from '@/lib/domain/lists/list-export'
 import { CustomerFormDialog } from './customer-form-dialog'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
@@ -197,6 +198,7 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
 
   const active = filtered.filter((c) => c.active)
   const inactive = filtered.filter((c) => !c.active)
+  const csv = searchListExport('/api/export/contacts', search)
 
   function handleToggle(c: CustomerRow) {
     startTransition(async () => {
@@ -249,7 +251,7 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
     <div className="space-y-4">
       <div className="flex items-center justify-end">
         <div className="flex items-center gap-2">
-          <CsvBar exportUrl="/api/export/contacts" templateUrl="/api/export/contacts?template=1" importAction={importContactsCsv} />
+          <CsvBar exportUrl={csv.exportUrl} exportLabel={csv.filtered ? 'Export filtered CSV (active only)' : undefined} templateUrl="/api/export/contacts?template=1" importAction={importContactsCsv} />
           <Button size="sm" onClick={() => setEditing(null)}>
             <Plus className="h-4 w-4 mr-1" />New Customer
           </Button>

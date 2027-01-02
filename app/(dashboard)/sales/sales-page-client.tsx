@@ -14,6 +14,7 @@ import type { CustomerRow } from '@/app/actions/customers'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import type { UserOption } from '@/app/actions/settings'
 import { CsvBar } from '@/components/ui/csv-bar'
+import { salesListExport } from '@/lib/domain/lists/list-export'
 import { importSalesOrdersCsv } from '@/app/actions/import'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { SoListClient } from './so-list-client'
@@ -52,7 +53,9 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
   const copy = clone && 'order' in clone ? clone : undefined
   const [showCreate, setShowCreate] = useState(newOrderFor !== undefined || copy !== undefined)
   // The top-bar search's "New sales order" (?create=1); read from the address so it also works when already here.
-  const openCreate = useSearchParams().get('create') === '1'
+  const address = useSearchParams()
+  const openCreate = address.get('create') === '1'
+  const csv = salesListExport(address, list.appliedCustomField !== null)
 
   function closeCreate() {
     setShowCreate(false)
@@ -69,7 +72,7 @@ export function SalesPageClient({ list, warehouses, allocatableWarehouseIds, cur
     <div className="space-y-4">
       <div className="flex items-center justify-end">
         <div className="flex items-center gap-2">
-          <CsvBar exportUrl="/api/export/sales" templateUrl="/api/export/sales?template=1" importAction={importSalesOrdersCsv} />
+          <CsvBar exportUrl={csv.exportUrl} exportLabel={csv.filtered ? 'Export filtered CSV' : undefined} templateUrl="/api/export/sales?template=1" importAction={importSalesOrdersCsv} />
           <Button size="sm" onClick={() => setShowCreate(true)}>
             <Plus className="h-4 w-4 mr-1" />
             New Order
