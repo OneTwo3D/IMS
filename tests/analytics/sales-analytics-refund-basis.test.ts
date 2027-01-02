@@ -1315,45 +1315,6 @@ test('customer mix: a name that SPELLS an escape is not the name that contains o
   assert.equal(new Set(rendered).size, 2, rendered.join(' || '))
 })
 
-/**
- * The LETTERS of the confusable pairs the round-8 finding named, which the hex alphabet excludes.
- *
- * The digits `0` and `1` are deliberately absent from this list: they are hex digits and a token is
- * full of them. What made `O`/`0` and `I`/`l`/`1` dangerous was that a letter could be drawn as a
- * digit, and what makes hex safe is that those letters cannot occur — not that the digits cannot.
- * `m`, `n` and `r` are here for the same reason: no `rn` to be drawn as an `m`, and no `m` either.
- * The assertion this feeds is a statement ABOUT THE ALPHABET and stays true however the fixtures
- * change.
- */
-const ASCII_CONFUSABLE_LETTERS = ['O', 'o', 'I', 'l', 'm', 'n', 'r']
-
-// ---------------------------------------------------------------------------------------------
-// Customer Mix: THE ROUTE FROM A NOTICE TOKEN TO THE ROW IT NAMES — o3d-7jfq round 9
-//
-// Round 8 made the identity token injective in bytes and then left the operator's route to the row
-// running through their EYES: the token existed only in the notice, so someone holding one could do
-// nothing with it but read it against a name. That is not a route. These tests are about the route
-// that replaced it — the same token on the row, in the table cell and in the CSV column, so it is
-// COPIED or JOINED and never read.
-// ---------------------------------------------------------------------------------------------
-
-/** GREEK CAPITAL ALPHA and CYRILLIC CAPITAL A: two code points, one shape in every font with both. */
-const GREEK_ALPHA_GUEST = 'Αcme Ltd'
-const CYRILLIC_A_GUEST = 'Аcme Ltd'
-
-/**
- * The identity token for an emailless guest, DERIVED BY HAND.
- *
- * `guest-name:` is eleven code units, and this file already pins their encoding: the round-6 doc
- * test asserts `help-docs/analytics.md` carries
- * `group=utf16hex:00670075006500730074002d006e0061006d0065003a00410063006d00650020004c00740064`
- * for the emailless guest `Acme Ltd`. Split at the name, that literal IS the prefix and tail below,
- * with `0041` — Latin `A` — between them. So the only figure worked out fresh here is the code unit
- * that differs: U+0391 is `0391` and U+0410 is `0410`, four lowercase hex digits each, big-endian.
- */
-const GUEST_NAME_TOKEN_PREFIX = 'utf16hex:00670075006500730074002d006e0061006d0065003a'
-const ACME_LTD_TOKEN_TAIL = '0063006d00650020004c00740064'
-
 test('customer mix: the readable fields still print exactly what the columns print (o3d-7jfq)', async () => {
   // `name=`, `email=` and `customerId=` are how an operator finds a row, so the entry is checked
   // against the values the table renders and the file exports, not merely against itself.
