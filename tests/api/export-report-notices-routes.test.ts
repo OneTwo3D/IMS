@@ -67,7 +67,7 @@ test('the in-app download links carry the opt-in', () => {
   const href = reportCsvHref('/api/export/replenishment', new URLSearchParams('a=1'), { type: 'reorder' })
   assert.equal(new URL(href, 'http://h').searchParams.get('metadata'), '1')
   const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8')
-  assert.match(read('app/(dashboard)/analytics/_components/stock-position-report.tsx'), /reportCsvHref\(exportBasePath, params, \{ type: reportKey \}\)/)
+  assert.match(read('app/(dashboard)/analytics/_components/stock-position-report.tsx'), /reportCsvHref\(exportBasePath, params, \{ type: reportKey[ ,]/)
   for (const page of ['reorder', 'backorder', 'component-shortage']) {
     assert.match(read(`app/(dashboard)/analytics/${page}/page.tsx`), /exportBasePath="\/api\/export\/replenishment"/, page)
   }

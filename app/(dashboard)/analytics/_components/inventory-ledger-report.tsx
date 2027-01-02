@@ -11,7 +11,7 @@ import { inventoryLedgerWindow } from '@/lib/domain/inventory/inventory-ledger-r
 import { COMBOBOX_THRESHOLD } from '@/lib/ui/select-policy'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
-import { ReportDatePresets, ReportWindowChip, type ResolvedReportWindow } from './report-date-window'
+import { ReportDatePresets, ReportWindowChip } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
