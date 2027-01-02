@@ -14,6 +14,7 @@ import { completePluginSelectionSave, type PluginSelectionSaveResult } from '@/l
 import { runPostCommit } from '@/lib/domain/post-commit'
 import type { SettingSaveResult } from '@/lib/domain/settings/setting-save-outcome'
 import { reconcileCrontab } from '@/lib/crontab-reconcile'
+import { normaliseSkippedSteps, parseSkippedSteps } from '@/lib/domain/onboarding/step-status'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -24,6 +25,8 @@ export type OnboardingState = {
   dismissed: boolean
   currentStepKey: string
   hasStoredProgress: boolean
+  /** Optional steps passed without being set up; null when none were ever recorded. */
+  skippedSteps: string[] | null
   companyConfigured: boolean
   currencyConfigured: boolean
   productCount: number
@@ -84,7 +87,7 @@ function isOrganisationConfigured(org: {
 }
 
 async function loadOnboardingFacts() {
-  const [completeVal, dismissedVal, stepVal, pluginState, org, productCount, warehouseCount, currencyConfigured] = await Promise.all([
+  const [completeVal, dismissedVal, stepVal, pluginState, org, productCount, warehouseCount, currencyConfigured, skippedVal] = await Promise.all([
     getSettingValue('onboarding_complete'),
     getSettingValue('onboarding_dismissed'),
     getSettingValue('onboarding_current_step'),
@@ -111,6 +114,7 @@ async function loadOnboardingFacts() {
     db.product.count(),
     db.warehouse.count({ where: { active: true } }),
     isBaseCurrencyLocked(),
+    getSettingValue('onboarding_skipped_steps'),
   ])
 
   const complete = completeVal === 'true'
@@ -128,6 +132,7 @@ async function loadOnboardingFacts() {
     dismissed,
     currentStepKey,
     hasStoredProgress,
+    skippedSteps: parseSkippedSteps(skippedVal),
     companyConfigured,
     currencyConfigured,
     productCount,
@@ -182,13 +187,22 @@ export async function shouldShowOnboardingBanner(): Promise<boolean> {
  * catch, so the rejection surfaces as an unhandled error while the stored step has already moved.
  * The structural rule missed it only because this MODULE was outside the inventory.
  */
-export async function setOnboardingStep(stepKey: string): Promise<SettingSaveResult> {
+export async function setOnboardingStep(stepKey: string, skippedSteps: string[] = []): Promise<SettingSaveResult> {
   await requireAdmin()
   const nextStep = normalizeStoredStepKey(stepKey) ?? DEFAULT_ONBOARDING_STEP_KEY
-  await db.setting.upsert({
-    where: { key: 'onboarding_current_step' },
-    create: { key: 'onboarding_current_step', value: nextStep },
-    update: { value: nextStep },
+  const skipped = normaliseSkippedSteps(skippedSteps).join(',')
+  // One transaction: the position and what was skipped to get there are one record.
+  await db.$transaction(async (tx) => {
+    await tx.setting.upsert({
+      where: { key: 'onboarding_current_step' },
+      create: { key: 'onboarding_current_step', value: nextStep },
+      update: { value: nextStep },
+    })
+    await tx.setting.upsert({
+      where: { key: 'onboarding_skipped_steps' },
+      create: { key: 'onboarding_skipped_steps', value: skipped },
+      update: { value: skipped },
+    })
   })
   const postCommit = await runPostCommit(async () => {
     await logActivity({

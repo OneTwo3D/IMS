@@ -509,6 +509,7 @@ test('no system-managed key has leaked onto the allowlist', async () => {
     'public_app_url',
     // Owned by app/actions/onboarding.ts.
     'onboarding_current_step',
+    'onboarding_skipped_steps',
     'onboarding_complete',
     'onboarding_dismissed',
   ])

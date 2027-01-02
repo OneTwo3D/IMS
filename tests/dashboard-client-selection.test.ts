@@ -138,3 +138,18 @@ test('a load that fails returns the selector to the comparison the figures use',
   await settle()
   assert.equal(shownCompare(view.html()), 'previous_period')
 })
+
+test('before the first order the start-here checklist replaces the period figures and charts', async () => {
+  const { DashboardClient } = await import('@/app/(dashboard)/dashboard/dashboard-client')
+  const render = (startHere: unknown) => mountClientComponent(DashboardClient as unknown as (props: unknown) => unknown, {
+    kpi: kpi(0), chartData: [], topProducts: [], recentOrders: [], incomingPOs: [], periodLabel: 'P', compLabel: 'C',
+    initialPeriod: 'this_month', initialCompare: 'previous_period', startHere,
+  }).render().html
+  const fresh = render([{ key: 'supplier', label: 'Add a supplier', detail: 'd', done: false }])
+  assert.match(fresh, /Start here/)
+  assert.doesNotMatch(fresh, /Recent Orders|Best Sellers|Incoming POs|This Week/)
+  const trading = render(null)
+  assert.doesNotMatch(trading, /Start here/)
+  assert.match(trading, /Recent Orders/)
+  assert.match(trading, /This Week/)
+})

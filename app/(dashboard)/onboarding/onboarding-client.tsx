@@ -10,6 +10,7 @@ import {
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { ToneBadge } from '@/components/ui/status-badge'
 import { WizardStepper, type StepDef } from '@/components/onboarding/wizard-stepper'
 import { CompanyStep, type CompanyStepHandle } from '@/components/onboarding/company-step'
 import { CurrencyStep } from '@/components/onboarding/currency-step'
@@ -28,6 +29,12 @@ import type { WarehouseRow } from '@/app/actions/settings'
 import type { IntegrationPluginState } from '@/lib/integration-plugins'
 import { WMS_CONNECTOR_IDS } from '@/lib/connectors/wms/types'
 import { isIntegrationsStepReady } from '@/lib/domain/onboarding/integrations-step-readiness'
+import {
+  initialSkippedSteps,
+  ONBOARDING_LATER_LOCATIONS,
+  onboardingStepStatus,
+  skippedAfterLeaving,
+} from '@/lib/domain/onboarding/step-status'
 import type { ShoppingConnectorCredentials } from '@/app/actions/shopping-sync'
 import type { AccountingConnectionStatus, AccountingConnectorSettingsMasked } from '@/app/actions/accounting-sync'
 import type { WmsOnboardingConnectionData } from '@/app/actions/wms-onboarding'
@@ -50,6 +57,7 @@ const STEPS: StepDef[] = [
 
 type Props = {
   initialStepKey: string
+  initialSkippedSteps: string[] | null
   org: OrganisationData
   baseCurrencyLocked: boolean
   companyConfigured: boolean
@@ -72,6 +80,7 @@ type Props = {
 
 export function OnboardingClient({
   initialStepKey,
+  initialSkippedSteps: storedSkippedSteps,
   org,
   baseCurrencyLocked,
   companyConfigured: initialCompanyConfigured,
@@ -96,12 +105,21 @@ export function OnboardingClient({
   // audit-wrwr: resume by step KEY (reorder-proof); unknown/legacy → start at 0.
   const initialStep = Math.max(0, STEPS.findIndex((s) => s.key === initialStepKey))
   const [step, setStep] = useState(initialStep)
-  const [completedSteps, setCompletedSteps] = useState<Set<string>>(() => {
-    const set = new Set<string>()
-    // Mark prior steps as visited if resuming
-    for (let i = 0; i < initialStep; i++) set.add(STEPS[i].key)
-    return set
-  })
+  // Visited is not done: a visited step that was passed without being set up is shown as skipped.
+  const [visitedSteps, setVisitedSteps] = useState<Set<string>>(() => new Set(STEPS.slice(0, initialStep).map((s) => s.key)))
+  const [skippedSteps, setSkippedSteps] = useState<Set<string>>(() => new Set(initialSkippedSteps(
+    storedSkippedSteps,
+    STEPS.slice(0, initialStep).map((s) => s.key),
+    (key) => (key === 'tax' ? taxRates.some((rate) => rate.active)
+      : key === 'warehouses' ? warehouses.length > 1
+        : key === 'products' ? productCount > 0
+          : key === 'integrations' ? isIntegrationsStepReady(initialPluginState, {
+            woocommerce: !!wcCredentials.url && !!wcCredentials.key && !!wcCredentials.secretMasked,
+            accounting: accountingStatus.connected,
+            wms: wmsConnection.configured,
+          })
+            : false),
+  )))
   const [pluginDraft, setPluginDraft] = useState<{ base: IntegrationPluginState; value: IntegrationPluginState } | null>(null)
   const [companyConfiguredOverride, setCompanyConfiguredOverride] = useState<{ base: boolean; value: boolean } | null>(null)
   const [currencyConfiguredOverride, setCurrencyConfiguredOverride] = useState<{ base: boolean; value: boolean } | null>(null)
@@ -135,8 +153,8 @@ export function OnboardingClient({
   const isFirst = step === 0
   const isLast = step === STEPS.length - 1
 
-  function markComplete(key: string) {
-    setCompletedSteps((prev) => new Set(prev).add(key))
+  function markVisited(key: string) {
+    setVisitedSteps((prev) => new Set(prev).add(key))
   }
 
   const wcConnected = integrationConnectedOverride.wc ?? (!!wcCredentials.url && !!wcCredentials.key && !!wcCredentials.secretMasked)
@@ -167,15 +185,26 @@ export function OnboardingClient({
     return true
   }
 
+  // What the data itself proves. Tax rates ship pre-configured, so they prove nothing about the step.
+  function isStepSetUp(key: string) {
+    if (key === 'tax') return taxTouched
+    return isStepReady(STEPS.findIndex((s) => s.key === key))
+  }
+
+  function statusOf(key: string) {
+    return onboardingStepStatus({ visited: visitedSteps.has(key), skipped: skippedSteps.has(key), setUp: isStepSetUp(key) })
+  }
+
+  // An optional step never blocks: the button says "Skip for now" until there is something on it.
   function canAdvanceFromCurrentStep() {
-    return isStepReady(step)
+    return STEPS[step].skippable || isStepReady(step)
   }
 
   function canAccessStep(index: number) {
     if (index === step) return true
     if (index < step) return true
     if (index === step + 1) return canAdvanceFromCurrentStep()
-    return STEPS.slice(0, index).every((_, priorIndex) => completedSteps.has(STEPS[priorIndex].key))
+    return STEPS.slice(0, index).every((_, priorIndex) => visitedSteps.has(STEPS[priorIndex].key))
   }
 
   async function persistCurrentStepBeforeAdvance(targetIndex: number) {
@@ -186,15 +215,17 @@ export function OnboardingClient({
     return Boolean(saved)
   }
 
-  async function goTo(index: number, opts?: { force?: boolean }) {
-    if (!opts?.force && !canAccessStep(index)) return
+  async function goTo(index: number) {
+    if (!canAccessStep(index)) return
     const canLeaveCurrentStep = await persistCurrentStepBeforeAdvance(index)
     if (!canLeaveCurrentStep) return
 
-    // Mark current step as visited
-    markComplete(STEPS[step].key)
+    const leaving = STEPS[step].key
+    const nextSkipped = skippedAfterLeaving(skippedSteps, { key: leaving, ready: isStepReady(step), forward: index > step })
+    markVisited(leaving)
+    setSkippedSteps(nextSkipped)
     setStep(index)
-    await setOnboardingStep(STEPS[index].key)
+    await setOnboardingStep(STEPS[index].key, [...nextSkipped])
   }
 
   async function handleNext() {
@@ -205,10 +236,6 @@ export function OnboardingClient({
     } finally {
       setNextPending(false)
     }
-  }
-
-  async function handleSkip() {
-    await goTo(Math.min(step + 1, STEPS.length - 1), { force: true })
   }
 
   async function handleBack() {
@@ -258,11 +285,17 @@ export function OnboardingClient({
       setFinishing(false)
       return
     }
-    markComplete('done')
+    markVisited('done')
     router.push('/dashboard')
   }
 
   const shoppingEnabled = plugins.woocommerce
+  const currentStepReady = isStepReady(step)
+  const skippedLabels = STEPS.filter((s) => statusOf(s.key) === 'skipped').map((s) => s.key)
+  const taxProviders = [
+    shoppingEnabled && wcConnected ? 'WooCommerce' : null,
+    accountingEnabled && accountingConnected ? activeAccountingLabel : null,
+  ].filter(Boolean).join(' and ')
 
   return (
     <div className="max-w-5xl mx-auto">
@@ -273,7 +306,8 @@ export function OnboardingClient({
             <WizardStepper
               steps={STEPS}
               currentStep={step}
-              completedSteps={completedSteps}
+              completedSteps={new Set(STEPS.filter((s) => statusOf(s.key) === 'done').map((s) => s.key))}
+              skippedSteps={new Set(skippedLabels)}
               isStepAccessible={canAccessStep}
               onStepClick={goTo}
             />
@@ -320,7 +354,7 @@ export function OnboardingClient({
                 onSaved={() => {
                   setCompanyConfiguredOverride({ base: initialCompanyConfigured, value: true })
                   setCompanyStepDirty(false)
-                  markComplete('company')
+                  markVisited('company')
                 }}
               />
             )}
@@ -334,7 +368,7 @@ export function OnboardingClient({
                 financialYearStart={financialYearStart}
                 onSaved={() => {
                   setCurrencyConfiguredOverride({ base: initialCurrencyConfigured, value: true })
-                  markComplete('currency')
+                  markVisited('currency')
                 }}
               />
             )}
@@ -345,15 +379,15 @@ export function OnboardingClient({
                 <div>
                   <h2 className="text-lg font-semibold">Tax Rates</h2>
                   <p className="text-sm text-muted-foreground mt-1">
-                    Review the pre-configured tax rates below. Add, edit, or remove rates as needed,
-                    then map them to your WooCommerce and Xero tax rates.
+                    Review the pre-configured tax rates below. Add, edit, or remove rates as needed
+                    {taxProviders ? `, then map them to your ${taxProviders} tax rates.` : '.'}
                   </p>
                 </div>
                 <TaxRatesTable taxRates={taxRates} onChanged={() => setTaxTouched(true)} />
                 <UnifiedTaxRateMapper
                   context="onboarding"
                   wcConnected={plugins.woocommerce && wcConnected}
-                  accountingConnected={plugins.xero && accountingConnected}
+                  accountingConnected={accountingEnabled && accountingConnected}
                   onChanged={() => setTaxTouched(true)}
                 />
               </div>
@@ -410,7 +444,7 @@ export function OnboardingClient({
                 </div>
 
                 {stockImported && (
-                  <div className="flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">
+                  <div className="flex items-center gap-2 rounded-lg bg-success-soft p-3 text-sm text-success-ink">
                     <Check className="h-4 w-4 shrink-0" />
                     <p>Opening stock imported successfully.</p>
                   </div>
@@ -452,25 +486,35 @@ export function OnboardingClient({
                 </div>
 
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  Your system is configured and ready to use. You can always adjust these settings
-                  later from the Settings pages.
+                  Your system is ready to use. Anything marked Skipped below has not been set up yet;
+                  you can do it at any time from the pages shown.
                 </p>
 
-                {/* Summary */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {STEPS.slice(1, -1).map((s) => (
-                    <div key={s.key} className="flex items-center gap-2 text-sm">
-                      {completedSteps.has(s.key) ? (
-                        <Check className="h-4 w-4 text-green-600 shrink-0" />
-                      ) : (
-                        <span className="h-4 w-4 rounded-full border border-muted-foreground/30 shrink-0" />
-                      )}
-                      <span className={completedSteps.has(s.key) ? '' : 'text-muted-foreground'}>
-                        {s.label}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                {/* Summary: a skipped step says so, in words, with where to set it up. */}
+                <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3" aria-label="Setup steps">
+                  {STEPS.slice(1, -1).map((s) => {
+                    const status = statusOf(s.key)
+                    const later = ONBOARDING_LATER_LOCATIONS[s.key]
+                    return (
+                      <li key={s.key} className="flex items-start gap-2 text-sm">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>{s.label}</span>
+                            <ToneBadge tone={status === 'done' ? 'success' : 'neutral'} size="sm">
+                              {status === 'done' ? 'Done' : status === 'skipped' ? 'Skipped' : 'Not visited'}
+                            </ToneBadge>
+                          </div>
+                          {status === 'skipped' && later && (
+                            <p className="text-xs text-muted-foreground mt-0.5">
+                              Set up later in{' '}
+                              <Link href={later.href} className="inline-block py-0.5 underline">{later.label}</Link>
+                            </p>
+                          )}
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
 
                 {/* Integration follow-up reminders */}
                 {(shoppingEnabled || accountingEnabled || wmsEnabled) && (
@@ -548,6 +592,17 @@ export function OnboardingClient({
           </Card>
 
           {/* Navigation buttons */}
+          {!isFirst && !isLast && currentStepDef.skippable && !currentStepReady && (
+            <p className="mt-4 text-sm text-muted-foreground" id="onboarding-optional-hint">
+              {currentStepDef.key === 'warehouses'
+                ? 'This step is optional. One warehouse is enough to start; '
+                : currentStepDef.key === 'integrations' && (shoppingEnabled || accountingEnabled || wmsEnabled)
+                  ? 'Not every integration you switched on is connected yet. You can carry on; '
+                  : 'This step is optional. '}
+              you can set it up later in {ONBOARDING_LATER_LOCATIONS[currentStepDef.key]?.label ?? 'Settings'}.
+            </p>
+          )}
+
           {!isFirst && !isLast && (
             <div className="flex items-center justify-between mt-4">
               <Button variant="ghost" onClick={handleBack} disabled={isFirst}>
@@ -555,18 +610,15 @@ export function OnboardingClient({
                 Back
               </Button>
 
-              <div className="flex items-center gap-2">
-                {currentStepDef.skippable && (
-                  <Button variant="ghost" onClick={handleSkip}>
-                    Skip
-                  </Button>
-                )}
-                <Button onClick={handleNext} disabled={isLast || nextPending || !canAdvanceFromCurrentStep()}>
-                  {nextPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-                  Next
-                  <ArrowRight className="h-4 w-4 ml-2" />
-                </Button>
-              </div>
+              <Button
+                onClick={handleNext}
+                disabled={nextPending || !canAdvanceFromCurrentStep()}
+                aria-describedby={currentStepDef.skippable && !currentStepReady ? 'onboarding-optional-hint' : undefined}
+              >
+                {nextPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
+                {currentStepDef.skippable && !currentStepReady ? 'Skip for now' : 'Next'}
+                <ArrowRight className="h-4 w-4 ml-2" />
+              </Button>
             </div>
           )}
         </div>

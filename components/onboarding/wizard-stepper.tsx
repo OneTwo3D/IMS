@@ -1,6 +1,6 @@
 'use client'
 
-import { Check, type LucideIcon } from 'lucide-react'
+import { Check, Minus, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 export type StepDef = {
@@ -14,16 +14,19 @@ type Props = {
   steps: StepDef[]
   currentStep: number
   completedSteps: Set<string>
+  /** Passed without being set up: never ticked. */
+  skippedSteps: Set<string>
   isStepAccessible: (index: number) => boolean
   onStepClick: (index: number) => void
 }
 
-export function WizardStepper({ steps, currentStep, completedSteps, isStepAccessible, onStepClick }: Props) {
+export function WizardStepper({ steps, currentStep, completedSteps, skippedSteps, isStepAccessible, onStepClick }: Props) {
   return (
     <nav className="flex flex-col gap-1" aria-label="Setup progress">
       {steps.map((step, i) => {
         const isActive = i === currentStep
         const isComplete = completedSteps.has(step.key)
+        const isSkipped = skippedSteps.has(step.key)
         const isAccessible = isStepAccessible(i)
         const Icon = step.icon
 
@@ -37,7 +40,7 @@ export function WizardStepper({ steps, currentStep, completedSteps, isStepAccess
               'flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors',
               isActive
                 ? 'bg-primary/10 text-primary font-medium'
-                : isComplete
+                : isComplete || isSkipped
                   ? 'text-muted-foreground hover:bg-muted/50'
                   : isAccessible
                     ? 'text-muted-foreground/60 hover:bg-muted/50'
@@ -54,9 +57,13 @@ export function WizardStepper({ steps, currentStep, completedSteps, isStepAccess
                     : 'border-border bg-background text-muted-foreground/60',
               )}
             >
-              {isComplete ? <Check className="h-3.5 w-3.5" /> : <Icon className="h-3.5 w-3.5" />}
+              {isComplete ? <Check aria-hidden="true" className="h-3.5 w-3.5" />
+                : isSkipped ? <Minus aria-hidden="true" className="h-3.5 w-3.5" />
+                  : <Icon aria-hidden="true" className="h-3.5 w-3.5" />}
             </span>
             <span className="truncate">{step.label}</span>
+            {isComplete && !isActive && <span className="sr-only">(done)</span>}
+            {isSkipped && !isActive && <span className="ml-auto shrink-0 text-xs text-muted-foreground">Skipped</span>}
           </button>
         )
       })}
