@@ -6998,15 +6998,17 @@ export async function createSalesOrderRefund(
     if (frozenRates !== null && frozenGross !== null && input.statedGrossForeign == null && !input.returnCaseRequest) {
       const priors = await tx.salesOrderRefund.findMany({
         where: { orderId: input.orderId, deletedAt: null },
-        select: { totalForeign: true, totalsBasis: true, statedGrossForeign: true, lines: { select: { id: true } } },
+        select: { totalForeign: true, totalsBasis: true, statedGrossForeign: true, lines: { select: { salesOrderLineId: true, totalForeign: true } } },
       })
       schemeClosing = schemeClosingGross({
         order: so,
-        priors: priors.map((prior) => ({ totalForeign: prior.totalForeign, totalsBasis: prior.totalsBasis, statedGrossForeign: prior.statedGrossForeign, parts: prior.lines.length })),
+        priors: priors.map((prior) => ({ totalForeign: prior.totalForeign, totalsBasis: prior.totalsBasis, statedGrossForeign: prior.statedGrossForeign, parts: prior.lines.length, lines: prior.lines })),
+        noVatLines: so.lines.filter((line) => toDecimal(line.taxForeign ?? 0).isZero() && (line.giftCard === true || postedCodeByLineId.get(line.id) === 'NONE')),
         own: {
           gross: frozenGross,
           manualRefund: !input.chargeback && input.externalRefundId == null,
           lines: refundLines.map((refundLine, index) => ({
+            lineId: refundLine.lineId,
             qty: refundLine.qty,
             totalForeign: refundLine.totalForeign ?? Math.round(refundLine.totalBase * fxRate * 10000) / 10000,
             rate: frozenRates[index]!,
