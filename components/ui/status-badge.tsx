@@ -1,10 +1,12 @@
 import type { ComponentProps } from 'react'
 import Link from 'next/link'
+import type { LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { statusSpec, TONE_CLASSES, TONE_META, type AnyTone, type StatusDomain, type Tone } from '@/lib/ui/status'
 
 const BASE =
   'inline-flex w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-sm font-semibold leading-6 [&>svg]:size-3.5 [&>svg]:shrink-0'
+const SMALL = 'px-2 text-xs leading-5'
 
 /**
  * A domain status as colour + icon + word, from the central map (lib/ui/status.ts).
@@ -16,21 +18,24 @@ export function StatusBadge({
   const spec = statusSpec(domain, status)
   const Icon = spec.icon
   return (
-    <span className={cn(BASE, TONE_CLASSES[spec.tone].soft, size === 'sm' && 'px-2 text-xs leading-5', className)}>
+    <span className={cn(BASE, TONE_CLASSES[spec.tone].soft, size === 'sm' && SMALL, className)}>
       <Icon aria-hidden="true" focusable="false" />
       {label ?? spec.label}
     </span>
   )
 }
 
-/** A plain tone chip for things that are not a domain status (alerts, severities, "Low stock"). Icon + text always. */
+/**
+ * A flag or alert chip for things that are not a domain status ("Quote", "Expired", "Low stock"). Icon + text always.
+ * `icon` replaces the tone's icon; other attributes (title, data-*) go to the element.
+ */
 export function ToneBadge({
-  tone, children, className, hideIcon,
-}: { tone: Tone; children?: React.ReactNode; className?: string; hideIcon?: boolean }) {
+  tone, children, className, hideIcon, icon, size = 'md', ...rest
+}: { tone: Tone; children?: React.ReactNode; hideIcon?: boolean; icon?: LucideIcon; size?: 'sm' | 'md' } & ComponentProps<'span'>) {
   const meta = TONE_META[tone]
-  const Icon = meta.icon
+  const Icon = icon ?? meta.icon
   return (
-    <span className={cn(BASE, TONE_CLASSES[tone].soft, className)}>
+    <span className={cn(BASE, TONE_CLASSES[tone].soft, size === 'sm' && SMALL, className)} {...rest}>
       {!hideIcon && <Icon aria-hidden="true" focusable="false" />}
       {children ?? meta.label}
     </span>
@@ -38,8 +43,10 @@ export function ToneBadge({
 }
 
 /** A category tag (product type, channel, warehouse). Colour here is a grouping, never a state. */
-export function CategoryBadge({ tone, children, className }: { tone: AnyTone; children: React.ReactNode; className?: string }) {
-  return <span className={cn(BASE, TONE_CLASSES[tone].soft, className)}>{children}</span>
+export function CategoryBadge({
+  tone, children, className, size = 'md', ...rest
+}: { tone: AnyTone; children: React.ReactNode; size?: 'sm' | 'md' } & ComponentProps<'span'>) {
+  return <span className={cn(BASE, TONE_CLASSES[tone].soft, size === 'sm' && SMALL, className)} {...rest}>{children}</span>
 }
 
 /**

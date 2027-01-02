@@ -14,6 +14,7 @@ import { useSession } from 'next-auth/react'
 import { updateProfile, changePassword, updatePictureUrl } from '@/app/actions/profile'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { PasskeyManager } from './passkey-manager'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 type UserData = {
   id: string
@@ -233,9 +234,9 @@ export function ProfileForm({ user }: { user: UserData }) {
               <p className="text-sm font-medium">Two-Factor Authentication</p>
               <p className="text-xs text-muted-foreground">{user.totpEnabled ? 'Enabled — your account is secured with TOTP' : 'Not enabled — add an extra layer of security'}</p>
             </div>
-            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${user.totpEnabled ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}`}>
+            <ToneBadge tone={user.totpEnabled ? 'success' : 'warning'} size="sm">
               {user.totpEnabled ? 'Enabled' : 'Disabled'}
-            </span>
+            </ToneBadge>
           </div>
           <PasskeyManager />
         </div>

@@ -20,6 +20,7 @@ import {
   type SettleAccountingSyncRowResult,
 } from '@/app/actions/accounting-settlement'
 import type { SettlementOutcome } from '@/lib/domain/accounting/sync-row-settlement'
+import { statusSpec } from '@/lib/ui/status'
 
 /**
  * o3d-nf9i + o3d-osl8 item 2 — the operator's end of the ONE settlement mechanism.
@@ -102,7 +103,7 @@ export function SettleSyncRowControl(props: SettleSyncRowProps) {
         variant="ghost"
         size="sm"
         className="h-7 w-7 p-0"
-        title={`Settling this row records what actually happened in the accounting system (attempt ${attemptRevision}, currently ${status})`}
+        title={`Settling this row records what actually happened in the accounting system (attempt ${attemptRevision}, currently ${statusSpec('accountingSync', status).label})`}
         onClick={() => setOpen(true)}
       >
         <Gavel className="h-3 w-3" />
@@ -189,7 +190,7 @@ function SettleSyncRowDialog({
           <DialogHeader>
             <DialogTitle>Settle sync row</DialogTitle>
             <DialogDescription>
-              {type.replace(/_/g, ' ')} for {referenceType} {referenceId} — currently {status}, attempt {attemptRevision}.
+              {type.replace(/_/g, ' ')} for {referenceType} {referenceId} — currently {statusSpec('accountingSync', status).label}, attempt {attemptRevision}.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-sm">

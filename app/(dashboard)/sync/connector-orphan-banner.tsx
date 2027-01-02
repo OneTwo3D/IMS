@@ -15,6 +15,7 @@ import { SettleSyncRowControl } from './settle-sync-row-control'
 import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-control'
 
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 // A historical row may name a connector this build no longer registers; it shows its raw id.
 function connectorLabel(connector: string): string {
@@ -324,7 +325,7 @@ export function ConnectorOrphanBanner({
                           )}
                         </td>
                         <td className="pr-3 py-0.5">
-                          {row.status}
+                          <StatusBadge domain="accountingSync" status={row.status} size="sm" />
                           {/* The attempt the settlement control will name. Shown because the operator is
                               being asked to make a decision ABOUT it, and a refusal that says "this row
                               has moved on to attempt 4" is unreadable if attempt 3 was never on screen. */}

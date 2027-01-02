@@ -34,7 +34,7 @@ function TaxRateDriftChip({ drift }: { drift: TaxRateDriftStatus }) {
   const setupOnly = differences.length > 0 && differences.every((d) => d.kind !== 'xero')
   return (
     <Tooltip>
-      <TooltipTrigger className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300">
+      <TooltipTrigger className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-ink">
         <AlertTriangle className="h-3 w-3" /> Xero drift
       </TooltipTrigger>
       <TooltipContent className="max-w-xs text-left whitespace-normal">

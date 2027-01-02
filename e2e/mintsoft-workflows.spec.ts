@@ -731,7 +731,7 @@ test.describe('Mintsoft integration workflows', () => {
       await restockDialog.getByRole('button', { name: 'Confirm Restock' }).click()
 
       await expect(page.getByText(`Restocked 2 units of ${sku} to ${warehouseCode}.`)).toBeVisible()
-      await expect(page.locator('tbody tr', { hasText: returnId }).getByText('RESTOCKED')).toBeVisible()
+      await expect(page.locator('tbody tr', { hasText: returnId }).getByText('Restocked', { exact: true })).toBeVisible()
 
       const productResponse = await mintsoftE2eGet(page, `/api/e2e/mintsoft?sku=${encodeURIComponent(sku)}`)
       expect(productResponse.ok()).toBeTruthy()

@@ -3,13 +3,14 @@ import { requireFinanceAnalyticsAccess } from '@/lib/security/finance-analytics-
 import { FinanceAnalyticsReportPage, type FinanceAnalyticsColumn } from '../_components/finance-analytics-report'
 import { financeAnalyticsFiltersForUi, financeAnalyticsFiltersFromSearch, loadGrirReportForPage, type FinanceAnalyticsSearchParams } from '../_components/finance-analytics-page-utils'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Props = { searchParams: Promise<FinanceAnalyticsSearchParams> }
 
 const columns: Array<FinanceAnalyticsColumn<GrirReportRow>> = [
   { key: 'supplier', label: 'Supplier', render: (row) => row.supplierName },
   { key: 'po', label: 'Purchase order', render: (row) => row.poReference },
-  { key: 'status', label: 'Status', render: (row) => row.poStatus },
+  { key: 'status', label: 'Status', render: (row) => <StatusBadge domain="purchaseOrder" status={row.poStatus} size="sm" /> },
   { key: 'rnb', kind: 'money', label: 'Received not billed', align: 'right', render: (row) => row.receivedNotBilledBase },
   { key: 'rnbQty', label: 'Qty', align: 'right', render: (row) => row.receivedNotBilledQty },
   { key: 'bnr', kind: 'money', label: 'Billed not received', align: 'right', render: (row) => row.billedNotReceivedBase },

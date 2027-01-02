@@ -25,6 +25,7 @@ import type { AccountingBatchHistoryDay, AccountingBatchPreview } from '@/app/ac
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { IntegrationPluginState } from '@/lib/integration-plugins'
 import type { IntegrationConnectionTestState } from '@/lib/integration-connection-test-gate'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 type Props = {
   pluginState: IntegrationPluginState
@@ -268,9 +269,9 @@ export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappin
               <div className="flex items-center justify-between">
                 {CONNECTOR_LOGOS[c.id]}
                 {c.id === 'woocommerce' && woocommerceConnected && (
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200">
+                  <ToneBadge tone="success" size="sm">
                     Connected
-                  </span>
+                  </ToneBadge>
                 )}
                 {!c.available && (
                   <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
@@ -296,9 +297,9 @@ export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappin
               <div className="flex items-center justify-between">
                 {CONNECTOR_LOGOS[c.id]}
                 {isWmsConnectorId(c.id) && wmsData?.connectorId === c.id && wmsConfigured && (
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200">
+                  <ToneBadge tone="success" size="sm">
                     Configured
-                  </span>
+                  </ToneBadge>
                 )}
                 {!c.available && (
                   <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
@@ -325,9 +326,9 @@ export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappin
               <div className="flex items-center justify-between">
                 {CONNECTOR_LOGOS[c.id]}
                 {isAccountingConnectorUiId(c.id) && accountingConnected && (
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200">
+                  <ToneBadge tone="success" size="sm">
                     Connected
-                  </span>
+                  </ToneBadge>
                 )}
                 {!c.available && (
                   <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
