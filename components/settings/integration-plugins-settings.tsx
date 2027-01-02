@@ -5,7 +5,6 @@ import { Check, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { useConfirmAction } from '@/components/ui/use-confirm-action'
-import { pluginSwitchOffConsequences } from '@/lib/domain/integrations/plugin-switch-off-consequences'
 import { saveIntegrationPluginState } from '@/app/actions/settings'
 import { resolvePluginSelectionSaveView } from '@/lib/domain/integrations/plugin-save-outcome'
 import type { IntegrationPluginDescriptor } from '@/lib/domain/integrations/plugin-catalog'
@@ -73,7 +72,7 @@ export function IntegrationPluginsSettings({ plugins }: Props) {
         <div key={plugin.id} className="space-y-1">
           {switchedOff.length > 1 ? <p className="font-medium">{plugin.label}</p> : null}
           <ul className="list-disc space-y-1 pl-4">
-            {pluginSwitchOffConsequences(plugin.id).map((sentence) => <li key={sentence}>{sentence}</li>)}
+            {plugin.switchOffConsequences.map((sentence) => <li key={sentence}>{sentence}</li>)}
           </ul>
         </div>
       )),

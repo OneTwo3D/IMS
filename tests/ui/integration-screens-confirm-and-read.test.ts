@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { pluginSwitchOffConsequences } from '@/lib/domain/integrations/plugin-switch-off-consequences'
-import { INTEGRATION_PLUGIN_IDS } from '@/lib/integration-plugin-keys'
+import { listIntegrationPluginDescriptors } from '@/lib/domain/integrations/plugin-catalog'
+import { INTEGRATION_PLUGIN_IDS, type IntegrationPluginState } from '@/lib/integration-plugin-keys'
 
 /**
  * The integration screens' one-click actions, pinned against their source (dialogs cannot be opened
@@ -35,7 +35,11 @@ test('every confirmed button goes through its question and renders the dialog', 
 })
 
 test('every plugin says what switching it off does', () => {
-  for (const id of INTEGRATION_PLUGIN_IDS) assert.ok(pluginSwitchOffConsequences(id).length > 1, id)
+  const allOn = Object.fromEntries(INTEGRATION_PLUGIN_IDS.map((id) => [id, true])) as IntegrationPluginState
+  const plugins = listIntegrationPluginDescriptors(allOn)
+  assert.equal(plugins.length, INTEGRATION_PLUGIN_IDS.length)
+  // More than one sentence: the one-line fallback for an unwritten connector does not count.
+  for (const plugin of plugins) assert.ok(plugin.switchOffConsequences.length > 1, plugin.id)
 })
 
 test('connector cards are links with a visible name, and a sync log error can be opened', () => {

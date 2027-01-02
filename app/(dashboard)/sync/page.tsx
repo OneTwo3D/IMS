@@ -107,7 +107,7 @@ function NoIntegrationsEnabled({ canSwitchOn }: { canSwitchOn: boolean }) {
       <div className="space-y-3 rounded-md border p-6">
         <p className="font-medium">No integrations are switched on.</p>
         <p className="text-sm text-muted-foreground">
-          Switch on WooCommerce, Xero or Mintsoft in Settings &gt; System &gt; Plugins, then connect it here.
+          Switch on an integration in Settings &gt; System &gt; Plugins, then connect it here.
           {canSwitchOn ? null : ' Ask an administrator to do this.'}
         </p>
         {canSwitchOn && (

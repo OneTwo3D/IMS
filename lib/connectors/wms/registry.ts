@@ -112,6 +112,9 @@ export type WmsConnectorDef<Id extends string = WmsConnectorId> = {
   label: string
   /** False for a connector that is registered but not offered to operators yet. */
   available: boolean
+  /** What switching this connector's plugin off stops, keeps and resumes, one sentence each, shown
+   *  before the switch is saved. Each describes server behaviour: change them together. */
+  switchOffConsequences?: readonly string[]
   /** Whether this warehouse's own create refuses a duplicate. Governs every automatic re-push.
    *  Required, so a new connector fails `tsc` until somebody has written it down. Pinned to the
    *  default table in lib/domain/wms/create-replay-policy.ts by a test — that module cannot import
@@ -308,6 +311,11 @@ export const BUILT_IN_WMS_CONNECTOR_REGISTRATIONS: WmsConnectorRegistrations<Wms
   mintsoft: {
     label: WMS_CONNECTOR_LABELS.mintsoft,
     available: true,
+    switchOffConsequences: [
+      'IMS stops sending orders and incoming deliveries to Mintsoft and stops reading despatches, stock and returns from it. The Mintsoft scheduled jobs are removed.',
+      'Booked-in messages Mintsoft sends meanwhile are refused and IMS does not keep them. Check open incoming deliveries after you switch it on again.',
+      'The connection and warehouse links are kept. When you switch it on again, the scheduled jobs resume and orders still waiting to be sent are sent.',
+    ],
     createReplayPolicy: 'remote-refuses-duplicate',
     create: () => new MintsoftConnector(),
     // The per-connector wiring the generic layer used to reach by asking "is the active connector
