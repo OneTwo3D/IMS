@@ -66,7 +66,7 @@ test.describe('sales management workflows', () => {
     await page.waitForURL((url) => url.pathname === '/sales' && url.searchParams.get('cloneFrom') === originalId)
     const form = page.getByRole('dialog', { name: 'New Sales Order' })
     await expect(form.getByTestId('clone-notice')).toContainText('Nothing is created or reserved until you save')
-    await expect(form.locator('select').first().locator('option:checked')).toContainText(original.customerName)
+    await expect(form.getByRole('combobox', { name: /^Customer/ })).toHaveValue(new RegExp(original.customerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     await expect(form.getByText(product.sku, { exact: true })).toBeVisible()
     const line = form.getByRole('row').filter({ hasText: product.sku })
     await expect(line.locator('input[type="number"]').nth(0)).toHaveValue('1')

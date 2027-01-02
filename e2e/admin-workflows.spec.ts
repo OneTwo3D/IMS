@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { addStockAdjustment, createSimpleProduct, signIn, uniqueSuffix } from './helpers'
+import { addStockAdjustment, createSimpleProduct, signIn, uniqueSuffix, chooseFirstCustomer } from './helpers'
 
 function csvFile(contents: string) {
   return {
@@ -66,7 +66,7 @@ async function createDraftSalesOrderForRep(
   }
   await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
 
-  await dialog.locator('select').first().selectOption({ index: 1 })
+  await chooseFirstCustomer(dialog)
   await dialog.getByText('Sales Representative').locator('..').locator('select').selectOption({ label: options.salesRepName })
   await dialog.getByPlaceholder(/search product to add/i).fill(options.sku)
   await dialog.getByRole('button', { name: new RegExp(options.sku) }).first().click()

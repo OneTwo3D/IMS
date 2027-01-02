@@ -154,6 +154,7 @@ import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase, usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { toIsoCountryCode } from '@/lib/countries'
 import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
+import { salesRepRefusal } from '@/lib/domain/sales/sales-rep'
 import { decideManualShippingRate } from '@/lib/tax/manual-order-shipping-rate'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
@@ -1731,7 +1732,7 @@ function validateSalesOrderInput(input: CreateSoInput): string | null {
 /** What saving this draft would refuse, without saving it: the CSV import's dry run. */
 export async function checkSalesOrderDraft(input: CreateSoInput): Promise<{ error?: string }> {
   await requirePermission('sales.create')
-  const inputError = validateSalesOrderInput(input)
+  const inputError = validateSalesOrderInput(input) ?? await salesRepRefusal(db, input.salesRep)
   if (inputError) return { error: inputError }
   const prepared = await prepareSalesOrderWrite(input, { manualOrder: true })
   return prepared.ok ? {} : { error: prepared.error }
@@ -1742,7 +1743,7 @@ const CLONE_SOURCE_GONE = 'The order being cloned no longer exists. Nothing was 
 export async function createSalesOrder(input: CreateSoInput): Promise<CreateSalesOrderResult> {
   try {
     await requirePermission('sales.create')
-    const inputError = validateSalesOrderInput(input)
+    const inputError = validateSalesOrderInput(input) ?? await salesRepRefusal(db, input.salesRep)
     if (inputError) return { success: false, error: inputError }
     const externalOrderNumber = input.externalOrderNumber?.trim() || null
     const quote = validateQuoteInput({ isQuote: input.isQuote, isDraft: input.isDraft, quoteValidUntil: input.quoteValidUntil }, await quoteTodayYmd())
@@ -2046,8 +2047,10 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } } } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, salesRep: true, shoppingLinks: { select: { handLinked: true } } } })
     if (!preRead) return { success: false, error: 'Order not found' }
+    const repRefusal = await salesRepRefusal(db, input.salesRep, preRead.salesRep)
+    if (repRefusal) return { success: false, error: repRefusal }
     const confirmedEdit = preRead.status !== 'DRAFT'
     if (confirmedEdit) {
       // Allocation is stock: a confirmed edit re-reserves it, so it needs the same permission as allocating.

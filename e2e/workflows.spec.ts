@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { createSimpleProduct } from './helpers'
+import { createSimpleProduct, chooseFirstCustomer } from './helpers'
 
 test.describe('workflow coverage', () => {
   test('creates a product through the inventory UI', async ({ page }) => {
@@ -58,9 +58,7 @@ test.describe('workflow coverage', () => {
     }
     await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
 
-    const customerSelect = dialog.locator('select').first()
-    const customerName = ((await customerSelect.locator('option').nth(1).textContent()) ?? '').trim()
-    await customerSelect.selectOption({ index: 1 })
+    const customerName = await chooseFirstCustomer(dialog)
 
     await dialog.getByPlaceholder(/search product to add/i).fill(product.sku)
     await dialog.getByRole('button', { name: new RegExp(product.sku) }).first().click()
