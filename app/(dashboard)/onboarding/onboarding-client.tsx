@@ -291,7 +291,7 @@ export function OnboardingClient({
 
   const shoppingEnabled = plugins.woocommerce
   const currentStepReady = isStepReady(step)
-  const skippedLabels = STEPS.filter((s) => statusOf(s.key) === 'skipped').map((s) => s.key)
+  const skippedKeys = STEPS.filter((s) => statusOf(s.key) === 'skipped').map((s) => s.key)
   const taxProviders = [
     shoppingEnabled && wcConnected ? 'WooCommerce' : null,
     accountingEnabled && accountingConnected ? activeAccountingLabel : null,
@@ -307,7 +307,7 @@ export function OnboardingClient({
               steps={STEPS}
               currentStep={step}
               completedSteps={new Set(STEPS.filter((s) => statusOf(s.key) === 'done').map((s) => s.key))}
-              skippedSteps={new Set(skippedLabels)}
+              skippedSteps={new Set(skippedKeys)}
               isStepAccessible={canAccessStep}
               onStepClick={goTo}
             />
@@ -595,11 +595,11 @@ export function OnboardingClient({
           {!isFirst && !isLast && currentStepDef.skippable && !currentStepReady && (
             <p className="mt-4 text-sm text-muted-foreground" id="onboarding-optional-hint">
               {currentStepDef.key === 'warehouses'
-                ? 'This step is optional. One warehouse is enough to start; '
+                ? 'This step is optional: one warehouse is enough to start.'
                 : currentStepDef.key === 'integrations' && (shoppingEnabled || accountingEnabled || wmsEnabled)
-                  ? 'Not every integration you switched on is connected yet. You can carry on; '
-                  : 'This step is optional. '}
-              you can set it up later in {ONBOARDING_LATER_LOCATIONS[currentStepDef.key]?.label ?? 'Settings'}.
+                  ? 'Not every integration you switched on is connected yet. You can still carry on.'
+                  : 'This step is optional.'}
+              {' '}You can set it up later in {ONBOARDING_LATER_LOCATIONS[currentStepDef.key]?.label ?? 'Settings'}.
             </p>
           )}
 
