@@ -52,10 +52,6 @@ const DATE_TIME_OPTS: Intl.DateTimeFormatOptions = {
   hour: '2-digit', minute: '2-digit',
 }
 
-function formatAsnStatus(status: string) {
-  return status.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (char) => char.toUpperCase())
-}
-
 type Warehouse = { id: string; code: string; name: string }
 type StockLevels = Record<string, Record<string, StockLevelEntry>>
 
@@ -335,7 +331,7 @@ function WmsTransferAsnDialog({
                         {asn.externalAsnId}
                         {asn.connectorLabel && <div className="font-sans text-muted-foreground">{asn.connectorLabel}</div>}
                       </TableCell>
-                      <TableCell className="text-xs">{formatAsnStatus(asn.status)}</TableCell>
+                      <TableCell className="text-xs"><StatusBadge domain="wmsAsn" status={asn.status} size="sm" /></TableCell>
                       <TableCell className="text-right tabular-nums text-xs">{asn.totalExpectedQty}</TableCell>
                       <TableCell className="text-right tabular-nums text-xs">{asn.totalReceivedQty}</TableCell>
                       <TableCell className="text-xs text-muted-foreground">{formatDate(asn.createdAt)}</TableCell>

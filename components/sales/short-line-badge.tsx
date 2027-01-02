@@ -1,9 +1,10 @@
 import type { ShortLineStatus } from '@/lib/domain/sales/allocation-shortage'
+import { TONE_CLASSES } from '@/lib/ui/status'
 
 export const SHORT_TONE_CLASS: Record<ShortLineStatus['tone'], string> = {
-  neutral: 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200',
-  warning: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200',
-  danger: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
+  neutral: TONE_CLASSES.neutral.soft,
+  warning: TONE_CLASSES.warning.soft,
+  danger: TONE_CLASSES.danger.soft,
 }
 
 /** A short line: how many units, the status word, and in words why. */

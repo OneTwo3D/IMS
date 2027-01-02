@@ -3,6 +3,13 @@ import {
   PackageCheck, PauseCircle, PackageOpen, RotateCcw, Send, ShieldAlert, Truck, XCircle, FileText, Factory, ClipboardList, Undo2,
   Puzzle, type LucideIcon,
 } from 'lucide-react'
+import type {
+  AccountingSyncStatus, EmailOutboxStatus, ProductLifecycleStatus, ProductionOrderStatus, PurchaseOrderStatus,
+  ReturnExpectationStatus, SalesOrderStatus, ShipmentStatus, ShoppingSyncStatus, StockCountStatus, StockTransferStatus,
+  SupplierCreditNoteStatus, WmsAsnStatus, WmsOrderPushState, WmsReturnsInboxStatus, XeroPaymentMatchStatus,
+} from '@/app/generated/prisma/enums'
+import { INVOICING_STATE_LABELS, type InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
+import type { FulfilmentTone } from '@/lib/domain/sales/fulfilment-summary'
 
 /**
  * THE one status -> (colour, icon, label) map (docs/ui-guidelines.md).
@@ -16,7 +23,9 @@ import {
  *   cat-1..cat-8 = categories (never a state), used for tags, chart series, product types
  * Colour is never the only cue: every entry carries an icon and a plain-language label.
  *
- * Add a new status HERE, not as a private colour map in a screen.
+ * Add a new status HERE, not as a private colour map in a screen (tests/ui/private-status-map.test.ts fails on one).
+ * A map keyed by a Prisma enum is `satisfies Record<ThatEnum, ...>`, so a new enum value fails the type check until it has a word.
+ * This file is imported by client components: only type imports and import-free modules.
  */
 export type Tone = 'danger' | 'warning' | 'success' | 'info' | 'neutral'
 export type CategoryTone = 'cat-1' | 'cat-2' | 'cat-3' | 'cat-4' | 'cat-5' | 'cat-6' | 'cat-7' | 'cat-8'
@@ -25,20 +34,20 @@ export type AnyTone = Tone | CategoryTone
 export type StatusSpec = { tone: AnyTone; icon: LucideIcon; label: string }
 
 /** Static class strings (Tailwind only emits classes it can see in source). Soft = tinted badge, solid = filled. */
-export const TONE_CLASSES: Record<AnyTone, { soft: string; solid: string; dot: string }> = {
-  danger: { soft: 'bg-danger-soft text-danger-ink', solid: 'bg-danger-solid text-danger-solid-fg', dot: 'bg-danger-solid' },
-  warning: { soft: 'bg-warning-soft text-warning-ink', solid: 'bg-warning-solid text-warning-solid-fg', dot: 'bg-warning-solid' },
-  success: { soft: 'bg-success-soft text-success-ink', solid: 'bg-success-solid text-success-solid-fg', dot: 'bg-success-solid' },
-  info: { soft: 'bg-info-soft text-info-ink', solid: 'bg-info-solid text-info-solid-fg', dot: 'bg-info-solid' },
-  neutral: { soft: 'bg-neutral-soft text-neutral-ink', solid: 'bg-neutral-solid text-neutral-solid-fg', dot: 'bg-neutral-solid' },
-  'cat-1': { soft: 'bg-cat-1-soft text-cat-1-ink', solid: 'bg-cat-1 text-white', dot: 'bg-cat-1' },
-  'cat-2': { soft: 'bg-cat-2-soft text-cat-2-ink', solid: 'bg-cat-2 text-white', dot: 'bg-cat-2' },
-  'cat-3': { soft: 'bg-cat-3-soft text-cat-3-ink', solid: 'bg-cat-3 text-white', dot: 'bg-cat-3' },
-  'cat-4': { soft: 'bg-cat-4-soft text-cat-4-ink', solid: 'bg-cat-4 text-white', dot: 'bg-cat-4' },
-  'cat-5': { soft: 'bg-cat-5-soft text-cat-5-ink', solid: 'bg-cat-5 text-white', dot: 'bg-cat-5' },
-  'cat-6': { soft: 'bg-cat-6-soft text-cat-6-ink', solid: 'bg-cat-6 text-white', dot: 'bg-cat-6' },
-  'cat-7': { soft: 'bg-cat-7-soft text-cat-7-ink', solid: 'bg-cat-7 text-white', dot: 'bg-cat-7' },
-  'cat-8': { soft: 'bg-cat-8-soft text-cat-8-ink', solid: 'bg-cat-8 text-white', dot: 'bg-cat-8' },
+export const TONE_CLASSES: Record<AnyTone, { soft: string; solid: string; dot: string; ink: string }> = {
+  danger: { soft: 'bg-danger-soft text-danger-ink', solid: 'bg-danger-solid text-danger-solid-fg', dot: 'bg-danger-solid', ink: 'text-danger-ink' },
+  warning: { soft: 'bg-warning-soft text-warning-ink', solid: 'bg-warning-solid text-warning-solid-fg', dot: 'bg-warning-solid', ink: 'text-warning-ink' },
+  success: { soft: 'bg-success-soft text-success-ink', solid: 'bg-success-solid text-success-solid-fg', dot: 'bg-success-solid', ink: 'text-success-ink' },
+  info: { soft: 'bg-info-soft text-info-ink', solid: 'bg-info-solid text-info-solid-fg', dot: 'bg-info-solid', ink: 'text-info-ink' },
+  neutral: { soft: 'bg-neutral-soft text-neutral-ink', solid: 'bg-neutral-solid text-neutral-solid-fg', dot: 'bg-neutral-solid', ink: 'text-neutral-ink' },
+  'cat-1': { soft: 'bg-cat-1-soft text-cat-1-ink', solid: 'bg-cat-1 text-white', dot: 'bg-cat-1', ink: 'text-cat-1-ink' },
+  'cat-2': { soft: 'bg-cat-2-soft text-cat-2-ink', solid: 'bg-cat-2 text-white', dot: 'bg-cat-2', ink: 'text-cat-2-ink' },
+  'cat-3': { soft: 'bg-cat-3-soft text-cat-3-ink', solid: 'bg-cat-3 text-white', dot: 'bg-cat-3', ink: 'text-cat-3-ink' },
+  'cat-4': { soft: 'bg-cat-4-soft text-cat-4-ink', solid: 'bg-cat-4 text-white', dot: 'bg-cat-4', ink: 'text-cat-4-ink' },
+  'cat-5': { soft: 'bg-cat-5-soft text-cat-5-ink', solid: 'bg-cat-5 text-white', dot: 'bg-cat-5', ink: 'text-cat-5-ink' },
+  'cat-6': { soft: 'bg-cat-6-soft text-cat-6-ink', solid: 'bg-cat-6 text-white', dot: 'bg-cat-6', ink: 'text-cat-6-ink' },
+  'cat-7': { soft: 'bg-cat-7-soft text-cat-7-ink', solid: 'bg-cat-7 text-white', dot: 'bg-cat-7', ink: 'text-cat-7-ink' },
+  'cat-8': { soft: 'bg-cat-8-soft text-cat-8-ink', solid: 'bg-cat-8 text-white', dot: 'bg-cat-8', ink: 'text-cat-8-ink' },
 }
 
 /** Generic tone -> icon + default word, for pills that have no domain status (status bar, alerts). */
@@ -64,9 +73,7 @@ const SALES_ORDER = {
   COMPLETED: s('success', CheckCircle2, 'Completed'),
   DELIVERED: s('success', PackageCheck, 'Delivered'),
   CANCELLED: s('neutral', Ban, 'Cancelled'),
-  REFUNDED: s('warning', Undo2, 'Refunded'),
-  PARTIALLY_REFUNDED: s('warning', Undo2, 'Partially refunded'),
-} satisfies Record<string, StatusSpec>
+} satisfies Record<SalesOrderStatus, StatusSpec>
 
 const PURCHASE_ORDER = {
   DRAFT: s('neutral', FileEdit, 'Draft'),
@@ -81,35 +88,35 @@ const PURCHASE_ORDER = {
   PARTIALLY_RETURNED: s('warning', RotateCcw, 'Partially returned'),
   RETURNED: s('neutral', RotateCcw, 'Returned'),
   CANCELLED: s('neutral', Ban, 'Cancelled'),
-} satisfies Record<string, StatusSpec>
+} satisfies Record<PurchaseOrderStatus, StatusSpec>
 
 const TRANSFER = {
   DRAFT: s('neutral', FileEdit, 'Draft'),
   IN_TRANSIT: s('info', Truck, 'In Transit'),
   RECEIVED: s('success', PackageCheck, 'Received'),
   CANCELLED: s('neutral', Ban, 'Cancelled'),
-} satisfies Record<string, StatusSpec>
+} satisfies Record<StockTransferStatus, StatusSpec>
 
 const STOCK_COUNT = {
-  DRAFT: s('neutral', FileEdit, 'Draft'),
-  IN_PROGRESS: s('info', Loader2, 'In Progress'),
-  COMPLETED: s('success', CheckCircle2, 'Completed'),
+  DRAFT: s('neutral', FileEdit, 'Not started'),
+  IN_PROGRESS: s('info', Loader2, 'Counting in progress'),
+  COMPLETED: s('success', CheckCircle2, 'Posted'),
   CANCELLED: s('neutral', Ban, 'Cancelled'),
-} satisfies Record<string, StatusSpec>
+} satisfies Record<StockCountStatus, StatusSpec>
 
 const MANUFACTURING = {
   DRAFT: s('neutral', FileEdit, 'Draft'),
   IN_PROGRESS: s('info', Factory, 'In Progress'),
   COMPLETED: s('success', CheckCircle2, 'Completed'),
   CANCELLED: s('neutral', Ban, 'Cancelled'),
-} satisfies Record<string, StatusSpec>
+} satisfies Record<ProductionOrderStatus, StatusSpec>
 
 const SHIPMENT = {
   PENDING: s('warning', Hourglass, 'Pending'),
   PICKING: s('info', ClipboardList, 'Picking'),
   PACKED: s('info', PackageOpen, 'Packed'),
   SHIPPED: s('success', Truck, 'Shipped'),
-} satisfies Record<string, StatusSpec>
+} satisfies Record<ShipmentStatus, StatusSpec>
 
 const PRODUCT_LIFECYCLE = {
   DRAFT: s('neutral', FileEdit, 'Draft'),
@@ -117,7 +124,158 @@ const PRODUCT_LIFECYCLE = {
   EOL: s('warning', ShieldAlert, 'End of life'),
   ARCHIVED: s('neutral', ArchiveX, 'Archived'),
   COMPONENT: s('info', Puzzle, 'Component'),
+} satisfies Record<ProductLifecycleStatus, StatusSpec>
+
+/** Purchase order statuses in the supplier's words (the supplier portal). Colour and icon are the purchase order's. */
+const po = (status: PurchaseOrderStatus, label: string): StatusSpec => ({ ...PURCHASE_ORDER[status], label })
+const SUPPLIER_PURCHASE_ORDER = {
+  DRAFT: po('DRAFT', 'Draft'),
+  RFQ_SENT: po('RFQ_SENT', 'Awaiting your quote'),
+  QUOTE_RECEIVED: po('QUOTE_RECEIVED', 'Quote submitted'),
+  PO_SENT: po('PO_SENT', 'Ordered'),
+  SHIPPED: po('SHIPPED', 'Shipped'),
+  PARTIALLY_RECEIVED: po('PARTIALLY_RECEIVED', 'Partly delivered'),
+  RECEIVED: po('RECEIVED', 'Delivered'),
+  INVOICED: po('INVOICED', 'Delivered'),
+  CLOSED: po('CLOSED', 'Closed'),
+  PARTIALLY_RETURNED: po('PARTIALLY_RETURNED', 'Partly returned'),
+  RETURNED: po('RETURNED', 'Returned'),
+  CANCELLED: po('CANCELLED', 'Cancelled'),
+} satisfies Record<PurchaseOrderStatus, StatusSpec>
+
+/** Refund state of a sales order (orthogonal to its status; NONE shows nothing). */
+const REFUND = {
+  FULL: s('warning', Undo2, 'Fully refunded'),
+  PARTIAL: s('warning', Undo2, 'Partially refunded'),
+} satisfies Record<'FULL' | 'PARTIAL', StatusSpec>
+
+/** Payment state of a sales order as the order list and reports word it (derived, not a stored enum). */
+const ORDER_PAYMENT = {
+  PAID: s('success', CheckCircle2, 'Paid'),
+  PART_PAID: s('warning', Hourglass, 'Part paid'),
+  UNPAID: s('warning', Clock, 'Unpaid'),
+  INVOICED: s('info', FileText, 'Invoiced'),
+  PENDING: s('neutral', Clock, 'Pending'),
 } satisfies Record<string, StatusSpec>
+
+const SALES_INVOICING = {
+  NOT_INVOICED: s('neutral', FileText, INVOICING_STATE_LABELS.NOT_INVOICED),
+  PARTIALLY_INVOICED: s('warning', FileText, INVOICING_STATE_LABELS.PARTIALLY_INVOICED),
+  FULLY_INVOICED: s('success', FileText, INVOICING_STATE_LABELS.FULLY_INVOICED),
+} satisfies Record<InvoicingState, StatusSpec>
+
+/** Derived from a sales order's shipments; the screen passes its own wording ("Partially shipped 1/2"). */
+const FULFILMENT = {
+  ready: s('warning', Hourglass, 'Ready to ship'),
+  picking: s('info', ClipboardList, 'Picking'),
+  packed: s('info', PackageOpen, 'Packed'),
+  partial: s('warning', Truck, 'Partially shipped'),
+  dispatched: s('success', Truck, 'Dispatched'),
+} satisfies Record<FulfilmentTone, StatusSpec>
+
+/** Supplier invoice state of a purchase order (derived). */
+const PURCHASE_INVOICE = {
+  INVOICED: s('success', FileText, 'Invoiced'),
+  AWAITING: s('warning', Clock, 'Awaiting Invoice'),
+  PARTIAL: s('warning', PackageOpen, 'Partial'),
+} satisfies Record<string, StatusSpec>
+
+const SUPPLIER_CREDIT_NOTE = {
+  DRAFT: s('neutral', FileEdit, 'Draft'),
+  POSTED: s('success', CheckCircle2, 'Posted'),
+} satisfies Record<SupplierCreditNoteStatus, StatusSpec>
+
+/** An accounting sync log row. CANCELLED is a row that was retired. */
+const ACCOUNTING_SYNC = {
+  PENDING: s('neutral', Hourglass, 'Pending'),
+  PROCESSING: s('info', Loader2, 'Processing'),
+  SYNCED: s('success', CheckCircle2, 'Synced'),
+  FAILED: s('danger', XCircle, 'Failed'),
+  CANCELLED: s('neutral', ArchiveX, 'Retired'),
+} satisfies Record<AccountingSyncStatus, StatusSpec>
+
+const SHOPPING_SYNC = {
+  PENDING: s('neutral', Hourglass, 'Pending'),
+  SYNCED: s('success', CheckCircle2, 'Synced'),
+  FAILED: s('danger', XCircle, 'Failed'),
+  QUARANTINED: s('warning', ShieldAlert, 'Quarantined'),
+} satisfies Record<ShoppingSyncStatus, StatusSpec>
+
+/** Warehouse dispatch push of a sales order. SHADOWED and PRE_CUTOVER are presentation states, not stored ones. */
+const WMS_PUSH = {
+  PENDING_CREATE: s('info', Hourglass, 'Queued'),
+  PENDING_VERIFY: s('info', Loader2, 'Verifying'),
+  SYNCED: s('success', CheckCircle2, 'Pushed'),
+  PENDING_CANCEL: s('info', Hourglass, 'Cancelling'),
+  CANCELLED: s('neutral', Ban, 'Cancelled'),
+  DEAD_LETTER: s('danger', XCircle, 'Push failed'),
+  HELD: s('warning', PauseCircle, 'Held'),
+  MERGED: s('neutral', PackageOpen, 'Merged'),
+  AMBIGUOUS_CREATE: s('danger', ShieldAlert, 'Outcome unknown'),
+  VALIDATION_FAILED: s('warning', AlertTriangle, 'Payload invalid'),
+  SHADOWED: s('neutral', CircleDashed, 'Not sent (held)'),
+  PRE_CUTOVER: s('neutral', CircleDashed, 'Pre-cutover (bridge)'),
+} satisfies Record<WmsOrderPushState | 'SHADOWED' | 'PRE_CUTOVER', StatusSpec>
+
+/** The warehouse system's own order status codes (connector text, not an enum); the screen shows the connector's wording. */
+const WMS_ORDER = {
+  DESPATCHED: s('success', Truck, 'Despatched'),
+  INVOICED: s('success', FileText, 'Invoiced'),
+  ONBACKORDER: s('warning', Hourglass, 'On back order'),
+  CANCELLED: s('neutral', Ban, 'Cancelled'),
+  INVOICEFAILED: s('danger', XCircle, 'Invoice failed'),
+} satisfies Record<string, StatusSpec>
+
+const WMS_ASN = {
+  CREATE_PENDING: s('neutral', Hourglass, 'Create Pending'),
+  CREATE_IN_FLIGHT: s('info', Loader2, 'Create In Flight'),
+  OPEN: s('info', ClipboardList, 'Open'),
+  PARTIALLY_BOOKED_IN: s('warning', PackageOpen, 'Partially Booked In'),
+  BOOKED_IN: s('success', PackageCheck, 'Booked In'),
+} satisfies Record<WmsAsnStatus, StatusSpec>
+
+const RETURN_EXPECTATION = {
+  IN_TRANSIT: s('info', Truck, 'In transit'),
+  PARTIALLY_RECEIVED: s('warning', PackageOpen, 'Partially received'),
+  RECEIVED: s('success', PackageCheck, 'Received'),
+  WRITTEN_OFF: s('neutral', ArchiveX, 'Written off'),
+  PARTIALLY_WRITTEN_OFF: s('warning', ArchiveX, 'Partially written off'),
+} satisfies Record<ReturnExpectationStatus, StatusSpec>
+
+const WAREHOUSE_RETURN = {
+  NEW: s('warning', Info, 'New'),
+  UNDER_REVIEW: s('info', ClipboardList, 'Under review'),
+  RESTOCKED: s('success', PackageCheck, 'Restocked'),
+  QUARANTINED: s('warning', ShieldAlert, 'Quarantined'),
+  REFUNDED_ONLY: s('success', Undo2, 'Refunded only'),
+  REPLACED: s('success', RotateCcw, 'Replaced'),
+  INSPECT: s('warning', AlertTriangle, 'Inspect'),
+  DISMISSED: s('neutral', Ban, 'Dismissed'),
+} satisfies Record<WmsReturnsInboxStatus, StatusSpec>
+
+const EMAIL = {
+  PENDING: s('neutral', Hourglass, 'Pending'),
+  PROCESSING: s('info', Loader2, 'Processing'),
+  SENT: s('success', Send, 'Sent'),
+  FAILED: s('danger', XCircle, 'Failed'),
+  PARKED_SEND_CAP: s('warning', PauseCircle, 'Parked (send limit)'),
+} satisfies Record<EmailOutboxStatus, StatusSpec>
+
+const PAYMENT_MATCH = {
+  WOULD_POST: s('info', Send, 'Would post'),
+  UNMATCHED: s('warning', AlertTriangle, 'Not matched'),
+  BLOCKED: s('warning', PauseCircle, 'Held back'),
+  CLAIMED: s('info', Loader2, 'Being registered'),
+  REGISTERED: s('success', CheckCircle2, 'Registered'),
+  FAILED: s('danger', XCircle, 'Failed, will retry'),
+} satisfies Record<XeroPaymentMatchStatus, StatusSpec>
+
+/** Severity of an activity log entry. */
+const ACTIVITY_LEVEL = {
+  INFO: s('info', Info, 'Info'),
+  WARNING: s('warning', AlertTriangle, 'Warning'),
+  ERROR: s('danger', XCircle, 'Error'),
+} satisfies Record<'INFO' | 'WARNING' | 'ERROR', StatusSpec>
 
 export const STATUS_MAP = {
   salesOrder: SALES_ORDER,
@@ -127,6 +285,23 @@ export const STATUS_MAP = {
   manufacturing: MANUFACTURING,
   shipment: SHIPMENT,
   productLifecycle: PRODUCT_LIFECYCLE,
+  supplierPurchaseOrder: SUPPLIER_PURCHASE_ORDER,
+  refund: REFUND,
+  orderPayment: ORDER_PAYMENT,
+  salesInvoicing: SALES_INVOICING,
+  fulfilment: FULFILMENT,
+  purchaseInvoice: PURCHASE_INVOICE,
+  supplierCreditNote: SUPPLIER_CREDIT_NOTE,
+  accountingSync: ACCOUNTING_SYNC,
+  shoppingSync: SHOPPING_SYNC,
+  wmsPush: WMS_PUSH,
+  wmsOrder: WMS_ORDER,
+  wmsAsn: WMS_ASN,
+  returnExpectation: RETURN_EXPECTATION,
+  warehouseReturn: WAREHOUSE_RETURN,
+  email: EMAIL,
+  paymentMatch: PAYMENT_MATCH,
+  activityLevel: ACTIVITY_LEVEL,
 } as const satisfies Record<string, Record<string, StatusSpec>>
 
 export type StatusDomain = keyof typeof STATUS_MAP

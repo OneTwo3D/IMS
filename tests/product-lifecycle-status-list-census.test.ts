@@ -26,7 +26,6 @@ type Exemption = { count: number; why: string }
 
 /** `file | members` of a list that leaves a status out on purpose. */
 const SHORT_LISTS: Record<string, Exemption> = {
-  'app/(dashboard)/analytics/product-profitability/product-profitability-client.tsx | ACTIVE,ARCHIVED,COMPONENT': { count: 1, why: 'badge colours: Draft and End of life share the fallback colour' },
   'components/inventory/product-form.tsx | ARCHIVED,COMPONENT,DRAFT,EOL': { count: 1, why: 'what a parent forces on its variations: every status except Active' },
   'lib/connectors/xero/accounts.ts | ACTIVE,ARCHIVED': { count: 1, why: 'the status of an account in the accounting system, not of a product' },
   'lib/connectors/xero/tax-rate-list.ts | ACTIVE,ARCHIVED': { count: 1, why: 'the status of a tax rate in the accounting system, not of a product' },

@@ -20,6 +20,7 @@ import {
 } from '../_components/manufacturing-analytics-page-utils'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 export const metadata: Metadata = { title: 'Production Variance' }
 
@@ -32,7 +33,7 @@ const columns: Array<ManufacturingAnalyticsColumn<ProductionVarianceReportRow>> 
     render: (row) => <Link href={row.productionOrderHref} className="font-medium text-primary hover:underline">{row.productionOrderReference}</Link>,
     footer: 'Totals',
   },
-  { key: 'status', label: 'Status', render: (row) => row.status },
+  { key: 'status', label: 'Status', render: (row) => <StatusBadge domain="manufacturing" status={row.status} size="sm" /> },
   { key: 'warehouse', label: 'Warehouse', render: (row) => row.warehouseCode },
   { key: 'output', label: 'Output', render: (row) => <ProductIdentity name={row.outputProductName} sku={row.outputSku} className="min-w-40" /> },
   {

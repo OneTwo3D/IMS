@@ -51,6 +51,16 @@ test('the maps cover every status of the matching Prisma enums', async () => {
     ['manufacturing', e.ProductionOrderStatus],
     ['shipment', e.ShipmentStatus],
     ['productLifecycle', e.ProductLifecycleStatus],
+    ['supplierPurchaseOrder', e.PurchaseOrderStatus],
+    ['supplierCreditNote', e.SupplierCreditNoteStatus],
+    ['accountingSync', e.AccountingSyncStatus],
+    ['shoppingSync', e.ShoppingSyncStatus],
+    ['wmsPush', e.WmsOrderPushState],
+    ['wmsAsn', e.WmsAsnStatus],
+    ['returnExpectation', e.ReturnExpectationStatus],
+    ['warehouseReturn', e.WmsReturnsInboxStatus],
+    ['email', e.EmailOutboxStatus],
+    ['paymentMatch', e.XeroPaymentMatchStatus],
   ]
   for (const [domain, enumObj] of pairs) {
     for (const status of Object.values(enumObj)) {
@@ -65,4 +75,23 @@ test('a status is a state, never a category tone (cat-1..8 are for tags and char
       assert.doesNotMatch(spec.tone, /^cat-/, `${domain}.${code} uses a category tone`)
     }
   }
+})
+
+test('a domain never shows one word in two tones, and the supplier portal differs from purchase orders in words only', () => {
+  assert.equal(STATUS_MAP.salesOrder.ON_HOLD.label, 'On Hold')
+  for (const [status, spec] of Object.entries(STATUS_MAP.supplierPurchaseOrder)) {
+    const own = STATUS_MAP.purchaseOrder[status as keyof typeof STATUS_MAP.purchaseOrder]
+    assert.equal(spec.tone, own.tone, status)
+    assert.equal(spec.icon, own.icon, status)
+  }
+  for (const domain of Object.keys(STATUS_MAP) as StatusDomain[]) {
+    const specs = Object.values(STATUS_MAP[domain]) as Array<{ label: string; tone: string }>
+    for (const spec of specs) assert.ok(specs.every((other) => other.label !== spec.label || other.tone === spec.tone), `${domain}: ${spec.label}`)
+  }
+})
+
+test('the sales order list filter offers every status of the order, on hold included', () => {
+  const source = readFileSync(join(process.cwd(), 'app/(dashboard)/sales/so-list-client.tsx'), 'utf8')
+  assert.match(source, /const FILTER_STATUSES = Object\.keys\(STATUS_MAP\.salesOrder\)/)
+  assert.ok('ON_HOLD' in STATUS_MAP.salesOrder)
 })

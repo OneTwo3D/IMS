@@ -9,6 +9,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { getCustomerTimeline } from '@/app/actions/customer-identity'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import type { TimelineEvent, TimelineKind, TimelinePage } from '@/lib/domain/crm/timeline'
+import { statusSpec, type StatusDomain } from '@/lib/ui/status'
 
 const KIND_LABEL: Record<TimelineKind, string> = {
   ORDER_PLACED: 'Order placed',
@@ -21,6 +22,20 @@ const KIND_LABEL: Record<TimelineKind, string> = {
   RETURN_EXPECTED: 'Return expected',
   WAREHOUSE_RETURN: 'Warehouse return',
   EMAIL: 'Email',
+}
+
+/** Which status map words a row's status. Kinds without a status never read it. */
+const STATUS_DOMAIN: Record<TimelineKind, StatusDomain> = {
+  ORDER_PLACED: 'salesOrder',
+  ORDER_CANCELLED: 'salesOrder',
+  INVOICE: 'salesOrder',
+  PAYMENT: 'salesOrder',
+  CREDIT_NOTE: 'salesOrder',
+  REFUND_REQUESTED: 'salesOrder',
+  REFUND_PAYMENT: 'salesOrder',
+  RETURN_EXPECTED: 'returnExpectation',
+  WAREHOUSE_RETURN: 'warehouseReturn',
+  EMAIL: 'email',
 }
 
 export function CustomerTimeline({ customerId, initial, showPersonScope }: { customerId: string; initial: TimelinePage; showPersonScope: boolean }) {
@@ -68,7 +83,7 @@ export function CustomerTimeline({ customerId, initial, showPersonScope }: { cus
             {events.map((e) => (
               <TableRow key={e.key}>
                 <TableCell className="px-4 text-xs text-muted-foreground">{formatDateTime(e.at, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</TableCell>
-                <TableCell className="px-4 text-sm">{KIND_LABEL[e.kind]}{e.status && <span className="ml-1 text-xs text-muted-foreground">({e.status.toLowerCase().replace(/_/g, ' ')})</span>}</TableCell>
+                <TableCell className="px-4 text-sm">{KIND_LABEL[e.kind]}{e.status && <span className="ml-1 text-xs text-muted-foreground">({statusSpec(STATUS_DOMAIN[e.kind], e.status).label.toLowerCase()})</span>}</TableCell>
                 <TableCell className="px-4 text-sm"><Link href={`/sales/${e.orderId}`} className="text-primary hover:underline" target="_blank">{e.orderNumber}</Link></TableCell>
                 <TableCell className="px-4 text-xs text-muted-foreground">{e.reference ?? ''}</TableCell>
                 <TableCell className="px-4 text-xs text-right tabular-nums">{e.amount !== null ? `${e.currency ?? ''} ${Number(e.amount).toFixed(2)}`.trim() : ''}</TableCell>

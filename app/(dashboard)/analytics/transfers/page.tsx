@@ -15,6 +15,7 @@ import {
 import { requireInventoryLedgerReportAccess } from '@/lib/security/inventory-ledger-access'
 import { canViewStockValue } from '@/lib/security/stock-position-policy'
 import { formatMoneyCode } from '@/lib/utils'
+import { StatusBadge } from '@/components/ui/status-badge'
 import {
   InventoryLedgerReportPage,
   type InventoryLedgerColumn,
@@ -41,7 +42,7 @@ export default async function TransfersReportPage({ searchParams }: { searchPara
       render: (row) => <Link href={row.href} className="font-medium text-primary hover:underline">{row.reference}</Link>,
       footer: 'Totals',
     },
-    { key: 'status', label: 'Status', render: (row) => row.status },
+    { key: 'status', label: 'Status', render: (row) => <StatusBadge domain="transfer" status={row.status} size="sm" /> },
     { key: 'from', label: 'From', render: (row) => row.fromWarehouseCode },
     { key: 'to', label: 'To', render: (row) => row.toWarehouseCode },
     { key: 'dispatched', label: 'Dispatched', render: (row) => row.dispatchedAt?.slice(0, 10) ?? 'Not dispatched' },

@@ -1,6 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
@@ -98,7 +98,7 @@ async function seedOrder(d: Deps, shippedAgoMs = 2 * HOUR) {
       totalBase: new Prisma.Decimal('100'),
       trackingNumber: `TRK${suffix}`,
       shippedAt: new Date(Date.now() - shippedAgoMs),
-      shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: `${900000 + Math.floor(Math.random() * 99999)}`, externalOrderNumber: suffix } },
+      shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: String(randomInt(1_000_000_000, 2_000_000_000)), externalOrderNumber: suffix } },
     },
     select: { id: true, shoppingLinks: { select: { externalOrderId: true } } },
   })

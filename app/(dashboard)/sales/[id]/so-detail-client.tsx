@@ -2,7 +2,6 @@
 
 import { goodsCameBackValue, initialReturnWarehouseId, REFUND_GOODS_QUESTION, refundRefusalNeedsReload, returnQuestionRefusal, returnWarehouseToSend, type GoodsCameBackAnswer } from '@/lib/domain/sales/refund-return-question'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
-import { INVOICING_STATE_CLASS, INVOICING_STATE_LABELS } from '@/lib/domain/sales/invoicing-state-labels'
 import { useState, useTransition, useCallback, useEffect, useRef, type ComponentProps } from 'react'
 import { useRenderSync, useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
@@ -70,7 +69,7 @@ import { LineCustomerWording } from '@/components/sales/line-customer-wording'
 import { isEnglishOrderLanguage } from '@/lib/domain/sales/line-wording'
 import { orderLanguageName } from '@/lib/domain/sales/order-language-name'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
-import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, FINISH_WITHDRAWAL_REFUSAL, NOTHING_TO_ALLOCATE_NOTICE, showWithdrawalHold } from '@/lib/domain/sales/fulfilment-summary'
+import { summariseFulfilment, canMarkShipped, canRefundOrder, markShippedConfirmText, FINISH_WITHDRAWAL_REFUSAL, NOTHING_TO_ALLOCATE_NOTICE, showWithdrawalHold } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
@@ -92,6 +91,7 @@ import { countryName, formatCountryDisplay } from '@/lib/countries'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { statusSpec, TONE_CLASSES } from '@/lib/ui/status'
 import { AwaitingPaymentBadge, AWAITING_PAYMENT_HINT } from '@/components/sales/awaiting-payment-badge'
 import { ProductIdentity } from '@/components/inventory/product-identity'
 
@@ -1028,9 +1028,6 @@ function AllocationPanel({
 // Shipments Panel
 // ---------------------------------------------------------------------------
 
-const SHIPMENT_STATUS_LABELS: Record<string, string> = {
-  PENDING: 'Pending', PICKING: 'Picking', PACKED: 'Packed', SHIPPED: 'Shipped',
-}
 const SHIPMENT_FLOW: Record<string, { label: string; target: string }> = {
   PENDING: { label: 'Start Picking', target: 'PICKING' },
   PICKING: { label: 'Mark Packed', target: 'PACKED' },
@@ -1113,7 +1110,7 @@ function ShipmentsPanel({
   // confirmation says so, because nothing in the data can do that part.
   function handleReopenForRepack(shipmentId: string, status: string) {
     if (!window.confirm(
-      `This shipment is ${SHIPMENT_STATUS_LABELS[status] ?? status.toLowerCase()} — the goods have been picked`
+      `This shipment is ${statusSpec('shipment', status).label} — the goods have been picked`
       + `${status === 'PACKED' ? ' and packed' : ''} in the warehouse.\n\n`
       + 'Reopening turns it back into a pending draft and re-nets the order against refunds, so it can be '
       + 'rebuilt to what remains. Any tracking number is kept on the draft.\n\n'
@@ -1681,12 +1678,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   // chip whenever there is something to say: a disagreement, or a payment still on its way.
   const standaloneSettlement =
     !isPaid && !isPartiallyPaid && (settlement.discrepancy || settlement.status === 'AWAITING_LEDGER')
-  const settlementTone =
-    settlement.discrepancy
-      ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200'
-      : settlement.status === 'AWAITING_LEDGER'
-      ? 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200'
-      : 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200'
+  const settlementTone = TONE_CLASSES[settlement.discrepancy ? 'danger' : settlement.status === 'AWAITING_LEDGER' ? 'warning' : 'success'].soft
 
   function handleGenerateInvoice() {
     startTransition(async () => {
@@ -1774,11 +1766,8 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         {(() => {
           const fulfilment = summariseFulfilment(so.status, shipments.map((sh) => sh.status), so.shipmentOutstandingQty)
           return fulfilment ? (
-            <span
-              className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${FULFILMENT_TONE_CLASS[fulfilment.tone]}`}
-              title="Fulfilment progress, derived from this order's shipments"
-            >
-              {fulfilment.label}
+            <span title="Fulfilment progress, derived from this order's shipments">
+              <StatusBadge domain="fulfilment" status={fulfilment.tone} label={fulfilment.label} />
             </span>
           ) : null
         })()}
@@ -1789,20 +1778,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         ))}
         <span
           data-testid="invoicing-state-badge"
-          className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${INVOICING_STATE_CLASS[so.invoicingState]}`}
           title="Whether an invoice exists for this order. Independent of the order status: a cancelled order keeps the state it had."
         >
-          {INVOICING_STATE_LABELS[so.invoicingState]}
+          <StatusBadge domain="salesInvoicing" status={so.invoicingState} />
         </span>
-        {so.refundStatus !== 'NONE' && (
-          <span className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${
-            so.refundStatus === 'FULL'
-              ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200'
-              : 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200'
-          }`}>
-            {so.refundStatus === 'FULL' ? 'Fully refunded' : 'Partially refunded'}
-          </span>
-        )}
+        {so.refundStatus !== 'NONE' && <StatusBadge domain="refund" status={so.refundStatus} />}
         {isPaid && (
           <span
             className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm font-medium ${settlementTone}`}
@@ -1814,11 +1794,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         )}
         {isPartiallyPaid && (
           <span
-            className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200"
+            className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm font-medium ${TONE_CLASSES.warning.soft}`}
             title={settlement.detail}
           >
             {settlement.discrepancy && <AlertTriangle className="h-3.5 w-3.5" />}
-            Part. Paid{settlementSuffix}
+            Part paid{settlementSuffix}
           </span>
         )}
         {standaloneSettlement && (
@@ -1966,7 +1946,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               activity log (the durable, accurate signal). A read-time chip on
               `!paidAt` alone can't tell "shipped on credit, never paid" from
               "was paid then unpaid", so it isn't shown here; the existing
-              Paid / Part. Paid indicators cover the payment state. */}
+              Paid / Part paid indicators cover the payment state. */}
 
           {canRefund && (
             <Button type="button" variant="outline" size="sm" onClick={() => setShowRefund(true)} disabled={isPending}>
@@ -2456,7 +2436,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               <FileText className="h-4 w-4 text-muted-foreground" />
               Invoice {so.invoiceNumber}
               {isPaid && <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${settlementTone}`} title={settlement.detail}>{settlement.discrepancy && <AlertTriangle className="h-3 w-3" />}Paid{settlementSuffix}</span>}
-              {isPartiallyPaid && <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200" title={settlement.detail}>{settlement.discrepancy && <AlertTriangle className="h-3 w-3" />}Part. Paid{settlementSuffix}</span>}
+              {isPartiallyPaid && <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.warning.soft}`} title={settlement.detail}>{settlement.discrepancy && <AlertTriangle className="h-3 w-3" />}Part paid{settlementSuffix}</span>}
             </div>
             <div className="flex items-center gap-1.5">
               <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowInvoice(true)}>

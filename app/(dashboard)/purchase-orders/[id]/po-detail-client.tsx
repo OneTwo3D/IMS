@@ -81,6 +81,7 @@ import type { PoShortClosingRow, PoShortClosingView } from '@/app/actions/po-sho
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { TONE_CLASSES } from '@/lib/ui/status'
 
 type Warehouse = { id: string; code: string; name: string; availableForPurchaseOrders?: boolean; isDefault?: boolean }
 
@@ -3047,11 +3048,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                         <span
                           className={
                             'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ' +
-                            (inv.settlement.discrepancy
-                              ? 'border-red-200 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800'
-                              : inv.settlement.status === 'AWAITING_LEDGER'
-                              ? 'border-amber-200 bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-800'
-                              : 'border-green-200 bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-300 dark:border-green-800')
+                            TONE_CLASSES[inv.settlement.discrepancy ? 'danger' : inv.settlement.status === 'AWAITING_LEDGER' ? 'warning' : 'success'].soft
                           }
                           title={inv.settlement.detail}
                         >

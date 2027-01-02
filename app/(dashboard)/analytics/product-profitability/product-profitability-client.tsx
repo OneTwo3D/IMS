@@ -30,6 +30,7 @@ import {
   type LinearFigureBoundInterval,
 } from '@/lib/domain/sales/derived-figure-bound'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Props = {
   /** This browser's saved column choice, read from its cookie by the page. */
@@ -441,14 +442,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
       case 'sku': return r.productId.startsWith('deleted:') ? <span className="text-muted-foreground">—</span> : <ProductLink productId={r.productId} sku={r.sku} name="" />
       case 'name': return <ProductIdentity name={r.name} className="min-w-40" />
       case 'type': return <span className="text-xs">{r.type}</span>
-      case 'lifecycleStatus': return (
-        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${
-          r.lifecycleStatus === 'ACTIVE' ? 'bg-green-100 text-green-700'
-          : r.lifecycleStatus === 'ARCHIVED' ? 'bg-gray-100 text-gray-500'
-          : r.lifecycleStatus === 'COMPONENT' ? 'bg-blue-100 text-blue-700'
-          : 'bg-orange-100 text-orange-700'
-        }`}>{lifecycleLabel(r.lifecycleStatus)}</span>
-      )
+      case 'lifecycleStatus': return <StatusBadge domain="productLifecycle" status={r.lifecycleStatus} size="sm" />
       case 'totalStock': return <span className={`tabular-nums text-xs ${r.totalStock <= 0 ? 'text-destructive' : ''}`}>{r.totalStock}</span>
       case 'salesPrice': return <span className="tabular-nums text-xs font-mono">{r.salesPrice != null ? fmtBase(r.salesPrice) : '—'}</span>
       case 'salePrice': return <span className="tabular-nums text-xs font-mono">{r.salePrice != null ? fmtBase(r.salePrice) : '—'}</span>

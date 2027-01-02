@@ -34,6 +34,7 @@ import { UnifiedTaxRateMapper } from '@/components/settings/unified-tax-rate-map
 import { StoreTaxRateMappingCard } from '@/components/settings/store-tax-rate-mapping-card'
 import { ShopTaxMatchConfirmCard } from '@/components/settings/shop-tax-match-confirm-card'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Props = {
   settings: ShoppingSyncSettings
@@ -1659,9 +1660,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                       <TableCell className="py-1.5 text-xs">{l.entityType}</TableCell>
                       <TableCell className="py-1.5 text-xs font-mono">{l.externalId ?? '—'}</TableCell>
                       <TableCell className="py-1.5 text-xs">
-                        <span className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-xs font-medium ${l.status === 'SYNCED' ? 'bg-green-100 text-green-800' : l.status === 'FAILED' ? 'bg-red-100 text-red-800' : 'bg-yellow-100 text-yellow-800'}`}>
-                          {l.status}
-                        </span>
+                        <StatusBadge domain="shoppingSync" status={l.status} size="sm" />
                       </TableCell>
                       <TableCell className="py-1.5 text-xs text-destructive max-w-40 truncate">{l.errorMessage ?? ''}</TableCell>
                     </TableRow>

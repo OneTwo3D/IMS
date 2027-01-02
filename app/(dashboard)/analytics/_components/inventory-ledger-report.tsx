@@ -15,6 +15,7 @@ import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
 import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
 import { appendParams, currentParams, toneClass, type SummaryTone, reportCsvHref } from './report-utils'
+import { statusSpec } from '@/lib/ui/status'
 
 export type InventoryLedgerColumn<Row> = {
   key: string
@@ -153,7 +154,7 @@ export function InventoryLedgerReportPage<Row>({
               <select id="status" name="status" defaultValue={filters.status ?? ''} className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm">
                 <option value="">All statuses</option>
                 {statuses.map((status) => (
-                  <option key={status} value={status}>{status}</option>
+                  <option key={status} value={status}>{statusSpec(statusKind === 'transfer' ? 'transfer' : 'stockCount', status).label}</option>
                 ))}
               </select>
             </div>

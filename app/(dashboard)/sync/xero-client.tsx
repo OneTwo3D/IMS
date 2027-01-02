@@ -63,6 +63,8 @@ import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-contro
 import { ResolveReliefControl } from './resolve-relief-control'
 import { isJournalPayloadSyncType } from '@/lib/domain/accounting/journal-account-nets'
 import { offersOperatorLedgerCheck } from '@/lib/domain/accounting/operator-ledger-check-offer'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { statusSpec } from '@/lib/ui/status'
 
 type AccountingAccount = { id: string; externalAccountId: string; code: string | null; name: string; type: string }
 
@@ -91,16 +93,6 @@ export type AccountingConnectorClientProps = {
 }
 
 
-const STATUS_BADGE: Record<string, { variant: 'default' | 'secondary' | 'outline' | 'destructive'; label: string }> = {
-  PENDING: { variant: 'outline', label: 'Pending' },
-  PROCESSING: { variant: 'secondary', label: 'Processing' },
-  SYNCED: { variant: 'default', label: 'Synced' },
-  FAILED: { variant: 'destructive', label: 'Failed' },
-  // o3d-psvi: CANCELLED used to fall through to the raw enum name, which is the only status on this
-  // table that also carries a real posted document. A row an operator has to act on must not be the
-  // one rendered least like the others.
-  CANCELLED: { variant: 'secondary', label: 'Retired' },
-}
 
 // ---------------------------------------------------------------------------
 // Tabs
@@ -1286,7 +1278,6 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                   </TableHeader>
                   <TableBody>
                     {pagedLogs.map(log => {
-                      const badge = STATUS_BADGE[log.status] ?? { variant: 'outline' as const, label: log.status }
                       // Computed ONCE per row, from the same shared helper the stranded-row list uses.
                       const settlement = describeSyncRowSettleability({
                         status: log.status,
@@ -1323,7 +1314,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                         <TableRow key={log.id}>
                           <TableCell className="font-mono text-xs">{log.type.replace(/_/g, ' ')}</TableCell>
                           <TableCell>
-                            <Badge variant={badge.variant} className="text-xs">{badge.label}</Badge>
+                            <StatusBadge domain="accountingSync" status={log.status} size="sm" />
                             {log.retryCount > 0 && <span className="ml-1 text-[10px] text-muted-foreground">({log.retryCount})</span>}
                             {standing.label !== null && (
                               <Badge
@@ -1837,9 +1828,7 @@ function PreviewShipmentList({ shipments }: { shipments: AccountingBatchPreview[
 function HistoryStatusBadge({ entries }: { entries: Array<{ status: string }> }) {
   const anyFailed = entries.some((e) => e.status === 'FAILED')
   const anyPending = entries.some((e) => e.status === 'PENDING' || e.status === 'PROCESSING')
-  if (anyFailed) return <Badge variant="destructive" className="text-[10px]">Failed</Badge>
-  if (anyPending) return <Badge variant="outline" className="text-[10px]">Pending</Badge>
-  return <Badge variant="default" className="text-[10px]">Synced</Badge>
+  return <StatusBadge domain="accountingSync" status={anyFailed ? 'FAILED' : anyPending ? 'PENDING' : 'SYNCED'} size="sm" />
 }
 
 function HistoryEntryRow({
@@ -1886,7 +1875,7 @@ function HistoryEntryRow({
           <div>
             <div className="text-sm font-mono">{formatBase(entry.totalDebit)}</div>
             <div className="text-[10px] mt-0.5">
-              {STATUS_BADGE[entry.status]?.label ?? entry.status}
+              {statusSpec('accountingSync', entry.status).label}
             </div>
             {entry.standingLabel && (
               <div className="text-[10px] mt-0.5 text-amber-700 dark:text-amber-400" title={entry.standingDetail} data-testid="batch-history-standing">

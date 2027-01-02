@@ -11,6 +11,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 // audit-g5u2.5: record/post/discard supplier credit notes against a (freight) PO and show
 // the block-reason context — once a credit note is POSTED and fully offsets the
@@ -176,15 +177,7 @@ export function SupplierCreditNotesCard({
             <div key={cn.id} className="px-4 py-3 text-sm flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="font-medium truncate">{cn.creditNoteNumber ?? cn.reference ?? 'Credit note'}</span>
-                <span
-                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                    cn.status === 'POSTED'
-                      ? 'border-green-200 bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-300 dark:border-green-800'
-                      : 'border-amber-200 bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-800'
-                  }`}
-                >
-                  {cn.status}
-                </span>
+                <StatusBadge domain="supplierCreditNote" status={cn.status} size="sm" />
                 {cn.reason && <span className="text-muted-foreground truncate">· {cn.reason}</span>}
                 {cn.isReturnGenerated && <span className="text-xs text-muted-foreground shrink-0">From a supplier return</span>}
                 {cn.isForClosedUnits && <span className="text-xs text-muted-foreground shrink-0">{cn.isDraftedByClosing ? 'For closed units. To remove it, undo the closing.' : 'Linked to closed units.'}</span>}

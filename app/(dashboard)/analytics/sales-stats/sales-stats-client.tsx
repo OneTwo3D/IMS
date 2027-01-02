@@ -23,6 +23,7 @@ import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import { estimatedCostNote } from '@/lib/analytics/unshipped-cost-note'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
 type FilterRule = { id: string; field: string; operator: string; value: string }
@@ -471,16 +472,6 @@ function SavedViewNotice({ notice, onDismiss }: { notice: string; onDismiss: () 
 // ---------------------------------------------------------------------------
 // Cell renderer helpers
 // ---------------------------------------------------------------------------
-function StatusBadge({ status }: { status: string }) {
-  const cls = status === 'COMPLETED' || status === 'SHIPPED' ? 'bg-green-100 text-green-700'
-    : status === 'REFUNDED' ? 'bg-red-100 text-red-700'
-    : status === 'CANCELLED' ? 'bg-gray-100 text-gray-700'
-    : status === 'Paid' ? 'bg-green-100 text-green-700'
-    : status === 'Unpaid' ? 'bg-orange-100 text-orange-700'
-    : 'bg-blue-100 text-blue-700'
-  return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${cls}`}>{status}</span>
-}
-
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -644,7 +635,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
     if (tabKey === 'details') {
       if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <ProductIdentity name={row.productName} className="min-w-40" />
       if (key === 'orderNumber') return <Link href={`/sales/${row.orderId}`} className="hover:underline font-mono text-xs">{row.orderNumber}</Link>
-      if (key === 'status') return <StatusBadge status={v} />
+      if (key === 'status') return <StatusBadge domain="salesOrder" status={v} size="sm" />
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'qty') return <span className="tabular-nums text-xs">{v}</span>
       if (key === 'createdAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
@@ -653,7 +644,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       if (key === 'productName') return row.productId ? <ProductLink productId={row.productId} sku="" name={row.productName} /> : <ProductIdentity name={row.productName} className="min-w-40" />
       if (key === 'orderNumber') return <Link href={`/sales/${row.orderId}`} className="hover:underline font-mono text-xs">{row.orderNumber}</Link>
       if (key === 'invoicedAt') return <span className="text-xs text-muted-foreground" title={row.invoicedAtApproximate ? 'Approximate: no invoice or paid date is stored, so this is the order date' : undefined}>{row.invoicedAtApproximate ? '≈ ' : ''}{fmtDate(v)}</span>
-      if (key === 'status') return row.paidAt ? <StatusBadge status="Paid" /> : <StatusBadge status="Unpaid" />
+      if (key === 'status') return <StatusBadge domain="orderPayment" status={row.paidAt ? 'PAID' : 'UNPAID'} size="sm" />
       if (key === 'balance') return <span className="tabular-nums text-xs font-mono">{row.balanceBound === 'indeterminate' ? '≈ ' : row.balanceBound === 'upper' ? '≤ ' : ''}{fmtBase(v)}</span>
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'qty') return <span className="tabular-nums text-xs">{v}</span>

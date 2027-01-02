@@ -8,7 +8,6 @@ import { getSupplierRfqs } from '@/app/actions/supplier-portal'
 import { formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { StatusBadge } from '@/components/ui/status-badge'
-import { SUPPLIER_STATUS_LABELS } from '../orders/status-labels'
 
 export const metadata: Metadata = { title: 'RFQs — Supplier Portal' }
 
@@ -35,7 +34,7 @@ export default async function SupplierRfqsPage() {
                 <MobileRecordCard key={r.id}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <Link href={`/supplier/rfqs/${r.id}`} className="inline-flex min-h-11 items-center font-mono text-primary underline underline-offset-2">{r.reference}</Link>
-                    <StatusBadge domain="purchaseOrder" status={r.status} label={SUPPLIER_STATUS_LABELS[r.status]} size="sm" />
+                    <StatusBadge domain="supplierPurchaseOrder" status={r.status} size="sm" />
                   </div>
                   <p className="text-sm text-muted-foreground">{r.lineCount} item{r.lineCount === 1 ? '' : 's'} · {date(r.createdAt)}</p>
                 </MobileRecordCard>
@@ -59,7 +58,7 @@ export default async function SupplierRfqsPage() {
                       <Link href={`/supplier/rfqs/${r.id}`} className="font-mono text-primary underline underline-offset-2">{r.reference}</Link>
                     </TableCell>
                     <TableCell className="px-4">
-                      <StatusBadge domain="purchaseOrder" status={r.status} label={SUPPLIER_STATUS_LABELS[r.status]} size="sm" />
+                      <StatusBadge domain="supplierPurchaseOrder" status={r.status} size="sm" />
                     </TableCell>
                     <TableCell className="px-4 text-muted-foreground">{r.lineCount}</TableCell>
                     <TableCell className="px-4 text-muted-foreground text-xs">{date(r.createdAt)}</TableCell>

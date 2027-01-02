@@ -48,7 +48,8 @@ One colour means one thing everywhere. The meanings are defined once, in `lib/ui
 
 ## 4. Using the building blocks
 
-- Status of a record: `<StatusBadge domain="salesOrder" status={so.status} />` (`components/ui/status-badge.tsx`). Add new statuses to `lib/ui/status.ts`; never write a private status to colour map in a screen.
+- Status of a record: `<StatusBadge domain="salesOrder" status={so.status} />` (`components/ui/status-badge.tsx`). Add new statuses to `lib/ui/status.ts`; never write a private status to colour or wording map in a screen. A map keyed by a Prisma enum is typed `satisfies Record<ThatEnum, ...>`, so a new enum value fails the type check until it has a word. Wording for filters and sentences comes from `statusSpec(domain, status).label`. `tests/ui/private-status-map.test.ts` fails on a private map in `app/`, `components/` or `lib/`.
+- Domains: records (`salesOrder`, `purchaseOrder`, `transfer`, `stockCount`, `manufacturing`, `shipment`, `productLifecycle`), the supplier portal's wording (`supplierPurchaseOrder`, same colour and icon as the purchase order), derived states (`refund`, `orderPayment`, `salesInvoicing`, `fulfilment`, `purchaseInvoice`), and integration rows (`supplierCreditNote`, `accountingSync`, `shoppingSync`, `wmsPush`, `wmsOrder`, `wmsAsn`, `returnExpectation`, `warehouseReturn`, `email`, `paymentMatch`, `activityLevel`).
 - A non-status chip such as "Low stock": `<ToneBadge tone="warning">Low stock</ToneBadge>`. A grouping tag: `<CategoryBadge tone="cat-3">`.
 - Header status pills: `<StatusPill tone="danger" count={n} href="..." />`.
 - Colours in tailwind classes come from the theme tokens in `app/globals.css` (`bg-background`, `text-muted-foreground`, `bg-primary`, `bg-danger-soft`, ...). Light and dark values are defined together there, and every pair used together is contrast-tested. If you add a token pair, add it to the test.
@@ -56,4 +57,4 @@ One colour means one thing everywhere. The meanings are defined once, in `lib/ui
 
 ## 5. Known gaps (to be done per screen)
 
-Remaining private status or colour maps outside the central map: the Xero sync log badges (`app/(dashboard)/sync/xero-client.tsx`), other hard-coded `bg-*-100 text-*-800` badges across screens, dashboard chart colours, and the many raw-code labels. Existing jsx-a11y violations are in `eslint-a11y-baseline.mjs`.
+Some sync screens (Mintsoft jobs and returns inbox, Sync > Exceptions, the connector orphan banner) still print stored status codes as plain text, without a colour. Return case stages are words only (`lib/domain/returns/next-step.ts`). One-off chips that are not statuses (Quote, Expired, Awaiting payment, Mergeable, merge hold) and other hard-coded `bg-*-100 text-*-800` badges remain across screens, as do dashboard chart colours, and the many raw-code labels. Existing jsx-a11y violations are in `eslint-a11y-baseline.mjs`.

@@ -7,7 +7,6 @@ import { Package, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
 import { useSavedColumns } from '@/lib/react/use-saved-columns'
 import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Badge } from '@/components/ui/badge'
-import { statusSpec } from '@/lib/ui/status'
 import { Button } from '@/components/ui/button'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
@@ -18,11 +17,12 @@ import { bulkDeleteProducts, bulkDeactivateProducts } from '@/app/actions/produc
 import { ALL_COLUMNS, defaultVisibility } from '@/components/inventory/product-columns'
 import type { ColKey } from '@/components/inventory/product-columns'
 import type { ProductRow } from '@/app/actions/products'
-import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
+import type { ProductType } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney } from '@/lib/utils'
 import { ProductStockFigure } from '@/components/inventory/bundle-stock'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 const dateFormatter = new Intl.DateTimeFormat('en-GB')
 
@@ -77,16 +77,6 @@ type Props = {
   canEditPrices?: boolean
   /** inventory.prices: shows the COGS Value (stock value) column; the server sends no value to other roles. */
   canSeeStockValue?: boolean
-}
-
-const statusLabel = (status: ProductLifecycleStatus) => statusSpec('productLifecycle', status).label
-
-const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 'outline'> = {
-  DRAFT: 'secondary',
-  ACTIVE: 'default',
-  EOL: 'secondary',
-  ARCHIVED: 'outline',
-  COMPONENT: 'secondary',
 }
 
 export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null }: Props) {
@@ -279,7 +269,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
       case 'variantCount':
         return p.variantCount > 0 ? p.variantCount : '—'
       case 'active':
-        return <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{statusLabel(p.lifecycleStatus)}</Badge>
+        return <StatusBadge domain="productLifecycle" status={p.lifecycleStatus} size="sm" />
       case 'createdAt':
         return dateFormatter.format(p.createdAt)
       case 'updatedAt':
@@ -399,7 +389,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <Badge variant={TYPE_COLOURS[p.type]}>{productTypeLabel(p)}</Badge>
-                      <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{statusLabel(p.lifecycleStatus)}</Badge>
+                      <StatusBadge domain="productLifecycle" status={p.lifecycleStatus} size="sm" />
                     </div>
                   </div>
 
