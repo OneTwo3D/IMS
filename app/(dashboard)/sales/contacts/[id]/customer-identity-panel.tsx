@@ -75,7 +75,7 @@ export function CustomerIdentityPanel({ identity }: { identity: CustomerIdentity
           </li>
         ))}
       </ul>
-      {identity.truncated && <p className="text-xs text-amber-700">This person has more records than can be shown; the list is partial.</p>}
+      {identity.truncated && <p className="text-xs text-warning-ink">This person has more records than can be shown; the list is partial.</p>}
       {identity.canMerge && (
         <div className="flex flex-wrap items-center gap-2 border-t pt-3">
           {merged && (

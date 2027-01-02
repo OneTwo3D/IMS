@@ -39,7 +39,7 @@ export function OnboardingBanner() {
             </Link>
           </div>
         </div>
-        <Button
+        <Button aria-label="Dismiss the setup banner"
           variant="ghost"
           size="sm"
           className="h-7 w-7 p-0 shrink-0 text-muted-foreground hover:text-foreground"

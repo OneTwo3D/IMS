@@ -290,7 +290,7 @@ function ReturnDialog({
             <p className="text-xs text-muted-foreground">Some units on this order were booked in by the stock sync. They cannot be returned here yet, so fewer may be returnable than were received.</p>
           )}
           <div className="rounded-md border">
-            <Table className="w-full table-fixed">
+            <Table className="w-full min-w-[46rem] table-fixed">
               <TableHeader className="bg-muted/40">
                 <TableRow>
                   <TableHead className="px-3 text-xs">Product</TableHead>
@@ -357,7 +357,7 @@ function ReturnDialog({
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
 
-        <DialogFooter className="shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
+        <DialogFooter className="mx-0 mb-0 shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
           <span className="text-xs text-muted-foreground">
             {totalToReturn > 0 ? `${totalToReturn} unit${totalToReturn === 1 ? '' : 's'} across ${returnLines.filter((l) => l.qtyToReturn > 0).length} line(s)` : 'Nothing to return yet'}
           </span>
@@ -845,7 +845,7 @@ function BillDialog({
                 <Table className="rounded-md border">
                   <TableHeader className="bg-muted/50">
                     <TableRow>
-                      <TableHead className="w-8" />
+                      <TableHead className="w-8"><span className="sr-only">Select</span></TableHead>
                       <TableHead className="text-xs">Description</TableHead>
                       <TableHead className="text-xs text-right w-32">Remaining ({billSym})</TableHead>
                     </TableRow>
@@ -1641,7 +1641,7 @@ function EditFreightCostsDialog({
                     <option value="BY_WEIGHT">By Weight</option>
                     <option value="EQUAL_SPLIT">Equal Split</option>
                   </select>
-                  <button type="button" onClick={() => setCostLines((p) => p.filter((c) => c.key !== cl.key))} className="text-muted-foreground hover:text-destructive shrink-0">
+                  <button type="button" aria-label={`Remove cost line ${cl.description || '(no description)'}`} onClick={() => setCostLines((p) => p.filter((c) => c.key !== cl.key))} className="text-muted-foreground hover:text-destructive shrink-0">
                     <X className="h-4 w-4" />
                   </button>
                 </div>
@@ -2368,7 +2368,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
               <span className="text-muted-foreground flex items-center gap-1">
                 Tracking
                 {['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED'].includes(po.status) && (
-                  <button onClick={() => setShowEditTracking(true)} className="text-muted-foreground hover:text-foreground">
+                  <button aria-label="Edit tracking details" onClick={() => setShowEditTracking(true)} className="text-muted-foreground hover:text-foreground">
                     <Pencil className="h-3 w-3" />
                   </button>
                 )}
@@ -2598,7 +2598,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           <Table className="sm:min-w-[800px] max-sm:block">
             <TableHeader className="bg-muted/30 max-sm:hidden">
               <TableRow>
-                <TableHead className="w-12 px-2" />
+                <TableHead className="w-12 px-2"><span className="sr-only">Image</span></TableHead>
                 <TableHead className="w-full px-4 text-xs">Product</TableHead>
                 {showBarcodeCol && <TableHead className="px-4 text-xs">Barcode</TableHead>}
                 {showSupplierSkuCol && <TableHead className="px-4 text-xs">Supplier SKU</TableHead>}
@@ -2724,7 +2724,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       ? formatCalendarDate(line.effectiveDelivery, { day: 'numeric', month: 'short', year: 'numeric' })
                       : '—'}
                     {line.expectedDelivery && (
-                      <span className="ml-1 text-[10px] text-muted-foreground" title="This line has its own date">(line)</span>
+                      <span className="ml-1 text-xs text-muted-foreground" title="This line has its own date">(line)</span>
                     )}
                   </TableCell>
                   {showCosts && <TableCell className={`px-4 text-right tabular-nums font-mono text-xs ${PO_LINE_CELL_CLASS}`} data-label={`Total (${sym})`}>
@@ -3045,7 +3045,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                         */
                         <span
                           className={
-                            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ' +
+                            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ' +
                             TONE_CLASSES[inv.settlement.discrepancy ? 'danger' : inv.settlement.status === 'AWAITING_LEDGER' ? 'warning' : 'success'].soft
                           }
                           title={inv.settlement.detail}
@@ -3136,14 +3136,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     </div>
                   </div>
                   {inv.paidAt && (
-                    <p className="text-[11px] text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       Paid {formatDateTime(inv.paidAt, { day: 'numeric', month: 'short', year: 'numeric' })}
                       {inv.paymentReference ? ` · ref ${inv.paymentReference}` : ''}
                     </p>
                   )}
                   {inv.settlement.discrepancy && (
                     /* The whole point: say what the ledger thinks, in words someone can act on. */
-                    <p className="text-[11px] text-red-700 dark:text-red-300">{inv.settlement.detail}</p>
+                    <p className="text-xs text-red-700 dark:text-red-300">{inv.settlement.detail}</p>
                   )}
                   {inv.notes && <p className="text-muted-foreground text-xs">{inv.notes}</p>}
                   <Table className="text-xs">

@@ -192,10 +192,10 @@ export function ReceiveDialog({
                         <p className="mt-0.5 text-xs text-muted-foreground">{l.qtyAwaitingReplacement} of these {l.qtyAwaitingReplacement === 1 ? 'is a replacement at its' : 'are replacements at their'} original cost</p>
                       )}
                     </TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Ordered">{l.qtyOrdered}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Received">{l.qtyAlreadyReceived}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums font-medium max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Remaining">{l.qtyRemaining}</TableCell>
-                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Receive now">
+                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-xs max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Ordered">{l.qtyOrdered}</TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-xs max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Received">{l.qtyAlreadyReceived}</TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums font-medium max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-xs max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Remaining">{l.qtyRemaining}</TableCell>
+                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-xs max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Receive now">
                       <Input
                         type="number"
                         min={0}
@@ -208,7 +208,7 @@ export function ReceiveDialog({
                         className="h-8 text-sm text-right w-full font-mono max-sm:h-11 max-sm:text-base"
                       />
                     </TableCell>
-                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Warehouse">
+                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-xs max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Warehouse">
                       <select
                         value={l.warehouseId}
                         onChange={(e) => updateLine(l.poLineId, 'warehouseId', e.target.value)}
@@ -220,7 +220,7 @@ export function ReceiveDialog({
                         ))}
                       </select>
                       {lineDiverges(l) && (
-                        <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-400">≠ destination ({destinationWarehouseName})</p>
+                        <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">≠ destination ({destinationWarehouseName})</p>
                       )}
                     </TableCell>
                   </TableRow>
@@ -265,7 +265,7 @@ export function ReceiveDialog({
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
 
-        <DialogFooter className="shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
+        <DialogFooter className="mx-0 mb-0 shrink-0 items-center gap-2 border-t px-5 py-4 sm:justify-between">
           <Button type="button" variant="outline" size="sm" className="max-sm:h-11" onClick={setAllToRemaining} disabled={isPending}>
             Receive all remaining
           </Button>

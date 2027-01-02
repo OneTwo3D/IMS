@@ -327,7 +327,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
                       <div className="min-w-0 flex-1">
                         <p className={`text-sm leading-tight ${!n.read ? 'font-medium' : ''}`}>{n.title}</p>
                         <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{n.message}</p>
-                        <p className="text-[10px] text-muted-foreground mt-1">{timeAgo(n.createdAt)}</p>
+                        <p className="text-xs text-muted-foreground mt-1">{timeAgo(n.createdAt)}</p>
                       </div>
                       {!n.read && <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-primary" />}
                     </DropdownMenuItem>

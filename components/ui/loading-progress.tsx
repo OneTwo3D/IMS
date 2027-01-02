@@ -57,8 +57,8 @@ export function LoadingProgress({ active, label, detail, className = '', value, 
           style={{ width: `${hasDeterminateProgress ? determinateProgress : progress}%` }}
         />
       </div>
-      {label ? <p className="text-[11px] text-muted-foreground">{label}</p> : null}
-      {detail ? <p className="text-[11px] text-muted-foreground" aria-live="polite">{detail}</p> : null}
+      {label ? <p className="text-xs text-muted-foreground">{label}</p> : null}
+      {detail ? <p className="text-xs text-muted-foreground" aria-live="polite">{detail}</p> : null}
     </div>
   )
 }

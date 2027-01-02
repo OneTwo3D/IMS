@@ -278,7 +278,7 @@ export function FreightPoDialog({ suppliers, currencies, taxRates, goodsPos, onC
                         <option value="BY_WEIGHT">By Weight</option>
                         <option value="EQUAL_SPLIT">Equal Split</option>
                       </select>
-                      <button type="button" onClick={() => setCostLines((p) => p.filter((c) => c.key !== cl.key))} className="text-muted-foreground hover:text-destructive shrink-0">
+                      <button type="button" aria-label={`Remove cost line ${cl.description || '(no description)'}`} onClick={() => setCostLines((p) => p.filter((c) => c.key !== cl.key))} className="text-muted-foreground hover:text-destructive shrink-0">
                         <X className="h-4 w-4" />
                       </button>
                     </div>

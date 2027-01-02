@@ -275,6 +275,7 @@ export function BackupRestore() {
                   onClick={() => handleRemoteUpload(b.filename, 's3')}
                   disabled={uploading === `${b.filename}-s3`}
                   title="Upload to S3"
+                  aria-label={`Upload ${b.filename} to S3`}
                 >
                   {uploading === `${b.filename}-s3` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Cloud className="h-3 w-3" />}
                 </Button>
@@ -285,6 +286,7 @@ export function BackupRestore() {
                   onClick={() => handleRemoteUpload(b.filename, 'sftp')}
                   disabled={uploading === `${b.filename}-sftp`}
                   title="Upload via SFTP"
+                  aria-label={`Upload ${b.filename} via SFTP`}
                 >
                   {uploading === `${b.filename}-sftp` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Server className="h-3 w-3" />}
                 </Button>
@@ -376,7 +378,8 @@ export function BackupRestore() {
                 <div className="flex items-center justify-between gap-2">
                   <Label>Email confirmation code</Label>
                   <Button type="button" variant="outline" size="sm" onClick={() => void sendRestoreTokenEmail()} disabled={sendingRestoreToken || restoring}>
-                    {sendingRestoreToken ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Resend code'}
+                    {sendingRestoreToken && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {'Resend code'}
                   </Button>
                 </div>
                 <Input
@@ -430,7 +433,8 @@ export function BackupRestore() {
                 <div className="flex items-center justify-between gap-2">
                   <Label>Email confirmation code</Label>
                   <Button type="button" variant="outline" size="sm" onClick={() => void sendRestoreTokenEmail()} disabled={sendingRestoreToken || restoring}>
-                    {sendingRestoreToken ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Resend code'}
+                    {sendingRestoreToken && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {'Resend code'}
                   </Button>
                 </div>
                 <Input

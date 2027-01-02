@@ -641,7 +641,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
                       </TableHead>
                     )
                   })}
-                  <TableHead className="w-8" />
+                  <TableHead className="w-8"><span className="sr-only">Open</span></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>

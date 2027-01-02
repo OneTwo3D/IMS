@@ -450,7 +450,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                     <TableHead className="text-xs text-right w-24">Qty</TableHead>
                     <TableHead className="text-xs text-right w-32">Unit price ({sym}, {order.amountsIncludeVat ? 'incl.' : 'excl.'} VAT)</TableHead>
                     <TableHead className="text-xs text-right w-28">Total incl. VAT ({sym})</TableHead>
-                    <TableHead className="w-8" />
+                    <TableHead className="w-8"><span className="sr-only">Remove</span></TableHead>
                   </TableRow></TableHeader><TableBody>
                     {exchangeLines.map((l, index) => (
                       <TableRow key={l.productId}>
@@ -966,7 +966,7 @@ function AllocationPanel({
                       </select>
                       <Input type="number" min={0} step={1} value={editQty} onChange={(e) => setEditQty(e.target.value)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className={`h-7 text-xs ${TOUCH}`} onClick={() => handleSaveEdit(a.id)} disabled={isPending}>Save</Button>
-                      <Button variant="ghost" size="sm" className={`h-7 text-xs ${TOUCH}`} onClick={() => setEditingId(null)}>×</Button>
+                      <Button aria-label="Cancel editing this line" variant="ghost" size="sm" className={`h-7 text-xs ${TOUCH}`} onClick={() => setEditingId(null)}>×</Button>
                     </div>
                   ) : (
                     <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
@@ -1027,7 +1027,7 @@ function AllocationPanel({
                       </select>
                       <Input type="number" min={1} step={1} value={addQty} onChange={(e) => setAddQty(e.target.value)} placeholder={String(l.short)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className={`h-7 text-xs ${TOUCH}`} onClick={() => l.productId && handleAddAllocation(l.id, l.productId)} disabled={isPending || !addWhId}>Add</Button>
-                      <Button variant="ghost" size="sm" className={`h-7 text-xs ${TOUCH}`} onClick={() => setShowAddLine(null)}>×</Button>
+                      <Button aria-label="Cancel adding a line" variant="ghost" size="sm" className={`h-7 text-xs ${TOUCH}`} onClick={() => setShowAddLine(null)}>×</Button>
                     </div>
                   ) : (
                     <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
@@ -2278,7 +2278,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         <Table className={LINE_CARDS.table} data-testid="so-line-items">
           <TableHeader className={`bg-muted/30 ${LINE_CARDS.header}`}>
             <TableRow>
-              <TableHead className="w-12 px-2" />
+              <TableHead className="w-12 px-2"><span className="sr-only">Image</span></TableHead>
               <TableHead className="px-4 text-xs">Product</TableHead>
               <TableHead className="px-4 text-xs text-right w-16">Qty</TableHead>
               <TableHead className="px-4 text-xs text-right w-28">Unit Price {view.basisLabel} ({sym})</TableHead>
@@ -2317,7 +2317,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                     {line.customerDescription && <LineCustomerWording language={so.language} text={line.customerDescription} lineText={line.description} />}
                     {pegs.some((peg) => peg.salesOrderLineId === line.id) && <PeggedBadge />}
                     {line.exchangeForRefundId && (
-                      <span data-testid="exchange-line-badge" className="ml-2 inline-flex items-center rounded-sm border border-emerald-300 bg-emerald-50 px-1 py-0 text-[10px] font-medium text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200">
+                      <span data-testid="exchange-line-badge" className="ml-2 inline-flex items-center rounded-sm border border-emerald-300 bg-emerald-50 px-1 py-0 text-xs font-medium text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200">
                         {exchangeLineBadge(so.refunds.find((r) => r.id === line.exchangeForRefundId)?.creditNoteNumber ?? null)}
                       </span>
                     )}
@@ -2329,7 +2329,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                     <TableCell data-label={view.vatIsAdditional ? 'VAT' : 'incl. VAT'} className={`px-4 text-right tabular-nums font-mono text-xs text-muted-foreground ${LINE_CARDS.field}`}>
                       {formatMoney(line.taxForeign, sym)}
                       {line.taxRatePercent != null && Math.abs(line.taxRatePercent - vatRate) > 0.0001 && (
-                        <span title={`This line is taxed at ${(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%; the order's default rate is ${(vatRate * 100).toFixed(0)}%`} className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
+                        <span title={`This line is taxed at ${(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%; the order's default rate is ${(vatRate * 100).toFixed(0)}%`} className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-xs font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
                           {(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%
                         </span>
                       )}
@@ -2508,7 +2508,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             /* The whole point: say what the LEDGER thinks, in words someone can act on. The Balance
                figure below is IMS's own arithmetic and will happily read "Settled" while the accounting
                invoice is still outstanding — that gap is exactly what this line names. */
-            <p className="px-4 pt-2 text-[11px] text-red-700 dark:text-red-300">{settlement.detail}</p>
+            <p className="px-4 pt-2 text-xs text-red-700 dark:text-red-300">{settlement.detail}</p>
           )}
           {invoiceDeleteState?.show && (
             <div className="px-4 pt-2">
@@ -2516,7 +2516,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             </div>
           )}
           {so.paymentRemovedForeign != null && so.paymentRemovedForeign > 0 && (
-            <p className="px-4 pt-2 text-[11px] text-amber-800 dark:text-amber-300" data-testid="payment-removed-notice">
+            <p className="px-4 pt-2 text-xs text-amber-800 dark:text-amber-300" data-testid="payment-removed-notice">
               The accounting ledger no longer holds {money(so.paymentRemovedForeign)} of this order&apos;s payment, so it is not fully paid. Revenue was not unwound: whether to credit the amount or write it off is decided by the order owner.
             </p>
           )}
@@ -2620,7 +2620,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                             is recorded against their name (audit row) and clears the block for this one entry; IMS checks nothing in the ledger.
                           */
                           <div className="space-y-2">
-                            <label className="block text-[11px] text-muted-foreground" htmlFor={`never-existed-${p.id}`}>
+                            <label className="block text-xs text-muted-foreground" htmlFor={`never-existed-${p.id}`}>
                               Administrators only: I have checked the invoice in the accounting system and this payment never existed there. Why are you sure? (recorded against your name)
                             </label>
                             <input
@@ -2678,7 +2678,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                             of them apart. No reference, no button.
                           */
                           <div className="space-y-2">
-                            <label className="block text-[11px] text-muted-foreground" htmlFor={`asserted-ref-${p.id}`}>
+                            <label className="block text-xs text-muted-foreground" htmlFor={`asserted-ref-${p.id}`}>
                               Payment reference from the accounting system (the payment you reversed on this invoice)
                             </label>
                             <input
@@ -2772,7 +2772,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
                     <TableCell className="py-1 pr-4 text-right tabular-nums">{rl.qty > 0 ? rl.qty : '—'}</TableCell>
                     <TableCell className="py-1 pr-4 text-right font-mono tabular-nums">{rl.qty > 0 ? money(rl.unitPriceForeign) : '—'}</TableCell>
                     <TableCell className="py-1 pr-4 text-right font-mono tabular-nums text-muted-foreground" title={rl.vatRateEstimated ? ESTIMATE_NOTE : undefined}>{rl.vatRateEstimated ? '≈ ' : ''}{money(creditNoteAmounts(moneyOrder, r).perLine[rlIdx].vat)}</TableCell>
-                    <TableCell className="py-1 text-right font-mono tabular-nums" title={rl.vatRateEstimated ? ESTIMATE_NOTE : undefined}>{rl.vatRateEstimated ? '≈ ' : ''}{money(creditNoteAmounts(moneyOrder, r).perLine[rlIdx].gross)}{rl.vatRateEstimated && <span className="ml-1 text-[10px] font-sans text-muted-foreground">estimated</span>}</TableCell>
+                    <TableCell className="py-1 text-right font-mono tabular-nums" title={rl.vatRateEstimated ? ESTIMATE_NOTE : undefined}>{rl.vatRateEstimated ? '≈ ' : ''}{money(creditNoteAmounts(moneyOrder, r).perLine[rlIdx].gross)}{rl.vatRateEstimated && <span className="ml-1 text-xs font-sans text-muted-foreground">estimated</span>}</TableCell>
                   </TableRow>
                 ))}</TableBody>
               </Table>

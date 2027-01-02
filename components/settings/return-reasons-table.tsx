@@ -121,8 +121,8 @@ function ReasonRow({ reason, onUpdated, onDeleted }: { reason: ReturnReason; onU
       </TableCell>
       <TableCell className="text-right">
         <div className="flex items-center justify-end gap-1">
-          <Button variant="ghost" size="icon" onClick={() => setEditing(true)} title="Edit"><Pencil className="h-3.5 w-3.5" /></Button>
-          <Button variant="ghost" size="icon" onClick={handleDelete} disabled={deleting} title="Delete" className="text-destructive hover:text-destructive"><Trash2 className="h-3.5 w-3.5" /></Button>
+          <Button aria-label={`Edit reason ${reason.name}`} variant="ghost" size="icon" onClick={() => setEditing(true)} title="Edit"><Pencil className="h-3.5 w-3.5" /></Button>
+          <Button aria-label={`Delete reason ${reason.name}`} variant="ghost" size="icon" onClick={handleDelete} disabled={deleting} title="Delete" className="text-destructive hover:text-destructive"><Trash2 className="h-3.5 w-3.5" /></Button>
         </div>
       </TableCell>
     </TableRow>
@@ -192,7 +192,7 @@ export function ReturnReasonsTable({ reasons: initial, kind = 'customer' }: { re
           <TableHead className="text-xs">Reason Name</TableHead>
           <TableHead className="text-xs text-center w-24">Sort</TableHead>
           <TableHead className="text-xs text-center w-20">Active</TableHead>
-          <TableHead className="w-20" />
+          <TableHead className="w-20"><span className="sr-only">Actions</span></TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>

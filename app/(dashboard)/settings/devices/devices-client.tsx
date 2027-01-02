@@ -122,7 +122,7 @@ export function DevicesClient({ devices, apiEnabled, pinLocked }: { devices: Dev
               <TableHead>Last used</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Ask for a PIN</TableHead>
-              <TableHead />
+              <TableHead><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

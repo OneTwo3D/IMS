@@ -169,7 +169,7 @@ export function ProductCsvEditDialog({ open, onClose, selectedIds, filter, filte
             </label>
           </section>
 
-          {error && <p role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-red-800">{error}</p>}
+          {error && <p role="alert" className="rounded-md border border-danger-ink/30 bg-danger-soft p-3 text-danger-ink">{error}</p>}
 
           {preview && (
             <section className="space-y-3">
@@ -179,9 +179,9 @@ export function ProductCsvEditDialog({ open, onClose, selectedIds, filter, filte
               </p>
               {preview.warnings.map((warning) => <p key={warning} className="text-xs text-muted-foreground">{warning}</p>)}
               {preview.errors.length > 0 && (
-                <div className="max-h-40 overflow-y-auto rounded-md border border-orange-200 bg-orange-50/60 p-3">
-                  <div className="mb-1 flex items-center gap-2 font-medium text-orange-800"><AlertTriangle className="h-4 w-4" />Rows that will be skipped</div>
-                  <ul className="space-y-1 text-orange-900">{preview.errors.map((entry, index) => <li key={`${index}-${entry}`}>{entry}</li>)}</ul>
+                <div className="max-h-40 overflow-y-auto rounded-md border border-warning-ink/30 bg-warning-soft p-3">
+                  <div className="mb-1 flex items-center gap-2 font-medium text-warning-ink"><AlertTriangle className="h-4 w-4" />Rows that will be skipped</div>
+                  <ul className="space-y-1 text-warning-ink">{preview.errors.map((entry, index) => <li key={`${index}-${entry}`}>{entry}</li>)}</ul>
                   {preview.errorsTruncated && <p className="mt-1 text-xs">More errors not shown.</p>}
                 </div>
               )}
@@ -210,7 +210,7 @@ export function ProductCsvEditDialog({ open, onClose, selectedIds, filter, filte
             <section className="space-y-2 rounded-md border bg-muted/30 p-3">
               <h3 className="font-medium">Done</h3>
               <p>{applied.written} product{applied.written !== 1 ? 's' : ''} updated. The storefront and warehouse sync follow in the background.</p>
-              {(applied.errorRows > 0 || applied.failedProducts > 0) && <p className="text-orange-800">{applied.errorRows} row{applied.errorRows !== 1 ? 's' : ''} were skipped or failed.</p>}
+              {(applied.errorRows > 0 || applied.failedProducts > 0) && <p className="text-warning-ink">{applied.errorRows} row{applied.errorRows !== 1 ? 's' : ''} were skipped or failed.</p>}
               {applied.errors.length > 0 && <ul className="max-h-40 space-y-1 overflow-y-auto">{applied.errors.map((entry, index) => <li key={`${index}-${entry}`}>{entry}</li>)}</ul>}
             </section>
           )}

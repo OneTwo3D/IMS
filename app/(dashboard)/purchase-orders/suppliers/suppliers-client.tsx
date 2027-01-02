@@ -463,12 +463,12 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImp
               <TableHead className="px-4 text-xs">Terms</TableHead>
               <TableHead className="px-4 text-xs">Delivery</TableHead>
               <TableHead className="px-4 text-xs">Status</TableHead>
-              <TableHead className="w-16" />
+              <TableHead className="w-16"><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {[...active, ...inactive].map((s) => (
-              <TableRow key={s.id} className={!s.active ? 'opacity-50' : ''}>
+              <TableRow key={s.id} className={!s.active ? 'bg-muted/50 text-muted-foreground' : ''}>
                 <TableCell className="px-4 font-medium">
                   <Link href={`/purchase-orders/suppliers/${s.id}`} className="text-primary hover:underline">{s.name}</Link>
                 </TableCell>

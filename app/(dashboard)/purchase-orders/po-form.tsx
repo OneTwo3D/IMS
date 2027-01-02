@@ -877,7 +877,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                     <option key={c.code} value={c.code}>{c.code}</option>
                   ))}
                 </select>
-                <Button type="button" size="sm" className="h-9 shrink-0" onClick={handleCreateSupplier} disabled={creatingSup || !newSupplierName.trim()}>
+                <Button aria-label="Add supplier" type="button" size="sm" className="h-9 shrink-0" onClick={handleCreateSupplier} disabled={creatingSup || !newSupplierName.trim()}>
                   {creatingSup ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Add'}
                 </Button>
                 <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => { setShowNewSupplier(false); setNewSupplierName('') }}>
@@ -1031,7 +1031,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                 {showMargin && (
                   <TableHead className="text-xs text-right w-44" title="Internal only. Never shown to suppliers.">Margin (internal)</TableHead>
                 )}
-                <TableHead className="w-8" />
+                <TableHead className="w-8"><span className="sr-only">Remove</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1141,18 +1141,18 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                                 {row.result.negative && <AlertTriangle className="h-3 w-3" aria-label="Negative margin" />}
                                 {row.result.marginPct}%
                               </div>
-                              <div className="font-mono text-[11px] text-muted-foreground">{baseMoney(row.result.marginAmount)} / unit</div>
-                              <div className="font-mono text-[11px] text-muted-foreground">sells {baseMoney(row.result.salesPrice)}</div>
+                              <div className="font-mono text-xs text-muted-foreground">{baseMoney(row.result.marginAmount)} / unit</div>
+                              <div className="font-mono text-xs text-muted-foreground">sells {baseMoney(row.result.salesPrice)}</div>
                             </div>
                           ) : (
                             <div className="text-muted-foreground" title={row.result.message}>
                               <div>—</div>
-                              <div className="text-[11px]">{row.result.message}</div>
+                              <div className="text-xs">{row.result.message}</div>
                             </div>
                           )}
                           {row && row.threshold.state === 'below' && (
                             <div
-                              className={`mt-0.5 flex items-center justify-end gap-1 text-[11px] font-medium ${thresholdMode === 'block' ? 'text-destructive' : 'text-amber-700 dark:text-amber-400'}`}
+                              className={`mt-0.5 flex items-center justify-end gap-1 text-xs font-medium ${thresholdMode === 'block' ? 'text-destructive' : 'text-amber-700 dark:text-amber-400'}`}
                               data-testid="po-line-margin-threshold"
                               data-state={thresholdMode === 'block' ? 'block' : 'warn'}
                             >
@@ -1163,7 +1163,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                             </div>
                           )}
                           {row && row.threshold.state === 'unknown' && (
-                            <div className="mt-0.5 text-[11px] text-muted-foreground" data-testid="po-line-margin-threshold" data-state="unknown">
+                            <div className="mt-0.5 text-xs text-muted-foreground" data-testid="po-line-margin-threshold" data-state="unknown">
                               Margin unknown: not checked against the {row.threshold.minPct}% minimum
                             </div>
                           )}
@@ -1184,13 +1184,13 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                                   </button>
                                   <button type="button" aria-label="Cancel list price edit" onClick={() => setPriceEdit(null)} className="text-muted-foreground hover:text-foreground"><X className="h-3 w-3" /></button>
                                 </div>
-                                <span className="text-[11px] text-muted-foreground">Ex-VAT list price{row.listPriceStoredVatInclusive ? ' (stored VAT-inclusive)' : ''}. Syncs to the shop and warehouse through the normal product sync.</span>
-                                {priceEdit.error && <span className="text-[11px] text-destructive" role="alert">{priceEdit.error}</span>}
+                                <span className="text-xs text-muted-foreground">Ex-VAT list price{row.listPriceStoredVatInclusive ? ' (stored VAT-inclusive)' : ''}. Syncs to the shop and warehouse through the normal product sync.</span>
+                                {priceEdit.error && <span className="text-xs text-destructive" role="alert">{priceEdit.error}</span>}
                               </div>
                             ) : (
                               <button
                                 type="button"
-                                className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                                className="mt-0.5 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
                                 onClick={() => setPriceEdit({ productId: line.productId, value: row.result.kind === 'ok' ? trimPrice(row.result.salesPrice) : '', saving: false, error: '' })}
                               >
                                 <Pencil className="h-3 w-3" aria-hidden /> Edit sales price
@@ -1198,7 +1198,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                             )
                           )}
                           {(row?.currentCostBase || lastPrice) && (
-                            <div className="font-mono text-[11px] text-muted-foreground">
+                            <div className="font-mono text-xs text-muted-foreground">
                               {row?.currentCostBase && <span title="Average landed cost of the stock on hand">cost now {baseMoney(row.currentCostBase)}</span>}
                               {row?.currentCostBase && lastPrice && ' · '}
                               {lastPrice && <span title="This supplier's last purchase price, ex-VAT">last {formatMoney(lastPrice.lastUnitCost, lastSym, lastPos)}</span>}
@@ -1209,7 +1209,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                     })()}
                     <TableCell>
                       {!line.locked && (
-                        <button type="button" onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="text-muted-foreground hover:text-destructive">
+                        <button type="button" aria-label={`Remove ${line.sku}`} onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="text-muted-foreground hover:text-destructive">
                           <X className="h-4 w-4" />
                         </button>
                       )}
@@ -1363,7 +1363,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                     <option value="BY_WEIGHT">By Weight</option>
                     <option value="EQUAL_SPLIT">Equal Split</option>
                   </select>
-                  <button type="button" onClick={() => setAdditionalCosts((p) => p.filter((c) => c.key !== ac.key))} className="text-muted-foreground hover:text-destructive shrink-0">
+                  <button type="button" aria-label={`Remove additional cost ${ac.description || '(no description)'}`} onClick={() => setAdditionalCosts((p) => p.filter((c) => c.key !== ac.key))} className="text-muted-foreground hover:text-destructive shrink-0">
                     <X className="h-4 w-4" />
                   </button>
                 </div>

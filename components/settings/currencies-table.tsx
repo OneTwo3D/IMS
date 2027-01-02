@@ -118,7 +118,7 @@ export function CurrenciesTable({ currencies }: Props) {
               className="h-8 w-16 text-sm"
             />
           </div>
-          <Button size="sm" className="h-8" onClick={handleAdd} disabled={isPending}>
+          <Button aria-label="Add currency" size="sm" className="h-8" onClick={handleAdd} disabled={isPending}>
             {isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Add'}
           </Button>
           <Button size="sm" variant="ghost" className="h-8" onClick={() => { setShowAdd(false); setError('') }}>
@@ -137,12 +137,12 @@ export function CurrenciesTable({ currencies }: Props) {
             <TableHead className="text-xs text-right">Rate (1 {base?.code ?? 'BASE'} =)</TableHead>
             <TableHead className="text-xs">Updated</TableHead>
             <TableHead className="text-xs">Status</TableHead>
-            <TableHead className="w-12" />
+            <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {sorted.map((c) => (
-            <TableRow key={c.code} className={!c.active ? 'opacity-50' : ''}>
+            <TableRow key={c.code} className={!c.active ? 'bg-muted/50 text-muted-foreground' : ''}>
               <TableCell className="font-mono font-medium">{c.code}</TableCell>
               <TableCell>{c.name}</TableCell>
               <TableCell>{c.symbol}</TableCell>
@@ -166,7 +166,7 @@ export function CurrenciesTable({ currencies }: Props) {
               <TableCell>
                 {!c.isBaseCurrency && (
                   <Button
-                    variant="ghost" size="sm" className="h-7 w-7 p-0"
+                    variant="ghost" aria-label={`${c.active ? 'Deactivate' : 'Reactivate'} currency ${c.code}`} size="sm" className="h-7 w-7 p-0"
                     onClick={() => handleToggle(c)}
                     disabled={isPending}
                   >

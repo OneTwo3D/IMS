@@ -113,7 +113,7 @@ export function StoreTaxRateMappingCard({ onChanged }: { onChanged?: () => void 
               <TableHead className="text-xs">Store rate</TableHead>
               <TableHead className="text-xs text-right">Rate</TableHead>
               <TableHead className="text-xs">IMS tax rate</TableHead>
-              <TableHead className="w-10" />
+              <TableHead className="w-10"><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -126,7 +126,7 @@ export function StoreTaxRateMappingCard({ onChanged }: { onChanged?: () => void 
                   <TableCell className="text-xs">
                     {row.name}
                     {row.country ? <span className="ml-1 text-muted-foreground">({row.country})</span> : null}
-                    {row.source === 'mapping-only' && <span className="ml-1.5 text-[10px] text-muted-foreground">(not in the store list)</span>}
+                    {row.source === 'mapping-only' && <span className="ml-1.5 text-xs text-muted-foreground">(not in the store list)</span>}
                   </TableCell>
                   <TableCell className="text-right font-mono text-xs text-muted-foreground">{row.ratePct.toFixed(2)}%</TableCell>
                   <TableCell>

@@ -185,7 +185,7 @@ export function DeliveryTrackingSettings({
           {carriers.map((c) => (
             <span key={c} className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm bg-muted/50">
               {c}
-              <button type="button" onClick={() => removeCarrier(c)} className="text-muted-foreground hover:text-destructive ml-0.5">
+              <button type="button" aria-label={`Remove carrier ${c}`} onClick={() => removeCarrier(c)} className="text-muted-foreground hover:text-destructive ml-0.5">
                 <X className="h-3 w-3" />
               </button>
             </span>

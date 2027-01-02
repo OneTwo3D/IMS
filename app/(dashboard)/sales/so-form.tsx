@@ -979,7 +979,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                     <TableHead className="text-xs text-center w-44">VAT</TableHead>
                     <TableHead className="text-xs text-right w-24">Total ({sym})</TableHead>
                     {avgCogs !== null && <TableHead className="text-xs text-right w-20">COGS ({baseCurrency.code})</TableHead>}
-                    <TableHead className="w-8" />
+                    <TableHead className="w-8"><span className="sr-only">Remove</span></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1043,7 +1043,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                         <TableCell className="text-right font-mono text-xs">{money(lineTotal)}</TableCell>
                         {avgCogs !== null && <TableCell className="text-right font-mono text-xs text-muted-foreground">{formatMoney(cogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</TableCell>}
                         <TableCell>
-                          <button type="button" onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="text-muted-foreground hover:text-destructive">
+                          <button type="button" aria-label={`Remove ${line.sku}`} onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="text-muted-foreground hover:text-destructive">
                             <X className="h-4 w-4" />
                           </button>
                         </TableCell>
@@ -1140,7 +1140,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                     onChange={(e) => setFees((p) => p.map((ff) => ff.key === f.key ? { ...ff, amount: Number(e.target.value) || 0 } : ff))}
                     className="w-28 h-8 text-sm text-right font-mono" />
                   {symbolPosition(sym) === 'POSTFIX' && <span className="text-xs text-muted-foreground w-8">{sym}</span>}
-                  <button type="button" onClick={() => setFees((p) => p.filter((ff) => ff.key !== f.key))} className="text-muted-foreground hover:text-destructive">
+                  <button type="button" aria-label={`Remove fee ${f.description || '(no description)'}`} onClick={() => setFees((p) => p.filter((ff) => ff.key !== f.key))} className="text-muted-foreground hover:text-destructive">
                     <X className="h-4 w-4" />
                   </button>
                 </div>

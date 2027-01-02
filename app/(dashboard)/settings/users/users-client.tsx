@@ -21,12 +21,12 @@ type SupplierOption = { id: string; name: string }
 type Props = { users: UserRow[]; suppliers: SupplierOption[] }
 
 const ROLES = [
-  { value: 'ADMIN', label: 'Admin', description: 'Full access to all features and settings', icon: ShieldCheck, color: 'text-red-600' },
-  { value: 'MANAGER', label: 'Manager', description: 'Full access except settings and user management', icon: Shield, color: 'text-blue-600' },
-  { value: 'WAREHOUSE', label: 'Warehouse', description: 'Stock control, picking, receiving, manufacturing', icon: Warehouse, color: 'text-green-600' },
-  { value: 'FINANCE', label: 'Finance', description: 'Purchasing, invoicing, analytics, refunds', icon: BarChart3, color: 'text-purple-600' },
-  { value: 'READONLY', label: 'Read Only', description: 'View dashboard, inventory, orders, analytics', icon: Eye, color: 'text-gray-600' },
-  { value: 'SUPPLIER', label: 'Supplier', description: 'View own RFQs, POs, and products only', icon: Factory, color: 'text-orange-600' },
+  { value: 'ADMIN', label: 'Admin', description: 'Full access to all features and settings', icon: ShieldCheck, color: 'text-danger-ink' },
+  { value: 'MANAGER', label: 'Manager', description: 'Full access except settings and user management', icon: Shield, color: 'text-info-ink' },
+  { value: 'WAREHOUSE', label: 'Warehouse', description: 'Stock control, picking, receiving, manufacturing', icon: Warehouse, color: 'text-success-ink' },
+  { value: 'FINANCE', label: 'Finance', description: 'Purchasing, invoicing, analytics, refunds', icon: BarChart3, color: 'text-cat-5' },
+  { value: 'READONLY', label: 'Read Only', description: 'View dashboard, inventory, orders, analytics', icon: Eye, color: 'text-neutral-ink' },
+  { value: 'SUPPLIER', label: 'Supplier', description: 'View own RFQs, POs, and products only', icon: Factory, color: 'text-cat-2' },
 ]
 
 const ROLE_BADGE: Record<string, string> = {
@@ -185,12 +185,12 @@ export function UsersClient({ users, suppliers }: Props) {
             <TableHead className="px-4 text-xs">Status</TableHead>
             <TableHead className="px-4 text-xs">2FA</TableHead>
             <TableHead className="px-4 text-xs">Last Login</TableHead>
-            <TableHead className="px-4 w-10" />
+            <TableHead className="px-4 w-10"><span className="sr-only">Actions</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {users.map((u) => (
-            <TableRow key={u.id} className={!u.active ? 'opacity-50' : ''}>
+            <TableRow key={u.id} className={!u.active ? 'bg-muted/50 text-muted-foreground' : ''}>
               <TableCell className="px-4 font-medium">{u.name}</TableCell>
               <TableCell className="px-4 text-muted-foreground">{u.email}</TableCell>
               <TableCell className="px-4">
@@ -214,7 +214,7 @@ export function UsersClient({ users, suppliers }: Props) {
                   <button type="button" onClick={() => openEdit(u)} className="text-muted-foreground hover:text-foreground" aria-label={`Edit ${u.email}`}>
                     <Pencil className="h-3.5 w-3.5" />
                   </button>
-                  <button type="button" onClick={() => openDelete(u)} className="text-destructive/80 hover:text-destructive" aria-label={`Delete ${u.email}`}>
+                  <button type="button" onClick={() => openDelete(u)} className="text-destructive hover:bg-danger-soft" aria-label={`Delete ${u.email}`}>
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 </div>

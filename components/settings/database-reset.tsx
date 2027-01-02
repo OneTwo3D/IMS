@@ -164,7 +164,8 @@ export function DatabaseReset() {
                 <div className="flex items-center justify-between gap-2">
                   <Label>Email confirmation code</Label>
                   <Button type="button" variant="outline" size="sm" onClick={() => void handleSendCode()} disabled={sendingCode || isPending}>
-                    {sendingCode ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Resend code'}
+                    {sendingCode && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {'Resend code'}
                   </Button>
                 </div>
                 <Input

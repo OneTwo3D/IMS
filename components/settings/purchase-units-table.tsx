@@ -142,12 +142,12 @@ export function PurchaseUnitsTable({ units }: Props) {
               <TableHead className="text-xs text-right">Conversion Factor</TableHead>
               <TableHead className="text-xs">Example</TableHead>
               <TableHead className="text-xs">Status</TableHead>
-              <TableHead className="w-16" />
+              <TableHead className="w-16"><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {[...active, ...inactive].map((u) => (
-              <TableRow key={u.id} className={!u.active ? 'opacity-50' : ''}>
+              <TableRow key={u.id} className={!u.active ? 'bg-muted/50 text-muted-foreground' : ''}>
                 <TableCell className="font-medium">{u.name}</TableCell>
                 <TableCell className="font-mono text-xs">{u.abbreviation}</TableCell>
                 <TableCell className="text-right font-mono text-xs">{u.conversionFactor}</TableCell>
@@ -165,10 +165,10 @@ export function PurchaseUnitsTable({ units }: Props) {
                 </TableCell>
                 <TableCell>
                   <div className="flex items-center gap-1 justify-end">
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(u)}>
+                    <Button aria-label={`Edit unit ${u.name}`} variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(u)}>
                       <Pencil className="h-3 w-3" />
                     </Button>
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => handleToggle(u)} disabled={isPending}>
+                    <Button aria-label={`${u.active ? 'Deactivate' : 'Reactivate'} unit ${u.name}`} variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => handleToggle(u)} disabled={isPending}>
                       {u.active ? <X className="h-3 w-3 text-muted-foreground" /> : <Check className="h-3 w-3 text-muted-foreground" />}
                     </Button>
                   </div>

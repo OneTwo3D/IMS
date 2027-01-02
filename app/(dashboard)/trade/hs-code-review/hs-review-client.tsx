@@ -201,7 +201,7 @@ export function HsReviewClient({ initialProposals }: Props) {
             <Button variant="outline" onClick={close} disabled={isPending}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={handleReject} disabled={isPending}>
+            <Button aria-label="Reject" variant="destructive" onClick={handleReject} disabled={isPending}>
               {isPending ? '…' : 'Reject'}
             </Button>
             <Button onClick={handleApprove} disabled={isPending}>

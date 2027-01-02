@@ -49,7 +49,7 @@ export default async function SupplierProductsPage() {
             <Table className="rounded-md border">
               <TableHeader className="bg-muted/50">
                 <TableRow>
-                  <TableHead className="px-4 w-10" />
+                  <TableHead className="px-4 w-10"><span className="sr-only">Image</span></TableHead>
                   <TableHead className="px-4 text-xs">Name</TableHead>
                   <TableHead className="px-4 text-xs">SKU</TableHead>
                   <TableHead className="px-4 text-xs">Your SKU</TableHead>

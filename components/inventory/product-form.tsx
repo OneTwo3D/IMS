@@ -488,7 +488,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
             ))}
           </Select>
           {!fields.countryOfOrigin && (
-            <p className="text-[11px] text-muted-foreground leading-tight">
+            <p className="text-xs text-muted-foreground leading-tight">
               Leave blank to send the default ({defaultCountryOfOriginLabel()}) to customs/WMS; set a
               country to declare the true origin.
             </p>

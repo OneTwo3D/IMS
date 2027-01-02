@@ -28,7 +28,7 @@ export default async function CustomerDetailPage({ params }: Props) {
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
-        <Link href="/sales/contacts" className="text-muted-foreground hover:text-foreground">
+        <Link aria-label="Back to customers" href="/sales/contacts" className="text-muted-foreground hover:text-foreground">
           <ChevronLeft className="h-4 w-4" />
         </Link>
         <h1 className="text-2xl font-semibold">{customer.fullName}</h1>

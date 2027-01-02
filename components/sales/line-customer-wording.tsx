@@ -15,7 +15,7 @@ export function LineCustomerWording({ language, text, lineText }: { language: st
     <>
       <button
         type="button"
-        className="ml-2 inline-flex items-center rounded-sm border border-input px-1 py-0 text-[10px] font-medium uppercase hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+        className="ml-2 inline-flex items-center rounded-sm border border-input px-1 py-0 text-xs font-medium uppercase hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         aria-label={label}

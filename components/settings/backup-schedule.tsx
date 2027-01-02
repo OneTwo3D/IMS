@@ -114,7 +114,7 @@ export function BackupScheduleSettings({ enabled, retentionDays, maxCount, autoU
         {saved && <span className="text-sm text-green-600 flex items-center gap-1"><Check className="h-3 w-3" />Saved</span>}
       </div>
       {error && <p className="text-sm text-red-600">{error}</p>}
-      {schedulerWarning && <p className="text-sm text-amber-700">{schedulerWarning}</p>}
+      {schedulerWarning && <p className="text-sm text-warning-ink">{schedulerWarning}</p>}
     </div>
   )
 }

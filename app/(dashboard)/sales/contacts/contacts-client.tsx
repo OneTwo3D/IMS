@@ -141,7 +141,7 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
             />
           </div>
           {error && <p className="text-destructive text-sm">{error}</p>}
-          {warning && <p role="alert" className="text-sm font-medium text-amber-700">{warning}</p>}
+          {warning && <p role="alert" className="text-sm font-medium text-warning-ink">{warning}</p>}
         </div>
         <DialogFooter>
           {warning ? <Button onClick={onClose}>Close</Button> : (<>
@@ -296,12 +296,12 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
                   {col.label}
                 </TableHead>
               ))}
-              <TableHead className="w-16" />
+              <TableHead className="w-16"><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {[...active, ...inactive].map((c) => (
-              <TableRow key={c.id} className={!c.active ? 'opacity-50' : ''}>
+              <TableRow key={c.id} className={!c.active ? 'bg-muted/50 text-muted-foreground' : ''}>
                 {visibleCols.map((col) => (
                   <TableCell
                     key={col.key}

@@ -318,7 +318,7 @@ function TaxRateFormDialog({
                       placeholder="0.00"
                       className="h-9 font-mono"
                     />
-                    <Button type="button" variant="ghost" size="sm" className="h-9 w-9 p-0" onClick={() => removeComponent(index)}>
+                    <Button aria-label={`Remove tax component ${component.name || index + 1}`} type="button" variant="ghost" size="sm" className="h-9 w-9 p-0" onClick={() => removeComponent(index)}>
                       <X className="h-4 w-4" />
                     </Button>
                     <div className="sm:col-span-3 grid grid-cols-1 sm:grid-cols-[1fr_auto_auto] gap-2">
@@ -404,12 +404,12 @@ export function TaxRatesTable({ taxRates, onChanged, drift, accountingConnected 
             <TableHead className="text-xs text-right">Rate</TableHead>
             {!allBoth && <TableHead className="text-xs">Applies To</TableHead>}
             <TableHead className="text-xs">Status</TableHead>
-            <TableHead className="w-16" />
+            <TableHead className="w-16"><span className="sr-only">Actions</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {rates.map((r) => (
-            <TableRow key={r.id} className={!r.active ? 'opacity-50' : ''}>
+            <TableRow key={r.id} className={!r.active ? 'bg-muted/50 text-muted-foreground' : ''}>
               <TableCell className="font-medium">
                 <span className="inline-flex flex-wrap items-center gap-1.5">
                   {r.name}
@@ -442,10 +442,10 @@ export function TaxRatesTable({ taxRates, onChanged, drift, accountingConnected 
               </TableCell>
               <TableCell>
                 <div className="flex items-center gap-1 justify-end">
-                  <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(r)} disabled={Boolean(r.replacedById)}>
+                  <Button aria-label={`Edit tax rate ${r.name}`} variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(r)} disabled={Boolean(r.replacedById)}>
                     <Pencil className="h-3 w-3" />
                   </Button>
-                  <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => handleToggle(r)} disabled={isPending || Boolean(r.replacedById)}>
+                  <Button aria-label={`${r.active ? 'Deactivate' : 'Reactivate'} tax rate ${r.name}`} variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => handleToggle(r)} disabled={isPending || Boolean(r.replacedById)}>
                     {r.active ? <X className="h-3 w-3 text-muted-foreground" /> : <Check className="h-3 w-3 text-muted-foreground" />}
                   </Button>
                 </div>

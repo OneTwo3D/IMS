@@ -60,7 +60,7 @@ const REFERENCE_URLS: Record<string, string> = {
 // StockFlowButton (exported)
 // ---------------------------------------------------------------------------
 
-export function StockFlowButton({ productId, iconOnly }: { productId: string; iconOnly?: boolean }) {
+export function StockFlowButton({ productId, iconOnly, productLabel }: { productId: string; iconOnly?: boolean; productLabel?: string }) {
   const [open, setOpen] = useState(false)
 
   return (
@@ -72,6 +72,7 @@ export function StockFlowButton({ productId, iconOnly }: { productId: string; ic
           size="icon"
           className="h-7 w-7 text-muted-foreground hover:text-foreground"
           title="Stock Flow"
+          aria-label={productLabel ? `Stock flow for ${productLabel}` : 'Stock flow'}
           onClick={() => setOpen(true)}
         >
           <ArrowRightLeft className="h-3.5 w-3.5" />

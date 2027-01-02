@@ -104,7 +104,7 @@ export function DataRetentionSetting({
               onChange={(e) => setValues((v) => ({ ...v, [f.stateKey]: e.target.value }))}
               className="h-9"
             />
-            <p className="text-[10px] text-muted-foreground leading-tight pt-1.5 pb-3">
+            <p className="text-xs text-muted-foreground leading-tight pt-1.5 pb-3">
               {f.hint}
               {evidenceHold && f.key === 'retention_webhook_events_months' && (
                 <span className="text-amber-700 dark:text-amber-500"> — one exception is in force, see below</span>

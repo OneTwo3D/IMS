@@ -75,7 +75,7 @@ export function LocationBuffer({ data, canEdit }: { data: LocationBuffers; canEd
             <div key={w.warehouseId} className="grid grid-cols-[minmax(0,1fr)_repeat(2,minmax(0,4.5rem))_minmax(0,6rem)] gap-2 py-1.5 items-center border-b border-border/50 last:border-0">
               <span className="truncate text-sm">
                 <span className="font-mono font-medium">{w.warehouseCode}</span>
-                {!w.syncsToStore && <span className="ml-2 text-[10px] text-muted-foreground" title="This warehouse does not sync stock to the store, so a buffer here changes nothing on the store.">not synced</span>}
+                {!w.syncsToStore && <span className="ml-2 text-xs text-muted-foreground" title="This warehouse does not sync stock to the store, so a buffer here changes nothing on the store.">not synced</span>}
               </span>
               <span className="font-mono text-right text-xs">{Number(w.onHand).toLocaleString('en-GB')}</span>
               <span className="font-mono text-right text-xs">{Number(w.available).toLocaleString('en-GB')}</span>
@@ -90,7 +90,7 @@ export function LocationBuffer({ data, canEdit }: { data: LocationBuffers; canEd
                   disabled={!canEdit || pending}
                   onChange={(e) => setValues((prev) => ({ ...prev, [w.warehouseId]: e.target.value }))}
                 />
-                {fieldErrors[w.warehouseId] && <p className="text-[10px] text-destructive mt-0.5">{fieldErrors[w.warehouseId]}</p>}
+                {fieldErrors[w.warehouseId] && <p className="text-xs text-destructive mt-0.5">{fieldErrors[w.warehouseId]}</p>}
               </div>
             </div>
           ))}

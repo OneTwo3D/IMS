@@ -122,7 +122,7 @@ function GdprDialog({ customer, clusterMembers: allMembers, resumeLists: pageLis
             />
           </div>
           {error && <p className="text-destructive text-sm">{error}</p>}
-          {warning && <p role="alert" className="text-sm font-medium text-amber-700">{warning}</p>}
+          {warning && <p role="alert" className="text-sm font-medium text-warning-ink">{warning}</p>}
         </div>
         <DialogFooter>
           {warning ? <Button onClick={onClose}>Close</Button> : (<>
@@ -186,7 +186,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
             )}
           </div>
           {customer.gdprAnonymisedAt && (
-            <div className="flex items-center gap-2 text-orange-600 bg-orange-50 rounded px-3 py-2 mb-3 text-xs font-medium">
+            <div className="flex items-center gap-2 text-warning-ink bg-warning-soft rounded px-3 py-2 mb-3 text-xs font-medium">
               <ShieldAlert className="h-4 w-4" />
               GDPR anonymised on {fmtDate(customer.gdprAnonymisedAt)}
             </div>

@@ -6,7 +6,7 @@ import { PackageOpen } from 'lucide-react'
  */
 export const PO_LINE_ROW_CLASS = 'max-sm:grid max-sm:grid-cols-3 max-sm:gap-x-3 max-sm:gap-y-2 max-sm:p-3'
 export const PO_LINE_CELL_CLASS =
-  'max-sm:block max-sm:p-0 max-sm:text-left max-sm:whitespace-normal max-sm:before:mb-0.5 max-sm:before:block max-sm:before:font-sans max-sm:before:text-[11px] max-sm:before:font-normal max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]'
+  'max-sm:block max-sm:p-0 max-sm:text-left max-sm:whitespace-normal max-sm:before:mb-0.5 max-sm:before:block max-sm:before:font-sans max-sm:before:text-xs max-sm:before:font-normal max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]'
 export const PO_LINE_FOOT_CLASS =
   'max-sm:block max-sm:[&_tr]:flex max-sm:[&_tr]:justify-between max-sm:[&_tr]:gap-3 max-sm:[&_td]:block max-sm:[&_td:empty]:hidden'
 

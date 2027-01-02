@@ -10,7 +10,10 @@ The look is the approved "Clear & calm" design (option D of the 2026 GUI options
 - A visible focus ring of at least 2 px on every interactive element. The global `:focus-visible` rule in `app/globals.css` provides a 3 px ring; do not remove it with `outline-none` unless you replace it with something equally visible.
 - Every input has a linked label (`<Label htmlFor>` or wrapping label). Icon-only buttons and links have an accessible name (`aria-label`).
 - Everything works from the keyboard. No mouse-only controls, no focus traps outside dialogs. Dialogs, menus and tabs use the Radix/Base UI patterns we already have; do not hand-roll them.
-- Targets are at least 24 by 24 px (prefer 36 to 44 px for primary controls).
+- Targets are at least 24 by 24 px (prefer 36 to 44 px for primary controls). `app/globals.css` gives a button that holds only an icon that minimum.
+- An accessible name for an icon-only control says what it does and to which record (`Delete warehouse Cambridge`). `tests/ui/icon-only-names.test.ts` fails on an unnamed one.
+- An empty table header cell gets a hidden word (`<span className="sr-only">Actions</span>`).
+- Text is 12 px (`text-xs`) or larger. Do not fade text with opacity to show that a record is inactive; use `text-muted-foreground`.
 - Never information by colour alone: a status is colour, icon and word together (`StatusBadge`).
 - Respect reduced motion (the base stylesheet already shortens animation when the user asks).
 - Works at 200% zoom and at 390 px width without horizontal scrolling of the page (tables may scroll inside a labelled region).
@@ -53,6 +56,7 @@ One colour means one thing everywhere. The meanings are defined once, in `lib/ui
 - A flag or other non-status chip ("Quote", "Expired", "Low stock"): `<ToneBadge tone="warning">Low stock</ToneBadge>` (`size="sm"` in tables, `icon` to replace the tone's icon; `title` and `data-*` pass through). A grouping tag: `<CategoryBadge tone="cat-3">`.
 - Header status pills: `<StatusPill tone="danger" count={n} href="..." />`.
 - Colours in tailwind classes come from the theme tokens in `app/globals.css` (`bg-background`, `text-muted-foreground`, `bg-primary`, `bg-danger-soft`, ...). Light and dark values are defined together there, and every pair used together is contrast-tested. If you add a token pair, add it to the test.
+- Status text uses the ink tokens (`text-success-ink`, `text-warning-ink`, `text-danger-ink`, `text-info-ink`). The old `text-green-600`-style classes (500 and 600) are pointed at the same inks in `app/globals.css`. A 700 or darker palette text colour needs a `dark:` partner or its own light background.
 - Decorative exemptions from the contrast test are explicit and commented in the test: hairline borders, the amber accent bar on a KPI card (always next to text), disabled controls.
 
 ## 5. Feedback, and small screens

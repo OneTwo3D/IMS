@@ -787,7 +787,7 @@ function TransferCard({
               <Table className="rounded-md border min-w-[400px]">
                 <TableHeader className="bg-muted/30">
                   <TableRow>
-                    <TableHead className="w-9 text-xs" />
+                    <TableHead className="w-9 text-xs"><span className="sr-only">Image</span></TableHead>
                     <TableHead className="text-xs">Product</TableHead>
                     <TableHead className="text-xs text-right w-16">Qty</TableHead>
                     <TableHead className="text-xs text-right w-16">Received</TableHead>
@@ -946,7 +946,7 @@ export function TransferList({
                 <TableHead className="text-xs">Status</TableHead>
                 <TableHead className="text-xs">Date</TableHead>
                 <TableHead className="text-xs">Actions</TableHead>
-                <TableHead className="w-8" />
+                <TableHead className="w-8"><span className="sr-only">Details</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

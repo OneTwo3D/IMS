@@ -77,7 +77,7 @@ export function FxRatesTable({ baseCurrency, rates, pushLog, health }: Props) {
                 </TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-1">
-                    <Button variant="ghost" size="sm" onClick={() => setEditing(r)} title="Set manual override">
+                    <Button variant="ghost" size="sm" onClick={() => setEditing(r)} title="Set manual override" aria-label={`Set manual override for ${r.toCurrency}`}>
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
                     {r.manualOverride && <ClearOverrideButton currency={r.toCurrency} />}

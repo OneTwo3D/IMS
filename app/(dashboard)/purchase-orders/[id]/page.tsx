@@ -126,7 +126,7 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
     // On a phone the order's next action is fixed to the bottom of the screen: the padding keeps it off the last card.
     <div className="space-y-4 max-sm:pb-20">
       <div className="flex items-center gap-2">
-        <Link href="/purchase-orders" className="text-muted-foreground hover:text-foreground">
+        <Link aria-label="Back to purchase orders" href="/purchase-orders" className="text-muted-foreground hover:text-foreground">
           <ChevronLeft className="h-4 w-4" />
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>

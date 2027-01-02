@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { usePathname } from 'next/navigation'
 import { ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -35,6 +35,7 @@ export function NavGroup({ label, icon: Icon, items, onNavigate }: NavGroupProps
   // overrides the active-derived default.
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
   const open = userOpen ?? isAnyChildActive
+  const panelId = useId()
 
   const parentClass = cn(
     'flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-base font-semibold transition-colors cursor-pointer select-none',
@@ -49,6 +50,7 @@ export function NavGroup({ label, icon: Icon, items, onNavigate }: NavGroupProps
         className={cn(parentClass, 'w-full')}
         onClick={() => setUserOpen(!open)}
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
       >
         <Icon aria-hidden="true" className="size-5 shrink-0" />
         <span className="truncate flex-1 text-left">{label}</span>
@@ -59,7 +61,7 @@ export function NavGroup({ label, icon: Icon, items, onNavigate }: NavGroupProps
       </button>
 
       {open && (
-        <div className="ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-border pl-3">
+        <div id={panelId} className="ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-border pl-3">
           {renderItems(items, isChildActive, onNavigate)}
         </div>
       )}
@@ -153,6 +155,7 @@ function CollapsibleSection({
   // containing the active route can still be collapsed.
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
   const open = userOpen ?? hasActiveLink
+  const panelId = useId()
   return (
     <div className="mt-2 first:mt-0">
       <button
@@ -164,14 +167,16 @@ function CollapsibleSection({
           hasActiveLink ? 'text-foreground' : 'text-muted-foreground',
         )}
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
       >
         <ChevronDown
+          aria-hidden="true"
           className={cn('h-3.5 w-3.5 shrink-0 transition-transform', open ? 'rotate-0' : '-rotate-90')}
         />
         <span className="truncate text-left">{heading}</span>
       </button>
       {open && (
-        <div className="mt-0.5 flex flex-col gap-0.5 pl-5">
+        <div id={panelId} className="mt-0.5 flex flex-col gap-0.5 pl-5">
           {links.map((link) => (
             <ChildLink key={link.href} link={link} isActive={isChildActive(link)} onNavigate={onNavigate} />
           ))}

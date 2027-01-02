@@ -149,14 +149,14 @@ function TreeRow({ node, depth, allCategories, isPending, withResult }: TreeRowP
                 }
               }}
             />
-            <Button size="icon" variant="ghost" className="h-7 w-7" disabled={isPending} onClick={() => withResult(async () => {
+            <Button aria-label={`Save the new name of ${node.name}`} size="icon" variant="ghost" className="h-7 w-7" disabled={isPending} onClick={() => withResult(async () => {
               const res = await renameCategory({ id: node.id, name: renameValue })
               if (res.ok) setEditing(false)
               return res
             })}>
               <Check className="h-3.5 w-3.5" />
             </Button>
-            <Button size="icon" variant="ghost" className="h-7 w-7" disabled={isPending} onClick={() => { setEditing(false); setRenameValue(node.name) }}>
+            <Button aria-label={`Cancel renaming ${node.name}`} size="icon" variant="ghost" className="h-7 w-7" disabled={isPending} onClick={() => { setEditing(false); setRenameValue(node.name) }}>
               <X className="h-3.5 w-3.5" />
             </Button>
           </div>
@@ -166,16 +166,16 @@ function TreeRow({ node, depth, allCategories, isPending, withResult }: TreeRowP
 
         {!editing && (
           <div className="flex items-center gap-0.5 opacity-70 hover:opacity-100">
-            <Button size="icon" variant="ghost" className="h-7 w-7" title="Add sub-category" disabled={isPending} onClick={() => setAddingChild(true)}>
+            <Button size="icon" variant="ghost" className="h-7 w-7" title="Add sub-category" aria-label={`Add a sub-category under ${node.name}`} disabled={isPending} onClick={() => setAddingChild(true)}>
               <Plus className="h-3.5 w-3.5" />
             </Button>
-            <Button size="icon" variant="ghost" className="h-7 w-7" title="Rename" disabled={isPending} onClick={() => { setRenameValue(node.name); setEditing(true) }}>
+            <Button size="icon" variant="ghost" className="h-7 w-7" title="Rename" aria-label={`Rename ${node.name}`} disabled={isPending} onClick={() => { setRenameValue(node.name); setEditing(true) }}>
               <Pencil className="h-3.5 w-3.5" />
             </Button>
-            <Button size="icon" variant="ghost" className="h-7 w-7" title="Move to different parent" disabled={isPending} onClick={() => setMoving(true)}>
+            <Button size="icon" variant="ghost" className="h-7 w-7" title="Move to different parent" aria-label={`Move ${node.name} to a different parent`} disabled={isPending} onClick={() => setMoving(true)}>
               <MoveRight className="h-3.5 w-3.5" />
             </Button>
-            <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive" title="Delete" disabled={isPending} onClick={() => setDeleting(true)}>
+            <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive" title="Delete" aria-label={`Delete ${node.name}`} disabled={isPending} onClick={() => setDeleting(true)}>
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
           </div>
@@ -204,14 +204,14 @@ function TreeRow({ node, depth, allCategories, isPending, withResult }: TreeRowP
               }
             }}
           />
-          <Button size="sm" disabled={isPending || childName.trim().length === 0} onClick={() => withResult(async () => {
+          <Button size="sm" aria-label={`Add the sub-category under ${node.name}`} disabled={isPending || childName.trim().length === 0} onClick={() => withResult(async () => {
             const res = await createCategory({ name: childName, parentId: node.id })
             if (res.ok) { setAddingChild(false); setChildName(''); setOpen(true) }
             return res
           })}>
             <Check className="h-3.5 w-3.5" />
           </Button>
-          <Button size="sm" variant="ghost" disabled={isPending} onClick={() => { setAddingChild(false); setChildName('') }}>
+          <Button size="sm" variant="ghost" aria-label="Cancel adding a sub-category" disabled={isPending} onClick={() => { setAddingChild(false); setChildName('') }}>
             <X className="h-3.5 w-3.5" />
           </Button>
         </div>
