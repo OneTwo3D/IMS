@@ -4,5 +4,6 @@
 - Captions that were 8 to 11 px are now 12 px on most screens.
 - Icon-only buttons and links have names that say what they do and to which record, table columns without a visible heading are named for screen readers, and small icon buttons are at least 24 by 24 px.
 - The sidebar's group buttons tell screen readers which list they open.
+- The Save and Cancel bar at the bottom of a long dialog is no longer see-through.
 
 Docs: docs/ui-guidelines.md updated; no operator steps change.
