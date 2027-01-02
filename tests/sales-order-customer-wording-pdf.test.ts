@@ -45,7 +45,7 @@ const ORDER = {
   billingAddress: null, shippingAddress: null, subtotalForeign: 100, shippingForeign: 0, shippingService: null, taxForeign: 20, taxRateName: 'VAT', taxRatePercent: 0.2, totalForeign: 120, totalBase: 120,
   taxBase: 20, discountAmount: 0, invoiceNumber: null, invoicedAt: null, paidAt: null, expectedDelivery: null, notes: null, createdAt: new Date('2026-11-18T10:00:00.000Z'),
   quoteValidUntil: new Date('2026-12-31T00:00:00.000Z'),
-  lines: [{ description: 'Widget', customerDescription: 'Bauteil', sku: 'W-1', qty: 2, unitPriceForeign: 50, discountAmount: 0, totalForeign: 100, taxForeign: 20, taxRate: { rate: 0.2 } }],
+  lines: [{ description: 'Widget', customerDescription: 'Bauteil', sku: 'W-1', wclcFeeKind: null, qty: 2, unitPriceForeign: 50, discountAmount: 0, totalForeign: 100, taxForeign: 20, taxRate: { rate: 0.2 } }],
 }
 function reset(tpl: Record<string, unknown> | null) { printed.length = 0; headerTitle = ''; template = tpl; templateTypesAsked.length = 0 }
 
