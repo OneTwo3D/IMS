@@ -213,3 +213,66 @@ test('a quotation is in the order\'s language with the language switch on, and a
   assert.doesNotMatch(german.html, /English (header|footer) note/)
   assert.deepEqual(german.attachments?.map((a) => a.filename), ['Quote-SO-TEST-1.pdf'])
 })
+
+// An import duty or customs fee of the order, as the shop words it.
+const FEE_TEXT = 'Duty & handling <EU>'
+const feeLine = (wclcFeeKind: string | null, extra: Record<string, unknown> = {}) => ({
+  id: 'fee1', description: FEE_TEXT, customerDescription: null, sku: null, wclcFeeKind, qty: 1, unitPriceForeign: 0, discountAmount: 0,
+  totalForeign: 0, taxForeign: 0, taxRate: null, ...extra,
+})
+const goodsLine = { description: 'Toolhead board', customerDescription: 'Werkzeugkopfplatine', sku: 'TB-1', wclcFeeKind: null, qty: 2, unitPriceForeign: 10, discountAmount: 0, totalForeign: 20, taxForeign: 4, taxRate: { rate: 0.2 } }
+const ITEM_CASES = CASES.filter(([name]) => /confirmation|dispatched|partial/.test(name))
+
+async function prepareWithFee(kind: string, overrides: Record<string, unknown>, fee: Record<string, unknown>, values: Record<string, string>, language: string | null) {
+  reset({ ...overrides, language, lines: [goodsLine, fee] }, values)
+  shipment.lines = [{ qty: 2, line: goodsLine }, { qty: 1, line: fee }]
+  const email = await prepare(kind)
+  return { html: email.html, text: email.text ?? '' }
+}
+
+test('a fee line with a known kind is named as on the invoice, in the order\'s language, in HTML and plain text; product lines are untouched', async () => {
+  const names: Record<string, [string, string, string]> = {
+    en: ['EU import duty', 'EU customs fee', 'Import duty'],
+    de: ['EU-Einfuhrzoll', 'EU-Zollgebühr', 'Einfuhrzoll'],
+    fr: ['Droits de douane de l\'UE', 'Frais de douane de l\'UE', 'Droits de douane'],
+    es: ['Derechos de importación de la UE', 'Tasa aduanera de la UE', 'Derechos de importación'],
+  }
+  const { escapeEmailHtml } = await import('@/lib/domain/shop-emails/layout')
+  for (const [language, expected] of Object.entries(names)) {
+    for (const [index, feeKind] of ['duty_flat', 'uhf', 'duty_fee'].entries()) {
+      for (const [name, kind, overrides] of ITEM_CASES) {
+        const { html, text } = await prepareWithFee(kind, overrides, feeLine(feeKind), on, language)
+        const label = `${language} ${feeKind} ${name}`
+        assert.ok(text.includes(`- 1 × ${expected[index]}\n`), label)
+        assert.ok(html.includes(`1 × ${escapeEmailHtml(expected[index])}</li>`), label)
+        assert.ok(!text.includes(FEE_TEXT), label)
+        assert.ok(text.indexOf('2 × Werkzeugkopfplatine (TB-1)') >= 0 && text.indexOf('(TB-1)') < text.indexOf(expected[index]), label)
+      }
+    }
+  }
+})
+
+test('a fee line with no kind, an unknown kind or an SKU keeps its own text, escaped in the HTML', async () => {
+  for (const values of [on, {}]) {
+    for (const fee of [feeLine(null), feeLine('brexit_fee'), feeLine('toString')]) {
+      for (const [name, kind, overrides] of ITEM_CASES) {
+        if (!('customer_language_enabled' in values) && /confirmation/.test(name)) continue // the plain English confirmation lists no items
+        const { html, text } = await prepareWithFee(kind, overrides, fee, values, 'de')
+        assert.ok(html.includes('1 × Duty &amp; handling &lt;EU&gt;'), name)
+        assert.ok(!html.includes(FEE_TEXT), name)
+        if (text) assert.ok(text.includes(`1 × ${FEE_TEXT}`), name)
+      }
+    }
+    const withSku = await prepareWithFee('SHIPMENT_DISPATCHED', {}, feeLine('uhf', { sku: 'FEE-1' }), values, 'de')
+    assert.ok(withSku.html.includes('Duty &amp; handling &lt;EU&gt; (FEE-1)'))
+  }
+})
+
+test('with the language switch off the dispatch and part-shipment e-mails name a fee in English', async () => {
+  for (const [name, kind, overrides] of ITEM_CASES.filter(([n]) => /dispatched|partial/.test(n))) {
+    const { html } = await prepareWithFee(kind, overrides, feeLine('uhf'), {}, 'de')
+    assert.ok(html.includes('1 × EU customs fee'), name)
+    assert.ok(html.includes('2 × Werkzeugkopfplatine (TB-1)'), name)
+    assert.ok(!html.includes('Duty &amp; handling'), name)
+  }
+})

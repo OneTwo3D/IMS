@@ -7,6 +7,7 @@ import type { Branding } from '@/lib/pdf'
 import { toIsoCountryCode } from '@/lib/countries'
 import { customerLineText } from '@/lib/domain/sales/line-wording'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import { feeNameKey } from '@/lib/domain/customer-documents/model'
 import { assertAllowedLink } from '@/lib/domain/shop-emails/layout'
 import { countryNameIn, resolveShopLanguage, translator, type ShopLanguage } from '@/lib/domain/shop-emails/locale'
 import { renderShopEmail, type EmailShop, type RenderedEmail } from '@/lib/domain/shop-emails/render'
@@ -101,8 +102,20 @@ export async function renderCustomerEmail<Kind extends EmailKind>(kind: Kind, la
   return { ...email, ...(attachments.length ? { attachments } : {}) }
 }
 
-export function itemsOf(lines: ReadonlyArray<{ description: string; customerDescription?: string | null; sku: string | null; qty: unknown }>): { name: string; quantity: string }[] {
-  return lines.map((line) => ({ name: `${customerLineText(line)}${line.sku ? ` (${line.sku})` : ''}`, quantity: String(Number(line.qty)) }))
+type EmailLine = { description: string; customerDescription?: string | null; sku: string | null; wclcFeeKind: string | null }
+
+/**
+ * What an e-mail calls an order line, in `language` (anything unsupported reads as English). A landed-cost fee with a known kind and no SKU is
+ * named after its kind, as on the invoice and credit note; every other line keeps its own wording and SKU.
+ */
+export function emailLineName(line: EmailLine, language: string | null | undefined): string {
+  const feeName = line.sku?.trim() ? undefined : feeNameKey(line.wclcFeeKind)
+  if (feeName) return translator(resolveShopLanguage(language))(feeName)
+  return `${customerLineText(line)}${line.sku ? ` (${line.sku})` : ''}`
+}
+
+export function itemsOf(lines: ReadonlyArray<EmailLine & { qty: unknown }>, language: string | null | undefined): { name: string; quantity: string }[] {
+  return lines.map((line) => ({ name: emailLineName(line, language), quantity: String(Number(line.qty)) }))
 }
 
 export function deliveryAddressOf(address: Record<string, string> | null): { deliveryAddress: string[]; deliveryCountry: string | null } {

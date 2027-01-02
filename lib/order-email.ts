@@ -25,7 +25,7 @@ import { formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { getTrackingUrl, UNIVERSAL_TRACKING_URL } from '@/lib/tracking'
 import { isCustomerLanguageEnabled } from '@/lib/domain/customer-email/language-switch'
-import { confirmationTotals, dayInZone, daysAfter, deliveryAddressOf, itemsOf, renderCustomerEmail } from '@/lib/localized-customer-email'
+import { confirmationTotals, dayInZone, daysAfter, deliveryAddressOf, emailLineName, itemsOf, renderCustomerEmail } from '@/lib/localized-customer-email'
 import { getCurrencyFormat, renderSalesOrderPdf, SALES_ORDER_PDF_LINE_SELECT, type SalesOrderPdfSource } from '@/lib/sales-order-pdf'
 import { EmailKindDisabledError } from '@/lib/email-kind-disabled'
 import { isStorefrontCustomerEmailEnabled } from '@/lib/domain/storefront-customer-email/switch'
@@ -183,7 +183,7 @@ async function buildSalesOrderConfirmationEmail(orderId: string): Promise<Prepar
       customerName: so.customerName,
       orderNumber: ref,
       currency: so.currency,
-      items: itemsOf(so.lines),
+      items: itemsOf(so.lines, so.language),
       totals: confirmationTotals(so),
       ...deliveryAddressOf(address),
       pdfAttached: true,
@@ -310,7 +310,7 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
       shippingService: true,
       createdAt: true,
       language: true,
-      lines: { select: { description: true, customerDescription: true, sku: true, qty: true } },
+      lines: { select: { description: true, customerDescription: true, sku: true, qty: true, wclcFeeKind: true } },
       shipments: {
         where: { status: 'SHIPPED' },
         select: { trackingNumber: true, shippingService: true },
@@ -343,13 +343,13 @@ async function buildDispatchEmail(orderId: string): Promise<PreparedEmail> {
     const email = await renderCustomerEmail('dispatched', so.language, {
       customerName: so.customerName,
       orderNumber: ref,
-      items: itemsOf(so.lines),
+      items: itemsOf(so.lines, so.language),
       tracking: parcelsOf(trackingEntries),
     }, branding)
     return { to: so.customerEmail, ...email, ...(storefront ? STOREFRONT_SINGLE_SEND : {}) }
   }
 
-  const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l)}${l.sku ? ` (${l.sku})` : ''}`)
+  const itemLines = so.lines.map((l) => `${Number(l.qty)} × ${emailLineName(l, 'en')}`)
   const trackingLines = trackingEntries.map((t) =>
     t.carrier ? `${t.carrier} — tracking number ${t.trackingNumber}` : `Tracking number ${t.trackingNumber}`)
 
@@ -436,7 +436,7 @@ async function buildStorefrontPartialShipmentEmail(orderId: string, shipmentId: 
   if (!so.customerEmail) throw new Error('No customer email address')
   const shipment = await db.shipment.findUnique({
     where: { id: shipmentId },
-    select: { orderId: true, status: true, trackingNumber: true, shippingService: true, shippedAt: true, lines: { select: { qty: true, line: { select: { description: true, customerDescription: true, sku: true } } } } },
+    select: { orderId: true, status: true, trackingNumber: true, shippingService: true, shippedAt: true, lines: { select: { qty: true, line: { select: { description: true, customerDescription: true, sku: true, wclcFeeKind: true } } } } },
   })
   if (!shipment || shipment.orderId !== orderId) throw new Error('Shipment not found on this order')
   if (shipment.status !== 'SHIPPED') throw new Error('Shipment has not been despatched; no partial-shipment e-mail is sent')
@@ -449,13 +449,13 @@ async function buildStorefrontPartialShipmentEmail(orderId: string, shipmentId: 
     const email = await renderCustomerEmail('part-shipment', so.language, {
       customerName: so.customerName,
       orderNumber: ref,
-      items: itemsOf(shipment.lines.map((l) => ({ ...l.line, qty: l.qty }))),
+      items: itemsOf(shipment.lines.map((l) => ({ ...l.line, qty: l.qty })), so.language),
       tracking: parcelsOf(entries),
     }, branding)
     return { to: so.customerEmail, ...email, ...STOREFRONT_SINGLE_SEND }
   }
   const { lines: trackingLines, cta } = trackingBlock(entries)
-  const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${customerLineText(l.line)}${l.line.sku ? ` (${l.line.sku})` : ''}`)
+  const itemLines = shipment.lines.map((l) => `${Number(l.qty)} × ${emailLineName(l.line, 'en')}`)
   const subject = `Part of your order ${ref} has been dispatched`
   const html = await renderEmailHtml(branding, {
     recipientName: so.customerName ?? 'Customer',
@@ -521,7 +521,7 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
         select: {
           customerName: true, customerEmail: true, orderNumber: true, externalOrderNumber: true, language: true, currency: true, accountingInvoiceId: true,
           _count: { select: { shoppingLinks: true } },
-          lines: { select: { id: true, description: true, customerDescription: true, sku: true } },
+          lines: { select: { id: true, description: true, customerDescription: true, sku: true, wclcFeeKind: true } },
         },
       },
     },
@@ -549,10 +549,11 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
     return ordered && line.lineKind === 'sale' ? [{ ...ordered, qty: line.qty }] : []
   })
   const returned = goods.filter((line) => Number(line.qty) > 0)
-  const items = itemsOf(returned)
+  const language = await isCustomerLanguageEnabled() ? so.language : 'en'
+  const items = itemsOf(returned, language)
   // Money back on a line with no quantity counted (a price-only refund): named without one, and once.
   const adjusted = goods.filter((line) => Number(line.qty) === 0 && !returned.some((other) => other.id === line.id))
-  const adjustedItems = [...new Set(itemsOf(adjusted).map((item) => item.name))]
+  const adjustedItems = [...new Set(itemsOf(adjusted, language).map((item) => item.name))]
 
   // The stored credit note, where the customer may see one and it is ready now; the e-mail never waits for it.
   // A credit note IMS makes itself is attached whenever it is stored; any other, only while documents are published to customers.
@@ -560,7 +561,6 @@ async function buildStorefrontRefundEmail(orderId: string, refundId: string): Pr
     ? await loadCurrentCreditNotePdf(orderId, refundId)
     : null
   const branding = await getBranding()
-  const language = await isCustomerLanguageEnabled() ? so.language : 'en'
   const email = await renderCustomerEmail('refund', language, {
     customerName: so.customerName,
     orderNumber: so.orderNumber ?? so.externalOrderNumber ?? orderId.slice(0, 8),

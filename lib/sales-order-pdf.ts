@@ -65,6 +65,8 @@ export type SalesOrderPdfSource = {
     /** The customer's own wording, printed instead of `description` (lib/domain/sales/line-wording.ts). */
     customerDescription?: string | null
     sku: string | null
+    /** For the e-mail the document goes with (a fee is named by its kind there); the document prints the line's text. */
+    wclcFeeKind: string | null
     qty: unknown
     unitPriceForeign: unknown
     discountAmount: unknown
@@ -78,6 +80,7 @@ export const SALES_ORDER_PDF_LINE_SELECT = {
   description: true,
   customerDescription: true,
   sku: true,
+  wclcFeeKind: true,
   qty: true,
   unitPriceForeign: true,
   discountAmount: true,

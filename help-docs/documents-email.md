@@ -243,10 +243,11 @@ When a sales invoice has been posted to the accounting system, IMS queues the in
 
 **Settings > Sales > Customer e-mail language** (`customer_language_enabled`, or `npm run settings:set`) is **off by default**. Turn it on only once the wording has been approved.
 
-- **Off** — every e-mail is in English, as before.
+- **Off** — every e-mail is in English, as before (apart from the import fee names below).
 - **On** — the order confirmation, invoice, dispatch, part-shipment and delivered e-mails (sent by hand or automatically, direct and storefront orders) are written in the language of the order: English, German, French or Spanish, and English when the order has none or another one. The quotation e-mail is too. Subject, dates, amounts, country names and a plain-text version follow. The layout is new.
 - **Logo** — the document logo (else the icon logo) from **Settings > Company** goes inside the e-mail as an inline image, on a white band above the heading; nothing is fetched from a server when the customer reads it. With no logo, or a file that cannot be read, the e-mail is sent without one.
 - **Template notes** — the header and footer notes of the document templates are **not** included, because they exist only as typed. The quotation e-mail always states, in the customer's language, that a quotation is not an order or an invoice.
+- **Import fee names** — in the dispatch, part-shipment, confirmation and refund e-mails that list items, an import duty or customs fee that the shop marked as such is named as on the IMS invoice ("EU import duty", "EU customs fee", "Import duty", or the same in the order's language), not by the shop's own text. This applies with the setting off too, in English. A fee the shop did not mark, and every other line, keeps its text.
 - **Invoice e-mail** — an unpaid invoice states a due date, 30 days after the invoice date; a paid one states that it is paid.
 - **Confirmation figures** — items, discount, delivery, VAT and store credit used are listed when they add up to the total; otherwise only the total is shown. Figures without VAT are labelled "excl. VAT". With store credit, VAT that is inside the prices is stated as the VAT of the order, not of the amount left to pay.
 - **Links** — only tracking pages of the listed carriers and the universal tracker are linked; a link to anywhere else is left out and the e-mail is still sent.
