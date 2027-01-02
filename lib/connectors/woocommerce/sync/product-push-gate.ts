@@ -40,3 +40,29 @@ export async function readWcProductPushDecision(reader: SettingReader = db as un
   const direction = await reader.setting.findUnique({ where: { key: 'wc_sync_product_direction' } })
   return decideWcProductPush(enabled?.value, direction?.value)
 }
+
+/** Shown to the operator when a manual product sync is refused. */
+export const WC_PRODUCT_IMPORT_DIRECTION_REFUSAL =
+  'Products are not imported from WooCommerce because the saved product sync direction is not WC to IMS or Both ways. '
+  + 'IMS is the product master, and an import would overwrite product details in IMS.'
+
+/**
+ * Whether the saved direction lets WooCommerce write IMS products: `from_wc`, `both` or unset (reads as `from_wc`), as the
+ * scheduled pull reads it. `enabled` is returned for the callers that also honour `wc_sync_product_enabled`.
+ */
+export async function readWcProductImportDecision(reader: SettingReader = db as unknown as SettingReader): Promise<{
+  enabled: string | null
+  direction: string | null
+  directionImports: boolean
+}> {
+  const [enabled, direction] = await Promise.all([
+    reader.setting.findUnique({ where: { key: 'wc_sync_product_enabled' } }),
+    reader.setting.findUnique({ where: { key: 'wc_sync_product_direction' } }),
+  ])
+  const value = direction?.value
+  return {
+    enabled: enabled?.value ?? null,
+    direction: value ?? null,
+    directionImports: !value || value === 'from_wc' || value === 'both',
+  }
+}

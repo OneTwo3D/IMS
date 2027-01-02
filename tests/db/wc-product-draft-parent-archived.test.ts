@@ -243,8 +243,9 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
     await db.setting.deleteMany({ where: { key: CONFLICTS } })
   })
 
-  /** The product webhook of the bound store, as the inbox processes it. */
-  async function deliver(payload: unknown) {
+  /** The product webhook of the bound store, as the inbox processes it. The import reads the shop's CURRENT product, by default what the body says. */
+  async function deliver(payload: unknown, shopNow: unknown = payload) {
+    store.products.set((payload as { id: number }).id, shopNow)
     await db.setting.upsert({ where: { key: 'wc_url' }, create: { key: 'wc_url', value: 'https://shop.example.com' }, update: { value: 'https://shop.example.com' } })
     const { processWcWebhookPayload } = await import('@/lib/connectors/woocommerce/webhooks')
     const response = await processWcWebhookPayload({ resource: 'products', topic: 'product.updated', payload, originAttestation: 'store:shop.example.com' })
@@ -266,8 +267,8 @@ test('a draft shop product and an archived IMS product', { skip }, async (t) => 
       assert.equal(await inbox(f.wcId), 1, 'published: reported')
       assert.equal(await switchOffJobs(f.parent.id), 1, 'published while Archived: switched off again')
 
-      // A late delivery of a draft state from before the publish drops nothing.
-      await deliver(f.shop(shopStatus))
+      // A late delivery of a draft state from before the publish drops nothing: the shop is read, and it says published.
+      await deliver(f.shop(shopStatus), changedNow(f.shop('publish')))
       assert.equal(await inbox(f.wcId), 1, 'late draft delivery')
 
       // Unpublished again since: the conflict goes.

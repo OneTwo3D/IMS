@@ -720,6 +720,8 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   const productPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const productSyncStartedByUserRef = useRef(false)
   const productSyncBusy = productSyncStarting || productSyncProgress?.status === 'running'
+  // The server reads the SAVED direction, so an unsaved change away from IMS → WC does not enable the button yet.
+  const productImportBlocked = s.wc_sync_product_direction === 'to_wc' || init.wc_sync_product_direction === 'to_wc'
 
   const [stockSyncProgress, setStockSyncProgress] = useState<WcStockSyncProgress | null>(null)
   const [stockSyncStarting, setStockSyncStarting] = useState(false)
@@ -1117,7 +1119,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   function confirmResetWcIdCache() {
     ask({
       title: 'Reset cached product IDs?',
-      description: <p>IMS forgets the WooCommerce product ID of every product and finds each one again by SKU on later syncs, which are slower. A stock push that is running stops. Nothing changes in WooCommerce.</p>,
+      description: <p>IMS forgets the WooCommerce product ID of every product. An ID is found again by SKU only when a later sync reaches that product: a stock push (if stock push is on) for the products it sends, and product sync for products that have changed in WooCommerce. Until then the product has no ID. A stock push that is running stops. Nothing changes in WooCommerce.</p>,
       confirmLabel: 'Reset IDs',
       destructive: true,
       run: handleResetWcIdCache,
@@ -1556,10 +1558,15 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     </label>
                   ))}
                 </div>
-                <Button size="sm" onClick={confirmProductSync} disabled={isPending || productSyncBusy}>
+                <Button size="sm" onClick={confirmProductSync} disabled={isPending || productSyncBusy || productImportBlocked}>
                   {productSyncBusy ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <RefreshCw className="h-3 w-3 mr-1" />}
                   Sync Products Now
                 </Button>
+                {productImportBlocked && (
+                  <p className="text-xs text-amber-600">
+                    Sync Products Now reads products from WooCommerce into IMS, so it is off while the direction is IMS → WC (IMS is the product master). To import, choose WC → IMS or Both ways and save the settings.
+                  </p>
+                )}
                 <LoadingProgress
                   active={productSyncBusy}
                   label="Syncing WooCommerce products..."
@@ -1645,7 +1652,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     variant="outline"
                     onClick={confirmResetWcIdCache}
                     disabled={isPending}
-                    title="Clear every cached WooCommerce product ID. Use after restoring a DB or manually editing WC settings — the next sync will re-resolve SKUs against the live store."
+                    title="Clear every cached WooCommerce product ID. Use after restoring a DB or manually editing WC settings. IDs come back only as a stock push or a product change reaches each product."
                   >
                     <Trash2 className="h-3 w-3 mr-1" />
                     Reset cached IDs

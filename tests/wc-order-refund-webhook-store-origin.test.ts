@@ -33,9 +33,9 @@ mock.module('@/lib/connectors/woocommerce/sync/webhook-verify', {
       signature === createHmac('sha256', WC_WEBHOOK_SECRET).update(body).digest('base64'),
   },
 })
-mock.module('@/lib/connectors/woocommerce/sync/product-sync', {
+mock.module('@/lib/connectors/woocommerce/sync/product-webhook-import', {
   namedExports: {
-    syncWcProductToIms: async (...args: unknown[]) => {
+    importWcProductForWebhook: async (...args: unknown[]) => {
       state.syncCalls.push(args)
       return state.syncResult
     },

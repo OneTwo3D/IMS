@@ -1306,6 +1306,8 @@ export async function triggerManualSync(type: 'orders' | 'products' | 'stock'): 
       return { success: true, result: toSerializableResult(result) }
     }
     if (type === 'products') {
+      const { readWcProductImportDecision, WC_PRODUCT_IMPORT_DIRECTION_REFUSAL } = await import('@/lib/connectors/woocommerce/sync/product-push-gate')
+      if (!(await readWcProductImportDecision()).directionImports) return { success: false, error: WC_PRODUCT_IMPORT_DIRECTION_REFUSAL }
       const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
       const result = await syncAllWcProducts({ mode: 'manual_reconcile' })
       return { success: true, result: toSerializableResult(result) }

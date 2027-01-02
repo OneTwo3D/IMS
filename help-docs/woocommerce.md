@@ -72,7 +72,9 @@ A burst of refusals after a store change is normal for a few minutes (the old st
 
 ## Buttons that ask first, and reading errors
 
-These buttons on **Integrations > WooCommerce** ask before they run: **Push Now** (exchange rates), generating a new webhook secret when one exists, **Re-import active orders**, **Sync Products Now** (it reads from the store into IMS and does not send IMS product data), **Push Stock Now** and **Reset cached IDs**.
+These buttons on **Integrations > WooCommerce** ask before they run: **Push Now** (exchange rates), generating a new webhook secret when one exists, **Re-import active orders**, **Sync Products Now** (it reads from the store into IMS and does not send IMS product data; it is switched off, and refused, while the saved product direction is *IMS to WC*), **Push Stock Now** and **Reset cached IDs**.
+
+**Reset cached IDs** makes IMS forget the WooCommerce product ID of every product. An ID is found again, by SKU, only when a later sync reaches the product: a stock push (with stock push on) for the products it sends, and the product sync for products that have changed in WooCommerce. A product that neither reaches stays without an ID.
 
 On the **Sync Log** tab, click an error (or reach it with Tab and press Enter) to read the whole text; **Copy error** copies it.
 
@@ -311,7 +313,7 @@ Webhooks deliver order changes to One Two Inventory in real-time, rather than wa
 4. Click **Setup Webhooks in WooCommerce** to auto-register the three required webhooks via the WC API:
    - `order.created` — imports new orders
    - `order.updated` — syncs status changes and refunds
-   - `product.updated` — syncs product changes into IMS, unless product sync is switched off or the direction excludes WooCommerce to IMS; with sync off or IMS as product master the delivery is acknowledged and not imported
+   - `product.updated` — syncs product changes into IMS, unless product sync is switched off or the direction excludes WooCommerce to IMS; with sync off or IMS as product master the delivery is acknowledged and not imported. The delivery only says which product changed: IMS reads that product from WooCommerce (for a variation, its parent with all its variations) and imports what it reads, exactly as the product sync does, because the delivered body can carry a shopper's currency and a different variation name. If the read fails the delivery is retried
 
 **Rotating the webhook secret.** Saving a new secret keeps the old one valid for **48 hours**, because every webhook already registered in WooCommerce keeps signing with the secret it was created with. After saving, click **Setup Webhooks in WooCommerce** again: it now also writes the new secret onto the existing webhooks (it no longer skips them), and once that has run nothing signs with the old secret. The helper plugin needs the new secret as well. After 48 hours only the current secret is accepted, so a webhook still signing with the old one is refused again.
 
