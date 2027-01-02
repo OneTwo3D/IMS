@@ -51,6 +51,7 @@ import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-war
 import { initialRestockWarehouseId, restockWarehouseOptions, resolveRestockWarehouseId } from '@/lib/domain/inventory/restock-warehouse-options'
 import { wmsUnsellableWriteOffAdvice } from '@/lib/domain/inventory/wms-unsellable-advice'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 
 type Props = {
   data: MintsoftDashboardData
@@ -135,16 +136,9 @@ function ReceiptReviewWarnings({ warnings }: { warnings: string[] }) {
       {warnings.map((warning) => {
         const blocking = RECEIPT_REVIEW_BLOCKING_WARNINGS.has(warning)
         return (
-          <span
-            key={warning}
-            className={
-              blocking
-                ? 'rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
-                : 'rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
-            }
-          >
+          <ToneBadge key={warning} tone={blocking ? 'danger' : 'warning'} size="sm" className="whitespace-normal">
             {RECEIPT_REVIEW_WARNING_LABELS[warning] ?? warning}
-          </span>
+          </ToneBadge>
         )
       })}
     </div>
@@ -901,7 +895,9 @@ export function MintsoftClient({ data, configured }: Props) {
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">{binding.lastStockSyncAt ?? 'Never'}</TableCell>
                   <TableCell className="text-xs">
-                    <span className="font-medium">{binding.lastStockSyncStatus ?? (binding.active ? 'Idle' : 'Inactive')}</span>
+                    {binding.lastStockSyncStatus
+                      ? <StatusBadge domain="wmsSyncJob" status={binding.lastStockSyncStatus} size="sm" />
+                      : <span className="font-medium">{binding.active ? 'Idle' : 'Inactive'}</span>}
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-1">
@@ -994,7 +990,7 @@ export function MintsoftClient({ data, configured }: Props) {
                 <TableRow key={job.id}>
                   <TableCell className="text-xs text-muted-foreground">{job.startedAt}</TableCell>
                   <TableCell>{job.warehouseCode ?? 'N/A'}</TableCell>
-                  <TableCell className="font-medium">{job.status}</TableCell>
+                  <TableCell><StatusBadge domain="wmsSyncJob" status={job.status} size="sm" /></TableCell>
                   <TableCell>{job.totalChecked}</TableCell>
                   <TableCell>{job.mismatched}</TableCell>
                   <TableCell>{job.errors}</TableCell>
@@ -1245,7 +1241,7 @@ export function MintsoftClient({ data, configured }: Props) {
                   <TableCell className="text-xs text-muted-foreground">{item.reason ?? '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{item.warehouseCode ?? 'Unmatched'}</TableCell>
                   <TableCell className="text-xs">
-                    <div className="font-medium">{item.status}</div>
+                    <StatusBadge domain="warehouseReturn" status={item.status} size="sm" />
                     <div className="text-muted-foreground">{item.receivedAt ?? item.updatedAt}</div>
                   </TableCell>
                   <TableCell className="text-right">
@@ -1502,13 +1498,13 @@ export function MintsoftClient({ data, configured }: Props) {
                 <option value="false">Disabled</option>
               </Select>
             </div>
-            {data.connection.connectionTest.status !== 'never' ? (
-              <p className={`md:col-span-2 text-xs ${data.connection.connectionTest.status === 'success' ? 'text-green-600' : 'text-destructive'}`}>
-                Last connection test: {data.connection.connectionTest.status === 'success' ? 'passed' : 'failed'}
+            {data.connection.connectionTest.status !== 'never' && (
+              <p className="md:col-span-2 text-xs text-muted-foreground">
+                Last connection test: <StatusBadge domain="connectionTest" status={data.connection.connectionTest.status} size="sm" />
                 {data.connection.connectionTest.testedAt ? ` at ${formatDateTime(data.connection.connectionTest.testedAt)}` : ''}
                 {data.connection.connectionTest.message ? ` — ${data.connection.connectionTest.message}` : ''}
               </p>
-            ) : null}
+            )}
           </div>
 
           <DialogFooter showCloseButton>

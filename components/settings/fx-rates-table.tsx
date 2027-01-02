@@ -143,10 +143,9 @@ function FetchRatesNowControl({ source }: { source: 'ecb' | 'aelia' }) {
 function SourceBadge({ source, manualOverride }: { source: string; manualOverride: boolean }) {
   if (manualOverride) {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 text-amber-900 px-2 py-0.5 text-xs font-medium dark:bg-amber-900/30 dark:text-amber-200">
-        <AlertTriangle className="h-3 w-3" />
+      <ToneBadge tone="warning" size="sm">
         Manual override
-      </span>
+      </ToneBadge>
     )
   }
   if (source === 'frankfurter') {

@@ -63,7 +63,7 @@ import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-contro
 import { ResolveReliefControl } from './resolve-relief-control'
 import { isJournalPayloadSyncType } from '@/lib/domain/accounting/journal-account-nets'
 import { offersOperatorLedgerCheck } from '@/lib/domain/accounting/operator-ledger-check-offer'
-import { StatusBadge } from '@/components/ui/status-badge'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 import { statusSpec } from '@/lib/ui/status'
 
 type AccountingAccount = { id: string; externalAccountId: string; code: string | null; name: string; type: string }
@@ -576,10 +576,9 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
           <div className="flex items-center justify-between">
             <h3 className="text-base font-semibold">Connection</h3>
             {connected && (
-              <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200">
-                <CheckCircle2 className="h-3 w-3" />
+              <ToneBadge tone="success" size="sm">
                 {tenantName || 'Connected'}
-              </span>
+              </ToneBadge>
             )}
           </div>
 
@@ -648,8 +647,8 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
             </p>
           )}
           {connectionTest.status !== 'never' && (
-            <p className={`text-xs ${connectionTest.status === 'success' ? 'text-green-600' : 'text-destructive'}`}>
-              Last connection test: {connectionTest.status === 'success' ? 'passed' : 'failed'}
+            <p className="text-xs text-muted-foreground">
+              Last connection test: <StatusBadge domain="connectionTest" status={connectionTest.status} size="sm" />
               {connectionTest.testedAt ? ` at ${formatDateTime(connectionTest.testedAt)}` : ''}
               {connectionTest.message ? ` — ${connectionTest.message}` : ''}
             </p>

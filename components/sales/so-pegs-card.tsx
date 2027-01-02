@@ -13,17 +13,20 @@ import {
   type PegCandidate, type SalesOrderPegRow,
 } from '@/app/actions/pegging'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 /** The "pegged" badge shown on a sales-order line that stock received on a purchase order is allocated to first. */
 export function PeggedBadge({ title }: { title?: string }) {
   return (
-    <span
-      className="ml-2 inline-flex items-center rounded-full bg-sky-100 px-2 py-0.5 text-xs font-medium text-sky-900 dark:bg-sky-900 dark:text-sky-100"
+    <ToneBadge
+      tone="info"
+      size="sm"
+      className="ml-2"
       title={title ?? 'Stock received on the pegged purchase order is allocated to this line first'}
       data-pegged
     >
       Pegged
-    </span>
+    </ToneBadge>
   )
 }
 

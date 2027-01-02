@@ -90,6 +90,8 @@ import {
   type RefundParkAllocationTarget,
   type RefundSyncParkRow,
 } from '@/app/actions/sync-exceptions'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
+import { statusSpec } from '@/lib/ui/status'
 
 type Props = {
   data: ExceptionInboxData
@@ -580,7 +582,11 @@ export function ExceptionsClient({ data }: Props) {
               {data.outboxFailures.map((row) => (
                 <TableRow key={row.id}>
                   <TableCell className="text-xs font-mono">{row.connector}/{row.operation}</TableCell>
-                  <TableCell className="text-xs">{row.unrecognisedStatus ? `Unrecognised: ${row.status}` : 'Permanent'}</TableCell>
+                  <TableCell>
+                    {row.unrecognisedStatus
+                      ? <ToneBadge tone="danger" size="sm">{`Unrecognised: ${row.status}`}</ToneBadge>
+                      : <StatusBadge domain="outbox" status="PERMANENT_FAILED" size="sm" />}
+                  </TableCell>
                   <TableCell className="text-xs">{row.attempts}</TableCell>
                   <TableCell className="text-xs text-muted-foreground max-w-[300px] truncate" title={row.lastError ?? ''}>{row.lastError ?? '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.updatedAt)}</TableCell>
@@ -732,7 +738,7 @@ export function ExceptionsClient({ data }: Props) {
                       {row.wcOrderId ? <span className="ml-2 text-[11px] text-muted-foreground font-mono">WC id {row.wcOrderId}</span> : null}
                     </TableCell>
                     <TableCell className="text-xs font-mono">{row.externalRefundId ?? '—'}</TableCell>
-                    <TableCell className="text-xs">{row.status}</TableCell>
+                    <TableCell><StatusBadge domain="shoppingSync" status={row.status} size="sm" /></TableCell>
                     <TableCell className="text-xs text-muted-foreground max-w-[320px] truncate" title={row.errorMessage ?? ''}>{row.errorMessage ?? '—'}</TableCell>
                     <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.createdAt)}</TableCell>
                     <TableCell className="text-right space-x-1 whitespace-nowrap">
@@ -966,7 +972,7 @@ export function ExceptionsClient({ data }: Props) {
                     <TableRow>
                       <TableCell><Link className="underline underline-offset-2" href={`/sales/${row.orderId}`}>{row.orderNumber ?? row.orderId}</Link></TableCell>
                       <TableCell className="text-xs font-mono">{row.externalRefundId ?? '—'}{row.creditNoteNumber ? ` (${row.creditNoteNumber})` : ''}</TableCell>
-                      <TableCell className="text-xs">{`${cn.creditNoteNumber ?? cn.creditNoteId}, ${cn.status}${cn.total !== null ? `, ${cn.total.toFixed(2)}` : ''}${cn.date ? `, ${cn.date}` : ''}`}</TableCell>
+                      <TableCell className="text-xs">{`${cn.creditNoteNumber ?? cn.creditNoteId}, ${statusSpec('ledgerCreditNote', cn.status).label}${cn.total !== null ? `, ${cn.total.toFixed(2)}` : ''}${cn.date ? `, ${cn.date}` : ''}`}</TableCell>
                       <TableCell className="text-right">
                         <Button type="button" variant="outline" size="sm" disabled={isPending} onClick={() => { setNotDuplicateReason(''); setNotDuplicateKey(notDuplicateKey === key ? null : key) }}>
                           <XCircle className="h-3 w-3 mr-1" />Not a duplicate
@@ -1457,7 +1463,7 @@ export function ExceptionsClient({ data }: Props) {
               {data.accountingFollowUpObligations.map((row) => (
                 <TableRow key={row.id}>
                   <TableCell className="text-xs">{row.connector}</TableCell>
-                  <TableCell className="text-xs">{row.type} <span className="text-muted-foreground">({row.status})</span></TableCell>
+                  <TableCell className="text-xs">{row.type} <StatusBadge domain="accountingSync" status={row.status} size="sm" /></TableCell>
                   <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}</TableCell>
                   <TableCell className="text-xs font-mono">{row.externalTransactionId ?? '—'}{row.standingLabel ? <span className="ml-1 text-amber-700 dark:text-amber-400" data-testid="backlog-standing">({row.standingLabel})</span> : null}</TableCell>
                   <TableCell className="text-xs">{row.owedSince ? new Date(row.owedSince).toLocaleString() : '—'}</TableCell>

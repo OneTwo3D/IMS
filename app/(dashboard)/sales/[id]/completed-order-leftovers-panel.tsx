@@ -13,6 +13,7 @@ import {
   releaseCompletedOrderLeftovers,
   type CompletedOrderLeftoversView,
 } from '@/app/actions/allocation'
+import { statusSpec } from '@/lib/ui/status'
 
 /**
  * Admin / Manager only, completed orders only, and only when there is something to release or discard. The caller decides who sees it; the
@@ -62,7 +63,7 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
           </p>
           {plan.blockedShipments.length > 0 && (
             <p className="text-muted-foreground">
-              {plan.blockedShipments.length} shipment(s) are in picking or packing ({plan.blockedShipments.map((row) => row.status).join(', ')}). They are never touched here: dispatch them, and the allocation behind them stays.
+              {plan.blockedShipments.length} shipment(s) are in picking or packing ({plan.blockedShipments.map((row) => statusSpec('shipment', row.status).label.toLowerCase()).join(', ')}). They are never touched here: dispatch them, and the allocation behind them stays.
             </p>
           )}
         </div>

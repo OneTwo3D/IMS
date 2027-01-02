@@ -21,6 +21,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { receivableBoundPrefix } from '@/lib/domain/sales/derived-figure-bound'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 // ---------------------------------------------------------------------------
 // Column definitions
@@ -213,9 +214,9 @@ export function ContactsClient({ initialCustomers, initialSearch = '', savedColu
               {c.fullName}
             </Link>
             {c.gdprAnonymisedAt && (
-              <span className="ml-2 inline-flex items-center gap-1 text-[10px] font-medium text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded">
-                <ShieldAlert className="h-3 w-3" />GDPR
-              </span>
+              <ToneBadge tone="warning" size="sm" icon={ShieldAlert} className="ml-2">
+                GDPR
+              </ToneBadge>
             )}
           </>
         )

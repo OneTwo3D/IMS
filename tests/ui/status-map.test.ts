@@ -61,6 +61,9 @@ test('the maps cover every status of the matching Prisma enums', async () => {
     ['warehouseReturn', e.WmsReturnsInboxStatus],
     ['email', e.EmailOutboxStatus],
     ['paymentMatch', e.XeroPaymentMatchStatus],
+    ['wmsSyncJob', e.WmsSyncJobStatus],
+    ['wmsMutation', e.WmsMutationOutcome],
+    ['returnStage', e.ReturnCaseStage],
   ]
   for (const [domain, enumObj] of pairs) {
     for (const status of Object.values(enumObj)) {

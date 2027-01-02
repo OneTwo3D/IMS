@@ -5,9 +5,13 @@ import {
 } from 'lucide-react'
 import type {
   AccountingSyncStatus, EmailOutboxStatus, ProductLifecycleStatus, ProductionOrderStatus, PurchaseOrderStatus,
-  ReturnExpectationStatus, SalesOrderStatus, ShipmentStatus, ShoppingSyncStatus, StockCountStatus, StockTransferStatus,
-  SupplierCreditNoteStatus, WmsAsnStatus, WmsOrderPushState, WmsReturnsInboxStatus, XeroPaymentMatchStatus,
+  ReturnCaseStage, ReturnExpectationStatus, SalesOrderStatus, ShipmentStatus, ShoppingSyncStatus, StockCountStatus, StockTransferStatus,
+  SupplierCreditNoteStatus, WmsAsnStatus, WmsMutationOutcome, WmsOrderPushState, WmsReturnsInboxStatus, WmsSyncJobStatus,
+  XeroPaymentMatchStatus,
 } from '@/app/generated/prisma/enums'
+import type { NegativeStockReportRow } from '@/lib/domain/inventory/stock-position-reports'
+import type { IntegrationOutboxStatus } from '@/lib/domain/integrations/outbox'
+import { STAGE_LABELS } from '@/lib/domain/returns/next-step'
 import { INVOICING_STATE_LABELS, type InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
 import type { FulfilmentTone } from '@/lib/domain/sales/fulfilment-summary'
 
@@ -270,6 +274,63 @@ const PAYMENT_MATCH = {
   FAILED: s('danger', XCircle, 'Failed, will retry'),
 } satisfies Record<XeroPaymentMatchStatus, StatusSpec>
 
+/** A warehouse sync run (stock, returns, products). */
+const WMS_SYNC_JOB = {
+  PENDING: s('neutral', Hourglass, 'Pending'),
+  RUNNING: s('info', Loader2, 'Running'),
+  SUCCEEDED: s('success', CheckCircle2, 'Succeeded'),
+  PARTIAL: s('warning', AlertTriangle, 'Partial'),
+  FAILED: s('danger', XCircle, 'Failed'),
+} satisfies Record<WmsSyncJobStatus, StatusSpec>
+
+/** Outcome of one change sent to, or received from, the warehouse system. */
+const WMS_MUTATION = {
+  SUCCEEDED: s('success', CheckCircle2, 'Succeeded'),
+  FAILED: s('danger', XCircle, 'Failed'),
+} satisfies Record<WmsMutationOutcome, StatusSpec>
+
+/** An integration outbox row. SHADOWED is a retired job that was never sent and needs nobody. */
+const OUTBOX = {
+  PENDING: s('neutral', Hourglass, 'Pending'),
+  PROCESSING: s('info', Loader2, 'Processing'),
+  SUCCEEDED: s('success', CheckCircle2, 'Succeeded'),
+  RETRYABLE_FAILED: s('warning', RotateCcw, 'Failed, will retry'),
+  PERMANENT_FAILED: s('danger', XCircle, 'Permanent'),
+  SHADOWED: s('neutral', CircleDashed, 'Not sent (held)'),
+} satisfies Record<IntegrationOutboxStatus, StatusSpec>
+
+/** A credit note as the accounting system reports it (connector text, not an enum). */
+const LEDGER_CREDIT_NOTE = {
+  DRAFT: s('neutral', FileEdit, 'Draft'),
+  SUBMITTED: s('warning', Send, 'Submitted'),
+  AUTHORISED: s('info', CheckCircle2, 'Authorised'),
+  PAID: s('success', CheckCircle2, 'Paid'),
+  VOIDED: s('neutral', Ban, 'Voided'),
+  DELETED: s('neutral', ArchiveX, 'Deleted'),
+  UNKNOWN: s('neutral', CircleDashed, 'Unknown'),
+} satisfies Record<string, StatusSpec>
+
+/** A row of the negative stock report (derived). */
+const NEGATIVE_STOCK = {
+  currently_negative: s('danger', XCircle, 'Currently negative'),
+  historical_negative: s('warning', AlertTriangle, 'Historical negative'),
+} satisfies Record<NegativeStockReportRow['status'], StatusSpec>
+
+/** Where a return case stands. The words are the return state texts; a closed case adds its outcome (stageLabel). */
+const RETURN_STAGE = {
+  TO_DECIDE: s('warning', Info, STAGE_LABELS.TO_DECIDE),
+  STOPPING: s('warning', PauseCircle, STAGE_LABELS.STOPPING),
+  WAITING_GOODS: s('info', Truck, STAGE_LABELS.WAITING_GOODS),
+  REFUND_DUE: s('warning', Undo2, STAGE_LABELS.REFUND_DUE),
+  CLOSED: s('neutral', CheckCircle2, STAGE_LABELS.CLOSED),
+} satisfies Record<ReturnCaseStage, StatusSpec>
+
+/** The stored result of the last "Test Connection" of an integration ('never' shows nothing). */
+const CONNECTION_TEST = {
+  success: s('success', CheckCircle2, 'Passed'),
+  failed: s('danger', XCircle, 'Failed'),
+} satisfies Record<'success' | 'failed', StatusSpec>
+
 /** Severity of an activity log entry. */
 const ACTIVITY_LEVEL = {
   INFO: s('info', Info, 'Info'),
@@ -301,6 +362,13 @@ export const STATUS_MAP = {
   warehouseReturn: WAREHOUSE_RETURN,
   email: EMAIL,
   paymentMatch: PAYMENT_MATCH,
+  wmsSyncJob: WMS_SYNC_JOB,
+  wmsMutation: WMS_MUTATION,
+  outbox: OUTBOX,
+  ledgerCreditNote: LEDGER_CREDIT_NOTE,
+  negativeStock: NEGATIVE_STOCK,
+  returnStage: RETURN_STAGE,
+  connectionTest: CONNECTION_TEST,
   activityLevel: ACTIVITY_LEVEL,
 } as const satisfies Record<string, Record<string, StatusSpec>>
 

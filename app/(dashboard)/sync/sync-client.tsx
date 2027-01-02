@@ -1120,8 +1120,8 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
             <p className="text-xs text-green-600 flex items-center gap-1"><Check className="h-3 w-3" />Connected to {wcUrl}</p>
           )}
           {shoppingCredentials.connectionTest.status !== 'never' && (
-            <p className={`text-xs ${shoppingCredentials.connectionTest.status === 'success' ? 'text-green-600' : 'text-destructive'}`}>
-              Last connection test: {shoppingCredentials.connectionTest.status === 'success' ? 'passed' : 'failed'}
+            <p className="text-xs text-muted-foreground">
+              Last connection test: <StatusBadge domain="connectionTest" status={shoppingCredentials.connectionTest.status} size="sm" />
               {shoppingCredentials.connectionTest.testedAt ? ` at ${formatDateTime(shoppingCredentials.connectionTest.testedAt)}` : ''}
               {shoppingCredentials.connectionTest.message ? ` — ${shoppingCredentials.connectionTest.message}` : ''}
             </p>

@@ -22,6 +22,7 @@ import {
   type WarehouseRow,
   type WarehouseInput,
 } from '@/app/actions/settings'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 type Props = { warehouses: WarehouseRow[]; showStoreSync?: boolean; onChanged?: () => void }
 
@@ -371,9 +372,9 @@ export function WarehousesTable({ warehouses: initial, showStoreSync = true, onC
               <TableCell className="text-sm">
                 {w.name}
                 {!w.availableForPurchaseOrders && (
-                  <span className="ml-2 rounded border border-amber-400 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300" title="Not available in purchase orders: cannot be a PO destination or a goods-receipt location">
+                  <ToneBadge tone="warning" size="sm" className="ml-2" title="Not available in purchase orders: cannot be a PO destination or a goods-receipt location">
                     Restricted
-                  </span>
+                  </ToneBadge>
                 )}
               </TableCell>
               <TableCell className="text-sm text-muted-foreground">{w.type}</TableCell>

@@ -1,4 +1,5 @@
 import type { ShopRefundBadgeView } from '@/app/actions/shop-refund-tasks'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 /**
  * "Refund to make in WooCommerce": IMS recorded a refund on this order and has written nothing to WooCommerce. A person pays the customer back
@@ -7,12 +8,14 @@ import type { ShopRefundBadgeView } from '@/app/actions/shop-refund-tasks'
 export function ShopRefundBadge({ view }: { view: ShopRefundBadgeView }) {
   const amounts = view.amounts.length > 0 ? ` (${view.amounts.join(', ')})` : ''
   return (
-    <span
-      className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-900 dark:text-amber-100"
+    <ToneBadge
+      tone="warning"
+      size="sm"
+      className="whitespace-normal"
       title="IMS recorded a refund on this order and wrote nothing to WooCommerce. Refund the customer in WooCommerce; when IMS imports it, it is parked for you to confirm it settles the credit note. See Sync > Exceptions."
       data-shop-refund-due
     >
       {`Refund to make in WooCommerce${view.count > 1 ? ` x${view.count}` : ''}${amounts}`}
-    </span>
+    </ToneBadge>
   )
 }

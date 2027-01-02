@@ -1,9 +1,9 @@
 import Link from 'next/link'
 import { getReturnCasesOf } from '@/app/actions/return-cases'
-import { Badge } from '@/components/ui/badge'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 
 /** The return cases of one order or one customer. Nothing is drawn where there is nothing to show or to do. */
 export async function ReturnCasesCard(props: { orderId: string } | { customerId: string }) {
@@ -21,8 +21,8 @@ export async function ReturnCasesCard(props: { orderId: string } | { customerId:
             {cases.map((found) => (
               <li key={found.id} className="flex flex-wrap items-center gap-x-3">
                 <Link href={`/sales/returns/${found.id}`} className="font-mono text-primary underline underline-offset-2">{found.number}</Link>
-                <span>{stageLabel(found.stage, found.outcome)}</span>
-                {found.lateReasons.length > 0 && <Badge variant="destructive" title={found.lateReasons.join('; ')}>Late</Badge>}
+                <StatusBadge domain="returnStage" status={found.stage} label={stageLabel(found.stage, found.outcome)} size="sm" />
+                {found.lateReasons.length > 0 && <ToneBadge tone="danger" size="sm" title={found.lateReasons.join('; ')}>Late</ToneBadge>}
                 <span className="text-muted-foreground">{nextStepLine(found.nextStep)}</span>
               </li>
             ))}

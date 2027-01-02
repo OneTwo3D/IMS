@@ -80,7 +80,7 @@ import { ClosedUnitsNotes, ShortClosingDialog, ShortCreditLinkDialog, ShortClosi
 import type { PoShortClosingRow, PoShortClosingView } from '@/app/actions/po-short-closing'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
-import { StatusBadge } from '@/components/ui/status-badge'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 import { TONE_CLASSES } from '@/lib/ui/status'
 
 type Warehouse = { id: string; code: string; name: string; availableForPurchaseOrders?: boolean; isDefault?: boolean }
@@ -2076,40 +2076,35 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       <div className="flex flex-wrap items-center gap-3">
         <StatusBadge domain="purchaseOrder" status={po.status} />
         {po.approvalState === 'AWAITING' && (
-          <span
-            className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200"
+          <ToneBadge
+            tone="warning"
             title="This order is at or above the approval threshold and cannot be sent to the supplier until an approver approves it."
           >
             Awaiting approval
-          </span>
+          </ToneBadge>
         )}
         {po.approvalState === 'APPROVED' && po.approvedAt && (
-          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 border-green-200">
+          <ToneBadge tone="success" className="whitespace-normal">
             Approved{po.approvedByName ? ` by ${po.approvedByName}` : ''} on {new Date(po.approvedAt).toLocaleDateString()}
-          </span>
+          </ToneBadge>
         )}
         {closedShort && (
-          <span
-            className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200"
+          <ToneBadge
+            tone="warning"
+            className="whitespace-normal"
             title="The unreceived balance was dropped. The goods received stay in stock at their cost."
           >
             Closed short: received {arrivedQtyTotal} of {orderedQtyTotal}
-          </span>
+          </ToneBadge>
         )}
         {po.isInvoiced && po.status !== 'INVOICED' && (
-          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border-purple-200">
-            Invoiced
-          </span>
+          <StatusBadge domain="purchaseOrder" status="INVOICED" />
         )}
         {po.isPartiallyReturned && po.status !== 'PARTIALLY_RETURNED' && (
-          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200">
-            Part. Returned
-          </span>
+          <StatusBadge domain="purchaseOrder" status="PARTIALLY_RETURNED" label="Part. Returned" />
         )}
         {po.isFullyReturned && po.status !== 'RETURNED' && (
-          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border-gray-200">
-            Returned
-          </span>
+          <StatusBadge domain="purchaseOrder" status="RETURNED" />
         )}
         <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
           {po.approvalState === 'AWAITING' && canApprove && !editing && (
@@ -2547,7 +2542,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       {asn.connectorLabel && <div className="font-sans font-normal text-muted-foreground">{asn.connectorLabel}</div>}
                     </TableCell>
                     <TableCell className="text-xs">
-                      <div className="font-medium">{asn.status}</div>
+                      <StatusBadge domain="wmsAsn" status={asn.status} size="sm" />
                       <div className="text-muted-foreground">
                         {asn.closedAt ? `Closed ${formatDateTime(asn.closedAt, { dateStyle: 'medium' })}` : 'Open'}
                       </div>
@@ -2657,7 +2652,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       {po.supplierQuote && line.supplierQuoteLine && (
                         <>
                           {line.supplierQuoteLine.requestedQty !== line.supplierQuoteLine.quotedQty && (
-                            <p className="mt-1 w-fit rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900 dark:bg-amber-950 dark:text-amber-200" data-testid="po-line-quote-qty">
+                            <p className="mt-1 w-fit rounded-md bg-warning-soft px-2 py-0.5 text-xs font-semibold text-warning-ink" data-testid="po-line-quote-qty">
                               Requested {line.supplierQuoteLine.requestedQty} → Quoted {line.supplierQuoteLine.quotedQty}
                             </p>
                           )}
@@ -2712,12 +2707,15 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     <TableCell className={`px-4 text-right tabular-nums font-mono text-xs font-medium ${PO_LINE_CELL_CLASS}`} data-label="Gross Cost (£)">
                       {baseMoney(line.grossUnitCostBase)}
                       {po.landedCostFloors.some((floor) => floor.lineId === line.id) && (
-                        <span
+                        <ToneBadge
+                          tone="warning"
+                          size="sm"
+                          hideIcon
                           title={po.landedCostFloors.find((floor) => floor.lineId === line.id)?.message}
-                          className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
+                          className="ml-1"
                         >
                           floored at 0
-                        </span>
+                        </ToneBadge>
                       )}
                     </TableCell>
                   )}
@@ -2732,9 +2730,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                   {showCosts && <TableCell className={`px-4 text-right tabular-nums font-mono text-xs ${PO_LINE_CELL_CLASS}`} data-label={`Total (${sym})`}>
                     {money(line.totalForeign)}
                     {line.taxRatePercent != null && po.taxRatePercent != null && Math.abs(line.taxRatePercent - po.taxRatePercent) > 0.0001 && (
-                      <span className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
+                      <ToneBadge tone="warning" size="sm" hideIcon className="ml-1">
                         {(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%
-                      </span>
+                      </ToneBadge>
                     )}
                   </TableCell>}
                   <TableCell className={`px-4 text-right tabular-nums text-green-700 dark:text-green-400 ${PO_LINE_CELL_CLASS}`} data-label="Received">{line.qtyArrived > 0 ? line.qtyArrived : '—'}</TableCell>
@@ -3079,13 +3077,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                            this way would be the one nobody could see, since the badge above only
                            renders for a bill IMS believes is paid. The undecided case is the one that
                            used to read as an ordinary unpaid bill with nothing to look at. */
-                        <span
-                          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium border-red-200 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800"
-                          title={inv.settlement.detail}
-                        >
-                          <AlertTriangle className="h-3 w-3" />
+                        <ToneBadge tone="danger" size="sm" icon={AlertTriangle} title={inv.settlement.detail}>
                           {inv.settlement.status === 'LEDGER_UNMATCHED' ? 'PAID IN LEDGER ONLY' : 'LEDGER OUTCOME UNKNOWN'}
-                        </span>
+                        </ToneBadge>
                       )}
                     </div>
                     <div className="flex items-center gap-3 text-xs text-muted-foreground">

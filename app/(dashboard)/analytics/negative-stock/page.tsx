@@ -13,6 +13,7 @@ import {
 } from '../_components/stock-position-report'
 import { ProductLink } from '@/components/inventory/product-link'
 import { requireStockPositionReportAccess } from '@/lib/security/stock-position-access'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 export const metadata: Metadata = { title: 'Negative Stock' }
 
@@ -65,7 +66,7 @@ export default async function NegativeStockPage({ searchParams }: { searchParams
     },
     { key: 'warehouse', label: 'Warehouse', render: (row) => <span className="font-medium">{row.warehouseCode}</span> },
     { key: 'category', label: 'Category', render: (row) => row.categoryName ?? 'Uncategorised' },
-    { key: 'status', label: 'Status', render: (row) => row.status.replace('_', ' ') },
+    { key: 'status', label: 'Status', render: (row) => <StatusBadge domain="negativeStock" status={row.status} size="sm" /> },
     { key: 'currentQty', label: 'Current qty', align: 'right', render: (row) => `${row.currentQty} ${row.stockUnit}` },
     { key: 'minimumQty', label: 'Minimum qty', align: 'right', render: (row) => row.minimumQty, footer: report.totals.minimumQty },
     { key: 'firstNegativeAt', label: 'First negative', render: (row) => row.firstNegativeAt?.slice(0, 10) ?? 'Current only' },

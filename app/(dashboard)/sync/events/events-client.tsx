@@ -6,7 +6,6 @@ import { ArrowDownToLine, ArrowLeft, ArrowUpFromLine, ChevronDown, ChevronRight,
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Card } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import {
   Table,
@@ -23,6 +22,7 @@ import {
   type WmsMutationEventPage,
   type WmsMutationEventRow,
 } from '@/app/actions/wms-mutation-events'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Props = {
   initial: WmsMutationEventPage
@@ -234,7 +234,7 @@ function EventRow({
           <div className="text-xs text-muted-foreground">{row.connector}{row.triggeredBy ? ` · ${row.triggeredBy}` : ''}</div>
         </TableCell>
         <TableCell className="align-top">
-          <Badge variant={row.outcome === 'SUCCEEDED' ? 'secondary' : 'destructive'}>{row.outcome}</Badge>
+          <StatusBadge domain="wmsMutation" status={row.outcome} size="sm" />
         </TableCell>
         <TableCell className="align-top text-sm">{row.summary}</TableCell>
         <TableCell className="align-top text-xs text-muted-foreground">

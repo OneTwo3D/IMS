@@ -27,6 +27,7 @@ import { formatMoney } from '@/lib/utils'
 import { formatReportMoney, reportMoneyCurrency } from '@/lib/ui/report-money'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
 import { WITHHELD_CELL_TEXT, MEASURED_ZERO_CELL_TEXT, WITHHELD_HEADING_SUFFIX } from '@/lib/analytics/withheld-figure-cell'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 
 type Tab = 'products' | 'received' | 'bills' | 'aging' | 'details'
 type FilterRule = { id: string; field: string; operator: string; value: string }
@@ -345,19 +346,19 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
     if (tabKey === 'received') {
       if (key === 'productName') return <ProductLink productId={row.productId} sku={row.sku} name={row.productName} />
       if (key === 'poReference') return <Link href={`/purchase-orders/${row.poId}`} className="hover:underline font-mono text-xs">{row.poReference}</Link>
-      if (key === 'status') return <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium bg-green-100 text-green-800 border-green-200">{v}</span>
+      if (key === 'status') return <StatusBadge domain="purchaseOrder" status={v} size="sm" />
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'landedUnitCostBase') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{v > 0 ? fmtBase(v) : '—'}</span>
       if (key === 'unitCostBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       // Marked here as well as in its own column, which a saved view may not show.
-      if (key === 'qtyReceived') return <span className="tabular-nums text-xs font-medium">{v}{row.qtyReplacement > 0 && <span className="ml-1 inline-flex rounded-full border px-1.5 text-[10px] font-medium bg-blue-100 text-blue-800 border-blue-200" title="Free replacement for returned goods: not counted in the amount">{row.qtyReplacement >= v ? 'Replacement' : `${row.qtyReplacement} replacement`}</span>}</span>
+      if (key === 'qtyReceived') return <span className="tabular-nums text-xs font-medium">{v}{row.qtyReplacement > 0 && <ToneBadge tone="info" size="sm" className="ml-1" title="Free replacement for returned goods: not counted in the amount">{row.qtyReplacement >= v ? 'Replacement' : `${row.qtyReplacement} replacement`}</ToneBadge>}</span>
       if (key === 'qtyReplacement') return <span className="tabular-nums text-xs">{v > 0 ? v : '—'}</span>
       if (key === 'receivedAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
     }
     if (tabKey === 'bills') {
       if (key === 'productName') return <ProductLink productId={row.productId} sku={row.sku} name={row.productName} />
       if (key === 'poReference') return <Link href={`/purchase-orders/${row.poId}`} className="hover:underline font-mono text-xs">{row.poReference}</Link>
-      if (key === 'status') return <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium bg-muted">{v}</span>
+      if (key === 'status') return <StatusBadge domain="purchaseOrder" status={v} size="sm" />
       if (key === 'totalForeign') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{fmtForeign(v, row.currency)}</span>
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'invoiceDate') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
@@ -397,7 +398,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
     if (tabKey === 'details') {
       if (key === 'productName') return <ProductLink productId={row.lineProductId} sku={row.sku} name={row.productName} />
       if (key === 'reference') return <Link href={`/purchase-orders/${row.poId}`} className="hover:underline font-mono text-xs">{row.reference}</Link>
-      if (key === 'status') return <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium bg-muted">{v}</span>
+      if (key === 'status') return <StatusBadge domain="purchaseOrder" status={v} size="sm" />
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'unitCostForeign' || key === 'totalForeign') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{fmtForeign(v, row.currency)}</span>
       if (key === 'qty') return <span className="tabular-nums text-xs">{v}</span>

@@ -20,7 +20,7 @@ import { ChevronRight, Search, Settings2, Filter, ArrowUp, ArrowDown, ArrowUpDow
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatCalendarDate } from '@/lib/format-datetime'
 import { formatMoney } from '@/lib/utils'
-import { StatusBadge } from '@/components/ui/status-badge'
+import { StatusBadge, CategoryBadge, ToneBadge } from '@/components/ui/status-badge'
 import { statusSpec } from '@/lib/ui/status'
 
 function timeAgo(iso: string): string {
@@ -230,9 +230,9 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
             </Link>
             {po.archived && <ArchivedBadge />}
             {po.type === 'FREIGHT' && (
-              <span className="ml-1.5 inline-flex items-center rounded px-1 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">
+              <CategoryBadge tone="cat-2" size="sm" className="ml-1.5">
                 LC
-              </span>
+              </CategoryBadge>
             )}
           </TableCell>
         )
@@ -244,24 +244,18 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
             <div className="flex flex-wrap gap-1">
               <StatusBadge domain="purchaseOrder" status={po.status} size="sm" />
               {po.approvalState === 'AWAITING' && (
-                <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200">
+                <ToneBadge tone="warning" size="sm">
                   Awaiting approval
-                </span>
+                </ToneBadge>
               )}
               {po.isInvoiced && po.status !== 'INVOICED' && (
-                <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border-purple-200">
-                  Invoiced
-                </span>
+                <StatusBadge domain="purchaseOrder" status="INVOICED" size="sm" />
               )}
               {po.isPartiallyReturned && po.status !== 'PARTIALLY_RETURNED' && (
-                <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200">
-                  Part. Returned
-                </span>
+                <StatusBadge domain="purchaseOrder" status="PARTIALLY_RETURNED" label="Part. Returned" size="sm" />
               )}
               {po.isFullyReturned && po.status !== 'RETURNED' && (
-                <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border-gray-200">
-                  Returned
-                </span>
+                <StatusBadge domain="purchaseOrder" status="RETURNED" size="sm" />
               )}
             </div>
           </TableCell>
@@ -285,7 +279,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
         return (
           <TableCell key={key} className="text-xs">
             {po.type === 'FREIGHT'
-              ? <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">Freight/LC</span>
+              ? <CategoryBadge tone="cat-2" size="sm">Freight/LC</CategoryBadge>
               : <span className="text-muted-foreground">Goods</span>}
           </TableCell>
         )

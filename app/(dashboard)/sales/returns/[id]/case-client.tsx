@@ -15,7 +15,6 @@ import { GoodsCards } from '@/components/returns/goods-cards'
 import { RefundSection } from '@/components/returns/refund-section'
 import type { CaseRun } from '@/components/returns/run'
 import { StopCard } from '@/components/returns/stop-card'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -29,6 +28,7 @@ import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 import type { CaseGoodsIn } from '@/lib/domain/returns/goods-in-view'
 import { KIND_LABELS, SOURCE_LABELS, STAGE_LABELS, nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
 import { ProductIdentity } from '@/components/inventory/product-identity'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 
 const EVENT_TEXT: Record<string, string> = {
   opened: 'Case opened',
@@ -161,8 +161,8 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="font-mono text-2xl font-semibold">{view.number}</h1>
-          <Badge variant="outline">{stageLabel(view.stage, view.outcome)}</Badge>
-          {view.lateReasons.length > 0 && <Badge variant="destructive">Late</Badge>}
+          <StatusBadge domain="returnStage" status={view.stage} label={stageLabel(view.stage, view.outcome)} />
+          {view.lateReasons.length > 0 && <ToneBadge tone="danger">Late</ToneBadge>}
         </div>
         <p className="text-sm text-muted-foreground">
           {KIND_LABELS[view.kind]} - {SOURCE_LABELS[view.source]} - order{' '}

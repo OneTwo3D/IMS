@@ -25,7 +25,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { countryName } from '@/lib/countries'
 import { SoBulkActionBar } from '@/components/sales/so-bulk-actions'
-import { StatusBadge } from '@/components/ui/status-badge'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 import { STATUS_MAP, statusSpec } from '@/lib/ui/status'
 import { AwaitingPaymentBadge } from '@/components/sales/awaiting-payment-badge'
 
@@ -102,13 +102,13 @@ function FulfilmentChip({ so }: { so: SoRow }) {
 function QuoteBadges({ so }: { so: SoRow }) {
   return (
     <>
-      <span className="inline-flex items-center rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-200" title={so.quoteValidUntil ? `Valid until ${so.quoteValidUntil}` : undefined}>
+      <ToneBadge tone="info" size="sm" title={so.quoteValidUntil ? `Valid until ${so.quoteValidUntil}` : undefined}>
         Quote
-      </span>
+      </ToneBadge>
       {so.quoteExpired && (
-        <span className="inline-flex items-center rounded-full border border-red-300 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" title={`Expired on ${so.quoteValidUntil}`}>
+        <ToneBadge tone="danger" size="sm" title={`Expired on ${so.quoteValidUntil}`}>
           Expired
-        </span>
+        </ToneBadge>
       )}
     </>
   )

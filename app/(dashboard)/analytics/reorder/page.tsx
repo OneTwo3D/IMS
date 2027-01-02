@@ -37,6 +37,7 @@ import {
   type StockPositionRowGroup,
   type StockPositionFilterValues,
 } from '../_components/stock-position-report'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 export const metadata: Metadata = { title: 'Reorder Planning' }
 
@@ -97,9 +98,9 @@ const MUTED_DASH = '\u2014'
 function LatePoBadge({ row }: { row: ReorderReportRow }) {
   if (Number(row.lateInboundQty) <= 0) return null
   return (
-    <span className="mt-0.5 block w-fit rounded border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800" title="Open PO quantity past its expected delivery date. Not counted in the dates here until it is received or re-dated.">
+    <ToneBadge tone="warning" size="sm" className="mt-0.5 flex whitespace-normal" title="Open PO quantity past its expected delivery date. Not counted in the dates here until it is received or re-dated.">
       Late PO: {row.lateInboundQty} due {row.lateInboundDueDate}
-    </span>
+    </ToneBadge>
   )
 }
 
@@ -125,7 +126,7 @@ function LatestPoDateText({ row }: { row: ReorderReportRow }) {
     <span className={row.latestPoOverdue ? 'font-medium text-red-700' : undefined}>
       {row.latestPoDate}
       {row.latestPoOverdue ? (
-        <span className="ml-1.5 inline-flex items-center rounded border border-red-200 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-800">Overdue</span>
+        <ToneBadge tone="danger" size="sm" className="ml-1.5">Overdue</ToneBadge>
       ) : null}
     </span>
   )
@@ -230,7 +231,7 @@ async function ReorderReport({ searchParams }: { searchParams: Promise<SearchPar
       render: (row) => <ProductLink productId={row.productId} sku={row.sku} name={row.productName} />,
       footer: 'Totals',
     },
-    { key: 'supplier', label: 'Supplier / source', render: (row) => row.supplierName == null ? <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-800" title="No supplier is set, so a draft PO cannot be raised for this row">Unassigned</span> : row.productType === 'BOM' ? row.supplierName : <ReorderSupplierSelect productId={row.productId} sku={row.sku} defaultSupplierId={row.supplierId} defaultSupplierName={row.supplierName} options={row.supplierOptions} /> },
+    { key: 'supplier', label: 'Supplier / source', render: (row) => row.supplierName == null ? <ToneBadge tone="warning" size="sm" title="No supplier is set, so a draft PO cannot be raised for this row">Unassigned</ToneBadge> : row.productType === 'BOM' ? row.supplierName : <ReorderSupplierSelect productId={row.productId} sku={row.sku} defaultSupplierId={row.supplierId} defaultSupplierName={row.supplierName} options={row.supplierOptions} /> },
     { key: 'neededFor', label: 'Needed for', render: (row) => row.neededFor.join(', ') },
     { key: 'category', label: 'Category', render: (row) => row.categoryName ?? 'Uncategorised' },
     { key: 'abcClass', label: 'ABC', render: (row) => <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-bold ${ABC_BADGE[row.abcClass]}`}>{row.abcClass}</span> },
@@ -250,7 +251,7 @@ async function ReorderReport({ searchParams }: { searchParams: Promise<SearchPar
           title={`This warehouse overrides the product value for: ${row.thresholdOverrides.map((f) => THRESHOLD_FIELD_LABELS[f]).join(', ')}. Safety stock ${row.safetyStockQty}, reorder quantity ${row.configuredReorderQty}.`}
         >
           {row.reorderPoint}
-          <span className="ml-1 rounded bg-sky-100 px-1 py-0.5 text-[10px] font-semibold text-sky-800">Override</span>
+          <ToneBadge tone="info" size="sm" className="ml-1">Override</ToneBadge>
         </span>
       ) : row.reorderPoint,
     },

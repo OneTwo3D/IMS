@@ -6,7 +6,6 @@ import { useRouter } from 'next/navigation'
 import { Columns3, Plus } from 'lucide-react'
 import { caseDay, caseMoneyText } from '@/components/returns/format'
 import { useTimeZone } from '@/components/providers/timezone-provider'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -23,6 +22,7 @@ import {
 } from '@/lib/domain/returns/next-step'
 import { useSavedColumns } from '@/lib/react/use-saved-columns'
 import { parseColumnList, SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
+import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 
 const COLUMNS = [
   { key: 'number', label: 'RMA no.' },
@@ -95,7 +95,7 @@ export function ReturnsListClient({ list, filters, reasons, canOpen, savedColumn
       case 'customer': return row.customerName ?? '-'
       case 'order': return <Link href={`/sales/${row.orderId}`} className="font-mono underline-offset-2 hover:underline">{row.orderNumber}</Link>
       case 'items': return row.items || '-'
-      case 'stage': return <Badge variant="outline">{stageLabel(row.stage, row.outcome)}</Badge>
+      case 'stage': return <StatusBadge domain="returnStage" status={row.stage} label={stageLabel(row.stage, row.outcome)} size="sm" />
       case 'next': return nextStepLine(row.nextStep)
       case 'amount': return amountText(row)
       case 'age': return `${row.ageDays} d`
@@ -104,7 +104,7 @@ export function ReturnsListClient({ list, filters, reasons, canOpen, savedColumn
     }
   }
   const late = (row: ReturnCaseListRow) => row.lateReasons.length > 0 && (
-    <Badge variant="destructive" title={row.lateReasons.join('; ')}>Late</Badge>
+    <ToneBadge tone="danger" size="sm" title={row.lateReasons.join('; ')}>Late</ToneBadge>
   )
 
   const filterSelect = (id: string, label: string, value: string, options: Array<[string, string]>, patch: (value: string) => Partial<ReturnCaseListFilters>) => (

@@ -24,6 +24,7 @@ import {
   type StockPositionColumn,
   type StockPositionFilterValues,
 } from '../_components/stock-position-report'
+import { ToneBadge } from '@/components/ui/status-badge'
 
 export const metadata: Metadata = { title: 'Slow Stock' }
 
@@ -86,7 +87,7 @@ export default async function SlowStockPage({ searchParams }: { searchParams: Pr
     { key: 'warehouse', label: 'Warehouse', render: (row) => (
       <span className="font-medium">
         {row.warehouseCode}
-        {row.quarantineQty && <span className="ml-1 rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300" title="Units in a quarantine warehouse: unsellable returns awaiting review">Quarantine {row.quarantineQty}</span>}
+        {row.quarantineQty && <ToneBadge tone="warning" size="sm" className="ml-1" title="Units in a quarantine warehouse: unsellable returns awaiting review">Quarantine {row.quarantineQty}</ToneBadge>}
       </span>
     ) },
     { key: 'category', label: 'Category', render: (row) => row.categoryName ?? 'Uncategorised' },
