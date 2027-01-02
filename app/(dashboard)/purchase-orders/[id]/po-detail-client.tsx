@@ -290,7 +290,7 @@ function ReturnDialog({
             <p className="text-xs text-muted-foreground">Some units on this order were booked in by the stock sync. They cannot be returned here yet, so fewer may be returnable than were received.</p>
           )}
           <div className="rounded-md border">
-            <Table className="w-full table-fixed">
+            <Table className="w-full min-w-[46rem] table-fixed">
               <TableHeader className="bg-muted/40">
                 <TableRow>
                   <TableHead className="px-3 text-xs">Product</TableHead>

@@ -239,10 +239,10 @@ function ReasonRow({
       </TableCell>
       <TableCell className="text-right">
         <div className="flex items-center justify-end gap-1">
-          <Button aria-label={`Edit reason ${r.label}`} variant="ghost" size="icon" onClick={() => setEditing(true)} title="Edit">
+          <Button aria-label={`Edit reason ${reason.name}`} variant="ghost" size="icon" onClick={() => setEditing(true)} title="Edit">
             <Pencil className="h-3.5 w-3.5" />
           </Button>
-          <Button aria-label={`Delete reason ${r.label}`} variant="ghost" size="icon" onClick={handleDelete} disabled={deleting}
+          <Button aria-label={`Delete reason ${reason.name}`} variant="ghost" size="icon" onClick={handleDelete} disabled={deleting}
             title="Delete" className="text-destructive hover:text-destructive">
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
