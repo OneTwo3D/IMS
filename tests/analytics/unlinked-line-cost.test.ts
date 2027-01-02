@@ -94,7 +94,9 @@ for (const c of CASES) {
     const day = NOON.toISOString().slice(0, 10)
     const { totals, notices } = await getCustomerAnalyticsReport({ dateFrom: day, dateTo: day }, { client, now: () => NOON, baseCurrency: async () => 'GBP' })
     assert.equal(Number(totals.netRevenueBase), c.revenue)
-    assert.equal(Number(totals.grossProfitBase), c.mixWithheld ? 0 : expected(c).profit)
+    // A customer whose only order is left out has no costed figure to total.
+    const withheld = c.mixWithheld || c.unknown
+    assert.equal(withheld ? totals.grossProfitBase : Number(totals.grossProfitBase), withheld ? 'Withheld' : expected(c).profit)
     const note = c.unknown ? '1 order left out: no cost known.' : 'Includes estimated cost for 1 order not shipped yet.'
     assert.ok(notices.includes(note), notices.join('\n'))
   })

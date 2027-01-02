@@ -63,7 +63,7 @@ for (const type of ['stock-on-hand', 'inventory-aging', 'dead-stock']) {
   })
 }
 
-const ledgerRow = { id: 'm1', createdAt: 'x', type: 'ADJUSTMENT', ...base, qty: '1', signedQty: '1', unitCostBase: SENTINEL, totalValueBase: SENTINEL, signedValueBase: SENTINEL, referenceType: null, referenceId: null, note: null, reasonName: 'Damaged', reasonMatched: true }
+const ledgerRow = { id: 'm1', createdAt: 'x', type: 'ADJUSTMENT', ...base, qty: '1', signedQty: '1', unitCostBase: SENTINEL, totalValueBase: SENTINEL, signedValueBase: SENTINEL, writeOffValueBase: SENTINEL, increaseValueBase: null, referenceType: null, referenceId: null, note: null, reasonName: 'Damaged', reasonMatched: true }
 const ledgerDeps = (seen: Array<{ includeCost?: boolean; minValue?: string }>) => ({
   accessDenied: () => null as NextResponse | null,
   getInventoryLedgerExportRowCount: async () => 1,

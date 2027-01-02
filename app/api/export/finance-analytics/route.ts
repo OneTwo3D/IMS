@@ -11,6 +11,7 @@ import {
   getVatReport,
   type FinanceAnalyticsFilters,
 } from '@/lib/domain/finance/finance-period-analytics'
+import { agingBucketLabels } from '@/lib/domain/finance/aging-buckets'
 import { canAccessFinanceAnalytics } from '@/lib/security/finance-analytics-access'
 import { sourceLimitCsvResponse } from '@/lib/csv-source-limit'
 import { isSourceScanTooLargeError } from '@/lib/security/source-scan-error'
@@ -55,6 +56,21 @@ function rejectOversizedExport(totalRows: number): NextResponse | null {
     : null
 }
 
+/** The aging CSVs head their bucket columns with the same words as the screen, for the buckets asked for. */
+export function agingCsvColumns(report: 'ar-aging' | 'ap-aging', filters: FinanceAnalyticsFilters): Array<{ key: string; header: string }> {
+  const labels: Record<string, string> = agingBucketLabels(filters)
+  return EXPORT_COLUMNS[report]!.map((key) => {
+    const bucket = key.replace(/Bound$/, '')
+    const label = labels[bucket]
+    return { key, header: label ? (bucket === key ? label : `${label} bound`) : key }
+  })
+}
+
+function agingCsv(report: 'ar-aging' | 'ap-aging', filters: FinanceAnalyticsFilters, rows: Record<string, unknown>[]): string {
+  const columns = agingCsvColumns(report, filters)
+  return toCsv(rows.map((row) => Object.fromEntries(columns.map(({ key, header }) => [header, row[key]]))), columns.map((column) => column.header))
+}
+
 export async function GET(req: NextRequest) {
   const session = await requireApiAuth()
   if (session instanceof NextResponse) return session
@@ -83,13 +99,13 @@ export async function GET(req: NextRequest) {
       if (oversized) return oversized
       const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
       if (unrecorded) return unrecorded
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['ar-aging']), `ar-aging-${date}.csv`)
+      return csvResponse(agingCsv('ar-aging', filters, report.rows), `ar-aging-${date}.csv`)
     }
     case 'ap-aging': {
       const report = await getApAgingReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
-      return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['ap-aging']), `ap-aging-${date}.csv`)
+      return csvResponse(agingCsv('ap-aging', filters, report.rows), `ap-aging-${date}.csv`)
     }
     case 'currency-summary': {
       const report = await getCurrencySummaryReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
@@ -115,7 +131,9 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Unknown finance analytics export type' }, { status: 400 })
     }
   } catch (error) {
-    if (isSourceScanTooLargeError(error)) return sourceLimitCsvResponse(error, EXPORT_COLUMNS[reportType] ?? [], `${reportType}-${date}.csv`)
+    if (isSourceScanTooLargeError(error)) return sourceLimitCsvResponse(error, reportType === 'ar-aging' || reportType === 'ap-aging'
+      ? agingCsvColumns(reportType, filters).map((column) => column.header)
+      : EXPORT_COLUMNS[reportType] ?? [], `${reportType}-${date}.csv`)
     throw error
   }
 }

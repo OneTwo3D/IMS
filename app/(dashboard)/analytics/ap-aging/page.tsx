@@ -1,3 +1,4 @@
+import { agingBucketLabels, type AgingBucketLabels } from '@/lib/domain/finance/aging-buckets'
 import type { AgingReportRow } from '@/lib/domain/finance/finance-period-analytics'
 import { requireFinanceAnalyticsAccess } from '@/lib/security/finance-analytics-page-access'
 import { FinanceAnalyticsReportPage, type FinanceAnalyticsColumn } from '../_components/finance-analytics-report'
@@ -6,15 +7,15 @@ import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 
 type Props = { searchParams: Promise<FinanceAnalyticsSearchParams> }
 
-const columns: Array<FinanceAnalyticsColumn<AgingReportRow>> = [
+const agingColumns = (labels: AgingBucketLabels): Array<FinanceAnalyticsColumn<AgingReportRow>> => [
   { key: 'supplier', label: 'Supplier', render: (row) => row.partyName },
   { key: 'contact', label: 'Contact', render: (row) => row.contact ?? '' },
   { key: 'docs', label: 'Docs', align: 'right', render: (row) => row.documentCount },
   { key: 'current', kind: 'money', label: 'Current', align: 'right', render: (row) => row.current },
-  { key: 'bucket1', kind: 'money', label: '1-30', align: 'right', render: (row) => row.bucket1 },
-  { key: 'bucket2', kind: 'money', label: '31-60', align: 'right', render: (row) => row.bucket2 },
-  { key: 'bucket3', kind: 'money', label: '61-90', align: 'right', render: (row) => row.bucket3 },
-  { key: 'bucket4', kind: 'money', label: '90+', align: 'right', render: (row) => row.bucket4 },
+  { key: 'bucket1', kind: 'money', label: labels.bucket1, align: 'right', render: (row) => row.bucket1 },
+  { key: 'bucket2', kind: 'money', label: labels.bucket2, align: 'right', render: (row) => row.bucket2 },
+  { key: 'bucket3', kind: 'money', label: labels.bucket3, align: 'right', render: (row) => row.bucket3 },
+  { key: 'bucket4', kind: 'money', label: labels.bucket4, align: 'right', render: (row) => row.bucket4 },
   { key: 'outstanding', kind: 'money', label: 'Outstanding', align: 'right', render: (row) => row.outstandingBase },
 ]
 
@@ -33,7 +34,7 @@ export default async function ApAgingAnalyticsPage({ searchParams }: Props) {
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.partyId ?? row.partyName}:${index}`}
-      columns={columns}
+      columns={agingColumns(agingBucketLabels(filters))}
       summary={[
         { kind: 'money', label: 'Outstanding', value: report.totals.outstandingBase ?? '0', tone: Number(report.totals.outstandingBase ?? 0) > 0 ? 'warning' : 'default' },
         { label: 'Bucket 1 days', value: report.totals.bucket1Days ?? '30' },
