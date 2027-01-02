@@ -30,7 +30,6 @@ import {
 } from '@/lib/domain/accounting/hand-post-instruction'
 import { POSTING_REFUSAL_NOTE_MAX_LENGTH } from '@/lib/domain/accounting/posting-refusal-kinds'
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
 import { ArrowLeft, CheckCircle2, Inbox, Loader2, PackageCheck, PencilLine, RotateCcw, Search, Split, XCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
@@ -48,7 +47,11 @@ import {
 } from '@/components/ui/table'
 import { FOLLOW_UP_OBLIGATION_OUTCOME_IS_UNKNOWN } from '@/lib/domain/accounting/follow-up-obligation-registry'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
-import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { exceptionSection, type ExceptionSectionId } from '@/lib/domain/sync/exception-sections'
+import { RowStatus, useRowActions } from './row-actions'
+import { recordName, RecordRefLink } from './record-ref'
+import type { RecordLinks } from '@/lib/domain/sync/record-links'
 import { replayWmsOrderPush } from '@/app/actions/wms-order-push'
 import {
   clearPennyMismatchFlag,
@@ -94,7 +97,12 @@ import { StatusBadge, ToneBadge } from '@/components/ui/status-badge'
 import { statusSpec } from '@/lib/ui/status'
 
 type Props = {
+  /** Already narrowed to the inbox filters; the counts in `summary` are not. */
   data: ExceptionInboxData
+  /** Set while a filter hides rows. */
+  filtered?: boolean
+  /** Sections with no rows of their own that the type filter hides. */
+  hiddenSections?: ExceptionSectionId[]
 }
 
 /**
@@ -102,13 +110,12 @@ type Props = {
  * that previously required knowing exactly where to look (or had no surface at
  * all). Each row keeps its original payload + idempotency key on replay.
  */
-export function ExceptionsClient({ data }: Props) {
-  const router = useRouter()
+export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }: Props) {
   const formatDateTime = useFormatDateTime()
-  const { promptReauth, stepUpDialog } = useStepUpReauth()
+  // One row's action disables that row only. `isPending` covers the reads of the hand-posting list and the order-link check.
+  const { run, pending: rowPending, rows: rowState, withStepUp, stepUpDialog } = useRowActions()
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
   // o3d-51du: a bulk quarantine is not a one-click action. The first click arms
   // it and puts the affected orders under an explicit "these will be
   // quarantined" heading; only the second one writes.
@@ -210,38 +217,22 @@ export function ExceptionsClient({ data }: Props) {
       setClaimsCursor(page.nextCursor)
       setClaimsTotal(page.total)
       setClaimsMatched(page.matched)
+      setClaimLinks((current) => ({ ...current, ...page.recordLinks }))
     })
   }
 
-  async function withStepUp<T extends MaybeFreshAuthFailure>(run: () => Promise<T>): Promise<T> {
-    const result = await run()
-    if (isFreshAuthFailure(result) && (await promptReauth())) {
-      return run()
-    }
-    return result
+  /** `key` is the row's; `record` is what the operator calls it. */
+  function runAction(key: string, record: string, action: () => Promise<MaybeFreshAuthFailure>, successMessage: string) {
+    void run(key, record, action, successMessage)
   }
-
-  function runAction(action: () => Promise<MaybeFreshAuthFailure>, successMessage: string) {
-    setError('')
-    setNotice('')
-    startTransition(async () => {
-      const result = await withStepUp(action)
-      if (isFreshAuthFailure(result)) {
-        setError('Fresh sign-in required for replay actions.')
-        return
-      }
-      if (!result || result.success !== true) {
-        setError(typeof result?.error === 'string' ? result.error : 'The action failed.')
-        return
-      }
-      // o3d-j625 r18 (Codex round 17, HIGH 1): the SERVER's sentence wins when it has one. "Marked as
-      // handled" is a false success claim over a posting whose debt is still owed, and only the server knows
-      // which happened — see MutationResult.notice in app/actions/sync-exceptions.ts.
-      const served = (result as { notice?: unknown }).notice
-      setNotice(typeof served === 'string' && served !== '' ? served : successMessage)
-      router.refresh()
-    })
-  }
+  const status = (key: string) => <RowStatus state={rowState[key]} />
+  // The claim pages read after the first bring their own names.
+  const [claimLinks, setClaimLinks] = useState<RecordLinks>({})
+  const links = { ...data.recordLinks, ...claimLinks }
+  const name = (type: string, id: string) => recordName(links, type, id)
+  const refusalLabel = (row: { type: string; referenceType: string; referenceId: string; refundRef: RefundRowRef | null }) =>
+    `${row.type}${row.refundRef ? '' : ` ${name(row.referenceType, row.referenceId)}`}${refundRowLabelSuffix(row.refundRef)}`
+  const heading = (id: ExceptionSectionId) => ({ title: exceptionSection(id).title, help: exceptionSection(id).help, filtered })
 
   const empty = data.summary.total === 0
   // Bound once so the button can hand the action the hold THIS RENDER SAW, rather than the action
@@ -266,6 +257,8 @@ export function ExceptionsClient({ data }: Props) {
                 onClick={() => {
                   const target = claimingRefusal
                   runAction(
+                    target.id,
+                    target.label,
                     () => claimAccountingPostingRefusalForHandPostingAction(target.id),
                     TAKE_TOAST,
                   )
@@ -294,6 +287,8 @@ export function ExceptionsClient({ data }: Props) {
                 onClick={() => {
                   const target = releasingRefusal
                   runAction(
+                    target.id,
+                    target.label,
                     () => releaseAccountingPostingRefusalHandPostClaimAction(target.id),
                     RELEASE_TOAST,
                   )
@@ -330,6 +325,8 @@ export function ExceptionsClient({ data }: Props) {
                 onClick={() => {
                   const target = markingRefusal
                   runAction(
+                    target.id,
+                    target.label,
                     () => markAccountingPostingRefusalHandledAction(target.id, markingNote),
                     MARKED_TOAST,
                   )
@@ -357,7 +354,7 @@ export function ExceptionsClient({ data }: Props) {
                 disabled={isPending}
                 onClick={() => {
                   const target = unmarkingRefusal
-                  runAction(() => unmarkAccountingPostingRefusalHandledAction(target.id), UNMARKED_TOAST)
+                  runAction(target.id, target.label, () => unmarkAccountingPostingRefusalHandledAction(target.id), UNMARKED_TOAST)
                   setUnmarkingRefusal(null)
                 }}
               >
@@ -375,6 +372,8 @@ export function ExceptionsClient({ data }: Props) {
           onSubmit={(allocations, reason, confirmNotAlreadyCredited) => {
             const park = recordingPark
             runAction(
+              `refund:${park.id}`,
+              `WooCommerce refund ${park.externalRefundId}`,
               () => recordRefundParkManually(park.id, allocations, reason, { confirmNotAlreadyCredited }),
               'Refund recorded manually — the credit note was raised and the row is resolved.',
             )
@@ -389,7 +388,7 @@ export function ExceptionsClient({ data }: Props) {
             Sync Exceptions
           </h1>
           <p className="text-sm text-muted-foreground">
-            Dead-lettered and parked sync work across all connectors. Replays re-attempt the original work — payloads and idempotency keys are preserved.
+            Work that did not get through between IMS and the store, the warehouse or the accounts. Replay sends the original request again.
           </p>
         </div>
         <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
@@ -397,8 +396,7 @@ export function ExceptionsClient({ data }: Props) {
         </Link>
       </div>
 
-      {error ? <p className="text-sm text-red-600" role="alert">{error}</p> : null}
-      {notice ? <p className="text-sm text-emerald-700 flex items-center gap-1"><CheckCircle2 className="h-4 w-4" />{notice}</p> : null}
+      {error ? <p className="text-sm text-danger-ink" role="alert">{error}</p> : null}
 
       {empty ? (
         <Card className="p-8 text-center text-muted-foreground">
@@ -407,10 +405,10 @@ export function ExceptionsClient({ data }: Props) {
         </Card>
       ) : null}
 
-      {hold || data.maintenanceRecovery.recheckDueSince ? (
-        <Card className="p-4 space-y-3">
+      {(hold || data.maintenanceRecovery.recheckDueSince) && !hiddenSections.includes('maintenance') ? (
+        <Card id="maintenance" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Maintenance window (${data.summary.maintenanceRecovery})`}
+            {...heading('maintenance')} count={data.summary.maintenanceRecovery}
             detail="While maintenance mode is on, inbound warehouse callbacks are refused with a 503 and NOTHING is written — the fence runs before the signature is verified, so a refused callback cannot leave a row. Recovery is by re-checking the ASNs afterwards, which is what these controls schedule and run."
             shown={data.summary.maintenanceRecovery}
             total={data.summary.maintenanceRecovery}
@@ -436,8 +434,10 @@ export function ExceptionsClient({ data }: Props) {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={isPending}
+                disabled={rowPending('maintenance-hold')}
                 onClick={() => runAction(
+                  'maintenance-hold',
+                  'Maintenance hold',
                   // The hold THIS PAGE IS SHOWING, handed to the action so it can refuse if the row
                   // under the lock is a different restore's (o3d-hl8l r6). The action re-reads and
                   // compares; nothing here is trusted as a precondition.
@@ -451,6 +451,7 @@ export function ExceptionsClient({ data }: Props) {
               >
                 <RotateCcw className="h-3 w-3 mr-1" />End the hold
               </Button>
+              {status('maintenance-hold')}
             </div>
           ) : null}
           {data.maintenanceRecovery.recheckDueSince ? (
@@ -468,14 +469,17 @@ export function ExceptionsClient({ data }: Props) {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={isPending}
+                disabled={rowPending('maintenance-recheck')}
                 onClick={() => runAction(
+                  'maintenance-recheck',
+                  'Warehouse re-check',
                   runPostMaintenanceRecheckNow,
                   'Re-checked the open ASNs for the closed maintenance window.',
                 )}
               >
                 <RotateCcw className="h-3 w-3 mr-1" />Run the re-check now
               </Button>
+              {status('maintenance-recheck')}
             </div>
           ) : null}
         </Card>
@@ -484,8 +488,8 @@ export function ExceptionsClient({ data }: Props) {
       {data.wmsPushDeadLetters.length > 0 ? (
         <Card id="wms-push-blocked" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WMS order pushes — blocked (${data.summary.wmsPushDeadLetters})`}
-            detail="These orders never reached the warehouse (or a hold/cancel conflicted). They will not fulfil until replayed or resolved. A payload-invalid row cannot be replayed — fix the order data and the sweep re-queues it by itself (o3d-92fu)."
+            {...heading('wms-push-blocked')} count={data.summary.wmsPushDeadLetters}
+            detail="These orders never reached the warehouse (or a hold/cancel conflicted). They will not fulfil until replayed or resolved. A payload-invalid row cannot be replayed — fix the order data and the sweep re-queues it by itself."
             shown={data.wmsPushDeadLetters.length}
             total={data.summary.wmsPushDeadLetters}
           />
@@ -532,8 +536,8 @@ export function ExceptionsClient({ data }: Props) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={isPending}
-                          onClick={() => runAction(() => acknowledgeWmsAmendNotice(row.orderId), `Acknowledged the change notice for ${row.orderNumber ?? row.orderId}.`)}
+                          disabled={rowPending(`push:${row.orderId}`)}
+                          onClick={() => runAction(`push:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, () => acknowledgeWmsAmendNotice(row.orderId), `Acknowledged the change notice for ${row.orderNumber ?? row.orderId}.`)}
                         >
                           Acknowledge
                         </Button>
@@ -543,14 +547,15 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => runAction(() => replayWmsOrderPush(row.orderId), `Re-queued the WMS push for ${row.orderNumber ?? row.orderId}.`)}
+                        disabled={rowPending(`push:${row.orderId}`)}
+                        onClick={() => runAction(`push:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, () => replayWmsOrderPush(row.orderId), `Re-queued the WMS push for ${row.orderNumber ?? row.orderId}.`)}
                       >
                         <RotateCcw className="h-3 w-3 mr-1" />Replay
                       </Button>
                     ) : (
                       <span className="text-xs text-muted-foreground block text-left whitespace-normal">{row.replayRefusal}</span>
                     )}
+                    {status(`push:${row.orderId}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -560,9 +565,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.outboxFailures.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="outbox-failures" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Integration outbox — permanently failed rows (${data.summary.outboxFailures})`}
+            {...heading('outbox-failures')} count={data.summary.outboxFailures}
             detail="Accounting posts, WooCommerce stock pushes, booked-in events and landed-cost journals that exhausted their retries. Replay resets the row with its original payload and restarts its retry ladder. A row with an unrecognised status was written by another version of IMS and needs an administrator."
             shown={data.outboxFailures.length}
             total={data.summary.outboxFailures}
@@ -570,7 +575,7 @@ export function ExceptionsClient({ data }: Props) {
           <Table containerClassName="rounded-lg border" className="min-w-[900px]">
             <TableHeader className="bg-muted/40">
               <TableRow>
-                <TableHead>Connector / operation</TableHead>
+                <TableHead>Record and message</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead>Attempts</TableHead>
                 <TableHead>Last error</TableHead>
@@ -581,7 +586,10 @@ export function ExceptionsClient({ data }: Props) {
             <TableBody>
               {data.outboxFailures.map((row) => (
                 <TableRow key={row.id}>
-                  <TableCell className="text-xs font-mono">{row.connector}/{row.operation}</TableCell>
+                  <TableCell className="text-xs">
+                    {row.reference ? <div><RecordRefLink links={links} type={row.reference.type} id={row.reference.id} /></div> : null}
+                    <div className="font-mono text-muted-foreground">{row.connector}/{row.operation}</div>
+                  </TableCell>
                   <TableCell>
                     {row.unrecognisedStatus
                       ? <ToneBadge tone="danger" size="sm">{`Unrecognised: ${row.status}`}</ToneBadge>
@@ -598,12 +606,13 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => runAction(() => replayOutboxException(row.id), 'Outbox row re-queued.')}
+                        disabled={rowPending(`outbox:${row.id}`)}
+                        onClick={() => runAction(`outbox:${row.id}`, row.reference ? name(row.reference.type, row.reference.id) : `${row.connector}/${row.operation}`, () => replayOutboxException(row.id), 'Outbox row re-queued.')}
                       >
                         <RotateCcw className="h-3 w-3 mr-1" />Replay
                       </Button>
                     )}
+                    {status(`outbox:${row.id}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -615,7 +624,8 @@ export function ExceptionsClient({ data }: Props) {
       {data.heldUnknownAsnEvents.length > 0 ? (
         <Card id="held-unknown-asn" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WMS booked-in events — ASN unknown while creation is held (${data.summary.heldUnknownAsnEvents})`}
+            alwaysShowDetail
+            {...heading('held-unknown-asn')} count={data.summary.heldUnknownAsnEvents}
             detail="The warehouse booked in an ASN IMS does not know while ASN creation from IMS is held, so it was probably made by hand in the warehouse's system. Nothing is applied to IMS stock and the event waits (it is not dead-lettered). It clears itself if the ASN becomes known to IMS. Discard (Admin only) closes it for good without applying the receipt and writes nothing to the warehouse: do it once you have tied those goods out by hand, so it does not turn into a dead letter when ASN creation goes live."
             shown={data.heldUnknownAsnEvents.length}
             total={data.summary.heldUnknownAsnEvents}
@@ -642,11 +652,12 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => runAction(() => discardHeldUnknownAsnEvent(row.id), 'Event discarded; its receipt was not applied.')}
+                      disabled={rowPending(`held:${row.id}`)}
+                      onClick={() => runAction(`held:${row.id}`, `Delivery ${row.externalAsnId ?? row.externalEventId}`, () => discardHeldUnknownAsnEvent(row.id), 'Event discarded; its receipt was not applied.')}
                     >
                       <XCircle className="h-3 w-3 mr-1" />Discard
                     </Button>
+                    {status(`held:${row.id}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -656,9 +667,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.deadReceiptEvents.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="inbound-events" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WMS inbound events — dead-lettered (${data.summary.deadReceiptEvents})`}
+            {...heading('inbound-events')} count={data.summary.deadReceiptEvents}
             detail="Booked-in and order/inventory webhooks, and store (WooCommerce) deliveries including order and refund deliveries held because the sending store could not be proven, that exhausted their retries. Their effect has NOT been applied; replay re-queues the original event for the webhook sweeper."
             shown={data.deadReceiptEvents.length}
             total={data.summary.deadReceiptEvents}
@@ -668,10 +679,10 @@ export function ExceptionsClient({ data }: Props) {
               <TableRow>
                 <TableHead>Event</TableHead>
                 <TableHead>Kind</TableHead>
-                <TableHead>ASN / type / resource</TableHead>
+                <TableHead>About</TableHead>
                 <TableHead>Attempts</TableHead>
                 <TableHead>Last error</TableHead>
-                <TableHead>Dead-lettered</TableHead>
+                <TableHead>Gave up</TableHead>
                 <TableHead className="text-right">Action</TableHead>
               </TableRow>
             </TableHeader>
@@ -679,7 +690,7 @@ export function ExceptionsClient({ data }: Props) {
               {data.deadReceiptEvents.map((row) => (
                 <TableRow key={`${row.kind}-${row.id}`}>
                   <TableCell className="text-xs font-mono">{row.connector} · {row.externalEventId}</TableCell>
-                  <TableCell className="text-xs">{row.kind}</TableCell>
+                  <TableCell className="text-xs">{row.kind === 'booked-in' ? 'Delivery booked in' : row.kind === 'webhook' ? 'Warehouse update' : 'Store update'}</TableCell>
                   <TableCell className="text-xs">{row.reference ?? '—'}</TableCell>
                   <TableCell className="text-xs">{row.processingAttempts}</TableCell>
                   <TableCell className="text-xs text-muted-foreground max-w-[300px] truncate" title={row.lastError ?? ''}>{row.lastError ?? '—'}</TableCell>
@@ -689,14 +700,15 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => runAction(
+                      disabled={rowPending(`inbound:${row.kind}-${row.id}`)}
+                      onClick={() => runAction(`inbound:${row.kind}-${row.id}`, `Event ${row.externalEventId}`, 
                         () => (row.kind === 'booked-in' ? replayDeadReceiptEvent(row.id) : row.kind === 'shopping-webhook' ? replayDeadShoppingWebhookEvent(row.id) : replayDeadWebhookEvent(row.id)),
                         'Event re-queued for the sweeper.',
                       )}
                     >
                       <RotateCcw className="h-3 w-3 mr-1" />Replay
                     </Button>
+                    {status(`inbound:${row.kind}-${row.id}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -708,7 +720,8 @@ export function ExceptionsClient({ data }: Props) {
       {data.refundSyncParks.length > 0 ? (
         <Card id="refund-parks" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WooCommerce refunds — parked (${data.summary.refundSyncParks})`}
+            alwaysShowDetail
+            {...heading('refund-parks')} count={data.summary.refundSyncParks}
             detail={withLedgerCheck("Refunds that could not be applied. The refund/restock/credit-note has NOT posted, but the money HAS left WooCommerce. Retry re-fetches the order's refunds fresh from WooCommerce — use it for an amount mismatch fixed at the store. A QUARANTINED row was refused deliberately (its VAT could not be determined) and retry cannot clear it: record it manually against the order lines it covers.")}
             shown={data.refundSyncParks.length}
             total={data.summary.refundSyncParks}
@@ -746,8 +759,8 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => runAction(async () => {
+                        disabled={rowPending(`refund:${row.id}`)}
+                        onClick={() => runAction(`refund:${row.id}`, `Refund ${row.externalRefundId ?? ''} on order ${row.orderNumber ?? 'unknown'}`, async () => {
                           const result = await retryRefundSyncPark(row.id)
                           if ('success' in result && result.success && !result.synced) {
                             // o3d-w00: a QUARANTINED park is refused for a reason that is NOT an
@@ -770,7 +783,7 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="ghost"
                         size="sm"
-                        disabled={isPending || !row.orderId || !row.externalRefundId}
+                        disabled={rowPending(`refund:${row.id}`) || !row.orderId || !row.externalRefundId}
                         title="This park is on the wrong order — check WooCommerce and move or dismiss it"
                         onClick={() => setRecoveringParkId(recoveringParkId === row.id ? null : row.id)}
                       >
@@ -783,9 +796,9 @@ export function ExceptionsClient({ data }: Props) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={isPending}
+                          disabled={rowPending(`refund:${row.id}`)}
                           title="Links this WooCommerce refund to that IMS refund and resolves its task. No second credit note is raised. If it is a separate refund, record it as a separate refund from this row instead."
-                          onClick={() => runAction(
+                          onClick={() => runAction(`refund:${row.id}`, `Refund ${row.externalRefundId ?? ''} on order ${row.orderNumber ?? 'unknown'}`, 
                             () => confirmParkedRefundSettlesImsRefund(row.id, candidate.imsRefundId),
                             'Linked: no second credit note was raised and the task is done.',
                           )}
@@ -799,7 +812,7 @@ export function ExceptionsClient({ data }: Props) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={isPending}
+                          disabled={rowPending(`refund:${row.id}`)}
                           title={withLedgerCheck('For a refund that was settled, or needs nothing, outside IMS (its credit note settled in Xero). Closes this row and records who and why; nothing is created in IMS or sent to Xero, and the refund is not synced again.')}
                           onClick={() => { setSettledOutsideReason(''); setSettledOutsideCreditNote(''); setSettledOutsideNoCreditNote(false); setSettlingOutsideParkId(settlingOutsideParkId === row.id ? null : row.id) }}
                         >
@@ -812,12 +825,13 @@ export function ExceptionsClient({ data }: Props) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={isPending}
+                          disabled={rowPending(`refund:${row.id}`)}
                           onClick={() => setRecordingPark(row)}
                         >
                           <PencilLine className="h-3 w-3 mr-1" />Record manually
                         </Button>
                       ) : null}
+                      {status(`refund:${row.id}`)}
                     </TableCell>
                   </TableRow>
                   {settlingOutsideParkId === row.id ? (
@@ -844,18 +858,18 @@ export function ExceptionsClient({ data }: Props) {
                           <Button
                             type="button"
                             size="sm"
-                            disabled={isPending || settledOutsideReason.trim() === '' || (settledOutsideCreditNote.trim() === '' && !(row.noCreditNoteAllowed && settledOutsideNoCreditNote))}
+                            disabled={rowPending(`refund:${row.id}`) || settledOutsideReason.trim() === '' || (settledOutsideCreditNote.trim() === '' && !(row.noCreditNoteAllowed && settledOutsideNoCreditNote))}
                             onClick={() => {
                               const reason = settledOutsideReason
                               const noCreditNote = row.noCreditNoteAllowed && settledOutsideNoCreditNote
                               const creditNote = noCreditNote ? null : settledOutsideCreditNote
                               setSettlingOutsideParkId(null)
-                              runAction(() => acknowledgeRefundParkSettledOutsideIms(row.id, reason, creditNote, { noCreditNoteNeeded: noCreditNote }), 'Acknowledged as settled outside IMS. Nothing was created; the row is closed.')
+                              runAction(`refund:${row.id}`, `Refund ${row.externalRefundId ?? ''} on order ${row.orderNumber ?? 'unknown'}`, () => acknowledgeRefundParkSettledOutsideIms(row.id, reason, creditNote, { noCreditNoteNeeded: noCreditNote }), 'Acknowledged as settled outside IMS. Nothing was created; the row is closed.')
                             }}
                           >
                             Acknowledge
                           </Button>
-                          <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => setSettlingOutsideParkId(null)}>Cancel</Button>
+                          <Button type="button" size="sm" variant="ghost" disabled={rowPending(`refund:${row.id}`)} onClick={() => setSettlingOutsideParkId(null)}>Cancel</Button>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -865,11 +879,11 @@ export function ExceptionsClient({ data }: Props) {
                       <TableCell colSpan={6} className="bg-muted/30">
                         <RecoverRefundParkPanel
                           row={row}
-                          busy={isPending}
+                          busy={rowPending(`refund:${row.id}`)}
                           onCancel={() => setRecoveringParkId(null)}
                           onSubmit={(assertion) => {
                             setRecoveringParkId(null)
-                            runAction(
+                            runAction(`refund:${row.id}`, `Refund ${row.externalRefundId ?? ''} on order ${row.orderNumber ?? 'unknown'}`, 
                               () => recoverRefundSyncPark(row.id, { observedOrderId: row.orderId as string, ...assertion }),
                               assertion.outcome === 'REASSIGN'
                                 ? 'WooCommerce confirmed the refund on that order; the park moved there and is retryable from its new order.'
@@ -890,7 +904,8 @@ export function ExceptionsClient({ data }: Props) {
       {data.openFeeRepayments.length > 0 ? (
         <Card id="open-fee-repayments" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Fee repayments not yet applied in Xero (${data.summary.openFeeRepayments})`}
+            alwaysShowDetail
+            {...heading('open-fee-repayments')} count={data.summary.openFeeRepayments}
             detail={withLedgerCheck('These credit notes WERE posted. Each credits a landed-cost fee that EAS left out of the refund amount, so the fee money is repaid separately. Apply that repayment to the credit note in Xero (do not post it again), then acknowledge it here. Acknowledging a later refund as settled outside IMS does not clear these.')}
             shown={data.openFeeRepayments.length}
             total={data.summary.openFeeRepayments}
@@ -912,9 +927,10 @@ export function ExceptionsClient({ data }: Props) {
                     <TableCell className="text-xs">{row.instruction}</TableCell>
                     <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.createdAt)}</TableCell>
                     <TableCell className="text-right">
-                      <Button type="button" variant="outline" size="sm" disabled={isPending} onClick={() => { setFeeAppliedNote(''); setApplyingFeeRefundId(applyingFeeRefundId === row.refundId ? null : row.refundId) }}>
+                      <Button type="button" variant="outline" size="sm" disabled={rowPending(`fee:${row.refundId}`)} onClick={() => { setFeeAppliedNote(''); setApplyingFeeRefundId(applyingFeeRefundId === row.refundId ? null : row.refundId) }}>
                         <CheckCircle2 className="h-3 w-3 mr-1" />Repayment applied
                       </Button>
+                      {status(`fee:${row.refundId}`)}
                     </TableCell>
                   </TableRow>
                   {applyingFeeRefundId === row.refundId ? (
@@ -926,16 +942,16 @@ export function ExceptionsClient({ data }: Props) {
                           <Button
                             type="button"
                             size="sm"
-                            disabled={isPending || feeAppliedNote.trim() === ''}
+                            disabled={rowPending(`fee:${row.refundId}`) || feeAppliedNote.trim() === ''}
                             onClick={() => {
                               const note = feeAppliedNote
                               setApplyingFeeRefundId(null)
-                              runAction(() => acknowledgeFeeRepaymentApplied(row.refundId, note), 'Fee repayment acknowledged as applied.')
+                              runAction(`fee:${row.refundId}`, `Order ${row.orderNumber ?? row.orderId}`, () => acknowledgeFeeRepaymentApplied(row.refundId, note), 'Fee repayment acknowledged as applied.')
                             }}
                           >
                             Acknowledge
                           </Button>
-                          <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => setApplyingFeeRefundId(null)}>Cancel</Button>
+                          <Button type="button" size="sm" variant="ghost" disabled={rowPending(`fee:${row.refundId}`)} onClick={() => setApplyingFeeRefundId(null)}>Cancel</Button>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -950,7 +966,8 @@ export function ExceptionsClient({ data }: Props) {
       {data.creditNoteDuplicateHolds.length > 0 ? (
         <Card id="credit-note-duplicate-holds" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Credit notes held as possible duplicates (${data.summary.creditNoteDuplicateHolds})`}
+            alwaysShowDetail
+            {...heading('credit-note-duplicate-holds')} count={data.summary.creditNoteDuplicateHolds}
             detail={withLedgerCheck('Xero holds a credit note IMS did not raise (Xeroom-era, or raised by hand) that names the refund, or names only the order and credits exactly the same total. IMS creates or settles nothing for these refunds until it is decided which credit note stands. If a listed credit note belongs to another refund, record that here with a reason; IMS then retries this refund. If it is this refund\'s credit note, settle the refund\'s row on /sync as posted with it.')}
             shown={data.creditNoteDuplicateHolds.length}
             total={data.summary.creditNoteDuplicateHolds}
@@ -974,12 +991,13 @@ export function ExceptionsClient({ data }: Props) {
                       <TableCell className="text-xs font-mono">{row.externalRefundId ?? '—'}{row.creditNoteNumber ? ` (${row.creditNoteNumber})` : ''}</TableCell>
                       <TableCell className="text-xs">{`${cn.creditNoteNumber ?? cn.creditNoteId}, ${statusSpec('ledgerCreditNote', cn.status).label}${cn.total !== null ? `, ${cn.total.toFixed(2)}` : ''}${cn.date ? `, ${cn.date}` : ''}`}</TableCell>
                       <TableCell className="text-right">
-                        <Button type="button" variant="outline" size="sm" disabled={isPending} onClick={() => { setNotDuplicateReason(''); setNotDuplicateKey(notDuplicateKey === key ? null : key) }}>
+                        <Button type="button" variant="outline" size="sm" disabled={rowPending(`cn:${row.refundId}:${cn.creditNoteId}`)} onClick={() => { setNotDuplicateReason(''); setNotDuplicateKey(notDuplicateKey === key ? null : key) }}>
                           <XCircle className="h-3 w-3 mr-1" />Not a duplicate
                         </Button>
-                        <Button type="button" variant="outline" size="sm" className="ml-1" disabled={isPending} onClick={() => { setNotDuplicateReason(''); setNotDuplicateKey(notDuplicateKey === `this:${key}` ? null : `this:${key}`) }}>
+                        <Button type="button" variant="outline" size="sm" className="ml-1" disabled={rowPending(`cn:${row.refundId}:${cn.creditNoteId}`)} onClick={() => { setNotDuplicateReason(''); setNotDuplicateKey(notDuplicateKey === `this:${key}` ? null : `this:${key}`) }}>
                           <CheckCircle2 className="h-3 w-3 mr-1" />{"It is this refund's"}
                         </Button>
+                        {status(`cn:${row.refundId}:${cn.creditNoteId}`)}
                       </TableCell>
                     </TableRow>
                     {notDuplicateKey === `this:${key}` ? (
@@ -989,8 +1007,8 @@ export function ExceptionsClient({ data }: Props) {
                           <Label htmlFor={`is-this-${key}`} className="text-xs">How was it established? (recorded with your name)</Label>
                           <Input id={`is-this-${key}`} value={notDuplicateReason} maxLength={500} onChange={(event) => setNotDuplicateReason(event.target.value)} />
                           <div className="space-x-2">
-                            <Button type="button" size="sm" disabled={isPending || notDuplicateReason.trim() === ''} onClick={() => { const reason = notDuplicateReason; setNotDuplicateKey(null); runAction(() => confirmCreditNoteIsThisRefunds(row.refundId, cn.creditNoteId, reason), 'Recorded: the credit note in Xero is this refund\'s.') }}>Confirm</Button>
-                            <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => setNotDuplicateKey(null)}>Cancel</Button>
+                            <Button type="button" size="sm" disabled={rowPending(`cn:${row.refundId}:${cn.creditNoteId}`) || notDuplicateReason.trim() === ''} onClick={() => { const reason = notDuplicateReason; setNotDuplicateKey(null); runAction(`cn:${row.refundId}:${cn.creditNoteId}`, `Order ${row.orderNumber ?? row.orderId}`, () => confirmCreditNoteIsThisRefunds(row.refundId, cn.creditNoteId, reason), 'Recorded: the credit note in Xero is this refund\'s.') }}>Confirm</Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={rowPending(`cn:${row.refundId}:${cn.creditNoteId}`)} onClick={() => setNotDuplicateKey(null)}>Cancel</Button>
                           </div>
                         </TableCell>
                       </TableRow>
@@ -1004,16 +1022,16 @@ export function ExceptionsClient({ data }: Props) {
                             <Button
                               type="button"
                               size="sm"
-                              disabled={isPending || notDuplicateReason.trim() === ''}
+                              disabled={rowPending(`cn:${row.refundId}:${cn.creditNoteId}`) || notDuplicateReason.trim() === ''}
                               onClick={() => {
                                 const reason = notDuplicateReason
                                 setNotDuplicateKey(null)
-                                runAction(() => acknowledgeCreditNoteNotDuplicate(row.refundId, cn.creditNoteId, reason), 'Recorded as not a duplicate. The refund is retried as usual.')
+                                runAction(`cn:${row.refundId}:${cn.creditNoteId}`, `Order ${row.orderNumber ?? row.orderId}`, () => acknowledgeCreditNoteNotDuplicate(row.refundId, cn.creditNoteId, reason), 'Recorded as not a duplicate. The refund is retried as usual.')
                               }}
                             >
                               Acknowledge
                             </Button>
-                            <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => setNotDuplicateKey(null)}>Cancel</Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={rowPending(`cn:${row.refundId}:${cn.creditNoteId}`)} onClick={() => setNotDuplicateKey(null)}>Cancel</Button>
                           </div>
                         </TableCell>
                       </TableRow>
@@ -1029,7 +1047,8 @@ export function ExceptionsClient({ data }: Props) {
       {data.stuckDispatches.length > 0 ? (
         <Card id="dispatch-dead-letters" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Dispatch reconciliation — dead-lettered orders (${data.summary.stuckDispatches})`}
+            alwaysShowDetail
+            {...heading('dispatch-dead-letters')} count={data.summary.stuckDispatches}
             detail={
               'The WMS despatched these orders but IMS could not reconcile them (typically no IMS stock to consume). '
               + 'After repeated failures the sweep stops retrying; fix the order\u2019s stock position, then replay. '
@@ -1073,7 +1092,7 @@ export function ExceptionsClient({ data }: Props) {
                         Unreadable record
                       </span>
                     ) : (
-                      <span title="The reconcile kept failing (transport, or applying it to IMS).">Dead-lettered</span>
+                      <span title="Recording the despatch kept failing (the connection, or applying it to IMS).">Gave up after retries</span>
                     )}
                   </TableCell>
                   <TableCell className="text-xs">{row.failureCount}</TableCell>
@@ -1092,9 +1111,9 @@ export function ExceptionsClient({ data }: Props) {
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={isPending}
+                            disabled={rowPending(`dispatch:${row.orderId}`)}
                             title="The order is cancelled, so IMS records no shipment for it. This clears the exception row; anything already despatched is handled as a return."
-                            onClick={() => runAction(
+                            onClick={() => runAction(`dispatch:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, 
                               () => dismissWithdrawnDispatch(row.orderId),
                               'Cleared. The order stays cancelled — handle anything already despatched as a return.',
                             )}
@@ -1106,9 +1125,9 @@ export function ExceptionsClient({ data }: Props) {
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={isPending}
+                            disabled={rowPending(`dispatch:${row.orderId}`)}
                             title="Confirms with the WMS that the goods have gone, releases the withdrawal hold, then books the shipment, the stock relief and the despatch notification."
-                            onClick={() => runAction(
+                            onClick={() => runAction(`dispatch:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, 
                               () => recordWithdrawnDespatch(row.orderId),
                               'Despatch recorded — the shipment, the stock relief and the despatch notification were applied.',
                             )}
@@ -1121,15 +1140,16 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
+                        disabled={rowPending(`dispatch:${row.orderId}`)}
                         title={row.withdrawalStanding
                           ? 'Only once the withdrawal itself is resolved — otherwise the sweep refuses this order again.'
                           : undefined}
-                        onClick={() => runAction(() => replayStuckDispatch(row.orderId), 'Dispatch reconciliation re-queued for the next sweep.')}
+                        onClick={() => runAction(`dispatch:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, () => replayStuckDispatch(row.orderId), 'Dispatch reconciliation re-queued for the next sweep.')}
                       >
                         <RotateCcw className="h-3 w-3 mr-1" />Replay
                       </Button>
                     </div>
+                    {status(`dispatch:${row.orderId}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1139,9 +1159,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.systemicFailures.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="connector-failures" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WMS connector-wide failure (${data.summary.systemicFailures})`}
+            {...heading('connector-failures')} count={data.summary.systemicFailures}
             detail={
               'Most of what a sync pass tried failed at once, so the sweep read it as a CONNECTOR fault rather than '
               + 'broken orders: it parked nothing and every order stays eligible to recover by itself once the fault '
@@ -1187,9 +1207,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.unresolvedDrift.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="unreadable-records" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WMS records unreadable — connector-wide (${data.summary.unresolvedDrift})`}
+            {...heading('unreadable-records')} count={data.summary.unresolvedDrift}
             detail={
               'The dispatch sweep could not read these orders from the WMS, and could not tell whether the '
               + 'ORDERS are broken or the CONNECTOR is: nothing else was readable to compare against. It will '
@@ -1233,8 +1253,8 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => runAction(
+                        disabled={rowPending(`drift:${row.connector}`)}
+                        onClick={() => runAction(`drift:${row.connector}`, `Unreadable ${row.connector} records`, 
                           () => retryUnresolvedDriftCohort(row.connector, row.version),
                           'Cleared — the next sweep will re-check these orders.',
                         )}
@@ -1247,10 +1267,10 @@ export function ExceptionsClient({ data }: Props) {
                             type="button"
                             variant="destructive"
                             size="sm"
-                            disabled={isPending}
+                            disabled={rowPending(`drift:${row.connector}`)}
                             onClick={() => {
                               setConfirmingIsolate(null)
-                              runAction(
+                              runAction(`drift:${row.connector}`, `Unreadable ${row.connector} records`, 
                                 () => isolateUnresolvedDriftCohort(row.connector, row.version, row.eligibleVersion),
                                 'Isolated — inbound sync resumes, and each order is now replayable above.',
                               )
@@ -1258,7 +1278,7 @@ export function ExceptionsClient({ data }: Props) {
                           >
                             Confirm — isolate {row.eligibleCount}
                           </Button>
-                          <Button type="button" variant="ghost" size="sm" disabled={isPending} onClick={() => setConfirmingIsolate(null)}>
+                          <Button type="button" variant="ghost" size="sm" disabled={rowPending(`drift:${row.connector}`)} onClick={() => setConfirmingIsolate(null)}>
                             Cancel
                           </Button>
                         </>
@@ -1267,13 +1287,14 @@ export function ExceptionsClient({ data }: Props) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={isPending}
+                          disabled={rowPending(`drift:${row.connector}`)}
                           onClick={() => setConfirmingIsolate(row.eligibleVersion)}
                           title={row.eligibleCount === 0 ? 'Nothing eligible to isolate' : undefined}
                         >
                           Isolate {row.eligibleCount}…
                         </Button>
                       )}
+                      {status(`drift:${row.connector}`)}
                     </TableCell>
                   </TableRow>
                   {/*
@@ -1326,9 +1347,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.orderReconcileDrift.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="reconcile-drift" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Order reconciliation — drift (${data.summary.orderReconcileDrift})`}
+            {...heading('reconcile-drift')} count={data.summary.orderReconcileDrift}
             detail="Findings from the latest scheduled IMS-vs-WMS order reconciliation. NOT_PUSHED: eligible order never reached the WMS (check the push cron). MISSING_IN_WMS: the WMS lost the order — re-push it. ACTIVE_AFTER_CANCEL: a cancelled order is still live in the WMS and may ship — cancel it there. CANCELLED_IN_WMS: the warehouse cancelled (or deleted, voided, rejected) an order IMS still treats as live, so it will never ship — IMS changed nothing; ask the warehouse, then cancel or refund the order in IMS."
             shown={data.orderReconcileDrift.length}
             total={data.summary.orderReconcileDrift}
@@ -1363,14 +1384,15 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => runAction(() => repushMissingWmsOrder(row.orderId), 'Order re-queued for the next push sweep.')}
+                        disabled={rowPending(`reconcile:${row.orderId}:${row.category}`)}
+                        onClick={() => runAction(`reconcile:${row.orderId}:${row.category}`, `Order ${row.orderNumber ?? row.orderId}`, () => repushMissingWmsOrder(row.orderId), 'Order re-queued for the next push sweep.')}
                       >
                         <RotateCcw className="h-3 w-3 mr-1" />Re-push
                       </Button>
                     ) : row.repushRefusal ? (
                       <span className="text-xs text-muted-foreground block text-left whitespace-normal">{row.repushRefusal}</span>
                     ) : null}
+                    {status(`reconcile:${row.orderId}:${row.category}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1380,9 +1402,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.pennyMismatches.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="total-mismatches" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WMS pushes — order-total mismatches (${data.summary.pennyMismatches})`}
+            {...heading('total-mismatches')} count={data.summary.pennyMismatches}
             detail={PUSH_TOTAL_MISMATCH_OPERATOR_NOTE}
             shown={data.pennyMismatches.length}
             total={data.summary.pennyMismatches}
@@ -1409,11 +1431,12 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => runAction(() => clearPennyMismatchFlag(row.orderId), 'Mismatch flag cleared.')}
+                      disabled={rowPending(`penny:${row.orderId}`)}
+                      onClick={() => runAction(`penny:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, () => clearPennyMismatchFlag(row.orderId), 'Mismatch flag cleared.')}
                     >
                       <CheckCircle2 className="h-3 w-3 mr-1" />Clear
                     </Button>
+                    {status(`penny:${row.orderId}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1423,9 +1446,10 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.accountingFollowUpObligations.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="follow-ups" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Accounting follow-ups owed, with nothing to re-drive them (${data.summary.accountingFollowUpObligations})`}
+            alwaysShowDetail
+            {...heading('follow-ups')} count={data.summary.accountingFollowUpObligations}
             /*
              * RENDERED FROM THE REGISTRY, NOT RESTATED (o3d-0bfh r9, Codex HIGH).
              *
@@ -1464,7 +1488,7 @@ export function ExceptionsClient({ data }: Props) {
                 <TableRow key={row.id}>
                   <TableCell className="text-xs">{row.connector}</TableCell>
                   <TableCell className="text-xs">{row.type} <StatusBadge domain="accountingSync" status={row.status} size="sm" /></TableCell>
-                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}</TableCell>
+                  <TableCell className="text-xs"><RecordRefLink links={links} type={row.referenceType} id={row.referenceId} /></TableCell>
                   <TableCell className="text-xs font-mono">{row.externalTransactionId ?? '—'}{row.standingLabel ? <span className="ml-1 text-amber-700 dark:text-amber-400" data-testid="backlog-standing">({row.standingLabel})</span> : null}</TableCell>
                   <TableCell className="text-xs">{row.owedSince ? new Date(row.owedSince).toLocaleString() : '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{row.blockedBy} — {row.operatorRemedy}</TableCell>
@@ -1482,10 +1506,11 @@ export function ExceptionsClient({ data }: Props) {
         section below is capped at the oldest 50 debts — which is exactly how a newer claim became unreachable.
         Its Release control acts on `refusalId`, so it works whether or not that refusal is rendered below.
       */}
-      {claims.length > 0 || claimsTotal > 0 ? (
-        <Card className="p-4 space-y-3">
+      {(claims.length > 0 || claimsTotal > 0) && !hiddenSections.includes('hand-post-claims') ? (
+        <Card id="hand-post-claims" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Postings being settled by hand (${claimsTotal})`}
+            alwaysShowDetail
+            {...heading('hand-post-claims')} count={claimsTotal}
             detail={ACCOUNTING_POSTING_HAND_POST_CLAIM_DETAIL}
             shown={claims.length}
             total={claimsMatched ?? claimsTotal}
@@ -1503,7 +1528,7 @@ export function ExceptionsClient({ data }: Props) {
                     <span className={claim.stale ? 'text-amber-700' : undefined}>
                       {claim.heldForHours < 1 ? 'under an hour' : `${claim.heldForHours} h`}
                     </span>
-                    <span className="font-mono">{claim.referenceType}/{claim.referenceId}</span>
+                    <RecordRefLink links={links} type={claim.referenceType} id={claim.referenceId} />
                     <RefundRefNames refundRef={claim.refundRef} />
                     <span>{claim.type}</span>
                     <span>— {claim.mine ? 'you' : (claim.byName ?? 'another operator')}</span>
@@ -1511,11 +1536,12 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: `${claim.type} ${claim.referenceType}/${claim.referenceId}${refundRowLabelSuffix(claim.refundRef)}`, input: NOT_LOADED_HAND_POST_INPUT })}
+                      disabled={rowPending(claim.refusalId)}
+                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: refusalLabel(claim), input: NOT_LOADED_HAND_POST_INPUT })}
                     >
                       <XCircle className="h-3 w-3 mr-1" />Release
                     </Button>
+                    {status(claim.refusalId)}
                   </li>
                 ))}
               </ul>
@@ -1559,7 +1585,7 @@ export function ExceptionsClient({ data }: Props) {
               {claims.map((claim) => (
                 <TableRow key={claim.refusalId}>
                   <TableCell className="text-xs">{claim.type}</TableCell>
-                  <TableCell className="text-xs font-mono">{claim.referenceType}/{claim.referenceId}<RefundRefNames refundRef={claim.refundRef} /></TableCell>
+                  <TableCell className="text-xs"><RecordRefLink links={links} type={claim.referenceType} id={claim.referenceId} /><RefundRefNames refundRef={claim.refundRef} /></TableCell>
                   <TableCell className="text-xs">
                     {claim.mine ? 'You' : (claim.byName ?? 'another operator')}
                     <div className="text-muted-foreground">since {formatDateTime(claim.at)}</div>
@@ -1587,11 +1613,12 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: `${claim.type} ${claim.referenceType}/${claim.referenceId}${refundRowLabelSuffix(claim.refundRef)}`, input: NOT_LOADED_HAND_POST_INPUT })}
+                      disabled={rowPending(claim.refusalId)}
+                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: refusalLabel(claim), input: NOT_LOADED_HAND_POST_INPUT })}
                     >
                       <XCircle className="h-3 w-3 mr-1" />Release
                     </Button>
+                    {status(claim.refusalId)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1616,9 +1643,10 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.accountingPostingRefusals.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="posting-refusals" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Accounting postings IMS refused to queue (${data.summary.accountingPostingRefusals})`}
+            alwaysShowDetail
+            {...heading('posting-refusals')} count={data.summary.accountingPostingRefusals}
             /*
              * o3d-j625 r4/r5. Every sentence a refusal shows below is the REFUSING SITE's own — the reason,
              * what stands in IMS and the remedy are columns on the row, so this page cannot drift into a
@@ -1651,7 +1679,7 @@ export function ExceptionsClient({ data }: Props) {
                         where the operator reads it, not only in the remedy column. */}
                     {row.unconfirmed ? <div className="text-muted-foreground">Unconfirmed — not yet known to be owed</div> : null}
                   </TableCell>
-                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}<RefundRefNames refundRef={row.refundRef} /></TableCell>
+                  <TableCell className="text-xs"><RecordRefLink links={links} type={row.referenceType} id={row.referenceId} /><RefundRefNames refundRef={row.refundRef} /></TableCell>
                   <TableCell className="text-xs">{row.chartConnector ?? 'none'} → {row.activeConnector ?? 'none'}</TableCell>
                   <TableCell className="text-xs">
                     {new Date(row.firstRefusedAt).toLocaleString()}
@@ -1687,8 +1715,8 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => runAction(
+                        disabled={rowPending(row.id)}
+                        onClick={() => runAction(row.id, refusalLabel(row), 
                           () => closeRecordedRefundCreditNoteRefusalAction(row.id),
                           `Closed the row${refundRowLabelSuffix(row.refundRef)}.`,
                         )}
@@ -1701,8 +1729,8 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => setClaimingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}`, input: handPostInputOf(row) })}
+                        disabled={rowPending(row.id)}
+                        onClick={() => setClaimingRefusal({ id: row.id, label: refusalLabel(row), input: handPostInputOf(row) })}
                       >
                         <PencilLine className="h-3 w-3 mr-1" />Take for hand posting
                       </Button>
@@ -1722,8 +1750,8 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => { setMarkingNote(''); setMarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}`, input: handPostInputOf(row) }) }}
+                        disabled={rowPending(row.id)}
+                        onClick={() => { setMarkingNote(''); setMarkingRefusal({ id: row.id, label: refusalLabel(row), input: handPostInputOf(row) }) }}
                       >
                         <CheckCircle2 className="h-3 w-3 mr-1" />Mark as handled
                       </Button>
@@ -1733,12 +1761,13 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isPending}
-                        onClick={() => setReleasingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}`, input: handPostInputOf(row) })}
+                        disabled={rowPending(row.id)}
+                        onClick={() => setReleasingRefusal({ id: row.id, label: refusalLabel(row), input: handPostInputOf(row) })}
                       >
                         <XCircle className="h-3 w-3 mr-1" />Release
                       </Button>
                     ) : null}
+                    {status(row.id)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1748,9 +1777,10 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.accountingPostingRefusalsResolved.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="resolved-refusals" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title="Refused postings resolved in the last 30 days"
+            alwaysShowDetail
+            {...heading('resolved-refusals')}
             detail={ACCOUNTING_POSTING_REFUSAL_RESOLVED_DETAIL}
             shown={data.accountingPostingRefusalsResolved.length}
             total={data.accountingPostingRefusalsResolved.length}
@@ -1770,7 +1800,7 @@ export function ExceptionsClient({ data }: Props) {
               {data.accountingPostingRefusalsResolved.map((row) => (
                 <TableRow key={row.id}>
                   <TableCell className="text-xs">{row.type}</TableCell>
-                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}<RefundRefNames refundRef={row.refundRef} /></TableCell>
+                  <TableCell className="text-xs"><RecordRefLink links={links} type={row.referenceType} id={row.referenceId} /><RefundRefNames refundRef={row.refundRef} /></TableCell>
                   <TableCell className="text-xs">{new Date(row.resolvedAt).toLocaleString()}</TableCell>
                   <TableCell className="text-xs">
                     {row.resolution === 'handled_manually'
@@ -1786,9 +1816,9 @@ export function ExceptionsClient({ data }: Props) {
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={isPending || !row.unmarkable}
+                          disabled={rowPending(row.id) || !row.unmarkable}
                           title={row.unmarkable ? undefined : (row.unmarkUnavailableReason ?? undefined)}
-                          onClick={() => setUnmarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}` })}
+                          onClick={() => setUnmarkingRefusal({ id: row.id, label: refusalLabel(row) })}
                         >
                           <RotateCcw className="h-3 w-3 mr-1" />Unmark
                         </Button>
@@ -1797,6 +1827,7 @@ export function ExceptionsClient({ data }: Props) {
                         )}
                       </>
                     ) : null}
+                    {status(row.id)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1806,9 +1837,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.productStructureConflicts.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="product-conflicts" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WooCommerce products — structure conflicts (${data.summary.productStructureConflicts})`}
+            {...heading('product-conflicts')} count={data.summary.productStructureConflicts}
             detail="The WooCommerce product sync refused to overwrite IMS-owned structure (bundle/BOM composition, a variable parent's children, a variant's parent), so the WooCommerce objects listed here exist nowhere in IMS — orders for those SKUs will import without a product or an allocation. Decide which side is right, then fix it in IMS or in WooCommerce; there is nothing to acknowledge, the next sync clears the row by itself. The product reconcile does not move past a conflicted product, so it retries automatically."
             shown={data.productStructureConflicts.length}
             total={data.summary.productStructureConflicts}
@@ -1848,9 +1879,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.wcOrderEdits.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="wc-order-edits" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WooCommerce orders — edited after import (${data.summary.wcOrderEdits})`}
+            {...heading('wc-order-edits')} count={data.summary.wcOrderEdits}
             detail="These orders were changed in WooCommerce (a line added, removed or swapped, a quantity or the total changed) after IMS imported them. IMS does not rewrite an imported order's lines or total, so it keeps allocating, sending to the warehouse and invoicing the ORIGINAL content. Compare the two orders and decide: amend the IMS order or the warehouse order by hand, or undo the edit in WooCommerce. There is nothing to acknowledge: the row clears itself when a later WooCommerce update shows the two orders agree again."
             shown={data.wcOrderEdits.length}
             total={data.summary.wcOrderEdits}
@@ -1885,9 +1916,10 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.wcHandLinkedStatusChanges.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="hand-linked" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Hand-linked orders — cancelled or withdrawn in WooCommerce (${data.summary.wcHandLinkedStatusChanges})`}
+            alwaysShowDetail
+            {...heading('hand-linked')} count={data.summary.wcHandLinkedStatusChanges}
             detail="WooCommerce reports a cancellation or a right-of-withdrawal request for the order you linked to a hand-made IMS order. IMS did not cancel or change your order, but it is HELD FROM THE WAREHOUSE (it is not sent) until this row is marked handled. Check with the customer and cancel the order here if it must not ship, then press Mark handled to release it. The row never clears by itself."
             shown={data.wcHandLinkedStatusChanges.length}
             total={data.summary.wcHandLinkedStatusChanges}
@@ -1920,11 +1952,12 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => runAction(() => dismissWcHandLinkedStatusChange(row.id), `Marked the WooCommerce status change on ${row.orderNumber ?? row.externalOrderNumber ?? row.id} as handled.`)}
+                      disabled={rowPending(`linked:${row.id}`)}
+                      onClick={() => runAction(`linked:${row.id}`, `Order ${row.orderNumber ?? row.externalOrderNumber ?? row.id}`, () => dismissWcHandLinkedStatusChange(row.id), `Marked the WooCommerce status change on ${row.orderNumber ?? row.externalOrderNumber ?? row.id} as handled.`)}
                     >
                       Mark handled
                     </Button>
+                    {status(`linked:${row.id}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1934,9 +1967,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.wcCompletionRefusals.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="completion-refusals" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WooCommerce orders — completed in the store but not fulfilled in IMS (${data.summary.wcCompletionRefusals})`}
+            {...heading('completion-refusals')} count={data.summary.wcCompletionRefusals}
             detail="WooCommerce says these orders are completed, but IMS refused to turn that into shipments (for example the shipment lines do not cover what was ordered, net of refunds, or the IMS order has no lines at all). The store's notification was acknowledged and will not be sent again, so nothing brings the order back on its own. Open the order, put the shortfall right (or fulfil it in IMS), and the row clears by itself once the order is shipped, completed or cancelled. The exception is an order the store has REOPENED after it was completed: IMS keeps it fenced from the warehouse (the goods may already have left) and shows a Confirm button, which asks you to sign in again and records who confirmed that IMS may fulfil it."
             shown={data.wcCompletionRefusals.length}
             total={data.summary.wcCompletionRefusals}
@@ -1966,15 +1999,16 @@ export function ExceptionsClient({ data }: Props) {
                         type="button"
                         variant="ghost"
                         size="sm"
-                        disabled={isPending}
+                        disabled={rowPending(`completion:${row.orderId}`)}
                         onClick={() => {
                           if (!window.confirm(`Confirm that IMS may fulfil order ${row.orderNumber ?? row.orderId}? The store had reported it completed, so its goods may already have left. IMS re-reads the store first, and after you confirm the order can be allocated and sent from the warehouse. Only continue if you have checked that nothing has been despatched.`)) return
-                          runAction(() => confirmReopenedOrderFulfillableByIms(row.orderId), `IMS may now fulfil ${row.orderNumber ?? row.orderId}.`)
+                          runAction(`completion:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, () => confirmReopenedOrderFulfillableByIms(row.orderId), `IMS may now fulfil ${row.orderNumber ?? row.orderId}.`)
                         }}
                       >
                         <CheckCircle2 className="h-3 w-3 mr-1" />Confirm IMS may fulfil
                       </Button>
                     ) : null}
+                    {status(`completion:${row.orderId}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1984,9 +2018,10 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.doublePostageFlags.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="double-postage" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`Merged orders — possible double postage (${data.summary.doublePostageFlags})`}
+            alwaysShowDetail
+            {...heading('double-postage')} count={data.summary.doublePostageFlags}
             detail="The warehouse merged these orders into one parcel and more than one of the merged orders charged the customer postage. IMS never refunds automatically and the warehouse does not need to do anything. Check the orders, refund the extra postage by hand if it is due, then press Clear (it asks you to sign in again and records who cleared it)."
             shown={data.doublePostageFlags.length}
             total={data.summary.doublePostageFlags}
@@ -2015,11 +2050,12 @@ export function ExceptionsClient({ data }: Props) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      disabled={isPending}
-                      onClick={() => runAction(() => clearDoublePostageFlag(row.orderId), `Cleared the double-postage flag for ${row.orderNumber ?? row.orderId}.`)}
+                      disabled={rowPending(`postage:${row.orderId}`)}
+                      onClick={() => runAction(`postage:${row.orderId}`, `Order ${row.orderNumber ?? row.orderId}`, () => clearDoublePostageFlag(row.orderId), `Cleared the double-postage flag for ${row.orderNumber ?? row.orderId}.`)}
                     >
                       <CheckCircle2 className="h-3 w-3 mr-1" />Clear
                     </Button>
+                    {status(`postage:${row.orderId}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -2029,9 +2065,9 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {data.blockedWcOrders.length > 0 ? (
-        <Card className="p-4 space-y-3">
+        <Card id="blocked-imports" className="p-4 space-y-3 scroll-mt-4">
           <SectionHeading
-            title={`WooCommerce orders — blocked from import (${data.summary.blockedWcOrders})`}
+            {...heading('blocked-imports')} count={data.summary.blockedWcOrders}
             detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports. Orders marked Needs manual import were refused by the exact store-credit check and will not import by themselves: check each in WooCommerce, create the sales order by hand, then press Link hand-made order and enter that sales order's id. Linking records the WooCommerce order on your order so it is never imported a second time, and clears this row. After linking, changes to that WooCommerce order are no longer imported: refunds and payments are recorded in IMS on the sales order. Do not leave a hand-made order unlinked."
             shown={data.blockedWcOrders.length}
             total={data.summary.blockedWcOrders}
@@ -2075,7 +2111,7 @@ export function ExceptionsClient({ data }: Props) {
                             type="button"
                             size="sm"
                             variant="outline"
-                            disabled={isPending || linkSalesOrderId.trim() === ''}
+                            disabled={isPending || rowPending(`blocked:${row.id}`) || linkSalesOrderId.trim() === ''}
                             onClick={() => {
                               const salesOrderId = linkSalesOrderId
                               setError('')
@@ -2109,26 +2145,27 @@ export function ExceptionsClient({ data }: Props) {
                             <Button
                               type="button"
                               size="sm"
-                              disabled={isPending || !linkPreview || !linkPreview.success || linkPreview.problems.length > 0}
+                              disabled={rowPending(`blocked:${row.id}`) || !linkPreview || !linkPreview.success || linkPreview.problems.length > 0}
                               onClick={() => {
                                 const salesOrderId = linkSalesOrderId
                                 setLinkingBlockedRowId(null)
                                 setLinkSalesOrderId('')
                                 setLinkPreview(null)
-                                runAction(() => linkHandMadeOrderToBlockedWcOrder(row.id, salesOrderId), `Linked the sales order to WooCommerce order #${row.externalOrderNumber || row.externalOrderId}. Changes to that WooCommerce order are no longer imported: refunds and payments are recorded in IMS on the sales order.`)
+                                runAction(`blocked:${row.id}`, `WooCommerce order #${row.externalOrderNumber || row.externalOrderId}`, () => linkHandMadeOrderToBlockedWcOrder(row.id, salesOrderId), `Linked the sales order to WooCommerce order #${row.externalOrderNumber || row.externalOrderId}. Changes to that WooCommerce order are no longer imported: refunds and payments are recorded in IMS on the sales order.`)
                               }}
                             >
                               Link
                             </Button>
-                            <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => { setLinkingBlockedRowId(null); setLinkSalesOrderId(''); setLinkPreview(null) }}>Cancel</Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={rowPending(`blocked:${row.id}`)} onClick={() => { setLinkingBlockedRowId(null); setLinkSalesOrderId(''); setLinkPreview(null) }}>Cancel</Button>
                           </div>
                         </div>
                       ) : (
-                        <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => { setLinkingBlockedRowId(row.id); setLinkSalesOrderId(''); setLinkPreview(null) }}>
+                        <Button type="button" size="sm" variant="outline" disabled={rowPending(`blocked:${row.id}`)} onClick={() => { setLinkingBlockedRowId(row.id); setLinkSalesOrderId(''); setLinkPreview(null) }}>
                           Link hand-made order
                         </Button>
                       )
                     ) : null}
+                    {status(`blocked:${row.id}`)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -2137,7 +2174,9 @@ export function ExceptionsClient({ data }: Props) {
         </Card>
       ) : null}
 
-      {isPending ? <p className="text-xs text-muted-foreground flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" />Working…</p> : null}
+      <div role="status" aria-live="polite">
+        {isPending ? <p className="text-xs text-muted-foreground flex items-center gap-1"><Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />Working…</p> : null}
+      </div>
     </div>
   )
 }
@@ -2155,19 +2194,37 @@ function RefundRefNames({ refundRef }: { refundRef: RefundRowRef | null }) {
   )
 }
 
-function SectionHeading({ title, detail, shown, total }: { title: string; detail: string; shown?: number; total?: number }) {
+function SectionHeading({ title, count, help, detail, shown, total, filtered, alwaysShowDetail }: {
+  title: string
+  count?: number
+  /** Plain words: what this means and what to do. */
+  help: string
+  /** The fuller account, collapsed unless it carries a warning the operator must read before acting. */
+  detail: string
+  shown?: number
+  total?: number
+  filtered?: boolean
+  alwaysShowDetail?: boolean
+}) {
   const capped = shown != null && total != null && total > shown
   return (
-    <div>
-      <h2 className="text-sm font-semibold">{title}</h2>
-      <p className="text-xs text-muted-foreground">
-        {detail}
-        {capped ? ` Showing the ${shown} most recent of ${total}.` : ''}
-      </p>
+    <div className="space-y-1">
+      <h2 className="text-sm font-semibold">{count == null ? title : `${title} (${count})`}</h2>
+      <p className="text-sm">{help}</p>
+      {capped ? (
+        <p className="text-xs text-muted-foreground">
+          {filtered ? `Showing ${shown} matching of ${total}.` : `Showing the ${shown} most recent of ${total}.`}
+        </p>
+      ) : null}
+      {alwaysShowDetail ? <p className="text-xs text-muted-foreground">{detail}</p> : (
+        <details className="text-xs text-muted-foreground">
+          <summary className="inline-block min-h-6 cursor-pointer underline underline-offset-2">Details<span className="sr-only">: {title}</span></summary>
+          <p className="mt-1">{detail}</p>
+        </details>
+      )}
     </div>
   )
 }
-
 
 /**
  * o3d-54p — the operator's end of the cross-order refund-park recovery.

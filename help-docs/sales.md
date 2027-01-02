@@ -492,7 +492,7 @@ refunded units' unshipped reservation automatically, without any action from you
 
 If a release row has a status this version of IMS does not recognise (typically written by a newer
 version before a rollback), IMS cannot finish it and shows no button for it. Dispatch is refused and the
-refusal names the unrecognised status. The row is listed under **Integration outbox** on the Sync
+refusal names the unrecognised status. The row is listed under **Messages to other systems that failed** on the Sync
 Exceptions page, marked as needing an administrator, and counted in its total. It cannot be cleared from
 the app: deploy the version that recognises the status, or escalate it to whoever runs IMS deployments.
 

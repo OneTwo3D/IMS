@@ -33,6 +33,7 @@ import {
 } from '@/lib/domain/accounting/followup-enqueue-outcome'
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { exceptionSection } from '@/lib/domain/sync/exception-sections'
 import {
   ACCOUNTING_FOLLOW_UP_RECOVERY,
   CONNECTORS_WITH_FOLLOW_UP_SWEEP,
@@ -1997,7 +1998,8 @@ test('[o3d-j625 r5] the refusal inbox section and every new refusal surface carr
   const slice = inbox.code.slice(starts[at]!, starts[at + 1] ?? inbox.code.length)
 
   // CONTROL: the slice is this section and not the whole file.
-  assert.match(slice, /Accounting postings IMS refused to queue/)
+  assert.match(slice, /heading\('posting-refusals'\)/)
+  assert.equal(exceptionSection('posting-refusals').title, 'Accounting postings IMS refused to queue')
   assert.equal(slice.includes('accountingFollowUpObligations'), false, 'and it stops before the next section')
 
   // The section text is ONE exported string, not a literal authored here — the r8 shape, banned.
@@ -2038,7 +2040,8 @@ test('[o3d-0bfh r9] the exception inbox renders the registry remedy and authors 
 
   // CONTROL: the slice is the right region and is not the whole file, so the assertions below
   // cannot pass by looking at nothing.
-  assert.match(slice, /Accounting follow-ups owed, with nothing to re-drive them/, 'the slice is this section')
+  assert.match(slice, /heading\('follow-ups'\)/, 'the slice is this section')
+  assert.equal(exceptionSection('follow-ups').title, 'Accounting follow-ups owed, with nothing to re-drive them')
   assert.match(slice, /<SectionHeading/, 'and it contains the heading being checked')
   assert.equal(slice.includes('productStructureConflicts'), false, 'and stops before the next section')
 

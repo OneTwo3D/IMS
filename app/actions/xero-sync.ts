@@ -6,6 +6,7 @@ import { freshAuthFailureResult, requireFreshPermission, requirePermission, requ
 import { revalidatePath } from 'next/cache'
 import { lockOrdersOfInvoiceRows, recomputeInvoicingStateForSyncLogs } from '@/lib/domain/sales/invoicing-state-sites'
 import { db } from '@/lib/db'
+import { loadRecordLinks, recordKey, type RecordLink } from '@/lib/domain/sync/record-links'
 import { checkBulkRetryConfirmation, isUsableEntryId } from '@/lib/domain/accounting/bulk-retry-confirmation'
 import type { BulkRetryConfirmation } from '@/lib/typed-confirmation'
 import { logActivity } from '@/lib/activity-log'
@@ -556,6 +557,8 @@ export async function fetchXeroTaxRates(
 // ---------------------------------------------------------------------------
 
 export type XeroSyncLogRow = {
+  /** The record `referenceType`/`referenceId` names, by its number, for display. */
+  record?: RecordLink | null
   id: string
   type: string
   status: string
@@ -588,6 +591,11 @@ export type XeroSyncLogRow = {
 /** How many failed rows older than the newest page the sync log still lists. A 'use server' file may only export async functions. */
 const OLDER_FAILED_SYNC_ROWS_LIMIT = 200
 
+async function withRecords(rows: XeroSyncLogRow[]): Promise<XeroSyncLogRow[]> {
+  const links = await loadRecordLinks(db, rows.map((row) => ({ type: row.referenceType, id: row.referenceId })))
+  return rows.map((row) => ({ ...row, record: links[recordKey(row.referenceType, row.referenceId)] ?? null }))
+}
+
 export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
   // o3d-1fel: sync-log rows carry referenceId / externalTransactionId / errorMessage.
   await requireSyncPermission()
@@ -603,7 +611,7 @@ export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
     orderBy: { createdAt: 'desc' },
     take: OLDER_FAILED_SYNC_ROWS_LIMIT,
   })
-  return [...latest, ...olderFailed].map(r => ({
+  return withRecords([...latest, ...olderFailed].map(r => ({
     id: r.id,
     type: r.type,
     status: r.status,
@@ -617,7 +625,7 @@ export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
     abandonedBeforeRemoteCall: r.abandonedBeforeRemoteCall,
     syncedAt: r.syncedAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
-  }))
+  })))
 }
 
 // ---------------------------------------------------------------------------

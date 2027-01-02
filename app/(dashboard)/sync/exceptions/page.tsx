@@ -8,6 +8,9 @@ import { getSession } from '@/lib/auth/server'
 import { listWcDeletedOrderHolds } from '@/app/actions/wc-dirty-order-deleted'
 import { WcDeletedOrderHoldsSection } from './wc-deleted-order-holds-section'
 import { ExceptionsClient } from './exceptions-client'
+import { InboxIndex } from './inbox-index'
+import { narrowExceptionPage } from './narrow-page'
+import { parseInboxFilters } from '@/lib/domain/sync/exception-filter'
 import { GiftCardLinesSection } from './gift-card-lines-section'
 import { WmsOperatorTasksSection } from './wms-operator-tasks-section'
 import { ShopRefundTasksSection } from './shop-refund-tasks-section'
@@ -25,9 +28,10 @@ export const metadata: Metadata = {
 
 export const dynamic = 'force-dynamic'
 
-export default async function SyncExceptionsPage({ searchParams }: { searchParams: Promise<{ gcPage?: string; wqPage?: string; srPage?: string; rdPage?: string; srtPage?: string }> }) {
-  const { gcPage, wqPage, srPage, rdPage, srtPage } = await searchParams
-  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, session, scannedReturnPage, nightlyCheck] = await Promise.all([
+export default async function SyncExceptionsPage({ searchParams }: { searchParams: Promise<{ gcPage?: string; wqPage?: string; srPage?: string; rdPage?: string; srtPage?: string; type?: string; connector?: string; q?: string }> }) {
+  const params = await searchParams
+  const { gcPage, wqPage, srPage, rdPage, srtPage } = params
+  const [inbox, giftCards, operatorTasks, shopRefunds, refusedActions, divergences, refundDeletes, deletedHolds, session, scannedReturns, nightlyCheck] = await Promise.all([
     getExceptionInboxData(),
     listGiftCardLinesToResolve(Number.parseInt(gcPage ?? '0', 10) || 0),
     listWmsOperatorTasks(Number.parseInt(wqPage ?? '0', 10) || 0),
@@ -40,18 +44,24 @@ export default async function SyncExceptionsPage({ searchParams }: { searchParam
     listScannedReturnTasks(Number.parseInt(srtPage ?? '0', 10) || 0),
     getNightlyCheckView(),
   ])
+  const view = narrowExceptionPage(parseInboxFilters(params), {
+    inbox, giftCards, operatorTasks, shopRefunds, refusedActions, divergences, refundDeletes, deletedHolds, scannedReturns, nightlyCheck,
+  })
+  const { filters, shown } = view
+  const { data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, scannedReturnPage } = view
   return (
     <div className="space-y-4">
-      <NightlyCheckSection view={nightlyCheck} />
-      <RefundDeleteTasksSection data={refundDeletePage} />
-      <ShopRefundTasksSection data={shopRefundPage} />
-      <WmsOperatorTasksSection data={operatorTaskPage} />
-      <ScannedReturnTasksSection data={scannedReturnPage} />
-      <RefusedActionsSection data={refusedActionPage} />
-      <WcDeletedOrderHoldsSection data={deletedHoldPage} isAdmin={session?.user?.role === 'ADMIN'} />
-      <WcOrderDivergencesSection data={divergencePage} />
-      <GiftCardLinesSection data={giftCardPage} />
-      <ExceptionsClient data={data} />
+      <InboxIndex total={inbox.summary.total} entries={view.entries} connectors={view.connectors} filters={filters} matches={view.matches} />
+      {shown('nightly-check') && <NightlyCheckSection view={nightlyCheck} />}
+      {shown('refund-delete-tasks') && <RefundDeleteTasksSection data={refundDeletePage} />}
+      {shown('shop-refund-tasks') && <ShopRefundTasksSection data={shopRefundPage} />}
+      {shown('wms-operator-tasks') && <WmsOperatorTasksSection data={operatorTaskPage} />}
+      {shown('scanned-return-tasks') && <ScannedReturnTasksSection data={scannedReturnPage} />}
+      {shown('refused-actions') && <RefusedActionsSection data={refusedActionPage} />}
+      {shown('wc-deleted-order-holds') && <WcDeletedOrderHoldsSection data={deletedHoldPage} isAdmin={session?.user?.role === 'ADMIN'} />}
+      {shown('wc-order-divergences') && <WcOrderDivergencesSection data={divergencePage} />}
+      {shown('gift-card-lines') && <GiftCardLinesSection data={giftCardPage} />}
+      <ExceptionsClient data={data} filtered={view.filtered} hiddenSections={view.hiddenSections} />
     </div>
   )
 }

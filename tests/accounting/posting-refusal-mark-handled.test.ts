@@ -1705,7 +1705,7 @@ test('[unmark] the button follows the server: kinds that can never be unmarked a
   assert.equal(unmarkAllowedForKind({ kind: 'bill_payment_ledger_settled', suppressedAt: null }), true, 'a mark that wrote no suppression is judged by the rows')
   const { readFileSync } = await import('node:fs')
   const client = readFileSync('app/(dashboard)/sync/exceptions/exceptions-client.tsx', 'utf8')
-  assert.match(client, /disabled=\{isPending \|\| !row\.unmarkable\}/)
+  assert.match(client, /disabled=\{rowPending\(row\.id\) \|\| !row\.unmarkable\}/)
 })
 
 test('[unmark] stale deferral counters from before the mark do not start the reopened episode in debt', async () => {

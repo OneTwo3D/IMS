@@ -1157,7 +1157,9 @@ test('[o3d-j625 r26] the claims section makes NO completeness claim, and no hedg
 
   // NON-VACUITY: the section still EXISTS and still says what it is for, so this is an absence inside a
   // living surface rather than a test that passes because the whole feature was deleted.
-  assert.match(rendered, /Postings being settled by hand/, 'the section is still there')
+  assert.match(rendered, /heading\('hand-post-claims'\)/, 'the section is still there')
+  const { exceptionSection } = await import('@/lib/domain/sync/exception-sections')
+  assert.equal(exceptionSection('hand-post-claims').title, 'Postings being settled by hand')
   assert.match(rendered, /Show more claims/, 'with paging as navigation')
   assert.match(rendered, /Release/, 'and Release on its rows')
   console.log('[r26 absence] section present, completeness claim and both of its supports absent')

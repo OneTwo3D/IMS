@@ -26,7 +26,7 @@ export function NightlyCheckSection({ view }: { view: NightlyCheckView | null })
   ]
   if (result.comparisons.length + result.problemCount + result.warnings.length + notChecked.length === 0) return null
   return (
-    <Card id="nightly-check" className="p-4 space-y-3">
+    <Card id="nightly-check" className="p-4 space-y-3 scroll-mt-4">
       <div>
         <h2 className="text-sm font-semibold">Nightly check results</h2>
         <p className="text-xs text-muted-foreground">{`Last checked ${dateText(result.checkedAt)}.`}</p>

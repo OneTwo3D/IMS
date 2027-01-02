@@ -1,11 +1,10 @@
 'use client'
 
-import { useState, useTransition } from 'react'
-import { useRouter } from 'next/navigation'
+import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { confirmWcOrderDeletedAction, type WcDeletedOrderHoldPage } from '@/app/actions/wc-dirty-order-deleted'
-import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { RowStatus, useRowActions } from './row-actions'
 
 /**
  * Orders WooCommerce says no longer exist (it answered "no such order" when IMS asked by id), which still stop IMS pushing higher stock levels to the
@@ -13,26 +12,13 @@ import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-
  */
 export function WcDeletedOrderHoldsSection({ data, isAdmin }: { data: WcDeletedOrderHoldPage; isAdmin: boolean }) {
   const { rows, total, shown } = data
-  const router = useRouter()
-  const { promptReauth, stepUpDialog } = useStepUpReauth()
-  const [isPending, startTransition] = useTransition()
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const { run, pending, rows: rowState, stepUpDialog } = useRowActions()
   const [acked, setAcked] = useState<Record<string, boolean>>({})
 
   if (total === 0) return null
 
-  function confirm(id: string, ack: boolean) {
-    setError('')
-    setNotice('')
-    startTransition(async () => {
-      let result = await confirmWcOrderDeletedAction(id, ack)
-      if (isFreshAuthFailure(result) && (await promptReauth())) result = await confirmWcOrderDeletedAction(id, ack)
-      if (isFreshAuthFailure(result)) return setError('A fresh sign-in is needed to confirm this.')
-      if (!result.success) return setError('error' in result ? result.error : 'The entry was not cleared.')
-      setNotice(result.notice)
-      router.refresh()
-    })
+  function confirm(id: string, ack: boolean, record: string) {
+    void run(id, record, () => confirmWcOrderDeletedAction(id, ack), 'Confirmed.', 'A fresh sign-in is needed to confirm this.')
   }
 
   return (
@@ -45,8 +31,6 @@ export function WcDeletedOrderHoldsSection({ data, isAdmin }: { data: WcDeletedO
           {isAdmin ? '' : ' Only an administrator can confirm.'}
         </p>
       </div>
-      {error && <p className="text-sm text-destructive">{error}</p>}
-      {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
       <div className="space-y-3">
         {rows.map((row) => (
           <div key={row.id} className="rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2">
@@ -65,7 +49,8 @@ export function WcDeletedOrderHoldsSection({ data, isAdmin }: { data: WcDeletedO
                 </label>
               )}
             </div>
-            {isAdmin && <Button size="sm" variant="outline" disabled={isPending || (row.needsAcknowledgement && acked[row.id] !== true)} onClick={() => confirm(row.id, acked[row.id] === true)}>Confirmed deleted in WooCommerce</Button>}
+            {isAdmin && <Button size="sm" variant="outline" disabled={pending(row.id) || (row.needsAcknowledgement && acked[row.id] !== true)} onClick={() => confirm(row.id, acked[row.id] === true, `WooCommerce order ${row.wcOrderId}`)}>Confirmed deleted in WooCommerce</Button>}
+            <div className="w-full"><RowStatus state={rowState[row.id]} /></div>
           </div>
         ))}
       </div>

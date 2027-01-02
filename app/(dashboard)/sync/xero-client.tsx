@@ -4,6 +4,7 @@ import { DailyBatchPreviewRefusals, DailyBatchPreviewRunBlocked, DailyBatchPrevi
 import { ACCOUNTING_CONNECTORS, getAccountingConnectorDefinition } from '@/lib/connectors/accounting-registry'
 import { useState, useTransition, useEffect } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
+import Link from 'next/link'
 import { RefreshCw, Loader2, Link2, Link2Off, ArrowUpFromLine, CheckCircle2, Plus, Trash2, AlertTriangle, Receipt, RotateCcw, ChevronLeft, ChevronRight, ChevronDown, Undo2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
@@ -1330,7 +1331,11 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                               </Badge>
                             )}
                           </TableCell>
-                          <TableCell className="text-xs text-muted-foreground">{log.referenceType}:{log.referenceId.slice(0, 8)}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {log.record?.href
+                              ? <Link className="underline underline-offset-2" href={log.record.href}>{log.record.label}</Link>
+                              : log.record?.label ?? `${log.referenceType}:${log.referenceId.slice(0, 8)}`}
+                          </TableCell>
                           <TableCell
                             className={`font-mono text-xs ${assertedBasis ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground'}`}
                             title={idClaim === null

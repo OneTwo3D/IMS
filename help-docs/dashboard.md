@@ -29,9 +29,9 @@ The problem categories:
 
 | Category | Opens |
 |---|---|
-| Warehouse order pushes blocked | Exception inbox, "WMS order pushes - blocked" |
-| Dispatch reconciliation dead-lettered | Exception inbox, "Dispatch reconciliation" |
-| WooCommerce refunds parked | Exception inbox, "WooCommerce refunds - parked" |
+| Warehouse order pushes blocked | Exception inbox, "Orders the warehouse has not received" |
+| Dispatch reconciliation dead-lettered | Exception inbox, "Despatched orders IMS could not record" |
+| WooCommerce refunds parked | Exception inbox, "Parked refunds not yet recorded in IMS" |
 | Warehouse queries to raise | Exception inbox, "Raise a warehouse query" |
 | Other sync exceptions | The exception inbox (everything else it counts) |
 | Failed accounting sync rows | The accounting connector's Sync Log, showing failed entries only |
