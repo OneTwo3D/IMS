@@ -137,7 +137,7 @@ for (const report of ['ar-aging', 'ap-aging'] as const) {
     const { default: Page } = await import(`@/app/(dashboard)/analytics/${report}/page`)
     const element = await Page({ searchParams: Promise.resolve(search) }) as unknown as Element
     const screen = element.props.columns.filter((column) => column.key.startsWith('bucket')).map((column) => column.label)
-    assert.deepEqual(screen, ['1-14 days', '15-30 days', '31-45 days', '45+ days'])
+    assert.deepEqual(screen, ['1-14 days', '15-30 days', '31-45 days', 'Over 45 days'])
 
     const { agingCsvColumns } = await import('@/app/api/export/finance-analytics/route')
     const csv = agingCsvColumns(report, financeAnalyticsFiltersFromSearch(search))
@@ -150,8 +150,8 @@ for (const report of ['ar-aging', 'ap-aging'] as const) {
 
 test('aging headings: defaults, one-day buckets, and a bucket left empty by an ignored value', async () => {
   const { agingBucketLabels } = await import('@/lib/domain/finance/aging-buckets')
-  assert.deepEqual(Object.values(agingBucketLabels({})), ['1-30 days', '31-60 days', '61-90 days', '90+ days'])
-  assert.deepEqual(Object.values(agingBucketLabels({ bucket1Days: 1, bucket2Days: 2, bucket3Days: 3 })), ['1 days', '2 days', '3 days', '3+ days'])
+  assert.deepEqual(Object.values(agingBucketLabels({})), ['1-30 days', '31-60 days', '61-90 days', 'Over 90 days'])
+  assert.deepEqual(Object.values(agingBucketLabels({ bucket1Days: 1, bucket2Days: 2, bucket3Days: 3 })), ['Day 1', 'Day 2', 'Day 3', 'Over 3 days'])
   // bucket2Days 60 is not above 100, so it is ignored for the default 60: nothing can fall in it.
-  assert.deepEqual(Object.values(agingBucketLabels({ bucket1Days: 100, bucket2Days: 60, bucket3Days: 120 })), ['1-100 days', 'Bucket 2 (empty)', '101-120 days', '120+ days'])
+  assert.deepEqual(Object.values(agingBucketLabels({ bucket1Days: 100, bucket2Days: 60, bucket3Days: 120 })), ['1-100 days', 'Bucket 2 (empty)', '101-120 days', 'Over 120 days'])
 })

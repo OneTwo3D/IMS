@@ -26,7 +26,7 @@ export function agingBucketLabels(filters: AgingBucketFilters): AgingBucketLabel
     if (limit <= covered) return `Bucket ${index + 1} (empty)`
     const from = covered + 1
     covered = limit
-    return from === limit ? `${from} days` : `${from}-${limit} days`
+    return from === limit ? `Day ${from}` : `${from}-${limit} days`
   })
-  return { bucket1: bucket1!, bucket2: bucket2!, bucket3: bucket3!, bucket4: `${covered}+ days` }
+  return { bucket1: bucket1!, bucket2: bucket2!, bucket3: bucket3!, bucket4: `Over ${covered} days` }
 }
