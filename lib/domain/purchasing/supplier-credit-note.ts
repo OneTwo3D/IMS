@@ -78,7 +78,7 @@ export function validateRecordSupplierCreditNote(params: {
 export const supplierCreditDraftRemedy = (isReturnGenerated: boolean, isForClosedUnits = false) => (isForClosedUnits
   ? 'It was drafted for missing units closed on this order, so it cannot be discarded. Undo that closing instead.'
   : isReturnGenerated
-  ? 'It was drafted by a supplier return, so it cannot be discarded. If the supplier has already lowered the bill for the returned goods, leave the draft unposted; otherwise, if the bill is wrong, correct the bill.'
+  ? 'It was drafted by a supplier return, so it cannot be discarded. Use Recalculate on the draft to work it out again from the bill and the other credit notes. If the bill itself is wrong, correct the bill first.'
   : 'Discard the draft on this purchase order, then record a credit note for an amount that fits.')
 
 /**
@@ -285,8 +285,8 @@ export const SUPPLIER_RETURN_CREDIT_MIXED_VAT_MESSAGE = (why: 'units_mixed' | 'n
     not_own_vat: 'its amount does not match the returned units with the VAT of their own bill lines (it may have been drafted at the bill\'s average rate)',
     no_units: 'it does not record which returned units it is for',
     vat_not_recorded: 'the bill does not record the VAT of the returned units\' lines',
-  })[why]}. Enter the credit in Xero by line, each returned line with the VAT it has on the bill, and check the amount against the supplier's credit note. `
-  + 'The credit note was not posted and is still a draft: leave it unposted.',
+  })[why]}. ${why === 'not_own_vat' || why === 'no_units' ? 'Use Recalculate on this draft to work it out again from the returned units. If it still cannot be sent, enter' : 'Enter'} the credit in Xero by line, each returned line with the VAT it has on the bill, and check the amount against the supplier's credit note. `
+  + 'The credit note was not posted and is still a draft: once it is entered in Xero, leave the draft unposted.',
 )
 
 /**

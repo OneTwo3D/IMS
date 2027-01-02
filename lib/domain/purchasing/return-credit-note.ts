@@ -113,7 +113,7 @@ export type ReturnCreditNoteComputation = {
 const EPSILON = 0.0001
 
 /** One minor unit of the currency for each of `lines` lines: as far as rounding line by line can move a total. */
-function roundingSlack(currency: string, lines: number): Decimal {
+export function roundingSlack(currency: string, lines: number): Decimal {
   return multiplyMoney(toDecimal(1).div(toDecimal(10).pow(roundMoney('1.23456789', currency).decimalPlaces())), lines)
 }
 

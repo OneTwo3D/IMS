@@ -191,6 +191,7 @@ import {
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders, receiveCompletedFreightOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
 import { returnCreditAtOwnVat, returnCreditPieces } from '@/lib/domain/purchasing/return-credit-note'
+import { reworkReturnDraft, returnDraftOverCredit } from '@/lib/domain/purchasing/return-credit-recalculate'
 import { inFreshTransaction, lockOrderAndLinkedFreight } from '@/lib/domain/purchasing/po-line-short-closing'
 import { assertOneCreditTreatment, deleteReplacedDrafts, pointPiecesAtNote, readLinkablePieces, shortCreditMismatch } from '@/lib/domain/purchasing/po-short-credit-link'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
@@ -6195,7 +6196,13 @@ export async function recordSupplierFreightCreditNote(input: {
 
 // audit-g5u2.3: post a DRAFT supplier credit note — mark POSTED and (Xero only)
 // queue the ACCPAYCREDIT push so the GL is credited.
-export async function postSupplierCreditNote(id: string): Promise<{ success: boolean; error?: string }> {
+export async function postSupplierCreditNote(
+  id: string,
+  options: {
+    /** The answer to the question below: the figure the person saw as still over-billed. The post goes ahead only while it is that figure. */
+    confirmedStillOverBilled?: number
+  } = {},
+): Promise<{ success: boolean; error?: string; needsConfirmation?: boolean; stillOverBilled?: number }> {
   try {
     await requirePermission('purchasing.invoice')
     const cn = await db.supplierCreditNote.findUnique({
@@ -6636,10 +6643,13 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
             lines: { select: { poLineId: true, costLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true, taxType: true, taxRateValue: true, taxRateId: true, taxReverseCharge: true } },
           },
         })
-        const lockedCredit = await tx.supplierCreditNote.findUnique({ where: { id: cn.id }, select: { status: true, amountForeign: true, fxRateToBase: true, fxEventRateToBase: true } })
+        const lockedCredit = await tx.supplierCreditNote.findUnique({ where: { id: cn.id }, select: { status: true, amountForeign: true, fxRateToBase: true, fxEventRateToBase: true, purchaseInvoiceId: true, returnedUnits: true } })
         // The claim above already set POSTED (and a no-bill rate): compare the credit as it was read, before the claim's own change.
         const sameBill = creditInputsFingerprint(lockedCredit ? { ...lockedCredit, status: cn.status, fxRateToBase: cn.fxRateToBase, fxEventRateToBase: cn.fxEventRateToBase } : null, lockedBill, await otherCreditsForeign(tx)) === creditFingerprintBefore
           && lockedCredit !== null && String(lockedCredit.amountForeign) === String(cn.amountForeign)
+          // Recalculate can change the bill or the units without changing the amount.
+          && lockedCredit.purchaseInvoiceId === cn.purchaseInvoiceId
+          && JSON.stringify(lockedCredit.returnedUnits) === JSON.stringify(cn.returnedUnits)
         let sameAllocation = true
         if (!cn.isReturnGenerated) {
           // Also a note with no link when it was read: one linked since would post without its GR/IR rows.
@@ -6653,6 +6663,15 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
           sameAllocation = JSON.stringify([...lockedAllocation].map(([k, v]) => [k, v.toString()]).sort()) === JSON.stringify([...creditAllocation].map(([k, v]) => [k, v.toString()]).sort())
         }
         if (!sameBill || !sameAllocation) throw new SupplierCreditNoteChangedWhilePosting(cn.id)
+      }
+      // A return's draft that credits more than the order is still over-billed by (the bill was lowered since it was drafted, say) is
+      // asked about, not refused: units received again and not yet billed give the same figures, and there the credit is right.
+      if (cn.isReturnGenerated && !forClosedUnits) {
+        const stillOverBilled = await returnDraftOverCredit(tx, { po: { id: cn.poId, currency: cn.currency }, note: cn, amountForeign: cn.amountForeign })
+        const confirmed = options.confirmedStillOverBilled
+        if (stillOverBilled !== null && (confirmed === undefined || !(Math.abs(confirmed - stillOverBilled) < 0.00005))) {
+          throw new SupplierCreditOverCreditQuestion(stillOverBilled)
+        }
       }
       if (creditPpvBase) await tx.supplierCreditNote.update({ where: { id: cn.id }, data: { ppvBase: creditPpvBase } })
       if (!creditPpvResidueForeign.isZero()) {
@@ -6767,6 +6786,16 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       posted = await postSupplierCreditNoteTransaction()
     } catch (declined) {
       if (declined instanceof PendingDocumentDeletionError) return { success: false, error: declined.message }
+      if (declined instanceof SupplierCreditOverCreditQuestion) {
+        return {
+          success: false,
+          needsConfirmation: true,
+          stillOverBilled: declined.stillOverBilled,
+          error: `This draft credits ${cn.currency} ${Number(cn.amountForeign).toFixed(2)}, but the order is now billed for only ${cn.currency} ${declined.stillOverBilled.toFixed(2)} more than it keeps. `
+            + 'If the bill was lowered for the returned goods, posting would credit them twice: use Recalculate on the draft instead. '
+            + 'Post anyway only if the supplier still owes this amount, for example because goods received since the return are not billed yet.',
+        }
+      }
       if (declined instanceof SupplierCreditNoteChangedWhilePosting) return { success: false, error: declined.message }
       if (!(declined instanceof SupplierCreditNoteEnqueueDeclined)) throw declined
       await logActivity({
@@ -6813,6 +6842,13 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
   }
 }
 
+/** Thrown inside the posting transaction to undo the claim and put the question to the person. */
+class SupplierCreditOverCreditQuestion extends Error {
+  constructor(readonly stillOverBilled: number) {
+    super('The return credit is more than the order is still over-billed by')
+  }
+}
+
 /**
  * Discard a DRAFT supplier credit note that never left IMS. The row is deleted (there is no void status), so it stops counting against its
  * bill. The checks run under the purchase order's lock, which posting takes too; a draft with no bill is posted without it, and there the
@@ -6841,7 +6877,7 @@ export async function discardSupplierCreditNote(poId: string, creditNoteId: stri
       if (queued > 0) return 'This credit note has been queued to accounting, so it cannot be discarded.'
       // The return's GR/IR debit is cleared only by the credit the return itself drafted, and only a further return on the bill would draft it again.
       if (cn.isReturnGenerated) {
-        return 'This credit note was drafted by a supplier return, so it cannot be discarded: IMS does not draft it again for the same return.'
+        return 'This credit note was drafted by a supplier return, so it cannot be discarded: IMS does not draft it again for the same return. If it no longer fits the bill, use Recalculate.'
       }
       // A linked note a person entered may go: its units wait for a credit note again.
       const closed = cn.shortClosingBills.find((piece) => !piece.creditNoteByHand)
@@ -6869,6 +6905,127 @@ export async function discardSupplierCreditNote(poId: string, creditNoteId: stri
     revalidatePath(`/purchase-orders/${input.poId}`)
     return { success: true }
   } catch (e) {
+    return { success: false, error: String(e) }
+  }
+}
+
+/** What Recalculate would do to a supplier return's draft credit note. Shown before it is done. */
+export type ReturnCreditRecalculation = {
+  currentAmount: number
+  /** 0 = the draft would be removed. */
+  newAmount: number
+  unchanged: boolean
+  /** The whole of it in plain words. */
+  message: string
+}
+
+const SEVERAL_BILLS_RECALCULATE_MESSAGE = 'The returned units are now billed on more than one supplier bill, so IMS cannot work this draft out again. The draft was not changed: check the credit against the supplier\'s own credit note.'
+
+/**
+ * RECALCULATE A SUPPLIER RETURN'S DRAFT CREDIT NOTE: what would be drafted for the same returned units now, with every other credit
+ * note left as it is. Without `confirmedAmount` nothing is written and the plan comes back. With it (the new amount the person saw,
+ * 0 = removed) the plan is worked out again under the order's lock and applied only if it is still that amount. The row is changed
+ * in place, never replaced, so its id, who drafted it and when, and its reference, reason and notes all stay.
+ */
+export async function recalculateReturnCreditNote(
+  poId: string,
+  creditNoteId: string,
+  options: { confirmedAmount?: number } = {},
+): Promise<{ success: boolean; error?: string; plan?: ReturnCreditRecalculation }> {
+  try {
+    const session = await requirePermission('purchasing.invoice')
+    const input = z.object({ poId: z.string().min(1), creditNoteId: z.string().min(1), confirmedAmount: z.number().min(0).optional() })
+      .parse({ poId, creditNoteId, confirmedAmount: options.confirmedAmount })
+    const result = await db.$transaction(async (tx): Promise<{ success: boolean; error?: string; plan?: ReturnCreditRecalculation; written?: boolean }> => {
+      // The purchase order first, as posting, discarding, a bill edit, a bill delete and a return all do.
+      await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${input.poId} FOR UPDATE`
+      const cn = await tx.supplierCreditNote.findFirst({
+        where: { id: input.creditNoteId, poId: input.poId },
+        select: {
+          id: true, poId: true, reference: true, returnedUnits: true, status: true, postedAt: true, accountingCreditNoteId: true, isReturnGenerated: true,
+          creditNoteNumber: true, amountForeign: true, amountBase: true, currency: true, purchaseInvoiceId: true, fxRateToBase: true,
+          po: { select: { reference: true, currency: true } },
+        },
+      })
+      const refuse = (error: string) => ({ success: false, error })
+      if (!cn) return refuse('Credit note not found on this purchase order. Reload the page.')
+      const alreadyPosted = 'This credit note has been posted, so it cannot be recalculated.'
+      if (cn.status !== 'DRAFT' || cn.postedAt || cn.accountingCreditNoteId) return refuse(alreadyPosted)
+      const queued = await tx.accountingSyncLog.count({ where: { referenceType: 'SupplierCreditNote', referenceId: cn.id } })
+      if (queued > 0) return refuse('This credit note has been queued to accounting, so it cannot be recalculated.')
+      if (!cn.isReturnGenerated) return refuse('Only a credit note drafted by a supplier return can be recalculated.')
+      if (cn.purchaseInvoiceId) await assertNoPendingDeletion(cn.purchaseInvoiceId, tx)
+
+      const rework = await reworkReturnDraft(tx, { po: { id: cn.poId, currency: cn.po.currency }, note: cn })
+      if (!rework) return refuse('This draft does not say which returned units it is for, and no return has its reference, so IMS cannot work it out again. The draft was not changed.')
+      const { computation, columns } = rework
+      if (computation.severalBills) return refuse(SEVERAL_BILLS_RECALCULATE_MESSAGE)
+      const money = (value: number | string | Prisma.Decimal) => `${cn.currency} ${Number(value).toFixed(2)}`
+      const doesNotFit = computation.suppressedForeign
+      if (!columns && doesNotFit > 0) {
+        return refuse(`Other credit notes on the bill leave no room for this credit: ${money(doesNotFit)} of it does not fit. The draft was not changed. Check the other credit notes on this order.`)
+      }
+      if (columns) await assertNoPendingDeletion(columns.purchaseInvoiceId, tx)
+
+      const currentAmount = Number(cn.amountForeign)
+      const newAmount = columns?.amountForeign ?? 0
+      const unitsKey = (units: unknown) => JSON.stringify([...(parseReturnedUnits(units) ?? [])].sort(([a], [b]) => (a < b ? -1 : 1)))
+      const unchanged = columns !== null
+        && columns.purchaseInvoiceId === cn.purchaseInvoiceId
+        && toDecimal(columns.amountForeign).eq(toDecimal(cn.amountForeign))
+        && toDecimal(columns.amountBase).eq(toDecimal(cn.amountBase))
+        && unitsKey(columns.returnedUnits) === unitsKey(cn.returnedUnits)
+      const notes = [
+        doesNotFit > 0 ? `Other credit notes on the bill leave no room for ${money(doesNotFit)} of it.` : null,
+        computation.earlierUnitsUnpaid ? 'Units returned earlier that no return credit records are not included.' : null,
+        computation.earlierCreditCounted ? 'An earlier return credit already covers part of it.' : null,
+      ]
+      const headline = unchanged
+        ? `Nothing to change: the draft of ${money(currentAmount)} is still right.`
+        : !columns
+          ? `The draft of ${money(currentAmount)} would be removed: the order is no longer billed for more of the returned units than it keeps. `
+            + 'Units received again but not yet billed can be the reason: if the supplier still has to bill them, keep this draft.'
+          : toDecimal(newAmount).eq(toDecimal(cn.amountForeign))
+            ? `The amount stays ${money(currentAmount)}; the record of which units it is for is brought up to date.`
+            : `The draft would change from ${money(currentAmount)} to ${money(newAmount)}.`
+      const plan: ReturnCreditRecalculation = { currentAmount, newAmount, unchanged, message: [headline, ...notes].filter(Boolean).join(' ') }
+      if (input.confirmedAmount === undefined) return { success: true, plan }
+      if (!toDecimal(input.confirmedAmount).sub(newAmount).abs().lt('0.00005')) {
+        return { success: false, error: `The figures have changed since you looked, so nothing was done. ${plan.message}`, plan }
+      }
+      if (unchanged) return { success: true, plan }
+
+      const where = { id: cn.id, poId: cn.poId, status: 'DRAFT' as const }
+      const changed = columns
+        ? await tx.supplierCreditNote.updateMany({
+          where,
+          data: { fxRateSource: null, fxEventRateToBase: null, ...columns, returnedUnits: columns.returnedUnits ?? Prisma.DbNull },
+        })
+        : await tx.supplierCreditNote.deleteMany({ where })
+      if (changed.count === 0) return refuse(alreadyPosted)
+      const note = cn.creditNoteNumber ?? cn.reference ?? cn.id
+      await logActivityInTransaction(tx, {
+        userId: session.user.id,
+        entityType: 'PURCHASE_ORDER',
+        entityId: cn.poId,
+        action: 'supplier_credit_note_recalculated',
+        tag: 'purchase',
+        level: 'INFO',
+        description: columns
+          ? `Recalculated draft supplier credit note ${note} on ${cn.po.reference}: ${money(currentAmount)} to ${money(newAmount)}`
+          : `Recalculated draft supplier credit note ${note} on ${cn.po.reference}: ${money(currentAmount)} removed, nothing is left to credit`,
+        metadata: {
+          creditNoteId: cn.id, currency: cn.currency, previousAmountForeign: currentAmount, amountForeign: newAmount,
+          previousPurchaseInvoiceId: cn.purchaseInvoiceId, purchaseInvoiceId: columns?.purchaseInvoiceId ?? null,
+        },
+      })
+      return { success: true, plan, written: true }
+    }, STOCK_TX_OPTIONS)
+    const { written, ...answer } = result
+    if (written) revalidatePath(`/purchase-orders/${input.poId}`)
+    return answer
+  } catch (e) {
+    if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     return { success: false, error: String(e) }
   }
 }

@@ -101,8 +101,17 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
   })
   const bill = (po: Po, qty: number) => asIms(() => actions.createInvoice(po.poId, billInput(po, qty)))
   const drafts = (po: Po) => db.supplierCreditNote.findMany({ where: { poId: po.poId, status: 'DRAFT' }, orderBy: { createdAt: 'asc' } })
+  /**
+   * Posts a draft, saying "post anyway" when asked: a return's draft that credits more than the order is still over-billed by (goods received
+   * since the return, an older draft) is asked about, and these tests are about what the post then does.
+   */
+  async function postDraft(id: string) {
+    const first = await asIms(() => actions.postSupplierCreditNote(id))
+    if (!first.needsConfirmation) return ok(first)
+    return ok(await asIms(() => actions.postSupplierCreditNote(id, { confirmedStillOverBilled: first.stillOverBilled })))
+  }
   async function postAll(po: Po) {
-    for (const note of await drafts(po)) ok(await asIms(() => actions.postSupplierCreditNote(note.id)))
+    for (const note of await drafts(po)) await postDraft(note.id)
   }
   /** GR/IR of the order: the balance, in money and in units. */
   async function grir(po: Po) {
@@ -281,7 +290,7 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     lines: quantities.flatMap((qty, i) => (qty > 0 ? [{ kind: 'product' as const, poLineId: po.lines[i]!.id, qtyBilled: qty, unitCostForeign: po.lines[i]!.price }] : [])),
   }))
   const postAllMulti = async (po: Multi) => {
-    for (const note of await db.supplierCreditNote.findMany({ where: { poId: po.poId, status: 'DRAFT' }, orderBy: { createdAt: 'asc' } })) ok(await asIms(() => actions.postSupplierCreditNote(note.id)))
+    for (const note of await db.supplierCreditNote.findMany({ where: { poId: po.poId, status: 'DRAFT' }, orderBy: { createdAt: 'asc' } })) await postDraft(note.id)
   }
   const creditsOf = async (po: Multi) => (await db.supplierCreditNote.findMany({ where: { poId: po.poId }, orderBy: { createdAt: 'asc' } }))
     .map((n) => ({ amount: Number(n.amountForeign), units: n.returnedUnits ? po.lines.map((l) => Number((n.returnedUnits as Record<string, string>)[l.id] ?? 0)) : null, posted: n.status === 'POSTED' }))
