@@ -18,6 +18,14 @@ export function reportAsOfDay(resolved: ResolvedReportWindow): string {
   return resolved.asOf ? businessDateOfIso(resolved.asOf) : resolved.dateTo ?? ''
 }
 
+/**
+ * What the as-of box of a stock report holds: the chosen day, or nothing. With no day chosen the report runs as of this moment,
+ * while a day means its END; filling today in would quietly change the figures when the reader only changes another filter.
+ */
+export function chosenAsOfDay(resolved: ResolvedReportWindow, chosen: string | undefined): string {
+  return chosen && !Number.isNaN(Date.parse(chosen)) ? reportAsOfDay(resolved) : ''
+}
+
 function day(label: string): string {
   return formatCalendarDate(`${label}T00:00:00.000Z`, { day: 'numeric', month: 'short', year: 'numeric' })
 }

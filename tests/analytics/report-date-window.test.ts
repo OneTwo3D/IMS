@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 import { ReportDatePresets, reportWindowText } from '@/app/(dashboard)/analytics/_components/report-date-window'
 import { FinanceAnalyticsReportPage } from '@/app/(dashboard)/analytics/_components/finance-analytics-report'
+import { StockPositionReportPage } from '@/app/(dashboard)/analytics/_components/stock-position-report'
 import { SalesAnalyticsReportPage } from '@/app/(dashboard)/analytics/_components/sales-analytics-report'
 import { londonPeriod } from '@/lib/domain/math/london-period'
 import { inventoryLedgerWindow } from '@/lib/domain/inventory/inventory-ledger-reports'
@@ -67,6 +68,17 @@ test('with no dates in the address the inputs, the chip and the CSV link carry t
   assert.match(input(html, 'dateTo')!, /value="2027-01-02"/)
   assert.match(html, /Period: 4 Dec 2026 – 2 Jan 2027/)
   assert.match(html, /\/api\/export\/sales-analytics\?[^"]*dateFrom=2026-12-04&amp;dateTo=2027-01-02/)
+})
+
+test('a stock report with no day chosen leaves the as-of box empty, so another filter does not turn "now" into the end of today', () => {
+  const html = (asOf?: string) => renderToStaticMarkup(React.createElement(StockPositionReportPage, {
+    ...page, filters: { asOf }, filterOptions: { warehouses: [], categories: [], suppliers: [], productTypes: [] }, reportKey: 'dead-stock', dateMode: 'as-of',
+    resolved: { asOf: '2027-01-02T10:15:00.000Z' },
+  }))
+  assert.match(input(html(), 'asOf')!, /value=""/)
+  assert.match(html(), /As of 2 Jan 2027/)
+  assert.match(input(html('2027-01-02'), 'asOf')!, /value="2027-01-02"/)
+  assert.match(input(html('nonsense'), 'asOf')!, /value=""/)
 })
 
 test('an as-of finance balance offers its end date only, and no range presets', () => {

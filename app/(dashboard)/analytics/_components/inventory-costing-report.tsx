@@ -12,7 +12,7 @@ import type { PageInfo, StockPositionFilterOptions } from '@/lib/domain/inventor
 import { COMBOBOX_THRESHOLD } from '@/lib/ui/select-policy'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
-import { ReportDatePresets, ReportWindowChip, reportAsOfDay, type ResolvedReportWindow } from './report-date-window'
+import { ReportDatePresets, ReportWindowChip, chosenAsOfDay, type ResolvedReportWindow } from './report-date-window'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
@@ -112,7 +112,7 @@ export function InventoryCostingReportPage<Row>({
           {dateMode === 'as-of' ? (
             <div className="space-y-1.5">
               <Label htmlFor="asOf">As of ({BUSINESS_DAY_ZONE_LABEL})</Label>
-              <Input key={reportAsOfDay(resolved)} id="asOf" name="asOf" type="date" defaultValue={reportAsOfDay(resolved)} className="h-9" />
+              <Input key={chosenAsOfDay(resolved, filters.asOf)} id="asOf" name="asOf" type="date" defaultValue={chosenAsOfDay(resolved, filters.asOf)} className="h-9" />
             </div>
           ) : (
             <>

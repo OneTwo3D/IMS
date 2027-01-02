@@ -9,7 +9,7 @@ The analytics section provides operational and finance reporting across stock, p
 Most current reports provide:
 
 - **Date or as-of filters** where the report has a period or historical view
-- **The dates in use** are shown under the title (for example `Period: 4 Dec 2026 – 2 Jan 2027`, or `As of 2 Jan 2027`) and are filled into the date boxes, also when you chose none and the report used its default. `Period: all dates` means that no date limit applies (Stock Movement Ledger, Stock Adjustments, Transfers, Stock Counts and Production Variance when no date is given). Dates are London days.
+- **The dates in use** are shown under the title (for example `Period: 4 Dec 2026 – 2 Jan 2027`, or `As of 2 Jan 2027`) and are filled into the date boxes, also when you chose none and the report used its default. The **As of** box of the stock reports is the exception: it stays empty until you choose a day, and the report then shows the position at this moment (a chosen day means the end of that day). `Period: all dates` means that no date limit applies (Stock Movement Ledger, Stock Adjustments, Transfers, Stock Counts and Production Variance when no date is given). Dates are London days.
 - **Date shortcuts** on reports with a From and To date: Last 7, 30 or 90 days, This month, Last month, This year and Last year. "Last N days", "This month" and "This year" include today. A shortcut keeps your other filters and goes back to page 1. The shortcut that matches the dates in use is marked.
 - **AR Aging, AP Aging and GR/IR** are balances as of one day, so they have a single **As of** date and no shortcuts.
 - **The CSV download uses the same dates** as the screen.
