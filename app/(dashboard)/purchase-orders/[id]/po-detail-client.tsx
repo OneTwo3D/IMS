@@ -2101,7 +2101,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           <StatusBadge domain="purchaseOrder" status="INVOICED" />
         )}
         {po.isPartiallyReturned && po.status !== 'PARTIALLY_RETURNED' && (
-          <StatusBadge domain="purchaseOrder" status="PARTIALLY_RETURNED" label="Part. Returned" />
+          <StatusBadge domain="purchaseOrder" status="PARTIALLY_RETURNED" />
         )}
         {po.isFullyReturned && po.status !== 'RETURNED' && (
           <StatusBadge domain="purchaseOrder" status="RETURNED" />

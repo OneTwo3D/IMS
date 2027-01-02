@@ -252,7 +252,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
                 <StatusBadge domain="purchaseOrder" status="INVOICED" size="sm" />
               )}
               {po.isPartiallyReturned && po.status !== 'PARTIALLY_RETURNED' && (
-                <StatusBadge domain="purchaseOrder" status="PARTIALLY_RETURNED" label="Part. Returned" size="sm" />
+                <StatusBadge domain="purchaseOrder" status="PARTIALLY_RETURNED" size="sm" />
               )}
               {po.isFullyReturned && po.status !== 'RETURNED' && (
                 <StatusBadge domain="purchaseOrder" status="RETURNED" size="sm" />
