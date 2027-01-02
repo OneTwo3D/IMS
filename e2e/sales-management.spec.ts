@@ -206,11 +206,10 @@ test.describe('sales management workflows', () => {
 // A confirmed order is edited from its own page: the form is loaded for it, not only for a draft.
 test('opens Edit order on a processing sales order, changes the quantity and saves', async ({ page }) => {
   const product = await createSimpleProduct(page, { price: '12.00' })
-  await addStockAdjustment(page, product.sku, 1, DEFAULT_WAREHOUSE_CODE)
   await createDraftSalesOrder(page, { sku: product.sku, warehouseLabel: DEFAULT_WAREHOUSE_LABEL })
   await page.getByRole('button', { name: 'Edit order' }).click()
   const draft = page.getByRole('dialog', { name: 'Edit Draft Order' })
-  // Two ordered, one in stock: the order stays Processing when it is processed.
+  // No stock: nothing is reserved, so the order stays Processing when it is processed.
   await draft.locator('tbody tr').first().locator('input[type="number"]').first().fill('2')
   await draft.getByRole('button', { name: 'Save changes' }).click()
   await expect(draft).toHaveCount(0)
