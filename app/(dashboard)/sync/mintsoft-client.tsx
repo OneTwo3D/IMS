@@ -895,7 +895,7 @@ export function MintsoftClient({ data, configured }: Props) {
                           </option>
                         ))}
                     </Select>
-                    <p className="mt-1 max-w-44 text-[11px] text-muted-foreground">Where polled Mintsoft returns are staged and restocked. Must match where Mintsoft really books returns: a separate warehouse here lets unsellable returns go to quarantine, which is counted twice if Mintsoft actually receives them into the main warehouse.</p>
+                    <p className="mt-1 max-w-44 text-xs text-muted-foreground">Where polled Mintsoft returns are staged and restocked. Must match where Mintsoft really books returns: a separate warehouse here lets unsellable returns go to quarantine, which is counted twice if Mintsoft actually receives them into the main warehouse.</p>
                   </TableCell>
                   <TableCell>
                     <div className="text-sm">{STOCK_SYNC_MODE_LABELS[binding.stockSyncMode] ?? binding.stockSyncMode}</div>

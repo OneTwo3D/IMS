@@ -383,8 +383,8 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
           }}
         />
       ) : null}
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_18rem]">
           <h1 className="text-xl font-semibold flex items-center gap-2">
             <Inbox className="h-5 w-5" />
             Sync Exceptions
@@ -393,10 +393,12 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
             Work that did not get through between IMS and the store, the warehouse or the accounts. Replay sends the original request again.
           </p>
         </div>
-        <HelpLink target={HELP_TOPICS.exceptionInbox} className="ml-auto mr-2" />
-        <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
-          <ArrowLeft className="h-4 w-4 mr-1" />Back to Integrations
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <HelpLink target={HELP_TOPICS.exceptionInbox} />
+          <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+            <ArrowLeft className="h-4 w-4 mr-1" />Back to Integrations
+          </Link>
+        </div>
       </div>
 
       {error ? <p className="text-sm text-danger-ink" role="alert">{error}</p> : null}
@@ -751,7 +753,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
                       {/* "id", not "#": this is the value the recovery panel asks for and the one the
                           REST path addresses, and it is not necessarily the order number WooCommerce
                           shows the customer. */}
-                      {row.wcOrderId ? <span className="ml-2 text-[11px] text-muted-foreground font-mono">WC id {row.wcOrderId}</span> : null}
+                      {row.wcOrderId ? <span className="ml-2 text-xs text-muted-foreground font-mono">WC id {row.wcOrderId}</span> : null}
                     </TableCell>
                     <TableCell className="text-xs font-mono">{row.externalRefundId ?? '—'}</TableCell>
                     <TableCell><StatusBadge domain="shoppingSync" status={row.status} size="sm" /></TableCell>
@@ -1492,7 +1494,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
                   <TableCell className="text-xs">{row.connector}</TableCell>
                   <TableCell className="text-xs">{row.type} <StatusBadge domain="accountingSync" status={row.status} size="sm" /></TableCell>
                   <TableCell className="text-xs"><RecordRefLink links={links} type={row.referenceType} id={row.referenceId} /></TableCell>
-                  <TableCell className="text-xs font-mono">{row.externalTransactionId ?? '—'}{row.standingLabel ? <span className="ml-1 text-amber-700 dark:text-amber-400" data-testid="backlog-standing">({row.standingLabel})</span> : null}</TableCell>
+                  <TableCell className="text-xs font-mono">{row.externalTransactionId ?? '—'}{row.standingLabel ? <span className="ml-1 text-warning-ink" data-testid="backlog-standing">({row.standingLabel})</span> : null}</TableCell>
                   <TableCell className="text-xs">{row.owedSince ? new Date(row.owedSince).toLocaleString() : '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{row.blockedBy} — {row.operatorRemedy}</TableCell>
                 </TableRow>
@@ -1528,7 +1530,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
               <ul className="text-xs text-muted-foreground space-y-1">
                 {data.accountingHandPostClaimsLongestHeld.map((claim) => (
                   <li key={`longest-${claim.refusalId}`} className="flex items-center gap-2">
-                    <span className={claim.stale ? 'text-amber-700' : undefined}>
+                    <span className={claim.stale ? 'text-warning-ink' : undefined}>
                       {claim.heldForHours < 1 ? 'under an hour' : `${claim.heldForHours} h`}
                     </span>
                     <RecordRefLink links={links} type={claim.referenceType} id={claim.referenceId} />
@@ -1596,7 +1598,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
                   <TableCell className="text-xs">
                     {claim.heldForHours < 1 ? 'under an hour' : `${claim.heldForHours} h`}
                     {claim.stale ? (
-                      <div className="text-amber-700">{ACCOUNTING_POSTING_HAND_POST_CLAIM_STALE_NOTE}</div>
+                      <div className="text-warning-ink">{ACCOUNTING_POSTING_HAND_POST_CLAIM_STALE_NOTE}</div>
                     ) : null}
                   </TableCell>
                   <TableCell className="text-xs">
@@ -1706,7 +1708,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
                         underneath them is one the operator reads after choosing. `handPostDeferredEdits` is 0
                         whenever this is set, so no count on this row can carry the fact. */}
                     {row.handPostDeclineUnaccounted ? (
-                      <div className="font-medium text-amber-700">
+                      <div className="font-medium text-warning-ink">
                         {INCOMPLETE_HISTORY_BANNER}
                       </div>
                     ) : null}
@@ -2477,7 +2479,7 @@ function RecordRefundManuallyDialog({
                           the refund it settles. Say so here, with the fix, rather than let the operator
                           type an amount the server will refuse. */}
                       {target.unrecordableReason ? (
-                        <span className="mt-1 block text-[11px] text-amber-700">{target.unrecordableReason}</span>
+                        <span className="mt-1 block text-xs text-warning-ink">{target.unrecordableReason}</span>
                       ) : null}
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground">
@@ -2504,7 +2506,7 @@ function RecordRefundManuallyDialog({
                 <div>
                   WooCommerce refunded: <span className="ml-2 font-mono font-medium">{row.refundGrossForeign} {row.currency ?? ''}</span>
                 </div>
-                <div className={reconciled ? 'text-emerald-700' : 'text-amber-700'}>
+                <div className={reconciled ? 'text-success-ink' : 'text-warning-ink'}>
                   Allocated (gross): <span className="ml-2 font-mono font-medium">{allocated.toFixed(2)}</span>
                   {reconciled ? ' — matches' : ` — ${outstanding > 0 ? `${outstanding.toFixed(2)} still to allocate` : `${Math.abs(outstanding).toFixed(2)} over`}`}
                 </div>

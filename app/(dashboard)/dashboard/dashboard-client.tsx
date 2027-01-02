@@ -215,13 +215,13 @@ function ChangeBadge({ current, previous, comparable = true, incomparableReason 
   // o3d-iigc: when either side of the comparison is an upper bound of unknown tightness, the SIGN
   // of the change is not established — a period whose credits are all legacy GROSS has more of
   // them withheld than one whose credits are all NET. A dash with the reason, not a direction.
-  if (!comparable) return <span className="text-[11px] text-muted-foreground" title={incomparableReason}>—</span>
-  if (previous === 0 && current === 0) return <span className="text-[11px] text-muted-foreground">—</span>
-  if (previous === 0) return <span className="text-[11px] text-green-600 flex items-center gap-0.5"><TrendingUp className="h-3 w-3" />New</span>
+  if (!comparable) return <span className="text-xs text-muted-foreground" title={incomparableReason}>—</span>
+  if (previous === 0 && current === 0) return <span className="text-xs text-muted-foreground">—</span>
+  if (previous === 0) return <span className="text-xs text-green-600 flex items-center gap-0.5"><TrendingUp className="h-3 w-3" />New</span>
   const pct = Math.round(((current - previous) / previous) * 100)
-  if (pct === 0) return <span className="text-[11px] text-muted-foreground flex items-center gap-0.5"><Minus className="h-3 w-3" />0%</span>
-  if (pct > 0) return <span className="text-[11px] text-green-600 flex items-center gap-0.5"><TrendingUp className="h-3 w-3" />+{pct}%</span>
-  return <span className="text-[11px] text-destructive flex items-center gap-0.5"><TrendingDown className="h-3 w-3" />{pct}%</span>
+  if (pct === 0) return <span className="text-xs text-muted-foreground flex items-center gap-0.5"><Minus className="h-3 w-3" />0%</span>
+  if (pct > 0) return <span className="text-xs text-green-600 flex items-center gap-0.5"><TrendingUp className="h-3 w-3" />+{pct}%</span>
+  return <span className="text-xs text-destructive flex items-center gap-0.5"><TrendingDown className="h-3 w-3" />{pct}%</span>
 }
 
 
@@ -522,7 +522,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {/* o3d-iigc round 4: avgOrderValue is netSalesCurrent / orders (app/actions/dashboard.ts), so
               it inherits net sales' upper bound EXACTLY — the divisor is a basis-independent count.
               It sat unmarked on the one card nobody expects to be bounded. */}
-          <p className={`text-[11px] mt-0.5 truncate ${kpi.netSalesBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundCurrent)}>{kpi.ordersCurrent} orders &middot; avg {fmtBaseFull(kpi.avgOrderValue)}{boundSuffix(kpi.netSalesBoundCurrent)}</p>
+          <p className={`text-xs mt-0.5 truncate ${kpi.netSalesBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundCurrent)}>{kpi.ordersCurrent} orders &middot; avg {fmtBaseFull(kpi.avgOrderValue)}{boundSuffix(kpi.netSalesBoundCurrent)}</p>
         </Card>
         <Card className="p-3 sm:p-4">
           <div className="flex items-center justify-between">
@@ -536,9 +536,9 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {/* o3d-iigc: when refundBasisCompleteCurrent is false this is an UPPER BOUND — refund value
               that is not on the net basis was left out of it rather than subtracted in the wrong unit. */}
           <p className={`text-xl sm:text-2xl font-bold mt-1 ${kpi.netSalesBoundCurrent === 'exact' ? '' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundCurrent)}>{fmtBase(kpi.netSalesCurrent, kpi.netSalesBoundCurrent)}{boundSuffix(kpi.netSalesBoundCurrent)}</p>
-          <p className="text-[11px] text-muted-foreground mt-0.5 truncate">{kpi.discountsCurrent > 0 ? `${fmtBase(kpi.discountsCurrent)} discounts` : 'No discounts'} &middot; {kpi.refundsCurrent > 0 ? `${fmtBase(kpi.refundsCurrent)} refunds` : 'No refunds'}</p>
+          <p className="text-xs text-muted-foreground mt-0.5 truncate">{kpi.discountsCurrent > 0 ? `${fmtBase(kpi.discountsCurrent)} discounts` : 'No discounts'} &middot; {kpi.refundsCurrent > 0 ? `${fmtBase(kpi.refundsCurrent)} refunds` : 'No refunds'}</p>
           {!kpi.refundBasisCompleteCurrent && (
-            <p className="text-[11px] text-orange-600 mt-0.5 truncate" title="Refund value that is not on the net basis. It is reported here rather than folded into net sales, because subtracting a VAT-inclusive credit from an ex-VAT sales figure removes the VAT twice, and an unstamped credit cannot be placed at all.">
+            <p className="text-xs text-orange-600 mt-0.5 truncate" title="Refund value that is not on the net basis. It is reported here rather than folded into net sales, because subtracting a VAT-inclusive credit from an ex-VAT sales figure removes the VAT twice, and an unstamped credit cannot be placed at all.">
               Not subtracted: {fmtBase(kpi.refundsGrossBasisCurrent)} gross-basis &middot; {fmtBase(kpi.refundsUnknownBasisCurrent)} basis unknown
             </p>
           )}
@@ -551,14 +551,14 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           </div>
           <p className="text-xl sm:text-2xl font-bold mt-1">{fmtBase(kpi.cogsCurrent)}</p>
           {/* o3d-iigc: profit is net sales less COGS, so it inherits net sales' upper bound. */}
-          <p className={`text-[11px] mt-0.5 truncate ${kpi.profitBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.profitBoundCurrent)}>Profit: {fmtBase(kpi.profitCurrent, kpi.profitBoundCurrent)}{boundSuffix(kpi.profitBoundCurrent)}</p>
+          <p className={`text-xs mt-0.5 truncate ${kpi.profitBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.profitBoundCurrent)}>Profit: {fmtBase(kpi.profitCurrent, kpi.profitBoundCurrent)}{boundSuffix(kpi.profitBoundCurrent)}</p>
           {kpi.profitExcludedOrdersCurrent > 0 && (
-            <p className="text-[10px] text-muted-foreground mt-0.5" data-testid="profit-excludes-historical-note" title="Orders completed before the opening stock count carry no cost, so they are left out of COGS, profit and margin. Sales, orders and units include them.">
+            <p className="text-xs text-muted-foreground mt-0.5" data-testid="profit-excludes-historical-note" title="Orders completed before the opening stock count carry no cost, so they are left out of COGS, profit and margin. Sales, orders and units include them.">
               {historicalOrdersNote(kpi.profitExcludedOrdersCurrent)}
             </p>
           )}
           {estimatedCostNote(kpi.estimatedCostOrdersCurrent, kpi.unknownCostOrdersCurrent) && (
-            <p className="text-[10px] text-muted-foreground mt-0.5" data-testid="estimated-cost-note" title="Units not shipped yet are costed at today's unit cost until they ship. An order with a unit that has no cost on record is left out of COGS, profit and margin; sales, orders and units include it.">
+            <p className="text-xs text-muted-foreground mt-0.5" data-testid="estimated-cost-note" title="Units not shipped yet are costed at today's unit cost until they ship. An order with a unit that has no cost on record is left out of COGS, profit and margin; sales, orders and units include it.">
               {estimatedCostNote(kpi.estimatedCostOrdersCurrent, kpi.unknownCostOrdersCurrent)}
             </p>
           )}
@@ -581,7 +581,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               comes from marginFigureBound, and where it is not established the mark says so instead
               of claiming a bound the arithmetic refuses. */}
           <p className={`text-xl sm:text-2xl font-bold mt-1 ${kpi.marginBoundCurrent === 'exact' ? '' : 'text-orange-600'}`} title={boundTitle(kpi.marginBoundCurrent)}>{kpi.marginCurrent}%{boundSuffix(kpi.marginBoundCurrent)}</p>
-          <p className={`text-[11px] mt-0.5 truncate ${kpi.marginBoundComparison === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={boundTitle(kpi.marginBoundComparison, true)}>Comp: {kpi.marginComparison}%{boundSuffix(kpi.marginBoundComparison)}</p>
+          <p className={`text-xs mt-0.5 truncate ${kpi.marginBoundComparison === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={boundTitle(kpi.marginBoundComparison, true)}>Comp: {kpi.marginComparison}%{boundSuffix(kpi.marginBoundComparison)}</p>
         </Card>
         )}
       </div>
@@ -594,22 +594,22 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {!hasSales ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
-                <BarChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
+                <BarChart aria-label="Net sales chart" width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                  <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
-                  <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={36} />
-                  <Tooltip formatter={netSalesTooltipFormatter} contentStyle={{ fontSize: 11 }} />
+                  <XAxis dataKey="label" tick={{ fontSize: 12 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
+                  <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={36} />
+                  <Tooltip formatter={netSalesTooltipFormatter} contentStyle={{ fontSize: 12 }} />
                   <Bar dataKey="netSales" fill="hsl(221, 83%, 53%)" radius={[2, 2, 0, 0]} name="netSales" />
                   <Line type="monotone" dataKey="compNetSales" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compNetSales" />
                 </BarChart>
               )}
             </MobileChartFrame>
           ) : renderResponsiveChart((chartWidth) => (
-              <BarChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
+              <BarChart aria-label="Net sales chart" width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
                 <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
-                <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
-                <Tooltip formatter={netSalesTooltipFormatter} contentStyle={{ fontSize: 11 }} />
+                <XAxis dataKey="label" tick={{ fontSize: 12 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
+                <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
+                <Tooltip formatter={netSalesTooltipFormatter} contentStyle={{ fontSize: 12 }} />
                 <Bar dataKey="netSales" fill="hsl(221, 83%, 53%)" radius={[2, 2, 0, 0]} name="netSales" />
                 <Line type="monotone" dataKey="compNetSales" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compNetSales" />
               </BarChart>
@@ -623,24 +623,24 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {!hasSales ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
-                <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
+                <LineChart aria-label="Cost of goods sold chart" width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                  <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
-                  <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={36} />
-                  <Tooltip formatter={cogsTooltipFormatter} contentStyle={{ fontSize: 11 }} />
-                  <Legend formatter={(v) => v === 'cogs' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 11 }} />
+                  <XAxis dataKey="label" tick={{ fontSize: 12 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
+                  <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={36} />
+                  <Tooltip formatter={cogsTooltipFormatter} contentStyle={{ fontSize: 12 }} />
+                  <Legend formatter={(v) => v === 'cogs' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 12 }} />
                   <Line type="monotone" dataKey="cogs" stroke="hsl(0, 72%, 51%)" strokeWidth={2} dot={{ r: 2 }} name="cogs" />
                   <Line type="monotone" dataKey="compCogs" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compCogs" />
                 </LineChart>
               )}
             </MobileChartFrame>
           ) : renderResponsiveChart((chartWidth) => (
-              <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
+              <LineChart aria-label="Cost of goods sold chart" width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
                 <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
-                <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
-                <Tooltip formatter={cogsTooltipFormatter} contentStyle={{ fontSize: 11 }} />
-                <Legend formatter={(v) => v === 'cogs' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 11 }} />
+                <XAxis dataKey="label" tick={{ fontSize: 12 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
+                <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
+                <Tooltip formatter={cogsTooltipFormatter} contentStyle={{ fontSize: 12 }} />
+                <Legend formatter={(v) => v === 'cogs' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 12 }} />
                 <Line type="monotone" dataKey="cogs" stroke="hsl(0, 72%, 51%)" strokeWidth={2} dot={{ r: 2 }} name="cogs" />
                 <Line type="monotone" dataKey="compCogs" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compCogs" />
               </LineChart>
@@ -655,24 +655,24 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {!hasSales ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
-                <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
+                <LineChart aria-label="Margin chart" width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                  <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
-                  <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => `${v}%`} width={36} domain={[0, 100]} />
-                  <Tooltip formatter={marginTooltipFormatter} contentStyle={{ fontSize: 11 }} />
-                  <Legend formatter={(v) => v === 'marginPct' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 11 }} />
+                  <XAxis dataKey="label" tick={{ fontSize: 12 }} interval={mobileXInterval} angle={0} textAnchor="middle" height={30} />
+                  <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => `${v}%`} width={36} domain={[0, 100]} />
+                  <Tooltip formatter={marginTooltipFormatter} contentStyle={{ fontSize: 12 }} />
+                  <Legend formatter={(v) => v === 'marginPct' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 12 }} />
                   <Line type="monotone" dataKey="marginPct" stroke="hsl(142, 71%, 45%)" strokeWidth={2} dot={{ r: 2 }} name="marginPct" />
                   <Line type="monotone" dataKey="compMarginPct" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compMarginPct" />
                 </LineChart>
               )}
             </MobileChartFrame>
           ) : renderResponsiveChart((chartWidth) => (
-              <LineChart width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
+              <LineChart aria-label="Margin chart" width={chartWidth} height={224} data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
                 <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                <XAxis dataKey="label" tick={{ fontSize: 9 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
-                <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => `${v}%`} width={40} domain={[0, 100]} />
-                <Tooltip formatter={marginTooltipFormatter} contentStyle={{ fontSize: 11 }} />
-                <Legend formatter={(v) => v === 'marginPct' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 11 }} />
+                <XAxis dataKey="label" tick={{ fontSize: 12 }} interval={xInterval} angle={xAngle} textAnchor={xAnchor} height={xHeight} />
+                <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => `${v}%`} width={40} domain={[0, 100]} />
+                <Tooltip formatter={marginTooltipFormatter} contentStyle={{ fontSize: 12 }} />
+                <Legend formatter={(v) => v === 'marginPct' ? periodLabel : compLabel} wrapperStyle={{ fontSize: 12 }} />
                 <Line type="monotone" dataKey="marginPct" stroke="hsl(142, 71%, 45%)" strokeWidth={2} dot={{ r: 2 }} name="marginPct" />
                 <Line type="monotone" dataKey="compMarginPct" stroke="hsl(0, 0%, 65%)" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="compMarginPct" />
               </LineChart>
@@ -690,11 +690,11 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {!hasBridge ? <NoSales /> : isNarrow === null ? renderChartPlaceholder() : isNarrow ? (
             <MobileChartFrame>
               {(chartWidth) => (
-                <BarChart width={chartWidth} height={224} data={bridge} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
+                <BarChart aria-label="Profit bridge chart" width={chartWidth} height={224} data={bridge} margin={{ top: 5, right: 8, left: 0, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                  <XAxis dataKey="name" tick={{ fontSize: 9 }} interval={0} />
-                  <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : v < -1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
-                  <Tooltip formatter={bridgeTooltipFormatter} contentStyle={{ fontSize: 11 }} />
+                  <XAxis dataKey="name" tick={{ fontSize: 12 }} interval={0} />
+                  <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : v < -1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={40} />
+                  <Tooltip formatter={bridgeTooltipFormatter} contentStyle={{ fontSize: 12 }} />
                   <ReferenceLine y={0} stroke="hsl(0, 0%, 70%)" />
                   <Bar dataKey="value" radius={[3, 3, 0, 0]}>
                     {bridge.map((entry, i) => <Cell key={i} fill={entry.fill} />)}
@@ -703,11 +703,11 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               )}
             </MobileChartFrame>
           ) : renderResponsiveChart((chartWidth) => (
-              <BarChart width={chartWidth} height={224} data={bridge} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
+              <BarChart aria-label="Profit bridge chart" width={chartWidth} height={224} data={bridge} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
                 <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                <XAxis dataKey="name" tick={{ fontSize: 9 }} interval={0} />
-                <YAxis tick={{ fontSize: 9 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : v < -1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={45} />
-                <Tooltip formatter={bridgeTooltipFormatter} contentStyle={{ fontSize: 11 }} />
+                <XAxis dataKey="name" tick={{ fontSize: 12 }} interval={0} />
+                <YAxis tick={{ fontSize: 12 }} tickFormatter={(v) => v >= 1000 ? `${(v / 1000).toFixed(0)}K` : v < -1000 ? `${(v / 1000).toFixed(0)}K` : `${v}`} width={45} />
+                <Tooltip formatter={bridgeTooltipFormatter} contentStyle={{ fontSize: 12 }} />
                 <ReferenceLine y={0} stroke="hsl(0, 0%, 70%)" />
                 <Bar dataKey="value" radius={[3, 3, 0, 0]}>
                   {bridge.map((entry, i) => <Cell key={i} fill={entry.fill} />)}
@@ -734,7 +734,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                     : <ProductLink productId={p.productId} sku={p.sku} name={p.name} />}
                   {/* netQty is qtySold less every credited unit. Quantity is basis-independent, so
                       it is EXACT and deliberately carries no marker. */}
-                  <p className="text-[10px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     {p.netQty} sold net{p.qtyRefunded > 0 ? ` (${p.qtySold} less ${p.qtyRefunded} returned)` : ''}
                     {costFiguresVisible && (
                       <> &middot;{' '}
@@ -757,7 +757,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               topUnattributed?.net ? fmtBaseFull(topUnattributed.net) : null,
               topUnattributed?.unconverted ? fmtBaseFull(topUnattributed.unconverted) : null,
             )
-            return note && <p className="mt-2 text-[10px] text-orange-600" data-testid="unattributed-refund-note">{note}</p>
+            return note && <p className="mt-2 text-xs text-orange-600" data-testid="unattributed-refund-note">{note}</p>
           })()}
         </Card>
 
@@ -772,11 +772,11 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               <div key={po.id} className="flex items-center gap-3">
                 <div className="flex-1 min-w-0">
                   <Link href={`/purchase-orders/${po.id}`} className="text-xs font-mono font-medium hover:underline">{po.reference}</Link>
-                  <p className="text-[10px] text-muted-foreground truncate">{po.supplierName} &middot; {po.lineCount} lines</p>
+                  <p className="text-xs text-muted-foreground truncate">{po.supplierName} &middot; {po.lineCount} lines</p>
                 </div>
                 <div className="text-right shrink-0">
                   {costFiguresVisible && <span className="tabular-nums text-sm font-mono font-medium">{fmtBaseFull(po.totalBase)}</span>}
-                  <p className="text-[10px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     {po.expectedDelivery ? (() => {
                       const daysAway = Math.round((new Date(po.expectedDelivery).getTime() - Date.now()) / 86400000)
                       return <span className={daysAway < 0 ? 'text-destructive' : daysAway <= 3 ? 'text-orange-600' : ''}>{fmtDateShort(po.expectedDelivery)}{daysAway < 0 ? ' (late)' : ''}</span>
@@ -799,27 +799,27 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
       {/* Amounts for the chosen period that are not sales, and the comparison period's orders. */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
         <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Shipping</p>
+          <p className="text-xs text-muted-foreground">Shipping</p>
           <p className="text-lg font-bold">{fmtBase(kpi.shippingCurrent)}</p>
-          <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
+          <p className="text-xs text-muted-foreground">{periodLabel}, not in sales</p>
         </Card>
         <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Duty and fees charged to customers</p>
+          <p className="text-xs text-muted-foreground">Duty and fees charged to customers</p>
           <p className="text-lg font-bold">{fmtBase(kpi.dutyAndFeesCurrent)}</p>
-          <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
+          <p className="text-xs text-muted-foreground">{periodLabel}, not in sales</p>
         </Card>
         <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Gift cards sold</p>
+          <p className="text-xs text-muted-foreground">Gift cards sold</p>
           <p className="text-lg font-bold">{fmtBase(kpi.giftCardsCurrent)}</p>
-          <p className="text-[10px] text-muted-foreground">{periodLabel}, not in sales</p>
+          <p className="text-xs text-muted-foreground">{periodLabel}, not in sales</p>
         </Card>
         <Card className="p-3 text-center">
-          <p className="text-[10px] text-muted-foreground">Orders in comparison period</p>
+          <p className="text-xs text-muted-foreground">Orders in comparison period</p>
           <p className="text-lg font-bold">{kpi.ordersComparison}</p>
           {/* o3d-iigc round 4: the SAME netSalesComparison the Margin card already treats as bounded
               eight lines above — printed here bare. The order COUNT is basis-independent and stays
               unmarked; the money beneath it is not. */}
-          <p className={`text-[10px] ${kpi.netSalesBoundComparison === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundComparison, true)}>{fmtBase(kpi.netSalesComparison, kpi.netSalesBoundComparison)}{boundSuffix(kpi.netSalesBoundComparison)}</p>
+          <p className={`text-xs ${kpi.netSalesBoundComparison === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundComparison, true)}>{fmtBase(kpi.netSalesComparison, kpi.netSalesBoundComparison)}{boundSuffix(kpi.netSalesBoundComparison)}</p>
         </Card>
       </div>
 
@@ -870,7 +870,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                   <StatusBadge domain="salesOrder" status={o.status} size="sm" className="shrink-0" />
                 </div>
                 <p className="text-xs text-muted-foreground truncate mt-0.5">{o.customerName}</p>
-                <p className="text-[10px] text-muted-foreground mt-0.5">{fmtDateShort(o.createdAt)}</p>
+                <p className="text-xs text-muted-foreground mt-0.5">{fmtDateShort(o.createdAt)}</p>
               </div>
               <span className="tabular-nums text-sm font-mono font-medium shrink-0">{fmtBaseFull(o.totalBase)}</span>
             </Link>

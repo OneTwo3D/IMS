@@ -106,7 +106,7 @@ export function ReorderCoverageWeeksCell({ productId, suggestedQty, averageDaily
         type="button"
         onClick={() => reset(productId)}
         disabled={!edited}
-        className="rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted disabled:invisible"
+        className="rounded border px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted disabled:invisible"
         aria-label={`Reset ${label} to the system suggestion`}
         title="Restore the system suggestion"
       >

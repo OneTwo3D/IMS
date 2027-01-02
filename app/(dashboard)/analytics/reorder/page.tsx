@@ -109,7 +109,7 @@ function LatestPoDateCell({ row }: { row: ReorderReportRow }) {
     <div>
       <LatestPoDateText row={row} />
       <LatePoBadge row={row} />
-      {row.reorderNote ? <span className="mt-0.5 block max-w-[16rem] text-[11px] text-amber-800">{row.reorderNote}</span> : null}
+      {row.reorderNote ? <span className="mt-0.5 block max-w-[16rem] text-xs text-warning-ink">{row.reorderNote}</span> : null}
     </div>
   )
 }
@@ -118,12 +118,12 @@ function LatestPoDateText({ row }: { row: ReorderReportRow }) {
   if (row.latestPoDate == null) {
     return (
       <span className="text-muted-foreground" title={row.timingBasis === 'no_demand' ? 'No sales demand, so no run-out date' : `No depletion within ${PROJECTION_HORIZON_LABEL}`}>
-        {MUTED_DASH} <span className="text-[10px]">{row.timingBasis === 'no_demand' ? 'no demand' : 'beyond horizon'}</span>
+        {MUTED_DASH} <span className="text-xs">{row.timingBasis === 'no_demand' ? 'no demand' : 'beyond horizon'}</span>
       </span>
     )
   }
   return (
-    <span className={row.latestPoOverdue ? 'font-medium text-red-700' : undefined}>
+    <span className={row.latestPoOverdue ? 'font-medium text-danger-ink' : undefined}>
       {row.latestPoDate}
       {row.latestPoOverdue ? (
         <ToneBadge tone="danger" size="sm" className="ml-1.5">Overdue</ToneBadge>
@@ -142,7 +142,7 @@ function DailyDemandCell({ row }: { row: ReorderReportRow }) {
     <div>
       {row.averageDailyDemand}
       <span
-        className="mt-0.5 block text-[10px] text-muted-foreground"
+        className="mt-0.5 block text-xs text-muted-foreground"
         title={adjustment.clamped
           ? 'Out of stock for 90% or more of the demand window: the unadjusted demand is used.'
           : `Averaged over ${adjustment.effectiveDays} days: ${adjustment.stockoutDays} stockout day(s) in the window are excluded.`}
@@ -234,7 +234,7 @@ async function ReorderReport({ searchParams }: { searchParams: Promise<SearchPar
     { key: 'supplier', label: 'Supplier / source', render: (row) => row.supplierName == null ? <ToneBadge tone="warning" size="sm" title="No supplier is set, so a draft PO cannot be raised for this row">Unassigned</ToneBadge> : row.productType === 'BOM' ? row.supplierName : <ReorderSupplierSelect productId={row.productId} sku={row.sku} defaultSupplierId={row.supplierId} defaultSupplierName={row.supplierName} options={row.supplierOptions} /> },
     { key: 'neededFor', label: 'Needed for', render: (row) => row.neededFor.join(', ') },
     { key: 'category', label: 'Category', render: (row) => row.categoryName ?? 'Uncategorised' },
-    { key: 'abcClass', label: 'ABC', render: (row) => <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-bold ${ABC_BADGE[row.abcClass]}`}>{row.abcClass}</span> },
+    { key: 'abcClass', label: 'ABC', render: (row) => <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-xs font-bold ${ABC_BADGE[row.abcClass]}`}>{row.abcClass}</span> },
     { key: 'available', label: 'Available', align: 'right', render: (row) => `${row.availableQty} ${row.stockUnit}`, footer: report.totals.availableQty },
     { key: 'warehouseAvailability', label: 'Warehouse availability', render: (row) => row.warehouseAvailabilityBreakdown || 'None' },
     { key: 'inbound', label: 'Inbound PO', align: 'right', render: (row) => row.inboundOpenPoQty, footer: report.totals.inboundOpenPoQty },
@@ -304,7 +304,7 @@ async function ReorderReport({ searchParams }: { searchParams: Promise<SearchPar
     tone: group.kind === 'no_supplier' ? 'warning' : 'default',
     rows: group.rows,
     header: group.kind === 'no_supplier' ? (
-      <span className="text-amber-900" title="No supplier is set for these rows, so a draft PO cannot be raised for them. Set a supplier on the product first.">
+      <span className="text-warning-ink" title="No supplier is set for these rows, so a draft PO cannot be raised for them. Set a supplier on the product first.">
         No supplier ({group.rows.length} {group.rows.length === 1 ? 'row' : 'rows'}) — needs a supplier before it can be ordered. Total recommended: {group.totalSuggestedQty}
       </span>
     ) : (

@@ -34,6 +34,7 @@ export function RefundDeleteTasksSection({ data }: { data: RefundDeleteTaskPage 
         </p>
       </div>
       <div className="space-y-3">
+        {rows.length === 0 && <p className="text-sm text-muted-foreground">Nothing on this page matches the filters. The page links below reach the others.</p>}
         {rows.map((task) => (
           <div key={task.id} className="rounded-lg border p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">

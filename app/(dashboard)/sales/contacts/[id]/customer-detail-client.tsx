@@ -18,6 +18,7 @@ import { anonymiseCustomer, type CustomerDetail, type AddressData } from '@/app/
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
+import { formatInCurrency, type CurrencySymbol } from '@/lib/order-money'
 import { formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { resumeAnonymiseAllowed, type ResumeLists, type ResumePreviewState } from '@/lib/domain/erasure/resume-preview-state'
@@ -138,9 +139,9 @@ function GdprDialog({ customer, clusterMembers: allMembers, resumeLists: pageLis
   )
 }
 
-type Props = { customer: CustomerDetail; clusterMembers?: ClusterMemberView[]; /** What an open erasure of this person will and will not erase; null when none is open. */ resumeLists?: ResumeLists | null; /** The user holds sales.create: offer Edit and New order. */ canEdit?: boolean }
+type Props = { customer: CustomerDetail; clusterMembers?: ClusterMemberView[]; /** What an open erasure of this person will and will not erase; null when none is open. */ resumeLists?: ResumeLists | null; /** The user holds sales.create: offer Edit and New order. */ canEdit?: boolean; /** Symbols for orders not in the base currency. */ currencies?: CurrencySymbol[] }
 
-export function CustomerDetailClient({ customer, clusterMembers = [], resumeLists = null, canEdit = false }: Props) {
+export function CustomerDetailClient({ customer, clusterMembers = [], resumeLists = null, canEdit = false, currencies }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' })
@@ -290,7 +291,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
                   </TableCell>
                   <TableCell className="px-4 text-right text-xs tabular-nums">{o.lineCount}</TableCell>
                   <TableCell className="px-4 text-right text-xs tabular-nums">
-                    {o.currency !== baseCurrency.code ? `${o.currency} ${o.totalForeign.toFixed(2)}` : fmtBase(o.totalForeign)}
+                    {o.currency !== baseCurrency.code ? formatInCurrency(o.totalForeign, o.currency, currencies) : fmtBase(o.totalForeign)}
                   </TableCell>
                   <TableCell className="px-4 text-right text-xs tabular-nums font-medium">{fmtBase(o.totalBase)}</TableCell>
                 </TableRow>

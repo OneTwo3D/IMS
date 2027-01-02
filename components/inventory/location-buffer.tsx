@@ -64,18 +64,18 @@ export function LocationBuffer({ data, canEdit }: { data: LocationBuffers; canEd
       {data.warehouses.length === 0 ? (
         <p className="text-sm text-muted-foreground">No active warehouses.</p>
       ) : (
-        <div className="space-y-0">
-          <div className="grid grid-cols-[minmax(0,1fr)_repeat(2,minmax(0,4.5rem))_minmax(0,6rem)] gap-2 text-xs text-muted-foreground pb-1.5 border-b border-border">
+        <div className="grid grid-cols-[minmax(min-content,1fr)_repeat(2,auto)_minmax(4rem,5rem)] gap-x-2 overflow-x-auto">
+          <div className="col-span-full grid grid-cols-subgrid text-xs text-muted-foreground pb-1.5 border-b border-border">
             <span>Warehouse</span>
             <span className="text-right">On hand</span>
             <span className="text-right">Available</span>
             <span className="text-right">Buffer ({data.stockUnit})</span>
           </div>
           {data.warehouses.map((w) => (
-            <div key={w.warehouseId} className="grid grid-cols-[minmax(0,1fr)_repeat(2,minmax(0,4.5rem))_minmax(0,6rem)] gap-2 py-1.5 items-center border-b border-border/50 last:border-0">
-              <span className="truncate text-sm">
+            <div key={w.warehouseId} className="col-span-full grid grid-cols-subgrid py-1.5 items-center border-b border-border/50 last:border-0">
+              <span className="text-sm">
                 <span className="font-mono font-medium">{w.warehouseCode}</span>
-                {!w.syncsToStore && <span className="ml-2 text-xs text-muted-foreground" title="This warehouse does not sync stock to the store, so a buffer here changes nothing on the store.">not synced</span>}
+                {!w.syncsToStore && <span className="block text-xs text-muted-foreground" title="This warehouse does not sync stock to the store, so a buffer here changes nothing on the store.">not synced</span>}
               </span>
               <span className="font-mono text-right text-xs">{Number(w.onHand).toLocaleString('en-GB')}</span>
               <span className="font-mono text-right text-xs">{Number(w.available).toLocaleString('en-GB')}</span>

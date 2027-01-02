@@ -35,7 +35,7 @@ export function ReportPageTitle({
         <TooltipContent className="max-w-md text-left whitespace-normal">
           <p>{description}</p>
           {notices.length > 0 && (
-            <ul className="mt-2 space-y-1 border-t border-background/20 pt-2 text-[11px] leading-snug">
+            <ul className="mt-2 space-y-1 border-t border-background/20 pt-2 text-xs leading-snug">
               {notices.map((notice) => (
                 <li key={notice}>{notice}</li>
               ))}

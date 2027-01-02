@@ -91,7 +91,7 @@ export function SettleSyncRowControl(props: SettleSyncRowProps) {
   // way to tell "this is fine" from "this cannot be fixed from here", and the second is the truth.
   if (!settleable) {
     return (
-      <span className="text-[11px] opacity-70" title={notSettleableReason ?? undefined}>
+      <span className="text-xs opacity-70" title={notSettleableReason ?? undefined}>
         not settleable
       </span>
     )
@@ -236,7 +236,7 @@ function SettleSyncRowDialog({
                   onChange={(e) => setExternalId(e.target.value)}
                   placeholder="e.g. the Xero invoice / payment id"
                 />
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   Required. Without it the row records a post that nothing can be reconciled against — and the
                   order stays blocked from deletion either way.
                 </p>
@@ -251,7 +251,7 @@ function SettleSyncRowDialog({
                   onChange={(e) => setReason(e.target.value)}
                   placeholder="e.g. no matching document in the Xero org"
                 />
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   The row is CANCELLED with no external id and recorded as YOUR assertion: IMS does not take it
                   as proof that nothing posted (a lost response or a late webhook leaves the same row), and it
                   shows as &quot;asserted: not posted&quot; wherever the row appears. It does NOT free the order for

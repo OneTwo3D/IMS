@@ -32,6 +32,12 @@ function formatDate(iso: string) {
 
 export function AdjustmentHistory({ initialRows }: Props) {
   const [rows, setRows] = useState(initialRows)
+  // router.refresh() keeps state: take the reloaded history when the page sends a new one.
+  const [base, setBase] = useState(initialRows)
+  if (base !== initialRows) {
+    setBase(initialRows)
+    setRows(initialRows)
+  }
   const [collapsed, setCollapsed] = useState(true)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editState, setEditState] = useState<EditState | null>(null)
@@ -70,7 +76,13 @@ export function AdjustmentHistory({ initialRows }: Props) {
     }
   }
 
-  if (rows.length === 0) return null
+  if (rows.length === 0) {
+    return (
+      <Card className="p-8 text-center text-sm text-muted-foreground">
+        No stock adjustments yet. Use New Adjustment to add or remove stock.
+      </Card>
+    )
+  }
 
   const visible = collapsed ? rows.slice(0, 10) : rows
 

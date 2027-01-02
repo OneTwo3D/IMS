@@ -34,6 +34,7 @@ export function GiftCardLinesSection({ data }: { data: GiftCardLinePage }) {
         </p>
       </div>
       <div className="space-y-3">
+        {rows.length === 0 && <p className="text-sm text-muted-foreground">Nothing on this page matches the filters. The page links below reach the others.</p>}
         {rows.map((order) => (
           <div key={order.salesOrderId} className="rounded-lg border p-3 space-y-2">
             <div className="text-sm font-medium">Order <Link className="underline underline-offset-2" href={`/sales/${order.salesOrderId}`}>{order.orderNumber}</Link></div>

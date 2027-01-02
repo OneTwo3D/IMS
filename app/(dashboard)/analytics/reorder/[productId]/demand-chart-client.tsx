@@ -64,10 +64,10 @@ export function DemandChartClient({ chart, summary }: { chart: ReorderDemandChar
       <ChartFrame>
         {(width) => (
           <div role="img" aria-label={summary}>
-            <ComposedChart width={width} height={CHART_HEIGHT} data={chart.weeks} margin={{ top: 16, right: 16, left: 8, bottom: 28 }}>
+            <ComposedChart accessibilityLayer={false} width={width} height={CHART_HEIGHT} data={chart.weeks} margin={{ top: 16, right: 16, left: 8, bottom: 28 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="hsl(0, 0%, 80%)" />
-              <XAxis dataKey="weekStart" tickFormatter={shortDate} tick={{ fontSize: 11 }} interval="preserveStartEnd" label={{ value: 'Week starting (Monday, UTC)', position: 'insideBottom', offset: -18, fontSize: 12 }} />
-              <YAxis tick={{ fontSize: 11 }} width={56} label={{ value: `Units (${unit})`, angle: -90, position: 'insideLeft', fontSize: 12 }} />
+              <XAxis dataKey="weekStart" tickFormatter={shortDate} tick={{ fontSize: 12 }} interval="preserveStartEnd" label={{ value: 'Week starting (Monday, UTC)', position: 'insideBottom', offset: -18, fontSize: 12 }} />
+              <YAxis tick={{ fontSize: 12 }} width={56} label={{ value: `Units (${unit})`, angle: -90, position: 'insideLeft', fontSize: 12 }} />
               <Tooltip />
               {chart.weeks.map((week) => {
                 // Three states, three looks: stockout is red, UNKNOWN (no snapshot that day) is grey and never
@@ -84,12 +84,12 @@ export function DemandChartClient({ chart, summary }: { chart: ReorderDemandChar
               <Bar dataKey="requiredReceiptQty" name="Required receipt (suggested qty)" fill={COLORS.receipt} isAnimationActive={false} />
               <Line type="monotone" dataKey="stockPositionQty" name="Projected available stock" stroke={COLORS.stock} strokeWidth={2} dot={{ r: 2 }} connectNulls={false} isAnimationActive={false} />
               <Line type="monotone" dataKey="historicalStockQty" name="On-hand stock (daily snapshots)" stroke={COLORS.onHand} strokeWidth={2} strokeDasharray="5 3" dot={{ r: 2 }} connectNulls={false} isAnimationActive={false} />
-              <ReferenceLine y={chart.safetyStockQty} stroke={COLORS.safety} strokeDasharray="6 3" label={{ value: `Safety stock ${chart.safetyStockQty}`, position: 'insideTopLeft', fontSize: 11, fill: COLORS.safety }} />
-              <ReferenceLine y={chart.reorderPoint} stroke={COLORS.reorder} strokeDasharray="2 3" label={{ value: `Reorder point ${chart.reorderPoint}`, position: 'insideBottomLeft', fontSize: 11, fill: COLORS.reorder }} />
-              {receiptWeek ? <ReferenceLine x={receiptWeek} stroke={COLORS.receipt} strokeWidth={2} label={{ value: 'Required receipt', position: 'top', fontSize: 11, fill: COLORS.receipt }} /> : null}
-              {chart.latestPoWeekStart && weekKeys.has(chart.latestPoWeekStart) ? <ReferenceLine x={chart.latestPoWeekStart} stroke={COLORS.receipt} strokeDasharray="4 3" label={{ value: 'Latest PO date', position: 'insideTop', fontSize: 11, fill: COLORS.receipt }} /> : null}
-              {chart.firstShortageWeekStart ? <ReferenceLine x={chart.firstShortageWeekStart} stroke={COLORS.shortage} strokeWidth={2} label={{ value: 'First shortage', position: 'top', fontSize: 11, fill: COLORS.shortage }} /> : null}
-              {currentWeek ? <ReferenceLine x={currentWeek} stroke={COLORS.today} strokeDasharray="1 3" label={{ value: 'Today', position: 'insideBottomRight', fontSize: 11, fill: COLORS.today }} /> : null}
+              <ReferenceLine y={chart.safetyStockQty} stroke={COLORS.safety} strokeDasharray="6 3" label={{ value: `Safety stock ${chart.safetyStockQty}`, position: 'insideTopLeft', fontSize: 12, fill: COLORS.safety }} />
+              <ReferenceLine y={chart.reorderPoint} stroke={COLORS.reorder} strokeDasharray="2 3" label={{ value: `Reorder point ${chart.reorderPoint}`, position: 'insideBottomLeft', fontSize: 12, fill: COLORS.reorder }} />
+              {receiptWeek ? <ReferenceLine x={receiptWeek} stroke={COLORS.receipt} strokeWidth={2} label={{ value: 'Required receipt', position: 'top', fontSize: 12, fill: COLORS.receipt }} /> : null}
+              {chart.latestPoWeekStart && weekKeys.has(chart.latestPoWeekStart) ? <ReferenceLine x={chart.latestPoWeekStart} stroke={COLORS.receipt} strokeDasharray="4 3" label={{ value: 'Latest PO date', position: 'insideTop', fontSize: 12, fill: COLORS.receipt }} /> : null}
+              {chart.firstShortageWeekStart ? <ReferenceLine x={chart.firstShortageWeekStart} stroke={COLORS.shortage} strokeWidth={2} label={{ value: 'First shortage', position: 'top', fontSize: 12, fill: COLORS.shortage }} /> : null}
+              {currentWeek ? <ReferenceLine x={currentWeek} stroke={COLORS.today} strokeDasharray="1 3" label={{ value: 'Today', position: 'insideBottomRight', fontSize: 12, fill: COLORS.today }} /> : null}
             </ComposedChart>
           </div>
         )}

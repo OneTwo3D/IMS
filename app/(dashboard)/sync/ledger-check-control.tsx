@@ -158,7 +158,7 @@ function LedgerCheckDialog({ syncLogId, onRecorded, onClose }: { syncLogId: stri
                     settlement that appears later holds the receipt again.
                   </span>
                 </label>
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   If one of them IS that attempt&apos;s payment, do not record a check: settle the entry as posted instead.
                 </p>
               </>

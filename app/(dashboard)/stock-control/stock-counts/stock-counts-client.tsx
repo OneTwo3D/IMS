@@ -116,12 +116,12 @@ export function StockCountsClient({
 
   return (
     <div className="p-4 space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_18rem]">
           <h1 className="text-xl font-semibold flex items-center gap-2"><ClipboardCheck className="h-5 w-5" /> Stock Counts</h1>
           <p className="text-sm text-muted-foreground">Snapshot a location&apos;s book quantities, or choose exactly which products to count, enter the physical count, then post the variances as stock adjustments.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Select value={statusFilter} onChange={(e) => { const next = e.target.value as StockCountListFilter; setStatusFilter(next); writeUrl({ status: next }) }} className="h-8 text-xs w-40" aria-label="Filter by status">
             <option value="ALL">All statuses</option>
             <option value="DRAFT">Not started</option>

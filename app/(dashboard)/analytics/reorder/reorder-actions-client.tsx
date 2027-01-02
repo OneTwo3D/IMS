@@ -170,7 +170,7 @@ export function ReorderActionsToolbar({
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-md border bg-muted/20 p-3 text-sm">
       <span className="text-muted-foreground">{summary}</span>
-      <span className="hidden text-[11px] text-muted-foreground/70 sm:inline" aria-hidden>
+      <span className="hidden text-xs text-muted-foreground/70 sm:inline" aria-hidden>
         <kbd className="rounded border px-1">a</kbd> all · <kbd className="rounded border px-1">↵</kbd> generate
       </span>
       <Button
@@ -193,7 +193,7 @@ export function ReorderActionsToolbar({
         </span>
       )}
       {navNotice && (
-        <span className="w-full text-xs text-amber-700" role="status">Selection and supplier overrides cleared on filter / page change.</span>
+        <span className="w-full text-xs text-warning-ink" role="status">Selection and supplier overrides cleared on filter / page change.</span>
       )}
       {message && <span className="w-full text-xs text-muted-foreground">{message}</span>}
 

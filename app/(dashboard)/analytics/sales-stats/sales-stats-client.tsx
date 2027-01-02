@@ -270,7 +270,7 @@ function SummaryCard({ label, value, bound = 'exact', boundedBy, widthKnown = tr
         {value}{boundSuffix(bound)}
       </p>
       {marked && (
-        <p className="text-[10px] leading-tight text-orange-600" title={title}>
+        <p className="text-xs leading-tight text-orange-600" title={title}>
           {boundDisclosureSentence(bound, boundedBy ?? '', widthKnown === true)}
         </p>
       )}
@@ -379,7 +379,7 @@ function FilterDialog({ fields, rules, onApply, onClose }: { fields: FieldDef[];
                 <Input value={rule.value} onChange={(e) => updateRule(rule.id, { value: e.target.value })}
                   placeholder="Value" className="flex-1 h-8 text-xs" />
               )}
-              <button type="button" onClick={() => removeRule(rule.id)} className="text-destructive hover:text-destructive/80 shrink-0">
+              <button type="button" onClick={() => removeRule(rule.id)} aria-label={`Remove filter ${fields.find((f) => f.key === rule.field)?.label ?? rule.field}`} className="text-destructive hover:text-destructive/80 shrink-0">
                 <X className="h-4 w-4" />
               </button>
             </div>

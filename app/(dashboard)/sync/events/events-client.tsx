@@ -87,8 +87,8 @@ export function EventsClient({ initial }: Props) {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_18rem]">
           <h1 className="text-xl font-semibold flex items-center gap-2">
             <History className="h-5 w-5" />
             WMS Event Timeline
@@ -97,10 +97,12 @@ export function EventsClient({ initial }: Props) {
             Audit-grade record of every connector mutation — expand a row for its before/after images. Sensitive fields are masked at write time.
           </p>
         </div>
-        <HelpLink target={HELP_TOPICS.eventTimeline} className="ml-auto mr-2" />
-        <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
-          <ArrowLeft className="h-4 w-4 mr-1" />Back to Integrations
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <HelpLink target={HELP_TOPICS.eventTimeline} />
+          <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+            <ArrowLeft className="h-4 w-4 mr-1" />Back to Integrations
+          </Link>
+        </div>
       </div>
 
       <Card className="p-3">

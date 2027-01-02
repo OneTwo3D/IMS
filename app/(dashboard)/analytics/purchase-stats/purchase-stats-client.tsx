@@ -199,7 +199,7 @@ function FilterDialog({ fields, rules, onApply, onClose }: { fields: FieldDef[];
       <select value={r.operator} onChange={(e) => setL((p) => p.map((x) => x.id === r.id ? { ...x, operator: e.target.value } : x))} className="h-8 rounded-md border border-input bg-background px-2 text-xs w-32">{getOps(fields, r.field).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
       {getOpts(fields, r.field) ? <select value={r.value} onChange={(e) => setL((p) => p.map((x) => x.id === r.id ? { ...x, value: e.target.value } : x))} className="flex-1 h-8 rounded-md border border-input bg-background px-2 text-xs"><option value="">Select…</option>{getOpts(fields, r.field)!.map((o) => <option key={o} value={o}>{o}</option>)}</select>
         : <Input value={r.value} onChange={(e) => setL((p) => p.map((x) => x.id === r.id ? { ...x, value: e.target.value } : x))} placeholder="Value" className="flex-1 h-8 text-xs" />}
-      <button type="button" onClick={() => setL((p) => p.filter((x) => x.id !== r.id))} className="text-destructive"><X className="h-4 w-4" /></button>
+      <button type="button" onClick={() => setL((p) => p.filter((x) => x.id !== r.id))} aria-label={`Remove filter ${fields.find((f) => f.key === r.field)?.label ?? r.field}`} className="text-destructive"><X className="h-4 w-4" /></button>
     </div>))}
       <button type="button" onClick={() => setL((p) => [...p, { id: makeId(), field: fields[0].key, operator: 'contains', value: '' }])} className="w-full flex items-center justify-center gap-1 rounded-md border border-dashed border-input py-2 text-xs text-muted-foreground hover:text-foreground"><Plus className="h-3 w-3" />Add Filter</button>
     </div><DialogFooter><Button variant="outline" onClick={() => { onApply([]); onClose() }}>Reset</Button><Button onClick={() => { onApply(l.filter((r) => r.value)); onClose() }}>Apply</Button></DialogFooter>
@@ -428,7 +428,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
         </div>
         {/* o3d-8u4h round 2: the reasons live HERE, on the page, not in a hover. */}
         {notices && notices.length > 0 && (
-          <dl data-column-notices="true" className="px-3 py-2 border-b bg-muted/10 space-y-1 text-[11px] leading-snug text-muted-foreground">
+          <dl data-column-notices="true" className="px-3 py-2 border-b bg-muted/10 space-y-1 text-xs leading-snug text-muted-foreground">
             {notices.map((n) => (
               <div key={n.heading} className="sm:flex sm:gap-2">
                 <dt className="font-medium text-foreground shrink-0">{n.heading}</dt>

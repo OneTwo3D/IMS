@@ -86,8 +86,18 @@ export function narrowExceptionPage(filters: InboxFilters, loaded: Loaded) {
 
   // Sections that are not a list of rows: only the type filter hides them, so that a search cannot put a held maintenance window out of sight.
   const rowless: ExceptionSectionId[] = ['nightly-check', 'maintenance', 'hand-post-claims']
+  // A search or connector filter looks only at the loaded page, so a section with more pages stays, with its page links.
+  const morePages = new Set<ExceptionSectionId>(
+    ([
+      ['gift-card-lines', loaded.giftCards],
+      ['wms-operator-tasks', loaded.operatorTasks],
+      ['shop-refund-tasks', loaded.shopRefunds],
+      ['refund-delete-tasks', loaded.refundDeletes],
+      ['scanned-return-tasks', loaded.scannedReturns],
+    ] as const).filter(([, p]) => p.total > p.pageSize).map(([id]) => id),
+  )
   const shown = (id: ExceptionSectionId): boolean =>
-    rowless.includes(id) ? sectionTypeShown(filters, id) : !filtered || (visible.get(id) ?? 0) > 0
+    rowless.includes(id) ? sectionTypeShown(filters, id) : !filtered || (visible.get(id) ?? 0) > 0 || (morePages.has(id) && sectionTypeShown(filters, id))
 
   // The contents list: what each section holds in full, whatever the filters.
   const pageTotals: Partial<Record<ExceptionSectionId, number>> = {

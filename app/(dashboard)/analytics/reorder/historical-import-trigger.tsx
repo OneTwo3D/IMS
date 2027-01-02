@@ -155,7 +155,7 @@ function ImportDialog({ settings, onClose }: { settings: ForecastSettings; onClo
         <div className="rounded-md border p-3 space-y-3">
           <h3 className="font-medium">From CSV</h3>
           <p className="text-xs text-muted-foreground">
-            Upload a CSV with columns: <code className="text-[10px] bg-muted px-1 rounded">sku, qty, date</code> (date format: YYYY-MM-DD).
+            Upload a CSV with columns: <code className="text-xs bg-muted px-1 rounded">sku, qty, date</code> (date format: YYYY-MM-DD).
             One row per line item sold.
           </p>
           <label className={`inline-flex items-center gap-1 rounded-md border border-input bg-background px-2.5 h-8 text-xs font-medium cursor-pointer ${isBusy ? 'opacity-50 pointer-events-none' : 'hover:bg-muted'}`}>

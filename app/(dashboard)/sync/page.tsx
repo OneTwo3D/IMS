@@ -337,8 +337,8 @@ export default async function SyncPage() {
 
   return (
     <div className="space-y-6 max-w-5xl">
-      <div className="flex items-start justify-between">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_16rem]">
           <h1 className="text-2xl font-semibold">Integrations</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Connect One Two Inventory with external platforms.

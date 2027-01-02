@@ -130,11 +130,11 @@ export function StockAdjustmentsClient({ warehouses, reasons, history, reasonCos
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 flex-[1_1_16rem] text-sm text-muted-foreground">
           Bulk inventory adjustments — enter quantities to add or remove per product
         </p>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <CsvBar
             exportUrl="/api/export/adjustments"
             templateUrl="/api/export/adjustments?template=1"

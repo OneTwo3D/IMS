@@ -40,9 +40,6 @@ export default async function ArAgingAnalyticsPage({ searchParams }: Props) {
       columns={agingColumns(agingBucketLabels(filters))}
       summary={[
         { kind: 'money', label: 'Outstanding', value: `${receivableBoundPrefix((report.totals.outstandingBound ?? 'exact') as NonNullable<AgingReportRow['outstandingBound']>)}${report.totals.outstandingBase ?? '0'}`, tone: Number(report.totals.outstandingBase ?? 0) > 0 ? 'warning' : 'default' },
-        { label: 'Bucket 1 days', value: report.totals.bucket1Days ?? '30' },
-        { label: 'Bucket 2 days', value: report.totals.bucket2Days ?? '60' },
-        { label: 'Bucket 3 days', value: report.totals.bucket3Days ?? '90' },
       ]}
       notices={report.notices}
       showAgingBuckets

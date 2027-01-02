@@ -8,6 +8,7 @@ import { useState, useTransition, useEffect } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { RefreshCw, Loader2, Link2, Link2Off, ArrowUpFromLine, CheckCircle2, Plus, Trash2, AlertTriangle, Receipt, RotateCcw, ChevronLeft, ChevronRight, ChevronDown, Undo2 } from 'lucide-react'
+import { ExpandableError } from '@/components/ui/expandable-error'
 import { Button } from '@/components/ui/button'
 import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
@@ -725,7 +726,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                         </option>
                       ))}
                     </select>
-                    <p className="text-[11px] text-muted-foreground">{f.description}</p>
+                    <p className="text-xs text-muted-foreground">{f.description}</p>
                   </div>
                   )
                 })}
@@ -844,6 +845,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                         size="sm"
                         className="h-8 w-8 p-0"
                         onClick={() => setPaymentMapRows(paymentMapRows.filter((_, j) => j !== i))}
+                        aria-label={`Remove payment mapping ${i + 1}`}
                       >
                         <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
                       </Button>
@@ -920,7 +922,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                       ))}
                       {!storedKnown && stored && <option value={stored}>{stored} (unknown)</option>}
                     </select>
-                    <p className="text-[11px] text-muted-foreground">{f.hint}</p>
+                    <p className="text-xs text-muted-foreground">{f.hint}</p>
                   </div>
                 )
               })}
@@ -992,7 +994,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                     <TableRow key={r.id}>
                       <TableCell className="font-medium">
                         {r.name}
-                        {!r.active && <span className="ml-1.5 text-[10px] text-muted-foreground">(inactive)</span>}
+                        {!r.active && <span className="ml-1.5 text-xs text-muted-foreground">(inactive)</span>}
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs text-muted-foreground">
                         {(r.rate * 100).toFixed(2)}%
@@ -1155,7 +1157,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                     <option value="draft">Draft</option>
                     <option value="submitted">Submitted</option>
                   </select>
-                  <p className="text-[11px] text-muted-foreground">{t.description}</p>
+                  <p className="text-xs text-muted-foreground">{t.description}</p>
                 </div>
                 )
               })}
@@ -1170,7 +1172,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                 />
                 <div>
                   <span className="text-sm font-medium">Attach supplier invoice PDFs</span>
-                  <p className="text-[11px] text-muted-foreground">When a supplier invoice PDF is uploaded to a PO, attach it to the Xero bill.</p>
+                  <p className="text-xs text-muted-foreground">When a supplier invoice PDF is uploaded to a PO, attach it to the Xero bill.</p>
                 </div>
               </label>
             </div>
@@ -1191,7 +1193,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
               />
               <div>
                 <span className="text-sm font-medium">Daily Batch Sync</span>
-                <p className="text-[11px] text-muted-foreground">Run nightly batch: Group A1 (revenue deferral), A2 (inventory reclassification), B (shipment COGS + revenue recognition).</p>
+                <p className="text-xs text-muted-foreground">Run nightly batch: Group A1 (revenue deferral), A2 (inventory reclassification), B (shipment COGS + revenue recognition).</p>
               </div>
             </label>
             <label className="flex items-start gap-3 cursor-pointer p-2 rounded-md hover:bg-muted/50">
@@ -1203,7 +1205,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
               />
               <div>
                 <span className="text-sm font-medium">Payment Polling</span>
-                <p className="text-[11px] text-muted-foreground">Poll Xero every 15 minutes for paid invoices (manual orders) and paid bills (purchase orders).</p>
+                <p className="text-xs text-muted-foreground">Poll Xero every 15 minutes for paid invoices (manual orders) and paid bills (purchase orders).</p>
               </div>
             </label>
             {connectorId === 'xero' && (
@@ -1216,7 +1218,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                 />
                 <div>
                   <span className="text-sm font-medium">GR/IR accrual posting</span>
-                  <p className="text-[11px] text-muted-foreground">Post the daily GR/IR reclass journal (goods received, not yet billed: Stock in Transit to the GR/IR account). Needs the GR/IR account mapped and the Daily Batch on. Off by default: nothing is posted and the GR/IR sub-ledger and report keep accruing.</p>
+                  <p className="text-xs text-muted-foreground">Post the daily GR/IR reclass journal (goods received, not yet billed: Stock in Transit to the GR/IR account). Needs the GR/IR account mapped and the Daily Batch on. Off by default: nothing is posted and the GR/IR sub-ledger and report keep accruing.</p>
                 </div>
               </label>
             )}
@@ -1237,7 +1239,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
               />
               <div>
                 <span className="text-sm font-medium">Allow deleting synced invoices and bills</span>
-                <p className="text-[11px] text-muted-foreground">Off by default. The original number is freed first by adding a random suffix, then the document is deleted (draft or submitted) or voided (authorised, no payments). Refused when the document has payments or credit notes, is dated in a locked period, or was not created by IMS. Every write to {connectorLabel} goes through the normal outbound queue and its hold.</p>
+                <p className="text-xs text-muted-foreground">Off by default. The original number is freed first by adding a random suffix, then the document is deleted (draft or submitted) or voided (authorised, no payments). Refused when the document has payments or credit notes, is dated in a locked period, or was not created by IMS. Every write to {connectorLabel} goes through the normal outbound queue and its hold.</p>
               </div>
             </label>
           </Card>
@@ -1331,12 +1333,12 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                           <TableCell className="font-mono text-xs">{log.type.replace(/_/g, ' ')}</TableCell>
                           <TableCell>
                             <StatusBadge domain="accountingSync" status={log.status} size="sm" />
-                            {log.retryCount > 0 && <span className="ml-1 text-[10px] text-muted-foreground">({log.retryCount})</span>}
+                            {log.retryCount > 0 && <span className="ml-1 text-xs text-muted-foreground">({log.retryCount})</span>}
                             {standing.label !== null && (
                               <Badge
                                 variant="outline"
                                 data-standing={standing.standing}
-                                className={`ml-1 text-[10px] ${
+                                className={`ml-1 text-xs ${
                                   standing.tone === 'proven'
                                     ? 'border-muted-foreground text-muted-foreground'
                                     : 'border-amber-500 text-amber-600 dark:text-amber-400'
@@ -1363,8 +1365,8 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                             {idClaim === null ? '—' : documentIdText(standingRow).slice(0, 12)}
                           </TableCell>
                           <TableCell className="text-xs text-muted-foreground">{formatDateTime(log.createdAt)}</TableCell>
-                          <TableCell className="text-xs text-destructive max-w-48 truncate" title={log.errorMessage ?? undefined}>
-                            {log.errorMessage ?? '—'}
+                          <TableCell className="text-xs text-destructive max-w-48 whitespace-normal">
+                            {log.errorMessage ? <ExpandableError message={log.errorMessage} /> : '—'}
                           </TableCell>
                           <TableCell>
                             <div className="flex items-center gap-0.5">
@@ -1487,11 +1489,11 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                       Showing {logPage * LOG_PAGE_SIZE + 1}–{Math.min((logPage + 1) * LOG_PAGE_SIZE, listedLogs.length)} of {listedLogs.length}
                     </p>
                     <div className="flex items-center gap-1">
-                      <Button variant="outline" size="sm" className="h-7 w-7 p-0" disabled={logPage === 0} onClick={() => setLogPage(logPage - 1)}>
+                      <Button variant="outline" size="sm" className="h-7 w-7 p-0" disabled={logPage === 0} onClick={() => setLogPage(logPage - 1)} aria-label="Previous page of the sync log">
                         <ChevronLeft className="h-3.5 w-3.5" />
                       </Button>
                       <span className="text-xs text-muted-foreground px-2">{logPage + 1} / {logTotalPages}</span>
-                      <Button variant="outline" size="sm" className="h-7 w-7 p-0" disabled={logPage >= logTotalPages - 1} onClick={() => setLogPage(logPage + 1)}>
+                      <Button variant="outline" size="sm" className="h-7 w-7 p-0" disabled={logPage >= logTotalPages - 1} onClick={() => setLogPage(logPage + 1)} aria-label="Next page of the sync log">
                         <ChevronRight className="h-3.5 w-3.5" />
                       </Button>
                     </div>
@@ -1582,7 +1584,7 @@ function DailyBatchPanel({
             <p className="text-xs text-muted-foreground mt-0.5">
               Live view of what the daily batch will post to Xero when it next runs. Cached for 60s — click refresh for an immediate recompute.
             </p>
-            <p className="text-xs text-amber-700 mt-1">
+            <p className="text-xs text-warning-ink mt-1">
               Group B preview COGS remains indicative only. It does not reserve FIFO layers and may differ from the posted batch if stock moves before the cron runs.
             </p>
           </div>
@@ -1744,7 +1746,7 @@ function PreviewGroupCard({
   return (
     <div className="rounded-md border p-4">
       <p className="text-xs font-semibold">{title}</p>
-      <p className="text-[11px] text-muted-foreground font-mono mt-0.5">{subtitle}</p>
+      <p className="text-xs text-muted-foreground font-mono mt-0.5">{subtitle}</p>
       <div className="mt-3 text-2xl font-semibold">{formatBase(debit)}</div>
       <p className="text-xs text-muted-foreground mt-0.5">
         {count} {unit}{count === 1 ? '' : 's'}
@@ -1886,8 +1888,8 @@ function HistoryEntryRow({
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="text-xs font-semibold">{label}</p>
-          <p className="text-[11px] text-muted-foreground truncate">{entry.narration}</p>
-          <p className="text-[10px] text-muted-foreground mt-0.5">
+          <p className="text-xs text-muted-foreground truncate">{entry.narration}</p>
+          <p className="text-xs text-muted-foreground mt-0.5">
             Created {formatRelative(entry.createdAt)}
             {entry.syncedAt ? ` · Synced ${formatRelative(entry.syncedAt)}` : ''}
           </p>
@@ -1895,11 +1897,11 @@ function HistoryEntryRow({
         <div className="text-right shrink-0 flex items-start gap-2">
           <div>
             <div className="text-sm font-mono">{formatBase(entry.totalDebit)}</div>
-            <div className="text-[10px] mt-0.5">
+            <div className="text-xs mt-0.5">
               {statusSpec('accountingSync', entry.status).label}
             </div>
             {entry.standingLabel && (
-              <div className="text-[10px] mt-0.5 text-amber-700 dark:text-amber-400" title={entry.standingDetail} data-testid="batch-history-standing">
+              <div className="text-xs mt-0.5 text-amber-700 dark:text-amber-400" title={entry.standingDetail} data-testid="batch-history-standing">
                 {entry.standingLabel}
               </div>
             )}
@@ -1920,16 +1922,16 @@ function HistoryEntryRow({
         </div>
       </div>
       {entry.errorMessage && (
-        <div className="text-[11px] text-destructive">
+        <div className="text-xs text-destructive">
           Error (attempt {entry.retryCount}): {entry.errorMessage}
         </div>
       )}
       {canRetry && (
         // o3d-wahn: the per-row half of the same caution — Xero's key is six minutes old at most.
-        <div className="text-[11px] text-muted-foreground">{accountingRetryDuplicateCaution('xero')}</div>
+        <div className="text-xs text-muted-foreground">{accountingRetryDuplicateCaution('xero')}</div>
       )}
       {retryMsg && (
-        <div className={`text-[11px] ${retryMsg.startsWith('Error') ? 'text-destructive' : 'text-green-600 dark:text-green-400'}`}>
+        <div className={`text-xs ${retryMsg.startsWith('Error') ? 'text-destructive' : 'text-green-600 dark:text-green-400'}`}>
           {retryMsg}
         </div>
       )}
@@ -1937,19 +1939,19 @@ function HistoryEntryRow({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="h-7 text-[10px]">Account</TableHead>
-              <TableHead className="h-7 text-[10px]">Description</TableHead>
-              <TableHead className="h-7 text-[10px] text-right">Debit</TableHead>
-              <TableHead className="h-7 text-[10px] text-right">Credit</TableHead>
+              <TableHead className="h-7 text-xs">Account</TableHead>
+              <TableHead className="h-7 text-xs">Description</TableHead>
+              <TableHead className="h-7 text-xs text-right">Debit</TableHead>
+              <TableHead className="h-7 text-xs text-right">Credit</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {entry.lines.map((l, idx) => (
               <TableRow key={idx}>
-                <TableCell className="font-mono text-[11px] py-1.5">{l.accountCode || '—'}</TableCell>
-                <TableCell className="text-[11px] py-1.5">{l.description}</TableCell>
-                <TableCell className="text-right font-mono text-[11px] py-1.5">{l.debit > 0 ? formatBase(l.debit) : ''}</TableCell>
-                <TableCell className="text-right font-mono text-[11px] py-1.5">{l.credit > 0 ? formatBase(l.credit) : ''}</TableCell>
+                <TableCell className="font-mono text-xs py-1.5">{l.accountCode || '—'}</TableCell>
+                <TableCell className="text-xs py-1.5">{l.description}</TableCell>
+                <TableCell className="text-right font-mono text-xs py-1.5">{l.debit > 0 ? formatBase(l.debit) : ''}</TableCell>
+                <TableCell className="text-right font-mono text-xs py-1.5">{l.credit > 0 ? formatBase(l.credit) : ''}</TableCell>
               </TableRow>
             ))}
           </TableBody>

@@ -112,15 +112,6 @@ test('raw 500 and 600 status text colours resolve to a checked ink', () => {
 // A darker palette text colour has one value for both themes, so on a theme surface it drops to about 3:1 (amber-700)
 // or 2:1 (orange-900) in dark mode. It needs a `dark:` partner or its own light background on the same line.
 const UNPAIRED = /(?<![\w:-])text-(red|orange|amber|yellow|green|emerald|blue|indigo|violet|purple|teal|gray|slate)-(700|800|900|950)/
-// Screens being reworked elsewhere when this check was added. The counts may only shrink.
-const UNPAIRED_LEFT: Record<string, number> = {
-  'app/(dashboard)/analytics/reorder/page.tsx': 3,
-  'app/(dashboard)/analytics/reorder/reorder-actions-client.tsx': 1,
-  'app/(dashboard)/onboarding/onboarding-client.tsx': 2,
-  'app/(dashboard)/sync/exceptions/exceptions-client.tsx': 6,
-  'app/(dashboard)/sync/xero-client.tsx': 1,
-}
-
 test('a dark palette text colour is never used on a theme surface without its dark-mode partner', () => {
   const found: Record<string, number> = {}
   for (const dir of ['app', 'components']) {
@@ -132,8 +123,7 @@ test('a dark palette text colour is never used on a theme surface without its da
       }
     }
   }
-  const over = Object.entries(found).filter(([file, n]) => n > (UNPAIRED_LEFT[file] ?? 0))
-  assert.deepEqual(over, [])
+  assert.deepEqual(found, {})
 })
 
 // Decorative, never carries information on its own (exempt by design, listed so the exemption is explicit):

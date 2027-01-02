@@ -239,7 +239,8 @@ export function ConnectorOrphanBanner({
                 <span><span className="font-medium">{connectorLabel(group.connector)}</span>: {group.count} row(s)</span>
                 {canCancel && (
                   <Button size="sm" variant="outline" className="h-6 text-xs" disabled={pending} onClick={() => confirmCancel(group.count, group.connector)}>
-                    {pending ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Cancel these'}
+                    {pending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" aria-hidden="true" /> : null}
+              Cancel these
                   </Button>
                 )}
               </li>
@@ -247,7 +248,8 @@ export function ConnectorOrphanBanner({
           </ul>
           {canCancel && (summary?.orphanGroups.length ?? 0) > 1 && (
             <Button size="sm" variant="outline" className="h-7 text-xs" disabled={pending} onClick={() => confirmCancel(summary?.totalOrphans ?? 0)}>
-              {pending ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Cancel all orphaned rows'}
+              {pending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" aria-hidden="true" /> : null}
+              Cancel all orphaned rows
             </Button>
           )}
           {/* Stated, not silently omitted: a missing button with no explanation reads as "there is
@@ -299,7 +301,7 @@ export function ConnectorOrphanBanner({
                 {bannerState.truncated && ' The hidden rows stay hidden until the ones listed here are resolved.'}
               </p>
               <div className="overflow-x-auto">
-                <table className="w-full text-[11px]">
+                <table className="w-full text-xs">
                   <thead className="text-left opacity-70">
                     <tr>
                       <th className="pr-3 font-medium">Connector</th>

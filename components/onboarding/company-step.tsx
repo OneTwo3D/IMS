@@ -286,7 +286,8 @@ export const CompanyStep = forwardRef<CompanyStepHandle, Props>(function Company
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
-              className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+              className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+              aria-label="Upload company logo"
               disabled={uploading}
             >
               {uploading ? <Loader2 className="h-4 w-4 text-white animate-spin" /> : <Camera className="h-4 w-4 text-white" />}
@@ -295,7 +296,7 @@ export const CompanyStep = forwardRef<CompanyStepHandle, Props>(function Company
           </div>
           <div className="flex items-center gap-2">
             {logoUrl && (
-              <Button variant="ghost" size="sm" className="text-xs h-8 text-destructive" onClick={() => setLogoUrl(null)}>
+              <Button variant="ghost" size="sm" className="text-xs h-8 text-destructive" onClick={() => setLogoUrl(null)} aria-label="Remove company logo">
                 <Trash2 className="h-3 w-3" />
               </Button>
             )}

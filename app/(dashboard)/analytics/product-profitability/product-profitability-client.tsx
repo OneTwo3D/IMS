@@ -433,7 +433,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
       : b === 'below' ? 'bg-red-100 text-red-700'
       : b === 'within' ? 'bg-blue-100 text-blue-700'
       : 'bg-gray-100 text-gray-500'
-    return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums ${cls}`}>{row.unitMarginPct}%</span>
+    return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium tabular-nums ${cls}`}>{row.unitMarginPct}%</span>
   }
 
   // Render cell content for a given column key
@@ -556,14 +556,14 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
     const marked = m != null && m.bound !== 'exact'
     return (
       <div className="rounded-md border p-3">
-        <p className="text-[11px] text-muted-foreground">{period}</p>
+        <p className="text-xs text-muted-foreground">{period}</p>
         <p className="text-xs text-muted-foreground mt-0.5">{label}</p>
         <p
           className={`text-lg font-bold ${marked ? 'text-orange-600' : verdictTone ? (value >= 0 ? 'text-green-600' : 'text-destructive') : ''}`}
           title={m?.title}
         >{m ? m.text : fmtBase(value)}</p>
         {marked && disclose && (
-          <p className="text-[11px] text-orange-600 mt-0.5" title={m.title}>
+          <p className="text-xs text-orange-600 mt-0.5" title={m.title}>
             {m.bound === 'upper' ? <>Not subtracted: up to {fmtBase(width ?? 0)} of credit</>
               : m.bound === 'lower' ? <>Not subtracted: up to {fmtBase(width ?? 0)} of NEGATIVE credit</>
               : 'Direction not established \u2014 the credit these totals could not subtract runs both ways'}
@@ -657,7 +657,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
               className="h-8 w-20 text-xs tabular-nums"
             />
           </div>
-          <span className="text-[11px] text-muted-foreground pb-1.5">
+          <span className="text-xs text-muted-foreground pb-1.5">
             Range: {targetPct - tolerancePct}% – {targetPct + tolerancePct}%
           </span>
         </div>
@@ -673,7 +673,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
                 key={opt.value}
                 type="button"
                 onClick={() => toggleLifecycle(opt.value)}
-                className={`px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                className={`px-2 py-1 rounded text-xs font-medium border transition-colors ${
                   lifecycleFilter.has(opt.value)
                     ? 'bg-primary text-primary-foreground border-primary'
                     : 'bg-background text-muted-foreground border-input hover:text-foreground'
@@ -721,7 +721,7 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
             >
               {Icon && <Icon className="h-3.5 w-3.5" />}
               {t.label}
-              <span className={`ml-1 text-[10px] rounded-full px-1.5 py-0.5 ${active ? 'bg-primary/10' : 'bg-muted'}`}>
+              <span className={`ml-1 text-xs rounded-full px-1.5 py-0.5 ${active ? 'bg-primary/10' : 'bg-muted'}`}>
                 {bandCounts[t.key]}
               </span>
             </button>
@@ -739,13 +739,13 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
           </span>
           {totalPages > 1 && (
             <div className="flex items-center gap-1">
-              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.max(0, p - 1))} disabled={safePage === 0}>
+              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.max(0, p - 1))} aria-label="Previous page of products" disabled={safePage === 0}>
                 <ChevronLeft className="h-4 w-4" />
               </Button>
               <span className="text-xs tabular-nums text-muted-foreground px-1">
                 {safePage + 1} / {totalPages}
               </span>
-              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))} disabled={safePage >= totalPages - 1}>
+              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))} aria-label="Next page of products" disabled={safePage >= totalPages - 1}>
                 <ChevronRight className="h-4 w-4" />
               </Button>
             </div>
@@ -796,13 +796,13 @@ export function ProductProfitabilityClient({ data, savedColumns = null }: Props)
               {pageStart + 1}–{pageEnd} of {filtered.length}
             </span>
             <div className="flex items-center gap-1">
-              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.max(0, p - 1))} disabled={safePage === 0}>
+              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.max(0, p - 1))} aria-label="Previous page of products" disabled={safePage === 0}>
                 <ChevronLeft className="h-4 w-4" />
               </Button>
               <span className="text-xs tabular-nums text-muted-foreground px-1">
                 {safePage + 1} / {totalPages}
               </span>
-              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))} disabled={safePage >= totalPages - 1}>
+              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))} aria-label="Next page of products" disabled={safePage >= totalPages - 1}>
                 <ChevronRight className="h-4 w-4" />
               </Button>
             </div>

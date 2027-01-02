@@ -517,9 +517,9 @@ export function OnboardingClient({
 
                 {/* Integration follow-up reminders */}
                 {(shoppingEnabled || accountingEnabled || wmsEnabled) && (
-                  <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 space-y-2">
-                    <h3 className="text-sm font-medium text-blue-900">Next Steps for Integrations</h3>
-                    <ul className="text-sm text-blue-800 space-y-1.5">
+                  <div className="rounded-lg border border-info-solid/30 bg-info-soft p-4 space-y-2">
+                    <h3 className="text-sm font-medium text-info-ink">Next Steps for Integrations</h3>
+                    <ul className="text-sm text-info-ink space-y-1.5">
                       {shoppingEnabled && (
                         <li className="flex items-start gap-2">
                           <ArrowRight className="h-3.5 w-3.5 mt-0.5 shrink-0" />

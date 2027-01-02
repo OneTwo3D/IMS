@@ -341,9 +341,9 @@ export default async function ProductDetailPage({
               {product.stockByWarehouse.length === 0 ? (
                 <p className="text-sm text-muted-foreground">No stock recorded.</p>
               ) : (
-                <div className="space-y-0">
+                <div className="grid grid-cols-[minmax(min-content,1fr)_repeat(2,auto)] gap-x-2 overflow-x-auto sm:grid-cols-[minmax(min-content,1fr)_repeat(4,auto)]">
                   {/* Header row */}
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 text-xs text-muted-foreground pb-1.5 border-b border-border">
+                  <div className="col-span-full grid grid-cols-subgrid text-xs text-muted-foreground pb-1.5 border-b border-border">
                     <span>Warehouse</span>
                     <span className="text-right">On Hand ({product.stockUnit})</span>
                     <span className="hidden sm:block text-right">Allocated</span>
@@ -354,8 +354,8 @@ export default async function ProductDetailPage({
                   {product.stockByWarehouse.map((s) => {
                     const incoming = Number(s.incomingTransferQty) + Number(s.incomingPoQty)
                     return (
-                      <div key={s.warehouseId} className="grid grid-cols-3 sm:grid-cols-5 gap-1 py-1.5 text-sm border-b border-border/50 last:border-0">
-                        <span className="text-muted-foreground truncate">
+                      <div key={s.warehouseId} className="col-span-full grid grid-cols-subgrid py-1.5 text-sm border-b border-border/50 last:border-0">
+                        <span className="text-muted-foreground">
                           <span className="font-mono font-medium text-foreground">{s.warehouseCode}</span>
                           {s.quarantine && <ToneBadge tone="warning" size="sm" className="ml-1" title="Quarantine warehouse: not sellable, never allocated or pushed to the store">Quarantine</ToneBadge>}
                         </span>
@@ -384,7 +384,7 @@ export default async function ProductDetailPage({
                   })}
 
                   {/* Totals */}
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 pt-2 text-sm font-semibold border-t border-border mt-0.5">
+                  <div className="col-span-full grid grid-cols-subgrid pt-2 text-sm font-semibold border-t border-border mt-0.5">
                     <span>Total</span>
                     <span className="font-mono text-right">{Number(product.totalStock).toLocaleString()}</span>
                     <span className={`hidden sm:block font-mono text-right ${
@@ -415,7 +415,7 @@ export default async function ProductDetailPage({
                   </div>
 
                   {/* COGS value + avg unit cost */}
-                  {canSeeStockValue && <div className="pt-2 mt-1 border-t border-border space-y-1">
+                  {canSeeStockValue && <div className="col-span-full pt-2 mt-1 border-t border-border space-y-1">
                     <div className="flex justify-between items-center text-sm">
                       <span className="text-muted-foreground">COGS Value</span>
                       <span className="font-mono font-semibold">{fmtBase(Number(product.inventoryValue))}</span>
@@ -432,7 +432,7 @@ export default async function ProductDetailPage({
 
                   {/* Unassigned PO incoming (no warehouse set) */}
                   {Number(product.incomingPoQty) > 0 && (
-                    <div className="mt-2 pt-2 border-t border-border">
+                    <div className="col-span-full mt-2 pt-2 border-t border-border">
                       <div className="flex justify-between text-xs">
                         <span className="text-muted-foreground">PO incoming (warehouse unassigned)</span>
                         <span className="font-mono text-blue-600 dark:text-blue-400 font-medium">

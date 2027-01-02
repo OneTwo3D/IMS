@@ -173,7 +173,7 @@ function FilterDialog({ fields, rules, onApply, onClose }: { fields: FieldDef[];
             {options ? (<select value={rule.value} onChange={(e) => updateRule(rule.id, { value: e.target.value })} className="flex-1 h-8 rounded-md border border-input bg-background px-2 text-xs">
               <option value="">Select…</option>{options.map((o) => <option key={o} value={o}>{fields.find((f) => f.key === rule.field)?.optionLabel?.(o) ?? o}</option>)}</select>
             ) : (<Input value={rule.value} onChange={(e) => updateRule(rule.id, { value: e.target.value })} placeholder="Value" className="flex-1 h-8 text-xs" />)}
-            <button type="button" onClick={() => removeRule(rule.id)} className="text-destructive hover:text-destructive/80 shrink-0"><X className="h-4 w-4" /></button>
+            <button type="button" onClick={() => removeRule(rule.id)} aria-label={`Remove filter ${fields.find((f) => f.key === rule.field)?.label ?? rule.field}`} className="text-destructive hover:text-destructive/80 shrink-0"><X className="h-4 w-4" /></button>
           </div>
         )
       })}
@@ -312,7 +312,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
     const v = row[key]
 
     if (tabKey === 'movements') {
-      if (key === 'type') return <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium border bg-muted">{MOVEMENT_LABELS[v] ?? v}</span>
+      if (key === 'type') return <span className="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium border bg-muted">{MOVEMENT_LABELS[v] ?? v}</span>
       if (key === 'sku') return <ProductLink productId={row.productId} sku={row.sku} name={row.productName} />
       if (key === 'fromWarehouse' || key === 'toWarehouse') return <span className="text-xs font-mono">{v ?? '—'}</span>
       if (key === 'qty') return <span className="tabular-nums text-xs font-medium">{v}</span>

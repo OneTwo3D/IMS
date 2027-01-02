@@ -10,6 +10,7 @@ import { getCustomerTimeline } from '@/app/actions/customer-identity'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import type { TimelineEvent, TimelineKind, TimelinePage } from '@/lib/domain/crm/timeline'
 import { statusSpec, type StatusDomain } from '@/lib/ui/status'
+import { formatInCurrency, type CurrencySymbol } from '@/lib/order-money'
 
 const KIND_LABEL: Record<TimelineKind, string> = {
   ORDER_PLACED: 'Order placed',
@@ -38,7 +39,7 @@ const STATUS_DOMAIN: Record<TimelineKind, StatusDomain> = {
   EMAIL: 'email',
 }
 
-export function CustomerTimeline({ customerId, initial, showPersonScope }: { customerId: string; initial: TimelinePage; showPersonScope: boolean }) {
+export function CustomerTimeline({ customerId, initial, showPersonScope, currencies }: { customerId: string; initial: TimelinePage; showPersonScope: boolean; currencies?: CurrencySymbol[] }) {
   const formatDateTime = useFormatDateTime()
   const [scope, setScope] = useState<'person' | 'customer'>('person')
   const [events, setEvents] = useState<TimelineEvent[]>(initial.events)
@@ -86,7 +87,7 @@ export function CustomerTimeline({ customerId, initial, showPersonScope }: { cus
                 <TableCell className="px-4 text-sm">{KIND_LABEL[e.kind]}{e.status && <span className="ml-1 text-xs text-muted-foreground">({statusSpec(STATUS_DOMAIN[e.kind], e.status).label.toLowerCase()})</span>}</TableCell>
                 <TableCell className="px-4 text-sm"><Link href={`/sales/${e.orderId}`} className="text-primary hover:underline" target="_blank">{e.orderNumber}</Link></TableCell>
                 <TableCell className="px-4 text-xs text-muted-foreground">{e.reference ?? ''}</TableCell>
-                <TableCell className="px-4 text-xs text-right tabular-nums">{e.amount !== null ? `${e.currency ?? ''} ${Number(e.amount).toFixed(2)}`.trim() : ''}</TableCell>
+                <TableCell className="px-4 text-xs text-right tabular-nums">{e.amount === null ? '' : e.currency ? formatInCurrency(Number(e.amount), e.currency, currencies) : Number(e.amount).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</TableCell>
               </TableRow>
             ))}
           </TableBody>
