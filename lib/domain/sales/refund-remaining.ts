@@ -132,6 +132,17 @@ export function netRoundingShortfall(order: NetShortfallOrder): Decimal {
 }
 
 /**
+ * The other direction of `netRoundingShortfall`: how far the order's total less VAT stands ABOVE its own parts through rounding (the penny an
+ * invoice posts on its rounding line). Zero where it is more than rounding.
+ */
+export function netRoundingExcess(order: NetShortfallOrder): Decimal {
+  const header = headerTotals(order)
+  if (!header) return toDecimal(0)
+  const parts = orderParts(order)
+  return withinRounding(header.net.minus(parts.lineNet.plus(parts.shipping).minus(parts.discountNet)).toDecimalPlaces(4), parts.bound)
+}
+
+/**
  * The same for the total WITH VAT, against the parts with their VAT, for the VAT-inclusive ceiling. The net figure above is not it: an order can be
  * short without VAT and exact with it. It is never more than the net figure: where the net parts do not exceed the net total, the per-part VAT
  * allowance already covers what rounding can do, and more room would let a credit note pass what was paid. An order stores no VAT for shipping, so shipping is taken as taxed at the order's rate unless the order's

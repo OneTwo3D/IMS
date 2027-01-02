@@ -143,6 +143,7 @@ import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-ou
 import { preShippedByLine, readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
 import { amountsCoverUnshippedGoods, closingGross, countedStoreCredit, grossRoundingShortfall, netRoundingShortfall, orderRefundTotals, ownRoundingGross, uncountedStoreCreditReason } from '@/lib/domain/sales/refund-remaining'
 import { readRefundClosingFacts, refundLineRates } from '@/lib/domain/sales/refund-closing-facts'
+import { schemeClosingGross } from '@/lib/domain/sales/refund-scheme-closing'
 import { readRefundMoneyPaidBack } from '@/lib/domain/sales/refund-money-split'
 import { raiseWmsOperatorTask, refundCoversGoodsQuery, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask, refreshShopRefundSplits } from '@/lib/domain/sales/shop-refund-tasks'
@@ -6990,6 +6991,30 @@ export async function createSalesOrderRefund(
       if (input.statedGrossForeign != null && Number.isFinite(input.statedGrossForeign)) frozenGross = input.statedGrossForeign
       else if (complete) frozenGross = gross.toDecimalPlaces(currencyMinorUnits(so.currency), 4).toNumber()
     }
+    // THE SCHEME REFUND THAT TAKES THE LAST OF THE ORDER is frozen at what is left of the order's total, so the credit notes add up to the
+    // invoice (refund-scheme-closing.ts). Decided once, here, under the order lock; never where the source stated its own figure.
+    let schemeClosing: { grossForeign: number; adjustmentForeign: number } | null = null
+    // Not a return case's refund: its case page works the figure out and shows it before the request, by its own lines on a scheme order.
+    if (frozenRates !== null && frozenGross !== null && input.statedGrossForeign == null && !input.returnCaseRequest) {
+      const priors = await tx.salesOrderRefund.findMany({
+        where: { orderId: input.orderId, deletedAt: null },
+        select: { totalForeign: true, totalsBasis: true, statedGrossForeign: true, lines: { select: { id: true } } },
+      })
+      schemeClosing = schemeClosingGross({
+        order: so,
+        priors: priors.map((prior) => ({ totalForeign: prior.totalForeign, totalsBasis: prior.totalsBasis, statedGrossForeign: prior.statedGrossForeign, parts: prior.lines.length })),
+        own: {
+          gross: frozenGross,
+          manualRefund: !input.chargeback && input.externalRefundId == null,
+          lines: refundLines.map((refundLine, index) => ({
+            qty: refundLine.qty,
+            totalForeign: refundLine.totalForeign ?? Math.round(refundLine.totalBase * fxRate * 10000) / 10000,
+            rate: frozenRates[index]!,
+          })),
+        },
+      })
+      if (schemeClosing) frozenGross = schemeClosing.grossForeign
+    }
     // o3d-hqvrp.321: EVERY refund records the rate of each line's tax code as of now (the scheme freeze above is the same figure where it ran), so the credit-note history never re-prices a posted line from a tax table edited since.
     // The rate each line's tax code carries now. A line whose code cannot be priced stores none (the history then says estimated); the table read itself is allowed to fail normally, as every other read in this transaction.
     let postedLineRates: Array<string | null>
@@ -7005,7 +7030,7 @@ export async function createSalesOrderRefund(
     }
     // WHAT THE LAST REFUND OF THE ORDER COMES TO WITH VAT (closingGross): read here, under the order lock, before this refund's own row. Operator
     // refunds only: a shop refund or a chargeback states its own money, a scheme refund its own gross. Derived, stored on no column, and the credit note is unchanged.
-    let closing: { grossForeign: number; adjustmentForeign: number } | null = null
+    let closing: { grossForeign: number; adjustmentForeign: number } | null = schemeClosing
     // Nor with an exchange: its difference is worked out from the credit note's own figure.
     if (input.deriveSaleLineNetsFromStoredBalance && !input.returnCaseRequest && !input.exchange && !schemeTreated) {
       const facts = await readRefundClosingFacts(tx, input.orderId, so)
@@ -7274,6 +7299,7 @@ export async function createSalesOrderRefund(
     if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)
       && !(input.returnCaseRequest && createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) === 0)) {
       await raiseShopRefundTask(tx, {
+        ...(schemeSnapshot?.scheme === true ? { statedGrossForeign: frozenGross } : {}),
         caseRefund: Boolean(input.returnCaseRequest),
         orderId: input.orderId,
         orderNumber: so.orderNumber ?? input.orderId,
