@@ -42,6 +42,8 @@ export type ShoppingWebhookProcessorOptions = {
      * can tell a retry that the store it describes is no longer the one we are bound to.
      */
     originAttestation: string
+    /** When the delivery was received. */
+    receivedAt: Date
   }) => Promise<Response>
   now?: Date
   staleProcessingBefore?: Date
@@ -140,6 +142,7 @@ export async function processShoppingWebhookEvent(
       externalEventId: claimed.externalEventId,
       payload: claimed.payloadJson,
       originAttestation: claimed.originAttestation,
+      receivedAt: claimed.receivedAt,
     })
     await assertSuccessfulResponse(response, options.connectorLabel)
     if (!(await options.repository.markProcessed(claimed.id, now, claimed.claimGeneration))) {

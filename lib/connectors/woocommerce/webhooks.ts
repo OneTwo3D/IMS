@@ -17,7 +17,7 @@ import {
   type RefundSweepResult,
 } from '@/lib/connectors/woocommerce/sync/refund-sync'
 import { shouldSuppressWcOrderWebhookEcho } from '@/lib/connectors/woocommerce/sync/order-webhook-echo'
-import { syncWcProductToIms } from '@/lib/connectors/woocommerce/sync/product-sync'
+import { importWcProductForWebhook } from '@/lib/connectors/woocommerce/sync/product-webhook-import'
 import {
   enqueueAndProcessImmediateWcStockSync,
   recordIncomingWcWebhook,
@@ -26,6 +26,7 @@ import {
 import { rerunDeferredWcOrderDivergence } from '@/lib/connectors/woocommerce/sync/order-divergence'
 import { queueRefundStockCorrections } from '@/lib/connectors/woocommerce/sync/refund-stock-correction'
 import { verifyWcWebhook } from '@/lib/connectors/woocommerce/sync/webhook-verify'
+import { readWcProductImportDecision } from '@/lib/connectors/woocommerce/sync/product-push-gate'
 import { judgeWebhookOrigin, type WebhookOriginJudgement } from '@/lib/connectors/webhook-origin'
 import { readWcDeliveryOrigin } from '@/lib/connectors/woocommerce/webhook-origin'
 import {
@@ -57,7 +58,7 @@ export type WcWebhookDependencies = {
   persistWebhookEvent: typeof persistWcWebhookEvent
   webhookEventRepository: ShoppingWebhookEventRepository
   handleOrderWebhook: (payload: unknown, topic: string | null) => Promise<Response>
-  handleProductWebhook: (payload: unknown, originAttestation: string) => Promise<Response>
+  handleProductWebhook: (payload: unknown, originAttestation: string, receivedAt?: Date) => Promise<Response>
   handleRefundWebhook: (payload: unknown) => Promise<Response>
 }
 
@@ -908,7 +909,7 @@ async function refuseNonBoundStoreDelivery(
   return NextResponse.json({ ok: true, foreignStore: true, verdict: origin.verdict })
 }
 
-async function handleProductWebhook(payload: unknown, originAttestation: string) {
+async function handleProductWebhook(payload: unknown, originAttestation: string, receivedAt?: Date) {
   const productPayload = payload as Partial<WcFullProduct> & { stock_quantity?: number | null }
 
   // o3d-wgl6: settled BEFORE anything else, because a delivery that does not describe this
@@ -1004,15 +1005,10 @@ async function handleProductWebhook(payload: unknown, originAttestation: string)
   // retried): an unreadable setting must not read as consent. The stock correction below is a separate setting and unchanged.
   let productImportAllowed = true
   if (canSyncProduct) {
-    const [enabledSetting, directionSetting] = await Promise.all([
-      db.setting.findUnique({ where: { key: 'wc_sync_product_enabled' } }),
-      db.setting.findUnique({ where: { key: 'wc_sync_product_direction' } }),
-    ])
-    const direction = directionSetting?.value
-    const importsFromWc = !direction || direction === 'from_wc' || direction === 'both'
+    const decision = await readWcProductImportDecision()
     // An UNSET enabled key keeps the behaviour before .107 (the webhook imported): only an explicit 'false' skips.
-    const syncDisabled = enabledSetting?.value === 'false'
-    if (syncDisabled || !importsFromWc) {
+    const syncDisabled = decision.enabled === 'false'
+    if (syncDisabled || !decision.directionImports) {
       productImportAllowed = false
       await logActivity({
         entityType: 'SYNC',
@@ -1022,22 +1018,28 @@ async function handleProductWebhook(payload: unknown, originAttestation: string)
         description: `WooCommerce product webhook for ${productPayload.sku} was not imported: `
           + (syncDisabled
             ? 'product sync is disabled (wc_sync_product_enabled).'
-            : `the product direction is ${direction ?? 'unset'}, which does not import from WooCommerce (wc_sync_product_direction).`),
-        metadata: { externalId: productPayload.id, sku: productPayload.sku, productSyncEnabled: enabledSetting?.value ?? null, direction: direction ?? null },
+            : `the product direction is ${decision.direction ?? 'unset'}, which does not import from WooCommerce (wc_sync_product_direction).`),
+        metadata: { externalId: productPayload.id, sku: productPayload.sku, productSyncEnabled: decision.enabled, direction: decision.direction },
       })
     }
   }
 
   if (canSyncProduct && productImportAllowed) {
-    // No `observedVersion` is passed, and that is not an omission (o3d-wgl6). That argument
-    // fences a payload the CALLER fetched against a rebind that landed since; the origin check
-    // above already answers that question for a webhook, using the sending store's own identity
-    // instead of a version number, and it answers it without the two false positives a version
-    // carries — a same-store key rotation and a product-id cache reset both bump the version
-    // while leaving the store exactly where it was. A rebind that lands mid-import is a
-    // different question, and `syncWcProductToIms` still fences that itself, under the advisory
-    // lock, from the version it snapshotted (o3d-mlc7).
-    const result = await syncWcProductToIms(productPayload as WcFullProduct, undefined, undefined, { skipArchivedUnpublished: true })
+    // The body only says WHICH product changed: it can carry a shopper's currency and a different variation name, so the
+    // product is read over REST and imported as the pull imports it (product-webhook-import.ts). The origin check above has
+    // already settled which store the id belongs to; the read pins its own credentials and settings version.
+    const result = await importWcProductForWebhook(productPayload as WcFullProduct, receivedAt)
+    if (result.gone) {
+      await logActivity({
+        entityType: 'SYNC',
+        action: 'wc_product_webhook_import_skipped',
+        tag: 'sync',
+        level: 'INFO',
+        description: `WooCommerce product webhook for ${productPayload.sku} was not imported: WooCommerce no longer has the product.`,
+        metadata: { externalId: productPayload.id, sku: productPayload.sku },
+        resolveUser: false,
+      })
+    }
     if (result.archived) {
       await logActivity({
         entityType: 'SYNC',
@@ -1212,6 +1214,8 @@ export async function processWcWebhookPayload(
      * blank read as consent.
      */
     originAttestation: string
+    /** When the delivery was received (the inbox row). Lets one product read stand for deliveries that arrived before it. */
+    receivedAt?: Date
   },
   dependencies: Pick<WcWebhookDependencies, 'handleOrderWebhook' | 'handleProductWebhook' | 'handleRefundWebhook'> = defaultDependencies,
 ) {
@@ -1222,7 +1226,7 @@ export async function processWcWebhookPayload(
       return dependencies.handleOrderWebhook(input.payload, input.topic)
     }
     case 'products':
-      return dependencies.handleProductWebhook(input.payload, input.originAttestation)
+      return dependencies.handleProductWebhook(input.payload, input.originAttestation, input.receivedAt)
     case 'refunds': {
       const refused = await refuseNonBoundStoreDelivery('refund', input.payload, input.originAttestation)
       if (refused) return refused

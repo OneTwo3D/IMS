@@ -16,8 +16,8 @@ const upsertCalls: unknown[] = []
 const stockEnqueueCalls: unknown[] = []
 const stockEnqueue = { error: null as Error | null }
 
-mock.module('@/lib/connectors/woocommerce/sync/product-sync', {
-  namedExports: { syncWcProductToIms: async () => syncResult.current },
+mock.module('@/lib/connectors/woocommerce/sync/product-webhook-import', {
+  namedExports: { importWcProductForWebhook: async () => syncResult.current },
 })
 mock.module('@/lib/activity-log', {
   namedExports: { logActivity: async () => {} },

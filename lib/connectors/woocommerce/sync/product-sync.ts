@@ -842,7 +842,7 @@ function normalizeAttributeOptions(options: unknown): string[] {
     .filter((option): option is string => Boolean(option))
 }
 
-async function snapshotProductSyncContext(): Promise<{
+export async function snapshotProductSyncContext(): Promise<{
   creds: ConnectorCredentials | null
   syncVersion: string
 }> {

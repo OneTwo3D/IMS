@@ -54,6 +54,10 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: true, result: toSerializableResult(result) })
       }
       if (type === 'products') {
+        const { readWcProductImportDecision, WC_PRODUCT_IMPORT_DIRECTION_REFUSAL } = await import('@/lib/connectors/woocommerce/sync/product-push-gate')
+        if (!(await readWcProductImportDecision()).directionImports) {
+          return NextResponse.json({ success: false, error: WC_PRODUCT_IMPORT_DIRECTION_REFUSAL }, { status: 409 })
+        }
         const { startManualWcProductSync } = await import('@/lib/connectors/woocommerce/sync/product-sync')
         await startManualWcProductSync()
         return NextResponse.json({ success: true, started: true })

@@ -8,8 +8,8 @@ import test, { beforeEach, mock } from 'node:test'
  */
 const state = { settings: new Map<string, string>(), imports: 0, activity: [] as Array<Record<string, unknown>> }
 
-mock.module('@/lib/connectors/woocommerce/sync/product-sync', {
-  namedExports: { syncWcProductToIms: async () => { state.imports++; return { success: true } } },
+mock.module('@/lib/connectors/woocommerce/sync/product-webhook-import', {
+  namedExports: { importWcProductForWebhook: async () => { state.imports++; return { success: true } } },
 })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (entry: Record<string, unknown>) => { state.activity.push(entry) } } })
 mock.module('@/lib/connectors/woocommerce/sync/stock-sync-jobs', {

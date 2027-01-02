@@ -50,9 +50,9 @@ mock.module('@/lib/connectors/woocommerce/sync/webhook-verify', {
       signature === createHmac('sha256', WC_WEBHOOK_SECRET).update(body).digest('base64'),
   },
 })
-mock.module('@/lib/connectors/woocommerce/sync/product-sync', {
+mock.module('@/lib/connectors/woocommerce/sync/product-webhook-import', {
   namedExports: {
-    syncWcProductToIms: async (...args: unknown[]) => {
+    importWcProductForWebhook: async (...args: unknown[]) => {
       state.syncCalls.push(args)
       return state.syncResult
     },
@@ -330,11 +330,10 @@ test('a same-store credential rotation does NOT suppress the import or the stock
   )
 })
 
-test('the import is not given an observedVersion — the origin check is what fences a delivery', async () => {
+test('the import is handed the delivery and when it was received; the origin check is what fences the store', async () => {
   reset()
   await dispatchProduct('store:store-a.example.com')
-  // The payload, no version and no skipped-SKU collector; then only the webhook's own option.
-  assert.deepEqual(state.syncCalls.map((args) => args.slice(1)), [[undefined, undefined, { skipArchivedUnpublished: true }]])
+  assert.deepEqual(state.syncCalls, [[PRODUCT_PAYLOAD, undefined]])
 })
 
 test('a `www.` difference between the bound URL and the store\'s own is the SAME store', async () => {

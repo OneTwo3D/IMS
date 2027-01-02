@@ -46,6 +46,7 @@ export async function processWcWebhookEvent(
       topic: input.topic,
       payload: input.payload,
       originAttestation: input.originAttestation,
+      receivedAt: input.receivedAt,
     }),
   })
 }
@@ -67,6 +68,7 @@ export async function processPendingWcWebhookEvents(
       topic: input.topic,
       payload: input.payload,
       originAttestation: input.originAttestation,
+      receivedAt: input.receivedAt,
     }),
   })
 }

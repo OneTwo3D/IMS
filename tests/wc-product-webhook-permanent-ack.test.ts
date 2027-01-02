@@ -27,9 +27,9 @@ mock.module('@/lib/activity-log', {
   },
 })
 
-mock.module('@/lib/connectors/woocommerce/sync/product-sync', {
+mock.module('@/lib/connectors/woocommerce/sync/product-webhook-import', {
   namedExports: {
-    syncWcProductToIms: async () => syncResult,
+    importWcProductForWebhook: async () => syncResult,
   },
 })
 
