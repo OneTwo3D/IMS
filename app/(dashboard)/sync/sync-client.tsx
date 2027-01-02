@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { useState, useTransition, useEffect, useCallback, useRef } from 'react'
 import { getFxRateSourceSetting } from '@/app/actions/currencies'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -1076,6 +1078,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
             )}
           </button>
         ))}
+        <HelpLink target={HELP_TOPICS.woocommerce} className="ml-auto" />
       </div>
 
       {/* Connection tab */}

@@ -1,4 +1,6 @@
 import { AccessDenied } from '@/components/auth/access-denied'
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import Link from 'next/link'
@@ -107,6 +109,7 @@ export default async function SystemSettingsPage({
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
+        <HelpLink target={activeTab === 'scheduler' ? HELP_TOPICS.scheduler : HELP_TOPICS.systemSettings} className="float-right ml-2" />
         <div className="flex items-center gap-3">
           <h1 className="text-2xl font-semibold">System Settings</h1>
           <span className="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium text-muted-foreground">

@@ -19,7 +19,14 @@ Most current reports provide:
 - **Money** is shown with its currency symbol, thousands separators and at least two decimals (unit costs may show more). The symbol is where the currency puts it: in front for £, € and $ (£1.00, €1.00), behind for kr (1.00 kr). A negative amount is -£1.00 or -€1.00; a unit cost drops trailing zeros beyond the two decimals. Totals are in the base currency; an amount in another currency carries that currency's own symbol. **Sales Analytics** in **Original** currency shows each total (cards and the totals row) once per currency and never adds currencies together. The total lines in its CSV export are also given per currency (`totals.EUR.revenue`). CSV exports keep plain numbers.
 - **Products** are listed by name first, with the SKU smaller underneath. The stock position reports and Inventory Valuation are ordered by name on screen (Dead Stock by value for roles that see costs); their CSV exports stay in SKU order
 - **CSV export** for the filtered result set
-- **Drill-through links** to source products, orders, shipments, purchase orders, or production orders where the source document is available
+- **Links to the record** on some reports only:
+  - A product name opens the product.
+  - Order numbers on **Sales Statistics** open the sales order.
+  - PO numbers on **Purchase Statistics** and **Landed Cost Analysis** open the purchase order.
+  - Production order numbers on **Production Variance** and **WIP** open the production order.
+  - References on **Stock Movement Ledger**, **Stock Adjustments**, **Stock Allocations** and **Stock Transfers** open the source, where there is one.
+
+  Other reports show the reference as text.
 - **An (i) icon beside the report title.** The report's description and its methodology notices (what the figures include, rounding, estimated lead times, products that could not be planned, and so on) are in that tooltip. Hover over it or tab to it with the keyboard to read them; there is no separate notices box on the page.
 
 ### CSV exports
@@ -146,8 +153,6 @@ Each such row says which bundle it belongs to (**In bundle** on screen, `bundleS
 
 | Report | What it shows |
 |---|---|
-| **Velocity Rankings** | Top and bottom movers by sales velocity over the selected window. |
-| **ABC Analysis** | Pareto classification by COGS or revenue contribution. |
 | **Reorder Planning** | Suggested reorder quantity using reorder point, reorder quantity, safety stock, lead time, sales velocity, available stock, and inbound open purchase orders. This page also carries the tools of the old Reorder Forecast (ABC, status and search filters, historical-sales import). See [Reorder Planning](#reorder-planning) below. |
 | **Backorders** | Non-cancelled sales-order demand not covered by committed shipments or allocations, with expected inbound quantity and projected fill date. Refunded units are not demand, so **Ordered** (the original quantity) can exceed committed plus allocated plus backordered. A refund of units that had shipped and came back does not reduce what is still owed on the unshipped units. |
 | **Component Shortages** | BOM component demand from draft and in-progress production orders compared with available plus inbound stock. |
@@ -219,7 +224,7 @@ Only **Draft** and **Active** products appear in reorder planning. **EOL** and *
 
 When you generate draft POs from reorder planning, the system groups suggestions by each product's **preferred supplier**. One draft PO is created per supplier with all of that supplier's products on it, rather than one giant mixed PO.
 
-Products without a preferred supplier are listed under "Unassigned" and require you to pick a supplier before the draft can be generated. The preferred supplier is auto-updated whenever a PO is sent to a different supplier for that product, so once you start ordering from a new vendor, planning follows you.
+Products without a preferred supplier are listed under "Unassigned". No draft can be generated for them until you set a supplier on the product. The preferred supplier is auto-updated whenever a PO is sent to a different supplier for that product, so once you start ordering from a new vendor, planning follows you.
 
 ### Group by supplier
 

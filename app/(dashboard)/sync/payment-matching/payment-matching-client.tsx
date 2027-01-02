@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { useState, useTransition } from 'react'
 import { Card } from '@/components/ui/card'
@@ -28,6 +30,7 @@ export function PaymentMatchingClient({ overview }: { overview: PaymentMatchingO
     <div className="space-y-4">
       <Card className="p-4 space-y-3">
         <div>
+          <HelpLink target={HELP_TOPICS.paymentMatching} className="float-right ml-2" />
           <h1 className="text-lg font-semibold">Payment matching</h1>
           <p className="text-sm text-muted-foreground">
             Customer payments recorded in IMS that were never registered in Xero are matched to the open Xero invoice by payment method and currency, using the payment account map in Settings &gt; Xero.

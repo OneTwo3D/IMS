@@ -1,4 +1,6 @@
 import { AccessDenied } from '@/components/auth/access-denied'
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import { SlidersHorizontal, FolderTree, Undo2 } from 'lucide-react'
@@ -45,6 +47,7 @@ export default async function InventorySettingsPage() {
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
+        <HelpLink target={HELP_TOPICS.inventorySettings} className="float-right ml-2" />
         <h1 className="text-2xl font-semibold">Inventory Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">Warehouses, stock adjustment reasons, return reasons, and inventory configuration.</p>
       </div>

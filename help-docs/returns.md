@@ -2,7 +2,7 @@
 
 One place for every return, withdrawal and refund-only request: what has been asked, what happens next, who does it and whether it is late.
 
-> **The section is switched off until it is released.** While it is off there is no menu entry, no button on an order or a customer and no line on the dashboard, and nothing can be opened or changed. A case that already exists can still be read. An administrator controls it with `return_cases_enabled` (see [Installation](installation.md)).
+> **The section is switched off until it is released.** While it is off there is no menu entry, no button on an order or a customer and no line on the dashboard, and nothing can be opened or changed. A case that already exists can still be read. An administrator controls it with `return_cases_enabled` (see the installation guide).
 
 ## Refunds of orders sent before IMS started
 

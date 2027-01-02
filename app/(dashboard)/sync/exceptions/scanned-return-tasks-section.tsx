@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -24,6 +26,7 @@ export function ScannedReturnTasksSection({ data }: { data: RefundDeleteTaskPage
   return (
     <Card id="scanned-return-tasks" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('scanned-return-tasks')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`Returns to check (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           Returns booked with the scanner or with Book arrival that held a product not on the order, or more than was shipped less already returned. The units are in

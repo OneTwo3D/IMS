@@ -1,4 +1,6 @@
 import { AccessDenied } from '@/components/auth/access-denied'
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS, helpHref } from '@/lib/help/help-topics'
 import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import Link from 'next/link'
@@ -32,10 +34,11 @@ export default async function ErasureRecordsPage({ searchParams }: { searchParam
   return (
     <div className="space-y-6 max-w-6xl">
       <div>
+        <HelpLink target={HELP_TOPICS.erasure} className="float-right ml-2" />
         <h1 className="text-2xl font-semibold">Erasure records</h1>
         <p className="mt-1 text-sm text-muted-foreground">
           Proof that a personal-data erasure was done: when, under which request, how much was reached and what each external system still holds. This list never
-          shows the erased values. See the help page on erasure for what is erased, what is kept for six years and what must be handled by hand.
+          shows the erased values. See <Link className="underline" href={helpHref(HELP_TOPICS.erasure)}>the help page on erasure</Link> for what is erased, what is kept for six years and what must be handled by hand.
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-4 text-sm">

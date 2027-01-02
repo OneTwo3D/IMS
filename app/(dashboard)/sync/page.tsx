@@ -1,3 +1,5 @@
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import type { Metadata } from 'next'
 import Link from 'next/link'
@@ -324,6 +326,7 @@ export default async function SyncPage() {
         </div>
         {/* q66in.4.6: audit-grade before/after timeline of WMS connector mutations. */}
         <div className="flex flex-wrap gap-2">
+          <HelpLink target={HELP_TOPICS.integrations} />
           <Link href="/sync/payment-matching" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
             Payment matching
           </Link>

@@ -1,3 +1,5 @@
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { Card } from '@/components/ui/card'
 import type { NightlyCheckView } from '@/app/actions/nightly-check'
@@ -28,6 +30,7 @@ export function NightlyCheckSection({ view }: { view: NightlyCheckView | null })
   return (
     <Card id="nightly-check" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('nightly-check')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">Nightly check results</h2>
         <p className="text-xs text-muted-foreground">{`Last checked ${dateText(result.checkedAt)}.`}</p>
       </div>

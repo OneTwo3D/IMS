@@ -41,7 +41,7 @@ If you use WooCommerce, Xero, or Mintsoft, switch them on in **Settings > System
 
 Open **Inventory > Products** and click **New Product**. Fill in the SKU, name, product type, lifecycle status, and pricing. You can add products one at a time or import them in bulk via CSV.
 
-For new products that aren't ready for sale yet, set **lifecycle status to Draft** — they can still be purchased but won't be sellable until you flip them to Active. See the [Glossary](glossary.md#lifecycle-status) for the full lifecycle.
+For new products that aren't ready for sale yet, set **lifecycle status to Draft** — they can still be purchased but won't be sellable until you flip them to Active. See the [Glossary](glossary.md#products) for the full lifecycle.
 
 
 ## Notifications
@@ -135,10 +135,12 @@ Every product has a lifecycle status that controls what you can do with it:
 | **EOL** (End of Life) | Yes (from existing stock) | No | No |
 | **Archived** | No | No | No |
 
-The system auto-archives EOL products once stock and incoming supply hit zero. See the [Glossary](glossary.md#lifecycle-status) and [Inventory documentation](inventory.md#lifecycle-status) for more detail.
+The system auto-archives EOL products once stock and incoming supply hit zero. See the [Glossary](glossary.md#products) and [Inventory documentation](inventory.md#lifecycle-status) for more detail.
 
 
 ## Where to find help
+
+Settings pages, the integration screens and each section of the exception inbox have a **Help** link. It opens the matching help page in a new tab.
 
 | Topic | See |
 |---|---|

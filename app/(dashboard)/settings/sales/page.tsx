@@ -1,4 +1,6 @@
 import { AccessDenied } from '@/components/auth/access-denied'
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import Link from 'next/link'
@@ -70,6 +72,7 @@ export default async function SalesSettingsPage() {
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
+        <HelpLink target={HELP_TOPICS.salesSettings} className="float-right ml-2" />
         <h1 className="text-2xl font-semibold">Sales Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">Invoice generation, shipping carriers and delivery tracking.</p>
       </div>

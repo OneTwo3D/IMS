@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -24,6 +26,7 @@ export function WcDeletedOrderHoldsSection({ data, isAdmin }: { data: WcDeletedO
   return (
     <Card id="wc-deleted-order-holds" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('wc-deleted-order-holds')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`WooCommerce orders that no longer exist (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           IMS released or deleted these orders and WooCommerce now answers &quot;no such order&quot; for them. Until each is confirmed, IMS cannot be sure the order is gone,

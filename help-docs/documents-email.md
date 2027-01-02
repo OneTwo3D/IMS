@@ -6,20 +6,20 @@ The system generates branded PDF documents for all key business transactions. PD
 
 ### Branding
 
-- **Document logo** — a rectangular logo displayed at the top of every document. SVG logos are supported and automatically converted to PNG for PDF embedding. Logo loading includes path traversal protection to prevent unauthorised file access.
-- **Accent colours** — your brand colours are applied to document headers and table styling.
-- **Auto-contrast text** — text colour on coloured backgrounds (title bar, table headers) automatically adapts for readability on both light and dark backgrounds.
-- **Company address** — formatted on separate lines as configured in company settings.
+- **Document logo:** a rectangular logo at the top of every document. SVG logos work too.
+- **Accent colours:** your brand colours are used on document headers and tables.
+- **Text colour:** text on a coloured background changes to stay readable.
+- **Company address:** printed on separate lines, as you typed it in the company settings.
 
 ### Template Fields
 
-All PDF routes now correctly load and render the full set of template fields:
+A document can show these texts from its template (not every kind of document prints all of them):
 
-- **Header note** — text displayed above the line items
-- **Footer note** — text displayed below the line items
-- **Terms & conditions** — printed at the end of the document
-- **Payment terms** — payment terms text included on the document
-- **Custom page footer** — text at the bottom of every page
+- **Header note:** above the line items
+- **Footer note:** below the line items
+- **Terms & conditions:** at the end of the document
+- **Payment terms:** when **Show Payment Terms** is on
+- **Custom page footer:** at the bottom of every page
 
 ### Footer & Contact Details
 
@@ -45,19 +45,20 @@ Dates printed on PDF documents and in the emails sent with them (order date, inv
 - **Names and notes in any Latin, Greek or Cyrillic script** (for example Mueller with an umlaut, a Polish name, an em dash in a note) print correctly. Chinese, Japanese, Korean and emoji are not supported and may print as empty boxes.
 - **Credit notes**: each recorded refund on the order page has a **PDF** link. Once the credit note has been sent to (or queued for) your accounting system, the PDF shows exactly the lines that were posted, and does not change if tax settings are edited later. A refund that has not been queued yet is recalculated and titled **Draft Credit Note**. Figures use the currency's own decimals (three or four for currencies such as KWD or CLF). Any rounding difference between the lines and the total is shown as its own **Rounding** row. Each line's VAT is the rate of the tax code the line was queued under, rounded per line as your accounting system does, at the four-decimal unit prices it keeps; the untaxed **Rounding adjustment** line posted with the credit note, when there is one, is its own row. A credit note queued before IMS recorded that rate (or whose tax code maps to no single rate), so its PDF is not printed: IMS says so rather than guess a VAT rate, and the credit note in your accounting system is the document of record. It works without an accounting connection; the number shows "Not yet numbered" until one is assigned.
 
-## Secure PDF Links
+## Opening and sending documents
 
-Invoice and credit-note PDFs are served behind **single-use, time-limited tokens** rather than direct file paths. When you click "View PDF" or "Email PDF":
+You must be signed in to open a PDF from IMS.
 
-1. The system generates a token bound to your current session **and your IP address**.
-2. The token is short-lived. Its lifetime comes from `INVOICE_PDF_TOKEN_TTL_SECONDS`; with that
-   unset the code default is `DEFAULT_INVOICE_PDF_TOKEN_TTL_SECONDS` in `lib/invoice-pdf.ts`,
-   which is ten minutes (the sample `.env` ships `259200`, 72 hours). Whatever is configured is
-   capped at `INVOICE_PDF_TOKEN_MAX_TTL_SECONDS`, thirty days. Documented as "15 minutes" until
-   r34's duration audit, which matched no constant in the file.
-3. The PDF route checks the token, the bound session, and the requesting IP before streaming the file.
+| Screen | Buttons |
+|---|---|
+| Sales order, **More actions** menu | **Order PDF** (**Quote PDF** for a quote), **Invoice PDF**, **Packing Slip**, **Email Order**, **Email Invoice** |
+| Sales order, invoice section | **PDF** and **Email** |
+| Purchase order | **RFQ PDF**, **Email RFQ**, **PO PDF**, **Email PO**, **Confirm & Send PO** |
+| Manufacturing order | **PDF**. **Email** (shown when a manufacturer is set) opens your own mail program; attach the downloaded PDF yourself |
 
-A token issued on one network cannot be replayed from another, and tokens cannot be shared between users. If a customer needs the PDF, use the **Email PDF** action — the recipient receives the file as an attachment, not a link.
+The invoice buttons appear once the order has an invoice number and an accounting system is set up. Which other buttons you see depends on the order's status and on whether there is an e-mail address to send to.
+
+To send a document to a customer, use an email button: the file goes as an attachment. **Settings > Sales** lists any recent warnings about invoice download links that were used from another session or network.
 
 ### WooCommerce customer-facing PDF download
 
@@ -124,18 +125,17 @@ Configure templates for each document type in **Settings > Company > Documents**
 
 ### Toggles
 
-- **Show logo** — include or exclude the document logo
-- **Show VAT** — show or hide VAT details and breakdown
-- **Show payment terms** — include or exclude payment terms text
+- **Show Payment Terms** prints the **Payment Terms Text** you type under it. A quote has no such switch.
+- **Show Logo** and **Show VAT** are saved, but they do not change the documents yet.
 
 ### Preview
 
 Each document type has two preview buttons:
 
-- **PDF Preview** — generates a sample PDF with placeholder data and opens it in a new tab
-- **Email Preview** — generates a sample email and opens it in a new tab
+- **PDF** opens a sample PDF with made-up data in a new tab
+- **Email** opens a sample e-mail in a new tab
 
-Previews always use the latest saved settings and are never cached, so you see your changes immediately.
+A preview uses the settings you last saved.
 
 
 ## Email Templates
@@ -144,14 +144,9 @@ When you email a document (e.g. sending a purchase order to a supplier or an inv
 
 ### SMTP Sending
 
-Emails are sent server-side using nodemailer via your configured SMTP settings (see **Settings > Company > Email/SMTP**) rather than by opening a mailto link in your browser. The email buttons on sales orders and invoices do **not** reach SMTP themselves — they add the email to the outbox described under [The Email Queue](#the-email-queue) below, and the background job is what connects to your SMTP server. The following email functions are available:
+IMS sends e-mail itself, using the server you set under **Settings > Company > Email**. The email buttons do **not** reach SMTP themselves: they put the message in a queue (see [The Email Queue](#the-email-queue)), and it goes out on the next run of the sending job, which is what connects to your mail server. Two cases open your own mail program instead: **Email** on a manufacturing order, and **Email RFQ** while e-mailing purchase orders is switched off.
 
 The saved SMTP password is shown masked and is only ever used with the server it was saved for. If you change the SMTP host, port, user or security, re-enter the password before sending a test email or saving.
-
-- **sendSalesOrderEmail** — queues the sales order PDF for delivery to the customer
-- **sendInvoiceEmail** — queues the invoice PDF for delivery to the customer
-
-Both functions attach the generated PDF document to the queued email automatically.
 
 ### The Email Queue
 

@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -25,6 +27,7 @@ export function ShopRefundTasksSection({ data }: { data: ShopRefundTaskPage }) {
   return (
     <Card id="shop-refund-tasks" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('shop-refund-tasks')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`Refund in WooCommerce (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           IMS recorded these refunds and credit notes and has written nothing to WooCommerce: no refund, no status change, no note. Refund the customer in WooCommerce for the amount shown.
