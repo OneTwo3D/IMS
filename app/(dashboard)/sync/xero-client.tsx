@@ -1,6 +1,6 @@
 'use client'
 
-import { DailyBatchPreviewRefusals, DailyBatchPreviewWarnings } from './daily-batch-preview-warnings'
+import { DailyBatchPreviewRefusals, DailyBatchPreviewRunBlocked, DailyBatchPreviewWarnings } from './daily-batch-preview-warnings'
 import { ACCOUNTING_CONNECTORS, getAccountingConnectorDefinition } from '@/lib/connectors/accounting-registry'
 import { useState, useTransition, useEffect } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -1578,6 +1578,7 @@ function DailyBatchPanel({
           </div>
         </div>
 
+        <DailyBatchPreviewRunBlocked reasons={preview.runBlocked} />
         <DailyBatchPreviewWarnings warnings={preview.warnings} />
         <DailyBatchPreviewRefusals refusals={preview.refusals} />
         {preview.groupA1.invoiceBasisError ? (
@@ -1588,7 +1589,7 @@ function DailyBatchPanel({
 
         {previewTotal === 0 && preview.groupA1.orderCount === 0 && preview.groupA2.orderCount === 0 && preview.groupB.shipmentCount === 0 && preview.groupBPreviewed !== false && !preview.groupA1.invoiceBasisError ? (
           <div className="text-center py-8 text-sm text-muted-foreground">
-            Nothing pending. The next batch run will post no journals.
+            {preview.refusals?.length ? 'Nothing will be posted by the next batch run; see above.' : 'Nothing pending. The next batch run will post no journals.'}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
