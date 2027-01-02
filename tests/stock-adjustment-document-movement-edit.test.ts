@@ -37,7 +37,13 @@ const stockMovement = {
 const db = {
   setting,
   stockMovement,
-  $transaction: async (run: (tx: unknown) => unknown) => run({ setting, stockMovement }),
+  // stockLevel and $queryRaw are the two row locks a permitted edit takes before it reads the movement again.
+  $transaction: async (run: (tx: unknown) => unknown) => run({
+    setting,
+    stockMovement,
+    stockLevel: { upsert: async () => ({}) },
+    $queryRaw: async () => [{ id: 'm1' }],
+  }),
 }
 mock.module('@/lib/db', { namedExports: { db } })
 

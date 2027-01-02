@@ -41,6 +41,10 @@ The history also lists stock movements that belong to another document. These ca
 
 Adjustments made with the form, the bulk dialog, the handheld scanner or the CSV import can be edited, provided nothing has happened to that product in that warehouse since and no accounting journal has been raised for them.
 
+If the same adjustment is saved twice at the same moment (two people, or two tabs), the saves are applied one after the other: each one sets the adjustment to the quantity and note typed in it, starting from what the other saved, so the change is never booked twice and the last save wins. If the adjustment has been removed in the meantime, IMS says so and asks you to reload the page.
+
+If the same adjustment is saved twice at the same moment (two people, or two tabs), the saves are applied one after the other: each one sets the adjustment to the quantity and note typed in it, starting from what the other saved, so the change is never booked twice and the last save wins. If the adjustment has been removed in the meantime, IMS says so and asks you to reload the page.
+
 The Stock Adjustments page and its history need the stock control permission (Admin, Manager, Warehouse).
 
 ### Reason and unit cost required (not yet switched on)
