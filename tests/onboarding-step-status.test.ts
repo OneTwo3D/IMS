@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
+  countsAsVisited,
   initialSkippedSteps,
   ONBOARDING_LATER_LOCATIONS,
   onboardingStepStatus,
@@ -22,6 +23,14 @@ test('leaving an optional step forwards without setting it up records a skip, an
 test('going back from an untouched step records nothing, and a required step is never recorded', () => {
   assert.deepEqual([...skippedAfterLeaving(new Set(), { key: 'tax', ready: false, forward: false })], [])
   assert.deepEqual([...skippedAfterLeaving(new Set(), { key: 'company', ready: false, forward: true })], [])
+})
+
+test('going back from an untouched step leaves it pending, not done', () => {
+  const back = { key: 'tax', ready: false, forward: false }
+  assert.equal(countsAsVisited(back), false)
+  assert.equal(onboardingStepStatus({ visited: countsAsVisited(back), skipped: skippedAfterLeaving(new Set(), back).has('tax'), setUp: false }), 'pending')
+  assert.equal(countsAsVisited({ ready: true, forward: false }), true)
+  assert.equal(countsAsVisited({ ready: false, forward: true }), true)
 })
 
 test('status is pending until visited, then skipped or done; proof in the data outranks an earlier skip', () => {

@@ -9,13 +9,14 @@ export async function getStartHereChecklist(role: string): Promise<StartHereItem
   ])
   // The common case (a trading installation) stops here.
   if (purchaseOrder || salesOrder) return null
-  const [supplier, product, movement] = await Promise.all([
+  const [supplier, product, openingStock] = await Promise.all([
     db.supplier.findFirst({ select: { id: true } }),
     db.product.findFirst({ select: { id: true } }),
-    db.stockMovement.findFirst({ select: { id: true } }),
+    // Any other movement (an adjustment, a transfer) does not show that opening stock was recorded.
+    db.stockMovement.findFirst({ where: { type: 'OPENING_STOCK' }, select: { id: true } }),
   ])
   return startHereChecklist(
-    { hasSupplier: !!supplier, hasProduct: !!product, hasStockMovement: !!movement, hasPurchaseOrder: false, hasSalesOrder: false },
+    { hasSupplier: !!supplier, hasProduct: !!product, hasOpeningStock: !!openingStock, hasPurchaseOrder: false, hasSalesOrder: false },
     role,
   )
 }

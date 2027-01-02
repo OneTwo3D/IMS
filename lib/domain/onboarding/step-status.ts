@@ -43,6 +43,11 @@ export function skippedAfterLeaving(
   return next
 }
 
+/** Going back from an untouched step has neither done nor skipped it, so it stays pending (an earlier visit is kept). */
+export function countsAsVisited(leave: { ready: boolean; forward: boolean }): boolean {
+  return leave.ready || leave.forward
+}
+
 /** `setUp` is what the data itself proves (a connection, an extra warehouse, products), which outranks an earlier skip. */
 export function onboardingStepStatus(step: { visited: boolean; skipped: boolean; setUp: boolean }): OnboardingStepStatus {
   if (!step.visited) return 'pending'

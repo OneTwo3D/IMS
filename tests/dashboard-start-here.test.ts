@@ -8,7 +8,7 @@ import { startHereChecklist, type StartHereFacts } from '@/lib/domain/dashboard/
 
 /** The fresh-install checklist: shown only before the first purchase or sales order. */
 
-const FRESH: StartHereFacts = { hasSupplier: false, hasProduct: false, hasStockMovement: false, hasPurchaseOrder: false, hasSalesOrder: false }
+const FRESH: StartHereFacts = { hasSupplier: false, hasProduct: false, hasOpeningStock: false, hasPurchaseOrder: false, hasSalesOrder: false }
 
 test('a trading installation gets no checklist, whatever else is missing', () => {
   assert.equal(startHereChecklist({ ...FRESH, hasPurchaseOrder: true }, 'ADMIN'), null)

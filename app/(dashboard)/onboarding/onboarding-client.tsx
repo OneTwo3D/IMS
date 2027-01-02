@@ -33,6 +33,7 @@ import {
   initialSkippedSteps,
   ONBOARDING_LATER_LOCATIONS,
   onboardingStepStatus,
+  countsAsVisited,
   skippedAfterLeaving,
 } from '@/lib/domain/onboarding/step-status'
 import type { ShoppingConnectorCredentials } from '@/app/actions/shopping-sync'
@@ -218,8 +219,9 @@ export function OnboardingClient({
     if (!canLeaveCurrentStep) return
 
     const leaving = STEPS[step].key
-    const nextSkipped = skippedAfterLeaving(skippedSteps, { key: leaving, ready: isStepReady(step), forward: index > step })
-    markVisited(leaving)
+    const leave = { key: leaving, ready: isStepReady(step), forward: index > step }
+    const nextSkipped = skippedAfterLeaving(skippedSteps, leave)
+    if (countsAsVisited(leave)) markVisited(leaving)
     setSkippedSteps(nextSkipped)
     setStep(index)
     await setOnboardingStep(STEPS[index].key, [...nextSkipped])

@@ -98,7 +98,7 @@ The step ends with a **Production readiness** reminder: set the server's `CRON_S
 
 ## Step 4 — Tax Rates
 
-Review the pre-configured tax rates, add, edit or remove rates as needed, and map them to the rates of your connected store and accounting system (WooCommerce and Xero). Each rate has a country code and a Xero tax type code for accounting sync. Once your connectors are linked, the **Tax rate mapping** card maps your IMS rates to the existing connector tax codes (**Auto-apply**); for rates Xero is missing, create them in Xero (IMS does not create tax rates there) and then map them. With at least one active tax rate the button reads **Next**. See [Settings](settings.md).
+Review the pre-configured tax rates, add, edit or remove rates as needed, and map them to the rates of your connected store and accounting system (WooCommerce and Xero). Each rate has a country code and a Xero tax type code for accounting sync. Once your connectors are linked, the **Tax rate mapping** card maps your IMS rates to the existing connector tax codes (**Auto-apply**); for rates Xero is missing, create them in Xero (IMS does not create tax rates there) and then map them. The button reads **Next** once you have changed something here; if the pre-configured rates are right as they are, press **Skip for now** (they stay active). See [Settings](settings.md).
 
 
 ## Step 5 — Warehouses

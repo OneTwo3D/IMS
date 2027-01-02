@@ -4,7 +4,7 @@ import { hasPermission, type Permission } from '@/lib/permissions'
 export type StartHereFacts = {
   hasSupplier: boolean
   hasProduct: boolean
-  hasStockMovement: boolean
+  hasOpeningStock: boolean
   hasPurchaseOrder: boolean
   hasSalesOrder: boolean
 }
@@ -37,7 +37,7 @@ export function startHereChecklist(facts: StartHereFacts, role: string): StartHe
       href: link('/inventory', 'inventory', 'inventory.edit'),
     },
     {
-      key: 'opening-stock', label: 'Record your opening stock', done: facts.hasStockMovement,
+      key: 'opening-stock', label: 'Record your opening stock', done: facts.hasOpeningStock,
       detail: 'Quantities and unit costs, so that cost of goods is right from the first sale.',
       href: link('/stock-control/stock-adjustments', 'stock_control', 'stock_control.adjust'),
     },
