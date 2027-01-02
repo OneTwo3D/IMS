@@ -10,6 +10,369 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.15.0 - 2027-01-02
+
+### Operator actions
+
+- Run the migrations: eight, all expand-only.
+- Run one full WooCommerce product sync after the upgrade, so that products get their manufacturer and manufacturer city. The normal sync reads only products that changed.
+- Leave these off until each is approved: customer_language_enabled, the IMS invoice and credit note PDF switches, the customer e-mail for storefront orders, and the three prestart_refund switches with wc_prestart_refund_tasks_enabled.
+- Check that every active tax rate has the right country. New orders now take their VAT rate from the destination country.
+- Map the Rounding Difference account in the Xero settings before posting is switched on. Exact refund prices and some foreign currency invoices need it.
+- Products that were never answered can be found in the inventory list with the filter Gift card: not answered.
+- Update any spreadsheet that reads the changed CSV headings.
+
+### Bundle stock on the remaining screens
+
+- The dashboard's low-stock and out-of-stock counts, Product Profitability (**Stock** and **Hide out of stock**), Sales Statistics (**Qty Available**) and the scanner's product card now show what a bundle's parts allow, not the bundle's own stock of 0. Stock listings and totals still leave bundles out, so parts are not counted twice.
+- The reorder forecast's A/B/C class counts a bundle's revenue for its parts, and ranks only the products it plans.
+- Reorder Planning names the bundles whose sales fall on an archived part.
+
+- fix: refunding a gift card on an invoice that booked it as an ordinary sale credits the account that invoice used, read from the recorded invoice line, not the Sales account set today; where the account cannot be read, nothing is guessed and the credit note is refused. An operator's "not a gift card" answer is stored on the order line as "no" when the order is imported.
+
+- fix: the nightly check now says so (once, under Could not be checked and as a notification) when Xero sync is on and writes are not held but IMS holds no Xero connection; the help text adds the checks to make around the Xero switch.
+
+### Product name first in lists, and money on reports
+
+- Lists, search results, order and purchase order lines, stock screens and reports show the product name first, bold and larger, with the SKU smaller underneath. Columns that only ever show a SKU are unchanged.
+- Report pages that printed raw figures now show money with the currency symbol, thousands separators and two decimals (unit costs may show more); negative amounts read -£1.00. Foreign amounts carry their own currency. Quantities, percentages, the "at most" / "at least" marks and CSV exports are unchanged.
+- Lists that show the name first are now ordered by name, then SKU: the product list (until a column heading is clicked), goods-in, product search pickers, stock count pickers and lines, the top-bar search, the stock position reports and Inventory Valuation. Exports, printed documents and the scanner API keep their order.
+- Sales Analytics in original currency gives each total once per currency instead of adding currencies together, on screen and in the CSV export (`totals.EUR.revenue` instead of `totals.revenue`). Grouped by product it shows the product name first.
+- Unit costs on reports no longer show trailing zeros beyond two decimals.
+- The top-bar search shows the product name first.
+
+### Fixed
+
+- **An order line for goods with no linked product no longer counts as costing nothing.** On the dashboard, Sales Statistics, Product Profitability and Customer Mix, such a line (for example a product since deleted in the shop) now means the cost is not known: the order is left out of COGS, profit and margin and counted in the "no cost known" note, as for a product with no cost on record. Sales and units still include it. Duty, fee and gift card lines are unchanged.
+
+### A typed refund price is credited exactly (refunds)
+
+- A shop refund typed with VAT included (for example 0.15 on a 20% line) is now posted on the Xero credit note, and printed on its PDF, for exactly that figure. Where no two-decimal net reproduces it, the credit note carries a "Rounding adjustment" line, using the Rounding Difference account. Refunds already recorded and credit notes already posted are not changed.
+
+### Fixed
+
+- The variation status correction script now also queues the shop switch-off of a variation whose status is already right but which the shop was never asked to hide (own Archived or Component under a parent that is not Active). The dry run lists these separately.
+- Reorder Planning's archived-part notice now names an archived bundle nested inside a sold bundle.
+
+### Readiness gate at phase P2: reconciliation item R10 can now be decided
+
+- Item R10 of the reconciliation pack had no check at phase P2, so the readiness gate could never say GO there. While Xero is still held, P2 now asks the same as P1: IMS has written nothing to Xero since the first load began.
+- Once Xero is switched to IMS, R10 asks that IMS wrote nothing to Xero from the first load until the live-from instant, and that no later Xero write is left without a confirmed outcome: a synced posting with no Xero document, or one still processing since before the end of the cycle date. COGS and Unearned Revenue amounts are not compared by R10.
+- The pack reads the state from the application's `PRODUCER_HOLD_ENFORCED_DESTINATIONS`, `XERO_WRITE_ALLOWED_TENANT` and `XERO_WRITES_LIVE_FROM`. Run from a terminal, set the three as the application has them; if they are missing or disagree, R10 is inconclusive.
+
+### Fixed
+
+- **An order still being built in the shop is no longer imported empty.** An unpaid WooCommerce order with no lines (for example one being typed into the shop admin) is left out until a later delivery brings it with its lines, instead of becoming an IMS order that stays without lines and can never be shipped.
+
+### Fixed
+
+- **An archived product no longer comes back to Sync Exceptions when its draft is edited in the shop.** A product that is Archived in IMS and not published in WooCommerce is now also left out when the product sync reads it because it changed, and the activity log names it. A published one is still reported.
+- **A product name with `<`, `>` or `&` reaches the shop as text.** When IMS sends a name to WooCommerce these characters are written as HTML codes, and a shop name that already reads as the IMS name is not written again.
+
+### A completed store order with no lines is listed once instead of retried
+
+- When WooCommerce marks an order completed and the IMS order has no lines, IMS now accepts the notification and lists the order under Sync > Exceptions. Before, it answered with an error and was sent again up to the retry limit after every save of the order.
+- The order is not marked shipped. Add its lines with Edit order and send the completion again, or cancel it. Warehouse despatches of such an order behave as before.
+
+### Fixed
+
+- **Repeated shop deliveries no longer pile up status writes while product sync is off.** A waiting "switch this product off (or on) in the shop" job is replaced by the newer one, so one waits per product.
+- **The stock count selection window shows every status that is not Active** (Draft, End of life, Archived, Component), not only Archived.
+- **Sales Statistics, Inventory Statistics and Product Profitability show product statuses in words** (for example End of life), as the rest of the program does, including in the status filter.
+
+### Customer texts in four languages: renderer and samples (not yet in use)
+
+- Order emails and customer invoice and credit note PDFs can now be rendered in English, German, French and Spanish from one shared set of texts. Nothing uses them yet: the emails and PDFs IMS produces today are unchanged. `scripts/customer-text-samples.ts` writes a folder of samples with invented data.
+
+### Fixed
+
+- The COGS report takes revenue and refunds from the same rules as the Gross Margin report: order discounts come off, gift card lines are not sales, refunds of shipping, duty, fees and gift cards are not taken off, and VAT-inclusive refunds are converted where the stored figures allow.
+- Refunds of a whole order are now recognised when store credit paid part of it, and are converted as a whole before being attributed to products (Sales Statistics, Best Sellers, Product Profitability, Gross Margin).
+- The Returns report no longer adds net and VAT-inclusive refund totals (it shows Mixed basis and the amounts per basis), and refuses a period with more refunds than it can read instead of counting only part of them.
+- Refunded money on no refund line (a refund total that differs from its lines, or a refund with no lines) is no longer dropped by the reports that attribute refunds to products: Gross Margin, COGS, Sales Statistics, Product Profitability and Best Sellers state the amount and no longer mark the figures it could belong to as exact.
+
+### Fixed
+
+- **A product webhook no longer brings an archived product back to Sync Exceptions.** A product that is Archived in IMS and not published in WooCommerce is now left out by the product webhook as it is by the product sync, and the activity log names it. A published one is still reported.
+- **Giving up on the despatch of an order without lines no longer blames missing stock.** The recorded text says that the order has no lines.
+
+### Customer order emails in the order's language (switched off)
+
+- New setting **Settings > Sales > Customer e-mail language** (`customer_language_enabled`), off by default. With it on, the order confirmation, invoice, dispatch, part-shipment and delivered emails are written in the order's language (English, German, French or Spanish), with a plain-text version and without the document templates' header and footer notes. With it off the emails are unchanged.
+- The order-language backfill now gives an order whose line text is held (invoiced, posted or refunded) its language, and leaves its lines alone.
+- The return case texts use informal German and Spanish.
+
+- fix: order lines added by hand (new order, order edit, clone, CSV import) and exchange replacement lines of a gift card product are marked as gift cards, so their sale posts to the gift card liability account and not to Sales. Products have a new **Gift card** box: it is ticked for products that already sold a line recorded as a gift card and by the WooCommerce order import from the shop's line flag, and users with the price permission can change it (on a variable product it applies to its variations). Lines already recorded are not changed. Migration: `products.gift_card` (additive).
+
+### Sales reports: lines with no product, and full refunds of mixed VAT rates
+
+- Sales Statistics, Product Profitability and the dashboard's Best Sellers now give a goods line with a SKU that matches no product its own "Deleted product: <name>" row, so its sales are in the rows and totals again. Sales Analytics by product, Returns and the line tabs of Sales Statistics label such a line the same way.
+- A refund of a whole order with more than one VAT rate, with no VAT stored on its lines, no longer shares the order's VAT evenly over the products. Each line is converted with its own VAT; where that cannot be established the product figures are marked as not exact, while the order's figure stays exact where it can.
+- Returns: a gift card refunded on a line that is not linked to its sales line is no longer counted as returned goods.
+
+### Fixed
+
+- A product that is Archived in IMS and then published in the shop is now switched off there again, as a Component is, with an activity log entry. IMS stops after three writes of its status in 24 hours, so that something which keeps publishing it cannot keep both systems writing.
+- Sync > Exceptions now shows why IMS gave up retrying an outside-IMS despatch (and that a reopened order needs a decision), instead of the first message. A completion sent again by the shop now books an order that had no lines when IMS gave up and has them now.
+- The stock count product picker calls its filters "All except archived", "Archived only" and "All, archived included"; product screens use the shared status wording.
+
+- COGS report: a refund is now counted on the day the shop made it (else the day IMS recorded it), as on Gross Margin, instead of always on the day IMS recorded it. Figures for past periods can move where the two days differ. A refund takes revenue off the report and no cost, and the report now says so when the period has refunds.
+
+- A gift card line added by hand (order form, order edit, exchange replacement, clone of an order whose card line carried VAT) now starts on the No VAT rate, so the invoice is no longer refused for carrying VAT. Another rate can still be chosen. Where there is not exactly one No VAT sales rate (0%, accounting tax type NONE), the usual rate is used and the form says why. On an order entered in IMS, a gift card with no VAT also no longer stops an export order from having its shipping and discount zero-rated. Orders imported from the shop keep the shop's VAT and are handled as before.
+
+### Refund email from IMS (switched off)
+
+- IMS can send the customer's refund email for storefront orders, once per refund and only once the refund is paid, behind the existing **Customer e-mail for storefront orders** setting. Refunds paid before it is switched on are not emailed. The stored credit note is attached when it is ready. No typed refund reason is included.
+- Switching that setting on now also requires WooCommerce's "refunded order" email to be off, and the switchover check reads it.
+
+### Added
+
+- **Product label fields for the scanner app.** The scanner API's product card now carries the country of origin, manufacturer and manufacturer city for a printed label; a variant takes what it lacks from its parent. A country of origin that IMS stored as a stand-in, because the shop had none, is never given.
+- **Manufacturer and Manufacturer city on the product page** (read only), copied from the shop's `pa_manufacturer` and `pa_manufacturer-city` attributes. Run one full WooCommerce product sync after the upgrade: the normal sync reads only products that changed.
+
+### A queued store order with no lines is read again before it is dropped
+
+- An order waiting for an exchange rate, stored while it was unpaid and had no lines, is now read from the shop again before IMS retires it. If it has lines by then it is imported. If the shop cannot be read it stays in the queue and is tried again.
+
+### The Mintsoft discontinued mark waits for an unanswered write
+
+- When a change of the discontinued mark got no answer, IMS now keeps its job open until that write can no longer arrive (15 minutes), also when Mintsoft already shows the wanted value or the product is set back meanwhile, and then reads the product once more.
+
+### Go-live check R10 no longer reads a new row as stuck when clocks differ
+
+- The check of sync rows still being processed now counts a row's age from the later of its creation and the start of processing. A row that is really stuck still fails the check.
+
+### Dependency security updates (build)
+
+- Updated packages that had open security advisories, without a major upgrade of any direct dependency: `tsx` (brings `esbuild` 0.28), `typescript-eslint` and `minimatch`, and pinned overrides for the `glob` used by the Sentry build plugin, the `postcss-selector-parser` used by the typography plugin and the `mysql2` that the Prisma CLI installs.
+- The newer `tsx` keeps its compile cache in `tsx-cache-<uid>` instead of `tsx-<uid>`; the test temp-directory check and `docs/development.md` follow.
+
+### Order-language customer emails: finishing work (still switched off)
+
+- With **Customer e-mail language** on: the shop logo travels inside the email (no remote image), the quotation email is in the order's language too, figures without VAT are labelled "excl. VAT", store credit used is its own line, and an order whose figures do not reconcile shows the total alone.
+- Refund email: a refund with money back and a zero net figure is emailed; a price-only refund names the item without a quantity; a shop refund with no stated or typed amount states none.
+
+### Refunds of shop orders sent before IMS started are listed as tasks (WooCommerce)
+
+- New switch `wc_prestart_refund_tasks_enabled`, off by default. While off, nothing changes.
+- With it on, a shop refund of an order IMS does not hold (sent before the opening stock was counted) raises one task under Sync > Exceptions, showing the order number, refund date, SKUs, quantities and amount. A person closes it as goods booked in by hand, nothing came back, or already corrected. A closed task is not raised again.
+- The same task warns when a refund is recorded on an order held only as history, because IMS counts its units as never sent and brings no stock back.
+- No stock, cost, invoice, credit note or ledger effect, and nothing is written to the shop.
+
+### Fixed
+
+- The product page's "Country of origin" now shows the country the scanner label will print, including one a variant takes from its parent.
+- Cloning an order resolves a gift card line's No VAT rate under the same lock as the other line rates, so a retired rate is no longer written.
+
+- fix: the product form and product page show the gift card answer as Not answered, Yes or No, instead of one box that looked the same for "nobody has said" and "no". Saving an untouched form keeps it unanswered, and choosing No records No in one save. An answered product cannot be set back to Not answered. The inventory list has a new filter, "Gift card: not answered". No migration.
+
+### IMS-made invoice PDFs (switched off)
+
+- IMS can make and store the customer invoice PDF itself from the posted accounting entry, in the order's language, behind a new administrator switch that is off. Invoices posted before it is switched on keep the accounting system's PDF.
+- When the posted figures differ from the order's, no PDF is made and the order's activity log shows why. The invoice e-mail waits for the document.
+- Customer documents: a line whose net and VAT do not make its total, or whose text does not fit a page, is refused, and the German credit note uses one term.
+
+### A record for each shop refund IMS cannot book (WooCommerce)
+
+- Behind the same switch, `wc_prestart_refund_tasks_enabled` (off by default). While off, nothing changes. Adds three empty tables.
+- Each shop refund task now has a record of what the shop stated (dates, amount and currency, SKUs, names, quantities, matching product, gift card and kit flags), opened from the task on a read-only page. Nothing is booked. No customer details are stored.
+- Closing a task stores the outcome and the person on the record. A task with a gift card reminds you to check that the card was cancelled.
+- A task for an order that should be in IMS closes itself once the order is there with the refund recorded on it.
+- A task that could not be written for a refund on a historical order is written by the daily check, and a slow shop request in that check is now aborted in time with the progress kept.
+
+### Product export follows the list filters; fee lines no longer reported as unmatched
+
+- **Inventory → Export CSV** now exports the products matching the current search and filters, with their variants (the same set as **Edit by CSV** for all products matching the filter). With nothing filtered it exports every product, as before.
+- A WooCommerce fee line (for example "EU Import Duty" or "EU Customs Fee") on an imported order is no longer reported as a line that matched no IMS product. A product line that matches nothing is still reported. Amounts and VAT are booked as before.
+
+### Refund e-mail: the amount of an IMS refund linked to its shop refund (e-mail switched off)
+
+- Whether the refund e-mail works the amount out from the refund lines now depends on where the refund was recorded. A refund recorded in IMS states its amount also when it carries the date of the WooCommerce refund it was later linked to.
+
+- fix: signing in (with or without a two-factor code) now returns you to the page you asked for, filters included, instead of always to the dashboard.
+- fix: an unknown address or a deleted record now shows "Page not found" inside the app with a button back to the section's list.
+- fix: the Activity page no longer fails to hydrate when a relative time or a large count renders differently in the browser than on the server; stock quantities on the product page are formatted the same way on both.
+
+### WooCommerce order import: VAT number and VAT-exempt orders
+
+- The VAT number the shop stores in the order field `VAT Number` is now read. It is kept on the sales order and sent to the warehouse when the warehouse order is created.
+- An order on which the shop charged no tax and which is marked VAT exempt now takes the `ZERORATEDOUTPUT` 0% rate instead of the destination country's rate. If no such rate decides it, the invoice is held, also when some other 0% rate would make the tax agree. A zero-tax order without that mark is handled as before (its invoice is held for the tax mismatch). Orders already imported are not rewritten.
+- On an order in another currency, shipping tax that differs from net x rate only by the shop's penny rounding before conversion is accepted, and the sales invoice is made to total the order with a rounding line (the Rounding difference account has to be set).
+
+### Guided booking of refunds of orders sent before IMS started (WooCommerce, switched off)
+
+- Two new switches, both off by default. While off, no stock or journal can be booked from a task. Two additive database columns.
+- `prestart_refund_booking_enabled`: on a shop refund task's record page a person says per line whether the goods came back; what did is added by stock adjustment (warehouse, quantity, unit cost), kits as their components. Never more of a line than was refunded, nor of a product than the order had over all its lines; where IMS does not know that number, or a kit part is above the recipe, you confirm you checked the shop order. A double submit books once. No sales order, invoice or credit note is made, and the task reminds you who makes the credit note.
+- `prestart_refund_ims_is_master`: while off, the Qoblex return number, date and warehouse are asked and the journal takes the Qoblex date; once on, journals are dated today and goods default to the default return warehouse.
+- The operator adds the adjustment reason "Return of an order sent before IMS" (cost of goods sold account); IMS does not create it.
+- With booking on, an open task whose refund was deleted in the shop is closed; with goods already booked it stays open and no more can be booked from it.
+- A Qoblex return dated on or before the day the opening stock was counted is refused (on that day: compare with the count).
+
+### Fixed
+
+- A record made late for a task IMS had closed itself now shows that outcome; the refunded amount shows in its currency's own precision; the ordered quantity is "not known", not a sum, when the refund does not name which of several order lines of a product it gives back.
+
+### Customer and supplier records
+
+- Suppliers have their own page (contact details, terms and recent purchase orders, with Edit), reached from the list and from the supplier name on a purchase order. The supplier list can be searched, and the supplier form's fields are labelled.
+- The customer page has Edit and New order buttons, shows both addresses and links the email and phone number. GDPR Anonymise moved into a More actions menu, and customer and order links open in the same tab.
+- The customer form refuses a new or changed email address that is not valid, warns (without blocking) when a customer with the same email, or the same name and postcode, already exists, and now saves a field that was emptied.
+- "Add one" on the empty product list, and `/inventory/new`, open the Add Product dialog.
+- The stock adjustment dialog's columns no longer overlap, and its links to the adjustment reasons open Settings > Inventory at that section.
+
+### Added
+
+- IMS can make the customer's credit note PDF itself from the posted accounting entry, in the order's language, behind the
+  `ims_credit_note_pdf_enabled` setting (off by default). The refund e-mail attaches it when it is ready.
+
+### Purchase order page: next step, timeline, outstanding quantities and phone layout
+
+- **Receive Goods** now starts with empty quantities; type what arrived or press **Receive all remaining**.
+- The order lines have an **Outstanding** column with a progress bar, and lines not yet received are no longer faded.
+- One action, the next step for the order's status and your permissions, is the filled button; the others are outlined.
+- A **Timeline** card lists the stored dates of the order (created, sent, approved, received, returned, billed, paid).
+- On a phone, each order line is a card with labelled figures and the next step is fixed to the bottom of the screen.
+
+### Fixed
+
+- A supplier's quote no longer writes over the buyer's notes on a purchase order. The shipping method, the supplier's notes, a note per line and the quoted quantities are kept in their own fields and shown on the purchase order ("Requested 10 → Quoted 8" where they differ). A quote without a delivery date or reference keeps what the order held. Notes already overwritten by earlier quotes are not restored.
+- Supplier portal: the request for quotation shows the buyer's notes, requested delivery date and delivery address; purchase orders open to a detail page; quotations are listed under RFQs and no longer under Purchase Orders; the pages fit a phone screen; the quote form has clearer labels, a running total and currency symbols.
+- Supplier portal: Help is a page written for suppliers (the internal manual is closed to them), and the portal names the buyer's company, the signed-in supplier and a contact address.
+- Supplier portal: a supplier no longer sees the reference, delivery date or quoted quantity of another supplier's quote on an order that was moved to it; requests closed without being ordered are not listed as purchase orders; the help documents are returned only to a signed-in session.
+- A supplier's quote that changes a quantity now updates the number of purchase units on the line with it, so the order page, the PDFs and the portal agree.
+
+### Sales order screens show clearer figures
+
+- The New Order totals list each discount once, so the rows add up to the total.
+- A partly shipped order no longer shows a margin worked out from the cost of the shipped units only.
+- Unallocated units say why: plain when stock is free, Backorder or red only when stock is short, with a count at the top of the order. Create Shipments is disabled when every allocated unit is already on a shipment.
+- The refund dialog shows the refundable quantity of each line and refuses a larger one before sending.
+- A VAT rate's percentage is shown once, and VAT and stock warnings on the order form are written under the line.
+- Free stock on the order page and the order form counts only the warehouses allocation uses, and a kit only where one warehouse holds all its parts. The form states a shortage only when those warehouses together are short, and the shortage count at the top of an order leaves out units free stock can cover.
+- The order margin is on goods sales excluding VAT, without shipping, duty or fee charges. The order list shows no margin while an order is partly shipped.
+- In the line table, Shipped shows the units shipped per line and Returned the units refunded on that line.
+- A negative VAT total is shown as a row on the order form, and the refund dialog no longer flags the quantities just refunded.
+
+### The currency symbol is where its currency puts it (UI and documents)
+
+- £, €, $, C$ and ¥ are printed in front of the amount; kr and the other postfix symbols behind it with a no-break space (`€1,190.00`, `1,190.00 kr`, negative `-€1,190.00`). This applies to screens, reports, notifications, order and purchase order PDFs and e-mails.
+- The symbol beside an amount input, the supplier's last unit cost, and the duty and tax figures on a sales order follow the same rule.
+- Display only: stored values, calculations, CSV exports and API payloads are unchanged.
+
+### Loading feedback and a sortable sales order list (UI)
+
+- Opening a page now shows a thin progress bar and a spinner on the chosen menu entry, and screen readers are told that a page is loading. The Sales Orders, Purchase Orders, Products and Analytics report pages show placeholder rows while they are read. Record pages and permission redirects respond as before.
+- The sales order list can be sorted by its column headings (on a phone, by a Sort list). The sort runs over every order, is kept in the address with the filters and search, and survives reload and Back.
+
+### Refunds of orders held as history can be left to a task (WooCommerce, switched off)
+
+- `prestart_refund_divert_historical_enabled` (off by default, needs `wc_prestart_refund_tasks_enabled`): a shop refund of an order IMS holds only as history, sent before IMS started, is no longer recorded on the order. It gets the shop refund task and record, IMS asks for no credit note, and the order page lists it. Refunds already recorded are left as they are. One additive database column.
+
+### Fixed
+
+- Saving the goods answer of a shop refund again after an interrupted first attempt now still runs the backorder allocation and the shop stock update, without booking anything twice.
+- The booking form lists the booked parts of a kit line instead of adding the part quantities together.
+
+### Dashboard shows what needs doing today
+
+- The **Needs attention** card now also lists the work waiting (orders to allocate, orders to ship, stock counts in progress), each a link to the list filtered to exactly those records, marks each problem Urgent or Check, and says "Nothing needs attention" when there is nothing.
+- The operational tiles stand above the charts; **Open Orders** and **Open POs** open their filtered lists and count what those lists show (archived records are no longer counted, and freight purchase orders now are).
+- Charts with no figures say "No sales in this period", "Comp. Orders" is now "Orders in comparison period", and the period and comparison are kept in the page address.
+- The stock counts list can be opened filtered by status (`?status=`), and counts still in progress stay listed however old they are.
+
+### Fixes for refunds of orders sent before IMS started (WooCommerce, switched off)
+
+- A refund of a historical order that is left to its task now keeps which order line each refunded line belongs to, so the order-change comparison no longer waits for ever when an order has two lines of the same SKU, or a line without SKU or product. A refund that does not name its line is matched only when a single order line fits. One additive database column.
+- A gift card that is part of a refunded kit is no longer offered or accepted as returned stock.
+
+### VAT wording on IMS invoices and credit notes (switched off)
+
+- The VAT wording of IMS invoices and credit notes is final (approved by the owner on 1 January 2027). A DDP document prints goods and delivery at 0% and the import VAT and duty as a line of its own, no longer as VAT. An IOSS invoice not in euro also states the goods value in euro as the shop recorded it at the sale. No VAT figure in pounds and no IOSS or VOEC number is printed, and a UK sale with VAT in another currency is held for a person instead of rendered. With that charge the totals list goods and delivery, the VAT on them and the charge separately. A credit note says nothing about a delivery still to come and no longer thanks for the order. Both switches remain off. Amounts follow the customer's language on the new customer documents, the order-language e-mails and the customer's return status: `€1,250.50` in English, `1.250,50 €` in German and Spanish, `1 250,50 €` in French; £ and $ always lead. Invoices and credit notes print `EUR` instead of `€`. Staff screens and the older PDFs print `€1,250.50`, and those PDFs now separate thousands.
+
+- **The top-bar search is a command palette.** `Ctrl`/`⌘`+`K` opens it (`/` still works). It now searches as the lists do (orders by every reference the sales list covers, products by barcode and part number, purchase orders by supplier and supplier reference) and adds suppliers. A scanned barcode or an exact number comes first, so Enter opens it. It also offers the menu's pages and **New sales order / purchase order / product / stock adjustment**, and each group has **See all**.
+- Results show names and numbers only, no e-mail addresses. What is typed is sent in the request body, not in the address.
+
+### Ship, Complete and Clone on the sales order page (sales)
+
+- **Ship Parcel dialog.** The carrier is preselected when exactly one configured carrier matches the order's shipping service, the cursor starts in the tracking number field and Enter (as sent by a barcode scanner) confirms once a number is in it. The dialog says when a parcel is about to be confirmed without a tracking number. Shipment cards are numbered ("Parcel 1 of 2") with the shipped date and time, and the order header lists every tracking number.
+- **Complete is explained.** The order page says what Complete does and where the order can be found afterwards. What it does has not changed.
+- **Clone no longer creates an order at once.** It opens the New Order form filled in from the order, and nothing is created or reserved until you save. Notes, order numbers, tracking, payments and invoices are not copied. Lines that can no longer be sold are flagged. If the VAT rate has changed, the copy keeps the amounts without VAT. Orders with lines that are not products, such as a fee from the shop, cannot be cloned.
+- **Clone for another customer.** When neither order is linked to a customer and the name or e-mail is changed in the form, the copy no longer keeps the language and line wording of the original's customer.
+- **Dashboard.** The Incoming Purchase Orders card leaves archived orders out, as the Open POs tile does.
+
+### Fee names and DDP total label on IMS invoices and credit notes (switched off)
+
+- IMS customer invoices and credit notes (still switched off): import duty and customs fees are named in the order's language with English underneath, by the kind the shop recorded, and on a delivered-duty-paid document the total beside the import charges is no longer called "Goods" when it also holds a gift card or another line that is not goods. Figures and what is sent to the accounts are unchanged.
+
+### Top-bar search: Enter no longer waits to open a page or a "New" action you picked
+
+- In the top-bar search, `Enter` opens a *New* or *Go to* entry at once when you have moved to it with the arrow keys or typed its whole name, even while the record search is still loading or after it has failed. A partial name still waits for the search, so a scanned barcode or number wins.
+
+### One look for each status (UI)
+
+- A status now has the same word, colour and icon on every screen, from one central list. This covers sales and purchase orders, invoices and refunds, shipments, stock counts, transfers, manufacturing, product status, warehouse dispatch, sync rows, the supplier portal and the reports.
+- Some words changed: refunds read **Partially refunded** and **Fully refunded**; **Part. Paid** reads **Part paid**; **Part. Returned** reads **Partially returned**; a failed warehouse push reads **Push failed**. Reports and the manufacturing filter show words instead of stored codes.
+
+### Import fees in customer order e-mails are named by kind
+
+- Order-language e-mails (still off by default) and the refund e-mail now name an import duty or customs fee that the shop marked as such by its kind, as the IMS invoice does: in the language of the e-mail. The plain English dispatch and part-shipment e-mails are unchanged. Unmarked fees and all other lines are unchanged, as are quantities and amounts. The attached PDFs are unchanged.
+
+### New Order form defaults (sales)
+
+- **VAT.** A new order no longer starts on "No VAT" with prices marked as including VAT. The VAT Rate box starts on Automatic, shows the rate the products give for the destination country and saves it with the order. The form says which country it used, says when a general rate is used or when no rate can be taken from the products, and refuses a line with no VAT rate at all. A rate chosen by hand goes back to automatic, with a notice, when the customer or destination changes. Edited and cloned orders keep their rate.
+- **Customer.** The customer list is now a search box (name, company, email or postcode) showing email, address and order count, so duplicates can be told apart.
+- **New customer** opens the full customer form on top of the order, and can take an existing record from the duplicate warning.
+- **Sales representative** lists active internal users only, and saving refuses anyone else. An order keeps the representative it already has. A CSV import may name past representatives but not a supplier-portal user.
+
+### Sales order page: messages after actions, and tablet and phone layout (fix)
+
+- Every row and panel action on the sales order page now reports what happened in a message at the bottom of the screen: success closes by itself, warnings and refusals stay until dismissed. A refusal is also written next to the button or section that caused it. These replace the browser pop-ups for sending e-mails and deleting a refund.
+- Refusals read as sentences: "Error:" and internal class names are removed, and a few known messages say what to do next.
+- Below 1024 px the order lines are cards, the totals take the full width, workflow buttons are at least 40 px high, and the sidebar starts hidden until you choose otherwise (this applies to every page).
+- **Reopen for repack** moved into the shipment's options menu. Its confirmation and rules are unchanged.
+- On a phone the order's header details no longer draw on top of each other, and long e-mails, addresses and order numbers wrap.
+
+### Status words and colours on the remaining screens (UI)
+
+- Warehouse sync runs and events, the returns inbox, Sync > Exceptions, the stranded sync rows banner, the negative stock report, goods-received and purchase reports and return cases now show a status as a word, colour and icon instead of a stored code or a plain label.
+- Flag chips such as **Quote**, **Expired**, **Awaiting payment**, **Mergeable** and **Merge hold** use the same theme colours as status badges and carry an icon. Their words are unchanged.
+- The result of the last connection test reads **Passed** or **Failed** in a badge.
+
+### Editing a stock adjustment twice at once no longer books the change twice
+
+- Two saves of the same adjustment at the same moment (two people, two tabs, or a repeated request) both applied the change, leaving stock on hand and cost layers wrong. The edit now reads the adjustment again after locking the stock level and the movement, so the second save starts from what the first one saved.
+- An edit of an adjustment that was removed in the meantime is refused with a sentence asking you to reload the page.
+
+### The daily batch preview shows what the run will post (accounting)
+
+- Group B leaves out, and names, an order whose recorded shipment cost the run refuses as incomplete or mismatched, and previews each shipment's cost exactly as the run takes it.
+- A1 shows the amount the deferral journal moves (net of tax and gift cards, less revenue shipped before payment) and leaves out, and names, an order the run holds back until its pre-payment shipment is costed.
+- A notice says so when the next run will post nothing (Xero sync off, or the books locked past today).
+
+### Fixed
+
+- **Stock Adjustments report:** stock increases are no longer counted as write-offs. **Write-off value** is decreases only, **Increase value** is shown separately and **Net value change** is a tile. The CSV has `Write-off value` and `Increase value` columns in place of `totalValueBase`.
+- **Customer Mix:** the Group token column is gone from the screen, the CSV (`groupToken`) and the notice. **Net revenue of costed orders** is withheld for the same customers as Gross profit, so both totals are the sum of the figures shown; with no customer costed they read Withheld instead of 0.
+- **AR and AP Aging:** the bucket headings follow the limits you choose, on the screen and in the CSV (`bucket1` to `bucket4` are now headed like `1-30 days`).
+
+### Fixed
+
+- EU IOSS / VOEC / DDP orders: where part refunds recorded in IMS take back the whole order, their credit notes now add up to
+  the invoice exactly. Each was rounded on its own and the total could be a penny out. The refund that takes the last of the
+  order is recorded at what is left of the order total; refunds made in the shop keep the shop's amount.
+
+### Clearer tab names, Mintsoft times and user forms (integrations, users)
+
+- The Xero Sync tab now names tabs that exist when it asks you to check the account mapping or to retry failed rows.
+- The Mintsoft panel shows times in your time zone instead of raw timestamps.
+- Add User and Edit User check the fields first and show each problem under its field. You are asked to confirm it is you only when the form is right. A Supplier user now needs a linked supplier on Add User.
+- Password hints and checks use the real rules (at least 12 characters), on Add User, Edit User and Change Password.
+
+### A supplier return's draft credit can be recalculated, and posting one asks when the bill was lowered (purchasing)
+
+- A draft supplier credit note from a supplier return now has **Recalculate**: it shows what the draft should be for the same returned units now (same amount, another amount, or nothing left to credit) and applies it when confirmed.
+- Posting a return's draft that credits more than the order is still billed for beyond what is kept, for example after the bill was corrected, now asks for confirmation first, so the supplier is not credited twice by mistake.
+
 ## 10.14.0 - 2026-12-31
 
 ### Operator actions

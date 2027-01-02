@@ -1,7 +1,0 @@
-### Ship, Complete and Clone on the sales order page (sales)
-
-- **Ship Parcel dialog.** The carrier is preselected when exactly one configured carrier matches the order's shipping service, the cursor starts in the tracking number field and Enter (as sent by a barcode scanner) confirms once a number is in it. The dialog says when a parcel is about to be confirmed without a tracking number. Shipment cards are numbered ("Parcel 1 of 2") with the shipped date and time, and the order header lists every tracking number.
-- **Complete is explained.** The order page says what Complete does and where the order can be found afterwards. What it does has not changed.
-- **Clone no longer creates an order at once.** It opens the New Order form filled in from the order, and nothing is created or reserved until you save. Notes, order numbers, tracking, payments and invoices are not copied. Lines that can no longer be sold are flagged. If the VAT rate has changed, the copy keeps the amounts without VAT. Orders with lines that are not products, such as a fee from the shop, cannot be cloned.
-- **Clone for another customer.** When neither order is linked to a customer and the name or e-mail is changed in the form, the copy no longer keeps the language and line wording of the original's customer.
-- **Dashboard.** The Incoming Purchase Orders card leaves archived orders out, as the Open POs tile does.
