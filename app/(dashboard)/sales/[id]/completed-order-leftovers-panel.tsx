@@ -4,6 +4,9 @@ import { useCallback, useEffect, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { useToast } from '@/components/ui/toast'
+import { errorSentence } from '@/lib/ui/error-sentence'
+import { TOUCH } from '@/components/sales/so-detail-layout'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -20,6 +23,7 @@ import {
  */
 export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId: string; refreshKey?: number }) {
   const router = useRouter()
+  const toast = useToast()
   const [view, setView] = useState<CompletedOrderLeftoversView | null>(null)
   const [open, setOpen] = useState(false)
   const [reason, setReason] = useState('')
@@ -42,7 +46,8 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
     setError('')
     startTransition(async () => {
       const result = await releaseCompletedOrderLeftovers(orderId, reason, acknowledged, view?.planFingerprint ?? '')
-      if (!result.success) { setError(result.error ?? 'Failed'); load(); return }
+      if (!result.success) { setError(errorSentence(result.error, 'Nothing was released.')); load(); return }
+      toast.success('Leftover allocation released.')
       setOpen(false)
       setReason('')
       setAcknowledged(false)
@@ -68,7 +73,7 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
         </div>
       </div>
       {plan.warehouseRefusal && <p className="text-sm text-destructive">{plan.warehouseRefusal}</p>}
-      {hasWork && (!plan.warehouseRefusal || plan.warehouseAcknowledgeable) && <Button size="sm" variant="outline" onClick={() => { setError(''); setOpen(true) }}>Release leftover allocation / discard drafts</Button>}
+      {hasWork && (!plan.warehouseRefusal || plan.warehouseAcknowledgeable) && <Button size="sm" variant="outline" className={TOUCH} onClick={() => { setError(''); setOpen(true) }}>Release leftover allocation / discard drafts</Button>}
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>

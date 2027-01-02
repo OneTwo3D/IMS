@@ -117,7 +117,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
         <Link href="/sales" aria-label="Back to sales orders" className="text-muted-foreground hover:text-foreground">
           <ChevronLeft aria-hidden="true" className="h-4 w-4" />
         </Link>
-        <h1 className="text-2xl font-semibold font-mono">{so.displayOrderNumber}</h1>
+        <h1 className="min-w-0 text-2xl font-semibold font-mono [overflow-wrap:anywhere]">{so.displayOrderNumber}</h1>
       </div>
       <SoDetailClient
         order={so}

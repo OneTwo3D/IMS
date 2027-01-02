@@ -38,7 +38,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           suppressHydrationWarning
           nonce={nonce}
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var t=localStorage.getItem('theme');var d=t==='dark'||(t!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches);document.documentElement.classList.toggle('dark',d);document.documentElement.style.colorScheme=d?'dark':'light'}catch(e){}try{if(localStorage.getItem('ims-sidebar')==='collapsed')document.documentElement.setAttribute('data-sidebar','collapsed')}catch(e){}})()`,
+            __html: `(function(){try{var t=localStorage.getItem('theme');var d=t==='dark'||(t!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches);document.documentElement.classList.toggle('dark',d);document.documentElement.style.colorScheme=d?'dark':'light'}catch(e){}try{var s=localStorage.getItem('ims-sidebar');if(s==='collapsed'||(s!=='expanded'&&matchMedia('(max-width: 1023.98px)').matches))document.documentElement.setAttribute('data-sidebar','collapsed')}catch(e){}})()`,
           }}
         />
       </head>

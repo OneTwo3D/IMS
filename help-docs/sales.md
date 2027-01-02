@@ -417,10 +417,16 @@ refuses with "The order changed since you opened this dialog", changes nothing, 
 current list so you can review it and confirm again.
 Safe to repeat: with nothing left it does nothing.
 
+#### Messages after an action, and the page on a tablet or phone
+
+Each action on a sales order tells you what happened in a message at the bottom of the screen. A success message closes by itself (it waits while you point at it or have keyboard focus in it). A warning or a refusal stays until you press **×**, and a refusal is also written next to the button or section you used. F6 moves keyboard focus to the messages.
+
+Below 1024 pixels wide, each line of the order is shown as a card with the same figures as the table, the totals sit underneath across the full width, and the buttons are larger.
+
 #### Reopening a picked or packed shipment
 
 A shipment can only move forward, but a **picking or packed** one can be sent back to a pending draft
-with **Reopen for repack**, next to it in the Shipments panel. Use it when a shipment can no longer go
+with **Reopen for repack**, in the shipment's options menu (the **⋮** button at the end of its header in the Shipments panel). Use it when a shipment can no longer go
 out as packed — most often when a **partial refund lands after packing**, which IMS refuses to
 dispatch because it would ship goods the customer has been refunded for.
 

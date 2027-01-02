@@ -12,7 +12,7 @@ export function OrderCostFigures({ cogsText, marginPercent, partlyShipped }: { c
       </div>
       <div>
         <span className="text-muted-foreground">Margin</span>
-        <p className={`font-medium font-mono ${margin != null ? (margin >= 0 ? 'text-green-600' : 'text-red-600') : ''}`}>
+        <p className={`font-medium font-mono ${margin != null ? (margin >= 0 ? 'text-success-ink' : 'text-red-600') : ''}`}>
           {margin != null ? `${margin.toFixed(1)}%` : '—'}
         </p>
         {partlyShipped && <p className="text-xs text-muted-foreground">Partly shipped: shown once every unit has shipped.</p>}
