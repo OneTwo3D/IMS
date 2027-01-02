@@ -11,7 +11,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Alert } from '@/components/ui/alert'
 import { Loader2 } from 'lucide-react'
 import { resetPassword } from '@/app/actions/password-reset'
-import { MIN_PASSWORD_LENGTH } from '@/lib/security/password-policy'
+import { PASSWORD_RULES_HINT } from '@/lib/security/password-policy'
 
 export function ResetPasswordForm({ token }: { token: string }) {
   const [password, setPassword] = useState('')
@@ -101,7 +101,7 @@ export function ResetPasswordForm({ token }: { token: string }) {
                 placeholder="••••••••••••"
               />
               <p className="text-xs text-muted-foreground">
-                At least {MIN_PASSWORD_LENGTH} characters, with an uppercase letter, a number, and a symbol.
+                {PASSWORD_RULES_HINT}
               </p>
             </div>
 

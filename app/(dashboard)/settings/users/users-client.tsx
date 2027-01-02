@@ -13,6 +13,9 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { createUser, deleteUser, updateUser, type UserRow } from '@/app/actions/users'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { FieldError } from '@/components/ui/field-error'
+import { MIN_PASSWORD_LENGTH, PASSWORD_RULES_HINT } from '@/lib/security/password-policy'
+import { firstInvalidField, validateNewUser, validateUserEdit, type UserFormErrors, type UserFormField } from './user-form-validation'
 
 type SupplierOption = { id: string; name: string }
 type Props = { users: UserRow[]; suppliers: SupplierOption[] }
@@ -35,6 +38,24 @@ const ROLE_BADGE: Record<string, string> = {
   SUPPLIER: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200',
 }
 
+function fieldId(form: 'add-user' | 'edit-user', field: UserFormField): string {
+  return `${form}-${field}`
+}
+
+/** `aria-invalid` and `aria-describedby` for one field; `hintId` is described with or without an error. */
+function fieldProps(form: 'add-user' | 'edit-user', field: UserFormField, errors: UserFormErrors, hintId?: string) {
+  const id = fieldId(form, field)
+  const describedBy = [hintId, errors[field] ? `${id}-error` : undefined].filter(Boolean).join(' ')
+  return { id, 'aria-invalid': errors[field] ? true : undefined, 'aria-describedby': describedBy || undefined }
+}
+
+function focusFirstInvalid(form: 'add-user' | 'edit-user', errors: UserFormErrors): boolean {
+  const field = firstInvalidField(errors)
+  if (!field) return false
+  document.getElementById(fieldId(form, field))?.focus()
+  return true
+}
+
 export function UsersClient({ users, suppliers }: Props) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
@@ -53,6 +74,7 @@ export function UsersClient({ users, suppliers }: Props) {
   const [role, setRole] = useState('WAREHOUSE')
   const [supplierId, setSupplierId] = useState('')
   const [error, setError] = useState('')
+  const [createErrors, setCreateErrors] = useState<UserFormErrors>({})
 
   // Edit form
   const [editName, setEditName] = useState('')
@@ -62,18 +84,19 @@ export function UsersClient({ users, suppliers }: Props) {
   const [editPassword, setEditPassword] = useState('')
   const [editActive, setEditActive] = useState(true)
   const [editError, setEditError] = useState('')
+  const [editErrors, setEditErrors] = useState<UserFormErrors>({})
   const [notice, setNotice] = useState('')
   const [deleteSalesOrderMode, setDeleteSalesOrderMode] = useState<'keep_text' | 'transfer_user'>('keep_text')
   const [deleteTransferToUserId, setDeleteTransferToUserId] = useState('')
   const [deleteError, setDeleteError] = useState('')
   function openCreate() {
-    setName(''); setEmail(''); setPassword(''); setRole('WAREHOUSE'); setSupplierId(''); setError('')
+    setName(''); setEmail(''); setPassword(''); setRole('WAREHOUSE'); setSupplierId(''); setError(''); setCreateErrors({})
     setShowCreate(true)
   }
 
   function openEdit(u: UserRow) {
     setEditName(u.name); setEditEmail(u.email); setEditRole(u.role)
-    setEditSupplierId(u.supplierId ?? ''); setEditPassword(''); setEditActive(u.active); setEditError(''); setNotice('')
+    setEditSupplierId(u.supplierId ?? ''); setEditPassword(''); setEditActive(u.active); setEditError(''); setEditErrors({}); setNotice('')
     setEditUser(u)
   }
 
@@ -87,6 +110,10 @@ export function UsersClient({ users, suppliers }: Props) {
 
   function handleCreate() {
     setError('')
+    const fieldErrors = validateNewUser({ name, email, password, role, supplierId })
+    setCreateErrors(fieldErrors)
+    // Nothing is sent, and no identity confirmation is asked for, until the form is right.
+    if (focusFirstInvalid('add-user', fieldErrors)) return
     startCreateTransition(async () => {
       const payload = { name, email, password, role, supplierId: role === 'SUPPLIER' ? supplierId : undefined }
       let result = await createUser(payload)
@@ -99,6 +126,9 @@ export function UsersClient({ users, suppliers }: Props) {
   function handleUpdate() {
     if (!editUser) return
     setEditError('')
+    const fieldErrors = validateUserEdit({ name: editName, email: editEmail, password: editPassword }, editUser)
+    setEditErrors(fieldErrors)
+    if (focusFirstInvalid('edit-user', fieldErrors)) return
     startUpdateTransition(async () => {
       const payload = {
         name: editName, email: editEmail, role: editRole,
@@ -217,9 +247,22 @@ export function UsersClient({ users, suppliers }: Props) {
         }}><DialogContent showCloseButton={false} className="max-w-md sm:max-w-md">
           <DialogHeader><DialogTitle>Add User</DialogTitle></DialogHeader>
           <div className="space-y-3">
-            <div className="space-y-1.5"><Label>Name *</Label><Input value={name} onChange={(e) => setName(e.target.value)} className="h-9 text-sm" /></div>
-            <div className="space-y-1.5"><Label>Email *</Label><Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="h-9 text-sm" /></div>
-            <div className="space-y-1.5"><Label>Password *</Label><Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Min 8 characters" className="h-9 text-sm" /></div>
+            <div className="space-y-1.5">
+              <Label htmlFor="add-user-name">Name *</Label>
+              <Input {...fieldProps('add-user', 'name', createErrors)} required value={name} onChange={(e) => { setName(e.target.value); setCreateErrors((c) => ({ ...c, name: undefined })) }} className="h-9 text-sm" />
+              <FieldError id="add-user-name-error" message={createErrors.name} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="add-user-email">Email *</Label>
+              <Input {...fieldProps('add-user', 'email', createErrors)} required type="email" value={email} onChange={(e) => { setEmail(e.target.value); setCreateErrors((c) => ({ ...c, email: undefined })) }} className="h-9 text-sm" />
+              <FieldError id="add-user-email-error" message={createErrors.email} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="add-user-password">Password *</Label>
+              <Input {...fieldProps('add-user', 'password', createErrors, 'add-user-password-hint')} required type="password" autoComplete="new-password" value={password} onChange={(e) => { setPassword(e.target.value); setCreateErrors((c) => ({ ...c, password: undefined })) }} placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`} className="h-9 text-sm" />
+              <p id="add-user-password-hint" className="text-xs text-muted-foreground">{PASSWORD_RULES_HINT}</p>
+              <FieldError id="add-user-password-error" message={createErrors.password} />
+            </div>
             <div className="space-y-1.5">
               <Label>Role *</Label>
               <Select value={role} onChange={(e) => setRole(e.target.value)} className="h-9 px-3">
@@ -228,14 +271,15 @@ export function UsersClient({ users, suppliers }: Props) {
             </div>
             {role === 'SUPPLIER' && (
               <div className="space-y-1.5">
-                <Label>Linked Supplier *</Label>
-                <Select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} className="h-9 px-3">
+                <Label htmlFor="add-user-supplierId">Linked Supplier *</Label>
+                <Select {...fieldProps('add-user', 'supplierId', createErrors)} required value={supplierId} onChange={(e) => { setSupplierId(e.target.value); setCreateErrors((c) => ({ ...c, supplierId: undefined })) }} className="h-9 px-3">
                   <option value="">Select supplier…</option>
                   {suppliers.map((s) => (<option key={s.id} value={s.id}>{s.name}</option>))}
                 </Select>
+                <FieldError id="add-user-supplierId-error" message={createErrors.supplierId} />
               </div>
             )}
-            {error && <p className="text-sm text-destructive">{error}</p>}
+            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowCreate(false)} disabled={isCreatePending}>Cancel</Button>
@@ -251,9 +295,23 @@ export function UsersClient({ users, suppliers }: Props) {
         }}><DialogContent showCloseButton={false} className="max-w-md sm:max-w-md">
           <DialogHeader><DialogTitle>Edit User</DialogTitle></DialogHeader>
           <div className="space-y-3">
-            <div className="space-y-1.5"><Label>Name</Label><Input value={editName} onChange={(e) => setEditName(e.target.value)} className="h-9 text-sm" /></div>
-            <div className="space-y-1.5"><Label>Email</Label><Input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} className="h-9 text-sm" /></div>
-            <div className="space-y-1.5"><Label>New Password</Label><Input type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="Leave blank to keep current" className="h-9 text-sm" /><p className="text-xs text-muted-foreground">A new password also removes the user&apos;s passkeys and any unused reset links and, for someone else, their scanner PIN.</p></div>
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-user-name">Name</Label>
+              <Input {...fieldProps('edit-user', 'name', editErrors)} required value={editName} onChange={(e) => { setEditName(e.target.value); setEditErrors((c) => ({ ...c, name: undefined })) }} className="h-9 text-sm" />
+              <FieldError id="edit-user-name-error" message={editErrors.name} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-user-email">Email</Label>
+              <Input {...fieldProps('edit-user', 'email', editErrors)} required type="email" value={editEmail} onChange={(e) => { setEditEmail(e.target.value); setEditErrors((c) => ({ ...c, email: undefined })) }} className="h-9 text-sm" />
+              <FieldError id="edit-user-email-error" message={editErrors.email} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-user-password">New Password</Label>
+              <Input {...fieldProps('edit-user', 'password', editErrors, 'edit-user-password-hint')} type="password" autoComplete="new-password" value={editPassword} onChange={(e) => { setEditPassword(e.target.value); setEditErrors((c) => ({ ...c, password: undefined })) }} placeholder="Leave blank to keep current" className="h-9 text-sm" />
+              <p id="edit-user-password-hint" className="text-xs text-muted-foreground">{PASSWORD_RULES_HINT}</p>
+              <FieldError id="edit-user-password-error" message={editErrors.password} />
+              <p className="text-xs text-muted-foreground">A new password also removes the user&apos;s passkeys and any unused reset links and, for someone else, their scanner PIN.</p>
+            </div>
             <div className="space-y-1.5">
               <Label>Role</Label>
               <Select value={editRole} onChange={(e) => setEditRole(e.target.value)} className="h-9 px-3">
@@ -273,7 +331,7 @@ export function UsersClient({ users, suppliers }: Props) {
               <input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} className="rounded border-input" />
               <span className="text-sm">Active</span>
             </label>
-            {editError && <p className="text-sm text-destructive">{editError}</p>}
+            {editError && <p role="alert" className="text-sm text-destructive">{editError}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditUser(null)} disabled={isUpdatePending}>Cancel</Button>

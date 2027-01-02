@@ -50,7 +50,7 @@ Click **Change Password** on your profile page to open the password dialog. You 
   - Not in the system's deny-list of common weak passwords (e.g. `password123`, `Welcome2024!`)
 - Confirmation of the new password
 
-If your new password fails any rule, the form returns a specific message indicating which rule was violated. The policy is enforced consistently wherever a password is created or changed. Changing your password signs your sign-ins out, so expect to sign in again on your devices. It also **removes all your passkeys** and cancels any unused password reset link, in case either was created by someone else. Sign in with the new password (and your authenticator code) and add a passkey again from your profile.
+If your new password fails any rule, or the two entries differ, a message under the field says so before anything is sent. The policy is enforced consistently wherever a password is created or changed. Changing your password signs your sign-ins out, so expect to sign in again on your devices. It also **removes all your passkeys** and cancels any unused password reset link, in case either was created by someone else. Sign in with the new password (and your authenticator code) and add a passkey again from your profile.
 
 
 ## Forgotten Password
@@ -162,7 +162,7 @@ Administrators can manage all user accounts from **Settings > Users**:
 
 The list shows each user's name, email, role, linked supplier, status (Active or Inactive), whether **2FA** is on and the last login.
 
-- **Add User** — add a new user with name, email, password (under the password policy) and role. A **Supplier** user is linked to a supplier company.
+- **Add User** — add a new user with name, email, password (under the password policy) and role. A **Supplier** user must be linked to a supplier company. A missing or wrong entry is marked under its field, and you are asked to confirm it is you only once the form is right. **Edit** checks the same way.
 - **Edit** (pencil icon) — change the name, email, a **New Password** (leave blank to keep the current one; setting one also removes that user's passkeys and unused reset links, and for someone other than yourself clears their scanner PIN and signs them out of any scanner; you are told if they had a PIN, and they set a new one on their profile), the role, the **Linked Supplier**, or untick **Active** to deactivate the account (the person can no longer sign in, but their history stays).
 - **Delete** (bin icon) — remove the account. The dialog asks what to do with the sales orders the user owns: **keep the name as plain text** on them, or **reassign them to another active user**. This cannot be undone.
 

@@ -893,7 +893,7 @@ export function MintsoftClient({ data, configured }: Props) {
                       </Button>
                     </div>
                   </TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{binding.lastStockSyncAt ?? 'Never'}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{binding.lastStockSyncAt ? formatDateTime(binding.lastStockSyncAt) : 'Never'}</TableCell>
                   <TableCell className="text-xs">
                     {binding.lastStockSyncStatus
                       ? <StatusBadge domain="wmsSyncJob" status={binding.lastStockSyncStatus} size="sm" />
@@ -988,7 +988,7 @@ export function MintsoftClient({ data, configured }: Props) {
             ) : (
               data.recentStockSyncJobs.map((job) => (
                 <TableRow key={job.id}>
-                  <TableCell className="text-xs text-muted-foreground">{job.startedAt}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{formatDateTime(job.startedAt)}</TableCell>
                   <TableCell>{job.warehouseCode ?? 'N/A'}</TableCell>
                   <TableCell><StatusBadge domain="wmsSyncJob" status={job.status} size="sm" /></TableCell>
                   <TableCell>{job.totalChecked}</TableCell>
@@ -1073,7 +1073,7 @@ export function MintsoftClient({ data, configured }: Props) {
                   <TableCell>{discrepancy.imsValue ?? '—'}</TableCell>
                   <TableCell>{discrepancy.wmsValue ?? '—'}</TableCell>
                   <TableCell>{discrepancy.delta ?? '—'}</TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{discrepancy.lastSeenAt}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{formatDateTime(discrepancy.lastSeenAt)}</TableCell>
                 </TableRow>
               ))
             )}
@@ -1242,7 +1242,7 @@ export function MintsoftClient({ data, configured }: Props) {
                   <TableCell className="text-xs text-muted-foreground">{item.warehouseCode ?? 'Unmatched'}</TableCell>
                   <TableCell className="text-xs">
                     <StatusBadge domain="warehouseReturn" status={item.status} size="sm" />
-                    <div className="text-muted-foreground">{item.receivedAt ?? item.updatedAt}</div>
+                    <div className="text-muted-foreground">{formatDateTime(item.receivedAt ?? item.updatedAt)}</div>
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-1">
