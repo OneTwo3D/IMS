@@ -8,7 +8,8 @@ import {
   NO_SHIPMENT_RELEASE_ORDER_WHERE,
   NO_SHIPMENT_RELEASE_SELECTION_ORDER,
 } from '@/lib/domain/accounting/no-shipment-release'
-import { revenueBearingLines, revenueDeferralAmount } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { chunkOrderIds, revenueBearingLines, revenueDeferralAmount } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { lockBlocksRun, parseBatchDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { isDeferralMarkCleared } from '@/lib/domain/accounting/revenue-deferral-state'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
@@ -50,6 +51,10 @@ import {
   refundedUnshippedRows,
   type TrueUpRefundLine,
   takeLegacyShipmentCost,
+  precomputedShipmentCost,
+  assertPrecomputedShipmentCostPostable,
+  NegativeCostBasisRefusal,
+  ShipmentCostRecordRefusal,
   makeLayerKey,
   negativeBasisEntries,
   planA2Reclassification,
@@ -112,6 +117,8 @@ export type DailyBatchPreview = {
    * cancelled row that may have posted left out). The figures in this preview are unchanged by them.
    */
   warnings?: string[]
+  /** Set when the next run posts nothing at all (sync off, or the books locked past today). The figures are then what waits. */
+  runBlocked?: string[]
   /** One sentence per order the next run will refuse, which is therefore left out of the figures. */
   refusals?: string[]
   groupA1: {
@@ -280,9 +287,6 @@ async function computePreview(): Promise<DailyBatchPreview> {
       id: true,
       orderNumber: true,
       externalOrderNumber: true,
-      totalBase: true,
-      taxBase: true,
-      lines: { where: { giftCard: true }, select: { totalBase: true } },
     },
     orderBy: A1_PAID_ORDER_SELECTION_ORDER,
   })
@@ -301,19 +305,6 @@ async function computePreview(): Promise<DailyBatchPreview> {
     a1RunIds.push(...unpaid.orderedIds.filter((id) => !a1RunIds.includes(id)).slice(0, batchLimit - a1RunIds.length))
   }
 
-  const a1 = {
-    orderCount: a1Orders.length,
-    // Gift cards sold are money owed, not revenue to defer.
-    totalRevenue: round2(a1Orders.reduce((s, o) => s + (Number(o.totalBase) - Number(o.taxBase)) - (o.lines ?? []).reduce((cards, line) => cards + Number(line.totalBase), 0), 0)),
-    // Set only when the unpaid-invoice deferrals could not be read; the paid orders listed are unaffected.
-    invoiceBasisError,
-    orders: a1Orders.slice(0, 200).map((o) => ({
-      id: o.id,
-      displayOrderNumber: getSalesOrderReference(o),
-      amount: round2(Number(o.totalBase)),
-    })),
-  }
-
   // Everything below walks the run's own steps in its own order, so that an order or shipment one step hands to the
   // next is listed: the direct cost pass of Group B, A1, A2, the release records, then the ordinary Group B pass.
   const bBatchLimit = batchLimit
@@ -322,8 +313,29 @@ async function computePreview(): Promise<DailyBatchPreview> {
   // ACC-H12: shipments of orders not deferred yet that left before payment are costed first, straight out of Inventory.
   const direct = await previewDirectCostPass(bBatchLimit, bSettings)
 
-  // The orders A1 defers on this run, and what it stores for each.
-  const deferrals = await previewA1Deferrals(a1RunIds, direct.journaled)
+  // What A1 does with each order listed: the amount it defers, or held back until its pre-payment shipment is costed.
+  const a1Plan = await previewA1Deferrals(a1Orders.map((order) => order.id), direct.journaled)
+  const a1Deferred = a1Orders.filter((order) => a1Plan.deferrals.has(order.id))
+  const deferrals = new Map(a1RunIds.flatMap((id) => {
+    const deferral = a1Plan.deferrals.get(id)
+    return deferral ? [[id, deferral.storedAmount] as const] : []
+  }))
+  const a1Refusals = a1Orders.filter((order) => a1Plan.held.has(order.id)).map((order) => (
+    `Order ${getSalesOrderReference(order)}: a shipment that left before payment has no journaled cost yet, so the run will not defer this order's revenue until it has.`
+  ))
+
+  const a1 = {
+    orderCount: a1Deferred.length,
+    // What the run's revenue deferral journal moves: net of tax and gift cards, less what already shipped before payment.
+    totalRevenue: round2(a1Deferred.reduce((sum, order) => sum + a1Plan.deferrals.get(order.id)!.grossAmount, 0)),
+    // Set only when the unpaid-invoice deferrals could not be read; the paid orders listed are unaffected.
+    invoiceBasisError,
+    orders: a1Deferred.slice(0, 200).map((order) => ({
+      id: order.id,
+      displayOrderNumber: getSalesOrderReference(order),
+      amount: round2(a1Plan.deferrals.get(order.id)!.grossAmount),
+    })),
+  }
 
   // --- A2: orders with deferred revenue, now allocated, awaiting
   //     inventory reclassification ---
@@ -390,16 +402,32 @@ async function computePreview(): Promise<DailyBatchPreview> {
 
   // An order whose shipments fall in two passes is warned about once.
   const warnings = [...new Set([...direct.warnings, ...paid.warnings])]
-  const refusals = [...direct.refusals, ...a2Run.refusals, ...paid.refusals]
+  const refusals = [...direct.refusals, ...a1Refusals, ...a2Run.refusals, ...paid.refusals]
+  const runBlocked = describeRunBlocks(bSettings)
   return {
     generatedAt: new Date().toISOString(),
     cachedFor: 0,
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(refusals.length > 0 ? { refusals } : {}),
+    ...(runBlocked.length > 0 ? { runBlocked } : {}),
     groupA1: a1,
     groupA2: a2,
     groupB: b,
   }
+}
+
+/**
+ * Why the next run would post nothing at all. Read from the stored settings only: the run first re-reads the books lock
+ * date from Xero, which the preview never calls, so a lock moved since the last run is not seen here.
+ */
+function describeRunBlocks(settings: Awaited<ReturnType<typeof getXeroSettings>>): string[] {
+  const blocks: string[] = []
+  if (settings.xero_sync_enabled !== 'true') blocks.push('Xero sync is switched off.')
+  const lockDate = parseBatchDay(settings.xero_books_lock_date)
+  if (lockBlocksRun({ today: businessDateYmd(new Date()), lockDate })) {
+    blocks.push(`The Xero books were locked up to ${lockDate} when last read, which is today or later.`)
+  }
+  return blocks
 }
 
 /**
@@ -482,28 +510,26 @@ async function previewGroupBPasses(input: {
   return { shipments, results, warnings, refusals }
 }
 
-/** What A1 stores for each order it defers on this run, in the order it takes them. */
-async function previewA1Deferrals(runIds: string[], journaled: Map<string, number>): Promise<Map<string, number>> {
-  if (runIds.length === 0) return new Map()
-  const rows = await db.salesOrder.findMany({ where: { id: { in: runIds } }, select: A1_ORDER_SELECT })
-  const byId = new Map(rows.map((row) => [row.id, row]))
-  const deferrals = new Map<string, number>()
-  for (const id of runIds) {
-    const row = byId.get(id)
-    if (!row) continue
-    const order = {
-      ...row,
-      shipments: row.shipments.map((shipment) => (
-        journaled.has(shipment.id)
-          ? { ...shipment, cogsRelievedFromInventoryAt: new Date(), revenueRecognizedAmount: new Prisma.Decimal(journaled.get(shipment.id)!) }
-          : shipment
-      )),
+/** What A1 does with each of these orders: the figures it defers, or held back (the run's own tests, in its order). */
+async function previewA1Deferrals(ids: string[], journaled: Map<string, number>) {
+  const deferrals = new Map<string, { storedAmount: number; grossAmount: number }>()
+  const held = new Set<string>()
+  for (const chunk of chunkOrderIds(ids)) {
+    for (const row of await db.salesOrder.findMany({ where: { id: { in: chunk } }, select: A1_ORDER_SELECT })) {
+      const order = {
+        ...row,
+        shipments: row.shipments.map((shipment) => (
+          journaled.has(shipment.id)
+            ? { ...shipment, cogsRelievedFromInventoryAt: new Date(), revenueRecognizedAmount: new Prisma.Decimal(journaled.get(shipment.id)!) }
+            : shipment
+        )),
+      }
+      // Held back until its pre-payment shipment is costed. An unpaid order is here only for the invoice basis.
+      if (a1AwaitsDirectCost(order, !order.paidAt)) held.add(order.id)
+      else deferrals.set(order.id, a1DeferralFor(order))
     }
-    // Held back until its pre-payment shipment is costed. An unpaid order is here only for the invoice basis.
-    if (a1AwaitsDirectCost(order, !order.paidAt)) continue
-    deferrals.set(id, a1DeferralFor(order).storedAmount)
   }
-  return deferrals
+  return { deferrals, held }
 }
 
 /**
@@ -546,7 +572,8 @@ async function previewGroupA2(newlyDeferredIds: string[], journaled: Map<string,
     const waiting = newlyDeferredIds.filter((id) => !refused.has(id) && !acceptedIds.includes(id))
     const fresh = backlog.length <= passLimit && waiting.length > 0
       ? await db.salesOrder.findMany({
-          where: { id: { in: waiting }, status: A2_ELIGIBLE_ORDER.status, refundStatus: A2_ELIGIBLE_ORDER.refundStatus, inventoryAllocatedDate: null },
+          // The run has stamped their deferral date by then; the preview cannot, so that one test is left out.
+          where: { ...A2_ELIGIBLE_ORDER, revenueDeferredDate: undefined, id: { in: waiting } },
           select,
         })
       : []
@@ -758,11 +785,6 @@ async function previewGroupBPass(
   for (const [orderId, orderShipments] of bShipmentsByOrder) {
     const firstShipment = orderShipments[0]
     const order = firstShipment.order
-    // Mirrors the cron: an order with a negative cost basis on a shipment is refused as a whole.
-    if (negativeBasisEntries(orderShipments.flatMap((shipment) => shipment.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot)))).length > 0) {
-      refusals.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: a shipment has a negative cost basis, so the run will not journal this order's shipments until the basis is corrected.`)
-      continue
-    }
     // ACC-H12: an order not deferred yet is sized from the figure A1 will store. As the run: one whose full refund cleared the
     // mark is never deferred again, so its base is nothing. (The preview lists every direct-cost shipment at no revenue anyway.)
     const deferredBase = mode === 'direct'
@@ -815,17 +837,24 @@ async function previewGroupBPass(
       warnings.push(describeHeldOutAssertedUnearned(getSalesOrderReference({ id: orderId, ...order }), bHeldOutAsserted))
       continue
     }
-    // The run costs these from the allocation rows, and skips the whole order when their layers do not cover a line.
-    const legacyCosts = new Map<string, Decimal>()
+    // Each shipment's cost as the run takes it: what it carries, or the allocation rows. One refusal skips the whole order.
+    const shipmentCogs = new Map<string, Decimal>()
+    const costOrder = { orderId, orderRef: getSalesOrderReference({ id: orderId, ...order }) }
     try {
-      for (const shipment of orderShipments.filter(needsLegacyCost)) {
+      for (const shipment of orderShipments) {
+        const recorded = precomputedShipmentCost(shipment)
+        assertPrecomputedShipmentCostPostable(costOrder, shipment, recorded)
+        if (!needsLegacyCost(shipment)) {
+          shipmentCogs.set(shipment.id, recorded.cogs)
+          continue
+        }
         const entries = takeLegacyShipmentCost(shipment, legacy.allocations, legacy.availability)
         if (negativeBasisEntries(entries).length > 0) throw new Error('its allocated cost layers have a negative cost basis')
-        legacyCosts.set(shipment.id, roundQuantity(sumCostLayerSnapshot(entries), 2))
+        shipmentCogs.set(shipment.id, roundQuantity(sumCostLayerSnapshot(entries), 2))
         legacyCostLines.push({ costLayerSnapshot: entries })
       }
     } catch (error) {
-      refusals.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: the run cannot cost its shipments, so it will not journal them until this is corrected (${error instanceof Error ? error.message : String(error)}).`)
+      refusals.push(describeCostRefusal(costOrder.orderRef, error))
       continue
     }
     const remainingDeferred = round2(Math.max(0, deferredBase - recognizedPreviously - postedUnearnedReversal - Number(order.revenueDeferralUnwoundAmount ?? 0)))
@@ -892,11 +921,7 @@ async function previewGroupBPass(
       })
       runningRevenue += revenueProportion
 
-      const snapshotCogs = shipment.lines.reduce((sum, line) => (
-        addMoney(sum, sumCostLayerSnapshot(parseCostLayerSnapshot(line.costLayerSnapshot)))
-      ), toDecimal(0))
-      const cogs = legacyCosts.get(shipment.id)
-        ?? (snapshotCogs.gt(0) ? snapshotCogs : toDecimal(shipment.cogsBatchAmount ?? 0))
+      const cogs = shipmentCogs.get(shipment.id)!
 
       bShipmentResults.set(shipment.id, { revenue: revenueProportion, cogs })
     }
@@ -907,8 +932,21 @@ async function previewGroupBPass(
 
 /** No line snapshot and no batch amount: the run takes the cost from the order's allocation rows. */
 function needsLegacyCost(shipment: PreviewShipmentRow): boolean {
-  return !shipment.lines.some((line) => parseCostLayerSnapshot(line.costLayerSnapshot).length > 0)
-    && toDecimal(shipment.cogsBatchAmount ?? 0).lte(0)
+  const recorded = precomputedShipmentCost(shipment)
+  return !recorded.hasPrecomputedSnapshots && recorded.cogs.lte(0)
+}
+
+/** The preview's sentence for an order the run cannot cost. */
+function describeCostRefusal(orderRef: string, error: unknown): string {
+  if (error instanceof NegativeCostBasisRefusal) {
+    return `Order ${orderRef}: a shipment has a negative cost basis, so the run will not journal this order's shipments until the basis is corrected.`
+  }
+  const reason = error instanceof ShipmentCostRecordRefusal
+    ? (error.reason === 'incomplete'
+      ? 'a shipment line has no recorded cost while other lines do'
+      : 'the cost recorded on a shipment differs from the cost on its lines')
+    : error instanceof Error ? error.message : String(error)
+  return `Order ${orderRef}: the run cannot cost its shipments, so it will not journal them until this is corrected (${reason}).`
 }
 
 /** The allocation rows those shipments are costed from, read as the run reads them. Read only. */

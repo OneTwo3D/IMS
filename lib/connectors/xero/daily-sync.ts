@@ -2134,6 +2134,48 @@ function refuseNegativeBasisShipmentCogs(
   )
 }
 
+/** What Group B posts as a shipment's cost from what the shipment already carries, before any allocation fallback. Shared with the preview. */
+export function precomputedShipmentCost(shipment: {
+  cogsBatchAmount: Prisma.Decimal | number | null
+  lines: Array<{ costLayerSnapshot: unknown }>
+}): { lineEntries: CostLayerSnapshotEntry[][]; hasPrecomputedSnapshots: boolean; cogs: Decimal } {
+  const lineEntries = shipment.lines.map((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
+  const hasPrecomputedSnapshots = lineEntries.some((entries) => entries.length > 0)
+  const cogs = hasPrecomputedSnapshots
+    ? roundQuantity(lineEntries.reduce((sum, entries) => addMoney(sum, sumCostLayerSnapshot(entries)), toDecimal(0)), 2)
+    : toDecimal(shipment.cogsBatchAmount ?? 0)
+  return { lineEntries, hasPrecomputedSnapshots, cogs }
+}
+
+/** A recorded cost Group B will not post because it is incomplete or disagrees with the shipment's batch amount. */
+export class ShipmentCostRecordRefusal extends Error {
+  constructor(message: string, readonly reason: 'incomplete' | 'mismatch') {
+    super(message)
+    this.name = 'ShipmentCostRecordRefusal'
+  }
+}
+
+/** Group B's refusals of a shipment that carries cost snapshots, in the order it applies them. Shared with the preview. */
+export function assertPrecomputedShipmentCostPostable(
+  order: { orderId: string; orderRef: string },
+  shipment: { id: string; cogsBatchAmount: Prisma.Decimal | number | null; lines: Array<{ qty: Prisma.Decimal | number }> },
+  cost: ReturnType<typeof precomputedShipmentCost>,
+): void {
+  if (!cost.hasPrecomputedSnapshots) return
+  refuseNegativeBasisShipmentCogs(order, shipment.id, cost.lineEntries.flat())
+  const missingSnapshotLines = shipment.lines.filter((line, lineIndex) => (
+    Number(line.qty) > 0 && cost.lineEntries[lineIndex].length === 0
+  ))
+  if (missingSnapshotLines.length > 0) {
+    throw new ShipmentCostRecordRefusal(`Incomplete precomputed FIFO snapshots for shipment ${shipment.id}`, 'incomplete')
+  }
+  const cogsBatchAmount = Number(shipment.cogsBatchAmount ?? 0)
+  const precomputedCogsNumber = cost.cogs.toNumber()
+  if (cogsBatchAmount > 0 && Math.abs(round2(cogsBatchAmount) - precomputedCogsNumber) > 0.01) {
+    throw new ShipmentCostRecordRefusal(`Precomputed COGS mismatch for shipment ${shipment.id}: batch ${round2(cogsBatchAmount).toFixed(2)} != snapshots ${precomputedCogsNumber.toFixed(2)}`, 'mismatch')
+  }
+}
+
 /** The lock reaches today, so a group stages nothing this run: say so, actionably, in the activity log. */
 async function reportLockBlocksRun(group: 'A1' | 'A2' | 'B' | 'GR/IR', lockDate: string | null): Promise<void> {
   if (!lockDate) return
@@ -3151,19 +3193,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           // COGS: prefer immutable shipment-line snapshots when present.
           // This ensures retrospective landed-cost updates flow through
           // stored shipment COGS without re-consuming inventory.
-          const shipmentSnapshotsForLines = shipment.lines.map((line) => (
-            parseCostLayerSnapshot(line.costLayerSnapshot)
-          ))
-          const hasPrecomputedSnapshots = shipmentSnapshotsForLines.some((entries) => entries.length > 0)
-          const precomputedCogs = hasPrecomputedSnapshots
-            ? roundQuantity(
-                shipmentSnapshotsForLines.reduce(
-                  (sum, entries) => addMoney(sum, sumCostLayerSnapshot(entries)),
-                  toDecimal(0),
-                ),
-                2,
-              )
-            : toDecimal(shipment.cogsBatchAmount ?? 0)
+          const recordedCost = precomputedShipmentCost(shipment)
+          const { lineEntries: shipmentSnapshotsForLines, hasPrecomputedSnapshots, cogs: precomputedCogs } = recordedCost
           const precomputedCogsNumber = precomputedCogs.toNumber()
           if (shipment.order.revenueDeferredDate !== null) {
             const basis = a2PostedBasisForShipment({
@@ -3175,19 +3206,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             if (parseLateCostShares(shipment.lateCostShares).length > 0) a2BasisByShipmentId.set(shipment.id, basis)
           }
           // o3d-sidy: before anything is accumulated, so a refusal leaves nothing behind.
-          if (hasPrecomputedSnapshots) refuseNegativeBasisShipmentCogs(negativeBasisOrder, shipment.id, shipmentSnapshotsForLines.flat())
-          if (hasPrecomputedSnapshots) {
-            const missingSnapshotLines = shipment.lines.filter((line, lineIndex) => (
-              Number(line.qty) > 0 && shipmentSnapshotsForLines[lineIndex].length === 0
-            ))
-            if (missingSnapshotLines.length > 0) {
-              throw new Error(`Incomplete precomputed FIFO snapshots for shipment ${shipment.id}`)
-            }
-            const cogsBatchAmount = Number(shipment.cogsBatchAmount ?? 0)
-            if (cogsBatchAmount > 0 && Math.abs(round2(cogsBatchAmount) - precomputedCogsNumber) > 0.01) {
-              throw new Error(`Precomputed COGS mismatch for shipment ${shipment.id}: batch ${round2(cogsBatchAmount).toFixed(2)} != snapshots ${precomputedCogsNumber.toFixed(2)}`)
-            }
-          }
+          assertPrecomputedShipmentCostPostable(negativeBasisOrder, shipment, recordedCost)
 
           // If no pre-computed COGS and no snapshots, fall back to the
           // legacy allocation-based consumption path for backward compat.

@@ -25,6 +25,25 @@ export function DailyBatchPreviewWarnings({ warnings }: { warnings?: readonly st
   )
 }
 
+/** The next run posts nothing at all: the figures below are what waits for it. */
+export function DailyBatchPreviewRunBlocked({ reasons }: { reasons?: readonly string[] }) {
+  if (!reasons || reasons.length === 0) return null
+  return (
+    <div
+      role="alert"
+      data-testid="daily-batch-preview-run-blocked"
+      className="mb-3 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
+    >
+      <p className="font-medium">The next run will post nothing. The figures below are waiting, not about to post.</p>
+      <ul className="mt-1 list-disc space-y-1 pl-4">
+        {reasons.map((reason) => (
+          <li key={reason}>{reason}</li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 /** The orders the next run will refuse: they are left out of the figures, and each line says why. */
 export function DailyBatchPreviewRefusals({ refusals }: { refusals?: readonly string[] }) {
   if (!refusals || refusals.length === 0) return null

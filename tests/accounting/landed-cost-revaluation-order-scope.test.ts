@@ -162,14 +162,39 @@ test('o3d-zpa7: the chain that makes the race unreachable is pinned in every reg
       src.includes('{ AND: [groupBShipmentWhere(mode), { id: { notIn:') && src.includes(': groupBShipmentWhere(mode),'),
       `${connector} Group B must still select through the shared clause (o3d-zpa7 / o3d-c08y)`,
     )
-    assert.ok(
-      !src.includes("shipmentJournalDate: null, order: {"),
-      `${connector} Group B must not carry its own inlined selection clause — one clause, one place, or the `
-      + 'batches can drift apart again (o3d-c08y)',
-    )
     checked += 1
   }
   assert.equal(checked, connectors.length, `every registered connector was checked: ${JSON.stringify(connectors)}`)
+})
+
+/** A Group B selection written out again instead of read from the shared module. */
+const INLINED_GROUP_B_CLAUSE = /shipmentJournalDate: null,\s*order: \{/
+
+test('o3d-trgmx: no live reader carries its own copy of the Group B selection clause, the preview included', () => {
+  const owner = 'lib/domain/accounting/daily-batch-group-b-lock.ts'
+  const flat = (path: string) => readFileSync(join(process.cwd(), path), 'utf8').replace(/\s+/g, ' ')
+  const scanned: string[] = []
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(join(process.cwd(), dir), { withFileTypes: true })) {
+      const path = `${dir}/${entry.name}`
+      if (entry.isDirectory()) {
+        if (path !== 'app/generated') walk(path)
+      } else if (/\.tsx?$/.test(entry.name) && path !== owner) {
+        scanned.push(path)
+      }
+    }
+  }
+  for (const root of ['app', 'lib']) walk(root)
+
+  // Not vacuous: the clause the scan looks for is the one the owner writes, the copy the preview used to carry matches
+  // it, and the files that read the selection are among those scanned and read it from the owner.
+  assert.match(flat(owner), INLINED_GROUP_B_CLAUSE)
+  assert.match('where: { status: \'SHIPPED\', shipmentJournalDate: null, order: { revenueDeferredDate: { not: null } } }', INLINED_GROUP_B_CLAUSE)
+  for (const reader of ['app/actions/xero-daily-batch.ts', 'lib/connectors/xero/daily-sync.ts']) {
+    assert.ok(scanned.includes(reader), `${reader} is scanned`)
+    assert.match(flat(reader), /groupBShipmentWhere\(/, `${reader} selects through the shared clause`)
+  }
+  assert.deepEqual(scanned.filter((path) => INLINED_GROUP_B_CLAUSE.test(flat(path))), [])
 })
 
 test('o3d-zpa7: only Group B writes shipmentJournalDate, so the chain has no side entrance', () => {
