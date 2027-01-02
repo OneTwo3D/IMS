@@ -31,7 +31,7 @@ import {
   seamRegistryExports,
   seamWmsTypesExports,
 } from './helpers/fictitious-wms-connector.ts'
-import { mountClientComponent } from './fixtures/render-client-component.ts'
+import { confirmDialog, mountClientComponent } from './fixtures/render-client-component.ts'
 import * as realTypes from '../lib/connectors/wms/types.ts'
 import * as realSettingsStore from '../lib/settings-store.ts'
 
@@ -331,6 +331,8 @@ test('seam/plugin-state: the shipped connector’s switch still works and is tol
   switches.find((s) => s.label === 'mintsoft')!.onCheckedChange(false)
   const rendered = mounted.render()
   await mounted.click(rendered.controls.find((control) => /Save/i.test(control.label)))
+  // Switching off is confirmed first.
+  await confirmDialog(mounted)
   const payload = settingsSaves[0] as Record<string, boolean>
   assert.equal(payload.mintsoft, false)
   assert.equal(payload[ACME_WMS_ID], false)

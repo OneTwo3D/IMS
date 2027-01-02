@@ -1149,6 +1149,8 @@ CurrencyRate sent on Invoice / Bill / CreditNote API call
 
 ### Payment matching (Sync > Payment matching)
 
+**Process Pending Now** on the Xero sync log, switching this page to **Live**, and cancelling orphaned rows on the Integrations page each ask before they act. Cancelled rows are discarded for good.
+
 A customer receipt IMS holds but Xero does not (a manual payment recorded after the invoice posted, a receipt of a payment method that had no bank account mapped at the time, a foreign-currency receipt refused for a missing rate) used to stay unregistered until someone noticed the unsettled badge. The **payment matching pass** looks for these on every FX-rates cron run (up to 50 per run) and matches each one to the open Xero invoice of its order, **by payment method and currency**, using the same *Payment Account Mapping* as every other payment. It is a sweep, not an event, and it adds no second way of posting: a live registration goes through the same path as Add payment and the receipt sweep above.
 
 **The mode** is set on the Sync > Payment matching page (administrators only) and is **off by default**:

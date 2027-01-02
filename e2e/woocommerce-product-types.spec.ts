@@ -51,6 +51,7 @@ async function runStockPush(page: Page) {
   await openWooCommerceConnector(page)
   await page.getByRole('button', { name: 'Products' }).click()
   await page.getByRole('button', { name: /push stock now/i }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Push stock' }).click()
 
   const syncResult = page.getByTestId('sync-result')
   await expect.poll(() => (

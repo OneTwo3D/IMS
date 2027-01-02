@@ -77,6 +77,7 @@ test.describe('@external @wc WooCommerce integration', () => {
     const syncButton = page.getByRole('button', { name: /sync products now/i })
     await expect(syncButton).toBeVisible()
     await syncButton.click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Sync products' }).click()
 
     await expect(page.getByText(/products sync completed:/i)).toBeVisible({ timeout: 60000 })
 
@@ -119,6 +120,7 @@ test.describe('@external @wc WooCommerce integration', () => {
     const syncProductsButton = page.getByRole('button', { name: /sync products now/i })
     await page.getByRole('button', { name: 'Products' }).click()
     await syncProductsButton.click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Sync products' }).click()
     await expect(page.getByText(/products sync completed:/i)).toBeVisible({ timeout: 120000 })
 
     const productRow = psql(`select p.id || '|' || p.sku || '|' || coalesce(p."externalProductId"::text, '')

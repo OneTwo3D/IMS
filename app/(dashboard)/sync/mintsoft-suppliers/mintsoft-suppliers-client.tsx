@@ -4,6 +4,7 @@ import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import {
   confirmMintsoftSupplierMapping,
   createMintsoftSupplierFromIms,
@@ -48,10 +49,38 @@ export function MintsoftSuppliersClient({ screen }: { screen: SupplierMappingScr
     })
   }
 
+  const { ask, dialog } = useConfirmAction()
+
+  function confirmUnmap(row: SupplierMappingRow) {
+    ask({
+      title: `Unmap ${row.name}?`,
+      description: <p>IMS forgets which Mintsoft supplier {row.name} is, so that supplier is not sent on ASNs until it is mapped again. Nothing changes in Mintsoft.</p>,
+      confirmLabel: 'Unmap',
+      destructive: true,
+      run: () => run(() => unmapMintsoftSupplier(row.supplierId)),
+    })
+  }
+
+  // With creating switched off the button only records the choice, so there is nothing to confirm.
+  function confirmCreate(row: SupplierMappingRow, createAnyway?: { reason: string }) {
+    const create = () => run(() => createMintsoftSupplierFromIms(createAnyway ? { supplierId: row.supplierId, createAnyway } : { supplierId: row.supplierId }), row.supplierId)
+    if (!screen.createEnabled) {
+      create()
+      return
+    }
+    ask({
+      title: `Create ${row.name} in Mintsoft?`,
+      description: <p>A new supplier is created in Mintsoft from the IMS record of {row.name}. IMS cannot delete it from Mintsoft afterwards.</p>,
+      confirmLabel: 'Create in Mintsoft',
+      run: create,
+    })
+  }
+
   const rows = filter === 'needs' ? screen.rows.filter((row) => row.state !== 'MAPPED' || row.mappedMissing) : screen.rows
 
   return (
     <div className="space-y-4">
+      {dialog}
       {notice && (
         <div role="status" className={`rounded border p-2 text-sm ${notice.kind === 'error' ? 'border-destructive text-destructive' : 'border-border'}`}>{notice.text}</div>
       )}
@@ -112,7 +141,7 @@ export function MintsoftSuppliersClient({ screen }: { screen: SupplierMappingScr
                 </div>
               </div>
               {(row.state === 'MAPPED' || row.state === 'CREATE_PENDING') && (
-                <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => run(() => unmapMintsoftSupplier(row.supplierId))}>Unmap</Button>
+                <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => confirmUnmap(row)}>Unmap</Button>
               )}
             </div>
 
@@ -190,7 +219,7 @@ export function MintsoftSuppliersClient({ screen }: { screen: SupplierMappingScr
                       size="sm"
                       variant="outline"
                       disabled={pending}
-                      onClick={() => run(() => createMintsoftSupplierFromIms({ supplierId: row.supplierId }), row.supplierId)}
+                      onClick={() => confirmCreate(row)}
                     >{row.state === 'CREATE_PENDING' ? 'Send create now' : 'Create in Mintsoft'}</Button>
                   )}
                 </div>
@@ -206,7 +235,7 @@ export function MintsoftSuppliersClient({ screen }: { screen: SupplierMappingScr
                         onChange={(event) => setSimilar((current) => ({ ...current, [row.supplierId]: { duplicates: current[row.supplierId]?.duplicates ?? [], reason: event.target.value } }))}
                       />
                       <Button type="button" size="sm" variant="outline" disabled={pending}
-                        onClick={() => run(() => createMintsoftSupplierFromIms({ supplierId: row.supplierId, createAnyway: { reason: similar[row.supplierId]?.reason ?? '' } }), row.supplierId)}
+                        onClick={() => confirmCreate(row, { reason: similar[row.supplierId]?.reason ?? '' })}
                       >Create anyway</Button>
                     </div>
                   </div>

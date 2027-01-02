@@ -7,6 +7,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { RefreshCw, Loader2, Link2, Link2Off, ArrowUpFromLine, CheckCircle2, Plus, Trash2, AlertTriangle, Receipt, RotateCcw, ChevronLeft, ChevronRight, ChevronDown, Undo2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -461,6 +462,17 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
     })
   }
 
+  const { ask, dialog } = useConfirmAction()
+
+  function confirmManualSync() {
+    ask({
+      title: 'Process pending entries now?',
+      description: <p>Every queued entry that is due is posted to {connectorLabel} now.</p>,
+      confirmLabel: 'Process now',
+      run: handleManualSync,
+    })
+  }
+
   function handleManualSync() {
     setSyncMsg(null)
     startTransition(async () => {
@@ -550,6 +562,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
   return (
     <div className={`space-y-4 ${showSaveBar ? 'pb-20' : ''}`}>
       {stepUpDialog}
+      {dialog}
       {/* Tab bar */}
       <div className="flex gap-1 border-b border-border">
         {XERO_TABS.map((t) => (
@@ -1242,7 +1255,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                     Retry All Failed…
                   </Button>
                 )}
-                <Button size="sm" variant="outline" onClick={handleManualSync} disabled={isPending || !connected || s[syncEnabledKey] !== 'true'}>
+                <Button size="sm" variant="outline" onClick={confirmManualSync} disabled={isPending || !connected || s[syncEnabledKey] !== 'true'}>
                   {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <ArrowUpFromLine className="h-3 w-3 mr-1" />}
                   Process Pending Now
                 </Button>

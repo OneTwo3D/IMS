@@ -4,6 +4,7 @@ import { useState, useTransition } from 'react'
 import { Check, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import { saveIntegrationPluginState } from '@/app/actions/settings'
 import { resolvePluginSelectionSaveView } from '@/lib/domain/integrations/plugin-save-outcome'
 import type { IntegrationPluginDescriptor } from '@/lib/domain/integrations/plugin-catalog'
@@ -52,8 +53,33 @@ export function IntegrationPluginsSettings({ plugins }: Props) {
   /** Saved, but the scheduler is behind. Not an error — see handleSave. */
   const [schedulerWarning, setSchedulerWarning] = useState('')
 
+  const { ask, dialog } = useConfirmAction()
+
   function setPlugin(id: IntegrationPluginId, value: boolean) {
     setSelection((current) => ({ ...current, [id]: value }))
+  }
+
+  /** Switching a plugin off stops work that runs by itself, so the save says what stops and asks first. */
+  function handleSaveClick() {
+    const switchedOff = plugins.filter((plugin) => plugin.enabled && !selection[plugin.id])
+    if (switchedOff.length === 0) {
+      handleSave()
+      return
+    }
+    ask({
+      title: switchedOff.length === 1 ? `Switch off the ${switchedOff[0].label}?` : `Switch off ${switchedOff.length} plugins?`,
+      description: switchedOff.map((plugin) => (
+        <div key={plugin.id} className="space-y-1">
+          {switchedOff.length > 1 ? <p className="font-medium">{plugin.label}</p> : null}
+          <ul className="list-disc space-y-1 pl-4">
+            {plugin.switchOffConsequences.map((sentence) => <li key={sentence}>{sentence}</li>)}
+          </ul>
+        </div>
+      )),
+      confirmLabel: 'Switch off and save',
+      destructive: true,
+      run: handleSave,
+    })
   }
 
   function handleSave() {
@@ -109,6 +135,7 @@ export function IntegrationPluginsSettings({ plugins }: Props) {
 
   return (
     <div className="space-y-5">
+      {dialog}
       {/* An UNAVAILABLE plugin only reaches this list while it is switched ON (see the catalogue),
           and the only move it may make is off: `value && plugin.available` cannot turn one on, so
           the screen cannot ask for a write the server would refuse. */}
@@ -127,7 +154,7 @@ export function IntegrationPluginsSettings({ plugins }: Props) {
       ))}
 
       <div className="flex items-center gap-2 pt-2 border-t">
-        <Button size="sm" onClick={handleSave} disabled={isPending}>
+        <Button size="sm" onClick={handleSaveClick} disabled={isPending}>
           {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
           Save &amp; Apply
         </Button>

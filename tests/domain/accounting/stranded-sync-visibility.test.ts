@@ -4,7 +4,7 @@ import test from 'node:test'
 import type { ConnectorOrphanSummary } from '@/lib/domain/accounting/connector-orphans'
 import {
   resolveConnectorOrphanBannerState,
-  shouldRedirectFromSyncPage,
+  hasNothingToShowOnSyncPage,
 } from '@/lib/domain/accounting/stranded-sync-visibility'
 
 // o3d-osl8 item 1 — the VISIBILITY rules, tested as pure functions.
@@ -20,17 +20,17 @@ import {
 // other.
 
 // ---------------------------------------------------------------------------
-// shouldRedirectFromSyncPage
+// hasNothingToShowOnSyncPage
 // ---------------------------------------------------------------------------
 
 const NO_STRANDED = { strandedRowsExist: false, strandedRowsUnknown: false }
 
-test('with an integration enabled the page never redirects, whatever the stranded state', () => {
+test('with an integration enabled the page never shows the empty state, whatever the stranded state', () => {
   for (const hasSyncPermission of [true, false]) {
     for (const strandedRowsExist of [true, false]) {
       for (const strandedRowsUnknown of [true, false]) {
         assert.equal(
-          shouldRedirectFromSyncPage({
+          hasNothingToShowOnSyncPage({
             anyIntegrationPluginEnabled: true,
             hasSyncPermission,
             strandedRowsExist,
@@ -43,9 +43,9 @@ test('with an integration enabled the page never redirects, whatever the strande
   }
 })
 
-test('no plugins and nothing stranded still redirects — the redirect is not weakened generally', () => {
+test('no plugins and nothing stranded still shows the empty state — it is not suppressed generally', () => {
   assert.equal(
-    shouldRedirectFromSyncPage({ anyIntegrationPluginEnabled: false, hasSyncPermission: true, ...NO_STRANDED }),
+    hasNothingToShowOnSyncPage({ anyIntegrationPluginEnabled: false, hasSyncPermission: true, ...NO_STRANDED }),
     true,
   )
 })
@@ -53,11 +53,11 @@ test('no plugins and nothing stranded still redirects — the redirect is not we
 test('no plugins but stranded rows exist: the page RENDERS — the retired connector case', () => {
   // The bug this closes: when the retired accounting connector was the last enabled plugin,
   // activeConnector is null and by this feature's own rule EVERY unresolved accounting row is
-  // stranded — yet the only page that can show them redirected away first. The action-level
+  // stranded — yet the only page that can show them left the page first. The action-level
   // "with no accounting connector enabled, every unresolved row is stranded" test passed while
   // the operator could never reach the result.
   assert.equal(
-    shouldRedirectFromSyncPage({
+    hasNothingToShowOnSyncPage({
       anyIntegrationPluginEnabled: false,
       hasSyncPermission: true,
       strandedRowsExist: true,
@@ -67,31 +67,31 @@ test('no plugins but stranded rows exist: the page RENDERS — the retired conne
   )
 })
 
-test('a role without `sync` redirects exactly as before, even when rows exist', () => {
+test('a role without `sync` gets the empty state, even when rows exist', () => {
   // It never reads them, so strandedRowsExist is false for such a session by construction; the
   // permission is asserted directly too, so no future caller can pass rows in for a role that
   // must not see them and thereby keep the page open.
   assert.equal(
-    shouldRedirectFromSyncPage({ anyIntegrationPluginEnabled: false, hasSyncPermission: false, ...NO_STRANDED }),
+    hasNothingToShowOnSyncPage({ anyIntegrationPluginEnabled: false, hasSyncPermission: false, ...NO_STRANDED }),
     true,
   )
   assert.equal(
-    shouldRedirectFromSyncPage({
+    hasNothingToShowOnSyncPage({
       anyIntegrationPluginEnabled: false,
       hasSyncPermission: false,
       strandedRowsExist: true,
       strandedRowsUnknown: true,
     }),
     true,
-    'no `sync` permission redirects regardless of what is passed for the rows',
+    'no `sync` permission gets the empty state regardless of what is passed for the rows',
   )
 })
 
-test('a FAILED stranded read does not redirect — failure is not "there are none"', () => {
+test('a FAILED stranded read does not show the empty state — failure is not "there are none"', () => {
   // Redirecting here would make an unreadable database indistinguishable from an empty one, and
   // the operator would be bounced to the plugin settings with no indication anything went wrong.
   assert.equal(
-    shouldRedirectFromSyncPage({
+    hasNothingToShowOnSyncPage({
       anyIntegrationPluginEnabled: false,
       hasSyncPermission: true,
       strandedRowsExist: false,

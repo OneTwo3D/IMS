@@ -396,6 +396,7 @@ test.describe('WooCommerce stock-sync cache integrity', () => {
     const pushButton = page.getByRole('button', { name: /push stock now/i })
     await expect(pushButton).toBeVisible()
     await pushButton.click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Push stock' }).click()
   }
 
   test('preflight blocks stock push when cached externalProductId drifts and clears the mapping', async ({ page }) => {

@@ -61,6 +61,7 @@ test.describe('@external @wc WooCommerce existing-product stock push', () => {
 
       const syncProductsButton = page.getByRole('button', { name: /sync products now/i })
       await syncProductsButton.click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Sync products' }).click()
 
       const syncResult = page.getByTestId('sync-result')
       await expect(syncResult).toBeVisible({ timeout: 120000 })
@@ -106,6 +107,7 @@ test.describe('@external @wc WooCommerce existing-product stock push', () => {
       await openWooCommerceConnector(page)
       await page.getByRole('button', { name: 'Products' }).click()
       await page.getByRole('button', { name: /push stock now/i }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Push stock' }).click()
 
       await expect(syncResult).toBeVisible({ timeout: 120000 })
       await expect(syncResult).not.toHaveAttribute('data-sync-status', 'error')

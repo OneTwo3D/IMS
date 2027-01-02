@@ -5,6 +5,7 @@ import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 import { cancelOrphanedAccountingSyncRows } from '@/app/actions/accounting-sync'
 import type { ConnectorOrphanSummary } from '@/lib/domain/accounting/connector-orphans'
 import type { StrandedSyncRowsResult } from '@/lib/domain/accounting/stranded-sync-rows'
@@ -115,6 +116,7 @@ export function ConnectorOrphanBanner({
 }) {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
+  const { ask, dialog } = useConfirmAction()
   const [outcome, setOutcome] = useState<CancelOutcome | null>(null)
   /**
    * o3d-sref: rows the cancel could not retire, because their claim had already been taken and a
@@ -142,6 +144,16 @@ export function ConnectorOrphanBanner({
   // merely different — a stale payload arriving late must not count as a refresh.
   const newerRenderArrived = outcome?.kind === 'unknown'
     && observeServerRender({ current: serverRenderedAt, whenRequested: outcome.serverRenderedAtWhenRequested }).newerRenderArrived
+
+  function confirmCancel(count: number, connector?: string) {
+    ask({
+      title: connector ? `Cancel the ${connectorLabel(connector)} rows?` : 'Cancel all orphaned rows?',
+      description: <p>{count} queued accounting row(s) are permanently discarded and will not be sent to that connector, even if you switch it on again. A row whose sync is already in flight is not cancelled.</p>,
+      confirmLabel: 'Discard rows',
+      destructive: true,
+      run: () => handleCancel(connector),
+    })
+  }
 
   function handleCancel(connector?: string) {
     setOutcome(null)
@@ -207,6 +219,7 @@ export function ConnectorOrphanBanner({
 
   return (
     <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+      {dialog}
       <div className="flex gap-2">
         <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
         <div className="space-y-2">
@@ -225,7 +238,7 @@ export function ConnectorOrphanBanner({
               <li key={group.connector} className="flex items-center gap-2">
                 <span><span className="font-medium">{connectorLabel(group.connector)}</span>: {group.count} row(s)</span>
                 {canCancel && (
-                  <Button size="sm" variant="outline" className="h-6 text-xs" disabled={pending} onClick={() => handleCancel(group.connector)}>
+                  <Button size="sm" variant="outline" className="h-6 text-xs" disabled={pending} onClick={() => confirmCancel(group.count, group.connector)}>
                     {pending ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Cancel these'}
                   </Button>
                 )}
@@ -233,7 +246,7 @@ export function ConnectorOrphanBanner({
             ))}
           </ul>
           {canCancel && (summary?.orphanGroups.length ?? 0) > 1 && (
-            <Button size="sm" variant="outline" className="h-7 text-xs" disabled={pending} onClick={() => handleCancel()}>
+            <Button size="sm" variant="outline" className="h-7 text-xs" disabled={pending} onClick={() => confirmCancel(summary?.totalOrphans ?? 0)}>
               {pending ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Cancel all orphaned rows'}
             </Button>
           )}

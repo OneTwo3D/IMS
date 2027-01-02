@@ -37,6 +37,8 @@ export type IntegrationPluginDescriptor = {
   /** One line under the switch saying what enabling it turns on. */
   description: string
   enabled: boolean
+  /** What switching the plugin off does. The screen states these before it saves the switch. */
+  switchOffConsequences: readonly string[]
   /**
    * Whether this build OFFERS the plugin to operators. `false` only ever reaches this list for a
    * plugin that is somehow already on — see {@link listIntegrationPluginDescriptors}.
@@ -44,14 +46,34 @@ export type IntegrationPluginDescriptor = {
   available: boolean
 }
 
-const NON_WMS_PLUGIN_COPY: Record<NonWmsIntegrationPluginId, { label: string; description: string }> = {
+type PluginCopy = Pick<IntegrationPluginDescriptor, 'label' | 'description' | 'switchOffConsequences'>
+
+/** For a connector nobody has written switch-off sentences for yet. */
+const GENERIC_SWITCH_OFF_CONSEQUENCES: readonly string[] = [
+  'Its sync screens and scheduled jobs stop. Connection details and settings are kept.',
+]
+
+/** The `switchOffConsequences` sentences describe server behaviour: change them together with it. */
+const NON_WMS_PLUGIN_COPY: Record<NonWmsIntegrationPluginId, PluginCopy> = {
   woocommerce: {
     label: 'WooCommerce plugin',
     description: 'Enables the shopping connector, webhooks, sync UI, and WooCommerce-specific scheduler jobs.',
+    switchOffConsequences: [
+      'IMS stops importing orders and products from the store and stops pushing stock to it. The WooCommerce scheduled jobs are removed.',
+      'Webhooks the store sends meanwhile are accepted and saved. They are processed after you switch it on again.',
+      'Store updates for orders shipped, cancelled or put on hold meanwhile stay queued and are sent after you switch it on again. Product detail changes and part shipments are not queued.',
+      'Connection details and settings are kept. When you switch it on again, order import carries on from where it stopped and the next daily stock pass updates the store, if stock push is on.',
+    ],
   },
   xero: {
     label: 'Xero plugin',
     description: 'Enables the accounting connector, callback flow, sync UI, and accounting scheduler jobs backed by Xero.',
+    switchOffConsequences: [
+      'IMS stops sending to Xero and reading from it. The accounting scheduled jobs are removed and the accounting screens are hidden.',
+      'Entries already queued are kept and listed on Integrations as waiting for an inactive connector. Do not cancel them there if you will switch Xero on again.',
+      'Invoices, bills, credit notes and payments recorded in IMS meanwhile are not queued, and switching Xero on again does not send them all afterwards. Check that period in Xero.',
+      'The connection and account mapping are kept. When you switch it on again, queued entries are sent on the next sync, and the daily journals can include stock and sales from the time it was off.',
+    ],
   },
 }
 
@@ -157,10 +179,11 @@ export function listIntegrationPluginDescriptors(
     const enabled = state[id]
     if (!available && !enabled) return []
     if (isWmsConnectorId(id)) {
+      const def = wmsConnectorRegistry.findDef(id)
       // The connector's OWN registered name, so no screen spells a warehouse's name itself. An id
       // with no registration left (a build that dropped a connector) degrades to the id, which is
       // still something an operator can report.
-      const label = wmsConnectorRegistry.findDef(id)?.label ?? id
+      const label = def?.label ?? id
       return [{
         id,
         label: `${label} plugin`,
@@ -169,9 +192,10 @@ export function listIntegrationPluginDescriptors(
           : `${label} is enabled but this build does not offer it. Switch it off — it cannot be switched back on.`,
         enabled,
         available,
+        switchOffConsequences: def?.switchOffConsequences ?? GENERIC_SWITCH_OFF_CONSEQUENCES,
       }]
     }
     const copy = NON_WMS_PLUGIN_COPY[id]
-    return [{ id, label: copy.label, description: copy.description, enabled, available }]
+    return [{ id, ...copy, enabled, available }]
   })
 }

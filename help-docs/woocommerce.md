@@ -70,6 +70,12 @@ Every delivery is judged on **which store sent it**, taken from the store's own 
 
 A burst of refusals after a store change is normal for a few minutes (the old store's queued deliveries draining). A burst that keeps going means the old store is still sending webhooks — remove the webhook in that store's WooCommerce admin.
 
+## Buttons that ask first, and reading errors
+
+These buttons on **Integrations > WooCommerce** ask before they run: **Push Now** (exchange rates), generating a new webhook secret when one exists, **Re-import active orders**, **Sync Products Now** (it reads from the store into IMS and does not send IMS product data), **Push Stock Now** and **Reset cached IDs**.
+
+On the **Sync Log** tab, click an error (or reach it with Tab and press Enter) to read the whole text; **Copy error** copies it.
+
 ## Order Sync
 
 ### Initial Import

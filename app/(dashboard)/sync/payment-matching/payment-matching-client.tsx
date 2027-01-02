@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { setPaymentMatchingMode, type PaymentMatchingOverview } from '@/app/actions/payment-matching'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { useConfirmAction } from '@/components/ui/use-confirm-action'
 
 const MODES = [
   { value: 'off', label: 'Off', help: 'This matching step does nothing. The existing receipt sweep still registers receipts that were never queued.' },
@@ -24,8 +25,23 @@ export function PaymentMatchingClient({ overview }: { overview: PaymentMatchingO
       if (!res.success) setError(res.error ?? 'Could not change the mode.')
     })
   }
+  const { ask, dialog } = useConfirmAction()
+  // Live is the one mode that sends: it posts payments to Xero on the following sweeps.
+  const choose = (next: string) => {
+    if (next !== 'live') {
+      change(next)
+      return
+    }
+    ask({
+      title: 'Switch payment matching to Live?',
+      description: <p>IMS starts registering each matched payment against its open Xero invoice. Payments already registered in Xero stay there if you switch the mode back.</p>,
+      confirmLabel: 'Switch to Live',
+      run: () => change(next),
+    })
+  }
   return (
     <div className="space-y-4">
+      {dialog}
       <Card className="p-4 space-y-3">
         <div>
           <h1 className="text-lg font-semibold">Payment matching</h1>
@@ -36,7 +52,7 @@ export function PaymentMatchingClient({ overview }: { overview: PaymentMatchingO
         </div>
         <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Matching mode">
           {MODES.map((m) => (
-            <Button key={m.value} size="sm" variant={mode === m.value ? 'default' : 'outline'} disabled={pending || mode === m.value} onClick={() => change(m.value)} title={m.help}>
+            <Button key={m.value} size="sm" variant={mode === m.value ? 'default' : 'outline'} disabled={pending || mode === m.value} onClick={() => choose(m.value)} title={m.help}>
               {m.label}
             </Button>
           ))}

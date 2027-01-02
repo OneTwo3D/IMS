@@ -669,6 +669,7 @@ export async function processPendingXeroSyncViaUi(page: Page): Promise<void> {
   const btn = page.getByRole('button', { name: /process pending now/i })
   await expect(btn).toBeEnabled()
   await btn.click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Process now' }).click()
   await expect(page.getByText(/Sync complete:/i)).toBeVisible({ timeout: 120_000 })
 }
 
