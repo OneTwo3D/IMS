@@ -149,6 +149,102 @@ async function snapshot(orderId: string) {
   return JSON.stringify({ ...so, lines: so.lines.map((l) => ({ ...l, id: undefined })) })
 }
 
+/** What the Edit order form sends when Save is pressed and nothing was touched: the figures it opens with, read back from getSalesOrder (so-form.tsx). */
+async function unchangedSave(orderId: string) {
+  const { getSalesOrder } = await import('@/app/actions/sales')
+  const { orderFormShipping } = await import('@/lib/domain/sales/order-form-shipping')
+  const { db } = await import('@/lib/db')
+  const so = (await getSalesOrder(orderId))!
+  const named = so.taxRateName ? await db.taxRate.findFirst({ where: { name: so.taxRateName, active: true }, select: { rate: true } }) : null
+  const input = {
+    customerId: so.customerId || undefined,
+    customerName: so.customerName ?? '',
+    customerEmail: so.customerEmail || undefined,
+    billingAddress: so.billingAddress ?? undefined,
+    shippingAddress: so.shippingAddress ?? undefined,
+    currency: so.currency,
+    shipFromWarehouseId: so.shipFromWarehouseId || undefined,
+    salesRep: so.salesRep || undefined,
+    notes: so.notes || undefined,
+    internalNotes: so.internalNotes || undefined,
+    shippingService: so.shippingService || undefined,
+    shippingForeign: orderFormShipping(so),
+    taxRateName: named ? so.taxRateName! : undefined,
+    taxRateValue: named ? Number(named.rate) : 0,
+    shippingRateFromProducts: false,
+    pricesIncludeVat: so.amountsIncludeVat,
+    fees: [],
+    orderDiscountForeign: so.discountAmount,
+    orderDiscountStr: so.discountStr ?? undefined,
+    isDraft: false,
+    lines: so.lines.map((l) => ({ orderLineId: l.id, productId: l.productId ?? '', sku: l.sku, description: l.description, qty: l.qty, unitPriceForeign: l.unitPriceForeign, discountStr: l.discountStr ?? undefined, discountAmount: l.discountAmount, taxRateId: null })),
+  }
+  return { input, version: so.updatedAt }
+}
+
+/** Every stored figure of the order and its lines, and the reservation rows themselves (ids included: a released and re-made reservation is a change). */
+async function moneyAndStock(orderId: string) {
+  const { db } = await import('@/lib/db')
+  const so = await db.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: {
+      status: true, currency: true, fxRateToBase: true, taxRateName: true, taxRatePercent: true, pricesIncludeVat: true, salesRep: true, shipFromWarehouseId: true,
+      subtotalForeign: true, subtotalBase: true, shippingForeign: true, shippingBase: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true, discountAmount: true, discountStr: true, storeCreditForeign: true,
+      lines: { orderBy: { sku: 'asc' }, select: { id: true, productId: true, qty: true, unitPriceForeign: true, unitPriceBase: true, discountAmount: true, discountStr: true, taxRateId: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true } },
+      allocations: { orderBy: { id: 'asc' }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } },
+      shipments: { orderBy: { id: 'asc' }, select: { id: true, status: true } },
+    },
+  })
+  return JSON.stringify(so)
+}
+
+test('an unchanged save of a confirmed order changes nothing in its money or its reservations (prices incl. VAT, discounts, shipping)', SKIP, async (t) => {
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const base = inputFor(w, [{ p: 'p1', qty: 3, price: 9.99 }, { p: 'p2', qty: 1, price: 7 }], { pricesIncludeVat: true, shippingForeign: 4.95, orderDiscountForeign: 1.11, orderDiscountStr: '1.11' })
+  const id = await createConfirmed(w, [], { ...base, lines: base.lines.map((l, i) => (i === 0 ? { ...l, discountStr: '10%', discountAmount: 2.997 } : l)) })
+  const before = await moneyAndStock(id)
+
+  const { input, version } = await unchangedSave(id)
+  const saved = await updateSalesOrder(id, input as never, version)
+  assert.equal(saved.success, true, saved.error)
+  assert.equal(await moneyAndStock(id), before)
+})
+
+test('an unchanged save of a paid WooCommerce order keeps the shop\'s own VAT, four-decimal shipping, display flag, reservations and draft shipment; a change of quantity re-prices and re-reserves', SKIP, async (t) => {
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { db } = await import('@/lib/db')
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 2 }])
+  await db.shoppingOrderLink.create({ data: { orderId: id, connector: 'woocommerce', externalOrderId: `ecu-${w.tag}` } })
+  // The figures as a shop sends them: VAT rounded by the shop (not net x rate), shipping with four decimals, the display flag on though the stored amounts are net.
+  const line = await db.salesOrderLine.findFirstOrThrow({ where: { orderId: id }, select: { id: true } })
+  await db.salesOrderLine.update({ where: { id: line.id }, data: { unitPriceForeign: '8.333333', unitPriceBase: '8.333333', totalForeign: '16.6667', totalBase: '16.6667', taxForeign: '3.34', taxBase: '3.34' } })
+  await db.salesOrder.update({ where: { id }, data: { pricesIncludeVat: true, subtotalForeign: '16.6667', subtotalBase: '16.6667', shippingForeign: '4.1667', shippingBase: '4.1667', taxForeign: '4.17', taxBase: '4.17', totalForeign: '25.0034', totalBase: '25.0034', paidAt: new Date() } })
+  const allocation = await db.orderAllocation.findFirstOrThrow({ where: { orderId: id }, select: { warehouseId: true } })
+  await db.shipment.create({ data: { orderId: id, warehouseId: allocation.warehouseId, status: 'PENDING' } })
+  const before = await moneyAndStock(id)
+
+  const { input, version } = await unchangedSave(id)
+  assert.equal(input.shippingForeign, 4.1667)
+  const saved = await updateSalesOrder(id, { ...input, notes: 'Leave at the side door' } as never, version, { acknowledgeShopDesync: true })
+  assert.equal(saved.success, true, saved.error)
+  assert.equal(await moneyAndStock(id), before)
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { notes: true } })).notes, 'Leave at the side door')
+
+  await db.shipment.deleteMany({ where: { orderId: id } })
+  await db.salesOrder.update({ where: { id }, data: { paidAt: null } })
+  const again = await unchangedSave(id)
+  const changed = await updateSalesOrder(id, { ...again.input, lines: again.input.lines.map((l) => ({ ...l, qty: 3 })) } as never, again.version, { acknowledgeShopDesync: true })
+  assert.equal(changed.success, true, changed.error)
+  const after = await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { subtotalForeign: true, pricesIncludeVat: true } })
+  assert.equal(Number(after.subtotalForeign), 25)
+  assert.equal(after.pricesIncludeVat, true, 'the shop\'s display flag is left')
+  assert.deepEqual((await reservation(w, id)).reserved, { p1: 3, p2: 0 })
+})
+
 test('a confirmed order is edited: lines and totals recomputed, stock released and re-reserved, audit and activity written, identity and status kept', SKIP, async (t) => {
   const w = await seedWorld()
   t.after(() => w.teardown())

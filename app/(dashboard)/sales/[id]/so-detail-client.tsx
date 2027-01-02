@@ -54,7 +54,7 @@ import { taxRateLabel } from '@/lib/tax/tax-rate-label'
 import { ShortLineBadge, SHORT_TONE_CLASS } from '@/components/sales/short-line-badge'
 import { OrderCostFigures } from '@/components/sales/order-cost-figures'
 import { resolveSalesOrderDeleteBlock } from '@/lib/domain/sales/order-delete-affordance'
-import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditScope } from '@/lib/domain/sales/order-edit-affordance'
+import { SHOP_DESYNC_WARNING, resolveSalesOrderEditOffer } from '@/lib/domain/sales/order-edit-affordance'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
 import { SoFormDialog } from '../so-form'
@@ -144,7 +144,7 @@ type Props = {
   paidWithoutInvoice: boolean
   /** The Settings switch behind Send quote (sales_quote_email_enabled). Off: a quote offers a PDF download only. */
   quoteEmailEnabled?: boolean
-  /** The catalogue the Edit order dialog needs; loaded by the page only for a DRAFT (the only status that can be edited). */
+  /** The catalogue the Edit order dialog needs; loaded by the page only when the order can be edited in full and this user may edit it (resolveSalesOrderEditOffer). */
   editForm?: Omit<ComponentProps<typeof SoFormDialog>, 'order' | 'onClose' | 'warehouses' | 'currencies'>
   /** Whether the refund dialog may record an exchange for this order (null for a person who cannot refund). */
   exchangeOffer?: ReturnExchangeOffer | null
@@ -1472,29 +1472,12 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
     accountingInvoiceId: so.accountingInvoiceId ?? null,
     accountingSyncEnabled,
   })
-  // The same rule the updateSalesOrder action applies, so a disabled Edit says why instead of letting the operator walk into the refusal.
-  const editInput = {
-    status: so.status,
-    allocations: allocations.length,
-    shipments: shipments.length,
-    committedShipments: shipments.filter((shipment) => shipment.status !== 'PENDING').length,
-    shippedShipments: shipments.filter((shipment) => shipment.status === 'SHIPPED').length,
-    accountingInvoiceId: so.accountingInvoiceId ?? null,
-    wmsPush: so.wmsPush !== null,
-    hasExternalSource: so.hasExternalSource,
-    refunds: so.refunds.length,
-    refundStatus: so.refundStatus,
-    payments: so.payments.length,
-    paid: so.paidAt !== null,
-    storeCreditForeign: so.storeCreditForeign,
-    invoiceRecords: so.invoiceNumber ? 1 : 0,
-    productlessLines: so.lines.filter((l) => !l.productId).length,
-  }
-  const editBlock = resolveSalesOrderEditBlock(editInput)
-  // What the page offers: the full edit; only addresses and notes (a dispatched order); or nothing, with the reason.
-  const editScope = resolveSalesOrderEditScope(editInput)
-  // A confirmed edit re-reserves stock, so the server also asks for the permission to allocate (sales.process); a draft edit and an addresses-and-notes edit need only sales.create.
-  const canEditOrder = hasPermission(currentUserRole, 'sales.create') && (so.status === 'DRAFT' || editScope.scope === 'ADDRESS_NOTES' || hasPermission(currentUserRole, 'sales.process'))
+  // The same rule the updateSalesOrder action applies, so a disabled Edit says why instead of letting the operator walk into the refusal. The page asks it too, to decide whether to load the edit form.
+  const { block: editBlock, scope: editScope, canEdit: canEditOrder } = resolveSalesOrderEditOffer(so, allocations, shipments, currentUserRole)
+  // Every way the button is disabled has a reason.
+  const editDisabledReason = editBlock?.reason
+    ?? (editScope === 'FULL' && !editForm ? 'The edit form has not loaded. Reload the page to edit this order.'
+      : isPending ? 'Wait until the current action on this order has finished.' : undefined)
   // Refund is allowed once shipped (also partly), or to top up an already partially-refunded order.
   // Reads the orthogonal refundStatus so it keeps working once a partial refund no
   // longer forces the lifecycle status to PARTIALLY_REFUNDED (epic stage 3).
@@ -2011,11 +1994,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           {/* Edit order / Notes / Delete / WC */}
           {canEditOrder && (
             // The reason lives on the wrapper, not the button: a disabled button swallows pointer events in several browsers.
-            <span title={editBlock?.reason} className="inline-flex">
-              <Button variant="outline" size="sm" className={TOUCH} onClick={() => (editScope.scope === 'ADDRESS_NOTES' ? setShowAddresses(true) : setShowEdit(true))} disabled={isPending || editScope.scope === 'NONE' || (editScope.scope === 'FULL' && !editForm)} aria-describedby={editBlock ? 'edit-order-blocked-reason' : undefined}>
-                <Pencil className="h-4 w-4 mr-1" />{editScope.scope === 'ADDRESS_NOTES' ? 'Edit addresses & notes' : so.isQuote ? 'Edit quote' : 'Edit order'}
+            <span title={editDisabledReason} className="inline-flex">
+              <Button variant="outline" size="sm" className={TOUCH} onClick={() => (editScope === 'ADDRESS_NOTES' ? setShowAddresses(true) : setShowEdit(true))} disabled={isPending || editScope === 'NONE' || (editScope === 'FULL' && !editForm)} aria-describedby={editDisabledReason ? 'edit-order-blocked-reason' : undefined}>
+                <Pencil className="h-4 w-4 mr-1" />{editScope === 'ADDRESS_NOTES' ? 'Edit addresses & notes' : so.isQuote ? 'Edit quote' : 'Edit order'}
               </Button>
-              {editBlock && <span id="edit-order-blocked-reason" className="sr-only">{editBlock.reason}</span>}
+              {editDisabledReason && <span id="edit-order-blocked-reason" className="sr-only">{editDisabledReason}</span>}
             </span>
           )}
           <Button variant="outline" size="sm" className={TOUCH} onClick={() => setShowNotes(true)}>
@@ -2844,8 +2827,8 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
       {showArrival && <BookArrivalDialog order={{ orderId: so.id }} onClose={() => setShowArrival(false)} onDone={(message) => { setShowArrival(false); setArrivalNotice(message); router.refresh() }} />}
       {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
       {showNotes && <NotesDialog order={so} onClose={() => setShowNotes(false)} />}
-      {showAddresses && editScope.scope === 'ADDRESS_NOTES' && <AddressesDialog order={so} onClose={() => setShowAddresses(false)} />}
-      {showEdit && editForm && editScope.scope === 'FULL' && (
+      {showAddresses && editScope === 'ADDRESS_NOTES' && <AddressesDialog order={so} onClose={() => setShowAddresses(false)} />}
+      {showEdit && editForm && editScope === 'FULL' && (
         <SoFormDialog {...editForm} warehouses={warehouses} currencies={currencies} order={so} onClose={() => setShowEdit(false)} />
       )}
       {accountingAvailable && showPayment && <PaymentDialog orderId={so.id} refundId={showPayment.refundId} creditNoteNumber={showPayment.creditNoteNumber} currency={so.currency} defaultAmount={!showPayment.refundId ? (invoiceBalance > 0.01 ? invoiceBalance : undefined) : undefined} onClose={() => setShowPayment(null)} />}

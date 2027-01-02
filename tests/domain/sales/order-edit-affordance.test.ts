@@ -8,6 +8,7 @@ import {
   paidOrderTotalChangeRefusal,
   resolveSalesOrderAddressEditBlock,
   resolveSalesOrderEditBlock,
+  resolveSalesOrderEditOffer,
   resolveSalesOrderEditScope,
   shopDesyncAcknowledgementRefusal,
 } from '@/lib/domain/sales/order-edit-affordance'
@@ -128,8 +129,10 @@ test('the server action and the order page both go through the helpers (one rule
   assert.match(action, /resolveReturnExchangeBlock\(\{ \.\.\.gate/)
   assert.match(action, /resolveSalesOrderAddressEditBlock\(\{/)
   assert.match(action, /shopDesyncAcknowledgementRefusal\(/)
-  assert.match(page, /resolveSalesOrderEditBlock\(/)
-  assert.match(page, /resolveSalesOrderEditScope\(/)
+  // The page's server and client halves take one answer, so the form is loaded exactly when the button needs it.
+  const server = await readFile('app/(dashboard)/sales/[id]/page.tsx', 'utf8')
+  assert.match(page, /resolveSalesOrderEditOffer\(so, allocations, shipments, currentUserRole\)/)
+  assert.match(server, /resolveSalesOrderEditOffer\(so, allocations, shipments, session\.user\.role\)\.needsForm/)
   // The warning dialog: shown (and confirmed) before the server is called for a shop-linked order, with the one wording.
   assert.match(form, /SHOP_DESYNC_WARNING/)
   assert.match(form, /if \(shopLinked && !shopDesyncAcknowledged\) \{ setShowDesyncConfirm\(true\); return \}/)
@@ -149,4 +152,27 @@ test('the server action and the order page both go through the helpers (one rule
   // order-amendment.ts is the third reader on purpose: its latest-edit-wins rule needs to know whether IMS ever edited the order (an unedited order has WooCommerce as its only editor).
   // order-unpaid-rewrite.ts is the fourth, on purpose: the unpaid-order rewrite REFUSES an order edited in IMS (latest edit wins: a person decides) and never overwrites an IMS edit from WooCommerce.
   assert.deepEqual(readersOfMarker.sort(), ['order-amendment.ts', 'order-import.ts', 'order-unpaid-rewrite.ts', 'refund-sync.ts'])
+})
+
+test('the order page loads the edit form exactly when it offers the full edit: a draft or an undispatched order, to a user who may edit it', () => {
+  const order = { status: 'PROCESSING', accountingInvoiceId: null, wmsPush: null, hasExternalSource: false, refunds: [], refundStatus: 'NONE', payments: [], paidAt: null, storeCreditForeign: 0, invoiceNumber: null, lines: [{ productId: 'p1' }] }
+  const offer = (status: string, role = 'ADMIN', shipments: Array<{ status: string }> = []) => resolveSalesOrderEditOffer({ ...order, status }, [], shipments, role)
+  const expected: Record<string, [string, boolean]> = {
+    DRAFT: ['FULL', true], PENDING_PAYMENT: ['FULL', true], ON_HOLD: ['FULL', true], PROCESSING: ['FULL', true], ALLOCATED: ['FULL', true], PICKING: ['FULL', true], PACKING: ['FULL', true],
+    SHIPPED: ['ADDRESS_NOTES', false], COMPLETED: ['ADDRESS_NOTES', false], DELIVERED: ['NONE', false], CANCELLED: ['NONE', false],
+  }
+  for (const [status, [scope, needsForm]] of Object.entries(expected)) {
+    assert.equal(offer(status).scope, scope, status)
+    assert.equal(offer(status).needsForm, needsForm, status)
+    if (scope !== 'FULL') assert.ok(offer(status).block?.reason, `${status}: a closed edit says why`)
+  }
+  // Roles: a confirmed edit needs the permission to allocate as well; a draft does not; without sales.create nothing is offered.
+  for (const role of ['WAREHOUSE', 'FINANCE', 'READONLY']) {
+    assert.equal(offer('PROCESSING', role).needsForm, false, role)
+    assert.equal(offer('DRAFT', role).canEdit, false, role)
+  }
+  assert.equal(offer('PROCESSING', 'MANAGER').needsForm, true)
+  assert.equal(offer('PROCESSING', 'ADMIN', [{ status: 'PENDING' }]).needsForm, true, 'a draft shipment does not close the lines')
+  assert.equal(offer('PROCESSING', 'ADMIN', [{ status: 'PACKED' }]).needsForm, false, 'a packed one does')
+  assert.equal(offer('PROCESSING', 'ADMIN', [{ status: 'SHIPPED' }]).scope, 'ADDRESS_NOTES')
 })

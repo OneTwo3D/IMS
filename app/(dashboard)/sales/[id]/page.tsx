@@ -26,6 +26,7 @@ import { hasPermission } from '@/lib/permissions'
 import { documentDeleteUiStates } from '@/lib/domain/accounting/document-delete-service'
 import { getCustomFieldCardData } from '@/app/actions/custom-fields'
 import { CustomFieldsCard } from '@/components/custom-fields/custom-fields-card'
+import { resolveSalesOrderEditOffer } from '@/lib/domain/sales/order-edit-affordance'
 import { shouldWarnPaidWithoutInvoice } from '@/lib/domain/sales/paid-without-invoice'
 import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments } from '@/lib/domain/order-attachments'
 import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
@@ -97,11 +98,13 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   const attachments = canViewOrderAttachments(session.user.role, 'sales') ? await listOrderAttachments('sales', so.id) : []
   const canEditAttachments = canEditOrderAttachments(session.user.role, 'sales')
 
-  // The Edit order dialog is the new-order form pre-filled, so it needs the same catalogue; only a DRAFT can be edited, so only a draft pays for loading it.
   // The Send quote button exists only while the Settings switch is on (default off).
   const quoteEmailEnabled = so.isQuote ? await isSalesQuoteEmailEnabled() : false
   const customFields = await getCustomFieldCardData('SALES_ORDER', id)
-  const editForm = so.status === 'DRAFT' ? await loadEditFormData(session, so, allocatableWarehouseIds) : undefined
+  // The Edit order dialog is the new-order form pre-filled, so it needs the same catalogue; only a page that offers the full edit (a draft, or a confirmed order not yet dispatched) pays for loading it.
+  const editForm = resolveSalesOrderEditOffer(so, allocations, shipments, session.user.role).needsForm
+    ? await loadEditFormData(session, so, allocatableWarehouseIds)
+    : undefined
   // o3d-ngmt.21: the Delete control for a synced invoice — shown only for a user who may process sales, with the switch on, and for a document that reached Xero.
   const invoiceDeleteState = (await documentDeleteUiStates('SALES_INVOICE', [so.id], hasPermission(session.user.role, 'sales.process')))[so.id]
 

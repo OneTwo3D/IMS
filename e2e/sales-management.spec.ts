@@ -202,3 +202,32 @@ test.describe('sales management workflows', () => {
     await expect(page.getByText('Customer return')).toBeVisible()
   })
 })
+
+// A confirmed order is edited from its own page: the form is loaded for it, not only for a draft.
+test('opens Edit order on a processing sales order, changes the quantity and saves', async ({ page }) => {
+  const product = await createSimpleProduct(page, { price: '12.00' })
+  await addStockAdjustment(page, product.sku, 1, DEFAULT_WAREHOUSE_CODE)
+  await createDraftSalesOrder(page, { sku: product.sku, warehouseLabel: DEFAULT_WAREHOUSE_LABEL })
+  await page.getByRole('button', { name: 'Edit order' }).click()
+  const draft = page.getByRole('dialog', { name: 'Edit Draft Order' })
+  // Two ordered, one in stock: the order stays Processing when it is processed.
+  await draft.locator('tbody tr').first().locator('input[type="number"]').first().fill('2')
+  await draft.getByRole('button', { name: 'Save changes' }).click()
+  await expect(draft).toHaveCount(0)
+  await page.getByRole('button', { name: 'Process' }).click()
+  await expect(page.getByText(/^Processing$/).first()).toBeVisible()
+
+  await page.getByRole('button', { name: 'Edit order' }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit Order', exact: true })
+  const qty = edit.locator('tbody tr').first().locator('input[type="number"]').first()
+  await expect(qty).toHaveValue('2')
+  await qty.fill('3')
+  // Units that cannot be reserved are reported after the save.
+  page.on('dialog', (shown) => { void shown.accept() })
+  await edit.getByRole('button', { name: 'Save changes' }).click()
+  await expect(edit).toHaveCount(0)
+
+  await page.reload()
+  await page.getByRole('button', { name: 'Edit order' }).click()
+  await expect(page.getByRole('dialog', { name: 'Edit Order', exact: true }).locator('tbody tr').first().locator('input[type="number"]').first()).toHaveValue('3')
+})
