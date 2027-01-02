@@ -55,6 +55,13 @@ One colour means one thing everywhere. The meanings are defined once, in `lib/ui
 - Colours in tailwind classes come from the theme tokens in `app/globals.css` (`bg-background`, `text-muted-foreground`, `bg-primary`, `bg-danger-soft`, ...). Light and dark values are defined together there, and every pair used together is contrast-tested. If you add a token pair, add it to the test.
 - Decorative exemptions from the contrast test are explicit and commented in the test: hairline borders, the amber accent bar on a KPI card (always next to text), disabled controls.
 
-## 5. Known gaps (to be done per screen)
+## 5. Feedback, and small screens
+
+- `useToast()` (`components/ui/toast.tsx`, mounted in the dashboard layout): `success` closes by itself, `warning` and `error` stay. An error is ALSO written next to the control or panel that caused it. Pass server text through `errorSentence` (`lib/ui/error-sentence.ts`), which drops class-name prefixes and adds the next step for known messages. Used on the sales order page so far; other screens still to be converted.
+- Below 1024 px the sidebar starts hidden until the person chooses (`lib/ui/sidebar-default.ts`).
+- Workflow buttons are at least 40 px high below 1024 px and on touch screens (`TOUCH` in `components/sales/so-detail-layout.ts`).
+- Action that undoes work (such as Reopen for repack) goes in the row's overflow menu, in the destructive style, not beside the forward action.
+
+## 6. Known gaps (to be done per screen)
 
 Some sync screens (Mintsoft jobs and returns inbox, Sync > Exceptions, the connector orphan banner) still print stored status codes as plain text, without a colour. Return case stages are words only (`lib/domain/returns/next-step.ts`). One-off chips that are not statuses (Quote, Expired, Awaiting payment, Mergeable, merge hold) and other hard-coded `bg-*-100 text-*-800` badges remain across screens, as do dashboard chart colours, and the many raw-code labels. Existing jsx-a11y violations are in `eslint-a11y-baseline.mjs`.

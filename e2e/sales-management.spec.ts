@@ -8,7 +8,7 @@ const CBG_WAREHOUSE_LABEL = 'CBG — Cambridge'
 const CBG_WAREHOUSE_CODE = 'CBG'
 
 async function openMoreActions(page: Page) {
-  await page.locator('main button[aria-haspopup="menu"]').last().click()
+  await page.getByRole('button', { name: 'More actions', exact: true }).click()
 }
 
 async function createShippedSalesOrder(page: Page) {

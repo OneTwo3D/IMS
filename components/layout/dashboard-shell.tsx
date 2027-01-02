@@ -7,6 +7,7 @@ import { quickEntries } from './nav-model'
 import { NavigationProgress } from './navigation-progress'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { PageTitleProvider } from '@/lib/page-title'
+import { NARROW_QUERY, SIDEBAR_STORAGE_KEY as STORAGE_KEY, sidebarStartsCollapsed } from '@/lib/ui/sidebar-default'
 import type { ShellStatusSummary } from '@/lib/shell/status-summary'
 import type { SupplierPortalBranding } from '@/lib/domain/purchasing/supplier-portal-branding'
 
@@ -27,7 +28,6 @@ interface DashboardShellProps {
   children: React.ReactNode
 }
 
-const STORAGE_KEY = 'ims-sidebar'
 const PHONE_QUERY = '(max-width: 767px)'
 
 // The collapsed state lives on <html data-sidebar="collapsed"> so a blocking script in the root layout can apply it
@@ -38,15 +38,29 @@ function subscribeCollapsed(cb: () => void) {
   return () => void listeners.delete(cb)
 }
 const readCollapsed = () => document.documentElement.getAttribute('data-sidebar') === 'collapsed'
-function writeCollapsed(collapsed: boolean) {
+function applyCollapsed(collapsed: boolean) {
   if (collapsed) document.documentElement.setAttribute('data-sidebar', 'collapsed')
   else document.documentElement.removeAttribute('data-sidebar')
+  listeners.forEach((cb) => cb())
+}
+// A choice made in this page, kept even when storage is unavailable, so a change of width never overrides it.
+let chosen: string | null = null
+function storedChoice(): string | null {
+  try {
+    return localStorage.getItem(STORAGE_KEY) ?? chosen
+  } catch {
+    return chosen
+  }
+}
+/** The toggle: an explicit choice, which is stored. The width default (sidebarStartsCollapsed) is never stored. */
+function writeCollapsed(collapsed: boolean) {
+  chosen = collapsed ? 'collapsed' : 'expanded'
   try {
     localStorage.setItem(STORAGE_KEY, collapsed ? 'collapsed' : 'expanded')
   } catch {
     /* private mode: the choice just does not persist */
   }
-  listeners.forEach((cb) => cb())
+  applyCollapsed(collapsed)
 }
 
 function subscribePhone(cb: () => void) {
@@ -65,13 +79,13 @@ export function DashboardShell({
   const isSupplier = userRole === 'SUPPLIER'
 
   // A page whose hydration fails makes React rebuild <html> from scratch, which drops the attribute the before-paint
-  // script set. Re-apply the stored choice once mounted so the sidebar still stays hidden on such pages.
+  // script set. Re-apply the stored choice (or the width default) once mounted, and follow the width while no choice is made.
   useEffect(() => {
-    try {
-      if (localStorage.getItem(STORAGE_KEY) === 'collapsed' && !readCollapsed()) writeCollapsed(true)
-    } catch {
-      /* storage unavailable */
-    }
+    const narrow = window.matchMedia(NARROW_QUERY)
+    const apply = () => applyCollapsed(sidebarStartsCollapsed(storedChoice(), narrow.matches))
+    apply()
+    narrow.addEventListener('change', apply)
+    return () => narrow.removeEventListener('change', apply)
   }, [])
 
   // One toggle: on a phone it opens the off-canvas drawer, elsewhere it hides or shows the sidebar completely.

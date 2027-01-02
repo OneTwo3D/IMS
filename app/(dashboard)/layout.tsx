@@ -8,6 +8,7 @@ import { getSupplierPortalBranding } from '@/lib/domain/purchasing/supplier-port
 import { db } from '@/lib/db'
 import { requireAuth } from '@/lib/auth/server'
 import { DashboardShell } from '@/components/layout/dashboard-shell'
+import { ToastProvider } from '@/components/ui/toast'
 import { getIntegrationPluginState, isIntegrationModuleVisible } from '@/lib/integration-plugins'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { BaseCurrencyProvider } from '@/components/providers/base-currency-provider'
@@ -45,6 +46,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
   return (
     <BaseCurrencyProvider value={baseCurrency}>
       <TimeZoneProvider value={org?.timezone ?? DEFAULT_TIMEZONE}>
+      <ToastProvider>
       <DashboardShell
         companyName={org?.name}
         supplierPortal={supplierPortal}
@@ -63,6 +65,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
           {children}
         </PersonalDataExportProvider>
       </DashboardShell>
+      </ToastProvider>
       </TimeZoneProvider>
     </BaseCurrencyProvider>
   )
