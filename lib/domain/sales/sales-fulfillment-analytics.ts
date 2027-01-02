@@ -1,3 +1,4 @@
+import { WITHHELD_CELL_TEXT } from '@/lib/analytics/withheld-figure-cell'
 import { unattributedRefundNote } from '@/lib/analytics/unattributed-refund-note'
 import {
   ActivityEntityType,
@@ -199,21 +200,6 @@ export type CustomerReportRow = {
   customerId: string | null
   customerName: string
   customerEmail: string | null
-  /**
-   * THE ROW'S OWN COPY OF THE IDENTITY THE NOTICE NAMES IT BY (o3d-7jfq r9).
-   *
-   * `customerGroupKey` put through `identityLabelField` — the same value, from the same field, that
-   * `inconsistentCustomerLabel` prints as `group=`. It is on the row because the notice's token was
-   * previously the ONLY place it existed: an operator holding one had no mechanical way to reach
-   * the row it identifies, and was left comparing hex digits by eye against a name — which is not
-   * a route, it is a hope. Carried here it reaches the table cell and the `groupToken` CSV column,
-   * so the token is COPIED and MATCHED, or JOINED, and never read.
-   *
-   * ONE SOURCE, NOT TWO EQUAL ONES. The label takes this field rather than re-deriving the key, so
-   * the notice and the row cannot disagree about which row is meant — the same discipline the count
-   * and the names already follow, where both are taken from the one sorted, unpaginated array.
-   */
-  groupToken: string
   orderCount: number
   /** AS INVOICED, unchanged, so this column still agrees with Sales Analytics' customer grouping. */
   revenueBase: string
@@ -224,8 +210,11 @@ export type CustomerReportRow = {
    * The EX-VAT revenue gross profit is actually computed from: `Σ(totalBase - taxBase)` less the
    * NET-basis credit. Published because otherwise the profit below is a number with no visible
    * arithmetic — `revenueBase - grossProfitBase` is not COGS and never was.
+   *
+   * NULL exactly when `grossProfitBase` is: the column is "of costed orders", and the period total
+   * sums the costed customers only, so a figure for any other customer would not be in its total.
    */
-  netRevenueExVatBase: string
+  netRevenueExVatBase: string | null
   netRevenueExVatBaseBound: DerivedFigureBound
   /**
    * `netRevenueExVatBase - cogs`, or NULL when this customer has an order in the period with no
@@ -1154,11 +1143,6 @@ const INCONSISTENT_NOTICE_NAME_LIMIT = 10
  * A registered customer is its `customerId`. A guest is its LOWER-CASED email — so the same address
  * typed in two cases is one customer — and, with no email to go on, its name. Both guest forms are
  * namespaced so that the two of them cannot be confused with each other.
- *
- * It lives here rather than inline at the grouping loop because the row carries it onward: the
- * projection encodes the MAP KEY into `CustomerReportRow.groupToken`, and the notice, the table
- * cell and the CSV column all read that one field. Grouping and labelling therefore cannot drift
- * apart, and the label's uniqueness is a property of the key rather than a claim about it.
  */
 function customerGroupKey(row: Pick<CustomerReportRow, 'customerId' | 'customerName' | 'customerEmail'>): string {
   return row.customerId ?? (row.customerEmail ? `guest-email:${row.customerEmail.toLowerCase()}` : `guest-name:${row.customerName}`)
@@ -1231,12 +1215,8 @@ function visibleLabelEscape(codePoint: number): string {
  * CSV-style, so a reader tracking quote state can still find the field boundaries.
  *
  * WHAT THIS ENCODING IS AND IS NOT. It escapes a LIST of code-point ranges and emits every other
- * code point as itself, which is what makes `name=` printable next to the Customer column and
- * `email=` next to the Email cell — the whole reason those fields are in the notice. It is NOT an
- * identity: a list only covers the characters somebody thought of, and round 7 found the next class
- * out — NFC `Café` and NFD `Café` pass through it unchanged, as two strings a renderer is REQUIRED
- * to draw identically. Uniqueness is `identityLabelField`'s job, on `group=`, and the two fields
- * are separate precisely so that neither has to be both.
+ * code point as itself, which is what keeps `name=` readable next to the Customer column and
+ * `email=` next to the Email cell.
  */
 function labelField(value: string | null | undefined): string {
   if (value == null) return '<none>'
@@ -1254,179 +1234,35 @@ function labelField(value: string | null | undefined): string {
   return `"${encoded}"`
 }
 
-/** Four, so every UTF-16 code unit occupies the same width and a POSITION means something. */
-const IDENTITY_HEX_WIDTH = 4
-
-/** Says what the rest of the field is, so `group=` is not mistaken for a name or a value. */
-const IDENTITY_TOKEN_PREFIX = 'utf16hex:'
-
 /**
- * THE IDENTITY FIELD OF A LABEL: the group key as a MACHINE TOKEN, not as text (o3d-7jfq r8).
+ * ONE CONTRADICTED CUSTOMER, AS THE OPERATOR FINDS IT IN THE REPORT.
  *
- * A RULE, NOT A LIST. Rounds 5 and 6 both widened `rendersInvisiblyOrCollapses` after a collision
- * got through it, and round 7 was the third: canonical equivalence. NFC and NFD spellings of one
- * accented name are two group keys and two raw labels, and Unicode does not merely permit a
- * renderer to draw them identically - it REQUIRES it, so on screen they were one label. Homoglyphs
- * are the same defect with no normalisation form to appeal to: GREEK CAPITAL ALPHA U+0391 and
- * CYRILLIC CAPITAL A U+0410 stay distinct under NFC, NFD, NFKC and NFKD and are one glyph in every
- * font that carries both. There is no list that ends, so this field stopped listing.
+ * `name=` is the Customer column, `email=` the Email column and `customerId=` a column of the CSV
+ * export, so two customers who share a name can still be told apart. No internal grouping key is
+ * printed. Rows that look the same in all three are each marked Inconsistent in the table and carry
+ * `costEvidence=inconsistent` in the export.
  *
- * AND THEN NOT A RANGE EITHER (r8). Round 7 escaped everything OUTSIDE printable ASCII and emitted
- * printable ASCII as itself, on the stated argument that printable ASCII holds no two code points
- * that draw alike. THAT ARGUMENT IS FALSE, and it is the same defect retreated one range inward:
- * `O` and `0`, and `I` and `l` and `1`, draw alike in the 11px UI font this notice is rendered in,
- * and `r` followed by `n` draws as `m`. The round-7 field was injective as a string and still not
- * injective ON SCREEN, which is the only injectivity an operator has. So nothing is emitted as
- * itself any more.
- *
- * WHAT IT EMITS. Every UTF-16 code unit of the key becomes exactly four lowercase hex digits,
- * after the literal prefix `utf16hex:` that names what follows. A JavaScript string IS a sequence
- * of UTF-16 code units, so this is a fixed-width block code over the whole domain - injective by
- * arithmetic, appealing to nothing about well-formedness, normalisation, or which characters
- * anybody remembered. Two distinct keys differ in a code unit or in length, hence in a hex digit
- * or in length. Nothing needs quoting, escaping or a lone-space rule: the alphabet holds no quote,
- * no backslash, no space and no `;`, so this field cannot break the list it sits in.
- *
- * WHY HEX. Its alphabet is `0`-`9` and `a`-`f` and nothing else, which excludes BY CONSTRUCTION
- * every confusable the round-8 finding named: there is no letter `O` to confuse with `0`, no `I`
- * and no `l` to confuse with `1`, and no `m`, `n` or `r`, so `rn` cannot be drawn as `m`.
- *
- * THE RESIDUE, AND WHY IT NO LONGER DECIDES ANYTHING (r9). This does not make the field
- * unmistakable in every font, and no alphabet would be. Within `0`-`9` and `a`-`f` the pair `6`/`b`
- * - and in some faces `1`/`7` or `0`/`8` - are font-dependent shapes, so two tokens whose ONLY
- * difference is one such pair at one position can still be MISREAD. Round 8 answered that with a
- * fixed width and with ligature suppression at the render site, and both were the wrong kind of
- * answer: they make the token easier to READ, and reading is the step that fails. Neither one can
- * separate `6` from `b`, so the mitigation did not address the collision it was named against.
- *
- * The answer is that nobody has to read it. The same token is carried on the row
- * (`CustomerReportRow.groupToken`), rendered in the report's Group token cell, and exported as the
- * `groupToken` CSV column, so the route from a notice entry to the row it names is COPY AND MATCH,
- * or a join on the export - both exact, both blind to what a glyph looks like. The fixed width and
- * the ligature suppression stay because they cost nothing and help an operator who does glance at
- * one; they are aids, and this comment no longer offers them as the mitigation.
- *
- * WHAT IT COSTS, AND WHY THE SPLIT PAYS FOR IT. The emailless guest `Acme Ltd` keys on
- * `guest-name:Acme Ltd` and is printed `group=utf16hex:0067007500650073...`, which no operator
- * reads - and it is not meant to be read. It exists solely to tell two otherwise identical rows
- * apart, which a fixed-width token does better than a quasi-readable one. That is affordable only
- * because the other three fields are untouched: `name=`, `email=` and `customerId=` go through
- * `labelField` and still print exactly what the Customer and Email cells print, in the name's own
- * script. The operator FINDS the row by reading those and uses this field only to tell two of them
- * apart once they have. Encoding both halves this way, or neither, would trade one unusable notice
- * for another.
+ * Present values are quoted and escaped and an absent one is `<none>`, so a stored value can never
+ * pose as absence and a `; ` inside a value cannot split the list (see `labelField`).
  */
-function identityLabelField(value: string): string {
-  let encoded = ''
-  // BY CODE UNIT, not by code point: a JS string is a code-unit sequence, and iterating it as one
-  // is what fixes the width at four and keeps the mapping injective even over a lone surrogate.
-  for (let index = 0; index < value.length; index += 1) {
-    encoded += value.charCodeAt(index).toString(16).padStart(IDENTITY_HEX_WIDTH, '0')
-  }
-  return `${IDENTITY_TOKEN_PREFIX}${encoded}`
-}
-
-/**
- * ONE CONTRADICTED CUSTOMER, LABELLED SO THAT NO OTHER GROUP CAN WEAR THE SAME LABEL (o3d-7jfq r5).
- *
- * A NAME IS NOT AN IDENTIFIER. Round 3 handed the notice `customerName` alone, on the reasoning
- * that the Customer column renders it and so it is what an operator reads down the page for. The
- * first half of that is right and the second half does not follow: rows are grouped on
- * `customerGroupKey`, and `customerName` is neither unique across those keys nor non-empty. Two
- * guests called `John Smith` are two rows and one label, and a notice that says `John Smith` when a
- * clean John Smith is also on the page names a row the operator cannot find — which is the off-page
- * failure this list exists to close, arrived at from the other side.
- *
- * AND A SENTINEL IS NOT AN IDENTIFIER EITHER. Round 4 separated the groups by printing the name,
- * the email and the id, and rendered a missing email as the words `(no email)` — a string a
- * customer can hold. A guest with no email keys on `guest-name:`, a guest whose stored email IS
- * `(no email)` keys on `guest-email:`, and the two of them wore ONE label: the collision round 4
- * set out to remove, re-entered through the fix. A label that must be unique cannot be built out of
- * unescaped user data, and absence cannot be spelled with a value. So absence is encoded
- * STRUCTURALLY — `labelField` above — and every present component is quoted and escaped.
- *
- * INJECTIVE BY CONSTRUCTION, NOT BY ARGUMENT. The label carries `group=`, the map key the row was
- * grouped under, which is distinct for distinct groups by definition of a Map - and distinct keys
- * stay distinct once encoded, because the encoding is reversible. Round 4 instead proved uniqueness
- * by exhausting the cases the key is built from, a proof that has to be redone, correctly, every
- * time the key changes. Carrying the key cannot go stale.
- *
- * TWO FIELDS, TWO JOBS, TWO ENCODINGS (r7). `name=` is the Customer column, `email=` is the Email
- * column and `customerId=` is a column of the CSV export this notice already points at: they exist
- * to be READ against the row on screen, so they go through `labelField` and stay legible - a
- * non-Latin name is printed as the name. `group=` exists to be UNIQUE: it is the map key the row
- * was grouped under, and it goes through `identityLabelField`, which is not text at all.
- *
- * Those jobs were fighting while one encoder did both. An encoder legible enough for `name=` emits
- * most code points unchanged, and rounds 5, 6, 7 and 8 each found another pair it therefore let
- * through - quote, whitespace, canonical equivalence, and finally the ASCII confusables `O`/`0`,
- * `I`/`l`/`1` and `rn`/`m`. Splitting ends the recurrence rather than postponing it: `group=` no
- * longer depends on which characters anybody remembered to escape, and `name=` no longer has to
- * carry a burden that would make it unreadable. See both for why.
- *
- * AND THE IDENTITY HALF IS THE ROW'S, NOT THIS FUNCTION'S (r9). `group=` is `row.groupToken` read
- * straight off the row — no second call to `customerGroupKey`, no second encode. It used to be
- * re-derived here, which was correct and still wrong in shape: a token that exists ONLY in a
- * notice names a row the operator cannot mechanically reach, and two derivations of one identity
- * are two things that can be changed apart. The row, the Group token cell and the `groupToken` CSV
- * column now print the same string this label does, from the one field, so the notice and the row
- * cannot disagree and a token can be COPIED from one to the other instead of read.
- *
- * AND INJECTIVE WHERE IT IS READ, NOT ONLY WHERE IT IS BUILT (r8). The notice is rendered as
- * collapsing HTML in an 11px proportional font, so a label distinct only before rendering is not
- * distinct to the operator - and neither is one whose distinguishing character is `O` where the
- * other's is `0`. `group=` is therefore not printed as characters anybody could read as a name: it
- * is `utf16hex:` followed by four lowercase hex digits per code unit, a MACHINE TOKEN compared
- * position against position. `identityLabelField` states what that leaves and what it does not.
- *
- * QUOTED CSV-STYLE, WITH INNER QUOTES DOUBLED - THE READABLE FIELDS. Entries are separated by `; `
- * because a company name may contain a comma - and it may contain a semicolon too, at which point
- * an unquoted list is a list a reader cannot split. Every READ value is delimited, with any quote
- * inside it doubled, so a reader tracking quote state always knows whether a `; ` is inside a value
- * or between two entries. An empty stored name renders `name=""`: the honest label for a row whose
- * Customer cell is empty, and visibly a value rather than a gap. `group=` needs none of this and
- * carries no quotes: its alphabet has no quote, no space and no `;` to be confused by.
- */
-function inconsistentCustomerLabel(row: Pick<CustomerReportRow, 'customerId' | 'customerName' | 'customerEmail' | 'groupToken'>): string {
-  return `name=${labelField(row.customerName)} email=${labelField(row.customerEmail)} customerId=${labelField(row.customerId)} group=${row.groupToken}`
+function inconsistentCustomerLabel(row: Pick<CustomerReportRow, 'customerId' | 'customerName' | 'customerEmail'>): string {
+  return `name=${labelField(row.customerName)} email=${labelField(row.customerEmail)} customerId=${labelField(row.customerId)}`
 }
 
 /**
  * THE CONTRADICTED CUSTOMERS, SO THE NOTICE CAN BE ACTED ON FROM ANY PAGE (o3d-7jfq r3).
  *
  * The count is computed over every group and the rows are then PAGINATED, so on a report longer
- * than a page the customers the notice is about can all rank outside the slice on screen — the
- * notice then announces a problem with nothing visible that carries it. That is the same complaint
- * that made over-costing its own status rather than a line in a summary: a count cannot tell an
- * operator WHICH customer to go and look at, and a count on page 1 about a row on page 4 is that
- * failure with an extra step. What each one is called is `inconsistentCustomerLabel`.
+ * than a page the customers the notice is about can all rank outside the slice on screen. So the
+ * notice names them.
  *
  * Capped, because a notice is one line of prose and a data incident could contradict hundreds. The
  * overflow is not dropped: it is COUNTED, said out loud, and pointed at the CSV export, which is
- * built with `paginate: false` and carries `costEvidence` on every row - so the complete answer
- * always exists somewhere the notice names, however long the list gets.
- *
- * AND THE LIST SAYS HOW TO USE ITSELF (r8). `group=` stopped being readable text when it became a
- * fixed-width hex token, and an operator meeting one for the first time would otherwise reasonably
- * read it as a corrupted name. So the notice says, in its own words and BEFORE the list rather
- * than after it, which fields are for finding the row and which one is for telling two rows apart.
- * Before the list because the entries end the sentence: the overflow clause is the last thing the
- * notice says, so that where all of them can be found is what an operator reads last.
- *
- * AND IT NAMES A MECHANICAL ROUTE, NOT AN INSTRUCTION TO SQUINT (r9). Round 8's wording ended
- * `compare their tokens digit against digit at the same position`, which asks the operator's EYES
- * to be the authority over a hex alphabet that still holds `6` against `b`. The token now exists
- * on the row and in the CSV as well as here, so the notice says to COPY one and match it against
- * the Group token cell, or against the `groupToken` column of the unpaginated export. That is a
- * route a person can follow without comparing a single glyph.
+ * built with `paginate: false` and carries `costEvidence` on every row.
  */
-const IDENTITY_FIELD_NOTICE =
-  'Find the row by reading name= and email=, which show exactly what the Customer and Email cells '
-  + 'show. group= is not a name and is not meant to be read: it is the identity the row was grouped '
-  + `under, written as a machine token — the literal ${IDENTITY_TOKEN_PREFIX} followed by `
-  + `${IDENTITY_HEX_WIDTH} lowercase hex digits for each UTF-16 code unit of it. Do not compare `
-  + 'tokens by eye: copy one whole and match it against the Group token cell on the row, or against '
-  + 'the groupToken column of the CSV export, which is not paginated.'
+const FIND_ROWS_NOTICE =
+  'Find each row by name= and email=, which show what the Customer and Email cells show; its Gross '
+  + 'profit cell reads Inconsistent.'
 
 function namedInconsistentCustomers(labels: string[]): string {
   const shown = labels.slice(0, INCONSISTENT_NOTICE_NAME_LIMIT)
@@ -1434,7 +1270,7 @@ function namedInconsistentCustomers(labels: string[]): string {
   const overflow = rest > 0
     ? `, and ${rest} more not named here — the CSV export is not paginated and stamps every one of them costEvidence=inconsistent`
     : ''
-  return `${IDENTITY_FIELD_NOTICE} They are, highest-ranked first: ${shown.join('; ')}${overflow}.`
+  return `${FIND_ROWS_NOTICE} They are, highest-ranked first: ${shown.join('; ')}${overflow}.`
 }
 
 /**
@@ -1572,10 +1408,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
 
   // `costCaptured` is OMITTED, not carried and ignored: it is derived from `costEvidence` at the
   // projection, and a group field of the same name would be a second place to get it wrong.
-  // `groupToken` is omitted alongside `costCaptured`: both are DERIVED in the projection below —
-  // the token from the Map key this group is filed under, so there is no second place it could
-  // be set to something else. See `CustomerReportRow.groupToken`.
-  type CustomerGroup = Omit<CustomerReportRow, 'costCaptured' | 'groupToken'> & {
+  type CustomerGroup = Omit<CustomerReportRow, 'costCaptured'> & {
     revenue: Prisma.Decimal
     revenueExVat: Prisma.Decimal
     cogs: Prisma.Decimal
@@ -1601,8 +1434,6 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     totalGiftCards = totalGiftCards.add(split.giftCards)
     // An order of gift cards only is not a sales order: it appears only as money still owed, when it is unpaid.
     if (split.giftCardOnly && order.paidAt) continue
-    // Through the same function the notice's `group=` is printed from, so the label the operator is
-    // sent after is the identity the row was actually grouped under and not a re-derivation of it.
     const key = customerGroupKey({ customerId: order.customerId, customerName: customerName(order), customerEmail: order.customerEmail })
     const current: CustomerGroup = groups.get(key) ?? {
       customerId: order.customerId,
@@ -1800,16 +1631,12 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
         customerId: row.customerId,
         customerName: row.customerName,
         customerEmail: row.customerEmail,
-        // THE MAP KEY ITSELF, encoded once. `key` is the identity this group was actually filed
-        // under, so the token on the row is not a re-derivation that could drift from the grouping
-        // — and `inconsistentCustomerLabel` reads it back off the row rather than encoding again.
-        groupToken: identityLabelField(key),
         orderCount: row.orderCount,
         revenueBase: moneyString(row.revenue, baseCurrency),
         netRevenueBase: boundedMoneyString(netRevenue, baseCurrency, netRevenueBaseBound),
         netRevenueBaseBound,
-        netRevenueExVatBase: boundedMoneyString(netRevenueExVat, baseCurrency, exVatBound),
-        netRevenueExVatBaseBound: exVatBound,
+        netRevenueExVatBase: costCaptured ? boundedMoneyString(netRevenueExVat, baseCurrency, exVatBound) : null,
+        netRevenueExVatBaseBound: costCaptured ? exVatBound : 'indeterminate',
         grossProfitBase: costCaptured ? boundedMoneyString(grossProfit, baseCurrency, exVatBound) : null,
         // A withheld figure carries no bound: there is no published number for a relation to be
         // about, and marking it would read as a claim about something that was not published.
@@ -1847,6 +1674,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     basisComplete: creditBasisComplete(period_.unpaidCredits, 'GROSS'),
     unplacedCredit: unplacedCreditInterval(period_.unpaidCredits, 'GROSS'),
   })
+  // Customers but none of them costed: there is nothing to total, and a 0 would read as a measured figure.
+  const noneCosted = groups.size > 0 && period_.costCapturedRows === 0
   return {
     generatedAt: generatedAt.toISOString(),
     dateFrom: dateOnly(window.fromLabel),
@@ -1857,13 +1686,13 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       revenueBase: moneyString(period_.revenue, baseCurrency),
       netRevenueBase: boundedMoneyString(period_.netRevenue, baseCurrency, totalNetRevenueBound),
       netRevenueBaseBound: totalNetRevenueBound,
-      netRevenueExVatBase: boundedMoneyString(period_.netRevenueExVat, baseCurrency, totalExVatBound),
-      netRevenueExVatBaseBound: totalExVatBound,
+      netRevenueExVatBase: noneCosted ? WITHHELD_CELL_TEXT : boundedMoneyString(period_.netRevenueExVat, baseCurrency, totalExVatBound),
+      netRevenueExVatBaseBound: noneCosted ? 'exact' : totalExVatBound,
       // The period profit sums the CAPTURED rows only, which is why the count travels with it: a
       // total over a subset that does not say it is a subset is the withheld-figure defect again,
       // one level up.
-      grossProfitBase: boundedMoneyString(period_.grossProfit, baseCurrency, totalExVatBound),
-      grossProfitBaseBound: totalExVatBound,
+      grossProfitBase: noneCosted ? WITHHELD_CELL_TEXT : boundedMoneyString(period_.grossProfit, baseCurrency, totalExVatBound),
+      grossProfitBaseBound: noneCosted ? 'exact' : totalExVatBound,
       costCapturedRows: String(period_.costCapturedRows),
       dutyAndFees: moneyString(totalDutyAndFees, baseCurrency),
       giftCards: moneyString(totalGiftCards, baseCurrency),

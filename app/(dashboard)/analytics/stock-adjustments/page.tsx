@@ -6,6 +6,7 @@ import {
   getStockAdjustmentReport,
   inventoryLedgerFiltersForUi,
   inventoryLedgerFiltersFromSearch,
+  STOCK_ADJUSTMENT_VALUE_LABELS,
   type InventoryLedgerSearchParams,
   type StockAdjustmentReportRow,
 } from '@/lib/domain/inventory/inventory-ledger-reports'
@@ -35,6 +36,7 @@ export default async function StockAdjustmentsPage({ searchParams }: { searchPar
     getOrganisation(),
   ])
   const currency = organisation.baseCurrency
+  const money = (value: string | null | undefined) => value == null ? '—' : formatMoneyCode(Number(value), currency)
   const columns: Array<InventoryLedgerColumn<StockAdjustmentReportRow>> = [
     {
       key: 'product',
@@ -47,11 +49,17 @@ export default async function StockAdjustmentsPage({ searchParams }: { searchPar
     { key: 'reason', label: 'Reason', render: (row) => row.reasonName },
     { key: 'qty', label: 'Signed qty', align: 'right', render: (row) => `${row.signedQty} ${row.stockUnit}`, footer: report.totals.movementQty },
     ...(costVisible ? [{
-      key: 'value',
-      label: `Write-off value (${currency})`,
+      key: 'writeOff',
+      label: STOCK_ADJUSTMENT_VALUE_LABELS.writeOff,
       align: 'right' as const,
-      render: (row: StockAdjustmentReportRow) => formatMoneyCode(Number(row.totalValueBase ?? '0'), currency),
-      footer: formatMoneyCode(Number(report.totals.movementValueBase), currency),
+      render: (row: StockAdjustmentReportRow) => money(row.writeOffValueBase),
+      footer: money(report.totals.writeOffValueBase),
+    }, {
+      key: 'increase',
+      label: STOCK_ADJUSTMENT_VALUE_LABELS.increase,
+      align: 'right' as const,
+      render: (row: StockAdjustmentReportRow) => money(row.increaseValueBase),
+      footer: money(report.totals.increaseValueBase),
     }] : []),
     {
       key: 'reference',
@@ -65,7 +73,7 @@ export default async function StockAdjustmentsPage({ searchParams }: { searchPar
   return (
     <InventoryLedgerReportPage
       title="Stock Adjustments"
-      description="Adjustment movement audit with reason matching, SKU totals and finance write-off value."
+      description="Adjustment movement audit with reason matching and SKU totals. Write-offs (stock decreases) and stock increases are valued separately."
       reportKey="stock-adjustments"
       filters={inventoryLedgerFiltersForUi(filters, { includeMinValue: costVisible })}
       filterOptions={filterOptions}
@@ -76,7 +84,11 @@ export default async function StockAdjustmentsPage({ searchParams }: { searchPar
       summary={[
         { label: 'Adjustment rows', value: report.pageInfo.totalRows.toLocaleString() },
         { label: 'Signed qty', value: report.totals.movementQty },
-        ...(costVisible ? [{ label: `Write-off value (${currency})`, value: formatMoneyCode(Number(report.totals.movementValueBase ?? '0'), currency) }] : []),
+        ...(costVisible ? [
+          { label: STOCK_ADJUSTMENT_VALUE_LABELS.writeOff, value: money(report.totals.writeOffValueBase) },
+          { label: STOCK_ADJUSTMENT_VALUE_LABELS.increase, value: money(report.totals.increaseValueBase) },
+          { label: STOCK_ADJUSTMENT_VALUE_LABELS.net, value: money(report.totals.movementValueBase) },
+        ] : []),
         { label: 'Top reason', value: report.reasonSummary[0]?.reasonName ?? 'None' },
       ]}
       notices={[

@@ -10,6 +10,7 @@ import {
   getStockTransferReport,
   type InventoryLedgerExportReportType,
   type InventoryLedgerFilters,
+  STOCK_ADJUSTMENT_VALUE_LABELS,
 } from '@/lib/domain/inventory/inventory-ledger-reports'
 import { inventoryLedgerApiAccessDenied } from '@/lib/security/inventory-ledger-access'
 import { canViewStockValue } from '@/lib/security/stock-position-policy'
@@ -43,7 +44,7 @@ function one(req: NextRequest, key: string): string | undefined {
 }
 
 // Value, unit cost and write-off value columns are cost figures: dropped (and minValue ignored) for roles without inventory.prices.
-const LEDGER_COST_COLUMNS = new Set(['unitCostBase', 'totalValueBase', 'signedValueBase', 'movementValueBase', 'linkedAdjustmentValueBase'])
+const LEDGER_COST_COLUMNS = new Set(['unitCostBase', 'totalValueBase', 'signedValueBase', 'movementValueBase', 'linkedAdjustmentValueBase', STOCK_ADJUSTMENT_VALUE_LABELS.writeOff, STOCK_ADJUSTMENT_VALUE_LABELS.increase])
 function columnsFor(columns: string[], includeCost: boolean): string[] {
   return includeCost ? columns : columns.filter((column) => !LEDGER_COST_COLUMNS.has(column))
 }
@@ -141,14 +142,17 @@ export async function getInventoryLedgerExportResponse(
         reasonName: row.reasonName,
         reasonMatched: row.reasonMatched,
         signedQty: row.signedQty,
-        ...(includeCost ? { totalValueBase: row.totalValueBase ?? '' } : {}),
+        ...(includeCost ? {
+          [STOCK_ADJUSTMENT_VALUE_LABELS.writeOff]: row.writeOffValueBase ?? '',
+          [STOCK_ADJUSTMENT_VALUE_LABELS.increase]: row.increaseValueBase ?? '',
+        } : {}),
         referenceType: row.referenceType ?? '',
         referenceId: row.referenceId ?? '',
         note: row.note ?? '',
       }))
       return csvBufferedStreamResponseFor(req, 
         rows,
-        columnsFor(['createdAt', 'sku', 'mpn', 'productName', 'stockUnit', 'warehouseCode', 'warehouseName', 'reasonName', 'reasonMatched', 'signedQty', 'totalValueBase', 'referenceType', 'referenceId', 'note'], includeCost),
+        columnsFor(['createdAt', 'sku', 'mpn', 'productName', 'stockUnit', 'warehouseCode', 'warehouseName', 'reasonName', 'reasonMatched', 'signedQty', STOCK_ADJUSTMENT_VALUE_LABELS.writeOff, STOCK_ADJUSTMENT_VALUE_LABELS.increase, 'referenceType', 'referenceId', 'note'], includeCost),
         `stock-adjustments-${date}.csv`,
         { generatedAt: report.generatedAt },
       )

@@ -127,13 +127,29 @@ export type InventoryLedgerReport = {
   generatedAt: string
 }
 
+/**
+ * The names of the adjustment value figures, used as the column headings on the screen and in the CSV.
+ * A write-off is stock that went down; stock that went up is never counted in it.
+ */
+export const STOCK_ADJUSTMENT_VALUE_LABELS = {
+  writeOff: 'Write-off value',
+  increase: 'Increase value',
+  net: 'Net value change',
+} as const
+
 export type StockAdjustmentReportRow = InventoryLedgerReportRow & {
   reasonName: string
   reasonMatched: boolean
+  /** The row's value if it took stock out, else null. Present only with includeCost. */
+  writeOffValueBase?: string | null
+  /** The row's value if it added stock, else null. Present only with includeCost. */
+  increaseValueBase?: string | null
 }
 
-export type StockAdjustmentReport = Omit<InventoryLedgerReport, 'rows'> & {
+export type StockAdjustmentReport = Omit<InventoryLedgerReport, 'rows' | 'totals'> & {
   rows: StockAdjustmentReportRow[]
+  /** `movementValueBase` is the net: increases less write-offs. */
+  totals: InventoryLedgerReport['totals'] & { writeOffValueBase?: string; increaseValueBase?: string }
   reasonSummary: Array<{ reasonName: string; count: number; qty: string; valueBase?: string }>
   userSummary: Array<{ userName: string; count: number; valueBase?: string; captured: boolean }>
   skuSummary: Array<{ sku: string; productName: string; count: number; qty: string; valueBase?: string }>
@@ -451,7 +467,7 @@ function negativeMovementWhere(where: Prisma.StockMovementWhereInput): Prisma.St
 async function movementTotals(
   client: InventoryLedgerReportClient,
   where: Prisma.StockMovementWhereInput,
-): Promise<{ qty: Decimal; valueBase: Decimal }> {
+): Promise<{ qty: Decimal; valueBase: Decimal; inValueBase: Decimal; outValueBase: Decimal }> {
   const [positive, negative] = await Promise.all([
     client.stockMovement.aggregate({
       where: positiveMovementWhere(where),
@@ -470,6 +486,8 @@ async function movementTotals(
   return {
     qty: positiveQty.sub(negativeQty),
     valueBase: positiveValue.sub(negativeValue),
+    inValueBase: positiveValue,
+    outValueBase: negativeValue,
   }
 }
 
@@ -615,10 +633,20 @@ export async function getStockAdjustmentReport(
     getStockMovementLedgerReport(adjustmentFilters, options),
     client.adjustmentReason.findMany({ select: { name: true } }),
   ])
-  const rows = ledger.rows.map((row) => {
+  const costVisible = filters.includeCost === true
+  const rows = ledger.rows.map((row): StockAdjustmentReportRow => {
     const reason = matchAdjustmentReason(row.note, reasons)
-    return { ...row, reasonName: reason.reasonName, reasonMatched: reason.matched }
+    return {
+      ...row,
+      reasonName: reason.reasonName,
+      reasonMatched: reason.matched,
+      ...(costVisible ? {
+        writeOffValueBase: row.direction === 'out' ? row.totalValueBase ?? null : null,
+        increaseValueBase: row.direction === 'in' ? row.totalValueBase ?? null : null,
+      } : {}),
+    }
   })
+  const movement = costVisible ? await movementTotals(client, movementWhere(adjustmentFilters)) : null
   const [reasonSummary, skuSummary] = await Promise.all([
     getAdjustmentReasonSummary(client, adjustmentFilters, reasons, filters.includeCost === true),
     getAdjustmentSkuSummary(client, adjustmentFilters, filters.includeCost === true),
@@ -628,6 +656,10 @@ export async function getStockAdjustmentReport(
 
   return {
     ...ledger,
+    totals: {
+      ...ledger.totals,
+      ...(movement ? { writeOffValueBase: moneyString(movement.outValueBase), increaseValueBase: moneyString(movement.inValueBase) } : {}),
+    },
     rows,
     reasonSummary,
     userSummary: [{ userName: 'Not captured on StockMovement', count: totalCount, ...(filters.includeCost === true ? { valueBase: ledger.totals.movementValueBase } : {}), captured: false }],

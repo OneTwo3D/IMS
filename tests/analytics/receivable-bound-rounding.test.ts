@@ -129,7 +129,7 @@ test('AR aging page and CSV print the marks', async () => {
   const [header, line] = (await (await GET(new NextRequest('http://localhost/api/export/finance-analytics?report=ar-aging&dateTo=2026-06-30'))).text()).split('\r\n')
   const csv = Object.fromEntries(header!.split(',').map((name, index) => [name, line!.split(',')[index]]))
   assert.deepEqual(
-    [csv.current, csv.currentBound, csv.bucket1, csv.bucket1Bound, csv.outstandingBase, csv.outstandingBound],
+    [csv.current, csv.currentBound, csv['1-30 days'], csv['1-30 days bound'], csv.outstandingBase, csv.outstandingBound],
     ['10.01', 'upper', '0', 'exact', '10.01', 'upper'],
   )
 })

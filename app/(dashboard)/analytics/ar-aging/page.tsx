@@ -1,3 +1,4 @@
+import { agingBucketLabels, type AgingBucketLabels } from '@/lib/domain/finance/aging-buckets'
 import type { AgingReportRow } from '@/lib/domain/finance/finance-period-analytics'
 import { receivableBoundPrefix } from '@/lib/domain/sales/derived-figure-bound'
 import { requireFinanceAnalyticsAccess } from '@/lib/security/finance-analytics-page-access'
@@ -7,15 +8,15 @@ import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 
 type Props = { searchParams: Promise<FinanceAnalyticsSearchParams> }
 
-const columns: Array<FinanceAnalyticsColumn<AgingReportRow>> = [
+const agingColumns = (labels: AgingBucketLabels): Array<FinanceAnalyticsColumn<AgingReportRow>> => [
   { key: 'customer', label: 'Customer', render: (row) => row.partyName },
   { key: 'contact', label: 'Contact', render: (row) => row.contact ?? '' },
   { key: 'docs', label: 'Docs', align: 'right', render: (row) => row.documentCount },
   { key: 'current', kind: 'money', label: 'Current', align: 'right', render: (row) => `${receivableBoundPrefix(row.currentBound ?? 'exact')}${row.current}` },
-  { key: 'bucket1', kind: 'money', label: '1-30', align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket1Bound ?? 'exact')}${row.bucket1}` },
-  { key: 'bucket2', kind: 'money', label: '31-60', align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket2Bound ?? 'exact')}${row.bucket2}` },
-  { key: 'bucket3', kind: 'money', label: '61-90', align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket3Bound ?? 'exact')}${row.bucket3}` },
-  { key: 'bucket4', kind: 'money', label: '90+', align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket4Bound ?? 'exact')}${row.bucket4}` },
+  { key: 'bucket1', kind: 'money', label: labels.bucket1, align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket1Bound ?? 'exact')}${row.bucket1}` },
+  { key: 'bucket2', kind: 'money', label: labels.bucket2, align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket2Bound ?? 'exact')}${row.bucket2}` },
+  { key: 'bucket3', kind: 'money', label: labels.bucket3, align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket3Bound ?? 'exact')}${row.bucket3}` },
+  { key: 'bucket4', kind: 'money', label: labels.bucket4, align: 'right', render: (row) => `${receivableBoundPrefix(row.bucket4Bound ?? 'exact')}${row.bucket4}` },
   { key: 'outstanding', kind: 'money', label: 'Outstanding', align: 'right', render: (row) => `${receivableBoundPrefix(row.outstandingBound ?? 'exact')}${row.outstandingBase}` },
   { key: 'lastPayment', label: 'Last payment', render: (row) => row.lastPaymentDate ?? '' },
 ]
@@ -35,7 +36,7 @@ export default async function ArAgingAnalyticsPage({ searchParams }: Props) {
       pageInfo={report.pageInfo}
       rows={report.rows}
       rowKey={(row, index) => `${row.partyId ?? row.partyName}:${index}`}
-      columns={columns}
+      columns={agingColumns(agingBucketLabels(filters))}
       summary={[
         { kind: 'money', label: 'Outstanding', value: `${receivableBoundPrefix((report.totals.outstandingBound ?? 'exact') as NonNullable<AgingReportRow['outstandingBound']>)}${report.totals.outstandingBase ?? '0'}`, tone: Number(report.totals.outstandingBase ?? 0) > 0 ? 'warning' : 'default' },
         { label: 'Bucket 1 days', value: report.totals.bucket1Days ?? '30' },

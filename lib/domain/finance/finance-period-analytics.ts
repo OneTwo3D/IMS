@@ -19,6 +19,7 @@ import { salesInvoiceDocumentDateWhere } from '@/lib/domain/accounting/document-
 import { invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { PAID_EVENTS_SELECT } from '@/lib/domain/sales/paid-history'
 import type { PaidEventRow } from '@/lib/domain/sales/paid-state'
+import { bucketConfig } from '@/lib/domain/finance/aging-buckets'
 import { arAgingCandidateOrderIds, type RawQueryClient } from '@/lib/domain/finance/ar-aging-candidates'
 import { SourceScanTooLargeError, assertSourceLimit, sourceLimitNotice } from '@/lib/security/source-scan-error'
 
@@ -536,17 +537,6 @@ function countryFromShippingAddress(value: unknown): string {
     'UNITED KINGDOM': 'GB',
   }
   return aliases[normalized] ?? normalized
-}
-
-function bucketConfig(filters: FinanceAnalyticsFilters): { buckets: [number, number, number]; notices: string[] } {
-  const notices: string[] = []
-  const b1 = Number.isInteger(filters.bucket1Days) && (filters.bucket1Days ?? 0) > 0 ? filters.bucket1Days as number : 30
-  if (filters.bucket1Days != null && b1 !== filters.bucket1Days) notices.push('Invalid bucket1Days was ignored; bucket 1 must be a positive integer.')
-  const b2 = Number.isInteger(filters.bucket2Days) && (filters.bucket2Days ?? 0) > b1 ? filters.bucket2Days as number : 60
-  if (filters.bucket2Days != null && b2 !== filters.bucket2Days) notices.push('Invalid bucket2Days was ignored; bucket 2 must be greater than bucket 1.')
-  const b3 = Number.isInteger(filters.bucket3Days) && (filters.bucket3Days ?? 0) > b2 ? filters.bucket3Days as number : 90
-  if (filters.bucket3Days != null && b3 !== filters.bucket3Days) notices.push('Invalid bucket3Days was ignored; bucket 3 must be greater than bucket 2.')
-  return { buckets: [b1, b2, b3], notices }
 }
 
 function ageDays(asOf: Date, dueDate: Date): number {

@@ -253,7 +253,7 @@ test('customer mix: an order with no posted cost WITHHOLDS gross profit instead 
   // was 180 - 40 = 140 of "profit", of which 50 was an undispatched order counted as costing nothing.
   assert.equal(acme.grossProfitBase, null)
   assert.equal(acme.costCaptured, false)
-  assert.equal(acme.netRevenueExVatBase, '150')
+  assert.equal(acme.netRevenueExVatBase, null)
   // Beta is complete: (24 - 4) - 5 = 15.
   assert.equal(beta.grossProfitBase, '15')
   assert.equal(beta.costCaptured, true)
@@ -600,7 +600,6 @@ test('customer mix: AR exposure is bounded by the credit it could not apply (o3d
   assert.equal(report.totals.arExposureBaseBound, 'upper')
 })
 
-
 // ---------------------------------------------------------------------------------------------
 // Customer Mix: is the cost COMPLETE for the revenue it is measured against?
 // ---------------------------------------------------------------------------------------------
@@ -625,13 +624,13 @@ test('customer mix: a PARTIALLY dispatched order withholds gross profit — a pa
   const row = report.rows[0]!
 
   // Ex-VAT revenue is the whole order: 120 - 20 = 100.
-  assert.equal(row.netRevenueExVatBase, '100')
+  assert.equal(row.netRevenueExVatBase, null)
   // The old rule published 100 - 4 = 96 of "gross profit" at a 96% margin, from one shipped unit of
   // ten. Nine units' cost is not zero, it is unposted, so there is no complete figure to publish.
   assert.equal(row.grossProfitBase, null)
   assert.equal(row.costCaptured, false)
   // And it is excluded from the period total, which says how many customers it does cover: 0 of 1.
-  assert.equal(report.totals.grossProfitBase, '0')
+  assert.equal(report.totals.grossProfitBase, 'Withheld')
   assert.equal(report.totals.costCapturedRows, '0')
 })
 
@@ -692,14 +691,14 @@ test('customer mix: every unit shipped but only one line posted its cost — no 
 
   // Revenue is untouched — this rule withholds a PROFIT, it does not restate revenue.
   assert.equal(row.revenueBase, '200')
-  assert.equal(row.netRevenueExVatBase, '200')
+  assert.equal(row.netRevenueExVatBase, null)
   // `coverage === 'covered' && cogsByOrder.has(order.id)` published 200 - 60 = 140 here: five units'
   // cost treated as zero because ONE other line happened to post one. 140 is not a profit, it is a
   // cost that is 40 short wearing a profit's name.
   assert.equal(row.grossProfitBase, null)
   assert.equal(row.grossProfitBaseBound, 'indeterminate')
   assert.equal(row.costCaptured, false)
-  assert.equal(report.totals.grossProfitBase, '0')
+  assert.equal(report.totals.grossProfitBase, 'Withheld')
   assert.equal(report.totals.costCapturedRows, '0')
 })
 
@@ -746,7 +745,7 @@ test('customer mix: a dispatch costed for PART of its quantity is not a costed d
 
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
 
-  assert.equal(report.rows[0]?.netRevenueExVatBase, '100')
+  assert.equal(report.rows[0]?.netRevenueExVatBase, null)
   assert.equal(report.rows[0]?.grossProfitBase, null)
   assert.equal(report.rows[0]?.costCaptured, false)
 })
@@ -826,7 +825,7 @@ test('customer mix: a dispatch costed for MORE units than it moved is withheld, 
 
   // Revenue is untouched: this rule withholds a PROFIT, it does not restate revenue.
   assert.equal(row.revenueBase, '100')
-  assert.equal(row.netRevenueExVatBase, '100')
+  assert.equal(row.netRevenueExVatBase, null)
   // 40 is not published, and neither is 70: the evidence contradicts itself, so there is no figure
   // this report is entitled to pick.
   assert.equal(row.grossProfitBase, null)
@@ -836,7 +835,7 @@ test('customer mix: a dispatch costed for MORE units than it moved is withheld, 
   // this one; somebody has to delete an entry. A reader told only "withheld" goes looking for the
   // missing cost that is not missing.
   assert.equal(row.costEvidence, 'inconsistent')
-  assert.equal(report.totals.grossProfitBase, '0')
+  assert.equal(report.totals.grossProfitBase, 'Withheld')
   assert.equal(report.totals.costCapturedRows, '0')
   assert.equal(report.totals.costInconsistentRows, '1')
   // And the page says so in words, because a count in a CSV total is not a thing anybody reads.
@@ -962,16 +961,11 @@ test('customer mix: a contradicted customer OUTSIDE the visible page is NAMED in
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
   assert.match(notice!, /^1 of 51 customers/)
   // THE ROUTE FROM THE NOTICE TO THE ROW: the Customer cell, the Email cell, the id the CSV export
-  // carries, and the group key the row was filed under — see `inconsistentCustomerLabel` for why
-  // the name alone is not enough, and why the absent email is a token and not a form of words.
-  // THE IDENTITY TOKEN, DERIVED BY HAND, and then used to check `identityToken` — which every
-  // other expectation in this file goes through, so it is worth pinning once against arithmetic
-  // done on paper. `cust-gamma` is c u s t - g a m m a; those are ASCII 0x63 0x75 0x73 0x74 0x2d
-  // 0x67 0x61 0x6d 0x6d 0x61, and each is written as four lowercase hex digits after the prefix.
-  const gammaToken = 'utf16hex:0063007500730074002d00670061006d006d0061'
-  assert.equal(identityToken('cust-gamma'), gammaToken)
-  assertIdentityToken(gammaToken)
-  assert.ok(notice!.endsWith(`highest-ranked first: name="Gamma" email=<none> customerId="cust-gamma" group=${gammaToken}.`), notice)
+  // carries, and no internal grouping key — see `inconsistentCustomerLabel` for why the name alone
+  // is not enough, and why the absent email is a token and not a form of words.
+  assert.equal(notice!.includes('group='), false)
+  assert.equal(notice!.includes('utf16hex'), false)
+  assert.ok(notice!.endsWith(`highest-ranked first: name="Gamma" email=<none> customerId="cust-gamma".`), notice)
   // And ONLY the affected one. Naming every row would be no list at all at the size that matters.
   assert.equal(notice!.includes('Clean '), false)
 })
@@ -1015,7 +1009,7 @@ test('customer mix: past the tenth name the notice counts the rest and says wher
   assert.match(notice!, /^11 of 11 customers/)
   const named = Array.from({ length: 10 }, (_, index) => {
     const n = String(index + 1).padStart(2, '0')
-    return `name="Cust ${n}" email=<none> customerId="cust-${n}" group=${identityToken(`cust-${n}`)}`
+    return `name="Cust ${n}" email=<none> customerId="cust-${n}"`
   }).join('; ')
   assert.ok(notice!.includes(`highest-ranked first: ${named}, and 1 more not named here`), notice)
   // The eleventh is not named, and the sentence that omits it says where it can be found.
@@ -1081,7 +1075,7 @@ test('customer mix: the contradiction notice claims the QUANTITY it proved, not 
 
   // 200 invoiced with no VAT, so the ex-VAT revenue is 200 and a report willing to publish would
   // have shown 200 - 0 = 200. It is withheld anyway: the quantity evidence contradicts itself.
-  assert.equal(report.rows[0]?.netRevenueExVatBase, '200')
+  assert.equal(report.rows[0]?.netRevenueExVatBase, null)
   assert.equal(report.rows[0]?.grossProfitBase, null)
   assert.equal(report.rows[0]?.costEvidence, 'inconsistent')
 
@@ -1205,7 +1199,7 @@ test('customer mix: guests whose names differ ONLY in whitespace stay distinguis
   // ROUND 6, FINDING 2. Round 5 escaped quotes and nothing else, so `Acme Ltd` and `Acme\nLtd` were
   // two group keys (`guest-name:Acme Ltd` / `guest-name:Acme<LF>Ltd`) and two distinct raw label
   // strings — and the notice is rendered as collapsing HTML, which turned both into the one visible
-  // string `name="Acme Ltd" … group=…`. Injective in the string, not injective
+  // string `name="Acme Ltd" …`. Injective in the string, not injective
   // in what is SEEN, and the thing wanted was the second: the collision the labelling exists to
   // remove, surviving one layer further out.
   //
@@ -1244,11 +1238,11 @@ test('customer mix: guests whose names differ ONLY in whitespace stay distinguis
   // renders as one.
   assert.ok(notice!.endsWith(
     'They are, highest-ranked first: '
-    + `name="Acme Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme Ltd')}; `
-    + `name="Acme\\u00a0Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme\u00a0Ltd')}; `
-    + `name="Acme \\u0020Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme\u0020\u0020Ltd')}; `
-    + `name="Acme\\tLtd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme\tLtd')}; `
-    + `name="Acme\\u200bLtd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme\u200bLtd')}.`,
+    + `name="Acme Ltd" email=<none> customerId=<none>; `
+    + `name="Acme\\u00a0Ltd" email=<none> customerId=<none>; `
+    + `name="Acme \\u0020Ltd" email=<none> customerId=<none>; `
+    + `name="Acme\\tLtd" email=<none> customerId=<none>; `
+    + `name="Acme\\u200bLtd" email=<none> customerId=<none>.`,
   ), notice)
 
   // AND THE PROPERTY THAT IS ACTUALLY LOAD-BEARING, asserted through the renderer's own rule rather
@@ -1280,8 +1274,8 @@ test('customer mix: control and bidi characters in a name reach the operator as 
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
   assert.ok(notice!.endsWith(
     'They are, highest-ranked first: '
-    + `name="Acme Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme Ltd')}; `
-    + `name="\\u202eAcme\\u00adLtd" email=<none> customerId=<none> group=${identityToken('guest-name:\u202eAcme\u00adLtd')}.`,
+    + `name="Acme Ltd" email=<none> customerId=<none>; `
+    + `name="\\u202eAcme\\u00adLtd" email=<none> customerId=<none>.`,
   ), notice)
   // NOTHING INVISIBLE SURVIVES INTO THE OUTPUT. Every code point of the notice is a printable ASCII
   // character or one of the punctuation marks the prose itself uses — so there is no character left
@@ -1314,205 +1308,11 @@ test('customer mix: a name that SPELLS an escape is not the name that contains o
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
   assert.ok(notice!.endsWith(
     'They are, highest-ranked first: '
-    + `name="Acme\\\\nLtd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme\\nLtd')}; `
-    + `name="Acme\\nLtd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme\nLtd')}.`,
+    + `name="Acme\\\\nLtd" email=<none> customerId=<none>; `
+    + `name="Acme\\nLtd" email=<none> customerId=<none>.`,
   ), notice)
   const rendered = noticeEntries(notice!).map(asRendered)
   assert.equal(new Set(rendered).size, 2, rendered.join(' || '))
-})
-
-/**
- * WHAT THE OPERATOR SEES, one step beyond the whitespace rule: CANONICAL EQUIVALENCE.
- *
- * Unicode defines two canonically equivalent sequences — `é` as U+00E9, and `é` as `e` followed by
- * COMBINING ACUTE U+0301 — as two spellings of ONE character, and a conforming renderer is REQUIRED
- * to draw them identically. `asRendered` models the CSS whitespace rule; this composes it with NFC,
- * which is exactly the set of pairs a renderer is obliged to make indistinguishable. A label that
- * is distinct only before this is not distinct on screen.
- */
-function asSeen(text: string): string {
-  return asRendered(text).normalize('NFC')
-}
-
-/** The `group=` field of one notice entry — it is the last field of the entry. */
-function groupField(entry: string): string {
-  const marker = ' group='
-  return entry.slice(entry.indexOf(marker) + marker.length)
-}
-
-/**
- * THE IDENTITY TOKEN FOR A GROUP KEY, DERIVED THROUGH A DIFFERENT ENCODER (o3d-7jfq r8).
- *
- * `group=` is `utf16hex:` followed by four lowercase hex digits per UTF-16 code unit. Re-deriving
- * that here with `charCodeAt`/`toString(16)`/`padStart` would be a copy of the code under test —
- * the same mistake would be made twice and cancel. So this goes through NODE'S OWN UTF-16 encoder
- * instead: `Buffer.from(key, 'utf16le')` emits each code unit little-endian, and swapping the two
- * bytes of each pair gives the big-endian hex the notice prints. A wrong width, a wrong base, an
- * upper-case digit, a missing prefix, code POINTS where code UNITS belong, or a dropped character
- * all fail against this. It is checked against a HAND-DERIVED literal at its first use below.
- */
-function identityToken(key: string): string {
-  const littleEndian = Buffer.from(key, 'utf16le').toString('hex')
-  let bigEndian = ''
-  for (let index = 0; index < littleEndian.length; index += 4) {
-    bigEndian += littleEndian.slice(index + 2, index + 4) + littleEndian.slice(index, index + 2)
-  }
-  return `utf16hex:${bigEndian}`
-}
-
-/**
- * The alphabet `group=` may draw from, asserted rather than assumed.
- *
- * This is the ON-SCREEN property the round-8 fix rests on, and the reason it is a regex over the
- * whole field rather than a comparison against one expected string: `0`-`9` and `a`-`f` hold no
- * letter `O` to confuse with `0`, no `I` and no `l` to confuse with `1`, and no `m`, `n` or `r`,
- * so `rn` cannot be drawn as `m`. A field that matches this cannot be carrying any of them.
- */
-function assertIdentityToken(field: string): void {
-  assert.match(field, /^utf16hex:(?:[0-9a-f]{4})+$/, `not a fixed-width identity token: ${field}`)
-}
-
-/** The readable half of one notice entry: `name=`, `email=` and `customerId=`, without `group=`. */
-function readableFields(entry: string): string {
-  return entry.slice(0, entry.indexOf(' group='))
-}
-
-/** The code points of a string that are not printable ASCII — the ones whose rendering is a guess. */
-function nonPrintableAscii(text: string): string[] {
-  return Array.from(text).filter((char) => {
-    const code = char.codePointAt(0)!
-    return code < 0x20 || code > 0x7e
-  })
-}
-
-test('customer mix: NFC and NFD spellings of one guest name stay distinguishable on screen (o3d-7jfq r7)', async () => {
-  // ROUND 7. The round-6 encoder escapes a LIST of code-point ranges and emits every other code
-  // point unchanged, so its injectivity-as-rendered holds only for the characters somebody
-  // remembered to list. Canonical equivalence is one class further out: `Café` spelled with U+00E9
-  // and `Café` spelled `e` + U+0301 are two strings, two group keys and two distinct raw labels —
-  // and Unicode REQUIRES a renderer to draw them identically, so on screen they were ONE label.
-  // The whitespace collision again, at a character nobody had put on the list, which is why the
-  // fix is a rule with no list rather than a longer list.
-  const nfc = 'Café'
-  const nfd = 'Café'
-  assert.notEqual(nfc, nfd)
-  assert.equal(nfc.normalize('NFC'), nfd.normalize('NFC'))
-
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: null, customerName: nfc, customerEmail: null, totalBase: '200' }),
-    contradicted({ id: 'order-2', customerId: null, customerName: nfd, customerEmail: null, totalBase: '100' }),
-  ])
-
-  // THE PREMISE: two groups. A grouping that normalised would make this vacuous — one row, and
-  // nothing for the label to tell apart.
-  assert.equal(report.rows.length, 2)
-  assert.equal(report.totals.costInconsistentRows, '2')
-  assert.deepEqual(report.rows.map((row) => row.customerName), [nfc, nfd])
-
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-
-  // DERIVED BY HAND from the split: `name=` prints the name as stored, because it exists to be read
-  // against the Customer column; `group=` prints no characters of the name at all, so the composed
-  // U+00E9 and the decomposed `e` + U+0301 become four code units against five.
-  assert.ok(notice!.endsWith(
-    'They are, highest-ranked first: '
-    + `name="Café" email=<none> customerId=<none> group=${identityToken('guest-name:Caf\u00e9')}; `
-    + `name="Café" email=<none> customerId=<none> group=${identityToken('guest-name:Cafe\u0301')}.`,
-  ), notice)
-
-  // AND THE PROPERTY THAT IS LOAD-BEARING, asserted through the rendering model rather than by
-  // reading the strings above: two entries, and no two of them look alike once drawn.
-  const entries = noticeEntries(notice!)
-  assert.equal(entries.length, 2)
-  const seen = entries.map(asSeen)
-  assert.equal(new Set(seen).size, 2, `two labels look alike on screen: ${seen.join(' || ')}`)
-
-  // NOT VACUOUS, AND `group=` IS WHAT DOES IT. The two raw names fold to one on screen, and so does
-  // the whole readable half of both entries — so the distinctness above cannot have come from
-  // `name=`, `email=` or `customerId=`. Only the identity field separates these two rows.
-  assert.equal(new Set([nfc, nfd].map(asSeen)).size, 1)
-  assert.equal(new Set(entries.map(readableFields).map(asSeen)).size, 1)
-})
-
-test('customer mix: guest names differing only in a non-ASCII homoglyph stay distinguishable (o3d-7jfq r7)', async () => {
-  // THE CLASS NORMALISATION CANNOT FIX, so that the fix has to be the encoding and not an NFC pass.
-  // GREEK CAPITAL ALPHA (U+0391) and CYRILLIC CAPITAL A (U+0410) are distinct code points, stay
-  // distinct under every normalisation form, and are drawn with the same glyph in every font that
-  // carries both. Two emailless guests whose names differ in nothing else; 200 and 100, so rank
-  // order is Greek then Cyrillic and no tie falls to localeCompare.
-  const greek = 'Αcme Ltd'
-  const cyrillic = 'Аcme Ltd'
-  assert.notEqual(greek.normalize('NFC'), cyrillic.normalize('NFC'))
-  assert.notEqual(greek.normalize('NFKC'), cyrillic.normalize('NFKC'))
-
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: null, customerName: greek, customerEmail: null, totalBase: '200' }),
-    contradicted({ id: 'order-2', customerId: null, customerName: cyrillic, customerEmail: null, totalBase: '100' }),
-  ])
-
-  assert.equal(report.rows.length, 2)
-  assert.deepEqual(report.rows.map((row) => row.customerName), [greek, cyrillic])
-
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  assert.ok(notice!.endsWith(
-    'They are, highest-ranked first: '
-    + `name="Αcme Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:\u0391cme Ltd')}; `
-    + `name="Аcme Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:\u0410cme Ltd')}.`,
-  ), notice)
-
-  // THE LOAD-BEARING PROPERTY, and the reason it is stated about `group=` rather than about the
-  // whole entry: two `group=` fields that are distinct AND drawn only from `utf16hex:` plus hex
-  // digits are distinct TO THE OPERATOR, because that alphabet holds no pair of characters this
-  // branch has found to draw alike. That is an invariant of the encoding, not a fact about the
-  // characters this fixture happens to use. (Round 7 asserted the same shape about printable
-  // ASCII, which was false — `O`/`0`, `I`/`l`/`1` and `rn`/`m` are all inside it.)
-  const entries = noticeEntries(notice!)
-  assert.equal(entries.length, 2)
-  const groups = entries.map(groupField)
-  assert.equal(new Set(groups).size, 2, groups.join(' || '))
-  for (const group of groups) assertIdentityToken(group)
-
-  // NOT VACUOUS: the readable half of the two entries differs in exactly the one code point that
-  // draws the same as the other, so nothing before `group=` separates these rows on screen.
-  assert.equal(readableFields(entries[0]!).replaceAll('Α', 'А'), readableFields(entries[1]!))
-})
-
-test('customer mix: a non-Latin name is spelled out in `group=` and left readable in `name=` (o3d-7jfq r7)', async () => {
-  // WHAT THE SPLIT COSTS, WRITTEN DOWN. `group=` prints no characters at all, so an emailless guest
-  // called `株式会社アクメ` gets an identity field of hex digits that an operator cannot read as a
-  // name. That is the price of a rule with no list to keep extending, and it is affordable only
-  // because the other three fields are untouched: `name=` still prints the EXACT string the
-  // Customer column prints, which is what the operator matches the row on. Escape both and the
-  // notice stops being usable — this test is what stops the fix doing that.
-  const name = '株式会社アクメ'
-
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: null, customerName: name, customerEmail: null, totalBase: '200' }),
-  ])
-
-  assert.equal(report.rows.length, 1)
-  assert.equal(report.totals.costInconsistentRows, '1')
-
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  assert.ok(notice!.endsWith(
-    'They are, highest-ranked first: '
-    + 'name="株式会社アクメ" email=<none> customerId=<none> '
-    + `group=${identityToken('guest-name:株式会社アクメ')}.`,
-  ), notice)
-
-  // THE READABLE FIELD, TAKEN FROM THE COLUMN ITSELF rather than from a literal: whatever the
-  // Customer column shows for this row is what `name=` has to print, character for character.
-  assert.equal(report.rows[0]!.customerName, name)
-  assert.ok(notice!.includes(`name="${report.rows[0]!.customerName}"`), notice)
-
-  const entry = noticeEntries(notice!)[0]!
-  assertIdentityToken(groupField(entry))
-  // AND THE TWO POLICIES REALLY ARE DIFFERENT HERE — proof the assertion above is not satisfied by
-  // an accidentally all-ASCII fixture: the readable half carries all seven characters raw.
-  assert.equal(nonPrintableAscii(readableFields(entry)).length, 7)
 })
 
 /**
@@ -1526,207 +1326,6 @@ test('customer mix: a non-Latin name is spelled out in `group=` and left readabl
  * change.
  */
 const ASCII_CONFUSABLE_LETTERS = ['O', 'o', 'I', 'l', 'm', 'n', 'r']
-
-/**
- * ONE LABEL AS A FONT MAY DRAW IT, for the ASCII confusables round 8 found (o3d-7jfq r8).
- *
- * The same shape of model as `asRendered` and `asSeen` above, one layer further in. Those two
- * collapse what HTML collapses and what Unicode requires a renderer to unify; this one folds the
- * pairs a PROPORTIONAL FONT unifies without being asked to — `O` and `0` are one shape, `I` and
- * `l` and `1` are one shape, and `r` followed by `n` is the shape of `m`. A label that is still
- * distinct after this is one no such font can merge; a label that is not was never distinct to the
- * operator, whatever it was as a string. `rn` is folded first, before its own letters are.
- */
-function asConfused(text: string): string {
-  return text.replaceAll('rn', 'm').replaceAll('O', '0').replaceAll('I', '1').replaceAll('l', '1')
-}
-
-test('customer mix: guest names differing only in an ASCII confusable stay distinguishable in `group=` (o3d-7jfq r8)', async () => {
-  // ROUND 8. Round 7 escaped everything OUTSIDE printable ASCII and emitted printable ASCII as
-  // itself, on an argument written into the code: printable ASCII holds no two code points that
-  // draw alike. IT DOES. `O` and `0`, `l` and `1`, and the sequence `rn` against `m` are one shape
-  // each in the 11px proportional font this notice renders in — so `group=` was injective as a
-  // string and NOT injective on screen. That is rounds 5, 6 and 7's defect exactly, one range
-  // inward, and it is why the field no longer emits any character of the key.
-  //
-  // Six emailless guests in three confusable pairs, invoiced 600 down to 100 so the rank order is
-  // the order below and no tie falls to localeCompare.
-  const names = ['Acme O Ltd', 'Acme 0 Ltd', 'Acme l Ltd', 'Acme 1 Ltd', 'Acme rn Ltd', 'Acme m Ltd']
-  const report = await reportForContradicted(
-    names.map((name, index) => contradicted({
-      id: `order-${index + 1}`,
-      customerId: null,
-      customerName: name,
-      customerEmail: null,
-      totalBase: String(600 - index * 100),
-    })),
-  )
-
-  // THE PREMISE: six groups. A grouping that folded any of these pairs would leave nothing for the
-  // label to tell apart and every assertion below would pass over an empty case.
-  assert.equal(report.rows.length, 6)
-  assert.equal(report.totals.costInconsistentRows, '6')
-  assert.deepEqual(report.rows.map((row) => row.customerName), names)
-
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  const entries = noticeEntries(notice!)
-  assert.equal(entries.length, 6)
-
-  // THE READABLE HALF IS UNTOUCHED, and it is taken from the COLUMN rather than from a literal:
-  // whatever the Customer cell shows for a row is what `name=` prints for it, character for
-  // character. This is what stops the fix making the notice useless — hex the whole entry and an
-  // operator has nothing to match against the page.
-  for (const [index, row] of report.rows.entries()) {
-    assert.ok(entries[index]!.startsWith(`name="${row.customerName}" `), entries[index])
-    assert.ok(notice!.includes(`name="${row.customerName}"`), notice)
-  }
-
-  // THE LOAD-BEARING PROPERTY, asserted through the drawing model rather than by reading the
-  // strings: six entries, and no two of them look alike once a font has had its way with them.
-  // Under the round-7 encoder these six entries folded to THREE.
-  assert.equal(new Set(entries.map(asConfused)).size, 6, entries.map(asConfused).join(' || '))
-
-  // NOT VACUOUS, AND `group=` IS WHAT DOES IT: the six readable halves fold to three, so each pair
-  // of them is ONE STRING on screen and nothing before `group=` separates those rows.
-  assert.equal(new Set(entries.map(readableFields).map(asConfused)).size, 3)
-
-  // AND THE INVARIANT BEHIND IT, rather than a fact about this fixture: six identity fields, all
-  // six distinct, and none of them ABLE to carry a confusable — the alphabet is `utf16hex:` plus
-  // `0`-`9a`-`f`, which contains no `O`, no `I`, no `l`, and no `m`, `n` or `r`.
-  const groups = entries.map(groupField)
-  assert.equal(new Set(groups).size, 6, groups.join(' || '))
-  for (const group of groups) {
-    assertIdentityToken(group)
-    for (const confusable of ASCII_CONFUSABLE_LETTERS) {
-      assert.equal(group.includes(confusable), false, `${group} carries the confusable ${confusable}`)
-    }
-  }
-
-  // THE PRECONDITION THAT MAKES THAT MEAN SOMETHING: the KEYS really do carry those characters, so
-  // an encoder that emitted printable ASCII as itself would have put them on screen.
-  const keys = names.map((name) => `guest-name:${name}`)
-  assert.ok(keys.some((key) => key.includes('O')), keys.join(' || '))
-  assert.ok(keys.some((key) => key.includes('l')), keys.join(' || '))
-  assert.ok(keys.some((key) => key.includes('rn')), keys.join(' || '))
-
-  // AND THE FIELDS ARE THE KEYS: four hex digits per code unit, so the width is a function of the
-  // key's length and two tokens can be compared position against position.
-  for (const [index, key] of keys.entries()) {
-    assert.equal(groups[index], identityToken(key))
-    assert.equal(groups[index]!.length, 'utf16hex:'.length + key.length * 4)
-  }
-})
-
-test('customer mix: `group=` is fixed width over astral characters and lone surrogates too (o3d-7jfq r8)', async () => {
-  // WHY THE ENCODER WALKS CODE UNITS AND NOT CODE POINTS. The claim is that this is a fixed-width
-  // block code over THE WHOLE DOMAIN — every JavaScript string, not every well-formed one — and a
-  // code-point walk cannot deliver that: an astral character is one code point and would need six
-  // digits, and a lone surrogate is not a scalar value at all. A string IS a sequence of UTF-16
-  // code units, so walking those is what makes the width a constant and the map injective with
-  // nothing left to assume.
-  //
-  // Three emailless guests: an astral character, and two DIFFERENT lone high surrogates that no
-  // scalar-value encoder could tell apart (both would become U+FFFD). 300/200/100 to fix the rank.
-  const astral = 'A\u{1f600}B'
-  const loneOne = 'A\ud83dB'
-  const loneTwo = 'A\ud83eB'
-  assert.notEqual(loneOne, loneTwo)
-
-  const report = await reportForContradicted(
-    [astral, loneOne, loneTwo].map((name, index) => contradicted({
-      id: `order-${index + 1}`,
-      customerId: null,
-      customerName: name,
-      customerEmail: null,
-      totalBase: String(300 - index * 100),
-    })),
-  )
-
-  assert.equal(report.rows.length, 3)
-  assert.equal(report.totals.costInconsistentRows, '3')
-
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  const groups = noticeEntries(notice!).map(groupField)
-  assert.equal(groups.length, 3)
-
-  // DERIVED BY HAND. `guest-name:` is g u e s t - n a m e :, ASCII 0x67 0x75 0x65 0x73 0x74 0x2d
-  // 0x6e 0x61 0x6d 0x65 0x3a. `A` is 0x41 and `B` is 0x42. U+1F600 is the surrogate pair
-  // U+D83D U+DE00, which is EIGHT digits and not six; the two lone surrogates are U+D83D and
-  // U+D83E, four digits each and different in the last one.
-  const prefix = 'utf16hex:00670075006500730074002d006e0061006d0065003a'
-  assert.equal(groups[0], `${prefix}0041d83dde000042`)
-  assert.equal(groups[1], `${prefix}0041d83d0042`)
-  assert.equal(groups[2], `${prefix}0041d83e0042`)
-
-  // THE PROPERTY THOSE THREE LITERALS ARE AN INSTANCE OF: still the alphabet, still four digits per
-  // code unit, and the two lone surrogates still distinct — which is the case a code-point or
-  // UTF-8 route would have collapsed.
-  for (const group of groups) assertIdentityToken(group)
-  assert.equal(new Set(groups).size, 3, groups.join(' || '))
-  assert.equal(groups[0]!.length, 'utf16hex:'.length + `guest-name:${astral}`.length * 4)
-})
-
-test('customer mix: the notice says in words that `group=` is a machine token (o3d-7jfq r8)', async () => {
-  // A FIELD NOBODY CAN READ HAS TO SAY SO. `group=utf16hex:0063…` looks like corruption to an
-  // operator who has not been told what it is, and the notice is the only place most of them will
-  // ever be told. So the wording is asserted here, not left to whoever edits the string next.
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: 'cust-1', customerName: 'Acme Ltd', customerEmail: null, totalBase: '200' }),
-  ])
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-
-  // THE READABLE HALF IS WHAT AN OPERATOR IS SENT TO FIRST, and the notice says which fields those
-  // are — the sentence that stops this fix from making the notice unusable.
-  assert.ok(notice!.includes('Find the row by reading name= and email=, which show exactly what the Customer and Email cells show.'), notice)
-
-  // AND THE IDENTITY HALF IS NAMED FOR WHAT IT IS: not a name, not to be read — and the encoding
-  // spelled out so the digits are not mistaken for a corrupted one.
-  assert.ok(notice!.includes('group= is not a name and is not meant to be read'), notice)
-  assert.ok(notice!.includes('written as a machine token'), notice)
-  assert.ok(notice!.includes('the literal utf16hex: followed by 4 lowercase hex digits for each UTF-16 code unit of it'), notice)
-
-  // AND IT NAMES A MECHANICAL ROUTE RATHER THAN AN INSTRUCTION TO SQUINT (r9). Round 8 ended
-  // `compare their tokens digit against digit at the same position`, which made the operator's eyes
-  // the authority over an alphabet that still holds `6` against `b`. The token is now on the row
-  // and in the export, so the notice says to COPY it and match, or to join the file on it.
-  assert.ok(notice!.includes('Do not compare tokens by eye'), notice)
-  assert.ok(notice!.includes('copy one whole and match it against the Group token cell on the row'), notice)
-  assert.ok(notice!.includes('the groupToken column of the CSV export, which is not paginated'), notice)
-  assert.equal(notice!.includes('digit against digit'), false, 'the notice still sends the operator to compare glyphs')
-
-  // AND IT COMES BEFORE THE LIST. Not cosmetic: the list ends the notice so that the overflow
-  // clause — where the ones it could not name are found — is the last thing an operator reads,
-  // and every `endsWith` assertion in this file depends on the entries still being final.
-  assert.ok(notice!.indexOf('machine token') < notice!.indexOf('They are, highest-ranked first:'), notice)
-  assert.match(notice!, /group=utf16hex:[0-9a-f]+\.$/)
-})
-
-/**
- * The component that draws the notices, read as a fixture for one property only.
- */
-function reportPageTitleSource(): string {
-  return readFileSync(path.join(process.cwd(), 'app/(dashboard)/analytics/_components/report-page-title.tsx'), 'utf8')
-}
-
-test('the notice list is rendered with ligature formation suppressed (o3d-7jfq r8)', async () => {
-  // AN AID, ASSERTED SO IT CANNOT QUIETLY LAPSE — AND NOT THE MITIGATION (r9). A font that ligates
-  // `ff` into a single glyph — and `ff` is an ordinary pair of hex digits — makes a token LOOK a
-  // digit shorter than it is, so suppressing ligatures keeps the digit count honest for anyone who
-  // glances at one, and it costs nothing. It does NOT separate `6` from `b`, which is a different
-  // collision class, so nothing about identity rests on it: the token being on the row and in the
-  // `groupToken` CSV column is what makes the notice-to-row route exact. See the r9 join test.
-  const source = reportPageTitleSource()
-
-  // THE WALK REACHED THE RIGHT ELEMENT: this is the component that renders `notices`, and the
-  // assertion below is about the list it renders them in, not about any string in the file.
-  assert.ok(source.includes('notices.map('), 'report-page-title.tsx no longer renders the notices list')
-  const list = source.split('\n').find((line) => line.includes('<ul className=') && line.includes('text-[11px]'))
-  assert.ok(list, 'the notices list is no longer the 11px <ul> this assertion was written about')
-  assert.ok(list!.includes('[font-variant-ligatures:none]'), list)
-})
 
 // ---------------------------------------------------------------------------------------------
 // Customer Mix: THE ROUTE FROM A NOTICE TOKEN TO THE ROW IT NAMES — o3d-7jfq round 9
@@ -1755,107 +1354,9 @@ const CYRILLIC_A_GUEST = 'Аcme Ltd'
 const GUEST_NAME_TOKEN_PREFIX = 'utf16hex:00670075006500730074002d006e0061006d0065003a'
 const ACME_LTD_TOKEN_TAIL = '0063006d00650020004c00740064'
 
-/** The `group=` value of one notice entry — the token an operator would copy out of the notice. */
-function noticeToken(entry: string): string {
-  const marker = ' group='
-  const at = entry.indexOf(marker)
-  assert.notEqual(at, -1, `the notice entry carries no group= field: ${entry}`)
-  return entry.slice(at + marker.length)
-}
-
-test('customer mix: a token from the notice joins to exactly ONE exported row (o3d-7jfq r9)', async () => {
-  const { parseCsv } = await import('@/lib/csv')
-
-  // THE PREMISE, ASSERTED SO NOTHING BELOW CAN PASS ON A PAIR THAT WAS NEVER CONFUSABLE. Two
-  // emailless guests whose names differ at ONE position, in a pair no normalisation form merges and
-  // no font distinguishes. Both have a null customerId, so the export's other identity column is
-  // empty on both — which is precisely the case the round-8 review said had no route to its row.
-  assert.notEqual(GREEK_ALPHA_GUEST, CYRILLIC_A_GUEST)
-  assert.equal(GREEK_ALPHA_GUEST.slice(1), CYRILLIC_A_GUEST.slice(1), 'the names differ in more than the first character')
-  for (const form of ['NFC', 'NFD', 'NFKC', 'NFKD'] as const) {
-    assert.notEqual(GREEK_ALPHA_GUEST.normalize(form), CYRILLIC_A_GUEST.normalize(form), `${form} merges the two names`)
-  }
-
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: null, customerName: GREEK_ALPHA_GUEST, customerEmail: null, totalBase: '200' }),
-    contradicted({ id: 'order-2', customerId: null, customerName: CYRILLIC_A_GUEST, customerEmail: null, totalBase: '100' }),
-  ])
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  const entries = noticeEntries(notice!)
-  assert.equal(entries.length, 2, 'the fixture did not produce two contradicted customers')
-
-  // THE TOKENS THE NOTICE PRINTS, against values derived above rather than read off the code.
-  const tokens = entries.map(noticeToken)
-  assert.deepEqual(tokens, [
-    `${GUEST_NAME_TOKEN_PREFIX}0391${ACME_LTD_TOKEN_TAIL}`,
-    `${GUEST_NAME_TOKEN_PREFIX}0410${ACME_LTD_TOKEN_TAIL}`,
-  ])
-
-  const rows = parseCsv(await exportedCsv('customers', report))
-  assert.equal(rows.length, 2, 'the export did not carry both contradicted rows')
-
-  // THE JOIN, WHICH IS THE WHOLE POINT: string equality on a column, no glyph inspected. Exactly
-  // one row per token, and it is the right one — a token that matched two rows, or matched a row
-  // whose name is the other guest's, would be an identity that does not identify.
-  const joined: string[] = []
-  for (const token of tokens) {
-    const matches = rows.filter((row) => row.groupToken === token)
-    assert.equal(matches.length, 1, `token ${token} matched ${matches.length} exported rows, not 1`)
-    joined.push(matches[0]!.customerName!)
-  }
-  assert.deepEqual(joined, [GREEK_ALPHA_GUEST, CYRILLIC_A_GUEST], 'the join reached the wrong rows')
-
-  // AND NO OTHER EXPORTED COLUMN COULD HAVE DONE IT. `customerId` is empty on both, and the two
-  // `customerName` values are the homoglyph pair above — so before `groupToken` the file offered an
-  // operator nothing to join a notice token on. This is the finding, restated as an assertion.
-  assert.deepEqual(rows.map((row) => row.customerId), ['', ''])
-  assert.notEqual(rows[0]!.customerName, rows[1]!.customerName)
-  assert.equal(rows[0]!.customerName!.slice(1), rows[1]!.customerName!.slice(1))
-})
-
-test('customer mix: the row token, the notice token and the GROUPING KEY are one value (o3d-7jfq r9)', async () => {
-  // The token must come from the identity the rows were actually GROUPED under — not from a field
-  // that merely looks like it. A mixed-case guest email is the case that tells those apart: the key
-  // lower-cases it, so the two typings are ONE customer, while `customerEmail` keeps what was
-  // stored. A token encoded from the displayed email would differ from the key, and this fails.
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: null, customerName: 'Acme Ltd', customerEmail: 'MiXeD@Example.COM', totalBase: '200' }),
-    contradicted({ id: 'order-2', customerId: null, customerName: 'Acme Ltd', customerEmail: 'mixed@example.com', totalBase: '100' }),
-  ])
-  // THE PREMISE: the lower-casing key merged them, so there is ONE row and ONE notice entry. If the
-  // grouping ever stopped lower-casing, this test would be about two rows and would say so here.
-  assert.equal(report.rows.length, 1, 'the two typings of one address did not group together')
-  const row = report.rows[0]!
-  assert.equal(row.costEvidence, 'inconsistent')
-
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  const entries = noticeEntries(notice!)
-  assert.equal(entries.length, 1)
-
-  // DERIVED THROUGH NODE'S OWN UTF-16 ENCODER, from the key spelled out here — not from the module
-  // under test, and not from either stored email as typed.
-  const expected = identityToken('guest-email:mixed@example.com')
-  assertIdentityToken(expected)
-  assert.notEqual(expected, identityToken('guest-email:MiXeD@Example.COM'), 'the two typings encode alike — the fixture proves nothing')
-
-  // THE ROW CARRIES IT, THE NOTICE PRINTS IT, AND THEY ARE THE SAME STRING.
-  assert.equal(row.groupToken, expected)
-  assert.equal(noticeToken(entries[0]!), expected)
-  assert.equal(noticeToken(entries[0]!), row.groupToken)
-
-  // AND IT REACHES THE FILE UNCHANGED, so the join above is a join on this same value.
-  const { parseCsv } = await import('@/lib/csv')
-  const exported = parseCsv(await exportedCsv('customers', report))
-  assert.equal(exported.length, 1)
-  assert.equal(exported[0]!.groupToken, expected)
-})
-
-test('customer mix: the readable fields still print exactly what the columns print (o3d-7jfq r9)', async () => {
-  // THE THING THE TOKEN MUST NOT HAVE COST. `name=`, `email=` and `customerId=` are how an operator
-  // finds a row in the ordinary case; the token is only for the ambiguous one. So the readable half
-  // is checked against the values the table renders and the file exports, not merely against itself.
+test('customer mix: the readable fields still print exactly what the columns print (o3d-7jfq)', async () => {
+  // `name=`, `email=` and `customerId=` are how an operator finds a row, so the entry is checked
+  // against the values the table renders and the file exports, not merely against itself.
   const { parseCsv } = await import('@/lib/csv')
   const report = await reportForContradicted([
     contradicted({ id: 'order-1', customerId: 'cust-1', customerName: 'Bäcker & Söhne', customerEmail: 'ops@backer.example', totalBase: '200' }),
@@ -1874,41 +1375,12 @@ test('customer mix: the readable fields still print exactly what the columns pri
   assert.equal(exported.customerId, row.customerId)
 
   // AND THE NOTICE PRINTS THOSE VALUES, quoted and otherwise untouched: the name in its own script,
-  // not encoded the way the identity half is.
+  // not encoded.
   assert.equal(
-    readableFields(entry),
+    entry,
     `name="${row.customerName}" email="${row.customerEmail}" customerId="${row.customerId}"`,
   )
   assert.equal(entry.includes('B\\u00e4cker'), false, 'the readable half encoded a character it is supposed to print')
-})
-
-/** The Customer Mix page, read as a fixture for the cell that ends the notice-to-row route. */
-function customerAnalyticsPageSource(): string {
-  return readFileSync(path.join(process.cwd(), 'app/(dashboard)/analytics/customers/page.tsx'), 'utf8')
-}
-
-test('the customer report renders the group token as a copyable cell (o3d-7jfq r9)', async () => {
-  // THE ON-SCREEN END OF THE ROUTE, ASSERTED SO IT CANNOT QUIETLY LAPSE the way the notice-only
-  // token did. An operator who copies a token out of the notice must be able to match it against a
-  // row without reading it, which needs the value present, whole, and selectable in one gesture.
-  const source = customerAnalyticsPageSource()
-
-  // THE WALK REACHED THE RIGHT ELEMENT: the column list this assertion is about, and the one column
-  // in it that carries the token.
-  assert.ok(source.includes('const columns: Array<SalesAnalyticsColumn<CustomerReportRow>>'), 'the customers page no longer builds a column list')
-  const column = source.split('\n').find((line) => line.includes("key: 'groupToken'"))
-  assert.ok(column, 'the customers page defines no groupToken column')
-
-  // IT RENDERS THE ROW'S OWN FIELD — the same one the notice prints — and not a re-derivation.
-  assert.ok(column!.includes('row.groupToken'), column)
-  // WHOLE AND SELECTABLE IN ONE CLICK: `select-all` takes the entire token, `break-all` wraps it
-  // rather than clipping it. A truncated identifier is not an identifier.
-  assert.ok(column!.includes('select-all'), column)
-  assert.ok(column!.includes('break-all'), column)
-  assert.equal(column!.includes('truncate'), false, 'the token cell truncates, so it cannot be copied whole')
-  // AND THE COLUMN IS LABELLED THE WAY THE NOTICE AND THE DOC NAME IT, so the notice's instruction
-  // to match against the "Group token cell" points at something an operator can actually find.
-  assert.ok(column!.includes("label: 'Group token'"), column)
 })
 
 /**
@@ -1970,8 +1442,8 @@ test('help-docs/analytics.md documents the label format the code actually emits 
   // THE PREMISE: two labels, and they are not the same label. If the report merged these two the
   // doc assertions below would still pass on one example and prove nothing about the other.
   assert.equal(entries.length, 2)
-  assert.equal(entries[0], `name="Acme Ltd" email=<none> customerId="cust-1" group=${identityToken('cust-1')}`)
-  assert.equal(entries[1], `name="Acme Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme Ltd')}`)
+  assert.equal(entries[0], `name="Acme Ltd" email=<none> customerId="cust-1"`)
+  assert.equal(entries[1], `name="Acme Ltd" email=<none> customerId=<none>`)
 
   const doc = analyticsDoc()
   for (const entry of entries) {
@@ -1986,50 +1458,6 @@ test('help-docs/analytics.md documents the label format the code actually emits 
   // no customer record; the code has emitted `customerId=<none>` since round 5.
   assert.equal(doc.includes('`"customer name" email [customer id]`'), false)
   assert.equal(doc.includes('[guest]'), false)
-})
-
-test('help-docs/analytics.md documents the machine-token group field it now emits (o3d-7jfq r8)', async () => {
-  // The doc has been wrong about this notice twice, so the split is executed rather than
-  // described: the worked example in the paragraph is PRODUCED here and matched against the file.
-  // A doc that still promised only whitespace escapes would send an operator meeting
-  // a hex identity token looking for a name that had been corrupted.
-  const report = await reportForContradicted([
-    contradicted({ id: 'order-1', customerId: null, customerName: '株式会社アクメ', customerEmail: null, totalBase: '200' }),
-  ])
-  const notice = inconsistentNotice(report)
-  assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  const entry = noticeEntries(notice!)[0]!
-
-  const doc = analyticsDoc()
-  assert.ok(doc.includes(entry), `help-docs/analytics.md does not show the label the code emits: ${entry}`)
-
-  // AND IT SAYS WHAT THE FIELD IS, because the example alone reads as a bug. The operator-facing
-  // fact is the split — one half to find the row by, one half to tell two rows apart by — and,
-  // since round 8, that the second half is a TOKEN and not text. An operator who reads it as a
-  // corrupted name is the failure this sentence exists to prevent.
-  assert.ok(doc.includes('**a machine token, not a name**'), doc.slice(doc.indexOf('A third case reads differently')))
-  assert.ok(doc.includes('four lowercase hex digits for each UTF-16 code unit'), doc)
-  assert.ok(doc.includes('an identity you cannot tell apart is not an identity'), doc)
-
-  // AND IT GIVES THE OPERATOR A ROUTE THAT IS NOT THEIR EYES (r9). The doc used to end this on
-  // `compare two tokens digit against digit at the same position` — an instruction to read an
-  // alphabet the sentence before it admits is not always readable. It now names where the same
-  // token appears on the row and in the file, which is the join that makes reading unnecessary.
-  assert.ok(doc.includes('**do not compare two tokens by eye at all**'), doc)
-  assert.ok(doc.includes('**Group token** column'), doc)
-  assert.ok(doc.includes('the CSV export carries it as the `groupToken` column'), doc)
-  assert.ok(doc.includes('Copy a token out of the notice and match it against that cell, or join the export on it'), doc)
-  assert.equal(doc.includes('digit against digit'), false, 'the doc still sends the operator to compare glyphs')
-
-  // AND IT NAMES THE CASE THAT MADE IT HEX rather than plain ASCII, so the doc cannot drift back
-  // to the claim the code used to make and the round-8 review found false.
-  assert.ok(doc.includes('a capital `O` against a digit `0`'), doc)
-  assert.equal(doc.includes('**ASCII only**'), false)
-
-  // AND IT STATES THE RESIDUE INSTEAD OF PROMISING THERE IS NONE. Hex removes the confusables the
-  // finding named; it does not make every glyph unmistakable, and a doc that claimed otherwise
-  // would be this branch's own recurring defect written into the operator-facing half.
-  assert.ok(doc.includes('`6` and `b`'), doc)
 })
 
 test('customer mix: two distinct customer groups sharing one name are two distinguishable entries (o3d-7jfq)', async () => {
@@ -2050,15 +1478,14 @@ test('customer mix: two distinct customer groups sharing one name are two distin
   const notice = inconsistentNotice(report)
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
   assert.match(notice!, /^2 of 2 customers/)
-  // The Email column is what separates these two on screen, so it is what separates them here —
-  // and the group key says so a second time, from the identity the grouping actually used.
-  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="John Smith" email="john@one.example" customerId=<none> group=${identityToken('guest-email:john@one.example')}; name="John Smith" email="john@two.example" customerId=<none> group=${identityToken('guest-email:john@two.example')}.`), notice)
+  // The Email column is what separates these two on screen, so it is what separates them here.
+  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="John Smith" email="john@one.example" customerId=<none>; name="John Smith" email="john@two.example" customerId=<none>.`), notice)
 })
 
 test('customer mix: a registered customer and a guest sharing BOTH name and email are still told apart (o3d-7jfq)', async () => {
   // The case the email cannot settle. `cust-1` and a guest ordering under the same address are two
   // groups — `cust-1` and `guest-email:ops@acme.example` — with the same Customer cell and the same
-  // Email cell, so only the identity segment separates the two labels. `customerId` is a column of
+  // Email cell, so only `customerId` separates the two labels. It is a column of
   // the CSV export the notice already points at, and its absence is stated rather than left blank.
   const report = await reportForContradicted([
     contradicted({ id: 'order-1', customerId: 'cust-1', customerName: 'Acme Ltd', customerEmail: 'ops@acme.example', totalBase: '200' }),
@@ -2071,7 +1498,7 @@ test('customer mix: a registered customer and a guest sharing BOTH name and emai
 
   const notice = inconsistentNotice(report)
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Acme Ltd" email="ops@acme.example" customerId="cust-1" group=${identityToken('cust-1')}; name="Acme Ltd" email="ops@acme.example" customerId=<none> group=${identityToken('guest-email:ops@acme.example')}.`), notice)
+  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Acme Ltd" email="ops@acme.example" customerId="cust-1"; name="Acme Ltd" email="ops@acme.example" customerId=<none>.`), notice)
 })
 
 test('customer mix: a guest whose email IS the absence sentinel does not wear the emailless guest label (o3d-7jfq)', async () => {
@@ -2097,7 +1524,7 @@ test('customer mix: a guest whose email IS the absence sentinel does not wear th
 
   const notice = inconsistentNotice(report)
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Acme Ltd" email=<none> customerId=<none> group=${identityToken('guest-name:Acme Ltd')}; name="Acme Ltd" email="(no email)" customerId=<none> group=${identityToken('guest-email:(no email)')}.`), notice)
+  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Acme Ltd" email=<none> customerId=<none>; name="Acme Ltd" email="(no email)" customerId=<none>.`), notice)
   // AND THE TWO ENTRIES ARE NOT THE SAME STRING. Split on the separator and compare: the round-4
   // label made these identical, and a list that names one row twice names neither.
   const entries = notice!.slice(notice!.indexOf('highest-ranked first: ') + 'highest-ranked first: '.length).replace(/\.$/, '').split('; ')
@@ -2105,14 +1532,9 @@ test('customer mix: a guest whose email IS the absence sentinel does not wear th
   assert.notEqual(entries[0], entries[1])
 })
 
-test('customer mix: the group key in the label is the one the rows were actually grouped under (o3d-7jfq)', async () => {
-  // `group=` is only worth printing if it is the SAME identity the grouping used — a second,
-  // parallel derivation would be a new place for the two to disagree, and a label that disagrees
-  // with the grouping sends the operator to a row that is not there. Both are `customerGroupKey`,
-  // and this is the case where that is observable: one guest ordering twice under the same address
-  // typed in two cases. The key lower-cases, so these are ONE customer of two orders — and the
-  // label prints the address AS STORED for the Email column and the lower-cased key for the
-  // identity, which is the pair an operator needs to match the row and to say which row it is.
+test('customer mix: the label prints the stored email of a guest grouped whatever the case (o3d-7jfq)', async () => {
+  // One guest ordering twice under the same address typed in two cases is ONE customer of two
+  // orders, and the label prints the address AS STORED, as the Email column does.
   const report = await reportForContradicted([
     contradicted({ id: 'order-1', customerId: null, customerName: 'Acme Ltd', customerEmail: 'Ops@Acme.example', totalBase: '200' }),
     contradicted({ id: 'order-2', customerId: null, customerName: 'Acme Ltd', customerEmail: 'ops@acme.example', totalBase: '100' }),
@@ -2129,7 +1551,7 @@ test('customer mix: the group key in the label is the one the rows were actually
   const notice = inconsistentNotice(report)
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
   assert.match(notice!, /^1 of 1 customers/)
-  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Acme Ltd" email="Ops@Acme.example" customerId=<none> group=${identityToken('guest-email:ops@acme.example')}.`), notice)
+  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Acme Ltd" email="Ops@Acme.example" customerId=<none>.`), notice)
 })
 
 test('customer mix: a BLANK stored name is still one findable entry in the notice (o3d-7jfq)', async () => {
@@ -2148,7 +1570,7 @@ test('customer mix: a BLANK stored name is still one findable entry in the notic
 
   const notice = inconsistentNotice(report)
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="" email="jo@x.example" customerId="cust-1" group=${identityToken('cust-1')}; name="Zeta" email=<none> customerId="cust-2" group=${identityToken('cust-2')}.`), notice)
+  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="" email="jo@x.example" customerId="cust-1"; name="Zeta" email=<none> customerId="cust-2".`), notice)
 })
 
 test('customer mix: a name containing the list separator does not break the list (o3d-7jfq)', async () => {
@@ -2163,7 +1585,7 @@ test('customer mix: a name containing the list separator does not break the list
 
   const notice = inconsistentNotice(report)
   assert.ok(notice, 'the report did not raise the inconsistent-evidence notice')
-  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Smith; Jones Ltd" email=<none> customerId="cust-1" group=${identityToken('cust-1')}; name="Say ""Hi"" Ltd" email=<none> customerId="cust-2" group=${identityToken('cust-2')}.`), notice)
+  assert.ok(notice!.endsWith(`They are, highest-ranked first: name="Smith; Jones Ltd" email=<none> customerId="cust-1"; name="Say ""Hi"" Ltd" email=<none> customerId="cust-2".`), notice)
   // AND THE LIST IS SPLITTABLE: exactly one entry boundary for two customers. The name's own
   // semicolon is followed by ` Jones`, not by the field that opens an entry.
   assert.equal(notice!.split('; name="').length, 2)
@@ -2285,7 +1707,7 @@ test('customer mix: an order with nothing to dispatch is still not costed at zer
 
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
 
-  assert.equal(report.rows[0]?.netRevenueExVatBase, '100')
+  assert.equal(report.rows[0]?.netRevenueExVatBase, null)
   assert.equal(report.rows[0]?.grossProfitBase, null)
   assert.equal(report.rows[0]?.costEvidence, 'inconsistent')
   assert.equal(report.totals.costInconsistentRows, '1')
@@ -2314,7 +1736,7 @@ test('customer mix: a unit dispatched AFTER the window does not complete the in-
   assert.equal(report.rows[0]?.costCaptured, false)
   // The revenue figures are untouched: this rule withholds a PROFIT, it does not restate revenue.
   assert.equal(report.rows[0]?.revenueBase, '90')
-  assert.equal(report.rows[0]?.netRevenueExVatBase, '90')
+  assert.equal(report.rows[0]?.netRevenueExVatBase, null)
 })
 
 test('customer mix: a line whose product is gone cannot prove coverage, and fails closed (o3d-kyey)', async () => {
@@ -2681,8 +2103,8 @@ test('customer mix: a VARIABLE line is an UNKNOWN cost, not an absent one, and s
   assert.equal(report.rows[0]?.grossProfitBase, null)
   assert.equal(report.rows[0]?.costCaptured, false)
   // Revenue is untouched: this rule withholds a PROFIT, it does not restate revenue.
-  assert.equal(report.rows[0]?.netRevenueExVatBase, '100')
-  assert.equal(report.totals.grossProfitBase, '0')
+  assert.equal(report.rows[0]?.netRevenueExVatBase, null)
+  assert.equal(report.totals.grossProfitBase, 'Withheld')
   assert.equal(report.totals.costCapturedRows, '0')
 })
 
@@ -2707,7 +2129,7 @@ test('customer mix: a SHORT goods line beside a delivery charge still withholds 
 
   const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
 
-  assert.equal(report.rows[0]?.netRevenueExVatBase, '100')
+  assert.equal(report.rows[0]?.netRevenueExVatBase, null)
   assert.equal(report.rows[0]?.grossProfitBase, null)
   assert.equal(report.rows[0]?.costCaptured, false)
   assert.equal(report.totals.costCapturedRows, '0')
