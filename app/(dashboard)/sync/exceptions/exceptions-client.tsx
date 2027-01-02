@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS, sectionHelp, type HelpTarget } from '@/lib/help/help-topics'
 import { formatMismatchAmount, PUSH_TOTAL_MISMATCH_OPERATOR_NOTE } from '@/lib/domain/wms/push-total-mismatch-note'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { Fragment, useState, useTransition } from 'react'
@@ -232,7 +234,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
   const name = (type: string, id: string) => recordName(links, type, id)
   const refusalLabel = (row: { type: string; referenceType: string; referenceId: string; refundRef: RefundRowRef | null }) =>
     `${row.type}${row.refundRef ? '' : ` ${name(row.referenceType, row.referenceId)}`}${refundRowLabelSuffix(row.refundRef)}`
-  const heading = (id: ExceptionSectionId) => ({ title: exceptionSection(id).title, help: exceptionSection(id).help, filtered })
+  const heading = (id: ExceptionSectionId) => ({ title: exceptionSection(id).title, help: exceptionSection(id).help, helpTarget: sectionHelp(id), filtered })
 
   const empty = data.summary.total === 0
   // Bound once so the button can hand the action the hold THIS RENDER SAW, rather than the action
@@ -391,6 +393,7 @@ export function ExceptionsClient({ data, filtered = false, hiddenSections = [] }
             Work that did not get through between IMS and the store, the warehouse or the accounts. Replay sends the original request again.
           </p>
         </div>
+        <HelpLink target={HELP_TOPICS.exceptionInbox} className="ml-auto mr-2" />
         <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
           <ArrowLeft className="h-4 w-4 mr-1" />Back to Integrations
         </Link>
@@ -2194,11 +2197,12 @@ function RefundRefNames({ refundRef }: { refundRef: RefundRowRef | null }) {
   )
 }
 
-function SectionHeading({ title, count, help, detail, shown, total, filtered, alwaysShowDetail }: {
+function SectionHeading({ title, count, help, helpTarget, detail, shown, total, filtered, alwaysShowDetail }: {
   title: string
   count?: number
   /** Plain words: what this means and what to do. */
   help: string
+  helpTarget: HelpTarget
   /** The fuller account, collapsed unless it carries a warning the operator must read before acting. */
   detail: string
   shown?: number
@@ -2209,6 +2213,7 @@ function SectionHeading({ title, count, help, detail, shown, total, filtered, al
   const capped = shown != null && total != null && total > shown
   return (
     <div className="space-y-1">
+      <HelpLink target={helpTarget} className="float-right ml-2" />
       <h2 className="text-sm font-semibold">{count == null ? title : `${title} (${count})`}</h2>
       <p className="text-sm">{help}</p>
       {capped ? (

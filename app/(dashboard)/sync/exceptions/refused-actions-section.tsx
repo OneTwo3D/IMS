@@ -1,3 +1,5 @@
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { Card } from '@/components/ui/card'
 import { transferHref } from '@/lib/inventory/transfer-url'
@@ -19,6 +21,7 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
   return (
     <Card id="refused-actions" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('refused-actions')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`Refused or stalled actions (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           IMS tried to do each of these and a check said no, so nothing was changed. The age shows how long it has stood. Rows close themselves when the action later succeeds or the order no longer needs it; a store-credit allocation warning closes only when you press Mark handled (Finance finds them under Sales, Store-credit warnings). A shop refund IMS cannot book closes only when you say what happened to the goods.

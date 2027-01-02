@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import Link from 'next/link'
@@ -24,6 +26,7 @@ export function GiftCardLinesSection({ data }: { data: GiftCardLinePage }) {
   return (
     <Card id="gift-card-lines" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('gift-card-lines')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`Gift card or not? Order lines the store could not settle (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           These orders are held because the store did not say whether a line is a gift card (a custom line, or a product that has since been deleted). Mark each line, then re-import the order from WooCommerce.

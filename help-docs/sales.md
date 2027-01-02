@@ -527,7 +527,7 @@ When the delivery tracking module is enabled (in **Settings > Sales**), the syst
 - **Delivery status updates** via WooCommerce (AST plugin) or TrackShip API
 - **DELIVERED status** becomes available as the final order status
 
-See [Settings > Sales](#delivery-tracking-settings) for configuration details.
+See [Settings > Sales](settings.md#delivery-tracking) for configuration details.
 
 ## Dispatch Email (direct orders)
 
@@ -1141,7 +1141,7 @@ Every sales order page has an **Attachments** card under the order, for document
 - **Delete** -- The **Delete** button asks you to confirm. A deleted attachment disappears from the list and cannot be downloaded; the file is kept on the server and the row is only marked deleted.
 - **They can hold personal data.** A customer's purchase order or an email can carry a name, address or phone number. When a customer is erased (**GDPR Anonymise**, or WooCommerce anonymising an order that IMS mirrors) every attachment of their orders is **deleted for good**, deleted ones included, together with its file. An anonymised order takes no new attachment. Attachments do not go to WooCommerce, Mintsoft or Xero. See [Personal-data erasure](erasure.md).
 - Deleting a draft order deletes its attachments too.
-- **Backups:** the files are in the server's upload folder (`UPLOAD_STORAGE_DIR`, under `order-attachments`), not in the database; a database backup does not contain them. After a restore, an attachment whose file was not restored shows in the list but fails to download. See [Backup & Restore](backup-restore.md).
+- **Backups:** the files are in the server's upload folder (`UPLOAD_STORAGE_DIR`, under `order-attachments`), not in the database; a database backup does not contain them. After a restore, an attachment whose file was not restored shows in the list but fails to download. See [Backup & Restore](settings.md#backup--restore).
 
 ## Other Actions
 

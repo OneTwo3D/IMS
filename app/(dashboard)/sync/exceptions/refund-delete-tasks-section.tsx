@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -24,6 +26,7 @@ export function RefundDeleteTasksSection({ data }: { data: RefundDeleteTaskPage 
   return (
     <Card id="refund-delete-tasks" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('refund-delete-tasks')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`Refund deletes that need you (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           A refund being deleted that IMS could not finish on its own. Each task says what Xero holds and what to do. Pressing Done only records that

@@ -222,7 +222,7 @@ Every purchase order page has an **Attachments** card under the order, for the s
 - **Delete** -- The **Delete** button asks you to confirm. A deleted attachment disappears from the list and can no longer be downloaded. The file is kept on the server and the row is only marked deleted, so an administrator can still recover it; it is not shown again in IMS.
 - Attachments belong to one order. They are **not** copied to a supplier's bill in Xero: the accounting connector never sends them (see [Xero Accounting Sync](xero-sync.md)). Supplier logins do not see them.
 - Uploading, deleting and refused uploads are recorded in the order's activity log (who and when, the document type, file type and size; never the file name and never a price). The activity log is visible to roles that cannot see priced documents, so a Warehouse or Read-only user can see *that* a quote or pro-forma was attached to an order, and its type and size, but not its name or content.
-- **Backups:** the files are stored in the server's upload folder (`UPLOAD_STORAGE_DIR`, under `order-attachments`), **not** in the database. A database backup does not contain them. Make sure that folder is in your file backup, restored together with the database. See [Backup & Restore](backup-restore.md).
+- **Backups:** the files are stored in the server's upload folder (`UPLOAD_STORAGE_DIR`, under `order-attachments`), **not** in the database. A database backup does not contain them. Make sure that folder is in your file backup, restored together with the database. See [Backup & Restore](settings.md#backup--restore).
 
 ## The purchase order page
 

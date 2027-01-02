@@ -1,4 +1,6 @@
 'use client'
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS, type HelpTarget } from '@/lib/help/help-topics'
 
 import { PurchaseOrderEmailSetting } from '@/components/settings/purchase-order-email'
 import { DocumentNumberingPanel } from '@/components/settings/document-numbering'
@@ -61,6 +63,14 @@ const TABS = [
 ] as const
 
 type Tab = (typeof TABS)[number]['key']
+
+const TAB_HELP: Record<Tab, HelpTarget> = {
+  company: HELP_TOPICS.companyDetails,
+  branding: HELP_TOPICS.companyBranding,
+  numbering: HELP_TOPICS.companyNumbering,
+  email: HELP_TOPICS.companyEmail,
+  documents: HELP_TOPICS.companyDocuments,
+}
 
 const TEMPLATE_LABELS: Record<string, string> = {
   sales_order: 'Sales Order',
@@ -282,6 +292,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
     <div className="space-y-6 max-w-4xl">
       {stepUpDialog}
       <div>
+        <HelpLink target={TAB_HELP[tab]} className="float-right ml-2" />
         <h1 className="text-2xl font-semibold">Company Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">
           Company details, branding, document numbering, email, and templates.

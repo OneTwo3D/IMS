@@ -1,3 +1,5 @@
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import Link from 'next/link'
 import { Card } from '@/components/ui/card'
 import type { WcOrderDivergencePage } from '@/app/actions/wc-order-divergences'
@@ -13,6 +15,7 @@ export function WcOrderDivergencesSection({ data }: { data: WcOrderDivergencePag
   return (
     <Card id="wc-order-divergences" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('wc-order-divergences')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`WooCommerce orders that no longer match IMS (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           These orders were changed in WooCommerce after IMS imported them. IMS keeps invoicing and sending to the warehouse what it first imported, and has changed nothing.

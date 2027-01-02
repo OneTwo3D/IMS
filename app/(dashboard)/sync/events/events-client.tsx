@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { ArrowDownToLine, ArrowLeft, ArrowUpFromLine, ChevronDown, ChevronRight, History, Loader2 } from 'lucide-react'
@@ -95,6 +97,7 @@ export function EventsClient({ initial }: Props) {
             Audit-grade record of every connector mutation — expand a row for its before/after images. Sensitive fields are masked at write time.
           </p>
         </div>
+        <HelpLink target={HELP_TOPICS.eventTimeline} className="ml-auto mr-2" />
         <Link href="/sync" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
           <ArrowLeft className="h-4 w-4 mr-1" />Back to Integrations
         </Link>

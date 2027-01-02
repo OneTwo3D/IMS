@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { HELP_TOPICS } from '@/lib/help/help-topics'
 import { DailyBatchPreviewRefusals, DailyBatchPreviewRunBlocked, DailyBatchPreviewWarnings } from './daily-batch-preview-warnings'
 import { ACCOUNTING_CONNECTORS, getAccountingConnectorDefinition } from '@/lib/connectors/accounting-registry'
 import { useState, useTransition, useEffect } from 'react'
@@ -582,6 +584,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
             )}
           </button>
         ))}
+        <HelpLink target={HELP_TOPICS.xero} className="ml-auto" />
       </div>
 
       {/* Connection tab */}

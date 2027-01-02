@@ -72,7 +72,7 @@ Drafts are still drafts: review the quantity and manufacturer, then use **Start 
 
 ## Lifecycle status and manufacturing
 
-The BOM product's [lifecycle status](glossary.md#lifecycle-status) controls which manufacturing operations are allowed:
+The BOM product's [lifecycle status](glossary.md#products) controls which manufacturing operations are allowed:
 
 | Status | New assembly orders? | New disassembly orders? | Complete in-flight orders? |
 |---|---|---|---|

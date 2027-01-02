@@ -1,5 +1,7 @@
 'use client'
 
+import { HelpLink } from '@/components/help/help-link'
+import { sectionHelp } from '@/lib/help/help-topics'
 import { useState } from 'react'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
@@ -36,6 +38,7 @@ export function WmsOperatorTasksSection({ data }: { data: WmsOperatorTaskPage })
   return (
     <Card id="wms-operator-tasks" className="p-4 space-y-3 scroll-mt-4">
       <div>
+        <HelpLink target={sectionHelp('wms-operator-tasks')} className="float-right ml-2" />
         <h2 className="text-sm font-semibold">{`Raise a warehouse query (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
           IMS no longer writes notes on warehouse orders: the warehouse does not read them and a query cannot be raised from IMS. For each task, raise a query in the warehouse&apos;s own system with the text below, then press Done.

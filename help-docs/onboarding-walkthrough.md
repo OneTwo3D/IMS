@@ -2,7 +2,7 @@
 
 The first time you log into One Two Inventory as an administrator, the system shows the **Setup Wizard** (the page title in the top bar; the address is `/onboarding`). This page walks you through it step by step.
 
-You can revisit the wizard at any time before it's completed. A progress list on the left shows the nine steps; you can go back to any step you have already visited. A finished step has a tick; a step you passed without setting it up is marked **Skipped**. When you reach **All Done** and click **Go to Dashboard**, the wizard is complete and sends you to the dashboard. If you open `/onboarding` again afterwards, a **Setup is already complete** page lists the settings pages instead. An installation that already held data before the wizard was ever started shows **This system is already set up**.
+You can revisit the wizard at any time before it's completed. A progress list on the left shows the nine steps. You take them in order: **Next** or **Skip for now** opens the following step. You can go back to any step you have already visited. A finished step has a tick; a step you passed without setting it up is marked **Skipped**. When you reach **All Done** and click **Go to Dashboard**, the wizard is complete and sends you to the dashboard. If you open `/onboarding` again afterwards, a **Setup is already complete** page lists the settings pages instead. An installation that already held data before the wizard was ever started shows **This system is already set up**.
 
 > **Beginner tip:** every step saves on its own, so you can leave and come back. **Company Details** and **Currency & FY** are required (base currency and the Public App URL must be set before sync or invoicing can work). Every other step is optional: while there is nothing on it the button reads **Skip for now**, and otherwise **Next**.
 
@@ -24,7 +24,7 @@ You can revisit the wizard at any time before it's completed. A progress list on
 The wizard does **not** cover:
 
 - **User creation** — the first admin user is created on the server before the wizard runs; add the rest from **Settings > Users**
-- **Backups** — see [Backup & Restore](#after-the-wizard-recommended-next-steps) below
+- **Backups** — see [Backup & Restore](#after-the-wizard--recommended-next-steps) below
 - **Cron jobs** — covered by **Save & Apply** on **Settings > System > Scheduler** (see below)
 - **Custom roles** — fixed set of 6 roles; not configurable
 
