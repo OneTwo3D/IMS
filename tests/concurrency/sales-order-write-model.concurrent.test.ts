@@ -77,8 +77,8 @@ async function seedWorld(): Promise<World> {
       await db.taxRate.deleteMany({ where: { id: { in: [std.id, red.id, zero.id] } } })
       await db.fxRate.deleteMany({ where: { id: { in: [fxEur.id, fxUsd.id] } } })
       await db.currency.deleteMany({ where: { code: { in: ['EUR', 'USD'].filter((c) => !existed.has(c)) } } })
-      // The guard refuses a database holding users, so the acting user the mocked session names is removed again.
-      await db.user.deleteMany({ where: { id: 'test-user' } })
+      // The guard refuses a database holding users, so the acting user the mocked session names and the representative are removed again.
+      await db.user.deleteMany({ where: { OR: [{ id: 'test-user' }, { email: 'write-model-rep@example.invalid' }] } })
     },
   }
   return world

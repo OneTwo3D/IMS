@@ -89,6 +89,24 @@ test('a copied order keeps its own customer, VAT rate, prices and rep, and gets 
   assert.doesNotMatch(html, /Automatic:|order-vat-note|order-vat-changed/)
 })
 
+test('an order shows a clear button only while there is a customer to clear', async () => {
+  const order = { id: 'o', status: 'DRAFT', customerId: null, customerName: 'Typed Name', currency: 'GBP', fxRateToBase: 1, salesRep: null, lines: [], shippingForeign: 0, discountAmount: 0, discountStr: null, taxRateName: null, amountsIncludeVat: false }
+  const unlinked = await renderForm({ order })
+  assert.match(unlinked, /value="Typed Name"/)
+  assert.doesNotMatch(unlinked, /aria-label="Clear customer"/)
+  assert.match(await renderForm({ order: { ...order, customerId: 'c1' } }), /aria-label="Clear customer"/)
+})
+
+test('changing the customer keeps the net of shipping and fees when the automatic rate moves, and an unlinked edit says so', () => {
+  const form = readFileSync('app/(dashboard)/sales/so-form.tsx', 'utf8')
+  const handler = form.slice(form.indexOf('function handleCustomerChange('), form.indexOf('async function takeExistingCustomer('))
+  assert.match(handler, /if \(pricesIncludeVat && \(droppedRate \|\| !selectedTaxRate\)\) \{/)
+  assert.match(handler, /shippingRateDecision\(nextLines, taxRates, newDest, /)
+  assert.match(handler, /setShippingAmount\(\(prev\) => rescaleGrossAmount\(prev, amountRate, to\)\)/)
+  assert.match(handler, /setFees\(.*rescaleGrossAmount\(f\.amount, amountRate, to\)/)
+  assert.match(form, /!fresh && openedCustomerId && !customerId && \(/)
+})
+
 test('a representative the order already has is shown though no longer choosable', async () => {
   const order = { id: 'o', status: 'DRAFT', customerId: null, customerName: 'A', currency: 'GBP', fxRateToBase: 1, salesRep: 'Gone Person', lines: [], shippingForeign: 0, discountAmount: 0, discountStr: null, taxRateName: null, amountsIncludeVat: false }
   assert.match(await renderForm({ order }), /<option value="Gone Person" selected="">Gone Person \(not an active user\)/)

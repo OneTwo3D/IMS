@@ -50,6 +50,12 @@ test('customer duplicates and email validation, supplier recent purchase orders'
     assert.deepEqual(found.map((d) => [d.id, d.matchedOn]), [[byEmail, 'email'], [byName, 'name-and-postcode']])
   })
 
+  await t.test('an inactive record is reported as one a new order cannot take', async () => {
+    const inactive = await mk({ email: `off_${RUN}@example.test`, firstName: `Off${RUN}`, active: false })
+    const found = await findCustomerDuplicates({ firstName: 'X', lastName: 'Y', email: `off_${RUN}@example.test` })
+    assert.deepEqual(found.map((d) => [d.id, d.active]), [[inactive, false]])
+  })
+
   await t.test('the same name without a shared postcode is not reported', async () => {
     assert.deepEqual(await findCustomerDuplicates({ firstName: `Ada${RUN}`, lastName: 'Example', billingAddress: { postcode: 'EC1A 1BB' } }), [])
     assert.deepEqual(await findCustomerDuplicates({ firstName: `Ada${RUN}`, lastName: 'Example' }), [])

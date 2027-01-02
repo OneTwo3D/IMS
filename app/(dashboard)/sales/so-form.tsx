@@ -281,6 +281,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   const fresh = source === undefined
   const [customerCompany, setCustomerCompany] = useState(() => customers.find((c) => c.id === (source?.customerId ?? preset?.id))?.company ?? '')
   const [customerId, setCustomerId] = useState(source?.customerId ?? preset?.id ?? '')
+  const [openedCustomerId] = useState(customerId)
   const [customerName, setCustomerName] = useState(source?.customerName ?? preset?.fullName ?? '')
   const [customerEmail, setCustomerEmail] = useState(source?.customerEmail ?? preset?.email ?? '')
   const [showNewCustomer, setShowNewCustomer] = useState(false)
@@ -457,13 +458,13 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
     if (droppedRate) {
       setTaxRateId('')
       setRatePicked(false)
-      // The shipping and fee figures held the dropped rate: keep their net at the rate the products now give.
-      if (pricesIncludeVat) {
-        const next = orderVatOf(nextLines, newDest)
-        const to = next.kind === 'goods-rate' ? next.rate : 0
-        setShippingAmount((prev) => rescaleGrossAmount(prev, droppedRate.rate, to))
-        setFees((prev) => prev.map((f) => ({ ...f, amount: rescaleGrossAmount(f.amount, droppedRate.rate, to) })))
-      }
+    }
+    // With no order rate chosen, shipping and fees follow the products' rate: when that moves, their net is kept, as the lines' net is.
+    if (pricesIncludeVat && (droppedRate || !selectedTaxRate)) {
+      const next = isManualOrder(order) ? shippingRateDecision(nextLines, taxRates, newDest, shippingAmount + feesTotal) : null
+      const to = amountRateAt(next?.kind === 'goods-rate' ? next.rate : 0)
+      setShippingAmount((prev) => rescaleGrossAmount(prev, amountRate, to))
+      setFees((prev) => prev.map((f) => ({ ...f, amount: rescaleGrossAmount(f.amount, amountRate, to) })))
     }
     const dropped = [
       droppedRate ? `the order's VAT Rate (${taxRateLabel(droppedRate.name, droppedRate.rate)})` : null,
@@ -662,7 +663,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
   // The rate the order's shipping, fees and discount are priced at: the chosen one, else the products' one.
   const headerRate = selectedTaxRate ? vatRate : (goodsRate?.rate ?? autoRate?.rate ?? 0)
   // The rate the typed shipping and fee figures contain when prices include VAT (not the header rate while an order's stored rate is gone and unpicked).
-  const amountRate = shippingAmountRate({ opened: order && { ...order, pricesIncludeVat: order.amountsIncludeVat }, rates: taxRates, ratePicked, headerRate })
+  const amountRateAt = (rate: number) => shippingAmountRate({ opened: order && { ...order, pricesIncludeVat: order.amountsIncludeVat }, rates: taxRates, ratePicked, headerRate: rate })
+  const amountRate = amountRateAt(headerRate)
   const exportCovered = fromProducts?.kind === 'not-needed' && fromProducts.exportCovered === true
   // The order's stored rate is no longer available and nothing has been picked yet, on an order that charges shipping.
   const goneRateName = order && isManualOrder(order) && !ratePicked && order.taxRateName && !editSelectedRateId(order.taxRateName, taxRates) && shippingAmount + feesTotal > 0 ? order.taxRateName : null
@@ -861,8 +863,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                 <div className="flex gap-1.5">
                   <CustomerCombobox
                     id="so-customer"
-                    selectedId={customerId}
                     selectedLabel={customerName ? `${customerName}${customerCompany ? ` (${customerCompany})` : ''}` : ''}
+                    clearable={!!customerId || (fresh && !!customerName)}
                     onSelect={handleCustomerChange}
                   />
                   <Button type="button" variant="outline" size="icon" className="h-9 w-9 shrink-0" onClick={() => setShowNewCustomer(true)} title="New customer" aria-label="New customer">
@@ -870,6 +872,9 @@ export function SoFormDialog({ lineProducts = [], warehouses, allocatableWarehou
                   </Button>
                 </div>
                 {customerEmail && <p className="text-xs text-muted-foreground break-all">{customerEmail}</p>}
+                {!fresh && openedCustomerId && !customerId && (
+                  <p role="status" className="text-xs text-warning-ink" data-testid="so-customer-unlinked">No longer linked to a customer record. The order keeps this name, email and address. Search to link a customer.</p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <Label>Currency{currency !== baseCurrency.code ? ' / FX Rate (table rate)' : ''}</Label>

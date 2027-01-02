@@ -348,7 +348,7 @@ async function changesToInvalidEmail(customerId: string, { email: next }: Partia
   return textKey(stored?.email) !== textKey(next)
 }
 
-export type CustomerDuplicate = { id: string; fullName: string; company: string | null; matchedOn: 'email' | 'name-and-postcode' }
+export type CustomerDuplicate = { id: string; fullName: string; company: string | null; matchedOn: 'email' | 'name-and-postcode'; /** False: inactive, so a new order cannot take it. */ active: boolean }
 
 const postcodeKey = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, '').toUpperCase()
 const textKey = (value: string | null | undefined) => (value ?? '').trim().toLowerCase()
@@ -374,7 +374,7 @@ export async function findCustomerDuplicates(input: CustomerInput): Promise<Cust
         ...(byName ? [{ firstName: { equals: firstName, mode: 'insensitive' as const }, lastName: { equals: lastName, mode: 'insensitive' as const } }] : []),
       ],
     },
-    select: { id: true, firstName: true, lastName: true, email: true, company: true, billingAddress: true, shippingAddress: true },
+    select: { id: true, firstName: true, lastName: true, email: true, company: true, active: true, billingAddress: true, shippingAddress: true },
     orderBy: { createdAt: 'asc' },
     take: 200,
   })
@@ -384,7 +384,7 @@ export async function findCustomerDuplicates(input: CustomerInput): Promise<Cust
     const samePostcode = [row.billingAddress, row.shippingAddress].some((a) => postcodes.has(postcodeKey((a as AddressData | null)?.postcode)))
     const sameName = byName && textKey(row.firstName) === textKey(firstName) && textKey(row.lastName) === textKey(lastName) && samePostcode
     if (!sameEmail && !sameName) return []
-    return [{ id: row.id, fullName: [row.firstName, row.lastName].filter(Boolean).join(' '), company: row.company, matchedOn: sameEmail ? 'email' : 'name-and-postcode' }]
+    return [{ id: row.id, fullName: [row.firstName, row.lastName].filter(Boolean).join(' '), company: row.company, matchedOn: sameEmail ? 'email' : 'name-and-postcode', active: row.active }]
   }).slice(0, 5)
 }
 

@@ -19,12 +19,13 @@ type Props = {
   id: string
   /** The text of the chosen customer; empty when none is chosen. */
   selectedLabel: string
-  selectedId: string
+  /** Whether there is a choice to clear. */
+  clearable: boolean
   onSelect: (customer: OrderFormCustomer | null) => void
 }
 
 /** A searchable customer box (ARIA combobox): the search runs on the server, debounced and capped. */
-export function CustomerCombobox({ id, selectedLabel, selectedId, onSelect }: Props) {
+export function CustomerCombobox({ id, selectedLabel, clearable, onSelect }: Props) {
   const listId = `${id}-listbox`
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -94,7 +95,7 @@ export function CustomerCombobox({ id, selectedLabel, selectedId, onSelect }: Pr
         onBlur={close}
         className="h-9 w-full rounded-md border border-input bg-background pl-3 pr-9 text-sm"
       />
-      {(selectedId || selectedLabel) && (
+      {clearable && (
         <button
           type="button"
           aria-label="Clear customer"

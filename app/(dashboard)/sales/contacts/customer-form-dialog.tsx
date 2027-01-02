@@ -177,7 +177,8 @@ export function CustomerFormDialog({ customer, onClose, onCreated, onUseExisting
                   <li key={d.id}>
                     <Link href={`/sales/contacts/${d.id}`} target={onUseExisting ? '_blank' : undefined} className="underline underline-offset-2">{d.fullName}{d.company ? ` (${d.company})` : ''}</Link>
                     {' '}- same {d.matchedOn === 'email' ? 'email' : 'name and postcode'}
-                    {onUseExisting && (
+                    {!d.active && ' (inactive: reactivate it on the Customers page before an order can use it)'}
+                    {onUseExisting && d.active && (
                       <Button type="button" variant="outline" size="sm" className="ml-2 h-7" onClick={() => onUseExisting(d.id)} aria-label={`Use ${d.fullName}`}>Use this customer</Button>
                     )}
                   </li>
